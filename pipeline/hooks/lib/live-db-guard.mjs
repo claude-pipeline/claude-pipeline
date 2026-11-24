@@ -10,7 +10,7 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, replaceTokens } from './shell-parse.mjs';
+import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { LIVE_DB_MAX_AGE_MS, liveDbRecords, parseGo, sha256Of, verifyBlock } from './live-db-go.mjs';
 
@@ -906,12 +906,6 @@ const uniqWrites = (args) => {
   }
   return n > 1;
 };
-// what xargs / a shell receives from printf / echo text: escapes decoded (a separator becomes a space), then the quotes and backslashes xargs itself removes (`ps\x71l`, `ps"q"l`, `p\sql`)
-const fedText = (w) => String(w).replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|0?([0-7]{1,3})|([\s\S]))/g, (m, x, u, U, o, ch) => {
-  if (ch !== undefined) return 'ntrfv'.includes(ch) ? ' ' : 'abec'.includes(ch) ? '' : ch;
-  const n = o !== undefined ? parseInt(o, 8) : parseInt(x ?? u ?? U, 16);
-  return n <= 0x20 ? ' ' : String.fromCodePoint(Math.min(n, 0x10ffff));
-}).replace(/['"\\]/g, '');
 // a glob in a program position that can match a family name (`psq?`, `p[s]ql`, `pg?repack`, `/opt/pg/bin/*`); a linear matcher, a bracket region counts as '*' (as globMatchesHead does)
 const PG_GLOB_NAMES = [...PG_NAMES, ...PG_CMD_ONLY];
 const wild = (p, s) => { let i = 0; let j = 0; let star = -1; let mark = 0; while (j < s.length) { if (i < p.length && (p[i] === '?' || p[i] === s[j])) { i += 1; j += 1; } else if (i < p.length && p[i] === '*') { star = i; mark = j; i += 1; } else if (star >= 0) { i = star + 1; mark += 1; j = mark; } else return false; } while (p[i] === '*') i += 1; return i === p.length; };
@@ -930,57 +924,6 @@ const globPg = (w, min) => {
   if (p[0] === '*' && !tok.includes('/')) return false; // (a leading `*` with no directory, `*2` left by arithmetic, `*(b)`: no `pg_` prefix is proven)
   for (let i = 0; i < 3; i += 1) { if (p[i] === '*') return true; if (p[i] === undefined) return false; if (p[i] !== '?' && p[i] !== 'pg_'[i]) return false; }
   return true;
-};
-// piped commands that only pass text through; any other piped command (tr, sed, awk, head …) may rebuild a name from the producer's text
-const PASS_FILTERS = new Set(['sort', 'uniq', 'tee', 'cat']);
-// a command name, or the text a shell runs, built from echo / printf output inside a substitution (`$(echo ps)ql`, `eval ps$(echo ql)`)
-// (the parser reads `$(( $(echo a) + 1 ))` as a command `$(echo a)` with an arithmetic operator after it: no program)
-const ARITH_OP = /^(?:[+*/%]|<<|>>|==|!=|<=|>=|&&|\|\|)$/;
-const SUBST_LIT = /(?:\$\(|`)\s*(?:echo|printf)\b/;
-const REWRITERS = new Set(['tr', 'sed', 'awk', 'gawk', 'perl', 'python', 'python3', 'ruby', 'cut', 'rev', 'paste', 'fold', 'fmt', 'head', 'tail', 'tac', 'od', 'xxd', 'base64', 'iconv', 'jq', 'grep', 'column', 'expand', 'unexpand', 'nl', 'xargs', 'parallel']);
-const TEXT_RUNNERS = new Set(['eval', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'source', '.']);
-// an expansion in a word that can build or hide a name: two expansions side by side or an expansion glued to name characters (`$1$2`, `$x$y`, `${a}ql`); with braces: a `${…}` that is not a plain name or a plain default (`${:-psql}`, `${(L)x}`, `${x:-pgloader}`). One pass; an unterminated one is a syntax error and ends the scan
-// ${NAME} or ${NAME:-default} with a plain default word (the `"${BASH:-bash}"` idiom) is a plain name; the default must name no family program
-const plainBrace = (c, depth = 0) => {
-  const m = /^#?\w+(?:\[[@*\w]+\])?(?::?[-=+?]([^`()]*))?$/.exec(c);
-  if (!m) return false;
-  let d = m[1] ?? '';
-  // nested plain expansions in the default (a default that is itself a plain braced default) are judged on their own and read as empty here
-  for (let n = 0; /[${}]/.test(d); n += 1) {
-    const inner = /\$\{([^${}`()]*)\}/.exec(d);
-    if (!inner || n > 8 || depth > 8 || !plainBrace(inner[1], depth + 1)) return false;
-    d = d.slice(0, inner.index) + d.slice(inner.index + inner[0].length);
-  }
-  d = fedText(d);
-  return !(pgWord(d) || globPg(d, 0) || PG_TOKEN.test(d) || laterPgWord(d));
-};
-const expansionTrick = (s, braces) => {
-  let i = 0;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch !== '$' && ch !== '`') { i += 1; continue; }
-    let end;
-    if (ch === '`') { end = s.indexOf('`', i + 1); if (end < 0) break; if (end === i + 1) { i = end + 1; continue; } end += 1; } // an unterminated backtick is a literal character, an empty pair a no-op
-    else if (s[i + 1] === '{') {
-      let depth = 1; let j = i + 2;
-      for (; j < s.length && depth > 0; j += 1) { if (s[j] === '{') depth += 1; else if (s[j] === '}') depth -= 1; }
-      if (depth > 0) return false; // unterminated: a syntax error, nothing runs (and no rescan of the rest)
-      end = j - 1;
-      if (braces && !plainBrace(s.slice(i + 2, end))) return true;
-      end += 1;
-    } else if (s[i + 1] === '(') {
-      let depth = 0; let j = i + 1;
-      for (; j < s.length; j += 1) { if (s[j] === '(') depth += 1; else if (s[j] === ')') { depth -= 1; if (depth === 0) break; } }
-      if (j >= s.length) return false;
-      end = j + 1;
-    } else if (/\w/.test(s[i + 1] ?? '')) {
-      end = i + 2;
-      if (!/\d/.test(s[i + 1])) while (end < s.length && /\w/.test(s[end])) end += 1;
-    } else { i += 1; continue; }
-    if ((i > 0 && /\w/.test(s[i - 1])) || (end < s.length && /[\w$`]/.test(s[end]))) return true;
-    i = end;
-  }
-  return false;
 };
 // a later word whose first token is a bare pg_* program name (`/usr/bin/pg_repack`, `pg_repack -h prod` inside `ssh host '…'`): never a name inside a word (`pg_class` in a SQL string) or a file with an extension
 // (the intact word is judged too: a quoted path with a space, `'/opt/Postgres Tools/pg_repack'`, has its program name after the last slash; the part after a `#` is the name of a runner's package, `nix run nixpkgs#pgloader`;
@@ -1031,82 +974,137 @@ const sedScripts = (argv) => {
 const sedRuns = (argv) => sedScripts(argv).some((t) => t.length > 2000 || SED_E_CMD.test(t) || SED_S_FLAG_E.test(t)); // (a script too long to scan cheaply is taken to run)
 const F4_VERBS = new Set(['exec', 'cp', 'run', 'create', 'rename', 'commit']);
 
+// ---- the visible-program rule (owner 2026-11-24; rounds 7-12 tracked how a name could be ASSEMBLED and each fix reopened another hole) ----
+// One rule instead: the guard must be able to READ the name of every program the line runs; when it cannot, the line is refused. The visible-name checks below then judge the names it can read.
+// Unreadable: (1) a command head whose last path segment is not a literal word (an expansion, a substitution, a replace token); a plain `$NAME` is read as the program the environment holds, but only when no command
+// of the line can write NAME (an assignment, read, printf -v, declare / export / local, a loop variable, ${NAME:=x}, arithmetic, eval / source / trap: the last ones write any name); (2) a program a launcher (xargs, parallel)
+// starts from text it reads, with no literal program left after the wrappers (`xargs env`), a replace token inside the program word, or a shell without a literal `-c` script; (3) text a runner runs: eval, a shell's `-c` script
+// that is not literal, a shell or at / batch / crontab that reads a pipe or a here-string with an expansion; (4) an alias with a non-literal word. A false refusal costs "the owner runs it"; a missed name costs a client on a live database.
+// Residuals (docs/cli.md): the script text of node -e, python -c, awk, perl, ruby, php, osascript, vim -c; a program that runs its own operand (ssh host CMD, docker exec C CMD) given that operand by a launcher from text.
+const UNREADABLE = 'the line runs a program whose name is not written on the line, so it cannot be checked for a live-database client';
+// at / batch / crontab run the text they are given later, like a shell (`at -l`, `crontab -l` only read)
+const deferred = (c) => { const n = commandName(c.argv[0]); return (n === 'at' || n === 'batch') ? !c.argv.slice(1).some((a) => /^-[lrdc]$/.test(a)) : n === 'crontab' && !c.argv.slice(1).some((a) => /^-[A-Za-z]*[lre]/.test(a)); };
+// the last path segment of a word outside every expansion: `"$BIN"/tool` -> `tool`, `$(cd a/b; pwd)` has none (the whole word); an unbalanced expansion is the whole word
+function programTail(w) {
+  let depth = 0;
+  let cut = -1;
+  for (let i = 0; i < w.length; i += 1) {
+    const ch = w[i];
+    if (ch === '`') { const e = w.indexOf('`', i + 1); if (e < 0) return w; i = e; continue; }
+    if (ch === '$' && (w[i + 1] === '(' || w[i + 1] === '{')) { depth += 1; i += 1; continue; }
+    if (depth > 0) { if (ch === '(' || ch === '{') depth += 1; else if (ch === ')' || ch === '}') depth -= 1; continue; }
+    if (ch === '/') cut = i;
+  }
+  return depth > 0 ? w : w.slice(cut + 1);
+}
+// `$NAME`, `${NAME}` or `${NAME:-plain default}` (the default is read like any literal word by the name checks)
+const PLAIN_VAR = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::?-[A-Za-z0-9_./ -]*)?\})$/;
+// the names the line can write (see above): `all` any name, `blocked` a name written in a way that is not one plain assignment, `once` a name a single plain `NAME=literal` assignment sets (the program is that visible word)
+const WRITES_ALL = new Set(['eval', 'source', '.', 'trap']);
+const WRITES_NAMES = new Set(['read', 'declare', 'typeset', 'local', 'export', 'readonly', 'mapfile', 'readarray', 'for', 'select', 'getopts', 'let', 'integer', 'float', 'vared', 'coproc', 'zparseopts', 'wait', 'unset']);
+function writtenNames(cmds, text) {
+  const blocked = new Set();
+  const once = new Map();
+  let all = false;
+  const names = (v) => String(v).match(/[A-Za-z_]\w*/g) ?? [];
+  for (const c of cmds) {
+    for (const [k, v] of Object.entries(c.env ?? {})) {
+      for (const n of names(k)) once.set(n, once.has(n) || /[$`*?[{(]/.test(String(v)) ? null : String(v));
+    }
+    const n = commandName(c.argv?.[0] ?? '');
+    if (WRITES_ALL.has(n)) all = true;
+    else if (WRITES_NAMES.has(n) || (n === 'printf' && c.argv.some((w) => /^-v/.test(w)))) for (const w of c.argv.slice(1)) for (const x of names(w)) blocked.add(x);
+  }
+  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]*\])?:?=|([A-Za-z_]\w*)(?:\[[^\]]*\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  if (/\(\([^]*=/.test(text)) all = true;
+  return { all, blocked, once };
+}
+// a plain NAME the environment holds: nothing on the line writes it, or exactly one plain assignment of a literal does (a command with `X=\"bash -c true\"; $X` runs the visible words)
+const readableVar = (n, written) => !written.all && !written.blocked.has(n) && (!written.once.has(n) || (written.once.get(n) !== null && !/[$`]/.test(written.once.get(n))));
+// the expansions of arithmetic (`$(( $(date +%s) - 3 ))`) are read by the parser as commands whose head is a substitution: no program (the word counts only when every place it stands on the line is inside one)
+function arithRegions(text) {
+  const out = [];
+  for (let i = text.indexOf('(('); i >= 0 && out.length < 50; i = text.indexOf('((', i + 2)) {
+    let depth = 0;
+    let j = i;
+    for (; j < text.length && j < i + 4000; j += 1) { if (text[j] === '(') depth += 1; else if (text[j] === ')') { depth -= 1; if (depth === 0) break; } }
+    out.push(text.slice(i, j + 1));
+  }
+  return out;
+}
+const count = (text, w) => { let n = 0; for (let i = text.indexOf(w); i >= 0; i = text.indexOf(w, i + w.length)) n += 1; return n; };
+const insideArith = (w, text, regions) => regions.length > 0 && w !== '' && count(text, w) === regions.reduce((n, r) => n + count(r, w), 0);
+// a lookup of a literal program (`$(which node)`, `$(command -v node)`) names the program it finds
+const LOOKUP = /^\$\(\s*(?:which|command\s+-v|type\s+-p)\s+[A-Za-z0-9_.+-]+\s*\)$/;
+// `exec {fd}>file`: the parser lists the named descriptor word as a command head
+const FD_WORD = /^\{[A-Za-z_]\w*(?:\[[^\]]*\])?\}$/;
+// a word the program name cannot be read from: its last path segment holds an expansion, a replace token or brace, or is a plain $NAME the line can write
+const unreadableWord = (w, written) => {
+  const t = programTail(String(w));
+  const m = PLAIN_VAR.exec(t);
+  if (m) return !readableVar(m[1] ?? m[2], written);
+  if (LOOKUP.test(t) || FD_WORD.test(t)) return false;
+  return /[$`{}()]/.test(t) || (t === '' && /[$`]/.test(w));
+};
+// the text a runner runs (eval, a shell's -c script): literal, or with plain readable $NAME expansions only, none of them first (`bash -c "$X"` is a whole command line from outside)
+const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$`]/.test(w) && !/[$`]/.test(String(w).replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/g, (m, x, y) => (readableVar(x ?? y, written) ? '' : m))));
+// stdin text that is not on the line: a pipe, or a here-string with an expansion (a file or a literal here-string / here-doc is read by the parser)
+const stdinTextUnreadable = (c) => {
+  const into = (c.redirects ?? []).filter((r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0));
+  return into.length ? into.some((r) => r.op === '<<<' && /[$`]/.test(String(r.target ?? ''))) : /^\|/.test(c.sep ?? '');
+};
+function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
+  const written = writtenNames(cmds, lineText);
+  const raw = String(scanRaw ?? '');
+  const regions = arithRegions(raw);
+  const lit = (c, w) => c.litWords?.has(w) === true;
+  const text = (c, w) => readableText(c, w, written);
+  for (const c of reading) {
+    const argv = c.argv;
+    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions)) return UNREADABLE;
+    const name = commandName(argv[0]);
+    if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
+    if (name === 'eval' && argv.slice(1).some((w) => !text(c, w))) return UNREADABLE;
+    if (deferred(c) && stdinTextUnreadable(c)) return UNREADABLE;
+    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
+    if (SHELLS.has(name)) {
+      const r = shellInvocation(argv);
+      for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
+        if (q.kind === 'script' && !text(c, q.text)) return UNREADABLE;
+        if (q.kind === 'stdin' && stdinTextUnreadable(c)) return UNREADABLE;
+      }
+    }
+    if (c.fan !== true) continue;
+    // xargs / parallel start the program from text they read: a bare `xargs` runs echo; every other launcher line must name a literal program
+    const fan = c.fanWords;
+    if (fan === undefined) { if (name === 'xargs') continue; return UNREADABLE; }
+    const parallel = commandName(fan[0]) === 'parallel';
+    const words = parallel ? parallelProgram(fan) : argv;
+    const tokens = parallel ? null : replaceTokens(fan);
+    const hasToken = (w) => (parallel ? /\{[^{}\s]*\}/.test(w) : [...tokens].some((t) => w.includes(t)));
+    if (!words.length || wrapperWithoutProgram(words) || /[$`{}()]/.test(programTail(words[0])) || hasToken(words[0])) return UNREADABLE; // (a program a launcher starts takes no $NAME exception)
+    if (SHELLS.has(commandName(words[0]))) {
+      const r = shellInvocation(words);
+      for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
+        if (q.kind !== 'script' || (parallel ? /[$`]/.test(q.text) : !text(c, q.text))) return UNREADABLE;
+        // a replace token inside the script can stand for any program of its commands: their heads are read
+        if (hasToken(q.text)) {
+          const inner = reparse ? reparse(q.text) : null;
+          if (!inner || inner.truncated || inner.undecidable || inner.some((ic) => ic.argv?.length && hasToken(ic.argv[0]))) return UNREADABLE;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 // -> reason | null
 function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse = null) {
+  const unreadable = unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse);
+  if (unreadable) return unreadable;
   // a name split by empty quotes (`p''sql`) is not in the raw text but is in the words, so both the raw text and every reading's words are judged
-  // (at / batch / crontab run the text they are given later, like a shell: the stdin they read is judged as an xargs feed; `at -l`, `crontab -l` only read)
-  const deferred = (c) => { const n = commandName(c.argv[0]); return (n === 'at' || n === 'batch') ? !c.argv.slice(1).some((a) => /^-[lrdc]$/.test(a)) : n === 'crontab' && !c.argv.slice(1).some((a) => /^-[A-Za-z]*[lre]/.test(a)); };
   const feeds = reading.some((c) => deferred(c) || (stdinFed(c) && buildsProgram(c, () => true)));
-  const redirText = (c) => (c.redirects ?? []).map((r) => (typeof r.target === 'string' ? r.target : ''));
-  const seen = [lineText, ...reading.flatMap((c) => [c.argv.join('\n'), typedWords(c).join('\n'), wordsOf(c).join('\n'), ...(feeds ? [...c.argv, ...redirText(c)].map(fedText) : [])])].join('\n');
-  if (feeds) {
-    // the line itself produces the launcher's input (echo / printf / here-string / :::) but through something the guard does not read exactly: refuse (fail closed)
-    // (only what can reach THAT launcher counts: its own pipeline, its subshells and substitutions, never an echo or a pipeline elsewhere on the line)
-    const isLit = (c) => ['echo', 'printf'].includes(commandName(c.argv[0]));
-    const inSub = (c) => (c.grp?.length ?? 0) > 0;
-    const windowOf = (k) => {
-      const L = reading[k];
-      const piped = L.pipe === true || inSub(L);
-      let j = k;
-      for (; j > 0; j -= 1) {
-        const x = reading[j];
-        const y = reading[j - 1];
-        // a command inside a substitution or subshell right before the command that holds it; a stage of the pipeline (the stage before another that is the first of its own pipeline is not one)
-        const sub = inSub(y) && (x === L || x.sep === '|' || inSub(x));
-        const stage = piped && y.pipe === true && (x === L || x.sep === '|' || y.sep !== '|');
-        if (!sub && !stage) break;
-      }
-      return reading.slice(j, k + 1);
-    };
-    // a printf format with anything but a plain %s / %b / %d / %q can build a name from its pieces (`printf '%s%s' ps ql`)
-    // a printf's format and arguments, after its options (only the exact word `-v` takes the next one; `-vNAME` is one word; the first other word, or `--`, ends the options)
-    const printfWords = (c) => { const a = c.argv.slice(1); let i = 0; while (i < a.length && /^-[A-Za-z]/.test(a[i])) i += a[i] === '-v' ? 2 : 1; if (a[i] === '--') i += 1; return a.slice(i); };
-    const fmtOf = (c) => fedText(printfWords(c)[0] ?? '').replace(/%%/g, '');
-    const fmt = (c) => commandName(c.argv[0]) === 'printf' && fmtOf(c).split(/\s+/).some((p) => p.includes('%') && !/^%[sbdq]$/.test(p));
-    // a piped command that rewrites text (tr, sed, head …), or an xargs / parallel that itself builds text (`xargs printf | xargs env`)
-    // (when the launcher is a shell, the parser also reads the produced text as commands of their own: only a command that rewrites text counts then)
-    const shellFan = reading.some((c) => stdinFed(c) && TEXT_RUNNERS.has(commandName(c.argv[0])));
-    const filter = (c) => c.pipe === true && !deferred(c) && (stdinFed(c) ? isLit(c) : !isLit(c) && !PASS_FILTERS.has(commandName(c.argv[0])) && (!shellFan || REWRITERS.has(commandName(c.argv[0]))));
-    // a replacement token glued to a name character or another token (`p{}`, `{1}{2}`, `p@` under `-I@`; the `-I{}` option that defines the token is not one: the launched command's words are read)
-    // the launcher's own words (xargs / parallel, its options and the wrapper the parser unwrapped), not the launched program's: `xargs cc -Iinclude` defines no token; words that do not line up with the parsed ones are all read
-    // (read from the parser's own xargs words when the launched command is their tail; any other case reads them all, tokens of the launched program included)
-    const ownWords = (c) => { const fw = c.fanWords ?? typedWords(c); const n = fw.length - c.argv.length; return n >= 0 && c.argv.every((w, i) => w === fw[n + i]) ? fw.slice(0, n) : fw; };
-    const gluedTo = (w, t) => { for (let i = w.indexOf(t); i >= 0; i = w.indexOf(t, i + 1)) { if ([w[i - 1], w[i + t.length]].some((ch) => ch !== undefined && (/\w/.test(ch) || t.includes(ch)))) return true; } return false; };
-    const glue = (c) => stdinFed(c) && (typedWords(c).some((w) => /[\w}]\{\d*\}|\{\d*\}[\w{]/.test(w.replace(/^-[IJi]\{/, '{'))) || [...replaceTokens(ownWords(c))].some((t) => t !== '{}' && c.argv.some((w) => w !== t && gluedTo(w, t))));
-    // the producer words build a name from variables (`echo $x$y`)
-    const built = (c) => (isLit(c) && !stdinFed(c) && c.argv.slice(1).some((w) => expansionTrick(w, false))) || redirText(c).some((w) => expansionTrick(w, false));
-    // pieces of one name from several echo / printf (`{ printf ps; echo ql; } | xargs env`), an echo that leaves out its newline (`-n`, `\c`), or a printf that reuses its format for more arguments than it has conversions without ending in a separator (`printf %s ps ql`)
-    const joins = (w) => {
-      const prods = w.filter((c) => isLit(c) && !stdinFed(c));
-      return prods.length > 1 || prods.some((c) => {
-        const rest = c.argv.slice(1);
-        if (commandName(c.argv[0]) === 'echo') return rest.some((a) => /^-[A-Za-z]*n/.test(a) || /\\c/.test(a));
-        const f = fmtOf(c);
-        const args = printfWords(c).length - 1;
-        const convs = (f.match(/%[-+ #0-9.*']*[A-Za-z]/g) ?? []).length;
-        return convs > 0 && args > convs && !/\s$/.test(f);
-      });
-    };
-    // a launcher that reads a file or a variable the line built earlier (`< f`, `<<< "$v"`, `-a f`, a launcher that is no pipeline stage) is judged against the whole line; a pipeline's producer with an expansion may hold a variable
-    // a substitution built earlier (`v=$(printf %s%s ps ql); echo $v | xargs env`): every substitution of the line counts too
-    const wholeLine = (c) => (c.redirects ?? []).some((r) => String(r.op).startsWith('<')) || ownWords(c).some((w) => /^-[^-]*a|^--arg-file|^::::$/.test(w)) || !(c.pipe === true || inSub(c));
-    const refused = reading.some((c, k) => {
-      if (!(deferred(c) || (stdinFed(c) && buildsProgram(c, () => true)))) return false;
-      let w = wholeLine(c) ? reading : windowOf(k);
-      if (w.some((p) => isLit(p) && [...p.argv, ...redirText(p)].some((a) => /[$`]/.test(a)))) w = reading.filter((p) => w.includes(p) || inSub(p));
-      const literal = w.some((p) => isLit(p) || (p.redirects ?? []).some((r) => String(r.op).startsWith('<<')) || (stdinFed(p) && typedWords(p).includes(':::')));
-      return literal && (w.some((p) => fmt(p) || filter(p) || built(p)) || glue(c) || joins(w));
-    });
-    if (refused) return 'xargs / parallel builds a command from text the line produces through a printf format, a filter, a glued replacement, glued variables or several echo / printf pieces the guard cannot read';
-  }
-  // a command name that only decodes to a family name (`printf 'ps\x71l -h x' | sh`)
-  if (reading.some((c) => [c.argv[0], typedWords(c)[0] ?? ''].some((w) => !pgWord(w) && pgWord(fedText(w))))) return 'a psql family name spelled with escapes or quotes in produced text';
-  // a command name (or the text eval / a shell runs) built from echo / printf inside a substitution (a single-quoted script is the inner shell's own: the parser reads its commands, so only a word the OUTER shell expands counts)
-  if (reading.some((c) => ((SUBST_LIT.test(c.argv[0]) || SUBST_LIT.test(typedWords(c)[0] ?? '')) && !ARITH_OP.test(c.argv[1] ?? '')) || (TEXT_RUNNERS.has(commandName(c.argv[0])) && c.argv.some((w, i) => SUBST_LIT.test(w) && !c.litWords?.has(w) && (['eval', 'source', '.'].includes(commandName(c.argv[0])) || /^-[A-Za-z]*c[A-Za-z]*$/.test(c.argv[i - 1] ?? '')))))) return 'a command built from echo / printf text inside a substitution';
-  // a command name built or hidden by an expansion (`${:-psql}`, `${(L)x}`, `${(j::)a}`, `$1$2`: zsh-only forms and glued expansions the guard cannot resolve), whatever else the line holds
-  if (reading.some((c) => [c.argv[0], typedWords(c)[0] ?? ''].some((w) => expansionTrick(String(w), true)))) return 'the command name is built from expansions the guard cannot read (a braced expansion that is not a plain name, or expansions glued together)';
-  // a variable that holds a name built from a substitution or glued expansions, then run as the command (`x=$(echo ps)ql; $x -h prod`)
-  if (reading.some((c) => nonLiteralHead(c.argv) || nonLiteralHead(typedWords(c))) && cmds.some((c) => Object.values(c.env ?? {}).some((v) => SUBST_LIT.test(String(v)) || expansionTrick(String(v), false)))) return 'a variable built from a substitution or glued expansions is run as the command';
+  const seen = [lineText, ...reading.flatMap((c) => [c.argv.join('\n'), typedWords(c).join('\n'), wordsOf(c).join('\n')])].join('\n');
   // a quoted command string of a launcher the parser does not unwrap (kubectl exec … sh -c, gh codespace ssh), read with the guard's own parser
   const innerPg = (w) => { const bare = String(w).replace(/['"\\]/g, ''); if (!(PG_TOKEN.test(bare) || /pg/i.test(bare))) return false; const inner = reparse(String(w)); return !inner || inner.truncated || inner.undecidable ? laterPgWord(bare) : inner.some((ic) => ic.argv?.length && [ic.argv[0], typedWords(ic)[0] ?? ''].some((x) => pgWord(x) || globPg(x, 0))); };
   if (reparse && reading.some((c) => !pgDataOnly(c, true) && (runsProgram(c) || !dataOperands(c.argv)) && commandName(c.argv[0]) !== 'psql' && !isPipelineBin(c.argv) && c.argv.some((w, i) => i > 0 && /[\s'"\;&|]/.test(w) && !isInlineProgram(c.argv, i) && innerPg(w)))) return 'a quoted command string names a psql family program';
@@ -1117,10 +1115,8 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     if (pgWord(c.argv[0]) || pgWord(typedWords(c)[0] ?? '') || globPg(c.argv[0], 0) || globPg(typedWords(c)[0] ?? '', 0)) return true;
     if (envPg(c)) return true;
     const runs = runsProgram(c); // once per command, not per word
-    // (a data-only command that feeds a launcher built from stdin, `printf '%s\n' pg_repack | xargs -n1 env`, supplies the name the launcher runs: its words are judged too)
-    // (xargs splits stdin on whitespace, so every piece of a producer word is a candidate program, split on whitespace and the printf / echo escapes `\n` `\t` `\0`)
-    const words = [...c.argv, ...typedWords(c), ...(feeds ? redirText(c) : [])];
-    return (feeds || (!pgDataOnly(c, true) && (runs || !dataOperands(c.argv)))) && (feeds ? words.flatMap((w) => [w, ...fedText(w).split(/\s+/)]) : words).some((w) => laterPgOpt(w));
+    const words = [...c.argv, ...typedWords(c)];
+    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && words.some((w) => laterPgOpt(w));
   });
   const sdb = SDB_TEXT.test(seen);
   if (!token && !sdb) return null;

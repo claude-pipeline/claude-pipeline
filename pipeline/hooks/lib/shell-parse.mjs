@@ -50,7 +50,7 @@ const MAX_QUALIFIER_CHARS = 65_536; // characters of those code strings, togethe
 const PS_ENV_RE = /^\$env:([A-Za-z_][A-Za-z0-9_]*)(=?)([\s\S]*)$/i;
 const MAX_BRACE_WORK = 20_000; // brace-expansion results across one line; beyond it words stay unexpanded and the parse is flagged truncated
 const BRACE_CAP = 64; // results of one brace expression; beyond it we keep the first ones and set `truncated`
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ash', 'ksh', 'ksh93', 'mksh', 'pdksh', 'yash', 'rbash', 'fish', 'csh', 'tcsh']);
+export const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ash', 'ksh', 'ksh93', 'mksh', 'pdksh', 'yash', 'rbash', 'fish', 'csh', 'tcsh']);
 const TMUX_RUNNERS = new Set(['new-session', 'new', 'new-window', 'neww', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw', 'run-shell', 'run', 'pipe-pane', 'pipep', 'display-popup', 'popup', 'if-shell', 'if']);
 const TMUX_KEY_RE = /^(Enter|Space|Tab|Escape|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|[CMS]-.+|F[0-9]+|KP.+)$/;
 const PS_START_VALUED = ['workingdirectory', 'verb', 'windowstyle', 'redirectstandardinput', 'redirectstandardoutput', 'redirectstandarderror', 'credential', 'environment'];
@@ -500,10 +500,19 @@ function unwrapScreen(argv) {
 }
 
 // GNU parallel [opts] template ::: args  — the template is a shell command line; {} stands for an argument
-function unwrapParallel(argv) {
+const parallelTemplate = (argv) => {
   const i = skipOpts(argv, 1, 'jNnSaIdLmsTEUCwoteqXr', ['--jobs', '--sshlogin', '--arg-file', '--delimiter', '--max-args', '--header', '--colsep']);
   const sep = argv.findIndex((w, k) => k >= i && /^::::?$/.test(w));
-  const template = argv.slice(i, sep < 0 ? argv.length : sep);
+  return { template: argv.slice(i, sep < 0 ? argv.length : sep), sep };
+};
+// the words a GNU parallel line runs, as written (replacement strings not yet filled in), transparent wrappers unwrapped: [] when it names no command (the live-database guard reads the program from them)
+export function parallelProgram(argv) {
+  let a = parallelTemplate(argv).template;
+  for (let guard = 0; guard < 32 && a.length; guard++) { const un = unwrap(a); if (!un) break; a = un.argv; }
+  return a;
+}
+function unwrapParallel(argv) {
+  const { template, sep } = parallelTemplate(argv);
   if (!template.length) return null;
   const args = sep < 0 ? [] : argv.slice(sep + 1);
   const text = template.join(' ');
@@ -574,6 +583,12 @@ function unwrap(argv) {
   const name = base(argv[0]);
   return Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name](argv) : null;
 }
+// a wrapper the parser unwraps that stands with nothing to run left (`xargs env`, `xargs sudo`): the program is not on the line. npm / pnpm / yarn are wrappers only for exec / dlx / x
+export const wrapperWithoutProgram = (argv) => {
+  const name = base(argv[0] ?? '');
+  if (!Object.hasOwn(WRAPPERS, name)) return false;
+  return !['npm', 'pnpm', 'yarn'].includes(name) || ['exec', 'x', 'dlx'].includes(argv[1]);
+};
 
 // ---- interpreter invocations --------------------------------------------------------------------
 
@@ -604,7 +619,7 @@ const isProcSub = (w) => w.startsWith('<(') || w.startsWith('=(') || /^\$\{[^}]*
 // R17-F1: bash lets EVERY o / O in an option cluster take the next argv word, wherever it sits in the cluster (`bash -abouo emacs ignoreeof -hP`, `bash -oe pipefail f.sh`: o takes `pipefail`);
 // zsh ends the cluster at its first LOWERCASE o (the rest of the cluster is the option name: `zsh -ocdablevars f`, and `-oe` is the name `e`); R18-F3: in zsh an uppercase O is a plain flag (`zsh -Oc TEXT`, `zsh -O -c TEXT`, `zsh -cO TEXT` run TEXT). Where the two readings lead to another operand the record is ambiguous
 // (amb: every word is a candidate for the file kind) and `alt` holds the zsh reading, so a -c text is parsed both ways.
-function shellInvocation(argv) {
+export function shellInvocation(argv) {
   const bashReading = shellScan(argv, false);
   const zshReading = shellScan(argv, true);
   if (bashReading.at === zshReading.at && bashReading.kind === zshReading.kind) return bashReading; // (R18-F3: `zsh -O -c TEXT` ends at the same word, but there it is the -c text)

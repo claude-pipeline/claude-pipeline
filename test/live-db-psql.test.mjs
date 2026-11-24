@@ -432,10 +432,15 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "printf '%s' ps ql | xargs env", "{ printf ps; echo ql -h prod; } | xargs env", '(echo -n ps; echo ql) | xargs env', 'echo sql | xargs -I@ env p@ -h prod', 'echo sql | xargs -J @ env p@ -h prod', 'echo sql | xargs --replace=@ env p@ -h prod',
     // a launcher that reads a file or a variable the line built earlier is judged against the whole line
     "printf 'ps%s' ql > f; xargs env < f",
-    // an echo or printf anywhere on a line whose launcher reads a file, an -a list, a here-string or ::: values is judged as its producer (owner 2026-11-24: no reach exemption)
-    'echo checking; xargs -a files.txt -n1 node --check; echo done', "printf 'Checking batch %02d\\n' 1; xargs -n1 node --check < files.txt", "printf '%s:\\n' lint; xargs -a f -n1 node --check", "printf 'Checking batch %02d\\n' 1; parallel node --check ::: a b", 'echo checking; echo -n x; xargs -n1 node --check < f', 'echo a; echo b; xargs -n1 node --check <<< "$FILES"', 'echo a; echo b; parallel echo ::: a b', 'echo "n $X"; xargs -a f x; echo done',
     'printf -vv \'%s%s\' ps ql; xargs env <<< "$v"', 'printf -venv \'%s%s\' ps ql; xargs env <<< "$env"', 'bash -c "printf \'%s%s\' ps ql" > f; xargs env < f', "bash -c 'printf ps; echo -n ql' > f; xargs env < f", 'eval "printf \'%s%s\' ps ql" > f; xargs env < f', "{ printf ps; echo -n ql; } > f; xargs env < f", 'printf -v a \'ps%s\' ql; xargs env <<< "$a"', 'printf -va \'ps%s\' ql; xargs env <<< "$a"', 'printf -v a %s ps ql; xargs env <<< "$a"', 'exec > f; printf ps; echo ql; xargs env < f', 'for i in 1; do printf ps; echo -n ql; done > f; xargs env < f', 'f() { printf ps; echo -n ql; }; f > g; xargs env < g', 'echo sql | xargs -I@ env p@ -h prod {a,b}', 'echo sql | xargs {-I@,-n1} env p@ -h prod', "printf '%s%s' ps ql > /tmp/x; xargs -a /tmp/x env", "v=$(printf %s%s ps ql); xargs env <<< \"$v\"", "v=$(printf '%s%s' ps ql); echo $v | xargs env",
     'x=ps; y=ql; echo $x$y | xargs env', "printf 'ps\\\\\\\\x71l' | xargs printf | xargs env",
+    // the visible-program rule: a program whose name is not written on the line (owner 2026-11-24)
+    // (1) a command head that is built or hidden: a variable the line writes in any way, a substitution, a replace token, a positional parameter
+    'a=psq; a+=l; $a -h prod', "printf -v a '%s%s' ps ql; $a -h prod", '$(rev <<< lqsp) -h prod', '"$(base64 -d <<< cHNxbA==)" -h prod', 'read a <<< psql; $a -h prod', 'a=ps; b=ql; $a$b -h prod', 'a=ps; a=ql; $a -h prod', ': "${a:=ps}"; $a -h prod', 'declare a=ps; a+=ql; $a -h prod', 'for a in ps ql; do $a -h prod; done', 'eval "a=ps"; $a -h prod', 'f() { $1 -h prod; }; f ps', 'f() { "$@"; }; f ps', 'a=(ps ql); "${a[@]}"', 'x=ps; $x${y} -h prod', 'find . -execdir {} \;', '$(printf "ps%s" ql) -h prod', 'alias x="$(echo ps)ql"; x -h prod', 'let a=1; $a',
+    // (2) a launcher with no literal program, a replace token inside the program, a shell without a literal script
+    'echo psql | xargs env', 'xargs sudo < f', 'echo sql | xargs -I@ p@ -h prod', 'echo psql | xargs nohup', 'echo psql | xargs timeout 5', 'echo psql | xargs bash', 'echo x | xargs -I@ sh -c \'@ -h prod\'', 'echo x | xargs -I@ sh -c "$X"', 'echo ps | xargs -I@ env @ql -h prod', 'parallel {1} ::: ps', 'parallel "$X" ::: a', 'cat cmds.txt | parallel', 'parallel ::: ps ql',
+    // (3) text a runner runs that is not on the line
+    'eval "$CMD"', 'bash -c "$X"', 'eval "$(printf \'ps%s -h x\' ql)"', 'bash <<< "$X"', "printf 'ps%s' ql | sh", "printf 'ps%s -h x' ql | at now", "echo '* * * * * ps\\x71l' | crontab -", 'sh -c "p$(echo sql) -h prod"', 'bash -c "$(rev <<< "dorp h- lqsp")"', 'eval "$(brew shellenv)"',
     // 4: a command built from a substitution
     '$(echo ps)ql -h prod', 'eval ps$(echo ql) -h prod', `bash -c "$(printf 'ps\\x71l -h x')"`, "ssh host '$(echo ps)ql -h x'",
     // 6: globs in the program position
@@ -447,11 +452,16 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "kubectl exec pod -- sh -c 'pg\"\"_repack -h x'", "gh codespace ssh 'cd x && pgloader y'", "gh codespace ssh -c name -- -t 'ps\"\"ql -h prod'",
   ]) mustRefuse(line);
   for (const line of [
+    // the program of a launcher is written on the line and its text only supplies arguments: an echo / printf around it (a status line) or feeding it changes nothing
+    'echo checking; xargs -a files.txt -n1 node --check; echo done', "printf 'Checking batch %02d\\n' 1; xargs -n1 node --check < files.txt", "printf '%s:\\n' lint; xargs -a f -n1 node --check", "printf 'Checking batch %02d\\n' 1; parallel node --check ::: a b", 'echo checking; echo -n x; xargs -n1 node --check < f', 'echo a; echo b; xargs -n1 node --check <<< "$FILES"', 'echo a; echo b; parallel echo ::: a b', 'echo "n $X"; xargs -a f x; echo done',
+    '(echo a.mjs; echo b.mjs) | xargs node --check', "printf '%s,' a b | xargs -d, node --check", "printf '%s%s\\n' a b | xargs -n1 node --check", 'xargs', 'echo a b | xargs', 'xargs -I{} cp {} dest/ < list', "xargs -I{} sh -c 'mv {} {}.bak' < list", "find . -name '*.mjs' -exec node --check {} \;",
+    // a plain $NAME the line does not write is the program the environment holds
+    '$PYTHON x.py', '"$NODE" --version', '"$BIN"/tool x', '$HOME/bin/tool x', 'X="bash -c true"; $X', 'bash -c \'echo hi\'', 'zsh -c "echo $HOME"', 'echo $(( $(date +%s) - 3 ))', '$(command -v node) x.js',
     'git ls-files | xargs npx prettier --check', "printf '%s\\n' a.mjs b.mjs | xargs -n1 node --check", "printf '%s\\0' a.mjs b.mjs | xargs -0 -n1 node --check", "printf '%s\\n' b.mjs a.mjs | sort | xargs -n1 node --check",
     'echo "$FILES" | xargs npx eslint', 'git ls-files | xargs npx prettier --check; echo "exit $?"', 'rg -l foo src | xargs npx eslint && echo ok', "git diff --name-only | xargs node --check; printf 'done\\n'",
     'echo "checking v$VERSION"; git ls-files | xargs npx eslint', "printf '%s\\n' a.c b.c | xargs cc -Iinclude -fsyntax-only",
-    "git ls-files | sed 's/a/b/' | xargs node x.mjs", 'parallel gzip {}.log ::: a b', 'cat cmds.txt | parallel',
-    "bash -c 'for f in *.md; do n=$(echo \"$f\" | cut -d. -f1); mv \"$f\" \"$n.txt\"; done'", "sh -c 'echo \"count: $(printf %s \"$x\" | wc -c)\"'", '$(which node) x.js', 'eval "$(brew shellenv)"', "git commit -m \"$(printf 'a\\nb')\"",
+    "git ls-files | sed 's/a/b/' | xargs node x.mjs", 'parallel gzip {}.log ::: a b',
+    "bash -c 'for f in *.md; do n=$(echo \"$f\" | cut -d. -f1); mv \"$f\" \"$n.txt\"; done'", "sh -c 'echo \"count: $(printf %s \"$x\" | wc -c)\"'", '$(which node) x.js', "git commit -m \"$(printf 'a\\nb')\"",
     'ls /usr/bin/psq?', 'node scripts/*.mjs', 'npx eslint src/*', './scripts/*.sh', 'git add src/pg*',
     'git log --grep=pg_repack', 'node x.js --file=supabase/migrations/pg_cron.sql', 'supabase db query "select * from pg_stat_activity" --local',
     "kubectl exec pod -- sh -c 'ls /tmp; cat /etc/hosts'", 'kubectl logs deploy/pgbouncer', 'echo pgloader | pbcopy',
