@@ -6,7 +6,7 @@
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
 // starts while another is mid-write never sees an empty or partial file (#998). The routes that change the state (POST, PATCH) run under an exclusive
 // lock file (read, change, save), so two concurrent writers never both start from the same snapshot; the read-only routes take no lock.
-import { appendFileSync, closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const joined = argv.join(' ');
@@ -26,10 +26,8 @@ const takeLock = () => {
     } catch (e) {
       if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES' && e.code !== 'EBUSY') throw e;
     }
-    try {
-      if (Date.now() - statSync(lockFile).mtimeMs > 10000) rmSync(lockFile, { force: true }); // a killed holder left it
-    } catch { /* released meanwhile */ }
-    if (Date.now() > deadline) throw new Error(`fake-gh-comments: could not take ${lockFile} in 10 s`);
+    // A waiter never deletes the lock (a paused holder would then overwrite a write that landed meanwhile): only a killed holder leaves one behind.
+    if (Date.now() > deadline) throw new Error(`fake-gh-comments: lock ${lockFile} still held after 10 s (a holder killed mid-write? delete it)`);
     sleep(20);
   }
 };
