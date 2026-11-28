@@ -400,3 +400,4 @@ full record.
 - 2026-11-28 · #1000 · Ruling dialog: Claude recommends moving an accepted fix out only when it is low severity (#956) · risk high · rounds 5 · arbiter 5 (fix-verify 2) · awaiting-owner-merge · Codex 7d: 994 runs (406 high)
 - 2026-11-28 · #981 · Cost bookings are append-only comments, so two saves at once can no longer erase one (#958) · risk high · rounds 9 · arbiter 9 (fix-verify 4) · closed · Codex 7d: 1012 runs (415 high)
 - 2026-11-28 · #1005 · Quick check defers a too-heavy changed test file to CI; review skill spots a stalled fix leg (#686 #621) · risk high · rounds 2 · arbiter 2 (fix-verify 1) · substitute 1 · awaiting-owner-merge · Codex 7d: 1006 runs (411 high)
+- 2026-11-28 · #999 · Guard: a wrapper's own output file (script log, time -o, screen log, flock lock, nohup.out) is judged like a > redirect; util-linux script -- is read (#902 #990) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 1013 runs (415 high)
