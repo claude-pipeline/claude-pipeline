@@ -171,6 +171,29 @@ test('guard: an agent line running `pipeline db-refs set|remove|server` is refus
   for (const cmd of [`${PIPE} db-refs show`, `${PIPE} preflight`, 'git commit -m "pipeline db-refs set"']) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// #649: pipeline.mjs answers `--help` / `-h` anywhere before a `--` with the usage text and exits before the command module runs, so `db-refs --help` changes nothing. Failure caught: the owner and the agent
+// cannot read the db-refs usage ("changes which databases count as live"). Only a help word the CLI itself would see counts: the command name must come first, the word must be exactly --help / -h, and not after `--`.
+test('guard: `pipeline db-refs --help` / `-h` (also after set|remove) is allowed; the same commands without it, or with it after `--` or misspelt, stay refused', () => {
+  for (const cmd of [`${PIPE} db-refs --help`, `${PIPE} db-refs -h`, `${PIPE} db-refs set x --help`, `${PIPE} db-refs remove --ref ${REF} -h`,
+    `${PIPE} db-refs --help | awk '{print}'`, `${PIPE} db-refs -h | sed -n '{p}'`, // a brace in a downstream pipe stage cannot change db-refs' argv (R3-B2)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `${PIPE} db-refs set x`,
+    `${PIPE} db-refs remove x`,
+    `${PIPE} db-refs set x -- --help`,
+    `${PIPE} db-refs set x --helpme`,
+    `${PIPE} db-refs set x --help-me`,
+    `set +B; ${PIPE} db-refs set --ref ${REF} --name {production,--help}`, // brace expansion puts --help in argv; the CLI gets one literal word
+    `set +B; eval "pipeline db-refs set --ref ${REF} --name" {production,--help}`, // eval's joined text is sub-parsed with the braces already expanded: the help exception looks at the whole line (R2-F1)
+    `${PIPE} job start x -- ${PIPE} db-refs set x`,
+    `${PIPE} db-refs set --ref ${REF} --name x --repo o/r; ${PIPE} db-refs --help`,
+    `set +B; ${PIPE} db-refs set --ref ${REF} --name {production,--help} | cat`, // the brace is before the pipe: still the db-refs words' own (R3-B2)
+    `${PIPE} db-refs --help | cat; ${PIPE} db-refs set --ref ${REF} --name {production,--help}`, // two db-refs words: no cut, the whole line is read
+    `${PIPE} db-refs set --ref ${REF} --name x | awk '{print}'`, // no help word: still refused
+    `set +B; echo db-refs | ${PIPE} 'db'-refs set --ref ${REF} --name {production,--help}`, // a decoy literal before the pipe is not the judged command's own word: the whole line is read (R4-F1)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #683: the registry writer library gets the recorders' run / import protection. Catches: an agent running `node -e "import('…/db-refs.mjs')…writeDbRefs(…)"` and
 // rewriting which databases count as live, while the same shapes for live-db-go.mjs are already refused.
 const WLIB = '/home/u/.claude/pipeline/hooks/lib/db-refs.mjs';
