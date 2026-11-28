@@ -2450,6 +2450,8 @@ test('#685: -lt as an ls option on a session-log path is no numeric test operato
     '[ -d /tmp ]&&[[ x || ls -lt 3 ]]; cat ~/.codex/sessions/a', // (R3-B1)
     '[ -d /tmp ]&&[ x &&ls -lt 3 ]; cat ~/.codex/sessions/a',
     '[ ls -lt 3 ]&&cat ~/.codex/sessions/a',
+    '[[ a =~ b|]] && ls -lt 3 ]]; cat ~/.codex/sessions/a', // a `]]` after an operator inside one word is not a closer (R4-F2)
+    '[[ a =~ b||]] && ls -lt 3 ]]; cat ~/.codex/sessions/a',
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

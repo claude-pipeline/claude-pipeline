@@ -190,6 +190,7 @@ test('guard: `pipeline db-refs --help` / `-h` (also after set|remove) is allowed
     `set +B; ${PIPE} db-refs set --ref ${REF} --name {production,--help} | cat`, // the brace is before the pipe: still the db-refs words' own (R3-B2)
     `${PIPE} db-refs --help | cat; ${PIPE} db-refs set --ref ${REF} --name {production,--help}`, // two db-refs words: no cut, the whole line is read
     `${PIPE} db-refs set --ref ${REF} --name x | awk '{print}'`, // no help word: still refused
+    `set +B; echo db-refs | ${PIPE} 'db'-refs set --ref ${REF} --name {production,--help}`, // a decoy literal before the pipe is not the judged command's own word: the whole line is read (R4-F1)
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
