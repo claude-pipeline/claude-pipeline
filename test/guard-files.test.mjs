@@ -2426,6 +2426,8 @@ test('#685: -lt as an ls option on a session-log path is no numeric test operato
     'ls --color -l --sort=time -lt ~/.codex/sessions/',
     '[ -d ~/.codex/sessions ] && ls -lt ~/.codex/sessions/', // a CLOSED test before the ls is an earlier command (R2-B1)
     'test -d ~/.codex/sessions && ls -lt ~/.codex/sessions/',
+    '[ -d ~/.codex/sessions ]&&ls -lt ~/.codex/sessions/', // a `]` glued to an operator still closes the test (R3-B1)
+    '[ -d ~/.codex/sessions ];ls -lt ~/.codex/sessions/',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'ls -lt ~/.codex/sessions/2026/11/20/; [ "$x" -lt 3 ]',
@@ -2445,6 +2447,9 @@ test('#685: -lt as an ls option on a session-log path is no numeric test operato
     '[[ x ]] && [[ ls -lt 3 ]]; cat ~/.codex/sessions/a',
     '[ -d /tmp ] && [[ x || ls -lt 3 ]]; cat ~/.codex/sessions/a', // a closed `[` test, then an ls at operator position inside a still-open `[[`
     '[[ x ]] && [[ y && ls -lt 3 ]]; cat ~/.codex/sessions/a',
+    '[ -d /tmp ]&&[[ x || ls -lt 3 ]]; cat ~/.codex/sessions/a', // (R3-B1)
+    '[ -d /tmp ]&&[ x &&ls -lt 3 ]; cat ~/.codex/sessions/a',
+    '[ ls -lt 3 ]&&cat ~/.codex/sessions/a',
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

@@ -2545,8 +2545,9 @@ const LS_OPTION_RUN = /(?<=^|[;&|(\n]\s*)ls(?:\s+(?:-[A-Za-z]+|--[A-Za-z][\w-]*(
 // (an `ls` word is an operand, not a command, inside a test that is still open: a `[` / `[[` word with no `]` / `]]` word of its own kind after it, or a stray or glued bracket, fails closed; a CLOSED test before it is just an earlier command)
 const openTest = (before) => {
   const stack = [];
-  for (const w of before.split(/\s+/)) {
-    if (w === '[' || w === '[[') stack.push(w);
+  for (const w of before.split(/\s+|&&|\|\||[;|&]/)) { // (R3-B1: a `]` glued to an operator closes the test too; the caller has already bailed on a quote or a redirect)
+    if (w === '') continue;
+    if (w === '['|| w === '[[') stack.push(w);
     else if (w === ']' || w === ']]') { if (stack.pop() !== (w === ']' ? '[' : '[[')) return true; }
     else if (/[\[\]]/.test(w)) return true;
   }
@@ -4085,13 +4086,22 @@ const PROTECT_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bprotect\b[^;&|\
 const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b)/i;
 
 function findDbRefsWrite(cmds, raw) {
+  // (R3-B2: a brace in a pipe stage AFTER the one db-refs word cannot change db-refs' argv: the line is read up to that first plain `|`. Any second db-refs word, a `||` / `>|`, or a quote, backslash, backtick, `$` or parenthesis before the pipe (it might not be a top-level pipe) reads the whole line.)
+  const braceText = (() => {
+    const words = [...raw.matchAll(/db-refs/g)];
+    if (words.length !== 1) return raw;
+    const p = raw.indexOf('|', words[0].index);
+    if (p < 0 || raw[p + 1] === '|' || raw[p - 1] === '>') return raw;
+    const head = raw.slice(0, p);
+    return /['"`\\$()]/.test(head) ? raw : head;
+  })();
   for (const c of cmds) {
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
-      // (brace expansion can put a `--help` in argv that the CLI gets as one literal word: a `{` anywhere in the WHOLE line gives no help exception: an eval / watch / tmux text is sub-parsed with its braces already expanded) (#649: pipeline.mjs prints usage and exits for a `--help` / `-h` word before any `--` when the command name comes first, before the command module runs)
-      const helpOnly = at === 0 && !raw.includes('{') && rest.slice(1, rest.includes('--') ? rest.indexOf('--') : undefined).some((a) => a === '--help' || a === '-h');
+      // (brace expansion can put a `--help` in argv that the CLI gets as one literal word: a `{` anywhere in the WHOLE line (up to the db-refs command's own pipe, braceText) gives no help exception: an eval / watch / tmux text is sub-parsed with its braces already expanded) (#649: pipeline.mjs prints usage and exits for a `--help` / `-h` word before any `--` when the command name comes first, before the command module runs)
+      const helpOnly = at === 0 && !braceText.includes('{') && rest.slice(1, rest.includes('--') ? rest.indexOf('--') : undefined).some((a) => a === '--help' || a === '-h');
       if (at >= 0 && rest[at + 1] !== 'show' && !helpOnly) return true;
     } else if (c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) return true;
   }
