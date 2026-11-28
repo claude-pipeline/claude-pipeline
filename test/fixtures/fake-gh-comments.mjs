@@ -4,8 +4,9 @@
 // Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
-// starts while another is mid-write never sees an empty or partial file (#998).
-import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+// starts while another is mid-write never sees an empty or partial file (#998). The routes that change the state (POST, PATCH) run under an exclusive
+// lock file (read, change, save), so two concurrent writers never both start from the same snapshot; the read-only routes take no lock.
+import { appendFileSync, closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const joined = argv.join(' ');
@@ -14,6 +15,25 @@ if (process.env.PIPELINE_FAKE_GH_LOG) appendFileSync(process.env.PIPELINE_FAKE_G
 
 const file = process.env.PIPELINE_FAKE_GH_STATE;
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const lockFile = `${file}.lock`;
+const takeLock = () => {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    try {
+      closeSync(openSync(lockFile, 'wx'));
+      process.on('exit', () => rmSync(lockFile, { force: true })); // also on a throw: the lock never outlives the process
+      return;
+    } catch (e) {
+      if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES' && e.code !== 'EBUSY') throw e;
+    }
+    try {
+      if (Date.now() - statSync(lockFile).mtimeMs > 10000) rmSync(lockFile, { force: true }); // a killed holder left it
+    } catch { /* released meanwhile */ }
+    if (Date.now() > deadline) throw new Error(`fake-gh-comments: could not take ${lockFile} in 10 s`);
+    sleep(20);
+  }
+};
+if (/^api -X (POST|PATCH) /.test(joined)) takeLock();
 const readState = () => {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -42,7 +62,7 @@ const writeState = (data) => {
 };
 const state = readState();
 // Only the routes that change the state (POST, PATCH, failures included: writable() counts the attempt) save it, through `outSaved`; a read-only route
-// that saved its start-of-run snapshot could land after, and erase, a concurrent write's newer state.
+// or a PATCH of a missing comment changed nothing and must not save its snapshot over a concurrent write's newer state.
 const out = (json, code = 0, stderr = '') => {
   if (json !== undefined) process.stdout.write(typeof json === 'string' ? json : JSON.stringify(json));
   if (stderr) process.stderr.write(stderr);
@@ -74,7 +94,9 @@ if (/^api user/.test(joined)) {
   }
 } else if (/^api -X PATCH repos\/[^/]+\/[^/]+\/issues\/comments\/\d+/.test(joined)) {
   const c = state.comments.find((x) => String(x.id) === /comments\/(\d+)/.exec(joined)[1]);
-  if (!c || !writable()) {
+  if (!c) {
+    out(undefined, 1, 'gh: Server Error (HTTP 502)');
+  } else if (!writable()) {
     outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
   } else {
     c.body = JSON.parse(stdin).body;

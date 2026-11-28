@@ -1161,3 +1161,20 @@ test('fake-gh-comments: started while the state file is empty (another process m
   assert.equal(await exit, 0, stderr);
   assert.equal(stdout.trim(), 'me');
 });
+
+// Two gh processes of one PR posting at once (two worktrees, or a retried publish): each used to replace the file with its own snapshot, so both got id 1001 and one comment vanished.
+test('fake-gh-comments: two concurrent POSTs both land, with distinct ids', async () => {
+  const fake = createCommentsGh([]);
+  const post = (body) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(here, 'fixtures', 'fake-gh-comments.mjs'), 'api', '-X', 'POST', 'repos/x/y/issues/1/comments', '--input', '-'], { env: { ...process.env, ...fake.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stderr }));
+    child.stdin.end(JSON.stringify({ body }));
+  });
+  const results = await Promise.all([post('first'), post('second'), post('third')]);
+  for (const r of results) assert.equal(r.code, 0, r.stderr);
+  const { comments } = JSON.parse(readFileSync(fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  assert.deepEqual(comments.map((c) => c.body).sort(), ['first', 'second', 'third']);
+  assert.equal(new Set(comments.map((c) => c.id)).size, 3);
+});
