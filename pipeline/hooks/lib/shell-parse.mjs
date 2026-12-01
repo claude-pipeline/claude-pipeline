@@ -750,6 +750,8 @@ function screenOutputs(argv, childAt) {
 const RUNNER_DIR_OPTS = { cache: 'npm-cache', 'logs-dir': 'logs', prefix: 'prefix', 'store-dir': 'unknown', 'cache-dir': 'unknown', 'virtual-store-dir': 'unknown', 'global-dir': 'unknown', 'cache-folder': 'unknown', 'global-folder': 'unknown' };
 const RUNNER_DIR_ENV = { yarn_cache_folder: 'unknown', yarn_global_folder: 'unknown', bun_install_cache_dir: 'unknown' }; // (the other tools' own keys; npm and pnpm read every option as [p]npm_config_<name>)
 const RUNNER_OTHER_OPTS = new Set(['global', 'globalconfig', 'global-style', 'prefer-offline', 'prefer-online', 'prefer-dedupe', 'cache-min', 'cache-max', 'logs-max', 'loglevel', 'prefer-frozen-lockfile', 'prefer-workspace-packages', 'global-bin-dir']);
+const RUNNER_INSTALL_CMDS = new Set(['install', 'i', 'add', 'update', 'up', 'upgrade', 'remove', 'rm', 'fetch']); // (pnpm / yarn subcommands that fill the store / cache themselves)
+const NPM_CI_CMDS = new Set(['ci', 'clean-install', 'ic', 'install-clean', 'isntall-clean', 'cit', 'clean-install-test', 'install-ci-test']); // (npm's aliases of the clean install)
 const runnerDirLayout = (n, npmFamily) => (n === 'cache' && !npmFamily ? 'unknown' : RUNNER_DIR_OPTS[n]); // (`--cache` is npm's; pnpm / yarn / bun spell it --cache-dir / --cache-folder: not measured, unknown layout)
 const runnerDirLayouts = (opt, npmFamily) => {
   if (Object.hasOwn(RUNNER_DIR_OPTS, opt)) return [runnerDirLayout(opt, npmFamily)];
@@ -758,13 +760,20 @@ const runnerDirLayouts = (opt, npmFamily) => {
   for (const n of Object.keys(RUNNER_DIR_OPTS)) if (n.startsWith(opt)) out.add(runnerDirLayout(n, npmFamily));
   return [...out];
 };
-export function runnerDirOutputs(argv, env = {}) {
+export function runnerDirOutputs(argv, env = {}, inherited = {}) {
   const name = base(argv[0] ?? '');
   if (!PACKAGE_RUNNERS.has(name)) return [];
   const npmFamily = name === 'npx' || name === 'npm';
   const out = [];
+  const ci = name === 'npm' && argv.slice(1, argv.includes('--') ? argv.indexOf('--') : undefined).some((w) => NPM_CI_CMDS.has(w)); // (as the scan: every word up to `--`)
   // (npm resolves an empty path OPTION to the current directory, measured: `--logs-dir=` writes its log into the cwd, `--cache=` its `_logs`; an empty ENV value is skipped, see below)
-  const add = (dir, layout, via) => { if (typeof dir !== 'string') return; const d = dir === '' ? '.' : dir; if (!out.some((o) => o.dir === d && o.layout === layout)) out.push({ dir: d, layout, via }); };
+  const add = (dir, layout, via) => {
+    if (typeof dir !== 'string') return;
+    const d = dir === '' ? '.' : dir;
+    if (!out.some((o) => o.dir === d && o.layout === layout)) out.push({ dir: d, layout, via });
+    // (R1-B1: `npm ci` empties the `node_modules` under its prefix, following a link there: the prefix's own `node_modules` is judged too, as the prefix word is)
+    if (ci && layout === 'prefix') { const nd = `${d.replace(/\/+$/, '')}/node_modules`; if (!out.some((o) => o.dir === nd && o.layout === layout)) out.push({ dir: nd, layout, via: `${via}, \`npm ci\` empties its node_modules` }); }
+  };
   // all: the runner reads its options past positionals, up to `--`; else its words end at the first positional. Returns the index of that positional, or -1.
   const scan = (from, all) => {
     for (let i = from; i < argv.length; i++) {
@@ -798,15 +807,30 @@ export function runnerDirOutputs(argv, env = {}) {
     return -1;
   };
   if (name === 'npm') scan(1, true);
-  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); }
+  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); else if (s >= 0 && RUNNER_INSTALL_CMDS.has(argv[s])) scan(s + 1, true); } // (R1-B2: `pnpm install --store-dir D`, `yarn add --cache-folder D`: the options of the install itself, read past its packages up to `--`; another subcommand's words (`pnpm eslint --cache-dir x`) are the tool's)
   else scan(1, false);
-  for (const [k, v] of Object.entries(env ?? {})) {
+  // (R1-B3) what an earlier `export` / `declare -x` / bare assignment of the line left in the shell's environment (`inherited`: { NAME: [values] }, see lineAssignments): read like the command's own prefix assignments, unless this command sets
+  // the name itself (its own value, even an empty one, replaces it) or a wrapper in front removed it (`env -u`, `env -i`; an unsure removal keeps it)
+  const own = new Set(Object.keys(env ?? {}).map((k) => k.toLowerCase()));
+  const vars = Object.entries(env ?? {}).concat(Object.entries(inherited ?? {}).filter(([k]) => !own.has(k.toLowerCase())).flatMap(([k, vs]) => vs.map((v) => [k, v])));
+  for (const [k, v] of vars) {
     if (typeof v !== 'string' || v === '' || envUnset(env, k) === true) continue; // (npm skips an empty environment value; a key that was removed again is gone; an unsure removal (null) is kept)
     if (k === 'HOME') { if (npmFamily) add(`${v.replace(/\/+$/, '')}/.npm`, 'npm-cache', 'HOME'); continue; } // (measured: HOME=D writes D/.npm/_logs)
     const nk = String(k).toLowerCase().replace(/-/g, '_');
     const cfg = /^p?npm_config_(.+)$/.exec(nk)?.[1].replace(/_/g, '-');
     const layout = Object.hasOwn(RUNNER_DIR_ENV, nk) ? RUNNER_DIR_ENV[nk] : cfg !== undefined && Object.hasOwn(RUNNER_DIR_OPTS, cfg) ? runnerDirLayout(cfg, npmFamily) : undefined;
     if (layout !== undefined) add(v, layout, k);
+  }
+  return out;
+}
+// (R1-B3) the assignments the commands of the line BEFORE this one made to the shell's own variables: bare `X=v` and the words of `export` / `declare` / `typeset` / `local` / `readonly`, exported or not, as startupValues reads them (more readings, never fewer)
+function lineAssignments(cmds) {
+  const out = {};
+  const put = (k, v) => { (out[k] ??= []).push(v); };
+  for (const c of cmds) {
+    if (!c.argv.length) { for (const [k, v] of Object.entries(c.env)) put(k, v); continue; }
+    if (!VAR_DECLS.has(base(c.argv[0]))) continue;
+    for (const w of c.argv.slice(1)) { const m = ASSIGN_RE.exec(w); if (m) put(m[1], w.slice(m[0].length)); }
   }
   return out;
 }
@@ -4027,7 +4051,7 @@ class Parser {
       if (base(a[0]) === 'xargs' || base(a[0]) === 'parallel') fanRuns = true;
       if (runnerIn === null && !fan) runnerIn = bareRunner(a); // (not behind an xargs / parallel: the pipe is that program's stdin, not the runner's)
       // (#991) a package runner's own directories, read from its argv BEFORE the unwrap (a runner that does not unwrap, `npm view r --cache D`, is read too) with the environment in force here
-      if (PACKAGE_RUNNERS.has(base(a[0]))) for (const d of runnerDirOutputs(a, env)) {
+      if (PACKAGE_RUNNERS.has(base(a[0]))) for (const d of runnerDirOutputs(a, env, lineAssignments(this.ctx.out))) {
         const ent = { target: d.dir, wrapper: base(a[0]), chdir, dir: true, layout: d.layout, via: d.via };
         if (!wrapperOuts.some((o) => o.dir === true && o.target === ent.target && o.chdir === ent.chdir && o.layout === ent.layout)) wrapperOuts.push(ent);
       }

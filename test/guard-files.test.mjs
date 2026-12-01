@@ -2841,3 +2841,34 @@ test('#991 S1: a single-dash or three-dash EXACT directory option of npx / npm (
   r991([`cd ${R_H} && npx -cache . ls`, `cd ${R_H} && npx -logs-dir= ls`], 'deny');
   r991([`npx -cache=/tmp/c ls`, `npx -cache /tmp/c ls`, `npx -C=./tools ls`, `npx -prefix=./tools ls`, `npx -cach=${R_H} ls`, `npx -c true`, `npx -y -cache=/tmp/c ls`], 'allow');
 });
+
+// Failure caught (R1-B1): `npm --prefix ./app ci` empties `app/node_modules` and follows it when it is a link, so a link into a protected directory had the prefix word pass (npm "writes nothing into its prefix") while npm
+// deleted the protected files. Every other npm command still writes nothing there.
+test('#991 R1-B1: `npm ci` (and its aliases) judges the prefix\'s own node_modules: a link into a protected directory is refused; the same line with no link, and any other npm command, is allowed', () => {
+  const nm = { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? R_H : p) };
+  r991(['npm --prefix /tmp/p ci', 'npm ci --prefix /tmp/p', 'npm --prefix=/tmp/p clean-install', 'npm --prefix /tmp/p ic', 'npm -C /tmp/p ci', 'npm_config_prefix=/tmp/p npm ci', 'npm --prefix /tmp/p ci --ignore-scripts'], 'deny', nm);
+  r991(['npm --prefix /tmp/p ci', 'npm ci', 'npm --prefix ./app ci --ignore-scripts', 'npm ci --cache /tmp/c'], 'allow');
+  r991(['npm --prefix /tmp/p ls', 'npm --prefix /tmp/p view x', 'npm --prefix /tmp/p run build'], 'allow', nm);
+});
+
+// Failure caught (R1-B2): the options of `pnpm install` / `yarn add` after the subcommand (`--store-dir`, `--cache-folder`) were skipped, so a directory inside the config folder that is no protected name got none of the
+// directory-specific refusals the same option before the subcommand gets. Another subcommand's words (`pnpm eslint --cache-dir x`, `pnpm ls --store-dir x`) stay the tool's own.
+test('#991 R1-B2: a directory option after the pnpm / yarn install subcommand is read like one before it; another subcommand\'s words, and a safe directory, stay allowed', () => {
+  r991([`pnpm install --store-dir ${R_C}/other`, `pnpm i --store-dir=${R_C}/other`, `pnpm add x --store-dir ${R_C}/other`, `yarn install --cache-folder ${R_C}/other`, `yarn add x --cache-folder=${R_C}/other`,
+    `cd ${R_H} && pnpm install --store-dir s`, `pnpm --store-dir ${R_C}/other install`], 'deny');
+  r991(['pnpm install', 'pnpm install --frozen-lockfile', 'pnpm install --store-dir /tmp/s', 'yarn install --cache-folder /tmp/c', `pnpm ls --store-dir ${R_C}/other`, `pnpm eslint --cache-dir ${R_C}/other`, `pnpm install -- --store-dir ${R_C}/other`], 'allow');
+});
+
+// Failure caught (R1-B3): the environment a runner inherits was only its own prefix assignments and wrapper edits, so `export npm_config_cache=D; npx ls` (the same setting moved into the shell's environment) filled D/_logs
+// with the guard seeing nothing. An earlier export / declare -x / bare assignment is read like the command's own; the command's own value and `env -u` still take it away (`env -i` is refused outright by the CLAUDECODE rule, so no row).
+test('#991 R1-B3: a runner setting exported (or assigned) earlier on the line reaches the runner; own value, `env -u`, an unrelated variable and a safe value stay allowed', () => {
+  // (a protected word in an `export` is refused on main by its own rule, so the failing shapes are the ones whose LANDING is protected: a linked cache child, a relative word after a cd, another tool's directory in the config folder)
+  const lk = linkedChild('_logs');
+  r991(['export npm_config_cache=/tmp/c; npx ls', 'declare -x npm_config_cache=/tmp/c; npx ls', 'export NPM_CONFIG_CACHE=/tmp/c && npx ls', 'npm_config_cache=/tmp/c; npx ls', 'export npm_config_cache=/tmp/c; echo hi; command npx ls',
+    'export npm_config_cache=/tmp/c; env -u OTHER npx ls', 'export npm_config_cache=/tmp/c; npm_config_logs_dir=/tmp/l npx ls', 'export npm_config_cache=/tmp/c; npm exec ls'], 'deny', lk);
+  r991(['export HOME=/tmp/h; npx ls'], 'deny', { existsSync: (p) => p === '/tmp/h/.npm/_logs', realpath: (p) => (p === '/tmp/h/.npm/_logs' ? R_H : p) });
+  r991([`export YARN_CACHE_FOLDER=${R_C}/other; yarn install`, `export pnpm_config_store_dir=${R_C}/other; pnpm dlx ls`, `cd ${R_H} && export npm_config_logs_dir=c; npx ls`, `export npm_config_logs_dir=${R_C}/other; npx ls`], 'deny');
+  r991(['export FOO=1; npx ls', 'export npm_config_cache=/tmp/c; ls', 'export npm_config_cache=/tmp/c; env -u npm_config_cache npx ls', 'export npm_config_cache=/tmp/c; npm_config_cache=/tmp/d npx ls',
+    'export npm_config_cache=/tmp/c; npm_config_cache= npx ls', 'npx -c true'], 'allow', lk);
+  r991(['export npm_config_cache=/tmp/c; npx ls', 'export npm_config_cache=/tmp/c; npm_config_logs_dir=/tmp/l npx ls', 'export HOME=/tmp/h; npx ls', `export npm_config_prefix=./tools; npx ls`], 'allow');
+});
