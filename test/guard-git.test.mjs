@@ -2601,7 +2601,7 @@ test('#1059: a child git -c after a package runner\'s command word is git\'s opt
   }
   // the runner's own -c / --call: still shell text (before the command word), also next to an option that either reading may take as its value
   for (const l of ["npx -c 'git push origin main'", "npm exec -c 'git push origin main'", "npx --call 'git push origin main'", "npx --call='git push origin main'", "pnpm exec -c 'git push origin main'", "npx -p pkg -c 'git push origin main'",
-    "npx --logs-dir -c 'git push origin main'", "npx --store-dir -c 'git push origin main'", "npx --store-dir /tmp/s -c 'git push origin main'", "pnpm exec --shell-mode git push origin main"]) {
+    "npx tool -c 'git push origin main'", "pnpm exec tool --call='git push origin main'", "npx --logs-dir -c 'git push origin main'", "npx --store-dir -c 'git push origin main'", "npx --store-dir /tmp/s -c 'git push origin main'", "pnpm exec --shell-mode git push origin main"]) {
     assert.equal(evaluate(l).decision, 'deny', l);
   }
   for (const l of ["npx -c 'echo hi'", 'npx git -c k=v status', "npm exec -c 'node -v'", 'npx -y git -c user.email=a@b.c commit -m x', 'pnpm exec git -c k=v log -1', 'yarn exec git -c k=v status', 'bunx git -c k=v status', 'npm exec -- git -c k=v status',

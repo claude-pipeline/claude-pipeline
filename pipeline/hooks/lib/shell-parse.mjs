@@ -570,6 +570,9 @@ function unwrapPackageRunner(argv, fromIndex, shell = null) {
   if (!calls.length || starts.has(at)) reads.push(rest(argv, at));
   starts.delete(at);
   reads.push(...[...starts].sort((x, y) => y - x).map((st) => rest(argv, st)));
+  // (#1059) the first -c / --call anywhere was the runner's call before this fix, so it stays one more reading when the walk did not reach it as an option (an npx that reads its flags anywhere: `npx playwright test -c f.sh`): the command stays the main one
+  const anyCall = argv.findIndex((w, k) => k >= fromIndex && (w === '--call' || w === '-c' || w.startsWith('--call=')));
+  if (anyCall >= 0 && !calls.includes(anyCall)) reads.push(callText(anyCall));
   const live = reads.filter(Boolean);
   let main = live.shift() ?? null;
   if (main && live.length) Object.defineProperty(main, 'alts', { value: [...(main.alts ?? []), ...live.map((o) => o.argv)], enumerable: false, configurable: true });
