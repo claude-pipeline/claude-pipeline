@@ -1800,7 +1800,7 @@ test('#942: a TEXT file under a name the guard reads by name is refused (#904 ru
     const l = `PATH=/work/repo/bin:$PATH ${n} x`;
     const v = evaluate(l, withFiles({ [`bin/${n}`]: HARMLESS_TEXT }));
     assert.equal(v.decision, 'deny', l);
-    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`/work/repo/bin/${n}\` on a PATH this line sets`), l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`(?:[A-Za-z]:)?[\\\\/]work[\\\\/]repo[\\\\/]bin[\\\\/]${n}\` on a PATH this line sets`), l); // (Windows CI shows the file as D:\work\repo\bin\NAME)
     assert.equal(evaluate(l, withFiles({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
     assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
   }
