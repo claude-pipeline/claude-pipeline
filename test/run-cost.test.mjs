@@ -49,6 +49,12 @@ test('addCostEntry: an unknown role or phase is booked as other, and the input i
   assert.deepEqual(before, emptyCost());
 });
 
+// Failure caught: the Opus arbiter's cost books as "other" (the per-role breakdown hides what the Opus later rounds cost).
+test('addCostEntry: a booking with role arbiter-opus is kept as arbiter-opus, not other', () => {
+  const c = addCostEntry(emptyCost(), entry({ role: 'arbiter-opus', phase: 'review' }));
+  assert.ok(c.byRole['arbiter-opus'] && !c.byRole.other);
+});
+
 test('addCostEntry: a negative or non-numeric amount is refused', () => {
   assert.throws(() => addCostEntry(null, entry({ input: -1 })), /input tokens/);
   assert.throws(() => addCostEntry(null, entry({ usd: 'lots' })), /usd/);

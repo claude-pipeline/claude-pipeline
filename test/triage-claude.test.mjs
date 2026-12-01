@@ -487,3 +487,10 @@ test('F7: the follow-up issue of an owner deferral says a fix was ACCEPTED and d
   const ordinary = applyOwnerRuling(waiting('low-confidence', { bucket: 'SUGGESTION' }), DEFER);
   assert.doesNotMatch(issueBody(ordinary, 7), /ACCEPTED a fix/);
 });
+
+// Failure caught: a follow-up filed from an Opus pass's finding says "the Fable review" raised it (the owner reads the wrong reviewer).
+test('issueBody: a follow-up an Opus pass raised says "Opus review", an older Fable one "Fable review"', () => {
+  const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r' }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
+  assert.match(issueBody(item('opus'), 7), /Raised by the Opus review/);
+  assert.match(issueBody(item(), 7), /Raised by the Fable review/);
+});
