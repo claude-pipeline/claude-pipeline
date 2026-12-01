@@ -1073,6 +1073,7 @@ test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any othe
   for (const cmd of [
     'node -c pipeline/hooks/lib/owner-go.mjs',
     'nodejs --check pipeline/hooks/lib/db-refs.mjs',
+    'node --check pipeline/hooks/lib/owner-go.mjs && git grep NODE_OPTIONS', // (R2-B2: a later command cannot change the environment of a node process that has started)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'node --check --import ./x.mjs pipeline/hooks/lib/live-db-auto.mjs', // (--import runs a preload)
