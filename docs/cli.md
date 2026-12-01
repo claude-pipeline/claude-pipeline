@@ -233,7 +233,7 @@ pipeline codex-review --pr N --round R --base SHA --head SHA --plan [--repo DIR]
     grant is claimed AFTER Codex answered, under the final lock, as the last step before the state is saved, by exclusively creating a machine-global marker (one grant admits one run on
     this machine): a grant already used, or recorded for another head ("ask again"), is exit 2 round-cap; Codex exit 3, head-moved and a kill before the claim
     leave the grant open (a failure after the claim spends it: ask again). Success adds grantUsed:{grantId}; the round records admission and ownerGrant {grantId, k, quote, ownerTs}
-    base-only rounds and resolution-only rounds (below) never count toward the cap
+    base-only rounds, resolution-only rounds and catch-up rounds (below) never count toward the cap
   exit 2 {error:stale-history | unpublished-history | history-unreadable} for a COUNTED round, before Codex runs (read again under the final lock): the PR's triage comment is the
     published history. stale-history: this copy lacks a published round or owner grant (run `pipeline state show --pr N`); unpublished-history: this copy holds rounds the PR
     lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check
@@ -250,7 +250,7 @@ pipeline codex-review --pr N --round R --base SHA --head SHA --plan [--repo DIR]
   when that merge conflicted and the resolution only chose lines the two sides already had, Codex reviews just the resolution:
     {resolutionOnly:true, conflicted, conflictedCount}; the round is a real review but does not count toward the cap. Otherwise, when the history is the PR's own plus merges of the default branch and every conflict's resolution can be shown
     (git.mjs#conflictReviewBase), the round is a COUNTED conflict round (reviewKind conflict; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR's own changes since the last review plus
-    how each text conflict was resolved, with the default branch's own commits left out; where that evidence cannot be complete (attributes, a foreign or octopus merge, a rewrite, markers left in, more than 50 conflicts) the whole PR is reviewed as before
+    how each text conflict was resolved, with the default branch's own commits left out; it records catchUp:true, and is NOT counted, when the history holds merges of the default branch only (no own commit), no conflict record, no accepted item waits for its fix and the patch adds at most 20 lines (#716); where that evidence cannot be complete (attributes, a foreign or octopus merge, a rewrite, markers left in, more than 50 conflicts) the whole PR is reviewed as before
     (a counted round). Either way {resolutionIneligible:"<reason>"} says why the free resolution was not; every round output also carries reviewKind
     taken alone
   exit 3 {ok:false, unavailable:true, reason: quota|model|auth|unavailable|error|malformed|github} when Codex or GitHub could not deliver. A Codex failure also carries

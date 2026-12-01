@@ -54,9 +54,9 @@ export const unavailable = (reason, extra = {}) => new Fail(EXIT.UNAVAILABLE, { 
 
 // A COUNTED round builds on the PUBLISHED history: refuse before the reviewer runs (and again under the final lock) when this copy lacks a published round
 // or grant (stale-history), holds rounds the PR lacks (unpublished-history), or the triage comment cannot be read (history-unreadable). A PR with no triage
-// comment passes; a base-only or resolution-only round (it does not count) is not checked.
+// comment passes; a base-only, resolution-only or catch-up round (it does not count) is not checked.
 export const checkPublished = ({ gh, pr, state, flags }) => {
-  if (flags.baseOnly || flags.resolutionOnly) return;
+  if (flags.baseOnly || flags.resolutionOnly || flags.catchUp) return;
   try {
     assertPublishedHistory({ gh, pr, state });
   } catch (err) {
@@ -129,7 +129,7 @@ const ownerRecords = (c, k) => {
   if (c.ghRepo.host !== 'github.com') return [];
   return ownerGrantedRounds({ repo: c.ghRepo.slug, pr: c.pr, k, anyHead: true }).map((r) => ({ grantId: grantIdOf(r), head: r.head, quote: r.prompt }));
 };
-const reviewedAdmission = ({ baseOnly, resolutionOnly }) => (baseOnly || resolutionOnly ? 'uncounted' : 'normal');
+const reviewedAdmission = ({ baseOnly, resolutionOnly, catchUp }) => (baseOnly || resolutionOnly || catchUp ? 'uncounted' : 'normal');
 const admit = (c, st, flags) => (st
   ? roundAdmission(lowerCapTo(st, c.config.review.max_rounds), c.round, { ...flags, head: c.head, grants: (k) => ownerRecords(c, k) })
   : { admission: reviewedAdmission(flags), problem: null });
@@ -233,7 +233,7 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
         resolutionIneligible = found.ineligible;
         const proven = tryConflict ? tryConflict() : { unavailable: 'not tried' };
         if (proven.unavailable === undefined) {
-          conflict = { conflicted: proven.conflicted, conflictedCount: proven.conflictedCount, records: proven.records };
+          conflict = { conflicted: proven.conflicted, conflictedCount: proven.conflictedCount, records: proven.records, ownCommits: proven.ownCommits };
           review = { base: proven.base, kind: 'conflict' };
         }
       }
@@ -247,9 +247,16 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
   return { review, resolution, conflict, resolutionIneligible };
 }
 
+// #716: a 'conflict' round that only catches the PR up with its base branch is reviewed in full but does not count: the history since the last reviewed head is merges of the base branch only (no own
+// commit), no conflict is a non-text one (records), no accepted item still waits for its fix (a typed fix could ride along free) and the patch adds at most CATCH_UP_MAX_ADDED_LINES lines.
+export const CATCH_UP_MAX_ADDED_LINES = 20;
+const addedLines = (patch) => patch.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).length;
+const isCatchUp = ({ review, conflict, patch, waiting }) => review.kind === 'conflict' && conflict?.ownCommits === 0 && conflict.records.length === 0 && waiting.length === 0
+  && !/^GIT binary patch$/m.test(patch) && addedLines(patch) <= CATCH_UP_MAX_ADDED_LINES;
+
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
 // for these fields): { state, view, slug, ghRepo, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
-// resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
+// resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
 // hashAtHead, dir } plus the inputs it was given.
 export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const o = { cwd: root };
@@ -333,8 +340,9 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
         : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
     });
   }
-  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly });
-  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly } });
+  const catchUp = isCatchUp({ review, conflict, patch, waiting });
+  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp });
+  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
   ensureRoundDir(root, round);
   const note = largeBinaryNote(largeBinaries);
@@ -375,7 +383,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
 
   return {
     ...c, state, view, slug, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
-    baseOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
+    baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
 
@@ -543,7 +551,7 @@ export const baseOnlyFindings = () => ({
 export async function recordRound({ adm, findings, roundFields = {}, gate, afterSave, locked = false, routeLock = false }) {
   const { root, ctx, pr, round, base, head, config, dir } = adm;
   const o = { cwd: root };
-  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly };
+  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly, catchUp: adm.catchUp };
 
   const fileCache = new Map();
   const excerptFor = (file, line) => {
@@ -617,6 +625,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       ...(adm.wholePr ? { wholePr: true } : {}),
       ...(adm.escalated ? { escalated: true } : {}),
       ...(adm.resolutionOnly ? { resolutionOnly: true, ...adm.resolutionView } : {}),
+      ...(adm.catchUp ? { catchUp: true } : {}),
       ...(adm.conflict ? { conflicted: adm.conflict.conflicted, conflictedCount: adm.conflict.conflictedCount, records: adm.conflict.records } : {}),
       ...(reviewer === 'fable' && !adm.baseOnly ? { fableRequired: true, fableReasons: reasons, sensitivePaths: adm.lane.sensitivePaths.slice(0, 50) } : {}),
     });

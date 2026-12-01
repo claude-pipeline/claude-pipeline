@@ -265,6 +265,8 @@ export function newerFormatInComment(body) {
 // droppedTheirsTotal counted over ALL blocks (the stored list may be cut); ensureReviewBase needs conflicted to rebuild the base elsewhere.
 // fableRefresh: the round only re-runs the Fable pass on a head whose Fable proof is below MIN_FABLE (commands/state.mjs fable-refresh): no Codex, no items of its own
 // until Fable raises findings, and it never counts toward the round cap. Its Fable pass reviews the whole PR (arbiter.mjs#writeFableDiff).
+// catchUp (#716): a fully reviewed 'conflict' round that only caught the PR up with the base branch (no own commit since the last reviewed head); like resolutionOnly it never counts toward the cap.
+// Like fableRefresh, no version bump: an older installation ignores the key and counts the round, which is the stricter reading.
 // fableRequired: the round's second reviewer is the Fable pass (triage.mjs#fablePendingRounds), with fableReasons and the
 // sensitivePaths it was told to attack. forkPoint: the PR's merge base at this round (the whole-PR range starts there).
 // codexModel: the model Codex was run with. promptSha256: sha256 (hex) of the exact prompt bytes sent to Codex (the round's prompt.md).
@@ -287,12 +289,12 @@ export function newerFormatInComment(body) {
 // trustedConfigSha: the commit whose committed .claude/pipeline.yml is the TRUSTED config of this round (the default branch's fork point, risk.mjs#trustedBase), which
 // review.threat_models are read from; null = pinned as unavailable (no model applies). Absent only on a round written before it existed (arbiter needed then pins it once).
 export function addRound(state, {
-  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh,
+  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh, catchUp,
   firstReviewer, substitute, wholePr, patchSha256, risk, governor, budget, effort, trustedConfigSha, resolutionIneligible, escalated,
 }) {
   if (!Array.isArray(items)) throw new Error(`round ${n}: items must be an array`);
   if (state.rounds.some((r) => r.n === n)) throw new Error(`round ${n} already exists in the review state`);
-  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true;
+  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true && catchUp !== true;
   const how = ownerGrant === undefined ? admission : 'owner';
   // maxRisk: what the state knew (legacy states: maxRiskOf, fail toward high) raised by this round; a brand-new state with no risk anywhere records none.
   const seen = state.rounds.length > 0 || isRisk(state.maxRisk) || isRisk(state.risk) ? maxRiskOf(state) : undefined;
@@ -317,6 +319,7 @@ export function addRound(state, {
       ...(escalated === true ? { escalated: true } : {}),
       ...(baseOnly === true ? { baseOnly: true } : {}),
       ...(fableRefresh === true ? { fableRefresh: true } : {}),
+      ...(catchUp === true ? { catchUp: true } : {}),
       ...(Array.isArray(confirmFixed) && confirmFixed.length > 0 ? { confirmFixed: [...confirmFixed] } : {}),
       ...(counted && how !== undefined ? { admission: how } : {}),
       ...(counted && ownerGrant !== undefined ? { ownerGrant: structuredClone(ownerGrant) } : {}),

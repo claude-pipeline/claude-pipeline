@@ -19,6 +19,7 @@ The old, still valid way to run a round one command at a time (what `P round cod
    `baseOnly: true` (only main merged in): Codex did not run, no items, not counted; it carries the last reviewed result forward.
    `resolutionOnly: true` (a main conflict resolved by choosing lines): a real review of just the resolution, triaged as usual
    (an ACCEPT still needs its fix round) but not counted; `resolutionIneligible: "<reason>"` ⇒ a counted round: `reviewBaseKind: conflict` when the PR's own changes since the last review plus the conflict resolutions can be shown (typed lines or own commits after a conflicting main merge; the diff leaves main's commits out, and the prompt carries the conflict records), else the whole PR. Read the records: a file main deleted or moved that the head keeps is judged there, not in the patch.
+   `catchUp: true` (#716): a `conflict` round with NO own commit since the last reviewed head (only merges of main), no non-text conflict record, no ACCEPT still waiting for its fix and at most 20 added lines is reviewed in full but NOT counted (an owner rule; no config option).
 
 ## Conflict with the base (merge commit alone, a pre-push hook that refuses it)
 

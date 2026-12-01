@@ -296,7 +296,9 @@ test('codex-review: a resolution that types new text into a block stays a counte
   assertExit(w.codex(1, findingsOf()), 0);
   const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
   mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': typed } });
-  const capped = w.codex(2, findingsOf(), { from: w.head, to: w.repo.git(['rev-parse', 'HEAD']).trim() });
+  // #716: typed text alone (no own commit since the merge) is an uncounted catch-up round; with the PR's own commit after it the round is PR work again
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  const capped = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('own change after the merge') });
   assertExit(capped, 2, capped.stdout);
   assert.equal(capped.json.error, 'round-cap', 'typed text is PR work: counted, so capped');
 });
