@@ -73,15 +73,16 @@ function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firs
   const warnings = [];
   if (!out.resumed) {
     if (fresh.status === 'ok' && fresh.record.resumed) out = { ...out, resumed: fresh.record.resumed };
-    else if (posted.pending) { // an earlier attempt of this call owed or posted the event: the stamp outlives a stale writer's ordinary record until a write succeeds
+    else if (posted.pending) { // an earlier attempt of this call held the stamp (owed or posted its event, or took it from its fresh read): it outlives a stale writer's ordinary record until a write succeeds
       out = { ...out, resumed: posted.pending };
-      warnings.push(RESUMED_UNREADABLE);
+      if (fresh.status === 'invalid' || firstRead?.status === 'invalid') warnings.push(RESUMED_UNREADABLE); // a carried stamp is silent: only an invalid read is "unreadable"
     } else if (firstRead?.status === 'ok' && firstRead.record.resumed) out = { ...out, resumed: firstRead.record.resumed }; // the caller's own read held the mark; a stale writer has since restored a record without it
     else if (fresh.status === 'invalid' || firstRead?.status === 'invalid') {
       out = { ...out, resumed: stampResumed({ host, now, head: out.head }) };
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     }
   }
+  if (out.resumed) posted.pending = out.resumed; // `out` is final: whatever mark it carries (fresh read, caller's build, stamp) rides every later attempt, whether or not this call posts the event
   const postEventFor = (record) => {
     if (record.resumed && !skipResumedEvent && !posted.event && !(fresh.status === 'ok' && fresh.record.resumed)) {
       posted.pending = record.resumed; // remembered BEFORE the post (which may be rate limited and retried) and kept until the write succeeds
@@ -103,12 +104,13 @@ function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firs
       recordIsCause = probe?.code === 'record-unwritable';
     }
     if (!recordIsCause) throw err;
-    // `out` includes the caller's own patch: a stored record that is writable by itself (it still takes an empty checkpoint, i.e. a heartbeat write) and only tips over with
-    // that patch (a large --detail, --request-file, tasks) is healthy, so it stays and the error goes up. Only a stored record that fails on its own is replaced.
+    // `out` includes the caller's own patch (and every write also adds a heartbeat and a history entry): a stored record whose own body, as stored, still fits is healthy and
+    // only tips over with that growth (a large --detail, --request-file, tasks), so it stays and the error goes up: a loud failure, not the loss of its tasks, cost and history.
+    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced.
     if (fresh.status === 'ok') {
       let storedIsCause = true; // a record that cannot even be cloned or serialised counts as the cause
       try {
-        summaryBody(fresh, { record: applyCheckpoint(fresh.record, {}, { host, now }), sections: '' });
+        summaryBody(fresh, { record: fresh.record, sections: '' });
         storedIsCause = false;
       } catch { /* the stored record cannot take a write of its own */ }
       if (!storedIsCause) throw err;

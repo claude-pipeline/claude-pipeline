@@ -424,6 +424,28 @@ test('writeRunRecord: a writable stored record that only tips over the limit wit
   assert.deepEqual(eventsOf(gh), []);
 });
 
+// Failure caught (R3-B3): the probe measured the stored record WITH an empty checkpoint (heartbeat + history entry), so a valid record whose bare body fits but that crosses the limit
+// only through that growth was replaced (tasks, cost, history gone) and the run-resumed event posted; data loss is worse than the loud failure.
+test('writeRunRecord: a stored record whose bare body fits but whose empty checkpoint does not stays untouched (error goes up, no replacement, no event)', () => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15));
+  const big = randomBytes(3000).toString('base64'); // one fixed string, so a length maps to one rendered size
+  const withLast = (n) => ({ ...plain(), ...junk, junk99: big.slice(0, n) });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
+  const tooBig = (record) => { try { rendered(record); return false; } catch (err) { if (err.code === 'record-unwritable') return true; throw err; } };
+  const grown = (record) => applyCheckpoint(record, {}, { host: 'pc-1', now: NOW });
+  let n = 0;
+  while (!tooBig(grown(withLast(n)))) n += 1; // the first length at which the empty checkpoint tips the record over
+  const stored = withLast(n);
+  assert.ok(!tooBig(stored), 'the stored record fits bare');
+  assert.ok(tooBig(grown(stored)), 'but not with the heartbeat and history entry');
+  const gh = memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
 // Failure caught (R1-B6): a stored `resumed: false` beat the fresh stamp in the fallback (nullish coalescing), so the replacement was written unmarked and eventless.
 test('recorder: a too-big record that stores resumed:false is still replaced marked resumed, with the event', () => {
   const gh = memoryGh([{ id: 7, body: hostileBody({ resumed: false }), user: { login: 'me' } }]);
@@ -528,4 +550,19 @@ test('writeRunRecord: after the run-resumed event is posted, a rate-limited summ
   assert.ok(posted.record.resumed, 'the record returned is marked resumed');
   assert.deepEqual(readSummaryComment(gh, PR).record.resumed, eventsOf(gh)[0].data);
   assert.equal(eventsOf(gh).length, 1, 'the event was not posted a second time');
+});
+
+// Failure caught (R3-B2 / R3-F1): attempt 1 got its resumed mark from the fresh read itself (another session marked the run after the caller's first look), so no event was
+// posted and nothing was remembered; the PATCH was rate limited, a stale writer restored an ordinary record, and the retry wrote it unmarked. The carried stamp is also not
+// an unreadable record: the retry must not report "could not be read".
+test('writeRunRecord: a resumed mark seen only on the first attempt\'s fresh read survives a rate-limited retry on a restored ordinary record, silently', () => {
+  const gh = memoryGh();
+  seed(gh, resumedRecord()); // another session marked the run (a legacy mark: no event yet)
+  const waits = rateLimitedOnce(gh, () => seed(gh, plain())); // the stale writer restores an ordinary record during the wait
+  const posted = writeRunRecord(gh, PR, { record: buildOn, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(waits.length, 1);
+  assert.deepEqual(posted.record.resumed, RESUMED, 'the record written is still marked resumed');
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, RESUMED);
+  assert.equal(eventsOf(gh).length, 1, 'the event is posted once, on the attempt whose fresh read lacked the mark');
+  assert.deepEqual(posted.warnings, [], 'a carried stamp is not an unreadable record');
 });

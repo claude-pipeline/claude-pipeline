@@ -280,6 +280,29 @@ test('checkpoint: a rate-limited write whose retry finds the record checkpointed
   assert.equal(recordWrites(s.fake).length, 1, 'only the rate-limited PATCH was sent: the obsolete head was never written');
 });
 
+// Failure caught (R3-B1): the record named this command's head A, so no live look was made; the PATCH was rate limited, B was pushed during the wait without the comment changing,
+// and the retried attempt (same record, still head A) wrote A and reported success.
+test('checkpoint: a retried attempt looks at the live PR head even when the record names this command\'s head, and refuses a head pushed during the wait', () => {
+  const s = scenario();
+  const OTHER = 'b'.repeat(40);
+  const same = existingSummary({ record: baseRecord({ step: 'review', head: s.head }) });
+  s.fake.setScript(ghEntries({
+    prHead: s.head,
+    extra: [
+      { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[same], [same], [same]] },
+      { match: '-X PATCH repos/acme/widgets/issues/comments/77', sequence: [
+        { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' },
+        { stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } },
+      ] },
+      liveHeads([s.head, OTHER]), // the command's own head check, then the look made by the retried attempt
+    ],
+  }));
+  const r = checkpoint(s, ['--step', 'verify']);
+  assertExit(r, 2);
+  assert.match(r.json.message, new RegExp(`PR head moved to ${OTHER}`));
+  assert.equal(recordWrites(s.fake).length, 1, 'only the rate-limited PATCH was sent');
+});
+
 // Failure caught (R2-B2): another session pushed B and checkpointed B between this command's head check (A) and its first read of the comment, so BOTH reads show B and
 // the record head comparison passed: the patch prepared for A was laid over B's record.
 test('checkpoint: a record already checkpointed at a newer head before the first read is not overwritten (the live PR head decides)', () => {
