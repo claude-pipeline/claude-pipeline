@@ -51,6 +51,8 @@ const PROTECTED_REL = [
   '.claude/agents/judge.md',
   '.claude/agents/arbiter.md',
   '.claude/agents/arbiter-fix.md',
+  '.claude/agents/arbiter-opus.md',
+  '.claude/agents/arbiter-opus-fix.md',
   '.claude/agents/substitute-opus.md',
   '.claude/agents/substitute-fable.md',
   '.claude/pipeline',
@@ -1363,7 +1365,7 @@ function ancestorRegexes(ctx) {
 const SEP = "(?=[ \\t]*[/'\"`,+])[/'\"`,+ \\t]+"; // between pieces of a code-built path: '.claude', 'skills', 'ship'
 function suffixBody(sep, bareCodex = '') {
   const end = '(?![\\w.\\-])';
-  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|substitute-opus|substitute-fable)\\.md${end}))`;
+  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|arbiter-opus|arbiter-opus-fix|substitute-opus|substitute-fable)\\.md${end}))`;
 }
 // ...preceded by something only known at run time: a variable, a command substitution, a template `${...}`, a call
 // result `)`, a `+` or `,` joining pieces, `~user`, `.join(` / `.joinpath(`.

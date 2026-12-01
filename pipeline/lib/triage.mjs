@@ -282,6 +282,44 @@ export const staleFableReason = (stale, pr, threshold = MIN_FABLE) => `the Fable
 // not count for arbiter.mjs#writeFableDiff's "the first pass reviews the whole PR" rule, so the first fresh-model pass after old ones reads everything.
 export const provenNotStale = (r, gate = DEFAULT_GATE) => isProvenFableRound(r) && fableModelsOf(r, gate).stale.length === 0;
 
+// ---- who reviewed a Fable-lane round: Fable, or Opus on an ordinary later round (review.later_rounds_reviewer) ----------------------------------------------------
+// The model ids a proven round records. A Fable-model round: ANY claude-fable-* id, whatever its version (history, not currency: staleFableRounds keeps currency).
+const modelIdsOf = (r) => Object.keys(r?.modelProof?.models && typeof r.modelProof.models === 'object' ? r.modelProof.models : {});
+const FABLE_ID = /^claude-fable(-|$)/;
+const OPUS_ID = /^claude-opus(-|$)/;
+export const hasFableModel = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => FABLE_ID.test(id));
+export const isOpusRound = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => OPUS_ID.test(id));
+// An anchor round: a Fable-model round that read the WHOLE PR (stored arbiter.scope 'whole-pr': the first pass, a refresh, a stale replacement). An Opus round needs an earlier one.
+export const isAnchorRound = (r) => hasFableModel(r) && r.arbiter?.scope === 'whole-pr';
+// A round whose first review was an Opus substitute (the Codex stand-in), or one of whose items a substitute-opus second-reviewed: Opus must not also be the arbiter there.
+export const reviewedByOpusSubstitute = (r) => (isSubstituteRound(r) && r.substitute?.agent !== 'substitute-fable')
+  || (Array.isArray(r?.items) && r.items.some((i) => i?.secondReview?.by === 'substitute-opus'));
+
+// Why a recorded Fable-lane review does not stand as to WHO reviewed it, re-judged from the state at every gate (reviewEligibilityProblems): [string], one per problem.
+// Every proven Fable review round holds model ids of ONE family (fable or opus); an Opus round stored reviewer 'opus' and scope 'round', has an EARLIER anchor round and no Opus
+// substitute first review; Opus evidence on a round that needed no Fable is a problem; an Opus round anywhere needs an anchor round in the PR. Legacy rounds carry Fable ids only and pass.
+export function reviewerProofProblems(state) {
+  const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
+  const out = [];
+  for (const r of rounds) {
+    const ids = modelIdsOf(r);
+    if ((r?.arbiter?.reviewer === 'opus' || ids.some((id) => OPUS_ID.test(id))) && r.fableRequired !== true) out.push(`round ${r.n}: Opus review evidence on a round that did not need the Fable pass`);
+    if (!isProvenFableRound(r)) continue;
+    const fable = ids.filter((id) => FABLE_ID.test(id));
+    const opus = ids.filter((id) => OPUS_ID.test(id));
+    if (ids.length === 0 || fable.length + opus.length !== ids.length || (fable.length > 0 && opus.length > 0)) {
+      out.push(`round ${r.n}: the proven Fable review records ${ids.length === 0 ? 'no model' : `models of mixed or other families (${ids.join(', ')})`}`);
+    }
+    if (opus.length === 0) continue;
+    if (r.arbiter?.reviewer !== 'opus') out.push(`round ${r.n}: an Opus proof, but the round does not store reviewer opus`);
+    if (r.arbiter?.scope !== 'round') out.push(`round ${r.n}: an Opus proof of a pass that is not round-scoped`);
+    if (!rounds.some((a) => a.n < r.n && isAnchorRound(a))) out.push(`round ${r.n}: an Opus review before any Fable whole-PR review`);
+    if (reviewedByOpusSubstitute(r)) out.push(`round ${r.n}: an Opus review of a round whose first review was an Opus substitute`);
+  }
+  if (rounds.some(isOpusRound) && !rounds.some(isAnchorRound)) out.push('an Opus review round, but no Fable whole-PR review round in this PR');
+  return out;
+}
+
 // The proven Fable rounds that count as current ONLY because of an owner allowance (an id the parser cannot read) or a hold below MIN_FABLE (an id older
 // than MIN_FABLE that the lowered threshold admits): [{ round, via: 'allow' | 'hold', id }] in round order. A round that is stale is not listed (the refusal
 // names it). Pure: `gate` = { threshold, allow } as for staleFableRounds.
@@ -1311,7 +1349,8 @@ export function rulingsBlock(state) {
 // What keeps a review from completing even though its items read as resolved (local, no marker, no GitHub). One line per problem, naming the ids:
 // - a FOLLOW-UP that Claude ruled (or a cached copy of one) with no follow-up issue filed yet (E9: the issue is what makes the dismissal real);
 // - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7) that no LATER round's prompt
-//   asked Codex to confirm (round.confirmFixed).
+//   asked Codex to confirm (round.confirmFixed);
+// - a Fable-lane review that does not stand as to who reviewed it (reviewerProofProblems: one model family per proof, an Opus round needs its anchor).
 export function reviewEligibilityProblems(state) {
   const problems = [];
   const rounds = state?.rounds ?? [];
@@ -1333,6 +1372,7 @@ export function reviewEligibilityProblems(state) {
     .filter((i) => i.implementedVia === 'other-files' && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
     .map((i) => i.id));
   if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
+  problems.push(...reviewerProofProblems(state));
   return problems;
 }
 

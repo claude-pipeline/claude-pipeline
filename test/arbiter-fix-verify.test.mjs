@@ -36,7 +36,9 @@ const GH = [
 ];
 
 // Every Fable round here comes from src/a.js being a path the config sends to Fable each round; src/b.js is the "fix" file.
-const YML = (extra = '') => `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n${extra}`;
+// The existing tests below pin the Fable arbiter on every round (later_rounds_reviewer: fable); the Opus later-rounds tests set `opus` (the default) through YML_OPUS.
+const YML = (extra = '') => `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n  later_rounds_reviewer: fable\n${extra}`;
+const YML_OPUS = (extra = '') => `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n${extra}`;
 
 function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
   const repo = createTmpRepo({ highEffort: true });
