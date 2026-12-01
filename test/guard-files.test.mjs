@@ -2690,7 +2690,7 @@ test('#991: everyday runner lines stay allowed (a project directory, /tmp, a dir
   // R1-S1: the option after the command is the tool's own, not a runner directory (judged on the parsed runner words: the verdict of such a line never reaches the runner parser's boundary)
   const dirsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir).map((o) => o.target));
   assert.deepEqual(dirsOf(`npx tool --prefix ${W_P}`), [], 'npx tool --prefix DIR: no runner directory');
-  assert.deepEqual(dirsOf(`npm exec tool --cache ${W_P}`), [], 'npm exec tool --cache DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npm exec -- tool --cache ${W_P}`), [], 'npm exec -- tool --cache DIR: no runner directory');
   assert.deepEqual(dirsOf(`npx --prefix ${W_P} tool`), [W_P], 'npx --prefix DIR tool: one runner directory');
 });
 
