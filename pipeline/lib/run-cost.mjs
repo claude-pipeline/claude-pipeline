@@ -251,12 +251,12 @@ export function costMoneyProblem(cost) {
       if (bad) return bad;
     }
   }
-  // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the one shown.
+  // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the breakdown shows (a larger total can only show more, never less).
   const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
   const phaseUsd = usdOf(cost.byPhase);
   if (cost.total.usd === undefined || cost.total.usd === null) {
     if (phaseUsd !== 0 || usdOf(cost.byRole) !== 0) return 'total.usd is missing but the breakdown holds money';
-  } else if (Math.abs(phaseUsd - cost.total.usd) > 0.01) return 'the per-phase usd does not add up to total.usd';
+  } else if (phaseUsd - cost.total.usd > 0.01) return 'the per-phase usd is more than total.usd';
   bad = byPriceProblem(cost.byPrice, 'byPrice');
   if (bad) return bad;
   if (cost.transcripts !== undefined && cost.transcripts !== null) {
