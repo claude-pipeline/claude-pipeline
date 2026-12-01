@@ -14,7 +14,7 @@ import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { CATEGORIES, categoryNotes, conflictBaseNote, conflictSection, fingerprint, largeBinaryNote, normalizeFindingCategories, resolutionBaseNote, resolutionSection } from '../lib/codex.mjs';
 import { renderConflictSides } from '../lib/conflict-sides.mjs';
-import { GitError, ReviewBaseUnavailable, diffFiles, ensureReviewBase, headSha, reviewPatch, revParse, showFile } from '../lib/git.mjs';
+import { GitError, ReviewBaseUnavailable, diffFiles, ensureReviewBase, headSha, isAncestor, reviewPatch, revParse, showFile } from '../lib/git.mjs';
 import { baseConfigAt, loadConfig } from '../lib/config.mjs';
 import { collectHardStops } from '../lib/hardstops.mjs';
 import { BRIEFS, BRIEF_FIX_VERIFY, BRIEF_FULL, OPUS_PREFIX, acceptedEfforts, countedOrdinal, expectationOf, fixRoundCandidate, fixRoundScope, opusRoundProblem, postMaxSettings } from '../lib/fix-verify.mjs';
@@ -521,7 +521,10 @@ function fableCoverage(state, round, configs, root) {
     if (r.n >= round.n || !hasFableModel(r)) continue;
     const a = r.arbiter;
     const treeBased = a?.scope === 'round' && ['synthetic', 'resolution', 'conflict'].includes(r.reviewBaseKind);
-    const paths = treeBased ? (Array.isArray(a.inventory) ? a.inventory : null) : (a?.range ? sensitiveInventory(root, a.range, configs) : null);
+    // A commit range counts only when it is the one the round's own heads and scope imply (what writeFableDiff gave the pass): a stored range moved to another head or base reviewed nothing there.
+    const ownFrom = a?.scope === 'whole-pr' ? (r.forkPoint ?? state.rounds[0]?.reviewBase) : (r.reviewBase ?? r.fromHead);
+    const ownRange = a?.range?.to === r.toHead && a.range.from === ownFrom;
+    const paths = treeBased ? (Array.isArray(a.inventory) ? a.inventory : null) : (ownRange ? sensitiveInventory(root, a.range, configs) : null);
     for (const file of paths ?? []) covered.add(file);
   }
   return covered;
@@ -536,6 +539,9 @@ function opusProblem(state, round, root, env, { scope, range, forcedFable, confi
   }
   if (!readFloor({ env }).ok) return { code: 'opus-not-eligible', reason: 'the Fable floor registry is unreadable' };
   if (inventory === null) return { code: 'opus-not-eligible', reason: "git cannot list the round's files" };
+  // The reviewer reads the direct fromHead..toHead patch, the inventory lists the merge-base diff: they are one diff only when fromHead is an ancestor of toHead (not after a history rewrite).
+  if (!isAncestor(round.fromHead, round.toHead, { cwd: root })) return { code: 'opus-not-eligible', reason: "the previous round's head is not an ancestor of this round's head (a rebuilt branch)" };
+  if (inventory.length === 0) return null; // nothing sensitive in the range: what Fable read earlier cannot change the decision, so skip the historical diffs
   const covered = fableCoverage(state, round, configs.list, root);
   const missing = inventory.filter((file) => !covered.has(file));
   return missing.length === 0 ? null : { code: 'opus-not-eligible', reason: `sensitive file(s) no Fable round read: ${missing.slice(0, 5).map(oneLine).join(', ')}${missing.length > 5 ? ` (+${missing.length - 5} more)` : ''}` };

@@ -860,6 +860,41 @@ test('Opus later round: a sensitive file outside what Fable read sends the round
   assert.equal(c.json.reviewer, 'opus');
 });
 
+// Failure caught: a restored earlier round whose stored range was moved to cover a LATER round's files (to) or a wider start (from) is credited with the Fable pass nobody ran,
+// so a sensitive file Fable never read goes to Opus. A range counts only when it is the one its own round's heads and scope imply.
+test('R1-B2: an earlier Fable round whose stored range no longer ends at its own toHead / starts at its own base contributes no coverage', (t) => {
+  const w = fixWorld(t, { yml: SENS('src/a.js, src/b.js') });
+  const honest = w.needed(2);
+  assertExit(honest, 0, honest.stdout + honest.stderr);
+  assert.equal(honest.json.reviewer, 'fable', 'src/b.js is sensitive and no Fable round read it');
+  w.edit((s) => { s.rounds[0].arbiter.range.to = s.rounds[1].toHead; });
+  const moved = w.needed(2);
+  assertExit(moved, 0, moved.stdout + moved.stderr);
+  assert.equal(moved.json.reviewer, 'fable', 'a range ending at round 2\'s head is not what round 1 reviewed');
+  assert.match(moved.json.reviewerReason, /sensitive file/);
+  w.edit((s) => { s.rounds[0].arbiter.range = { from: s.rounds[0].toHead, to: s.rounds[1].toHead }; });
+  const wider = w.needed(2);
+  assertExit(wider, 0, wider.stdout + wider.stderr);
+  assert.equal(wider.json.reviewer, 'fable');
+});
+
+// Failure caught: after a history rewrite the reviewer reads the direct previous-head..new-head patch while the sensitive-path check lists the merge-base diff, so a file only the direct patch shows
+// (a deletion the rewrite brought) goes unchecked and the round can reach Opus. A previous head that is not an ancestor of the round's head is Fable.
+test('R1-B3: a round whose previous head is not an ancestor of its head (a rebuilt branch) goes to Fable', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const ok = w.needed(2);
+  assertExit(ok, 0, ok.stdout + ok.stderr);
+  assert.equal(ok.json.reviewer, 'opus');
+  w.repo.git(['checkout', '-q', '-b', 'rebuilt', w.base]);
+  w.repo.write('src/b.js', bFile(true));
+  const rebuilt = w.repo.commit('rebuilt fix');
+  w.edit((s) => { s.rounds[1].toHead = rebuilt; });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'fable');
+  assert.match(r.json.reviewerReason, /ancestor/);
+});
+
 // Failure caught: the off switch is ignored, or read only once (set between needed and apply).
 test('Opus later round: later_rounds_reviewer: fable set after needed refuses the Opus proof (off-switch-changed); set before, needed picks Fable', (t) => {
   const w = fixWorld(t, { yml: YML_OPUS() });
