@@ -411,3 +411,4 @@ full record.
 - 2026-12-01 · #1038 · Stray summary entry can't bind a merge; hint above protected folders; Opus stand-in at medium (#947 #943 #1019) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 662 runs (276 high)
 - 2026-12-01 · #1030 · A hand-fixed main-merge conflict with no PR changes is reviewed but no longer counted against the round limit (#716) · risk high · rounds 5 · arbiter 5 (fix-verify 1) · awaiting-owner-merge · Codex 7d: 678 runs (279 high)
 - 2026-12-01 · #1026 · Guard: a cd / switch in a loop body proven by &#124;&#124; continue or &#124;&#124; break is known for the rest of that body (#694 part) · risk high · rounds 6 · arbiter 6 · awaiting-owner-merge · Codex 7d: 678 runs (279 high)
+- 2026-12-01 · #1058 · Pin the implementer to high effort · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 690 runs (286 high)
