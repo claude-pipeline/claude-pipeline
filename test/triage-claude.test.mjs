@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { issueBody } from '../pipeline/commands/followups.mjs';
+import { summarySections } from '../pipeline/lib/render.mjs';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -490,7 +491,18 @@ test('F7: the follow-up issue of an owner deferral says a fix was ACCEPTED and d
 
 // Failure caught: a follow-up filed from an Opus pass's finding says "the Fable review" raised it (the owner reads the wrong reviewer).
 test('issueBody: a follow-up an Opus pass raised says "Opus review", an older Fable one "Fable review"', () => {
-  const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r' }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
+  const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
   assert.match(issueBody(item('opus'), 7), /Raised by the Opus review/);
   assert.match(issueBody(item(), 7), /Raised by the Fable review/);
+});
+
+// Failure caught: an Opus finding the owner deferred (the owner ruling replaces `final`, which is where the label was read) is published as raised by the Fable review.
+test('issueBody and the summary: an Opus finding keeps its label after an owner or Claude ruling replaced its final, and a cached Opus final does not make a Fable finding Opus', () => {
+  const raised = (reviewer, final) => ({ id: 'R2-F1', source: 'fable', bucket: 'SUGGESTION', category: 'maintainability', title: 't', file: 'src/a.js', line: 3, detail: 'd', arbiter: { ruling: 'ACCEPT', confidence: 'high', reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final });
+  const ownerRuled = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'later', overruled: { decision: 'ACCEPT', by: 'arbiter', reviewer: 'opus' } };
+  assert.match(issueBody(raised('opus', ownerRuled), 7), /Raised by the Opus review/);
+  const out = JSON.stringify(summarySections({ pr: 7, risk: 'high', maxRounds: 3, rounds: [{ n: 2, items: [raised('opus', ownerRuled)] }] }, { outcome: 'merged', modelProofs: [] }));
+  assert.match(out, /Opus finding/);
+  assert.doesNotMatch(out, /Fable finding/);
+  assert.match(issueBody(raised(undefined, { decision: 'FOLLOW-UP', by: 'cache', reviewer: 'opus', needsHuman: false, reason: 'x' }), 7), /Raised by the Fable review/);
 });

@@ -940,8 +940,9 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
     const findingItems = fresh.map((item, i) => (reused[i].final ? reused[i] : item));
     // Past review.max_rounds + 1 (the first round past the limit is exempt; later owner-granted rounds are not) a low-severity ACCEPT becomes a FOLLOW-UP when review.post_max_suggestions says 'follow-up' in all three configs (working tree, fork point, trusted default branch) and the severity test passes (#374 PR B; off by default; see applyPostMaxDefault in lib/triage.mjs).
     const settled = applyPostMaxDefault([...finalizeWithoutArbiter(ruled, { lightLane: state.lightLane, force: forceArbiter(env) }), ...findingItems], postMax);
-    // The finals an Opus pass made carry who made them, so a later Fable pass does not take them from the cache (and the gate can tell).
-    const items = opusPass ? settled.map((i) => (i.final?.by === 'arbiter' ? { ...i, final: { ...i.final, reviewer: 'opus' } } : i)) : settled;
+    // The finals an Opus pass made carry who made them, so a later Fable pass does not take them from the cache (and the gate can tell). The arbiter evidence of an item this pass ruled on or raised carries it too:
+    // who raised a finding does not change when the owner or Claude later replaces its final (the follow-up issue and the summary read it there).
+    const items = opusPass ? settled.map((i) => ({ ...i, ...(i.final?.by === 'arbiter' ? { final: { ...i.final, reviewer: 'opus' } } : {}), ...(i.arbiter ? { arbiter: { ...i.arbiter, reviewer: 'opus' } } : {}) })) : settled;
 
     const dir = ensureRoundDir(root, n);
     writeJson(path.join(dir, 'rulings.json'), {

@@ -173,7 +173,7 @@ function findingLabel(item) {
 }
 
 const codexView = (item) =>
-  `${item.source === 'fable' ? (item.final?.reviewer === 'opus' ? 'Opus finding' : 'Fable finding') : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
+  `${item.source === 'fable' ? (item.arbiter?.reviewer === 'opus' ? 'Opus finding' : 'Fable finding') : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
 const judgeView = (item) => (item.judge ? `Judge: ${line(item.judge.decision)} (${line(item.judge.reason)})` : 'Judge: not triaged');
 
 function fmtModels(p) {
@@ -190,7 +190,7 @@ function outliersSection(entries, modelProofs, state) {
   const arbitrated = entries.filter(({ item }) => item.arbiter);
   for (const { item } of unique(arbitrated)) {
     const a = item.arbiter;
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${item.final?.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
+    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${a.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
   }
   for (const { item } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
     const j = item.judge;

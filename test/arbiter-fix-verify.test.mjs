@@ -820,9 +820,11 @@ test('Opus later round: a later fix round is arbiter-opus-fix at medium, an Opus
   const wrong = w.apply(2, r.json, { effort: 'medium', agentType: 'arbiter-opus-fix' }); // a Fable model on an Opus round
   assertExit(wrong, 1, wrong.stdout);
   assert.notEqual(w.state().rounds[1].arbiter.proofOk, true, 'a Fable transcript must not prove an Opus round');
-  const ok = w.apply(2, r.json, OPUS);
+  const finding2 = { bucket: 'SUGGESTION', category: 'maintainability', title: 'vague name', file: 'src/b.js', line: 3, detail: 'w3 is a vague name', ruling: 'FOLLOW-UP', confidence: 'high', reasoning: 'src/b.js:3 is a vague name' };
+  const ok = w.apply(2, r.json, { ...OPUS, answer: { rulings: [], findings: [finding2] } });
   assertExit(ok, 0, ok.stdout);
   assert.equal(w.state().rounds[1].arbiter.reviewer, 'opus');
+  assert.equal(w.state().rounds[1].items.find((i) => i.source === 'fable').arbiter.reviewer, 'opus', 'the finding records who raised it, whoever rules on it later');
   assert.equal(w.state().version, 13);
   assert.equal(w.state().rounds[0].arbiter.reviewer, 'fable', 'round 1 stays Fable');
 });
@@ -1219,7 +1221,7 @@ test('Opus later round: an ordinary previous round right after a base-only round
 
 // Failure caught: the summary shows every arbiter finding / ruling / proof as "Fable" although an Opus pass made it (or Opus labels leak onto Fable's).
 test('summary: a mixed-history summary labels Opus findings, rulings and proofs "Opus" and Fable ones "Fable"', () => {
-  const arbiter = (reviewer) => ({ ruling: 'ACCEPT', confidence: 'high', reasoning: `by ${reviewer}` });
+  const arbiter = (reviewer) => ({ ruling: 'ACCEPT', confidence: 'high', reasoning: `by ${reviewer}`, ...(reviewer === 'opus' ? { reviewer } : {}) });
   const fableItem = (id, reviewer) => ({ id, source: 'fable', bucket: 'SUGGESTION', category: 'maintainability', title: `t ${id}`, file: 'a.js', line: 1, arbiter: arbiter(reviewer), final: { decision: 'ACCEPT', by: 'arbiter', reason: 'x', ...(reviewer === 'opus' ? { reviewer } : {}) } });
   const state = { pr: 7, risk: 'high', maxRounds: 3, rounds: [{ n: 1, items: [fableItem('R1-F1', 'fable')] }, { n: 2, items: [fableItem('R2-F1', 'opus')] }] };
   const out = summarySections(state, { outcome: 'merged', modelProofs: [{ round: 1, models: { 'claude-fable-5-2': 1 }, transcript: 't1' }, { round: 2, models: { 'claude-opus-5-5': 1 }, transcript: 't2' }] });
