@@ -840,6 +840,32 @@ test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is
   for (const l of [`sudo -D ${PROJ}/sub ./prog`, 'sudo --chdir=sub ./prog', 'sudo -Dsub ./prog', 'sudo -D sub ls', 'sudo -D sub ./prog x']) assert.equal(bash(l, PROJ, inProj({ 'sub/prog': HARMLESS_TEXT })).decision, 'allow', l);
 });
 
+// ---- #156: a script that does an absolute cd, sources an env file and runs `npm run dev` (predev: mkdir -p .next && xattr ...) is not refused for the sourced file ---------------------------------
+// The failure: the dev-server helper script was refused ("after a cd into a directory known only at run time, mkdir refers to a protected pipeline file") although the sourced env file only exports variables. Does not reproduce on this branch
+// (the sourced file with no cd keeps the known directory); these rows pin it, and pin the refusals that must stay: a sourced file that cd's into a run-time directory, and one that cannot be read.
+test('#156: a sourced env file with no cd keeps the known directory for the package script that follows; a run-time cd in it, or an unreadable file, keep the refusal', () => {
+  const WT = '/home/u/Claude/app/.worktrees/w1';
+  const ENV = '/home/u/Claude/app/.worktrees/w1.stack/env.sh';
+  const NEXT = 'mkdir -p .next && xattr -w com.apple.fileprovider.ignore#P 1 .next 2>/dev/null || true';
+  const run = (envText, predev, line = `bash ${WT}/.verify/shots/dev.sh`, readable = true) => {
+    const files = {
+      [`${WT}/.verify/shots/dev.sh`]: `#!/bin/bash\ncd ${WT} || exit 1\n. ${ENV}\nexec npm run dev\n`,
+      [`${WT}/package.json`]: JSON.stringify({ name: 'x', scripts: { predev, dev: 'next dev' } }),
+      ...(envText === null ? {} : { [ENV]: envText }),
+    };
+    return bash(line, WT, { existsSync: (p) => p in files, readText: (p) => (p === ENV && !readable ? null : typeof files[p] === 'string' ? files[p] : null) });
+  };
+  for (const envText of ['export X=1\nexport Y="two"\n', "# stack env\nexport DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres'\nexport PORT=4000\n", 'set -a\nX=1\nset +a\n']) {
+    const v = run(envText, NEXT);
+    assert.equal(v.decision, 'allow', `${envText}: ${v.reason}`);
+  }
+  assert.equal(run(null, NEXT).decision, 'allow', 'a missing file runs nothing');
+  for (const predev of [NEXT, 'touch settings.json']) {
+    for (const [what, v] of [['a cd into a run-time directory', run('cd "$UNSET"\n', predev)], ['an unreadable file', run('x', predev, undefined, false)]]) assert.equal(v.decision, 'deny', `${what}: ${predev}`);
+  }
+  assert.match(run('cd "$UNSET"\n', NEXT).reason, /after a cd into a directory known only at run time/);
+});
+
 test('script files: the pipeline CLI and node_modules programs are not scanned', () => {
   const files = {
     '/home/u/.claude/pipeline/bin/pipeline.mjs': "writeFileSync(join(home, '.claude', 'settings.json'), x); process.env.PIPELINE_ADMIN = '1'",
