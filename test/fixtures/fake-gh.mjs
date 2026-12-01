@@ -1,6 +1,7 @@
 // A scriptable stand-in for `gh`, so tests never touch GitHub. Point PIPELINE_GH at
 // `node <this file>` and describe the replies in the JSON file named by PIPELINE_FAKE_GH_SCRIPT:
-//   [{ match: "<regex source>", stdout?, stdoutJson?, stdoutJsonSeq?, stderr?, code? }]
+//   [{ match: "<regex source>", stdout?, stdoutJson?, stdoutJsonSeq?, stderr?, code?, sequence? }]
+// sequence: an array of whole replies ({stdoutJson?, stderr?, code?}), one per call that matches this entry (the last one repeats): "the first PATCH is rate limited, the next one works".
 // stdoutJsonSeq: an array of replies, one per call that matches this entry (the last one repeats): lets a test change what GitHub says between two reads.
 // The first entry whose regex matches the space-joined argv wins. Every call is also appended to
 // PIPELINE_FAKE_GH_LOG (one JSON line: argv, cwd, stdin) so tests can assert what was run.
@@ -37,7 +38,14 @@ if (process.env.PIPELINE_FAKE_GH_LOG) {
 const scriptPath = process.env.PIPELINE_FAKE_GH_SCRIPT;
 const entries = scriptPath ? JSON.parse(readFileSync(scriptPath, 'utf8')) : [];
 const joined = argv.join(' ');
-const hit = entries.find((e) => new RegExp(e.match).test(joined));
+const found = entries.find((e) => new RegExp(e.match).test(joined));
+let hit = found;
+if (found?.sequence !== undefined) {
+  const re = new RegExp(found.match);
+  const log = process.env.PIPELINE_FAKE_GH_LOG ? readFileSync(process.env.PIPELINE_FAKE_GH_LOG, 'utf8').split('\n').filter(Boolean) : [];
+  const before = log.slice(0, -1).filter((l) => re.test(JSON.parse(l).argv.join(' '))).length;
+  hit = found.sequence[Math.min(before, found.sequence.length - 1)];
+}
 
 if (!hit) {
   process.stderr.write(`fake-gh: no match for ${joined}`);

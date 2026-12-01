@@ -137,9 +137,8 @@ export const run = guarded(async (argv, ctx) => {
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
     warnings.push(...base.warnings);
-    let record;
     try {
-      record = applyCheckpoint(base.record, patch, { host: hostname(), now: Date.now() });
+      applyCheckpoint(base.record, patch, { host: hostname(), now: Date.now() }); // a patch that cannot apply is a usage error BEFORE anything is posted
     } catch (err) {
       throw new UsageError(err.message);
     }
@@ -150,7 +149,13 @@ export const run = guarded(async (argv, ctx) => {
       postResumedEvent(gh, pr, patch.resumed);
     }
     // (the guarded writer re-reads first, which only narrows the window for a concurrent writer's `resumed` mark: the run-resumed event is the durable evidence)
-    const posted = writeRunRecord(gh, pr, { record, skipResumedEvent: Boolean(values.resumed), retry: true });
+    // The record is built inside the writer, on its own read (again after a rate-limit wait, #276): the patch lands on the comment as it is when written.
+    const build = (fresh) => {
+      const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
+      for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
+      return applyCheckpoint(b.record, patch, { host: hostname(), now: Date.now() });
+    };
+    const posted = writeRunRecord(gh, pr, { record: build, skipResumedEvent: Boolean(values.resumed), retry: true });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };

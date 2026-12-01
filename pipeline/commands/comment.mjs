@@ -73,11 +73,17 @@ function summaryKind(gh, pr, sections, outcome) {
   const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid']);
   const existing = readSummaryComment(gh, pr);
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-  const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
-    repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-    outcome, host: hostname(), now: Date.now(),
-  });
-  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
+  const warnings = [];
+  // built inside the writer, on its own read (again after a rate-limit wait, #276)
+  const build = (fresh) => {
+    const built = recordForOutcome(fresh.status === 'ok' ? fresh.record : null, {
+      repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
+      outcome, host: hostname(), now: Date.now(),
+    });
+    for (const w of built.warnings) if (!warnings.includes(w)) warnings.push(w);
+    return built.record;
+  };
+  const r = writeRunRecord(gh, pr, { record: build, sections, firstRead: existing, retry: true });
   for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);
   return { exitCode: EXIT.OK, output: { ok: true, kind: 'summary', pr, action: r.action, url: r.url, id: r.id, step: r.record.step, warnings } };
 }

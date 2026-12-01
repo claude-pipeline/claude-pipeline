@@ -127,14 +127,19 @@ export const run = guarded(async (argv, ctx) => {
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
     const existing = readSummaryComment(gh, pr);
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    const guard = guardBlocksFor(existing.status === 'ok' ? existing.record : null, values.session ?? [], ctx);
-    const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
-      repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-      outcome, detail, agentLogLine, host: hostname(), now: Date.now(), sessions: values.session, guardBlocks: guard.blocks, guardBySession: guard.bySession,
-    });
-    warnings.push(...guard.warnings, ...ciUsage.warnings);
-    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
-    for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
+    // The record is built inside the writer, on its own read (again after a rate-limit wait, #276), with the guard denies counted for the sessions that read knows.
+    const warnings = [];
+    const build = (fresh) => {
+      const guard = guardBlocksFor(fresh.status === 'ok' ? fresh.record : null, values.session ?? [], ctx);
+      const built = recordForOutcome(fresh.status === 'ok' ? fresh.record : null, {
+        repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
+        outcome, detail, agentLogLine, host: hostname(), now: Date.now(), sessions: values.session, guardBlocks: guard.blocks, guardBySession: guard.bySession,
+      });
+      for (const w of [...built.warnings, ...guard.warnings]) if (!warnings.includes(w)) warnings.push(w);
+      return built.record;
+    };
+    const posted = writeRunRecord(gh, pr, { record: build, sections, firstRead: existing, retry: true });
+    for (const w of [...ciUsage.warnings, ...posted.warnings]) if (!warnings.includes(w)) warnings.push(w);
     const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: costReport(posted.record.cost), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
     if (ciUsage.field) output.pushedWhileReady = ciUsage.field;
     // A merged run under `production.watch: workflow` logs the line `agent-log close` later resolves from the CI smoke result.

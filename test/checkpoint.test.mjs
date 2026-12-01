@@ -229,6 +229,30 @@ test('checkpoint: the summary sections already in the comment are kept, and the 
   assert.equal(w.record.history.at(-1).step, 'verify');
 });
 
+// Failure caught (#276): the PATCH after a rate-limit wait carried the record built from the read made before the wait, erasing what another session wrote meanwhile.
+test('checkpoint: a rate-limited write is retried on a fresh read, so a field another session wrote during the wait is kept', () => {
+  const s = scenario();
+  const before = existingSummary({ record: baseRecord({ step: 'review' }) });
+  const meanwhile = existingSummary({ record: baseRecord({ step: 'review', request: 'written by another session' }) });
+  s.fake.setScript(ghEntries({
+    prHead: s.head,
+    extra: [
+      { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[before], [before], [meanwhile]] }, // the command's read, the writer's read, then the read after the wait
+      { match: '-X PATCH repos/acme/widgets/issues/comments/77', sequence: [
+        { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' },
+        { stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } },
+      ] },
+    ],
+  }));
+  const r = checkpoint(s, ['--step', 'verify']);
+  assertExit(r, 0);
+  const writes = recordWrites(s.fake);
+  assert.equal(writes.length, 2, 'one rate-limited PATCH, one retried PATCH');
+  assert.equal(writes.at(-1).record.request, 'written by another session');
+  assert.equal(writes.at(-1).record.step, 'verify');
+  assert.equal(r.json.record.request, 'written by another session');
+});
+
 test('checkpoint: the resting steps keep the outcome', () => {
   const s = scenario();
   withComment(s, existingSummary({ record: baseRecord({ step: 'awaiting-owner-merge', outcome: 'awaiting-owner-merge' }) }));
