@@ -335,7 +335,7 @@ const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' &&
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
   const source = entrySource(e);
-  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined);
+  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && !isHiddenSummary(e)); // #947: a summary flag exempts only the fully flagged compaction summary, never an entry with unplaced provenance
 };
 // R5-F1 (Fable): a note of unknown source WITHOUT unplaced provenance (unplacedNote) is visible or not as the turn it ORIGINATES from, the principle of R1-B1 below: a headless run (top prompt
 // promptSource sdk, invisible) can write a skill body or system-reminder note whose own fields look interactive (isMeta, null provenance, entrypoint cli), and what it prints after it must not bind.
