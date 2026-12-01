@@ -124,7 +124,7 @@ test('substituteRefusal: a substitute-fable round under a raised floor is cleare
 // A substitute second review as task D stores it (state.mjs secondReview.by + evidence + models + proof).
 const subItem = (id, agent = 'substitute-opus', over = {}, proofOver = {}) => ({
   id, bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: `fp-${id}`,
-  secondReview: { by: agent, decision: 'ACCEPT', evidence: 'quota', models: { [MODELS[agent]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[agent]]: 3 }, effort: agent === 'substitute-fable' ? 'high' : 'medium', ...proofOver }, ...over },
+  secondReview: { by: agent, decision: 'ACCEPT', evidence: 'quota', models: { [MODELS[agent]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[agent]]: 3 }, effort: 'high', ...proofOver }, ...over },
 });
 
 test('substituteRefusal: a substitute SECOND review is judged like a round (agent, risk at that time, transcript, family, effort, Fable floor); a Codex second review and a proven one are not', () => {
@@ -142,7 +142,9 @@ test('substituteRefusal: a substitute SECOND review is judged like a round (agen
   bad(subItem('R1-B1', 'substitute-opus', {}, { transcript: '' }), /no proof transcript/);
   bad(subItem('R1-B1', 'substitute-opus', {}, { models: {} }), /records no model/);
   bad(subItem('R1-B1', 'substitute-opus', {}, { models: { 'claude-sonnet-4-5': 1 } }), /not a Opus/);
-  bad(subItem('R1-B1', 'substitute-opus', {}, { effort: 'low' }), /effort "low" is not medium/);
+  bad(subItem('R1-B1', 'substitute-opus', {}, { effort: 'low' }), /effort "low" is not high/);
+  // #1040: an Opus SECOND review recorded at medium (fine for a first review) no longer stands: the Codex second review it replaces runs at high
+  bad(subItem('R1-B1', 'substitute-opus', {}, { effort: 'medium' }), /second review of R1-B1: effort "medium" is not high/);
   bad(subItem('R1-B1', 'substitute-opus'), /needs substitute-fable, but substitute-opus reviewed it/, 'high');
   bad(subItem('R1-B1', 'substitute-fable', {}, { models: { 'claude-opus-4-8': 2 } }), /not a Fable/, 'high');
   bad(subItem('R1-B1', 'substitute-fable'), /below the Fable floor/, 'high', { threshold: 'claude-fable-5-3', allow: [] });

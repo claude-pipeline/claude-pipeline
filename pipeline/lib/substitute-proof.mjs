@@ -29,10 +29,12 @@ export const LINE_NUMBER_TOKENS = 2;
 // stop line; other agents 90), and the agent also needs calls for Grep / Read of the repository around the diff: 15 calls leaves it 25 of the 40. `substitute prepare` and
 // `triage second-review` refuse a packet over this (packet-unreadable) instead of letting the agent burn its attempts on one it cannot finish.
 export const MAX_READ_PAGES = 15;
-// #1019: the efforts each substitute agent's proof accepts: the Opus stand-in serves only low / medium risk, where Codex runs at medium, and its frontmatter pins medium; a run (or an
-// already recorded proof) at high is stronger and stays accepted ("medium or higher", as for a fix-verify arbiter pass: lib/fix-verify.mjs). Fable serves high risk: high.
+// #1019 / #1040: the efforts each substitute agent's proof accepts, by use ('first' review, or 'second' review). The Opus stand-in serves only low / medium risk, where a Codex FIRST review runs at
+// medium, and its frontmatter pins medium; a first review (or an already recorded proof) at high is stronger and stays accepted ("medium or higher", as for a fix-verify arbiter pass:
+// lib/fix-verify.mjs). A Codex SECOND review always runs at high whatever the risk (the check that lets Claude dismiss a BLOCKING or security item), so the Opus stand-in's second review must run at
+// high too: the controller passes the Agent tool's `effort: "high"` for that call (the agent file stays at medium). Fable serves high risk: high, for both uses.
 // A function, not a constant: fix-verify.mjs imports triage.mjs, which imports this file, so effortsAtLeast is only usable once everything has loaded.
-export const proofEfforts = (agent) => (agent === 'substitute-opus' ? effortsAtLeast('medium') : ['high']);
+export const proofEfforts = (agent, use = 'first') => (agent === 'substitute-opus' && use !== 'second' ? effortsAtLeast('medium') : ['high']);
 // The effort(s) a verified transcript actually ran at, as recorded in the proof (a mixed run reads "medium, high").
 export const effortRan = (proof) => (proof?.efforts && typeof proof.efforts === 'object' ? Object.keys(proof.efforts).join(', ') : '');
 // findSubagentTranscript refuses a non-finite age, so "any age" is a number of milliseconds longer than any file can be old.
@@ -147,9 +149,9 @@ export function samePromptModuloBlankBeforeRead(actual, expected) {
 }
 
 // -> null when no transcript carries the tag (one that does is judged whatever its age: the window applies only when none does); else { found, proof, claudeCodeVersions, jsonlText }. Every problem is pushed to `errors` (the caller's list).
-//   agent: the agent type the attempt was prepared for; expectedPrompt: the exact first prompt; requiredReads: absolute paths that must each show a successful Read.
+//   agent: the agent type the attempt was prepared for; use: 'first' | 'second' review (the effort the proof accepts: proofEfforts); expectedPrompt: the exact first prompt; requiredReads: absolute paths that must each show a successful Read.
 //   projectsDir / maxAgeMs: test mode only (refuseTestOnlyFlags); without projectsDir the search is under the account's projects folder and a found transcript must really be inside it.
-export function proveSubstituteRun({ tag, projectsDir, maxAgeMs, agent, expectedPrompt, requiredReads, errors, env }) {
+export function proveSubstituteRun({ tag, projectsDir, maxAgeMs, agent, use = 'first', expectedPrompt, requiredReads, errors, env }) {
   const accountRoot = projectsDir === undefined ? accountProjectsRoot({ env }) : undefined;
   if (accountRoot !== undefined) projectsDir = accountRoot;
   // The tag binds a transcript to one attempt at one round content, so a transcript that carries it is THE run whatever its age: the re-roll count (findTaggedTranscripts below) has
@@ -165,7 +167,7 @@ export function proveSubstituteRun({ tag, projectsDir, maxAgeMs, agent, expected
   if (tagged.length !== 1) errors.push(`rerolled: ${tagged.length} transcripts carry the tag ${JSON.stringify(tag)}; a tag is one run`);
 
   // The arbiter's proof: pinned model per turn, effort, agent type, no per-call model, one prompt, a complete final answer.
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: proofEfforts(agent), expectMetaModel: null, expectAgentType: agent });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: proofEfforts(agent, use), expectMetaModel: null, expectAgentType: agent });
   errors.push(...proof.errors);
   // Trailing whitespace is not text; everything else must be equal, so nothing can be added in front of or after the fixed prompt.
   // The one blank-line run a builder may add (between promptHeader and the Read line) is whitespace too: accepted, so a pasted blank line does not cost a second review run.

@@ -1201,10 +1201,10 @@ export function substituteSummary(state) {
 
 // Why ONE recorded substitute review (a round's `substitute`, or the {agent, proof} of a second review) does not stand as proof: [string], one per problem, each led by `label`.
 // The agent is one of the two pinned ones and is the strength the risk needed (`risk`: where the highest risk so far was high needs substitute-fable; a stronger agent than needed is
-// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is the agent's (substitute-opus: medium or higher; substitute-fable: high), and a Fable is not below the floor (`gate` = { threshold,
+// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is the agent's for this use (substitute-opus first review: medium or higher, second review: high; substitute-fable: high), and a Fable is not below the floor (`gate` = { threshold,
 // allow } as for staleFableRounds: a floor raised between the apply and the merge makes the review stale).
 // `floorOk`: a later whole-PR pass at or above the floor replaced this review's Fable (staleFableRounds' supersession rule): its Fable being old is then no problem. `pr` names the fix.
-function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } = {}) {
+function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr, use = 'first' } = {}) {
   const out = [];
   const why = (text) => out.push(`${label}: ${text}`);
   if (sub === null || typeof sub !== 'object' || Array.isArray(sub)) { why('marked as a substitute review but records no substitute proof'); return out; }
@@ -1224,7 +1224,8 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
     }
   }
   // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
-  const wantEfforts = proofEfforts(sub.agent);
+  // (#1040: an Opus SECOND review must have run at high, like the Codex second review it stands in for.)
+  const wantEfforts = proofEfforts(sub.agent, use);
   const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
   if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
   return out;
@@ -1251,7 +1252,7 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
       const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
       if (judged.has(key)) continue;
       judged.add(key);
-      out.push(...substituteProofIssues({ agent: sr.by, proof: sr.proof }, risk, gate, `second review of ${String(item.id)}`, { floorOk, pr: state?.pr }));
+      out.push(...substituteProofIssues({ agent: sr.by, proof: sr.proof }, risk, gate, `second review of ${String(item.id)}`, { floorOk, pr: state?.pr, use: 'second' }));
     }
   }
   return out;
