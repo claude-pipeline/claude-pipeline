@@ -406,3 +406,4 @@ full record.
 - 2026-12-01 · #1020 · A short Codex busy spell (429) is retried twice instead of stopping the review (#744) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 603 runs (251 high)
 - 2026-12-01 · #1021 · Run record: a printed field of the wrong type is refused, so the status block cannot crash (#1010) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 603 runs (251 high)
 - 2026-12-01 · #1022 · Click asks: malfunction wording, progress-note scan start, tall-block warning at the click (#1006 #988 #989) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 604 runs (251 high)
+- 2026-12-01 · #1025 · Guard: script's -c after the typescript file is the child's on macOS; a wrapper's output lands after the line's redirects (#1004 #1011) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 611 runs (253 high)
