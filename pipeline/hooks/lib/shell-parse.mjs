@@ -548,34 +548,31 @@ function unwrapWsl(argv) {
 // spaces, run with `sh -c`; 'yarn': `yarn exec` (yarn 2+) parses its first word as shell text). The guard cannot tell the manager's version, so the reading is ADDED, never swapped for the other one.
 const SHELL_MODE_FLAG = (t) => t === '-c' || t === '--shell-mode' || (t.startsWith('--shell-mode=') && !/^(?:false|0|)$/i.test(t.slice('--shell-mode='.length)));
 function unwrapPackageRunner(argv, fromIndex, shell = null) {
-  let main;
-  let called = false;
-  for (let k = fromIndex; k < argv.length && !called; k++) {
-    const t = argv[k];
-    if (t === '--call' || t === '-c') { called = true; main = argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]); }
-    else if (t.startsWith('--call=')) { called = true; main = shellCmd(t.slice('--call='.length)); }
-  }
   const LONG_VAL = ['--package', '--prefix', '--workspace', '--registry', '--cache'];
   const EITHER = ['--logs-dir', '--cache-dir', '--store-dir']; // a value word for the runner that knows the option, a boolean (the next word is the command) for the one that does not: npm / npx know --logs-dir, pnpm the other two
   const at = skipOpts(argv, fromIndex, 'p', [...LONG_VAL, ...EITHER]);
-  if (!called) {
-    main = rest(argv, at);
-    // (R1-F1) both readings of each of the three: every place the command can start is judged (more readings, never fewer), the reading that skips them all stays the main one
-    const starts = new Set();
-    const seenAt = new Set();
-    const walk = (i) => {
-      if (seenAt.has(i)) return;
-      seenAt.add(i);
-      if (EITHER.includes(argv[i])) { walk(i + 1); walk(i + 2); return; }
-      const j = argv[i] === undefined ? i : skipOpts([argv[i]], 0, 'p', LONG_VAL) + i;
-      if (j === i || argv[i] === '--') { if (j < argv.length) starts.add(j); } else walk(j);
-    };
-    walk(fromIndex);
-    starts.delete(at);
-    const others = [...starts].sort((x, y) => y - x).map((st) => rest(argv, st));
-    if (!main) main = others.shift() ?? null;
-    if (main && others.length) Object.defineProperty(main, 'alts', { value: [...(main.alts ?? []), ...others.map((o) => o.argv)], enumerable: false, configurable: true });
-  }
+  // (R1-F1) both readings of each of the three: every place the command can start is judged (more readings, never fewer), the reading that skips them all stays the main one
+  // (#1059) a -c / --call is the runner's only where some reading of its own options reaches it as an option, before the command word (`npx git -c k=v push`: git's own -c); the text after it is shell text and ends that reading
+  const starts = new Set();
+  const calls = [];
+  const seenAt = new Set();
+  const walk = (i) => {
+    if (seenAt.has(i)) return;
+    seenAt.add(i);
+    if (argv[i] === '--call' || argv[i] === '-c' || argv[i]?.startsWith('--call=')) { calls.push(i); return; }
+    if (EITHER.includes(argv[i])) { walk(i + 1); walk(i + 2); return; }
+    const j = argv[i] === undefined ? i : skipOpts([argv[i]], 0, 'p', LONG_VAL) + i;
+    if (j === i || argv[i] === '--') { if (j < argv.length) starts.add(j); } else walk(j);
+  };
+  walk(fromIndex);
+  const callText = (k) => (argv[k].startsWith('--call=') ? shellCmd(argv[k].slice('--call='.length)) : argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]));
+  const reads = calls.sort((x, y) => x - y).map(callText);
+  if (!calls.length || starts.has(at)) reads.push(rest(argv, at));
+  starts.delete(at);
+  reads.push(...[...starts].sort((x, y) => y - x).map((st) => rest(argv, st)));
+  const live = reads.filter(Boolean);
+  let main = live.shift() ?? null;
+  if (main && live.length) Object.defineProperty(main, 'alts', { value: [...(main.alts ?? []), ...live.map((o) => o.argv)], enumerable: false, configurable: true });
   let text = null;
   if (shell === 'pnpm') { if (at < argv.length && argv.slice(fromIndex, at).some(SHELL_MODE_FLAG)) text = argv.slice(at).join(' '); } else if (shell === 'yarn') text = argv[at] ?? null;
   if (text === null || text === '') return main;

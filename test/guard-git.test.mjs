@@ -2524,3 +2524,27 @@ test('#1042: a guarded push after a runner directory option that npm reads as a 
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }
 });
+
+// #1059: the child's own `-c` (git's `-c k=v`) stands after the runner's command word; it is the child's option, never the runner's --call, so the push behind it was never judged. A -c / --call is the runner's only where a reading
+// of the runner's own options reaches it before the command word; where the readings differ (--logs-dir / --cache-dir / --store-dir) both are judged.
+test('#1059: a child git -c after a package runner\'s command word is git\'s option, the push behind it is judged; the runner\'s own -c / --call stays shell text', () => {
+  const runners = ['npx', 'npm exec', 'npm x', 'pnpm exec', 'pnpm dlx', 'pnpx', 'yarn exec', 'bunx'];
+  for (const r of runners) {
+    for (const l of [`${r} git -c k=v push origin main`, `${r} git -c core.x=1 push --force origin agent/x`, `${r} -y git -c k=v push origin main`]) {
+      assert.equal(evaluate(l).decision, 'deny', l);
+    }
+  }
+  for (const l of ['npm exec -- git -c k=v push origin main', 'npx -- git -c k=v push origin main', 'npx -p git git -c k=v push origin main', 'npx --store-dir git -c k=v push origin main', 'npx --logs-dir /tmp/l git -c k=v push origin main', 'pnpm dlx --cache-dir git -c k=v push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  // the runner's own -c / --call: still shell text (before the command word), also next to an option that either reading may take as its value
+  for (const l of ["npx -c 'git push origin main'", "npm exec -c 'git push origin main'", "npx --call 'git push origin main'", "npx --call='git push origin main'", "pnpm exec -c 'git push origin main'", "npx -p pkg -c 'git push origin main'",
+    "npx --logs-dir -c 'git push origin main'", "npx --store-dir -c 'git push origin main'", "npx --store-dir /tmp/s -c 'git push origin main'", "pnpm exec --shell-mode git push origin main"]) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ["npx -c 'echo hi'", 'npx git -c k=v status', "npm exec -c 'node -v'", 'npx -y git -c user.email=a@b.c commit -m x', 'pnpm exec git -c k=v log -1', 'yarn exec git -c k=v status', 'bunx git -c k=v status', 'npm exec -- git -c k=v status',
+    "npx --store-dir /tmp/s -c 'echo hi'", 'npx --store-dir /tmp/s git -c k=v status', 'npx --logs-dir /tmp/l git -c k=v status']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});
