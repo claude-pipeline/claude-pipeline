@@ -2744,3 +2744,38 @@ test('#1032: a node script file / fed text that names a protected file and only 
   }
 });
 
+// Failure caught (security review of #1032's fix): blanking every `>` of program text let three shapes through that reach a shell or write with only a `>`: an escape other than \u (`\x65xecSync`, an octal escape) that spells a word the scan lists,
+// another language's program (perl `open(F, ">F")` next to a hash `=>`), and a `>` before a quote (a redirect in a string). Only a JavaScript runtime's text that holds no backslash loses its arrows and `> 5` comparisons.
+const WRITES_1032 = /the program \S+ refers to a protected pipeline file and writes/;
+const ESCAPED_1032 = String.raw`const {["\x65xecSync"]: e} = require("\x63hild_process"); e("echo x > /repo/.review/state.json")`;
+const PERL_1032 = 'open F, ">/repo/.review/state.json"; %h=(a=>1)'; // (no `open(`: that spelling is a write word of its own)
+test('#1032: program text that holds a backslash, is not for a JavaScript runtime, or has a `>` before a quote keeps the redirect reading, as a script file and as fed text', () => {
+  const o = withFiles746({
+    '/repo/h.mjs': ESCAPED_1032,
+    '/repo/p.pl': PERL_1032,
+    '/repo/q.mjs': `const s = "a > '/repo/.review/state.json'"; const t = require("fs")`,
+    '/repo/pp': `#!/usr/bin/perl\n${PERL_1032}`,
+    '/repo/pj': `#!/usr/bin/env node\n${ESCAPED_1032}`,
+    '/repo/nn': `#!/usr/bin/env node\nconst s = "/repo/.review/state.json"; ${READER_1032}`,
+  });
+  const notRefused = ['node h.mjs', 'node < h.mjs', 'cat h.mjs | node', 'perl p.pl', 'perl < p.pl', 'node q.mjs', './pp', './pj'].filter((cmd) => {
+    const v = verdictOf(cmd, o);
+    return v.decision !== 'deny' || !WRITES_1032.test(v.reason);
+  });
+  assert.deepEqual(notRefused, []);
+  // allow twin: a script run by its shebang counts as a JavaScript runtime's only when the shebang names one
+  const ok = verdictOf('./nn', o);
+  assert.equal(ok.decision, 'allow', `./nn -> ${ok.reason ?? ''}`);
+});
+
+test('#1032: `node -e` / `perl -e` after a cd to an unknown directory: an escaped word or another language keeps the redirect reading', () => {
+  const notRefused = [
+    `cd "$X" && node -e '${ESCAPED_1032.replace('/repo/.review/state.json', 'f')}'`,
+    `cd "$X" && perl -e '${PERL_1032.replace('/repo/.review/state.json', 'f')}'`,
+  ].filter((cmd) => {
+    const v = verdictOf(cmd, FS_1032);
+    return v.decision !== 'deny' || !/(?:node|perl) refers to a protected pipeline file \(or the directory that holds it\) and is not a read-only command/.test(v.reason);
+  });
+  assert.deepEqual(notRefused, []);
+});
+

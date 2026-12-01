@@ -4134,14 +4134,21 @@ const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Ref
 const INLINE_NODE_BARE = new Set(['require', 'readFileSync', 'existsSync', 'readdirSync', 'String', 'Number', 'Boolean', 'if', 'for', 'while', 'switch', 'catch']);
 const INLINE_NODE_QUALIFIED = new Set(['JSON.parse', 'JSON.stringify', 'console.log', 'console.error', 'Object.keys', 'Object.values', 'Object.entries', 'Array.isArray']);
 const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd']);
-// #1032: WRITE_HINT on the text of a JavaScript program (a script file, fed text or `node -e` code): there `=>` (an arrow) and `>` (a comparison) are no shell redirects, so they are blanked first, as inlineNodeReadOnly does for its own
-// shape. Only for text that is plainly JavaScript and cannot hand a string to a shell (INLINE_NODE_WORDS: a child process, a template, `process`; or a system / exec / spawn / print word of another language): anything else keeps the
-// redirect reading, since `exec('echo x > F')` and an awk `print > "F"` really write.
+// #1032: WRITE_HINT on the text of a JavaScript program (a script file, fed text or `node -e` code): there `=>` (an arrow) and a comparison `>` / `>=` before a number are no shell redirects, so just those are blanked first (any other `>`, as in
+// `'> /path'`, stays), as inlineNodeReadOnly does for its own shape. Only when the runner is a JavaScript runtime (`runner`: the interpreter's base name as the call site knows it; another language's `open F, ">F"` next to a hash `=>` writes,
+// and an unknown runner is not one), the text is plainly JavaScript, cannot hand a string to a shell (INLINE_NODE_WORDS: a child process, a template, `process`; or a system / exec / spawn / print word of another language) and holds no backslash
+// (`\x65xecSync`, an octal escape, `\u` spell any word): anything else keeps the redirect reading, since `exec('echo x > F')` and an awk `print > "F"` really write.
+const JS_RUNTIME = /^(?:node|nodejs|bun|deno|tsx|ts-node)$/;
 const JS_TEXT = /\b(?:require|console|JSON|const|let)\b|=>/;
 const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subprocess|eval|qx|sh|bash|zsh)\b/i;
-function programWriteHint(text) {
-  const jsOnly = JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !/\\u/i.test(text);
-  return WRITE_HINT.test(jsOnly ? text.replace(/>/g, ' ') : text);
+function programWriteHint(text, runner) {
+  const jsOnly = JS_RUNTIME.test(runner ?? '') && JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !text.includes('\\');
+  return WRITE_HINT.test(jsOnly ? text.replace(/=>|>=?(?=\s*\d)/g, ' ') : text);
+}
+// The runner of an inline-code command for programWriteHint: the one interpreter word of its argv when every interpreter word is a JavaScript runtime, else '' (no blanking).
+function inlineRunnerOf(c) {
+  const names = c.argv.map((w) => baseOf(w)).filter((n) => INLINE_RUNNERS.test(n));
+  return names.length > 0 && names.every((n) => JS_RUNTIME.test(n)) ? names[0] : '';
 }
 // R1-B1 (#737): readFileSync(PATH) or readFileSync(PATH, 'encoding'): the second argument, when there is one, is a plain string literal. An options object (inline, held in a variable, spread in) can carry `flag: 'w+'`, which truncates the file it
 // reads. `args` is the text after the opening parenthesis; a closing parenthesis that never comes, a spread, or an unquoted `/` (a regex literal the scan could misread) is not read-only.
@@ -4533,9 +4540,11 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     return r.decision === 'deny' ? deny(`the input ${sf.file} would run: ${r.reason}`) : null;
   }
   let kind = sf.kind;
+  let shebangProg = ''; // (a program run by path: the runtime its shebang names)
   if (kind === 'exec') {
     if (!text.startsWith('#!') && text.slice(0, 512).includes('\u0000')) return null; // a binary (the test binIsProgram uses: a shebang line makes it a script whatever follows)
-    kind = INTERP_PROGRAM.test((SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop()) ? 'interp' : 'shell';
+    shebangProg = (SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop();
+    kind = INTERP_PROGRAM.test(shebangProg) ? 'interp' : 'shell';
     // Why: the kernel starts the shebang's shell, which reads the startup files its options ask for (`#!/bin/bash -l`, `#!/bin/zsh`): judged like `bash -l f` / `zsh f`
     const sh = kind === 'shell' && ctx.execCmd ? shebangShell(text) : null;
     if (sh) {
@@ -4562,8 +4571,9 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.aliasLimit = false;
   try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
-  if (hitsProtected && ctx.aliasLimit === true && programWriteHint(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
-  if (hitsProtected && programWriteHint(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
+  const runner = sf.kind === 'exec' ? shebangProg : sf.kind === 'interp' ? sf.prog : ''; // (a record that does not know its interpreter has none: no blanking)
+  if (hitsProtected && ctx.aliasLimit === true && programWriteHint(text, runner)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
+  if (hitsProtected && programWriteHint(text, runner)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
   return null;
 }
 
@@ -5616,6 +5626,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (own && ownWord.self === own) sf.ownPath = own;
       const withPath = (rec) => { if (sourcePathSearch(rec, c.argv, cmds)) { rec.ambiguous = true; rec.words ??= [rec.file]; rec.pathSearch = true; } if (rec.words?.some(isEqualsWord) || rec.pathSearch) rec.pathValues = pathValuesOf(c, cmds, { env: startupEnv, inherited: inheritedStartup }); return rec; }; // (zsh `=tool`: the PATH directories to look in)
       if (sf) withPath(sf);
+      if (sf?.kind === 'interp') sf.prog = baseOf(cs.argv[0] ?? ''); // (the interpreter, for programWriteHint)
       // a shell runs its startup files (BASH_ENV, ENV, ZDOTDIR/.zshenv ...) BEFORE the script it was given, so they are judged first, in the
       // order the shell reads them: judged like `bash FILE`
       // Why: a startup file runs in the CHILD shell, so what it sets is the script's, not the rest of this line's: the effects are taken back once the child is judged (only `source` / `.` change this shell)
@@ -5672,6 +5683,7 @@ function evaluateBashForFilesFrame(command, opts) {
       // script text that reaches a shell without being named (`bash < f.sh`, `cat f.sh | bash`, `eval "$(cat f.sh)"`): its files are judged like `bash f.sh`
       for (const fd of scriptFeedsOf(c, raw, (w) => expandRefs(w, ctx))) {
         withPath(fd);
+        if (fd.kind === 'interp') fd.prog = baseOf(c.argv[0] ?? '');
         // (R15-F1: fed text runs in THIS shell unless the command surely starts a new one: `source /dev/stdin < f`, `. <(cat f)`, `cat f | source /dev/stdin`, eval)
         const v = judgeScriptFile(fd, sdirsNow(), ctx, withLineVars(opts, c), scanRaw);
         if (v) return v;
@@ -6388,7 +6400,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const name = baseOf(c.argv[0] ?? '');
     if (insideRoot) return true;
     // (inline interpreter code that writes can build any name there)
-    if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && programWriteHint(c.raw ?? c.argv.join(' '))))) return true;
+    if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && programWriteHint(c.raw ?? c.argv.join(' '), inlineRunnerOf(c))))) return true;
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)
