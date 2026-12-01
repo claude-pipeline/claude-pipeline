@@ -513,6 +513,10 @@ function sensitiveInventory(root, range, configs, treeBase = false) {
   }
 }
 
+const isAncestorOrNone = (from, to, root) => {
+  try { return isAncestor(from, to, { cwd: root }); } catch { return false; }
+};
+
 // What Fable has read: the union of the sensitive side paths of every EARLIER Fable-model round, recomputed from git for a commit range (previous / merge-base / whole-PR) and taken from the stored
 // inventory only for a tree-based one (synthetic / conflict / resolution slice, whose base may be gone). A legacy round (no stored range) or a range git cannot list contributes nothing.
 function fableCoverage(state, round, configs, root) {
@@ -521,9 +525,10 @@ function fableCoverage(state, round, configs, root) {
     if (r.n >= round.n || !hasFableModel(r)) continue;
     const a = r.arbiter;
     const treeBased = a?.scope === 'round' && ['synthetic', 'resolution', 'conflict'].includes(r.reviewBaseKind);
-    // A commit range counts only when it is the one the round's own heads and scope imply (what writeFableDiff gave the pass): a stored range moved to another head or base reviewed nothing there.
+    // A commit range counts only when it is the one the round's own heads and scope imply (what writeFableDiff gave the pass): a stored range moved to another head or base reviewed nothing there. It must also
+    // be a straight line (from an ancestor of to; a git error counts as none): the pass read the direct from..to patch, the inventory lists the merge-base diff, and they differ after a history rewrite.
     const ownFrom = a?.scope === 'whole-pr' ? (r.forkPoint ?? state.rounds[0]?.reviewBase) : (r.reviewBase ?? r.fromHead);
-    const ownRange = a?.range?.to === r.toHead && a.range.from === ownFrom;
+    const ownRange = a?.range?.to === r.toHead && a.range.from === ownFrom && isAncestorOrNone(a.range.from, a.range.to, root);
     const paths = treeBased ? (Array.isArray(a.inventory) ? a.inventory : null) : (ownRange ? sensitiveInventory(root, a.range, configs) : null);
     for (const file of paths ?? []) covered.add(file);
   }
@@ -691,7 +696,7 @@ const INPUT_RE = /^ROUND: (\d+)\nINPUT-DIGEST: ([0-9a-f]{64})\n\n([\s\S]*)$/;
 // An input that carries the header block (Reviewer / Brief / Scope right after the title, then the Range line; found in the digest-checked body, never from the stored fields) must match what was stored: the digest
 // covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input the agent read. An input without the block is an older install's.
 const HEADER_RE = /^# (?:Fable|Opus) review, round \d+\nReviewer: (\S+)\nBrief: (\S+)\nScope: (\S+)\n[\s\S]*?^Range: (\S+)$/m;
-function checkInputFile(file, n, digest, stored = null) {
+function checkInputFile(file, n, digest, stored = null, review = false) {
   let text;
   try {
     text = readFileOrFail(file, 'arbiter input');
@@ -705,7 +710,9 @@ function checkInputFile(file, n, digest, stored = null) {
   if (Number(m[1]) !== n) errors.push(`arbiter-input.md is for round ${m[1]}, not ${n}`);
   if (m[2] !== digest) errors.push('arbiter-input.md header digest differs from the one stored by `arbiter needed`');
   if (sha256(m[3]) !== digest) errors.push('arbiter-input.md body no longer matches the stored digest (edited since `arbiter needed`)');
-  const h = errors.length === 0 && stored !== null ? HEADER_RE.exec(m[3]) : null;
+  // The header is generated before the items: only a Fable review round has one, and a finding that quotes one in its detail (after `# Items to rule on`) is not it.
+  const items = m[3].search(/^# Items to rule on \(/m);
+  const h = errors.length === 0 && stored !== null && review ? HEADER_RE.exec(items < 0 ? m[3] : m[3].slice(0, items)) : null;
   if (h) {
     const want = [stored.reviewer, stored.brief, stored.scope, `${stored.range?.from}..${stored.range?.to}`];
     if (want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);
@@ -876,7 +883,7 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   const asksDigest = new RegExp(`^INPUT-DIGEST: ${stored.inputDigest}[ \\t]*$`, 'm');
   if (!asksRound.test(proof.firstUserText)) errors.push(`the arbiter's prompt does not carry ROUND: ${n}`);
   if (!asksDigest.test(proof.firstUserText)) errors.push("the arbiter's prompt does not carry the stored INPUT-DIGEST");
-  errors.push(...checkInputFile(path.join(roundDir(root, n), 'arbiter-input.md'), n, stored.inputDigest, stored));
+  errors.push(...checkInputFile(path.join(roundDir(root, n), 'arbiter-input.md'), n, stored.inputDigest, stored, isFableRound(round)));
   // The mode comes from the ROUND, not from the stored input: a Fable round whose input was written in dispute mode (an
   // older install, a restored or edited state) must never be proven by a plain {rulings} answer that reviewed nothing.
   const review = isFableRound(round);

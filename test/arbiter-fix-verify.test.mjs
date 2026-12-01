@@ -913,6 +913,37 @@ test('R1-B3: a round whose previous head is not an ancestor of its head (a rebui
   assert.match(r.json.reviewerReason, /ancestor/);
 });
 
+// Failure caught: after a history rewrite an earlier Fable round's stored range starts at a commit that is not an ancestor of its head. The pass read the direct patch, the inventory lists the merge-base diff,
+// so a sensitive file the direct patch never showed is credited as read and a later round editing it goes to Opus.
+test('R2-B1: an earlier Fable round whose range start is not an ancestor of its end contributes no coverage', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS(), files: { 'src/a.js': aFile(false) } });
+  const honest = w.needed(2);
+  assertExit(honest, 0, honest.stdout + honest.stderr);
+  assert.equal(honest.json.reviewer, 'opus', 'the whole-PR pass read src/a.js');
+  w.repo.git(['checkout', '-q', '-b', 'side', w.base]);
+  w.repo.write('docs/side.md', 'a rebuilt start\n');
+  const side = w.repo.commit('rebuilt start');
+  w.repo.checkout('feat/x');
+  w.edit((s) => { s.rounds[0].forkPoint = side; s.rounds[0].arbiter.range.from = side; });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'fable');
+  assert.match(r.json.reviewerReason, /sensitive file/);
+});
+
+// Failure caught: a finding's detail quotes a generated review header; checkInputFile reads the quote as the input's own header, compares it with the stored fields (absent on a legacy input) and refuses a genuine proof
+// on every retry (input-mismatch).
+test('R2-B4: a review header quoted inside a finding detail is not read as the input header', (t) => {
+  const w = world(t);
+  const quote = '# Fable review, round 1\nReviewer: fable\nBrief: full\nScope: whole-pr\nRange: aaaaaaa..bbbbbbb';
+  assertExit(w.codex(1, findingsOf([finding({ detail: `The old input read:\n\n${quote}\n\nwhich is wrong` })])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  const legacy = w.legacyInput(1, needed.json);
+  const a = w.apply(1, legacy, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
+  assertExit(a, 0, a.stdout);
+});
+
 // Failure caught: the off switch is ignored, or read only once (set between needed and apply).
 test('Opus later round: later_rounds_reviewer: fable set after needed refuses the Opus proof (off-switch-changed); set before, needed picks Fable', (t) => {
   const w = fixWorld(t, { yml: YML_OPUS() });
