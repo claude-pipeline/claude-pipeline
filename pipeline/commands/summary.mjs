@@ -68,7 +68,7 @@ function followupsOf(state) {
 const guardLogPath = (ctx) => ctx.guardLogFile ?? ctx.env?.PIPELINE_GUARD_LOG_FILE ?? guardLogFile();
 
 // The sessions the run already knows: the replay's when the PR has bookings (Mode B), else the record's (Mode L, as before bookings existed); null when the PR's cost is unavailable: what it
-// knows is then incomplete, so no guard count is made from it (a count from a partial session list would replace a fuller one, the last booking wins).
+// knows is then incomplete, so no guard count is made from it (a count from a partial session list would replace the sessions it names).
 function knownSessions(summary) {
   const c = summary.cost;
   if (c.unavailable !== undefined) return null;
@@ -149,11 +149,13 @@ export const run = guarded(async (argv, ctx) => {
     const bookingPatch = { ...(values.session?.length ? { sessions: values.session } : {}), ...(guard.blocks !== undefined ? { guardBlocks: guard.blocks, guardBySession: guard.bySession } : {}) };
     if (Object.keys(bookingPatch).length > 0) {
       const b = postCostBooking(gh, pr, bookingPatch).output;
-      const ws = (b.ok && b.confirmed === true ? b.warnings : [`the sessions / guard counts were not booked: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
+      const prefix = b.ok === true ? 'the sessions / guard counts were booked, but not confirmed' : 'the sessions / guard counts were not booked';
+      const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
+    for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
     const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;
     const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: shown === null ? null : costReport(shown), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };

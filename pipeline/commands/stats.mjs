@@ -63,7 +63,10 @@ async function rounds(rest, ctx) {
           // The repository the PR lives in now: the listing's base repo, else the PR read; undefined = unknown (then the slug asked is taken). Only looked up when several slugs are asked or a record names another repository.
           const canonical = () => { const c = baseRepo ?? livePull()?.base?.repo?.full_name; return typeof c === 'string' && c !== '' ? c : undefined; };
           let cut = false;
-          const comments = pages(gh, `repos/${slug}/issues/${number}/comments`, undefined, () => { cut = true; warnings.push(`${slug}#${number}: the comments were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE} comments): the record, state or cost bookings may be missing or old`); });
+          const comments = pages(gh, `repos/${slug}/issues/${number}/comments`, undefined, () => { cut = true; warnings.push(`${slug}#${number}: the comments were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE} comments): the record, state or cost bookings may be missing or old`); }, {
+            // a page that answered no list (an empty body): what was read is not the whole history, so no cost is taken from it
+            onBadPage: () => { cut = true; warnings.push(`${slug}#${number}: a page of comments could not be read: the record, state or cost bookings may be missing or old`); },
+          });
           let record = null; // the record of THIS repository slug: it wins over an adopted one whatever the comment order
           let adopted = null; // a record of the repository the PR moved from, adopted only when its branch is the live one: { record, from }
           let state = null;
