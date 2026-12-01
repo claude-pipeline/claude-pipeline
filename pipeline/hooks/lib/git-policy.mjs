@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, UNDECIDABLE_HEREDOC, plainExit, plainLeave, exitFollows, loopGroupAt, shapeAt, sourcePathSearch, commandName, simpleCommands, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, UNDECIDABLE_HEREDOC, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -2169,7 +2169,7 @@ function loopOwnLevel(cmds, loop) {
 // The directories a loop body (commands loop.start .. loop.end) can end in when it starts in `from`: its cd / pushd / popd in order, outside any subshell of its own (a cd there is lost with the subshell). null: a place
 // that cannot be named. #352 R35 (ONE rule, an ALLOWLIST): a cd REPLACES the places the body may be in only when it surely runs whenever the body reaches it (surelyHere); any other ADDS its target to them, and
 // a `continue` that reaches this loop ends an iteration where it stands (its places are ends as well).
-function loopEndDirs(cmds, loop, from, ctx, cdp, groupAt) {
+function loopEndDirs(cmds, loop, from, ctx, cdp) {
   let own = Infinity;
   for (let j = loop.start; j < loop.end; j++) own = Math.min(own, cmds[j].grp?.length ?? 0);
   const { up: ownUp, depth: ownLoops } = loopOwnLevel(cmds, loop);
@@ -2208,17 +2208,11 @@ function loopEndDirs(cmds, loop, from, ctx, cdp, groupAt) {
     if (!DIR_CHANGERS.includes(nm) || elsewhere(c)) continue;
     const next = cmds[j + 1];
     // (#427: the same rule as the files guard's cd narrowing: only a plain `exit` leaves, and no redirection on the closer of its group, `{ exit 1; } < f`)
-    // (#694 / #699: the one "leaves the body" rule, plainLeave: a plain continue / break of this loop leaves it too, and the failure group `|| { …; exit 1; }` (groupAt: the git guard's reading of it) of a cd directly in the body.
-    // The failure part runs only when the cd failed, in the places the body was in before it: a `continue` there ends the iteration in them (ends), a `break` / `exit` starts no iteration. A part that moves
-    // the shell or jumps on its own (cd, continue, break before its last command) is not read: the general rule below keeps both places.)
-    let leave = null; // { to: the last command of the failure part, jump: its word }
-    if (next?.sep === '||' && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&' && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0)
-      && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1)))) leave = { to: j + 1, jump: next.argv[0] };
-    else if (next?.sep === '||' && DIR_CHANGERS.includes(nm)) {
-      const ge = groupAt(j);
-      if (ge > j && plainLeave(cmds[ge], c.loops, cmds.loopUps?.get(c.loops?.at(-1))) && cmds.slice(j + 1, ge).every((m) => !DIR_CHANGERS.includes(baseName(m.argv[0] ?? '')) && !['continue', 'break'].includes(m.argv[0]))) leave = { to: ge, jump: cmds[ge].argv[0] };
-    }
-    const sure = surelyHere(c, j) && !(next?.sep === '||' && leave === null);
+    // (#694: the one "leaves the body" rule, plainLeave: a plain `continue` / `break` of this loop leaves it too, for a cd directly in the body: `cd d || continue` ends the iteration in the places the body was in before the cd (the cd failed),
+    // a `break` / `exit` starts no iteration. The failure-group form `|| { …; continue; }` stays refused in loop texts, see #699)
+    const orExits = next?.sep === '||' && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
+      && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0);
+    const sure = surelyHere(c, j) && !(next?.sep === '||' && !orExits);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)
     // (`cd a && cd b`: the second runs only when the first did, so the pair either moves twice or not at all. #352 R28-F1: only when the second moves this shell as surely as the first:
     // not started by a wrapper or in a process of its own, not chdir (no builtin in bash), no redirection that may fail it, not a pipeline stage or in the background, in the first's own level; and neither is
@@ -2233,7 +2227,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp, groupAt) {
     }
     // (#352 R35-F1: a cd in a loop inside the body may run any number of times: one that moves again from where it took the shell (`cd ..`) leads to places that cannot be listed)
     if ((c.loops?.length ?? 0) > ownLoops && moved.some((d) => d === null || nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}) !== d)) moved.push(null);
-    if (sure && leave !== null) { if (leave.jump === 'continue') ends.push(...dirs); j = leave.to; } // (the failure part is skipped: it ran only when the cd failed)
+    if (sure && orExits) { if (next.argv[0] === 'continue') ends.push(...dirs); j++; } // (the leaving command is skipped: it ran only when the cd failed)
     dirs = [...new Set(sure ? moved : [...dirs, ...moved])];
     if (dirs.length > 8) return [null];
   }
@@ -2782,7 +2776,7 @@ const DIR_CHANGERS = ['cd', 'chdir', 'pushd', 'popd']; // (#372: zsh's chdir is 
 // alias spelling ...), and the list of ways kept growing. Any git command in the group leaves the names forgotten, exactly as on origin/main (no regression: main forgets
 // them for every such group). A path to a program of the same name (`/work/repo/echo`), a package runner's lookup (viaRunner / binPath), a package script's PATH
 // (scriptBinDir), a PATH the group sets, and a redirection that writes a file are not inert.
-const INERT_DATA = new Set(['echo', 'printf', ':', 'true', 'false', 'exit', 'continue', 'break']); // (continue / break: a jump changes no branch or directory; whether it leaves is plainLeave's, the group's proof)
+const INERT_DATA = new Set(['echo', 'printf', ':', 'true', 'false', 'exit']);
 const SYSTEM_BIN_PATH = /^\/(?:usr\/)?s?bin\/[^/]+$/;
 const INPUT_REDIRECTS = new Set(['<', '<<', '<<-', '<<<']);
 const FD_DUP_TARGET = /^&(?:\d+|-)$/; // (`>&2`, `2>&1`, `>&-`: a descriptor duplicate or close; `>&file` writes a file)
@@ -3409,20 +3403,14 @@ function evalString(str, startDir, ctx, level, child = false) {
   // #452: the group form `cd d || { echo "no d" >&2; exit 1; }; git push`, read by shell-parse's exitFollows, the files guard's rule (a group entered by ||, its last command a plain exit, no redirection on its closer)
   let shapeTop; // (the commands of the text's own level and their shape events, built when first asked)
   // #478 R1-B1: the index in cmds of the group's last command, its `exit` (-1: not this form). The commands after i up to it run only when the cd / checkout FAILED.
-  // (#699: a text with a loop has no shape (cmds.shape is null: it must never reach the files guard's narrowing), but the group right after a change made directly in a loop body is read from the parser's marks, loopGroupAt:
-  // the same events, the same exitFollows. Only the group form: the plain `|| exit` / `|| continue` of a loop body is settle's, D)
   const exitOfGroup = (i) => {
-    const ci = cmds[i];
-    const inLoop = !cmds.shape && ci.ctl?.loop === true && ci.ctl.fn !== true && ci.ctl.trap !== true && ci.ctl.cond !== true && ci.sep === ';' && trusted;
-    if ((!cmds.shape && !inLoop) || ci.depth > 0) return -1;
-    shapeTop ??= { top: cmds.filter((c) => !(c.depth > 0)), evAt: cmds.shape ? shapeAt(cmds.shape) : null }; // (the commands inside a substitution are listed before the one that holds them; the events count the text's own level only)
-    const k = shapeTop.top.indexOf(ci);
-    const evAt = inLoop && k >= 0 ? loopGroupAt(shapeTop.top, k) : shapeTop.evAt;
-    const after = k >= 0 && evAt ? exitFollows(shapeTop.top, evAt, k, inLoop ? ci.loops : undefined, inLoop ? cmds.loopUps?.get(ci.loops?.at(-1)) : undefined) : -1;
+    if (!cmds.shape || cmds[i].depth > 0) return -1;
+    shapeTop ??= { top: cmds.filter((c) => !(c.depth > 0)), evAt: shapeAt(cmds.shape) }; // (the commands inside a substitution are listed before the one that holds them; the events count the text's own level only)
+    const k = shapeTop.top.indexOf(cmds[i]);
+    const after = k >= 0 ? exitFollows(shapeTop.top, shapeTop.evAt, k) : -1;
     return after >= 1 ? cmds.indexOf(shapeTop.top[after - 1]) : -1; // (the exit is the construct's last command; a substitution of the command after it is listed after the exit)
   };
-  // (#699 R2-F1 / R3-F1: an exit under a ( ) subshell, a coproc, a process text or a pipeline stage (a `|` before the level: no lastpipe) ends only that child, the shell goes on)
-  const exitUnderChild = (g) => (g.up ?? []).some((u) => u.kind === 'sub' || u.co === true || u.proc || u.sep === '|');
+  const exitsAsGroup = (i) => exitOfGroup(i) >= 0;
   // Truncated means part of the line was never looked at, so nothing on it can be called harmless (`g''it push` after
   // 500 `true;` must not slip through on a word match).
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
@@ -3483,9 +3471,6 @@ function evalString(str, startDir, ctx, level, child = false) {
     };
     trackers = trackers.filter((x) => {
       if (!x.up.every((e, k) => c.up[k] === e)) return false; // (its level has ended: the rule of that level took over)
-      // (#699: the failure group of a loop body's change, validated by exitOfGroup: its commands run only when the change failed (the walk's state is unknown there, see failGroup); the leaving command that ends it proves the change for the rest of the body, as a plain `|| exit`)
-      const grp = failGroup?.tracker === x ? failGroup : leaveGroup?.tracker === x ? leaveGroup : null;
-      if (grp !== null && i <= grp.to) return i === grp.to ? exits(x) : true;
       if (x.soft) return true;
       const deeper = c.up.length > x.up.length;
       const own = deeper ? c.up[x.up.length] : c;
@@ -3583,21 +3568,15 @@ function evalString(str, startDir, ctx, level, child = false) {
   // directory on the old branch, so they are walked with the state unknown. `to`: the index of the group's exit; `snap`: the state the cd / checkout left, put back for the commands after the group unless `doubt`:
   // the change was not certain (certainChange: it may not have run, or only for a chain), then the state stays unknown (R2-F1). A branch entry first made in the group is unknown after it (R2-B1).
   let failGroup = null;
-  // (#699 R3-B2: a handler that is not inert and opens no failure group (see the opening) still surely ends in a plain leave of the body: the change is proven for the rest of that body at that leave, as for the group form: only settle reads it)
-  let leaveGroup = null;
   // #609: a non-inert group in a CHILD-run text (`bash s.sh`: a child shell does not inherit the caller's functions, so the written `exit` ends the child) whose exit is a verified literal exit of the shell that runs the text: the forget is deferred to the END of the text (the commands after the group run only when the group did not)
   let pendingForget = false;
   // #352 R6: the loops being walked, outermost first, each a frame: its range, the state at its entry, its carry (what its body may leave for the next iteration), the places its body can start in and
   // the carry each was judged with, and the walk state to start a pass from. A frame is finished when no start is left that was not judged with the carry as it is now.
-  // (#699 R1: a group opened by a directory change in which every command is inert changes no branch whatever the doubt about the change: only the directory stays unknown, the snapshot's branch names and mark are sound)
-  const inertGroup = () => failGroup.byDir && cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
   const restoreAfterGroup = () => {
     dir = failGroup.snap.dir;
     // (#478 R2-F1: when the cd / checkout was itself uncertain, the snapshot is an optimistic state: forgotten, not put back; R2-B1: an entry first made in the group is not in the snapshot: unknown)
-    // (#699 R3-F2: a directory-led group of a loop text is open only when its handler is inert or its plain exit ends everything the walk judges (see the opening): past the body's end the names stay the snapshot's, only the directory is unknown)
-    if (failGroup.doubt && !inertGroup() && !(failGroup.loopExit && failGroup.byDir)) forgetState();
+    if (failGroup.doubt) forgetState();
     else {
-      if (failGroup.doubt) dir = null;
       const was = new Map(failGroup.snap.names);
       for (const [k, e] of ctx.branches) e.name = was.has(k) ? was.get(k) : null;
       ctx.branchesUnknown = failGroup.snap.unknown;
@@ -3644,7 +3623,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       // Where the body can end, replayed on its own cd / pushd / popd (the walk loses the directory at the command after a cd that is not chained with &&, which would make every body end in an unknown
       // one): the places its next iteration may start in. A move to a place not yet judged from is judged from there; a body that keeps moving (`cd ..`, a relative path that is not a fixed point) is
       // judged from at most 4 places and then from an unknown one. Marks not trusted, or a function / state hazard (no directory is known in any pass): no directory is followed.
-      const ends = hazard ? [] : trusted ? loopEndDirs(cmds, fr, fr.passDir, ctx, cdp, exitOfGroup) : dir !== fr.passDir ? [null] : [];
+      const ends = hazard ? [] : trusted ? loopEndDirs(cmds, fr, fr.passDir, ctx, cdp) : dir !== fr.passDir ? [null] : [];
       for (const d of ends) {
         if (fr.dirs.includes(d)) continue;
         if (fr.dirs.length < MAX_LOOP_STARTS) fr.dirs.push(d);
@@ -3693,21 +3672,15 @@ function evalString(str, startDir, ctx, level, child = false) {
     // state the cd left, and after the group it is put back over whatever the group's level gave back)
     if (failGroup && failGroup.snap === null) {
       failGroup.snap = { dir, names: [...ctx.branches.entries()].map(([k, e]) => [k, e.name]), unknown: ctx.branchesUnknown === true };
-      if (inertGroup()) dir = null; else forgetState();
+      forgetState();
     } else if (failGroup && i > failGroup.to) {
       // (#554: in a nested text the group's exit ends only that text, so the group may have run when the caller goes on: unless the group is inert (the end-of-text test below) the branches stay unknown)
-      // (#699 R1: at the top level only an `exit` ends the shell for good; a group that ends in continue / break goes on, so what its commands did lives on unless each of them is inert)
+      const inert = level === 0 || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
       const groupExit = cmds[failGroup.to];
-      // (#699 R2-F1: under a child the shell goes on, so neither the shortcut nor the deferred forget below holds, see exitUnderChild)
-      const underChild = exitUnderChild(groupExit);
-      const inert = (level === 0 && groupExit.argv[0] === 'exit' && !underChild) || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
-      // (#699: a change made directly in a loop body is proven by the group's leaving command for the rest of that body: while this command is still in the body (the levels of its tracker) the snapshot is the state. A command past the body's end
-      // (the group was the body's last command, a `break` / `continue` before it may have skipped the cd) keeps the doubt: the tracker was given back just above, and the loop's next pass restarts with no group, see the pass start)
-      if (failGroup.tracker && failGroup.tracker.up.every((e, k) => c.up[k] === e)) failGroup.doubt = false;
       restoreAfterGroup();
       // (#609: deferred only for a bare, unwrapped `exit` (plainExit, no child-launch flag, and the WRITTEN first word is `exit`: wrapper classification uses the basename, so an external `/usr/bin/time exit 1` reads as the shell's own `time` and cannot end the shell); everything else forgets at once, as before)
       if (!inert) {
-        if (level > 0 && child === true && !underChild && !ctx.budget.exitMayBeRedefined && groupExit && plainExit(groupExit) && groupExit.spawn !== true && /^\s*exit(?:[\s;}]|$)/.test(groupExit.raw ?? '')) pendingForget = true;
+        if (level > 0 && child === true && !ctx.budget.exitMayBeRedefined && groupExit && plainExit(groupExit) && groupExit.spawn !== true && /^\s*exit(?:[\s;}]|$)/.test(groupExit.raw ?? '')) pendingForget = true;
         else forgetBranches(ctx);
       }
     }
@@ -3894,14 +3867,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)
       // (an exit behind a wrapper (`env exit 1`, `command exit 1`, `/usr/bin/time exit 1`) may leave no shell: it proves nothing about the redirected move)
       const redirOnly = how === 'redir' && c.sep !== '&&';
-      // (#699 R2-B1: a group that ends in continue / break and is not inert opens no failure group: its commands stay as walked, the merge-base reading. Restoring the snapshot over them and then forgetting every branch
-      // refused an unrelated push after `cd d || { pwd; continue; }`; what such a group switches is still forgotten by the walk itself, at its first command)
-      // (#699 R3-B1 / F2 / F1: one gate for a loop text (no shape): a handler that is not inert opens a group only when its exit ends everything the walk still judges: level 0, a plain `exit`, not under a child (a subshell, a coproc, a pipeline stage); every other one keeps the merge-base reading, its commands stay as walked)
-      const groupTo = changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) ? exitOfGroup(i) : -1;
-      const loopExit = groupTo >= 0 && !cmds.shape && cmds[groupTo].argv[0] === 'exit' && level === 0 && !exitUnderChild(cmds[groupTo]);
-      const groupOpens = groupTo >= 0 && (cmds.shape ? !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx))) : loopExit || cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)));
-      if (groupTo >= 0 && !groupOpens && x.loopOnly) leaveGroup = { to: groupTo, tracker: x };
-      if (groupOpens) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null, loopExit };
+      if (changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) && exitsAsGroup(i)) failGroup = { to: exitOfGroup(i), snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name) };
       if (how) {
         trackers.push(x);
         const top = levels?.[levels.length - 1];
@@ -3924,7 +3890,7 @@ function evalString(str, startDir, ctx, level, child = false) {
   // that could switch the caller's branch where the walk cannot see it; R2-B1: otherwise every branch name is forgotten, including one the group itself recorded through an absolute -C directory)
   // (before the levels are closed: a level still open hands back what it did over the restored names, as for a command that ends it)
   if (failGroup?.snap) {
-    if (inertGroup()) restoreAfterGroup();
+    if (failGroup.byDir && cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx))) restoreAfterGroup();
     else forgetBranches(ctx);
   }
   if (pendingForget) forgetBranches(ctx);

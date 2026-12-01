@@ -252,10 +252,10 @@ export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.
 // `continue 2` / `break 2` end an OUTER loop's turn and prove nothing here.
 const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
 // The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
-// and in no subshell, substitution, `bash -c` text, process substitution or coproc of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
-// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it.)
+// and in no subshell, substitution, `bash -c` text, process substitution, coproc or pipeline stage of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
+// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. Only the plain `|| continue` / `|| break` form: `|| { …; continue; }` stays refused in loop texts, see #699.)
 export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
-  && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc));
+  && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc && u.sep !== '|'));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
 export function shapeAt(shape) {
   const evAt = new Map();
@@ -265,8 +265,8 @@ export function shapeAt(shape) {
 // #410, #425, #452: `cd DIR || exit 1` (also `|| exit`; not `|| return`): when the cd fails the shell leaves, so whatever runs after the exit command surely follows a cd that succeeded. The exit must be a plain command
 // of its own (not a pipeline stage or a background job: those leave only a subshell), in the same construct as the cd. The same for a brace group, `cd DIR || { echo "no dir"; exit 1; }`: its last command is the exit and
 // every command before it is joined by ; or a newline, so the exit surely runs when the group does. top: the commands of the text's own level, evAt: shapeAt(its shape), k: the index of the cd.
-// Returns the index of the command that surely follows a cd that succeeded, or -1. loops: the cd's own loop marks when it stands directly in a loop body (plainLeave: then a plain continue / break leaves too).
-export function exitFollows(top, evAt, k, loops, ownUp) {
+// Returns the index of the command that surely follows a cd that succeeded, or -1.
+export function exitFollows(top, evAt, k) {
   const x = top[k + 1];
   if (x === undefined) return -1;
   const opens = evAt.get(k + 1);
@@ -285,29 +285,10 @@ export function exitFollows(top, evAt, k, loops, ownUp) {
   // R1-B2: a redirection on the exit, or on the group's closer (`} < f`, read as a command of no words that holds it), may fail before the exit runs, and then the shell goes on: no narrowing.
   // (a redirection on a command before the exit, `{ echo no >&2; exit 1; }`, only fails that command)
   // R1-F1: `exit` alone or with ONE literal number; `exit 1 2` is refused ("too many arguments") and the shell goes on, and a run-time word (`exit $X`) may split into two
-  if (!plainLeave(e, loops, ownUp)) return -1; // (shell-parse's plainLeave: the one rule, the git guard's settle / orExits read it too)
-  if (loops !== undefined && (e.pipe || e.bg || e.maybeBg)) return -1; // (#699: in a loop text the closer's operator is not read (loopGroupAt): a leaving command that is a pipeline stage or in the background leaves a child only, as in settle)
+  if (!plainExit(e)) return -1; // (shell-parse's plainExit: the one rule, the git guard's orExits reads it too)
   if (opens !== undefined && top[last + 1] !== undefined && top[last + 1].argv.length === 0 && (top[last + 1].redirects ?? []).length > 0) return -1;
   const y = top[last + 1];
   return y === undefined || y.sep === ';' || y.sep === '&&' ? last + 1 : -1;
-}
-// A text with a loop has no shape events (cmds.shape is null: the files guard's narrowing must never read a loop body). The one thing the git guard reads of it is the failure group right after a change made directly in a
-// loop body, `cd d || { …; exit 1; }` (#699): the events exitFollows reads for THAT group, from the parser's marks (up: the `{` entered by || is a level of its own, `cb`), or null. Only a flat group:
-// every command of it at the one level, no loop of its own, and a closer's redirection (a command of no words) last.
-export function loopGroupAt(top, k) {
-  const c = top[k];
-  const g = top[k + 1];
-  if (g === undefined || g.sep !== '||' || c.ctl?.loop !== true || (g.up?.length ?? 0) !== (c.up?.length ?? 0) + 1 || !(c.up ?? []).every((u, m) => g.up[m] === u)) return null;
-  const G = g.up[g.up.length - 1];
-  if (G.cb !== true || G.sep !== '||' || G.co === true || G.proc) return null; // (a `coproc { }` group runs in a background child: nothing it does leaves this body)
-  let j = k + 1;
-  while (j < top.length && top[j].up?.includes(G)) {
-    if (top[j].up.length !== g.up.length || top[j].loops?.length !== c.loops?.length || (top[j].argv.length === 0 && j + 1 < top.length && top[j + 1].up?.includes(G))) return null;
-    j++;
-  }
-  let close = j; // (a closer that holds a redirection is the last command of the group: the group's end is its index)
-  if (close > k + 1 && top[close - 1].argv.length === 0) close--;
-  return new Map([[k + 1, [{ kind: '{', at: k + 1, sep: '||' }]], [close, [{ kind: '}', at: close, sep: ';' }]]]);
 }
 // true: the env wrappers in front of the command removed NAME (and none set it again); null: one may have (an option not understood); false: not removed.
 export function envUnset(env, name) {
@@ -3704,7 +3685,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'cbrace' ? { cb: true } : {}) }]; // (cb: a `{` group entered by && / || / |, see loopGroupAt)
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk' }];
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);

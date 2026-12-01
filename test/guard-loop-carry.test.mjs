@@ -648,7 +648,7 @@ test('C: a branch switch in a directory the walk cannot name makes the tracked b
 
 // D: in a loop body a cd / switch followed by a plain `|| exit 1` is proven (the exit leaves when the move failed), so the commands after it in the SAME body run where the cd went: `for d in …; do cd d || exit 1; git push origin HEAD;
 // cd ..; done` was refused (the next `;` forgot the move). The move is still unknown once the body is left (a break / continue before the cd skips it, a loop over no words), and the next iteration still starts where the body ended.
-// (The `|| { …; exit 1; }` group form and `|| continue` / `|| break` are the next test, #699 / #694.)
+// (`|| continue` / `|| break` are the next test, #694; the `|| { …; exit 1; }` group form stays refused in a loop text, #699.)
 test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
@@ -689,16 +689,14 @@ test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for
   denies('next iteration starts on main', `for d in a b; do ${H}; git switch ${MAIN} || exit 1; done`, {}, DIRS);
 });
 
-// #699 / #694: the same proof for the other ways out of the body, ONE rule (shell-parse's plainLeave): the failure group `|| { …; exit 1; }` (cmds.shape is null for a loop text: it was never read there) and a plain
-// `|| continue` / `|| break` of that loop leave the body before its next command. Proven for the REST OF THAT BODY only: not after the loop, not for the next iteration, not when an early break / continue may skip the cd.
+// #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
+// not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
 // (The issue's `cd "$d"` form stays refused for another reason: the walk does not follow a loop variable into a cd, with `|| exit 1` too.)
-test('#699 / #694: a failure group or a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
+test('#694: a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
   const body = (cd, rest = `${H}; cd ..`) => `for d in sub1 sub2; do ${cd}; ${rest}; done`;
   for (const [what, line] of [
-    ['#699 cd, group, exit', body('cd sub1 || { echo no >&2; exit 1; }')],
-    ['#699 switch, group, exit', `for b in a b; do git switch agent/x || { echo no >&2; exit 1; }; ${H}; done`],
     ['#694 cd || continue', body('cd sub1 || continue')],
     ['#694 cd || break', body('cd sub1 || break')],
     ['#694 switch || continue', `for b in a b; do git switch agent/x || continue; ${H}; done`],
@@ -706,9 +704,6 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
     allows(what, line, sub);
     allows(`${what}, in a script`, RUN_SH, script('echo', line));
   }
-  // (a group ending in continue / break, on the line; in a script a group that is not the exit of the text keeps the branches unknown, as for any group: inertInFailGroup)
-  allows('group, continue', body('cd sub1 || { echo no >&2; continue; }'), sub);
-  allows('group, break', body('cd sub1 || { echo no >&2; break; }'), sub);
   const at = (cmd, cwd = '/work/other') => evaluateGitCommand(cmd, {
     cwd, home: '/home/u', currentBranch: (d) => (unwin(d).startsWith(GIT_ROOT) ? 'agent/x' : MAIN), pushDestination: () => null, issueLabels: () => [], realpath: (p) => p, ...fakeFs(cwd, { [`${GIT_ROOT}/.keep`]: '', [`${GIT_ROOT}/sub/.keep`]: '', '/work/other/.keep': '' }),
   });
@@ -808,15 +803,17 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
   // (round 3, F1: a loop that is the LAST stage of a pipeline runs in a child too: its exit ends only that child, the handler's switch of main is the repository's)
   denied('loop as the last pipeline stage, push after done', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH, R);
   denies('in a script, loop as the last pipeline stage, push after done', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; ${H}`) }, BRANCH);
-  // (round 3, B2: a handler that is not inert but surely ends in a plain jump of this loop proves the change for the rest of THAT body, whatever it does before the jump: the failure path never reaches past it. After the loop it is not proven)
-  for (const [what, line, files] of [
-    ['switch, pwd then break, push in the body', `for b in a; do git switch agent/x || { pwd; break; }; ${H}; done`, {}],
-    ['switch, pwd then continue, push in the body', `for b in a b; do git switch agent/x || { pwd; continue; }; ${H}; done`, {}],
-    ['cd, ls then continue, push in the body', `for d in sub1 sub2; do cd sub1 || { ls; continue; }; ${H}; cd ..; done`, sub],
-    ['in a script, switch, pwd then break, push in the body', RUN_SH, script('echo', `for b in a; do git switch agent/x || { pwd; break; }; ${H}; done`)],
-  ]) allows(what, line, files);
+  // (round 3, B2: a handler ending in a plain jump is the group form, refused in a loop text: no proof after done either)
   denied('switch, a handler that switches main then breaks, push after done', `for b in a b; do git switch agent/x || { ${SWITCH_MAIN}; break; }; ${H}; done; ${H}`, BRANCH);
   denied('switch, pwd then break, push after done', `for b in a b; do git switch agent/x || { pwd; break; }; ${H}; done; ${H}`, BRANCH);
+  // (round 4, B1: the push inside the failure handler runs on the OLD branch (main), whatever the switch / cd did when it succeeded)
+  denied('R4-B1 switch, push in the handler, break', `for b in a; do git switch agent/x || { ${PB} origin HEAD; break; }; done`, DIRS);
+  denied('R4-B1 cd, push in the handler, break', `for b in a; do cd ${R}/sub || { ${PB} origin HEAD; break; }; done`, DIRS);
+  // (round 4, B2: an early break may skip the switch; the loop's end forgets it and no cd handler's snapshot may put it back after done)
+  denied('R4-B2 stop-file break, switch, cd with a pwd exit handler, -C push after done', `for d in a; do [ -e stop ] && break; git switch agent/x; cd /work/other || { pwd; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
+  denied('R4-B2 stop-file break, exit, cd with a pwd exit handler, -C push after done', `for d in a; do [ -e stop ] && break; git switch agent/x || exit 1; cd /work/other || { pwd; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
+  // (round 4, F1: the switch proven soft by `|| continue`, an inert exit handler as the body's last command: after done the switch is not trusted)
+  denied('R4-F1 switch || continue, cd with an inert exit handler last, push after done', `for b in a b; do git switch agent/x || continue; cd /work/other || { echo no; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
   // (round 3, B1 / F2: a handler that is not inert and ends in a plain exit opens no failure group unless that exit ends everything the walk judges (level 0, not under a child): the merge-base reading,
   // what its commands did stays as walked, no branch of another repository is forgotten. Allowed on origin/main too)
   for (const [what, line, files] of [
