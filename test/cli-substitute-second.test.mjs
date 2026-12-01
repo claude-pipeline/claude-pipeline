@@ -104,7 +104,7 @@ function world(t, { yml = CHAT_YML, items = 2 } = {}) {
 // A substitute transcript for a prepared second review, under a loose projects folder (found with --projects-dir).
 function install(w, sub, ids, o = {}) {
   const {
-    models = [OPUS], agentType = sub.agent, effort = 'medium', answer = answerOf(...ids.map((id) => [id])), tag = sub.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [],
+    models = [OPUS], agentType = sub.agent, effort = agentType === 'substitute-fable' ? 'high' : 'medium', answer = answerOf(...ids.map((id) => [id])), tag = sub.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [],
     prompt = `${sub.promptHeader}\nRead ${sub.inputPath} and verify the findings it lists.\n`,
   } = o;
   const dir = join(projects, '-tmp-work', 'session-1', 'subagents');

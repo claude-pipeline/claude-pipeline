@@ -60,7 +60,7 @@ function world(t, opts = {}) {
 // A substitute transcript for a prepared round, under a loose projects folder (found with --projects-dir).
 function install(w, prep, o = {}) {
   const {
-    models = [OPUS], agentType = prep.agent, effort = 'medium', answer = ANSWER, tag = prep.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [], readInput = (p) => ({ file_path: p }),
+    models = [OPUS], agentType = prep.agent, effort = agentType === 'substitute-fable' ? 'high' : 'medium', answer = ANSWER, tag = prep.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [], readInput = (p) => ({ file_path: p }),
     prompt = `${prep.promptHeader}\nRead ${prep.inputPath} and review the pull request.\n`,
   } = o;
   const dir = join(projects, '-tmp-work', 'session-1', 'subagents');
