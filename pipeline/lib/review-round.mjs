@@ -23,7 +23,8 @@ import {
   GitError, NETWORK_TIMEOUT_MS, conflictReviewBase, diffFiles, effectiveReviewBase, git, headSha, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
-import { assertPublishedHistory } from './review-publish.mjs';
+import { isMarkerLine, splitLines } from './resolution.mjs';
+import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
@@ -64,6 +65,32 @@ export const checkPublished = ({ gh, pr, state, flags }) => {
     throw err;
   }
 };
+
+// The catch-up waiver also rests on the local item decisions (isCatchUp reads no accepted or unruled item); a copy whose decisions are not the PR's published ones (another checkout ruled meanwhile) cannot prove that,
+// so its round counts (false). GhError is exit 3, as checkPublished.
+export const decisionsPublished = ({ gh, pr, state }) => {
+  try {
+    return decisionsArePublished({ gh, pr, state });
+  } catch (err) {
+    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
+    throw err;
+  }
+};
+
+// Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
+// unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
+export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
+  try {
+    const view = gh.prView(pr, ['baseRefName']);
+    const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
+    const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
+    const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
+    return prBase === rated.defaultBranch && rated.untrusted === null && !escalated && decisionsArePublished({ gh, pr, state });
+  } catch {
+    return false;
+  }
+}
 
 export const headMoved = () => new Fail(EXIT.USAGE, { ok: false, error: 'head-moved', message: 'HEAD moved while Codex was reviewing; run the round again' });
 
@@ -248,24 +275,63 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
 }
 
 // #716: a 'conflict' round that only catches the PR up with its base branch is reviewed in full but does not count: the history since the last reviewed head is merges of the base branch only (no own
-// commit), no conflict is a non-text one (records), no large binary was left out of the patch, no accepted item still waits for its fix (newAccepted: the last counted round's accepts; unimplemented: any round's, a typed fix could ride
-// along free) and the merge adds and removes at most CATCH_UP_MAX_LINES lines: the lines it adds, plus the lines it removes in files that were NOT conflicted (resolving a conflict drops its markers and the side not kept, so removals inside
-// a conflicted file are free; deleting or gutting any other file is PR work). A binary change counts as unbounded. A range git cannot measure is no catch-up.
+// commit), no conflict is a non-text one (records), no large binary was left out of the patch, no item still waits for a ruling or for its fix (pending / needsHuman: a ruling made after the round would leave an accepted item beside
+// a free round; newAccepted: the last counted round's accepts; unimplemented: any round's, a typed fix could ride along free) and the merge adds and removes at most CATCH_UP_MAX_LINES lines: the lines it adds, plus the lines it
+// removes outside the conflict blocks of the conflicted files (resolving a conflict drops its markers and the side not kept, so the removals INSIDE a block are free; deleting or gutting anything else, in a conflicted file too, is PR
+// work). A binary change counts as unbounded. A range git cannot measure is no catch-up.
 export const CATCH_UP_MAX_LINES = 20;
+
+// The 1-based [first, last] line spans of the conflict blocks (opening marker to closing marker) of a marker blob; null when a block is not closed (nothing is then free).
+function conflictSpans(marker) {
+  const lines = splitLines(marker);
+  const spans = [];
+  let open = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!isMarkerLine(lines[i])) continue;
+    if (open < 0 && lines[i].startsWith('<')) open = i;
+    else if (open >= 0 && lines[i].startsWith('>')) {
+      spans.push([open + 1, i + 1]);
+      open = -1;
+    }
+  }
+  return open >= 0 ? null : spans;
+}
+
+// How many lines of file `file` the change from..to removes OUTSIDE the conflict blocks of the marker blob `from` (a tree): the removals of the hunks (-U0), minus the lines that fall inside a block.
+function removedOutsideBlocks(from, to, file, removed, o) {
+  let marker;
+  try {
+    marker = showFile(from, file, o);
+  } catch (err) {
+    if (err instanceof GitError) return removed;
+    throw err;
+  }
+  const spans = marker === null ? null : conflictSpans(marker);
+  if (spans === null || spans.length === 0) return removed;
+  let outside = 0;
+  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
+  for (const m of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+/gm)) {
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    for (let n = start; n < start + count; n++) if (!spans.some(([a, b]) => n >= a && n <= b)) outside += 1;
+  }
+  return outside;
+}
 export function catchUpLines(from, to, conflicted, o) {
   const inConflict = new Set(conflicted);
   let lines = 0;
   for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
     const [added, removed, ...rest] = rec.split('\t');
     if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
-    lines += Number(added) + (inConflict.has(rest.join('\t')) ? 0 : Number(removed));
+    const file = rest.join('\t');
+    lines += Number(added) + (inConflict.has(file) ? removedOutsideBlocks(from, to, file, Number(removed), o) : Number(removed));
   }
   return lines;
 }
 export function isCatchUp({ state, review, conflict, largeBinaries = [], head }, o) {
   if (!state || review.kind !== 'conflict' || conflict?.ownCommits !== 0 || conflict.records.length !== 0 || largeBinaries.length !== 0) return false;
   const outcome = roundOutcome(state);
-  if (outcome.newAccepted.length > 0 || outcome.unimplemented.length > 0) return false;
+  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.newAccepted.length > 0 || outcome.unimplemented.length > 0) return false;
   try {
     return catchUpLines(review.base, head, conflict.conflicted, o) <= CATCH_UP_MAX_LINES;
   } catch (err) {
@@ -360,7 +426,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
         : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
     });
   }
-  const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head }, o);
+  const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head }, o) && decisionsPublished({ gh, pr, state });
   const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp });
   checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
@@ -610,7 +676,8 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (adm.catchUp) {
       const proven = adm.tryConflict();
       const again = proven.unavailable === undefined && proven.base === adm.review.base
-        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o);
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o)
+        && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
       if (!again) {
         throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
       }

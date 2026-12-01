@@ -36,7 +36,7 @@ import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, startAttempt, substituteEligibility, superseded, writeFinalRoute } from '../lib/route-record.mjs';
-import { headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
+import { catchUpIsCertain, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
 import { PROOF_EFFORT, proveSubstituteRun, refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
@@ -1128,7 +1128,7 @@ async function roundRequest(rest, ctx) {
   const refuse = (reason) => ({ exitCode: EXIT.FAILED, output: { ok: false, reason } });
   if (config.owner_approval !== 'chat') return refuse('an extra review round is granted only with owner_approval: chat in pipeline.yml; in label mode the agent parks');
   const gh = createGitHub({ cwd: root, env: ctx.env });
-  return guardGh(() => withStateLock(root, ctx, () => {
+  return guardGh(() => withStateLock(root, ctx, async () => {
     const state = lowerCapTo(requireState(root), config.review?.max_rounds);
     if (state.pr !== pr) return refuse(`the review state is for PR #${state.pr}, not #${pr}`);
     const { slug, host } = gh.repo();
@@ -1158,7 +1158,8 @@ async function roundRequest(rest, ctx) {
     } catch (err) {
       warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
-    if (nextRound?.catchUp === true) return refuse(`round ${n} is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
+    if (nextRound?.catchUp === true && await catchUpIsCertain({ root, config, gh, pr, state, head })) return refuse(`round ${n} is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
     const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)
