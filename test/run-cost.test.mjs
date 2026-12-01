@@ -10,7 +10,7 @@ import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { createCommentsGh } from './helpers/fakegh-env.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
-import { renderEvent } from '../pipeline/lib/run-events.mjs';
+import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { legacyBase, prCost } from '../pipeline/lib/cost-booking.mjs';
 import {
   PHASES, costMoneyProblem, PRICE_TABLE_DATE, ROLES, addCostEntry, deductBookedTranscript, costShapeProblem, listPriceUsd, priceMessage, modelFamily, addRetries, addSessions, costLines, costReport, emptyCost, readGuardLog, setGuardBlocks, usageFromTranscript,
@@ -128,12 +128,12 @@ test('costLines: an unknown guard count shows a dash; a cost section with nothin
   assert.deepEqual(costLines(undefined), []);
 });
 
-test('recordForOutcome: sessions join the recorded ones; guardBlocks replaces the count; absent keeps both', () => {
+test('recordForOutcome: the record\'s sessions and guard count are kept as they are (new ones are cost bookings now, never written into the record)', () => {
   const start = applyCheckpoint(rec(), { cost: { sessions: ['a'], guardBlocks: 1 } }, { host: 'h', now: NOW });
   const same = recordForOutcome(start, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW });
   assert.deepEqual([same.record.cost.sessions, same.record.cost.guardBlocks], [['a'], 1]);
   const more = recordForOutcome(start, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, sessions: ['b'], guardBlocks: 5 });
-  assert.deepEqual([more.record.cost.sessions, more.record.cost.guardBlocks], [['a', 'b'], 5]);
+  assert.deepEqual([more.record.cost.sessions, more.record.cost.guardBlocks], [['a'], 1], 'sessions / guardBlocks given are not applied: P summary books them');
 });
 
 // ---- guard log + transcripts ---------------------------------------------------------------------------------------
@@ -452,14 +452,18 @@ test('P cost: a first booking whose frozen base is over the comment limit posts 
   const a = costCli(over, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', '2']);
   assertExit(a, 0, a.stderr + a.stdout);
   const first = bookingComments(over)[0];
+  assert.ok(renderEvent('cost-booking', 'x', 's', { id: 'x', pr: PR, prNode: NODE, baseDecision: { kind: 'base', cost: bigLegacy(120) }, ...e2 }).length > 65000, 'the fixture really crosses the limit with its base frozen');
+  assert.equal(parseEvent(first.body).data.baseDecision.kind, 'unknown');
   assert.ok(first.body.length < 65000);
   assert.match(JSON.stringify(summaryFromComments(over.fake.comments(), 'me', PR, 'PR_node_12').cost), /too big to freeze/);
   assert.equal(a.json.cost, null, 'unavailable, never a smaller total');
-  const under = withComment(scenario(), existing({ ...rec(), cost: bigLegacy(8) }));
+  const under = withComment(scenario(), existing({ ...rec(), cost: bigLegacy(60) }));
   const b = costCli(under, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', '2']);
   assertExit(b, 0, b.stderr + b.stdout);
   assert.equal(b.json.cost.total.usd, 42);
-  assert.ok(bookingComments(under)[0].body.length > 5000);
+  const underBody = bookingComments(under)[0].body;
+  assert.ok(underBody.length > 20000 && underBody.length < 65000, `the base fits: ${underBody.length}`);
+  assert.equal(parseEvent(underBody).data.baseDecision.kind, 'base');
 });
 
 // Failure (Codex P1): a newer copy of another PR's summary after the first booking, then a record write, must not turn the $40 legacy base into "just the bookings".
@@ -898,8 +902,9 @@ test('guard blocks by session: stored with the total, replaced on the next count
   assert.deepEqual(r.cost.guardBySession, { s1: 2, s2: 1 });
   const kept = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW });
   assert.deepEqual(kept.record.cost.guardBySession, { s1: 2, s2: 1 });
-  const next = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, guardBlocks: 1, guardBySession: { s1: 1, s2: 0 } });
-  assert.deepEqual(next.record.cost.guardBySession, { s1: 1, s2: 0 });
+  // the run's sessions and guard counts are cost bookings now: recordForOutcome leaves the record's cost section alone, whatever it is given
+  const next = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, guardBlocks: 1, guardBySession: { s1: 1, s2: 0 }, sessions: ['s9'] });
+  assert.deepEqual(next.record.cost, r.cost);
 });
 
 test('P summary: the per-session guard denies are recorded and reported', () => {
@@ -915,6 +920,43 @@ test('P summary: the per-session guard denies are recorded and reported', () => 
   const absent = scenario();
   withComment(absent, existing(withCost({ entry: entry(), sessions: ['s1'] })));
   assert.equal(summary(absent, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') }).json.cost.guardBySession, null);
+});
+
+// Review Focus 5: the guard counts of a Mode B PR show through a booking; the record's own cost section is never written; an outcome-only summary posts nothing.
+test('P summary --session with a guard log on a PR with legacy $40 + one booking: the shown cost holds the guard counts and $42, the record\'s cost section is byte-equal, an outcome-only summary posts no booking (Review Focus 5)', () => {
+  const s = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  assertExit(book1(s), 0);
+  const before = JSON.stringify(decodeRecord(summaryBody(s)).record.cost);
+  const file = join(tmp(), 'guard-log.jsonl');
+  writeFileSync(file, [logLine('s2'), logLine('s2')].join('\n') + '\n');
+  const n = bookingComments(s).length;
+  const r = summary(s, ['--session', 's2'], { PIPELINE_GUARD_LOG_FILE: file });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.cost.guardBlocks, r.json.cost.guardBySession, r.json.cost.total.usd], [2, { s2: 2 }, 42]);
+  assert.equal(bookingComments(s).length, n + 1);
+  assert.equal(JSON.stringify(decodeRecord(summaryBody(s)).record.cost), before, 'the record\'s cost section is untouched');
+  const none = summary(s, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(none, 0, none.stderr + none.stdout);
+  assert.equal(bookingComments(s).length, n + 1, 'no session and no log: nothing booked');
+  assert.equal(none.json.cost.total.usd, 42);
+});
+
+// A booking that cannot be made must not fail the summary; and a PR whose cost is unavailable books the sessions only (a guard count from a partial list would win over a fuller one).
+test('P summary: a refused booking is a warning (exit 0, summary written); with the cost unavailable only the sessions are booked, no guard count', () => {
+  const refused = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  const a = summary(refused, ['--session', 'bad id'], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.match(a.json.warnings.join('\n'), /sessions \/ guard counts were not booked/);
+  assert.equal(bookingComments(refused).length, 0);
+  assert.ok(summaryBody(refused).includes('record:'), 'the summary was still written');
+  const file = join(tmp(), 'guard-log.jsonl');
+  writeFileSync(file, [logLine('s2')].join('\n') + '\n');
+  const un = withComment(scenario(), existing(withCost({ entry: entry(), sessions: ['s1'] })));
+  un.fake.addComment({ body: '<!-- claude-pipeline:event:cost-booking:broken -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' });
+  const b = summary(un, ['--session', 's2'], { PIPELINE_GUARD_LOG_FILE: file });
+  assertExit(b, 0, b.stderr + b.stdout);
+  const posted = parseEvent(bookingComments(un).at(-1).body).data;
+  assert.deepEqual([posted.sessions, 'guardBlocks' in posted], [['s2'], false]);
 });
 
 test('R1-F2 P summary: an unreadable cost booking is a warning, not a silent cost: null (#958)', () => {

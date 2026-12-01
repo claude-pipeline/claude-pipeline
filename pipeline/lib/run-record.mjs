@@ -312,7 +312,7 @@ export function applyCheckpoint(record, patch, { host, now }) {
 // when it belongs to this PR, or when only the repo differs (a rename / transfer: kept whole, bound to the live slug, adoptRecord);
 // otherwise a fresh one is made from what the caller knows. An outcome that is not in
 // OUTCOMES is still shown in the comment, but never enters the record: it only adds a warning.
-export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, sessions, guardBlocks, guardBySession }) {
+export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now }) {
   const warnings = [];
   let base = existing;
   let carriedResumed = null;
@@ -327,8 +327,7 @@ export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, ou
   if (carriedResumed) patch.resumed = carriedResumed;
   if (head) patch.head = head;
   if (agentLogLine !== undefined) patch.agentLogLine = agentLogLine;
-  // Sessions named now join the ones already recorded; `guardBlocks` / `guardBySession` (counted by the caller from the guard log) replace the old counts.
-  if (sessions?.length || guardBlocks !== undefined) patch.cost = { ...(sessions?.length ? { sessions } : {}), ...(guardBlocks !== undefined ? { guardBlocks, ...(guardBySession !== undefined ? { guardBySession } : {}) } : {}) };
+  // (the run's sessions and guard-deny counts are cost bookings, posted by `P summary`; the record's cost section is never written here)
   if (OUTCOMES.includes(outcome)) {
     patch.outcome = outcome;
     patch.step = OUTCOME_STEP[outcome];
