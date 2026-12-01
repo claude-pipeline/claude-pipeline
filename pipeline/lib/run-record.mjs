@@ -132,8 +132,8 @@ function shapeProblem(r) {
   // Every reader (status block, checkpoint, resume plan) indexes these entries: one bad entry would throw in all of them.
   if (!r.tasks.every((t) => isPlainObject(t) && isStr(t.id) && t.id !== '' && t.id.length <= MAX_TASK_ID && (t.done === undefined || typeof t.done === 'boolean'))) return 'bad task';
   if (!r.history.every(isPlainObject)) return 'bad history entry';
-  // The status block prints these: an object or array where text belongs would throw in renderStatusBlock (#1010). `round` is a number (0 by
-  // default) or the text of `--round R`; maxMinutes a number or null (normaliseInFlight); the rest text or null.
+  // The status block prints these: an object or array where text belongs would throw in renderStatusBlock (#1010). `round` is a number from every writer
+  // (0 by default, `--round R` through intOption); a string is tolerated input; maxMinutes a number or null (normaliseInFlight); the rest text or null.
   if (!isStrOrNull(r.next) || !isStrOrNull(r.detail) || !isStrOrNull(r.head)) return 'bad next/detail/head';
   if (!(r.round == null || isStr(r.round) || typeof r.round === 'number')) return 'bad round';
   if (r.inFlight != null) {
