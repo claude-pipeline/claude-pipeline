@@ -296,7 +296,7 @@ export const run = guarded(async (argv, ctx) => {
       if (subRefusal) return { exitCode: EXIT.FAILED, output: { ok: false, reason: subRefusal.reason, error: subRefusal.error, currentContentHash: hash } };
       // Items that read as resolved but are not yet: a Claude-ruled follow-up with no issue, a fix made outside the file the finding names that no
       // later round confirmed (triage.mjs#reviewEligibilityProblems).
-      const eligibility = reviewEligibilityProblems(state);
+      const eligibility = reviewEligibilityProblems(state, gate);
       if (eligibility.length > 0) return { exitCode: EXIT.FAILED, output: { ok: false, reason: eligibility.join('; '), currentContentHash: hash } };
       // Last, once the review itself is valid: a body that names several issues after ONE closing keyword ("Closes #170, #171") closes only the
       // first on merge. Fixing it is a body edit, not a code change, so no round is owed (lib/closing-keywords.mjs).

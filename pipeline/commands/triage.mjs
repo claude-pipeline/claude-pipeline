@@ -23,6 +23,7 @@ import { STATE_VERSION_CAP_LOW, STATE_VERSION_CLAUDE, STATE_VERSION_DEFERRAL, ST
 import { askSummary, issuedRoundVariant, longReviewOf, processReviewSummary, recommendedWords, roundsFrom } from '../lib/round-ask.mjs';
 import { postMaxApply, fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
+import { readReviewGate } from '../lib/model-floor.mjs';
 import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } from '../lib/round-status.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { askFields, clickGate } from '../lib/click-ask.mjs';
@@ -1161,7 +1162,7 @@ async function roundRequest(rest, ctx) {
     try {
       // The follow-up recommendation uses the STRICT lookups (an unreadable record refuses it, as defer-fixes does); the admission check above stays tolerant.
       const strict = ownerGrantLookups({ repo: slug, pr });
-      shown = roundAskFields({ root, config, state, pr, gh, head, grants: asGrants(strict.grants), grantGap: strict.grantGap, warnings, longReview });
+      shown = roundAskFields({ root, config, state, pr, gh, head, grants: asGrants(strict.grants), grantGap: strict.grantGap, warnings, longReview, gate: readReviewGate({ env: ctx.env ?? process.env }) });
     } catch (err) {
       warnings.push(`the ask could not be summarised (${asciiLine(err?.message, 160)}): the line above still stands`);
     }
@@ -1217,7 +1218,7 @@ function tripWireOf({ state, config, root, head, k, shown, gh, longReview }) {
 
 // The display fields of the ask. `grants` is the same lookup the admission check used (any head); `grantGap` says why it found nothing ('provenance' = a record exists that cannot be
 // confirmed as the owner's). A lookup that fails here degrades to a warning and the extra-round recommendation: it never loses the ask (`defer-fixes` itself refuses on it).
-function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, warnings, longReview = null }) {
+function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, warnings, longReview = null, gate }) {
   const { rounds, cost, diff, since, open, notClean, trusted } = gatherRoundStatus({ root, config, state, pr, gh, warnings });
   let follow;
   try {
@@ -1236,7 +1237,7 @@ function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, w
       if (!warnings.some((w) => w.startsWith(refusal))) warnings.push(refusal); // (gatherRoundStatus already said it when it showed the open items as high)
       follow = { eligible: false, refusals: [refusal], ids: [], severities: [] };
     } else {
-      follow = deferEligibility(state, config, diff.files, { grants: readable(grants), grantGap: readable(grantGap), baseConfig: trusted.config });
+      follow = deferEligibility(state, config, diff.files, { grants: readable(grants), grantGap: readable(grantGap), baseConfig: trusted.config, gate });
     }
   } catch (err) {
     follow = { eligible: false, refusals: [`severity could not be judged (${asciiLine(err?.message, 120)})`], ids: [], severities: [] };
@@ -1293,7 +1294,7 @@ async function deferFixes(rest, ctx) {
     let eligible;
     let eligibleError = null;
     try {
-      eligible = deferEligibility(state, config, diff.files, { grants, grantGap, baseConfig: trusted.config });
+      eligible = deferEligibility(state, config, diff.files, { grants, grantGap, baseConfig: trusted.config, gate: readReviewGate({ env: ctx.env ?? process.env }) });
     } catch (err) {
       eligibleError = err;
     }
@@ -1424,7 +1425,7 @@ async function capDefer(rest, ctx) {
       if (diff.files === null) return no(`the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity`);
       const trusted = trustedBaseConfig(root, config);
       if (trusted.problem) return no(`severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})`);
-      const verdict = capLowDeferral(state, { config, baseConfig: trusted.config, files: diff.files, grants: asGrants(strict.grants), grantGap: strict.grantGap, policy: capLowPolicy([config, trusted.config]) });
+      const verdict = capLowDeferral(state, { config, baseConfig: trusted.config, files: diff.files, grants: asGrants(strict.grants), grantGap: strict.grantGap, policy: capLowPolicy([config, trusted.config]), gate: readReviewGate({ env: ctx.env ?? process.env }) });
       if (!verdict.apply) return no(...verdict.refusals);
       // The deferral rewrites every proposed accept, in whichever round it sits: one a published round already shows is not deferred after the fact (an unpublished later round does not change that).
       const shown = (published.state?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => i?.id)).filter((id) => verdict.ids.includes(id));

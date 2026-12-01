@@ -5,7 +5,7 @@
 //               agent `arbiter-fix`, proven at effort `medium` or higher.
 // The choice never decides WHETHER Fable runs (every Fable round still needs a proven pass: triage.mjs#fablePendingRounds), only how much
 // exploration it is asked for. Anything that is not clearly a fix round is `full`.
-import { applyPostMaxDefault, countsTowardCap, isAnchorRound, postMaxPolicy, reviewedByOpusSubstitute } from './triage.mjs';
+import { applyPostMaxDefault, countsTowardCap, postMaxPolicy } from './triage.mjs';
 import { DEFAULTS, baseConfigAt, loadConfig } from './config.mjs';
 import { GitError, diffFiles, effectiveReviewBase, mergeBase } from './git.mjs';
 import { matchAny } from './glob.mjs';
@@ -38,26 +38,8 @@ export function expectationOf(arbiter) {
     : { ...base, modelPrefix: FABLE_PREFIX };
 }
 
-// The round-fact part of the later-rounds reviewer rule (an Opus pass may review an ordinary later round only when ALL hold; anything else is Fable): pure, run by `arbiter needed` to choose and by `arbiter apply` to
-// re-check from the round itself (never from the stored choice). `scope`: what the pass reads; `range`: { from, to } it was given; `forcedFable`: --reviewer fable.
-// -> null (eligible) | { code: 'opus-not-eligible' | 'range-mismatch', reason }.
-export function opusRoundProblem(state, round, { scope, range, forcedFable = false }) {
-  const no = (reason, code = 'opus-not-eligible') => ({ code, reason });
-  if (forcedFable) return no('forced by --reviewer fable');
-  if (scope !== 'round') return no('a whole-PR pass');
-  if (round.reviewBaseKind !== 'previous') return no(`review base kind ${JSON.stringify(round.reviewBaseKind ?? null)} (only a plain previous-round slice may go to Opus)`);
-  if (round.wholePr === true) return no('a whole-PR round');
-  if (round.resolutionOnly === true) return no('resolution-only round');
-  if (round.fableRefresh === true) return no('fable refresh round');
-  if (reviewedByOpusSubstitute(round)) return no('its first review was an Opus substitute');
-  const rounds = state?.rounds ?? [];
-  const before = rounds[rounds.findIndex((r) => r.n === round.n) - 1];
-  if (before === undefined || range?.from !== round.fromHead || before.toHead !== round.fromHead || range?.to !== round.toHead || round.reviewBase !== round.fromHead) {
-    return no("the range is not the previous round's head to this round's head", 'range-mismatch');
-  }
-  if (!rounds.some((r) => r.n < round.n && isAnchorRound(r))) return no('no earlier Fable whole-PR review round');
-  return null;
-}
+// The round-fact part of the later-rounds reviewer rule lives in triage.mjs (the gates re-judge a stored Opus proof with it); `arbiter needed` / `apply` import it from here.
+export { opusRoundProblem } from './triage.mjs';
 
 // The effort(s) the proof accepts for an expectation: `high` exactly for full; `medium` or higher for fix-verify.
 export const acceptedEfforts = (expectation) => (expectation.brief === BRIEF_FIX_VERIFY ? effortsAtLeast(expectation.effort) : expectation.effort);

@@ -28,7 +28,7 @@ import { STATE_VERSION_OUT_OF_MODEL, STATE_VERSION_SAME_ON_BASE, saveState, stat
 import { extractJsonBlock, findSubagentTranscript, proveModel } from '../lib/transcript.mjs';
 import {
   MALFUNCTION_CAUSES, applyRulings, arbiterNeeded, fableFindingItems, finalizeWithoutArbiter, hasFableModel, isAnchorRound, isOwnerRuled, isProtectedFinal, needsHumanCause, provenNotStale, reuseRuled,
-  ruledCacheFrom, staleFableRounds, validateRulings,
+  opusRoundsNeedingReview, ruledCacheFrom, staleFableRounds, validateRulings,
 } from '../lib/triage.mjs';
 import {
   ensureRoundDir, excerptWindow, findRound, oneLine, patchRound, readFileOrFail, requireState, roundDir, sha256,
@@ -234,8 +234,8 @@ function writeConflictSides(round, root) {
 function writeFableDiff(state, round, root, gate) {
   // An earlier non-stale ANCHOR round (a Fable-model whole-PR pass): an Opus-only or scope-less history never makes a pass round-scoped, so it gets a whole-PR Fable pass that creates the anchor.
   const earlierProven = state.rounds.some((r) => r.n < round.n && isFableRound(r) && isAnchorRound(r) && provenNotStale(r, gate));
-  // Any stale round no whole-PR pass has replaced yet: this pass must read everything, or it could never replace it (staleFableRounds).
-  const replacesStale = staleFableRounds(state, gate).length > 0;
+  // Any stale round (a Fable proof below the floor, an Opus proof that needs a re-review) no whole-PR pass has replaced yet: this pass must read everything, or it could never replace it.
+  const replacesStale = staleFableRounds(state, gate).length > 0 || opusRoundsNeedingReview(state, gate).length > 0;
   let scope = earlierProven && round.fableRefresh !== true && !replacesStale ? 'round' : 'whole-pr';
   // A 'conflict' round per round needs both sides of every conflict written for Fable (it has no shell); when that cannot be done, this pass reads the whole PR.
   const sides = scope === 'round' && round.reviewBaseKind === 'conflict' ? writeConflictSides(round, root) : null;

@@ -1928,9 +1928,10 @@ test('roundTripWire: a cached ACCEPT and a post-max FOLLOW-UP are not new accept
 
 const FABLE = { 'claude-fable-5-2': 3 };
 const OPUS_IDS = { 'claude-opus-5-5': 3 };
-const proven = (n, models, arbiter = {}, rest = {}) => ({ n, fableRequired: true, items: [], arbiter: { proofOk: true, ...arbiter }, modelProof: { models }, ...rest });
+const proven = (n, models, arbiter = {}, rest = {}) => ({ n, fableRequired: true, items: [], toHead: `h${n}`, arbiter: { proofOk: true, ...arbiter }, modelProof: { models }, ...rest });
 const whole = (n) => proven(n, FABLE, { scope: 'whole-pr', reviewer: 'fable' });
-const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous', ...rest });
+// The facts `arbiter apply` stored for an ordinary Opus round: a plain previous-round slice, range h(n-1)..hn.
+const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus', range: { from: `h${n - 1}`, to: `h${n}` } }, { fromHead: `h${n - 1}`, reviewBase: `h${n - 1}`, reviewBaseKind: 'previous', ...rest });
 
 // Failure caught: an Opus pass completes a review that no Fable whole-PR pass ever read, or a proof that records no model / mixed families passes the gate.
 test('reviewerProofProblems: Opus without an earlier whole-PR Fable round, empty or mixed models and Opus evidence without fableRequired are refused', () => {
@@ -1956,6 +1957,31 @@ test('reviewerProofProblems: an Opus proof below MIN_OPUS or on a non-previous r
   assert.match(problems([whole(1), opusRound(2, { reviewBaseKind: undefined })]), /round 2: .*null/);
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2, { reviewBaseKind: 'conflict' }), whole(3)] }), []);
   assert.match(problems([whole(1), proven(2, { 'claude-opus-six': 3 }, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous' })]), /round 2: .*claude-opus-six/);
+});
+
+// Failure caught: completion checks only the base-kind label of a restored Opus proof, so one whose stored range is not previous-head..head, or that is really a refresh / resolution-only / whole-PR round, passes
+// although `arbiter apply` refuses it (R2-B3).
+test('R2-B3: a restored Opus proof whose range or round kind apply would refuse is refused until a later whole-PR Fable pass replaces it', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const moved = opusRound(2);
+  moved.arbiter = { ...moved.arbiter, range: { from: 'h0', to: 'h2' } };
+  const cases = [moved, opusRound(2, { fableRefresh: true }), opusRound(2, { resolutionOnly: true }), opusRound(2, { wholePr: true }), opusRound(2, { fromHead: 'h0' })];
+  for (const r2 of cases) {
+    assert.match(problems([whole(1), r2]), /round 2: .*state fable-refresh --pr 7/, JSON.stringify(r2));
+    assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), r2, whole(3)] }), [], 'a later whole-PR Fable pass replaces it');
+  }
+});
+
+// Failure caught: the supersession check uses the default gate, so under an owner hold below MIN_FABLE (or an owner-allowed id) the refresh pass is proven yet the gate keeps asking for `state fable-refresh` (R2-F1).
+test('R2-F1: a refresh pass proven under the owner\'s hold or allowance clears the Opus re-review problem when the registry gate is passed', () => {
+  const stale = [whole(1), opusRound(2, { reviewBaseKind: 'conflict' })];
+  const held = { threshold: 'claude-fable-5-1', allow: [] };
+  const oldFable = proven(3, { 'claude-fable-5-1': 3 }, { scope: 'whole-pr', reviewer: 'fable' });
+  assert.match(eligibilityProblems({ pr: 7, rounds: [...stale, oldFable] }).join(' | '), /round 2/, 'under the default gate the old Fable pass replaces nothing');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [...stale, oldFable] }, held), [], 'under the hold it is current');
+  const allowed = proven(3, { 'claude-fable-x': 3 }, { scope: 'whole-pr', reviewer: 'fable' });
+  assert.match(eligibilityProblems({ pr: 7, rounds: [...stale, allowed] }).join(' | '), /round 2/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [...stale, allowed] }, { threshold: 'claude-fable-5-2', allow: ['claude-fable-x'] }), []);
 });
 
 // Failure caught: a proven Fable round stored before rounds recorded a model id (no `arbiter.reviewer`) is refused by every gate and no command clears it; only a round whose `needed` stored a reviewer must record a model.

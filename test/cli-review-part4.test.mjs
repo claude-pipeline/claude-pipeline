@@ -800,6 +800,31 @@ test('review-complete and the final gate refuse a PR whose Fable round was prove
   assertExit(refreshOf(w), 2, 'nothing is stale any more');
 });
 
+// Failure caught: review-complete tells the operator to run `state fable-refresh` for an Opus proof below MIN_OPUS, but the command admits only stale Fable proofs and exits nothing-stale, so the PR is stranded (R2-B2).
+test('R2-B2: state fable-refresh admits a PR whose only stale proof is an Opus round, and its whole-PR Fable pass clears review-complete', (t) => {
+  const w = oldProofWorld(t, { models: { 'claude-fable-5-2': 1 } });
+  editState(w, (s) => {
+    const r1 = s.rounds[0];
+    s.rounds.push({
+      ...structuredClone(r1), n: 2, fromHead: r1.toHead, reviewBase: r1.toHead, reviewBaseKind: 'previous', items: [],
+      arbiter: { ...r1.arbiter, scope: 'round', reviewer: 'opus', range: { from: r1.toHead, to: r1.toHead } }, modelProof: { models: { 'claude-opus-5-0': 1 } },
+    });
+  });
+  const refused = w.cli(['review-complete', '--pr', '7']);
+  assertExit(refused, 1, refused.stdout + refused.stderr);
+  assert.match(refused.json.reason, /round 2: .*claude-opus-5-0.*run `pipeline state fable-refresh --pr 7`/);
+  const r = refreshOf(w);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.round, r.json.scope, r.json.staleRounds], [3, 'whole-pr', [{ round: 2, models: ['claude-opus-5-0'] }]]);
+  const { needed, applied } = proveRound(w, 3);
+  assertExit(applied, 0, applied.stdout);
+  assert.equal(needed.json.scope, 'whole-pr');
+  assert.equal(needed.json.reviewer, 'fable');
+  const ok = w.cli(['review-complete', '--pr', '7']);
+  assertExit(ok, 0, ok.stdout + ok.stderr);
+  assertExit(refreshOf(w), 2, 'nothing is stale any more');
+});
+
 test('R1-B3: a substitute-fable round under a raised floor is refused by review-complete with the working advice, and a proven fable-refresh round clears it', (t) => {
   const w = oldProofWorld(t, { models: { 'claude-fable-5-2': 1 } });
   editState(w, (s) => {
