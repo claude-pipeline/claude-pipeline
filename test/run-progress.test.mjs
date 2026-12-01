@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
-import { readSummaryComment, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { GhError } from '../pipeline/lib/proc.mjs';
@@ -404,6 +404,26 @@ test('writeRunRecord: when only the SECTIONS make the body too big, the error go
   assert.deepEqual(eventsOf(gh), []);
 });
 
+// Failure caught (R2-B1): the "is the record the cause?" probe measured the stored record PLUS the caller's patch, so a writable record that only tips over the
+// limit with a new --detail was replaced (tasks, cost, history gone) and the run-resumed event posted, for a patch that merely did not fit.
+test('writeRunRecord: a writable stored record that only tips over the limit with the caller\'s patch stays untouched (error goes up, no replacement, no event)', () => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15)); // ~4,000 chars each: a single field much bigger than that does not decode
+  const withLast = (last) => ({ ...plain(), ...junk, junk99: randomBytes(last).toString('base64') });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
+  const last = 10 + Math.floor(((64300 - rendered(withLast(10))) * 3) / 4);
+  const stored = withLast(last);
+  assert.ok(rendered(stored) > 64000 && rendered(stored) < 64600, `the stored record sits just under the limit (${rendered(stored)})`);
+  const gh = memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  const patch = { step: 'gate', detail: randomBytes(375).toString('base64') };
+  const build = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), patch, { host: 'pc-1', now: NOW });
+  assert.throws(() => rendered(build({ status: 'ok', record: readSummaryComment(gh, PR).record })), (err) => err.code === 'record-unwritable', 'stored + patch is over the limit');
+  assert.throws(() => writeRunRecord(gh, PR, { record: build, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
 // Failure caught (R1-B6): a stored `resumed: false` beat the fresh stamp in the fallback (nullish coalescing), so the replacement was written unmarked and eventless.
 test('recorder: a too-big record that stores resumed:false is still replaced marked resumed, with the event', () => {
   const gh = memoryGh([{ id: 7, body: hostileBody({ resumed: false }), user: { login: 'me' } }]);
@@ -482,4 +502,30 @@ test('writeRunRecord: a rate-limited run-resumed event post is not forgotten whe
   assert.ok(posted.record.resumed, 'the record written is marked resumed');
   assert.equal(eventsOf(gh).length, 1, 'the event was posted on the retry');
   assert.deepEqual(readSummaryComment(gh, PR).record.resumed, eventsOf(gh)[0].data);
+});
+
+// Failure caught (R2-B3): the first read held a record already marked resumed, a stale writer restored an ordinary one before the write, and only an INVALID first read was
+// carried, so the record was written unmarked and no event was posted.
+test('writeRunRecord: a resumed stamp the caller\'s first read held is restored when a stale writer erased it, and the event is posted', () => {
+  const stamp = { at: new Date(NOW).toISOString(), host: 'pc-2', head: HEAD };
+  const gh = memoryGh();
+  seed(gh, plain()); // what the stale writer left
+  const posted = writeRunRecord(gh, PR, { record: buildOn, firstRead: { status: 'ok', record: { ...plain(), resumed: stamp }, sections: '' }, host: 'pc-1', now: NOW });
+  assert.deepEqual(posted.record.resumed, stamp);
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, stamp);
+  assert.equal(eventsOf(gh).length, 1, 'the run-resumed event was posted');
+});
+
+// Failure caught (R2-B4): the stamp was dropped as soon as the event POST succeeded, so a rate-limited summary write retried on an ordinary record (restored by a stale writer
+// during the wait) saved it unmarked, disagreeing with the event.
+test('writeRunRecord: after the run-resumed event is posted, a rate-limited summary write keeps the stamp for the retry (event posted once)', () => {
+  const gh = memoryGh([{ id: 7, body: INVALID_BODY, user: { login: 'me' } }]);
+  const waits = rateLimitedOnce(gh, () => { // the summary write is limited; a stale writer restores an ordinary record meanwhile
+    gh.comments.find((c) => c.id === 7).body = `${MARKERS.summary}\n\n${encodeRecord(plain())}`;
+  });
+  const posted = writeRunRecord(gh, PR, { record: buildOn, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(waits.length, 1);
+  assert.ok(posted.record.resumed, 'the record returned is marked resumed');
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, eventsOf(gh)[0].data);
+  assert.equal(eventsOf(gh).length, 1, 'the event was not posted a second time');
 });

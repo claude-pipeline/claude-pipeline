@@ -253,6 +253,9 @@ test('checkpoint: a rate-limited write is retried on a fresh read, so a field an
   assert.equal(r.json.record.request, 'written by another session');
 });
 
+// The PR view the run recorder and checkpoint make (headRefOid first), answering one live head per call.
+const liveHeads = (heads) => ({ match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJsonSeq: heads.map((headRefOid) => ({ headRefOid, headRefName: 'agent/feature', baseRefName: 'main' })) });
+
 // Failure caught (R1-B3): the retried attempt applied the patch prepared for head A onto the record another session had since checkpointed at head B, setting record.head back to A and reporting success.
 test('checkpoint: a rate-limited write whose retry finds the record checkpointed at another head fails and writes nothing more', () => {
   const s = scenario();
@@ -268,12 +271,29 @@ test('checkpoint: a rate-limited write whose retry finds the record checkpointed
         { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' },
         { stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } },
       ] },
+      liveHeads([s.head, s.head, OTHER]), // the live PR head is what says "moved": the first attempt (record at an older head) finds it unmoved, the re-look after the wait finds it pushed past us
     ],
   }));
   const r = checkpoint(s, ['--step', 'verify']);
   assertExit(r, 2);
   assert.match(r.json.message, new RegExp(`PR head moved to ${OTHER}`));
   assert.equal(recordWrites(s.fake).length, 1, 'only the rate-limited PATCH was sent: the obsolete head was never written');
+});
+
+// Failure caught (R2-B2): another session pushed B and checkpointed B between this command's head check (A) and its first read of the comment, so BOTH reads show B and
+// the record head comparison passed: the patch prepared for A was laid over B's record.
+test('checkpoint: a record already checkpointed at a newer head before the first read is not overwritten (the live PR head decides)', () => {
+  const s = scenario();
+  const NEWER = 'c'.repeat(40);
+  s.fake.setScript(ghEntries({
+    prHead: s.head,
+    comments: [existingSummary({ record: baseRecord({ step: 'review', head: NEWER, request: 'written by another session' }) })],
+    extra: [PATCH_77, liveHeads([s.head, NEWER])],
+  }));
+  const r = checkpoint(s, ['--step', 'verify']);
+  assertExit(r, 2);
+  assert.match(r.json.message, new RegExp(`PR head moved to ${NEWER}`));
+  assert.deepEqual(recordWrites(s.fake), [], 'nothing was written over the newer checkpoint');
 });
 
 // Failure caught (R1-B1): the writer got neither a stamp nor `firstRead` from P checkpoint, so an invalid first read followed by a stale writer's ordinary record was saved unmarked with no event.
@@ -567,7 +587,7 @@ test('checkpoint --resumed: a usage error (exit 2: a record from a newer CLI, an
 const invalidSummary = () => ({ ...existingSummary({ record: baseRecord() }), body: `${MARKERS.summary}\n\nsome text\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->` });
 function staleWriterScenario() {
   const s = scenario();
-  const comments = { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[invalidSummary()], [existingSummary({ record: baseRecord() })]] };
+  const comments = { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[invalidSummary()], [existingSummary({ record: baseRecord({ head: 'a'.repeat(40) }) })]] }; // the stale writer's record carries the head of ITS checkpoint, older than the PR head (as every checkpointed record does)
   const views = [
     { match: '^pr view 12 --json title,headRefName,baseRefName,headRefOid', stdoutJson: { title: 'Feature', headRefOid: s.head, headRefName: 'agent/feature', baseRefName: 'main' } },
     { match: '^pr view 12 --json headRefName,baseRefName,headRefOid', stdoutJson: { headRefOid: s.head, headRefName: 'agent/feature', baseRefName: 'main' } },

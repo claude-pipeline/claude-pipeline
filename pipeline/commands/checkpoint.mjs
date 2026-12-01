@@ -151,10 +151,13 @@ export const run = guarded(async (argv, ctx) => {
     // (the guarded writer re-reads first, which only narrows the window for a concurrent writer's `resumed` mark: the run-resumed event is the durable evidence)
     // The record is built inside the writer, on its own read (again after a rate-limit wait, #276): the patch lands on the comment as it is when written.
     const build = (fresh) => {
-      // A retried attempt (after a rate-limit wait) can find the record another session checkpointed at a newer head: the patch was prepared for THIS head, so it must not be laid over that.
+      // The patch was prepared for THIS head: it must not be laid over a record another session checkpointed at a newer one (after a rate-limit wait, or between the head check and the
+      // first read). The record's own head cannot say "moved" (a stale writer's record carries an older head, and so does every record before its first checkpoint at this head),
+      // so a record at another head sends us to the live PR head, which does.
       const seen = fresh.status === 'ok' ? fresh.record.head : null;
-      if (seen && seen !== local && seen !== (existing.status === 'ok' ? existing.record.head : null)) {
-        throw new UsageError(`the PR head moved to ${seen} during the wait; re-run checkpoint`);
+      if (seen && seen !== local) {
+        const live = gh.prView(pr, [...VIEW_FIELDS]).headRefOid;
+        if (live !== local) throw new UsageError(`the PR head moved to ${live} during the wait; re-run checkpoint`);
       }
       const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
       for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
