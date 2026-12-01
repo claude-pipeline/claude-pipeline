@@ -375,7 +375,7 @@ test('recorder: a record with an unknown field nested far deeper than any writer
 });
 
 // Failure caught: the fallback must not loop or post a body GitHub rejects when the SECTIONS are what is too big.
-test('writeRunRecord: a fresh record that still does not fit (huge sections) throws a clear error and writes nothing', () => {
+test('writeRunRecord: a fresh record that is still too big (huge sections) throws a clear error and writes nothing', () => {
   const gh = memoryGh();
   assert.throws(
     () => writeRunRecord(gh, PR, { record: plain(), sections: 'x'.repeat(66000) }),
