@@ -1628,7 +1628,7 @@ function pathRunRefusal(rec, dir, ctx) {
   return refuse();
 }
 // (#942) A bare command name on a line that sets PATH runs the first file of that name in the directories the line sets (see lineSetDirs; the hook's own PATH is not looked in). A file found there is judged like the same program run by its path: a text file
-// under a name the guard reads by name is refused (#904, pathRunRefusal); any other program is read as a script (a system bin, as for a path, is not). A directory only known at run time on a line that mentions a guarded operation is refused, as for `source`.
+// under a name the guard reads by name is refused (#904, pathRunRefusal); any other program is read as a script (a system bin, as for a path, is not). A directory only known at run time on the typed line (not a script's) that mentions a guarded operation is refused, as for `source`.
 // Not found in the line's directories: the command is judged as before. `dirOf(entry)`: the directory the entry is looked up from (null: unknown).
 function barePathLookup(c, cmds, dirOf, dir, ctx, level) {
   const entries = c.bareRuns ?? [];
@@ -1667,7 +1667,8 @@ function barePathLookup(c, cmds, dirOf, dir, ctx, level) {
       }
     }
   }
-  if (unknown && judgedTexts(ctx).some((x) => GUARDED_WORDS.test(x))) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line mentions a guarded operation, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
+  // (R1-F1: only the line the agent typed (level 0); a project script or sourced file that sets PATH from a run-time value ($ROOT, $VIRTUAL_ENV, ${PATH:+:$PATH}) is everyday and is judged by what it runs)
+  if (level === 0 && unknown && judgedTexts(ctx).some((x) => GUARDED_WORDS.test(x))) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line mentions a guarded operation, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
   return null;
 }
 function checkScriptFile(sf, dir, ctx, level) {

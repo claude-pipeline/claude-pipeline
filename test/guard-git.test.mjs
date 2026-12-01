@@ -1816,6 +1816,23 @@ test('#942: a program of a folder the line sets that is only known at run time i
   for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls', 'PATH=$X/bin:$PATH git status']) assert.equal(evaluate(l, withFiles({})).decision, 'allow', l);
 });
 
+// (R1-F1) the run-time-directory refusal is for the line the agent typed: a project script that sets PATH from a run-time value before the branch push is everyday
+test('#942: a script or sourced file that sets PATH from a run-time value does not refuse the feature-branch push that follows it', () => {
+  const PUSH_OK = 'git push -u origin agent/x';
+  const ok = (line, files) => { const v = evaluate(line, withFiles(files)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  const testSh = '#!/bin/bash\nROOT=$(cd "$(dirname "$0")" && pwd); export PATH="$ROOT/node_modules/.bin:$PATH"; vitest run\n';
+  ok(`bash scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`./scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`source .venv/bin/activate && pytest && ${PUSH_OK}`, { '.venv/bin/activate': 'VIRTUAL_ENV=/work/repo/.venv\nPATH="$VIRTUAL_ENV/bin:$PATH"\nexport PATH\n' });
+  ok(`bash scripts/env.sh && ${PUSH_OK}`, { 'scripts/env.sh': 'export PATH="/opt/x/bin${PATH:+:$PATH}"\nvitest run\n' });
+  // kept: the line the agent typed itself, and a script's folder known to be a text program that pushes to the default branch
+  const v = evaluate(`PATH=$X/bin:$PATH tool x && ${PUSH_OK}`, withFiles({}));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /a directory this line sets PATH to is only known at run time/);
+  const w = evaluate('bash scripts/test.sh', withFiles({ 'scripts/test.sh': 'PATH=bin:$PATH tool x\n', 'scripts/bin/tool': SH_PUSH, 'bin/tool': SH_PUSH }));
+  assert.equal(w.decision, 'deny', 'a text tool in the script\'s known folder that pushes to the default branch');
+});
+
 test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
   const ok = (line, files = {}, o = {}) => { const v = evaluate(line, withFiles(files, o)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
   for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
