@@ -791,7 +791,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
     let total = 0;
     for (const [idx, c] of cmds.entries()) {
       // (#902: a wrapper's file lands in the directory its wrapper moved to first: both spellings are looked at)
-      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter(fileTarget).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
+      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter(fileTarget).filter((r) => r.dir !== true).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       if (!writer && redirects.length === 0) continue;
@@ -2559,13 +2559,15 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via } : {}) });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
 const fileTarget = (r) => typeof r.target === 'string' && r.target !== '' && r.target !== '/dev/null' && (r.kind === 'wrapper' || !FD_DUP.test(r.target));
 // what a wrapper's own file is called in a refusal
 const WRAPPER_FILE = { time: 'output', nohup: 'output', flock: 'lock' };
+// (#991) what npm puts in its cache directory (npm 11: logs, content, npx installs, the TUF root, the update notifier's stamp): each is judged as its own path, so a linked child that leads into a protected directory is caught
+const NPM_CACHE_CHILDREN = ['_logs', '_cacache', '_npx', '_tuf', '_update-notifier-last-checked'];
 // xargs is unwrapped by the parser, so its name only survives in the raw text.
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
 const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
@@ -5856,6 +5858,7 @@ function evaluateBashForFilesFrame(command, opts) {
     for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       for (const r of writeTargetsOf(c, cmds[ci + 1])) {
+        if (r.dir && r.layout === 'prefix') continue; // (#991 Rule C: npm writes nothing into its --prefix: the unknown-directory rules below ask a file's questions)
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
         const e = expandRefs(r.target ?? '', ctx);
@@ -5936,6 +5939,48 @@ function evaluateBashForFilesFrame(command, opts) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
     for (const r of writeTargetsOf(c, cmds[ci + 1])) {
       if (!fileTarget(r)) continue;
+      if (r.dir) { // (#991) a directory a package runner fills
+        checkDeadline(ctx.budget);
+        const tdirs = wrapperDirs(r);
+        const verbD = `\`${r.wrapper}\` writes its cache / log files (${r.via}) into`;
+        const denyDir = (D) => deny(`${verbD} ${D}, a protected pipeline directory or one inside it (${PROTECTED_MSG})`);
+        const nullBase = (D) => deny(`\`${r.wrapper}\` writes its cache / log files (${r.via}) into ${D} in a directory that cannot be told (a wrapper changed it), so the files it reaches cannot be checked; write the full path out`);
+        for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
+          const e = expandRefs(target, ctx);
+          if (r.layout === 'npm-cache') { // Rule A: npm's known layout, each child judged as a redirect target is (the config folder itself, their parent, stays allowed as a redirect into it is)
+            if (tdirs === null && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e)) return nullBase(target);
+            for (const child of NPM_CACHE_CHILDREN) {
+              checkDeadline(ctx.budget);
+              const hitA = judgeWrite(verbD, `${target.replace(/\/+$/, '')}/${child}`, tdirs ?? dirs, false);
+              if (hitA) return hitA;
+            }
+            continue;
+          }
+          if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
+            if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
+            const absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)))) return denyDir(target);
+            continue;
+          }
+          // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time
+          const cut = e.search(/[`$]/);
+          let K = cut < 0 ? e : e.slice(0, cut);
+          if (cut >= 0) K = K.slice(0, K.lastIndexOf('/') + 1); // (a segment cut by the run-time piece names no directory)
+          if (/^~(?:\/|$)/.test(K)) K = pathsFor().join(ctx.homePosix, K.slice(1));
+          const kAbs = isAbs(toPosix(K));
+          if (!kAbs && tdirs === null) return nullBase(target);
+          { const hitB = judgeWrite(verbD, target, tdirs ?? dirs, false); if (hitB) return hitB; } // (the word's own rule as a redirect's: not the run-time-name rule of the directories the LINE is in, that is asked of D's landings below)
+          const lands = kAbs ? [pathsFor().normalize(K)] : (tdirs ?? dirs).map((d) => (K ? pathsFor().join(d, K) : d));
+          for (const p of lands) {
+            checkDeadline(ctx.budget);
+            if (/[*?[]/.test(p)) continue; // (a glob: judgeWrite's globHit read it)
+            const rp = realResolve(p, ctx.api);
+            if ([p, rp].some((q) => ctx.hit(q) || ctx.hitAncestor(q) || ctx.hitTree(q) || ctx.hitInode(q))) return denyDir(target);
+          }
+          if (m.rawHit(target, tdirs ?? dirs)) return denyDir(target);
+        }
+        continue;
+      }
       if (r.kind === 'wrapper') {
         checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
         const tdirs = wrapperDirs(r);

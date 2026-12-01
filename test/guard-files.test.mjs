@@ -2704,3 +2704,131 @@ test('#902: more than 16 distinct wrapper output files on one command is refused
   assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
   w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
 });
+
+// ---- #991: a package runner's own cache / logs / store directory is a write target the files guard judges --------------------------------------------------------------------------------
+// The failure: `npx --cache <protected dir> ls` (and --logs-dir, --prefix, npm_config_cache=, HOME=) let the runner fill a protected pipeline directory with its debug log / cache while the guard saw only `ls`:
+// skipOpts dropped the option and its value, WRAPPER_OUTPUTS said the runners write 'none', and a prefix assignment is read only for a writer child. Rows marked (allowed on main) are the gap.
+// Rule A (npm's known layout: --cache, npm_config_cache, HOME/.npm): each of the cache's children (_logs, _cacache, _npx, _tuf, _update-notifier-last-checked) is judged as a `>` redirect target is, so the config
+// folder itself stays allowed (`ls > ~/.claude/new` is allowed on main). Rule B (--logs-dir, other tools' directories: the names inside are only known at run time): the word as a redirect, plus where it LANDS.
+// Rule C (--prefix, -C, npm_config_prefix: npm writes nothing there, measured): refused only when the word is a protected place or inside one.
+const R_H = '/home/u/.claude/hooks';
+const R_P = '/home/u/.claude/pipeline';
+const R_C = '/home/u/.claude';
+const R_TC = '~/.claude';
+const r991 = (rows, want, opts = {}) => {
+  for (const line of rows) {
+    const v = verdictOf(line, opts);
+    assert.equal(v.decision, want, `${line} -> ${v.reason ?? ''}`);
+  }
+};
+const linkedChild = (child, to = R_H) => ({ existsSync: (p) => p === `/tmp/c/${child}`, realpath: (p) => (p === `/tmp/c/${child}` ? to : p) });
+
+test('#991: a runner\'s cache / logs / store directory that is a protected directory (or inside one) is refused, in every spelling and behind every wrapper (allowed on main)', () => {
+  r991([
+    // the option, `=`, a prefix of its name, after the child words for npm exec, an abbreviation, the other tools' own spellings
+    `npx --cache ${R_H} ls`, `npx --cache=${R_H} ls`, `npm exec --cache ${R_H} -- ls`, `npm exec ls --cache ${R_H}`, `npx --cach ${R_H} ls`, `npx --cach --cache ${R_H} ls`, `npx --logs-dir=${R_H} ls`, `npx --logs-d ${R_H} ls`,
+    `pnpm dlx --cache-dir=${R_H} ls`, `pnpm dlx --store-dir=${R_H} ls`, `yarn dlx --cache-folder=${R_H} ls`, `bunx --cache-dir=${R_H} ls`, `pnpm dlx --cache ${R_H} ls`,
+    // inside the pipeline tree, and a relative word after a cd into it
+    `npx --cache ${R_P}/x ls`, `npx --logs-dir ${R_P}/x ls`, `cd ${R_H} && npx --cache c ls`, `cd ${R_H} && npx --logs-dir c ls`, `cd ${R_H} && pnpm dlx --store-dir c ls`,
+    // the environment: every spelling of the key, behind env / command / sudo / nohup, the other tools' keys, HOME
+    `npm_config_cache=${R_H} npx ls`, `NPM_CONFIG_CACHE=${R_H} npx ls`, `env npm_config_cache=${R_H} npx ls`, `command env npm_config_cache=${R_H} npx ls`, `sudo env npm_config_cache=${R_H} npx ls`,
+    `npm_config_logs_dir=${R_H} npx ls`, `pnpm_config_store_dir=${R_H} pnpm dlx ls`, `pnpm_config_cache_dir=${R_H} pnpm dlx ls`, `npm_config_virtual_store_dir=${R_H} npx ls`,
+    `HOME=${R_H} npx ls`, `HOME=${R_H} npm ls`, `env HOME=${R_H} npx ls`,
+    // empty OPTION value = the current directory (npm measured): standing in a protected directory, the log lands there
+    `cd ${R_H} && npx --logs-dir= ls`, `cd ${R_H} && npx --cache= ls`, `cd ${R_H} && npx --cache '' ls`, `cd ${R_H} && npx --logs-dir '' ls`,
+    // not unwrapped or writer children named the directory before too; the reason is the runner's now (R2-1)
+    `npm --cache ${R_H} exec ls`, `npm exe --cache ${R_H} ls`, `npm view r --cache ${R_H}`, `npm_config_cache=${R_H} npm view r`, `pnpm --store-dir ${R_H} dlx ls`,
+  ], 'deny');
+  // the empty value, standing in the hooks directory (cwd), no `cd` needed
+  r991(['npx --logs-dir= ls', 'npx --cache= ls'], 'deny', { cwd: R_H });
+  const why = verdictOf(`npx --cache ${R_H} ls`).reason;
+  assert.match(why, /`npx` writes its cache \/ log files \(--cache\) into/);
+  assert.match(why, /which is a protected pipeline file or the directory that holds it/);
+});
+
+test('#991: --prefix / -C / npm_config_prefix (layout prefix, Rule C): refused when the word is a protected directory or inside one, a glob or a physical `..` path that reaches it; a safe word is allowed (allowed on main)', () => {
+  r991([`npx --prefix ${R_H} ls`, `npm exec --prefix ${R_H} ls`, `npm_config_prefix=${R_H} npx ls`, `npx -C ${R_H} ls`, `npx --prefix=${R_H} ls`, `npx --prefi ${R_H} ls`, `npx --prefix "${R_H}/$X" ls`, `npx --prefix ${R_P}/x ls`,
+    `npx --prefix ${R_C}/hoo* ls`, `cd ${R_H} && npx --prefix . ls`], 'deny');
+  const link = { existsSync: (p) => p === '/tmp/l', realpath: (p) => (p === '/tmp/l' ? `${R_C}/x` : p) };
+  r991([`npx --prefix /tmp/l/../hooks ls`, `npx --logs-dir /tmp/l/../hooks ls`, `npx --cache /tmp/l/../hooks ls`], 'deny', link);
+  // controls (npm writes nothing into its prefix; these are everyday and stayed allowed): the config folder itself and a plugin folder inside it are not a PROTECTED name
+  r991([`npx --prefix ./tools ls`, `npx --prefix . eslint .`, `npx --prefix /home/u/proj* ls`, `npx --prefix ${R_TC} ls`, `npm --prefix ${R_TC}/plugins/x install`, `npm install --prefix ${R_C}/mcp-servers/foo`,
+    `npx --prefix ${R_C}/plugins/x eslint .`, `cd "$Z" && npm --prefix web run build`, `cd "$Z" && npm --prefix "$Y" run build`, `cd "$Z" && npx --prefix "$Y" ls`, `sudo -D /x npm --prefix web run build`], 'allow');
+  r991(['npm --prefix web run build'], 'allow', { cwd: '/home/u' });
+});
+
+test('#991: controls that stay allowed: a safe directory, the config folder itself for npm\'s known layout, a run-time word, the child\'s own --cache, `--global` is no directory option', () => {
+  r991([`npx --cache /tmp/c ls`, `npx --cache /home/u ls`, `npx --cache ${R_C} ls`, `npx --cache ${R_TC} ls`, `npx --cache "$X" ls`, `npx --cache ~ ls`, `npm_config_cache=/tmp/c npx ls`, `NPM_CONFIG_CACHE=/tmp/c npx ls`, `npx -c true`,
+    `pnpm dlx --cache-dir=/tmp/c ls`, `pnpm dlx --store-dir /tmp/s ls`, `npx --logs-dir /tmp/l ls`, `npx --logs-dir "$X" ls`, `npx --logs-dir sub ls`, `npx --logs-dir ~ ls`, `npx eslint --cache .`, `npx --cache c ls`,
+    `npm_config_cache=${R_H} env -u npm_config_cache npx ls`, `HOME=/tmp/h npx ls`, `HOME=${R_H} pnpm dlx ls`, `npm_config_cache= npx ls`, `npx ls`, `npm install --global typescript`, `sudo -D /x npm install --global typescript`,
+    `npm ci --cache .npm --prefer-offline`, `npm_config_cache=$(mktemp -d) npx -y foo`, `npx --cache /tmp/c --logs-dir /tmp/l -y foo`, `cd "$Z" && npx --cache /tmp/c ls`, `cd "$Z" && npx --logs-dir /tmp/l ls`, `npx --logs-dir /home/u/proj* ls`], 'allow');
+  // (deny on a build that reads `--cache` ALSO as an abbreviation of `--cache-dir`: the second record's unknown-layout rule refuses the config folder)
+  assert.equal(verdictOf(`npx --cache ${R_C} ls`).decision, 'allow');
+});
+
+test('#991: Rule B reads the directory\'s own landing: a glob that reaches a protected place, the config folder or home as an unknown-layout directory, a physical path through a link', () => {
+  r991([`npx --logs-dir ${R_C}/hoo* ls`, `pnpm dlx --store-dir ${R_C}/hoo* ls`, `pnpm dlx --store-dir ${R_C} ls`, `pnpm dlx --store-dir ${R_TC} ls`, `pnpm dlx --store-dir ${R_C}/other ls`, `npx --logs-dir ${R_C}/other ls`,
+    `pnpm dlx --store-dir "${R_H}/$X" ls`, `pnpm dlx --store-dir ${R_H}/$X ls`, `pnpm dlx --store-dir ${R_C}/pl$X ls`], 'deny');
+  r991([`pnpm dlx --store-dir ~ ls`, `pnpm dlx --store-dir /home/u/proj* ls`, `pnpm dlx --store-dir "$X" ls`], 'allow');
+  // a run-time piece with a relative word after a cd nobody can read: the null base is refused for a relative word, an absolute word is judged on its own
+  r991([`cd "$Z" && pnpm dlx --store-dir s ls`, `sudo -D /x pnpm dlx --store-dir s ls`], 'deny');
+  r991([`cd "$Z" && pnpm dlx --store-dir /tmp/s ls`, `sudo -D /x pnpm dlx --store-dir /tmp/s ls`], 'allow');
+});
+
+// Failure caught (R1-4 / R2-2): npm's cache children are judged as paths of their own, so a LINKED child that resolves into a protected directory is caught; `_logs` is never dropped from the judgement
+// (an uncertain removal of the logs-dir override, an empty override and a definite one all leave `_logs` possible).
+test('#991: a linked cache child (_logs, _cacache, _npx, _tuf, _update-notifier-last-checked) that resolves into a protected directory is refused; the same line with no link is allowed', () => {
+  for (const child of ['_logs', '_cacache', '_npx', '_tuf', '_update-notifier-last-checked']) {
+    r991(['npx --cache /tmp/c ls', 'npm_config_cache=/tmp/c npx ls', 'npm exec --cache /tmp/c -- ls'], 'deny', linkedChild(child));
+  }
+  r991(['npx --cache /tmp/c ls'], 'allow');
+  // _logs stays in the judgement with no override, an empty override, a definite override, an uncertain removal of the override
+  r991(['npx --cache /tmp/c ls', 'npx --cache /tmp/c --logs-dir= ls', 'npx --cache /tmp/c --logs-dir=/tmp/l2 ls', 'npm_config_logs_dir=/tmp/l2 env --foo -u npm_config_logs_dir npx --cache /tmp/c ls'], 'deny', linkedChild('_logs'));
+  r991(['npm_config_logs_dir=/tmp/l2 env --foo -u npm_config_logs_dir npx --cache /tmp/c ls'], 'allow');
+  // the directory itself linked into a protected place: judged on its real path too (an unknown-layout directory)
+  r991(['pnpm dlx --store-dir /tmp/s ls'], 'deny', { existsSync: (p) => p === '/tmp/s', realpath: (p) => (p === '/tmp/s' ? R_H : p) });
+});
+
+test('#991: hard cases of the word: a run-time part, a brace list, a relative word after a cd or a `..`; parity with the redirect rows (`typeset -i`, `$_`)', () => {
+  r991([
+    `npx --cache "${R_H}/$X" ls`, `npx --cache ${R_C}/{hooks,x} ls`, `npx --logs-dir ${R_C}/{hooks,x} ls`, `cd ${R_C} && npx --cache hooks ls`, `cd ${R_C}/x && npx --cache ../hooks ls`, `cd ${R_C}/x && npx --logs-dir ../hooks ls`,
+    // main refuses the redirect twin of each: `typeset -i D=3; ls > $D` and `ls H; ls > "$_"`
+    `typeset -i D=3; npx --cache $D ls`, `ls ${R_H}; npx --cache "$_" ls`,
+  ], 'deny');
+  r991([`cd ${R_C}/x && npx --cache ../y ls`, `npx --cache /tmp/{a,b} ls`], 'allow');
+});
+
+// Failure caught (edit 11): the refusals the change adds on purpose, pinned so they are named, not accidental (a relative cache after a cd nobody can read may land in a protected directory; another tool's key read as a union).
+test('#991: accepted new refusals: a relative cache after an unreadable cd or sudo -D, another tool\'s key with a protected value', () => {
+  r991([`cd "$Z" && npx --cache c ls`, `sudo -D /x npx --cache c ls`, `YARN_CACHE_FOLDER=${R_H} npx ls`, `BUN_INSTALL_CACHE_DIR=${R_H} npx ls`, `YARN_CACHE_FOLDER=${R_H} npm run build`], 'deny');
+});
+
+// Failure caught: the old accidental denies (the value became the child word of a writer) and the writer-child denies are still refused, now for the runner's own reason where the runner is the writer.
+test('#991: unchanged denies stay denies: a writer child or a non-unwrapped writer naming the directory', () => {
+  r991([`npm install --cache ${R_H}`, `npm ci --prefix ${R_H}`, `npx --cache ${R_H} touch x`, `npm_config_cache=${R_H} npx touch x`, `npx --workspace ${R_H} touch x`, `npx --logs-dir ${R_H} ls`, `pnpm dlx --cache-dir ${R_H} ls`,
+    `yarn dlx --cache-folder ${R_H} ls`, `bunx --cache-dir ${R_H} ls`, `npm ls --cache ${R_H}`, `npm root --cache ${R_H}`, `npm --cache ${R_H} --version`], 'deny');
+});
+
+// Failure caught: the Windows spellings that bash really hands the runner (quoted backslashes, forward slashes) were allowed; the UNQUOTED backslash spelling reaches npm without its backslashes (bash drops them), so it names no
+// protected path and stays allowed, as its `>` twin does on main.
+test('#991: Windows: a quoted-backslash or forward-slash spelling of a protected directory is refused; the unquoted backslash spelling is the word bash really passes (allowed, as its redirect twin)', () => {
+  const W = { ...WIN, cwd: 'C:\\repo' };
+  const WB = 'C:\\Users\\u\\.claude\\hooks';
+  const WF = 'C:/Users/u/.claude/hooks';
+  r991([`npx --cache '${WB}' ls`, `npx --cache "${WB}" ls`, `npx --cache ${WF} ls`, `npx --cache=${WF} ls`, `npx --logs-dir=${WF} ls`, `npm_config_cache=${WF} npx ls`, `npx.cmd --cache ${WF} ls`, `pnpm dlx --store-dir ${WF} ls`,
+    `cd ${WF} && npx --cache c ls`, `npx --prefix ${WF} ls`], 'deny', W);
+  r991([`npx --cache ${WB} ls`, `npx --cache C:/tmp/c ls`], 'allow', W);
+  assert.equal(verdictOf(`ls > ${WB}\\x`, W).decision, 'allow', 'the redirect twin is allowed on main too');
+});
+
+// Failure caught: the cap row off by one (a `--cache` is ONE record) or the directory records escaping the cap of 16 shared with the file records; the over-cap text names "output files".
+test('#991: the shared cap of 16 counts directory records: 15 files + 1 directory is allowed, 15 files + 2 directories and 17 directories are refused with the over-cap text; a repeated directory counts once', () => {
+  const t15 = Array.from({ length: 15 }, (_, i) => `time -o /tmp/t${i}`).join(' ');
+  r991([`${t15} npx --logs-dir /tmp/l ls`, `${t15} npx --cache /tmp/c ls`, `${t15} npx --cache /tmp/c --cache /tmp/c ls`], 'allow');
+  for (const line of [`${t15} npx --logs-dir /tmp/l --cache /tmp/c ls`, `npx ${Array.from({ length: 17 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`]) {
+    const v = verdictOf(line);
+    assert.equal(v.decision, 'deny', line);
+    assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
+  }
+  r991([`npx ${Array.from({ length: 16 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`], 'allow');
+});
