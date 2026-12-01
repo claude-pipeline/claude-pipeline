@@ -248,6 +248,14 @@ const envLong = (name) => (ENV_LONG.includes(name) ? name : (ENV_LONG.filter((o)
 // `coproc exit 1`: a child; `time`, `builtin`, `noglob`) may leave no shell either: `wrapped` / `spawn` are no current-shell exit. A `coproc { exit 1; }` group is judged by its level (git-policy settle: `co`).
 // One rule for the files guard (cd narrowing) and the git guard (settle, orExits, the group proof exitFollows, the snapshot restore).
 export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && /^\d{1,3}$/.test(c.argv[1])));
+// A plain `continue` / `break` (alone or with the literal count 1, no wrapper / child / redirect, as plainExit): inside the body of a loop it leaves that body just as a plain exit does, the rest of the body is not reached.
+// `continue 2` / `break 2` end an OUTER loop's turn and prove nothing here.
+const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
+// The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
+// and in no subshell, substitution, `bash -c` text, process substitution, coproc or pipeline stage of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
+// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. Only the plain `|| continue` / `|| break` form: `|| { …; continue; }` stays refused in loop texts, see #699.)
+export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
+  && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc && u.sep !== '|'));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
 export function shapeAt(shape) {
   const evAt = new Map();
