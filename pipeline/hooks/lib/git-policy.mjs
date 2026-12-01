@@ -3484,7 +3484,8 @@ function evalString(str, startDir, ctx, level, child = false) {
     trackers = trackers.filter((x) => {
       if (!x.up.every((e, k) => c.up[k] === e)) return false; // (its level has ended: the rule of that level took over)
       // (#699: the failure group of a loop body's change, validated by exitOfGroup: its commands run only when the change failed (the walk's state is unknown there, see failGroup); the leaving command that ends it proves the change for the rest of the body, as a plain `|| exit`)
-      if (failGroup !== null && failGroup.tracker === x && i <= failGroup.to) return i === failGroup.to ? exits(x) : true;
+      const grp = failGroup?.tracker === x ? failGroup : leaveGroup?.tracker === x ? leaveGroup : null;
+      if (grp !== null && i <= grp.to) return i === grp.to ? exits(x) : true;
       if (x.soft) return true;
       const deeper = c.up.length > x.up.length;
       const own = deeper ? c.up[x.up.length] : c;
@@ -3582,6 +3583,8 @@ function evalString(str, startDir, ctx, level, child = false) {
   // directory on the old branch, so they are walked with the state unknown. `to`: the index of the group's exit; `snap`: the state the cd / checkout left, put back for the commands after the group unless `doubt`:
   // the change was not certain (certainChange: it may not have run, or only for a chain), then the state stays unknown (R2-F1). A branch entry first made in the group is unknown after it (R2-B1).
   let failGroup = null;
+  // (#699 R3-B2: a handler that is not inert and opens no failure group (see the opening) still surely ends in a plain leave of the body: the change is proven for the rest of that body at that leave, as for the group form: only settle reads it)
+  let leaveGroup = null;
   // #609: a non-inert group in a CHILD-run text (`bash s.sh`: a child shell does not inherit the caller's functions, so the written `exit` ends the child) whose exit is a verified literal exit of the shell that runs the text: the forget is deferred to the END of the text (the commands after the group run only when the group did not)
   let pendingForget = false;
   // #352 R6: the loops being walked, outermost first, each a frame: its range, the state at its entry, its carry (what its body may leave for the next iteration), the places its body can start in and
@@ -3896,7 +3899,9 @@ function evalString(str, startDir, ctx, level, child = false) {
       // (#699 R3-B1 / F2 / F1: one gate for a loop text (no shape): a handler that is not inert opens a group only when its exit ends everything the walk still judges: level 0, a plain `exit`, not under a child (a subshell, a coproc, a pipeline stage); every other one keeps the merge-base reading, its commands stay as walked)
       const groupTo = changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) ? exitOfGroup(i) : -1;
       const loopExit = groupTo >= 0 && !cmds.shape && cmds[groupTo].argv[0] === 'exit' && level === 0 && !exitUnderChild(cmds[groupTo]);
-      if (groupTo >= 0 && (cmds.shape ? !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx))) : loopExit || cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)))) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null, loopExit };
+      const groupOpens = groupTo >= 0 && (cmds.shape ? !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx))) : loopExit || cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)));
+      if (groupTo >= 0 && !groupOpens && x.loopOnly) leaveGroup = { to: groupTo, tracker: x };
+      if (groupOpens) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null, loopExit };
       if (how) {
         trackers.push(x);
         const top = levels?.[levels.length - 1];

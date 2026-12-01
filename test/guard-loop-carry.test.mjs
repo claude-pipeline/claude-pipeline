@@ -808,6 +808,15 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
   // (round 3, F1: a loop that is the LAST stage of a pipeline runs in a child too: its exit ends only that child, the handler's switch of main is the repository's)
   denied('loop as the last pipeline stage, push after done', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH, R);
   denies('in a script, loop as the last pipeline stage, push after done', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; ${H}`) }, BRANCH);
+  // (round 3, B2: a handler that is not inert but surely ends in a plain jump of this loop proves the change for the rest of THAT body, whatever it does before the jump: the failure path never reaches past it. After the loop it is not proven)
+  for (const [what, line, files] of [
+    ['switch, pwd then break, push in the body', `for b in a; do git switch agent/x || { pwd; break; }; ${H}; done`, {}],
+    ['switch, pwd then continue, push in the body', `for b in a b; do git switch agent/x || { pwd; continue; }; ${H}; done`, {}],
+    ['cd, ls then continue, push in the body', `for d in sub1 sub2; do cd sub1 || { ls; continue; }; ${H}; cd ..; done`, sub],
+    ['in a script, switch, pwd then break, push in the body', RUN_SH, script('echo', `for b in a; do git switch agent/x || { pwd; break; }; ${H}; done`)],
+  ]) allows(what, line, files);
+  denied('switch, a handler that switches main then breaks, push after done', `for b in a b; do git switch agent/x || { ${SWITCH_MAIN}; break; }; ${H}; done; ${H}`, BRANCH);
+  denied('switch, pwd then break, push after done', `for b in a b; do git switch agent/x || { pwd; break; }; ${H}; done; ${H}`, BRANCH);
   // (round 3, B1 / F2: a handler that is not inert and ends in a plain exit opens no failure group unless that exit ends everything the walk judges (level 0, not under a child): the merge-base reading,
   // what its commands did stays as walked, no branch of another repository is forgotten. Allowed on origin/main too)
   for (const [what, line, files] of [
