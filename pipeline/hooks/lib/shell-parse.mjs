@@ -2450,9 +2450,9 @@ function startupScan(argv, lit, zsh) {
 // Values a startup variable may have for `cmd`: its own prefix (`BASH_ENV=f.sh bash`, `env BASH_ENV=f.sh bash`) replaces every other
 // source; otherwise every bare or `export`/`declare`/... assignment anywhere on the line (exported or not, before or after,
 // reached or not), `inherited(name)` (the policy's own variable tracking) and the hook's environment. Values are words as written.
-function startupValues(cmd, cmds, name, env, inherited) {
+function startupValues(cmd, cmds, name, env, inherited, keepEmpty = false) {
   const own = cmd.env && Object.hasOwn(cmd.env, name) ? cmd.env[name] : undefined;
-  if (own !== undefined && own !== '') return [own];
+  if (own !== undefined && (own !== '' || keepEmpty)) return [own];
   const out = new Set(inherited(name));
   for (const c of cmds) {
     if (!c.argv.length) { if (Object.hasOwn(c.env, name)) out.add(c.env[name]); continue; }
@@ -2464,7 +2464,7 @@ function startupValues(cmd, cmds, name, env, inherited) {
   }
   for (const k of Object.keys(env ?? {})) if (k.toUpperCase() === name && typeof env[k] === 'string') out.add(env[k]);
   out.delete(undefined);
-  out.delete('');
+  if (!keepEmpty) out.delete('');
   return [...out];
 }
 
@@ -2490,10 +2490,11 @@ export function shebangShell(text) {
 
 // The values PATH may have for `cmd` (words as written), where zsh looks up `=tool`: its own prefix replaces every other source, unless it
 // refers to `$PATH` (`PATH=bin:$PATH cmd`), which stands for them; those are every assignment on the line, what the policy knows and the hook's environment.
+// (R1-B11) An explicitly empty PATH (`PATH= cmd`, `export PATH=; cmd`) is kept as '': bash looks a bare name up in the current directory then (lineSetDirs reads the empty component as `.`).
 export function pathValuesOf(cmd, cmds = [], { env = {}, inherited = () => [] } = {}) {
-  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') && cmd.env.PATH !== '' ? cmd.env.PATH : undefined;
+  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') ? cmd.env.PATH : undefined;
   if (own !== undefined && !/\$\{?PATH\b/.test(own)) return [own];
-  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited)])];
+  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited, true)])];
 }
 
 // What the line assigns to the startup variables, for the scripts it runs in this shell (`BASH_ENV=f.sh; source outer.sh`): {NAME: [values]}.

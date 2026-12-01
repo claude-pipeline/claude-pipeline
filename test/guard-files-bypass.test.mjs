@@ -791,6 +791,15 @@ test('#942: a script found in a folder the line puts on PATH is judged like the 
   assert.equal(bash(`PATH=${PROJ}/ok:${PROJ}/bin:$PATH tool x`, PROJ, inProj({ 'ok/tool': HARMLESS_TEXT, 'bin/tool': SH_WRITE })).decision, 'allow', 'the first match runs');
 });
 
+// (R1-B11) an explicitly empty PATH is the current directory in bash: `PATH= helper` runs ./helper
+test('#942: an explicitly empty PATH looks the program up in the current directory', () => {
+  for (const l of ['PATH= helper x', 'export PATH=; helper x', 'PATH=; helper x', "PATH='' helper x", 'PATH=: helper x']) {
+    assert.equal(bash(l, PROJ, inProj({ helper: SH_WRITE })).decision, 'deny', l);
+    assert.equal(bash(l, PROJ, inProj({ helper: HARMLESS_TEXT })).decision, 'allow', `${l} (harmless)`);
+    assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', `${l} (nothing found)`);
+  }
+});
+
 test('#942: a TEXT file under a name the parser reads by name is refused (#904 rule), a binary is not; git / gh keep the verdict of the file they hold (the files guard reads them as plain programs)', () => {
   for (const n of ['env', 'bash', 'node', 'sudo']) {
     const l = `PATH=${PROJ}/bin:$PATH ${n} x`;
