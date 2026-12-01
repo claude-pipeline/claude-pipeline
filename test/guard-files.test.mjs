@@ -1064,6 +1064,31 @@ test('#58 owner-go: running the recorder by hand (installed or a source copy) is
   ]) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// #884. Failure caught: `node --check` of a recorder library (a parse-only syntax check that runs nothing) was refused like running it, so an agent editing one could not check its own syntax.
+// The deny rows are the ways a "check" line could still run the file or load code: each must stay refused.
+test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any other way of running or loading around a library stays refused', () => {
+  for (const lib of ['owner-go', 'owner-go-click', 'owner-go-click-hook', 'live-db-go', 'live-db-auto', 'db-refs']) {
+    assert.equal(bash(`node --check pipeline/hooks/lib/${lib}.mjs`), 'allow', lib);
+  }
+  for (const cmd of [
+    'node -c pipeline/hooks/lib/owner-go.mjs',
+    'nodejs --check pipeline/hooks/lib/db-refs.mjs',
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'node --check --import ./x.mjs pipeline/hooks/lib/live-db-auto.mjs', // (--import runs a preload)
+    'node -r ./x.cjs --check pipeline/hooks/lib/owner-go.mjs', // (-r runs a preload)
+    'NODE_OPTIONS=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (an assignment prefix carries a preload)
+    'node pipeline/hooks/lib/owner-go.mjs --check', // (the file comes first: this RUNS it)
+    'node --check pipeline/hooks/lib/owner-go.mjs && node pipeline/hooks/lib/owner-go.mjs', // (a second command runs it)
+    'bun --check pipeline/hooks/lib/owner-go.mjs', // (another runtime)
+    "node --check - <<< 'import \"./pipeline/hooks/lib/owner-go.mjs\"'", // (a program from stdin that names a library)
+    'node --check pipeline/hooks/lib/owner-go.mjs < /tmp/in.mjs', // (a stdin source on the check)
+    'node --check pipeline/hooks/lib/owner-go.mjs pipeline/hooks/lib/db-refs.mjs', // (a second file)
+    'echo x | node --check pipeline/hooks/lib/owner-go.mjs', // (the receiving side of a pipe)
+    'node --check pipeline/hooks/lib/owner-go.mjs$X', // (a file word built at run time)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #472 (Task 7): the click libraries record an owner "merge" from a dialog answer. A pending marker keeps the capture-time hook fingerprint the hook passed in, so a hand-run
 // recorder with an injected check would write a pending with a made-up capture. Running them by hand is refused on every route, like the recorder itself.
 test('#472 owner-go-click: running the click libraries by hand (a path, program text, a heredoc, a here-string) is refused; reading, testing and committing them is not', () => {
