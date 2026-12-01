@@ -1672,6 +1672,15 @@ test('#991: the walk: a dash-leading word after a directory option is also read 
   assert.deepEqual(dirRecs('pnpm exec --store-dir /x ls'), [rec('/x', 'pnpm', 'unknown')]);
 });
 
+// Failure caught (#1054 item 2): pnpm's own working-directory option was no record at all (and a glued `-CD` made the walk skip the subcommand word as its value): `pnpm -C D install` fills D/node_modules unseen.
+test('#1054: pnpm -C / --dir (separate, `=`, glued) of an install-family subcommand records the directory and its node_modules; another subcommand records nothing', () => {
+  for (const line of ['pnpm -C /x install', 'pnpm --dir /x install', 'pnpm -C=/x install', 'pnpm -C/x install', 'pnpm --dir=/x i', 'pnpm install -C /x', 'pnpm add y --dir=/x']) {
+    assert.deepEqual(dirRecs(line).map((r) => r.target), ['/x', '/x/node_modules'], line);
+    assert.ok(dirRecs(line).every((r) => r.wrapper === 'pnpm' && r.layout === 'prefix'), line);
+  }
+  for (const line of ['pnpm -C /x ls', 'pnpm -C /x exec ls', 'pnpm -C /x run build', 'pnpm install -- -C /x', 'yarn -C /x install']) assert.deepEqual(dirRecs(line), [], line);
+});
+
 // Failure caught (edit 6): env keys the list did not hold (`pnpm_config_cache_dir`, `npm_config_virtual_store_dir`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`) and `HOME`, under which npm writes <HOME>/.npm/_logs.
 test('#991: environment keys: every [p]npm_config_<directory option>, the yarn / bun keys, and HOME for npx / npm (<HOME>/.npm, the npm layout); removal by env -u / -i is honoured; an unsure env option keeps it', () => {
   for (const [line, want] of [

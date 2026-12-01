@@ -2898,6 +2898,13 @@ test('#991 R1-B2: a directory option after the pnpm / yarn install subcommand is
   r991(['pnpm install', 'pnpm install --frozen-lockfile', 'pnpm install --store-dir /tmp/s', 'yarn install --cache-folder /tmp/c', `pnpm ls --store-dir ${R_C}/other`, `pnpm eslint --cache-dir ${R_C}/other`, `pnpm install -- --store-dir ${R_C}/other`], 'allow');
 });
 
+// Failure caught (#1054 item 2): pnpm's `-C D` / `--dir D` (and the glued `-C=D`, `-CD`, `--dir=D`) names the folder `pnpm install` fills with node_modules / its virtual store; with D a pipeline directory the install
+// wrote into it unseen. Only an install-family subcommand writes there: `pnpm -C D ls` and a safe D stay allowed.
+test('#1054: pnpm -C / --dir of an install-family subcommand is a prefix-style directory write; another subcommand, or a directory above the protected one, stays allowed', () => {
+  r991([`pnpm -C ${R_H} install`, `pnpm --dir ${R_H} install`, `pnpm install -C=${R_H}`, `pnpm -C${R_H} add x`, `pnpm install --dir=${R_H}`, `pnpm add x -C ${R_H}`], 'deny');
+  r991(['pnpm -C /tmp/app install', 'pnpm --dir app add x', 'pnpm -C . install'], 'allow');
+});
+
 // Failure caught (R1-B3): the environment a runner inherits was only its own prefix assignments and wrapper edits, so `export npm_config_cache=D; npx ls` (the same setting moved into the shell's environment) filled D/_logs
 // with the guard seeing nothing. An earlier export / declare -x / bare assignment is read like the command's own; the command's own value and `env -u` still take it away (`env -i` is refused outright by the CLAUDECODE rule, so no row).
 test('#991 R1-B3: a runner setting exported (or assigned) earlier on the line reaches the runner; own value, `env -u`, an unrelated variable and a safe value stay allowed', () => {

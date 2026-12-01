@@ -820,6 +820,7 @@ export function runnerDirOutputs(argv, env = {}, inherited = {}) {
     // (R1-B1: `npm ci` empties the `node_modules` under its prefix, following a link there: the prefix's own `node_modules` is judged too, as the prefix word is)
     if (ci && layout === 'prefix') { const nd = `${d.replace(/\/+$/, '')}/node_modules`; if (!out.some((o) => o.dir === nd && o.layout === layout)) out.push({ dir: nd, layout, via: `${via}, \`npm ci\` empties its node_modules` }); }
   };
+  const pdirs = []; // (#1054: pnpm's `-C D` / `--dir D`, `-C=D`, `-CD`, `--dir=D`: the directory pnpm works in; read only for an install-family subcommand, below)
   // all: the runner reads its options past positionals, up to `--`; else its words end at the first positional. Returns the index of that positional, or -1.
   const scan = (from, all) => {
     for (let i = from; i < argv.length; i++) {
@@ -828,6 +829,8 @@ export function runnerDirOutputs(argv, env = {}, inherited = {}) {
       if (t.length < 2 || t[0] !== '-') { if (all) continue; return i; }
       if (t === '-c' || t === '--call') { i++; continue; } // (the child's text)
       if (t.startsWith('--call=')) continue;
+      if (name === 'pnpm' && (t === '-C' || t === '--dir')) { if (argv[i + 1] !== undefined) { pdirs.push([argv[i + 1], t]); i++; } continue; }
+      if (name === 'pnpm' && (/^--dir=/.test(t) || /^-C./.test(t))) { pdirs.push([t.startsWith('--') ? t.slice(6) : t.slice(2).replace(/^=/, ''), t.startsWith('--') ? '--dir' : '-C']); continue; }
       const eq = t.indexOf('=');
       if (t[1] === '-') {
         const opt = eq < 0 ? t.slice(2) : t.slice(2, eq);
@@ -853,7 +856,7 @@ export function runnerDirOutputs(argv, env = {}, inherited = {}) {
     return -1;
   };
   if (name === 'npm') scan(1, true);
-  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); else if (s >= 0 && RUNNER_INSTALL_CMDS.has(argv[s])) scan(s + 1, true); } // (R1-B2: `pnpm install --store-dir D`, `yarn add --cache-folder D`: the options of the install itself, read past its packages up to `--`; another subcommand's words (`pnpm eslint --cache-dir x`) are the tool's)
+  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); else if (s >= 0 && RUNNER_INSTALL_CMDS.has(argv[s])) { scan(s + 1, true); for (const [d, via] of pdirs) { add(d, 'prefix', via); if (d !== '') add(`${d.replace(/\/+$/, '')}/node_modules`, 'prefix', `${via}, pnpm installs its node_modules`); } } } // (R1-B2: `pnpm install --store-dir D`, `yarn add --cache-folder D`: the options of the install itself, read past its packages up to `--`; another subcommand's words (`pnpm eslint --cache-dir x`) are the tool's)
   else scan(1, false);
   // (R1-B3) what an earlier `export` / `declare -x` / bare assignment of the line left in the shell's environment (`inherited`: { NAME: [values] }, see lineAssignments): read like the command's own prefix assignments, unless this command sets
   // the name itself (its own value, even an empty one, replaces it) or a wrapper in front removed it (`env -u`, `env -i`; an unsure removal keeps it)
