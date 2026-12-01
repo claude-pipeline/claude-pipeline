@@ -154,3 +154,12 @@ test('R3-B5 costBookingProblem: sessions and guardBySession without guardBlocks 
   assert.notEqual(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA'], guardBySession: { sA: 3 } }), null);
   assert.equal(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA'], guardBlocks: 3, guardBySession: { sA: 3 } }), null);
 });
+
+// R4-B3: `P summary` books guardBlocks as the sum of the full per-session map (readGuardLog), so a map that does not add up to the total is an edited booking: the replay would show the map's sum, not the total.
+test('R4-B3 costBookingProblem: guardBySession that does not sum to guardBlocks is corrupt; a matching one, or no map, is a booking', () => {
+  assert.notEqual(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA'], guardBlocks: 5, guardBySession: { sA: 2 } }), null);
+  assert.equal(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA', 'sB'], guardBlocks: 5, guardBySession: { sA: 2, sB: 3 } }), null);
+  assert.equal(costBookingProblem({ id: 'b-1', ...ID, guardBlocks: 5 }), null, 'no per-session map: nothing to compare');
+  const many = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`s${i}`, 1]));
+  assert.equal(costBookingProblem({ id: 'b-1', ...ID, guardBlocks: 25, guardBySession: many }), null, 'more sessions than the eviction cap: the full map and its sum are booked');
+});

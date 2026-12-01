@@ -333,8 +333,8 @@ test('legacyBase: a summary that cannot be trusted at the first booking makes th
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...roleOnly, total: { ...roleOnly.total, usd: 0 }, byPhase: {} } })), 'unknown', 'R2-B4: total.usd 0, no phases, byRole still $40');
   const roundOnly = { ...priced(40), total: { ...priced(40).total, usd: 0 }, byPhase: {}, byRole: {}, byRound: { 1: { usd: 40, calls: 1 } } };
   assert.equal(kind(sumC(1, { ...rec(), cost: roundOnly })), 'unknown', 'R3-B3: total.usd 0, no phases or roles, round 1 alone holds $40');
-  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 3 }, byPhase: { build: { usd: 40.005 } } } })), 'unknown', 'R3-B4: a breakdown half a cent over the total is not rounding (3 calls round by a micro-dollar each)');
-  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 5 }, byPhase: { build: { usd: 40.000002 } } } })), 'base', 'R3-B4: the rounding of 5 booked calls (2e-6) is not damage');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 3 }, byPhase: { build: { usd: 40.005, calls: 3 } }, byRole: { implementer: { usd: 40, calls: 3 } } } })), 'unknown', 'R3-B4: a breakdown half a cent over the total is not rounding (3 calls round by a micro-dollar each)');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 5 }, byPhase: { build: { usd: 40.000002, calls: 5 } }, byRole: { implementer: { usd: 40, calls: 5 } } } })), 'base', 'R3-B4: the rounding of 5 booked calls (2e-6) is not damage');
   assert.equal(kind(sumC(1, { ...rec(), cost: priced(40) }), sumC(2, rec())), 'base', 'a fresh own record without cost beside the $40 one (a copy turned into a record by a writer) is not ambiguous');
   assert.deepEqual(legacyBase([sumC(1, { ...rec(), cost: priced(40) })], 'me', PR).baseDecision.cost, priced(40), 'frozen byte-equal');
 });
@@ -381,6 +381,17 @@ test('costMoneyProblem: a genuine priced legacy record passes; a money string, N
   for (const bad of ['40', Number.NaN, Infinity, -1]) assert.notEqual(costMoneyProblem({ ...real, total: { ...real.total, usd: bad } }), null, String(bad));
   assert.notEqual(costMoneyProblem({ ...real, byRole: { judge: { usd: '1' } } }), null);
   assert.notEqual(costMoneyProblem({ ...real, sessions: ['bad id'] }), null);
+});
+
+// R4-B2: total.calls only widens the rounding slack, so it must agree with the phase and role call counts (addCostEntry adds one call to all three) and the slack is capped.
+test('R4-B2 costMoneyProblem: an inflated total.calls, or a call count that widens the slack past a cent, is not a genuine cost (#1003)', () => {
+  const sized = (calls, { totalUsd, breakdownUsd }) => ({ ...priced(40), total: { ...priced(40).total, usd: totalUsd, calls }, byPhase: { build: { usd: breakdownUsd, calls } }, byRole: { implementer: { usd: breakdownUsd, calls } } });
+  assert.equal(costMoneyProblem(sized(5, { totalUsd: 40, breakdownUsd: 40.000002 })), null, 'genuine rounding of 5 calls, calls equal everywhere');
+  const inflated = { ...priced(40), total: { ...priced(40).total, usd: 39.99, calls: 1_000_000 }, byPhase: { build: { usd: 40, calls: 3 } }, byRole: { implementer: { usd: 40, calls: 3 } } };
+  assert.notEqual(costMoneyProblem(inflated), null, 'total.calls 1,000,000 against 3 phase calls');
+  const roleOff = { ...sized(3, { totalUsd: 40, breakdownUsd: 40 }), byRole: { implementer: { usd: 40, calls: 2 } } };
+  assert.notEqual(costMoneyProblem(roleOff), null, 'the role calls must add up to total.calls too');
+  assert.notEqual(costMoneyProblem(sized(2_000_000, { totalUsd: 39, breakdownUsd: 40 })), null, 'a $1 gap is not rounding whatever the call count (calls equal everywhere)');
 });
 
 test('P cost: when the answer to the booking is not confirmed, the call is not booked twice and the warning names the booking id (#958)', () => {
@@ -528,19 +539,46 @@ test('R2-B2 P cost: this repository\'s own $40 record with no branch, or with an
 
 // R3-B2: a record of another slug with NO branch (an old record) is the PR's own only when GitHub says the old slug was renamed to this repository: the same lookup, not a silent drop of its $40.
 test('R3-B2 P cost: a branch-less $40 record of another slug is frozen when GitHub says it was renamed to this repository, a copy (\$2) when it names another repository (#1003)', () => {
-  const old = () => existing({ ...rec(), repo: 'old/name', branch: undefined, cost: priced(40) });
-  const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
-  const a = book1(renamed);
-  assertExit(a, 0, a.stderr + a.stdout);
-  assert.equal(a.json.cost.total.usd, 42, 'the renamed repository\'s branch-less record keeps its $40');
+  // R4-B1: emptyRecord writes `branch: ''` (not a missing branch) for a record made without one: it is the same "no branch" case
+  for (const branch of [undefined, '']) {
+    const old = () => existing({ ...rec(), repo: 'old/name', branch, cost: priced(40) });
+    const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
+    const a = book1(renamed);
+    assertExit(a, 0, a.stderr + a.stdout);
+    assert.equal(a.json.cost.total.usd, 42, `the renamed repository's record with branch ${JSON.stringify(branch)} keeps its $40`);
+    const copied = withComment(scenario(), old(), { 'old/name': 'other/app' });
+    const b = book1(copied);
+    assertExit(b, 0, b.stderr + b.stdout);
+    assert.equal(b.json.cost.total.usd, 2, 'a copy from another repository: not $42');
+    assert.match(b.json.warnings.join('\n'), /another PR|copied/);
+    const unread = withComment(scenario(), old());
+    assertExit(book1(unread), 1);
+    assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
+  }
+});
+
+// #1043 (R3-B1): an outcome-only `P summary` (no booking) used to rewrite a copied record's slug to the live one, so the first booking later saw a matching slug and froze the copied $40.
+test('#1043 P summary: a $40 summary copied from another repository (same PR number and branch), then an outcome-only summary, then a $2 booking is $2; a confirmed rename keeps its $40; a failed lookup adopts as before with a warning', () => {
+  const old = () => existing({ ...rec(), repo: 'old/name', cost: priced(40) });
+  const outcome = (s) => cli(['summary', '--pr', String(PR), '--outcome', 'merged'], { dir: s.repo.dir, fake: s.fake, env: s.env });
   const copied = withComment(scenario(), old(), { 'old/name': 'other/app' });
+  const a = outcome(copied);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(decodeRecord(summaryBody(copied)).record.repo, 'acme/widgets');
+  assert.equal(decodeRecord(summaryBody(copied)).record.cost, undefined, 'the copied $40 is not carried into this PR\'s record');
   const b = book1(copied);
   assertExit(b, 0, b.stderr + b.stdout);
   assert.equal(b.json.cost.total.usd, 2, 'a copy from another repository: not $42');
-  assert.match(b.json.warnings.join('\n'), /another PR|copied/);
+  const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
+  assertExit(outcome(renamed), 0);
+  const c = book1(renamed);
+  assertExit(c, 0, c.stderr + c.stdout);
+  assert.equal(c.json.cost.total.usd, 42, 'the renamed repository keeps its $40');
   const unread = withComment(scenario(), old());
-  assertExit(book1(unread), 1);
-  assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
+  const d = outcome(unread);
+  assertExit(d, 0, d.stderr + d.stdout);
+  assert.match(d.json.warnings.join('\n'), /could not confirm/);
+  assert.equal(decodeRecord(summaryBody(unread)).record.cost.total.usd, 40, 'a failed lookup keeps today\'s behaviour: the record is adopted');
 });
 
 // R2-B1: a record of another repository with this PR's number AND branch could be a rename or a copy: only GitHub's answer for the old slug tells them apart.
