@@ -2832,3 +2832,12 @@ test('#991: the shared cap of 16 counts directory records: 15 files + 1 director
   }
   r991([`npx ${Array.from({ length: 16 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`], 'allow');
 });
+
+// Failure caught (S1, measured on npm 11): npm reads `-cache=D`, `-cache D`, `---cache=D`, `-logs-dir=D`, `-prefix=D` and `-C=D` as the option of that exact name, but only the two-dash spelling was read, so these filled a protected
+// directory with npm's cache / logs while the guard saw only `ls` (allowed on main and on the first build). No abbreviation for these spellings (`-cach=D` is split into one-letter flags by npm: no directory).
+test('#991 S1: a single-dash or three-dash EXACT directory option of npx / npm (-cache=D, -cache D, ---cache=D, -logs-dir=D, -prefix=D, -C=D) is the option; a safe value, `-c`, a one-dash abbreviation stay allowed', () => {
+  r991([`npx -cache=${R_H} ls`, `npx -cache ${R_H} ls`, `npx ---cache=${R_H} ls`, `npm exec -logs-dir=${R_H} ls`, `npx -prefix=${R_H} ls`, `npx -C=${R_H} ls`, `npx ---logs-dir ${R_P}/x ls`],
+    'deny');
+  r991([`cd ${R_H} && npx -cache . ls`, `cd ${R_H} && npx -logs-dir= ls`], 'deny');
+  r991([`npx -cache=/tmp/c ls`, `npx -cache /tmp/c ls`, `npx -C=./tools ls`, `npx -prefix=./tools ls`, `npx -cach=${R_H} ls`, `npx -c true`, `npx -y -cache=/tmp/c ls`], 'allow');
+});

@@ -784,6 +784,12 @@ export function runnerDirOutputs(argv, env = {}) {
           continue;
         }
       }
+      const dashes = /^-*/.exec(t)[0].length;
+      if (npmFamily && dashes !== 2 && t.length > 2) { // (S1, measured: npm reads a word of ONE dash or of three or more, `-cache=D`, `-cache D`, `---cache=D`, `-C=D`, as the option of that EXACT name: no abbreviation; two dashes are read above)
+        const nm = t.slice(dashes).split('=')[0];
+        const nl = nm === 'C' && dashes === 1 ? 'prefix' : Object.hasOwn(RUNNER_DIR_OPTS, nm) ? runnerDirLayout(nm, npmFamily) : undefined;
+        if (nl !== undefined) { add(eq >= 0 ? t.slice(eq + 1) : argv[i + 1], nl, `${'-'.repeat(dashes)}${nm}`); if (eq < 0 && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; continue; }
+      }
       if (npmFamily && t === '-C') { add(argv[i + 1], 'prefix', '-C'); if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; continue; } // (npm's shorthand of --prefix)
       if (eq >= 0 || RUN_BOOL.has(t) || RUN_INFO.has(t) || /^-p./.test(t)) continue;
       if (RUN_VALUE.has(t)) { i++; continue; }
