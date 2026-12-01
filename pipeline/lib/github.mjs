@@ -352,6 +352,9 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return retry ? retrying(run) : run();
     },
 
+    // The outbound scan alone (what a write runs first), for a caller whose logical payload is richer than the text it sends (a cost booking packs its data inside the body). Throws OutboundScanBlocked.
+    scanOutbound: (fields) => { scanOut(fields); },
+
     // Always a NEW comment, never an edit: for append-only evidence (run events) that no later writer may overwrite.
     createComment(n, body) {
       const route = `repos/${self.repo().slug}/issues/${prNumber(n)}/comments`;

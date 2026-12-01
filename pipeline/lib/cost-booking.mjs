@@ -8,7 +8,7 @@ import { GhError } from './proc.mjs';
 import { MARKERS } from './render.mjs';
 import { applyCostPatch, costMoneyProblem, costReport, emptyCost, costShapeProblem } from './run-cost.mjs';
 import { classifyBookings, costBookingProblem, isBookingComment, parseEvent, renderEvent } from './run-events.mjs';
-import { decodeRecord } from './run-record.mjs';
+import { adoptRecord, decodeRecord } from './run-record.mjs';
 import { VIEW_FIELDS } from './run-progress.mjs';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -35,7 +35,8 @@ const lastMarkerDamaged = (body) => {
 //   { kind: 'unknown', why } the legacy cost cannot be trusted (a damaged or newer record, two different own sections, an unusable section)
 // -> { baseDecision, warnings }. A copy of another PR's summary is ignored (with a warning): it never suppresses an older own record. A record with NO cost section beside the own one is ignored too: the
 // writers turn a copied summary into a fresh own record without cost, and two racing first upserts can leave a duplicate.
-export function legacyBase(comments, viewer, pr) {
+// `live` = { repo, branch } of the PR (as every record writer binds): a record of the same number in ANOTHER repository and branch is a copy; one whose ONLY mismatch is the repo (a rename / transfer) is still the PR's own (adoptRecord).
+export function legacyBase(comments, viewer, pr, live = {}) {
   const warnings = [];
   const unknown = (why) => ({ baseDecision: { kind: 'unknown', why: String(why).slice(0, 200) }, warnings });
   const sections = [];
@@ -45,7 +46,7 @@ export function legacyBase(comments, viewer, pr) {
     if (!c.body.includes(RECORD_TEXT)) continue; // a marker-free legacy summary holds no cost
     const d = decodeRecord(c.body);
     if (d.status !== 'ok' || lastMarkerDamaged(c.body)) return unknown(`comment ${c.id}: the run record cannot be read (${d.status === 'ok' ? 'its last record marker is damaged' : d.status})`);
-    if (d.record.pr !== pr) {
+    if (adoptRecord(d.record, { repo: live.repo, pr, branch: live.branch }).record === null) {
       copies += 1;
       warnings.push(`comment ${c.id}: a run record of another PR (copied?) is ignored`);
       continue;
@@ -84,7 +85,7 @@ export function prCost({ comments, viewer, pr, prNode, complete = true }) {
     }
     const cls = classifyBookings({ comments: list, viewer, pr, prNode: node });
     warnings.push(...cls.warnings);
-    if (cls.corrupt.length > 0) return unavailable(`a cost booking could not be read (${cls.corrupt[0]}); delete that comment to recover`);
+    if (cls.corrupt.length > 0) return unavailable(`a cost booking could not be read (${cls.corrupt[0]}); deleting a damaged booking takes its spend out of the total (book it again by hand if the amount is known); if it was the PR's FIRST booking, the cost stays unavailable for good`);
     if (cls.local.length === 0) return { mode: 'legacy', warnings };
     const first = cls.local[0].data.baseDecision;
     if (first === undefined) return unavailable('the first booking carries no base decision');
@@ -93,7 +94,7 @@ export function prCost({ comments, viewer, pr, prNode, complete = true }) {
     const contributions = new Map();
     for (const { id, data } of cls.local) {
       const was = cost.total;
-      cost = applyCostPatch(cost, data, { evict: false });
+      cost = applyCostPatch(cost, data, { evict: false, mergeGuard: true });
       const d = (k) => (Number(cost.total[k]) || 0) - (Number(was?.[k]) || 0);
       contributions.set(id, { usd: Math.round(d('usd') * 1e6) / 1e6, input: d('input'), output: d('output'), cacheRead: d('cacheRead'), cacheWrite: d('cacheWrite') });
     }
@@ -110,6 +111,9 @@ export function prCost({ comments, viewer, pr, prNode, complete = true }) {
 
 // ---- posting a booking ---------------------------------------------------------------------------------------------
 
+const LOOKS = 4;
+const LOOK_DELAY_MS = 1000;
+const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 const MAX_BODY = 65000; // GitHub refuses a comment over 65,536 characters
 const sentenceOf = (patchCost) => (patchCost.entry
   ? `Cost booked: ${patchCost.entry.phase} / ${patchCost.entry.role}${patchCost.entry.round !== undefined ? `, round ${patchCost.entry.round}` : ''}, ${patchCost.transcript ? `transcript total so far $${patchCost.entry.usd} (the PR's cost adds only what it gained since its last booking)` : `$${patchCost.entry.usd}`}. Never edited: the PR's cost adds these comments up.`
@@ -122,11 +126,12 @@ const callOf = (entry, added) => (entry === undefined || added === undefined ? n
 // read back (do NOT book again); `outcome: 'unknown'` + id (exit 1) when the POST failed in a way that may have landed and the read-back does not show it.
 export function postCostBooking(gh, pr, patchCost) {
   const refused = (why, extra = []) => ({ exitCode: EXIT.FAILED, output: { ok: false, recorded: false, call: null, cost: null, warnings: [...extra, `not booked: ${why}`] } });
+  let slug;
   let me;
   let view;
   let comments;
   try {
-    gh.repo();
+    slug = gh.repo().slug;
     me = gh.viewer();
     view = gh.prView(pr, [...VIEW_FIELDS]);
     comments = gh.listComments(pr);
@@ -141,7 +146,7 @@ export function postCostBooking(gh, pr, patchCost) {
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
-    const lb = legacyBase(comments, me, pr);
+    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view?.headRefName });
     baseDecision = lb.baseDecision;
     warnings.push(...lb.warnings);
   }
@@ -163,6 +168,12 @@ export function postCostBooking(gh, pr, patchCost) {
     out = renders(data);
   }
   if (out.why !== undefined) return refused(out.why, warnings);
+  // The outbound scan sees the rendered body only, and the booking's session ids and guard-count keys ride packed inside it: scan the logical payload (keys included) too, before anything is sent.
+  try {
+    gh.scanOutbound(() => [{ kind: 'body', text: out.body }, { kind: 'booking data', text: JSON.stringify(data) }]);
+  } catch (err) {
+    return refused(sayErr(err), warnings);
+  }
 
   let postError = null;
   try {
@@ -174,15 +185,25 @@ export function postCostBooking(gh, pr, patchCost) {
   }
   let after = null;
   let listError = null;
-  try {
-    const viewer = gh.viewer();
-    after = { viewer, comments: gh.listComments(pr) };
-  } catch (err) {
-    listError = err;
+  const readBack = () => {
+    try {
+      const viewer = gh.viewer();
+      after = { viewer, comments: gh.listComments(pr) };
+      listError = null;
+    } catch (err) {
+      after = null;
+      listError = err;
+    }
+    return after !== null && classifyBookings({ ...after, pr, prNode }).local.some((b) => b.id === id);
+  };
+  let visible = readBack();
+  // A failed POST may have landed with only its answer lost, and GitHub's listing can lag a moment behind: look again a few times (up to 4 reads over ~3 s) before calling the outcome unknown.
+  for (let look = 1; postError !== null && !visible && look < LOOKS; look += 1) {
+    sleepSync(LOOK_DELAY_MS);
+    visible = readBack();
   }
-  const visible = after !== null && classifyBookings({ ...after, pr, prNode }).local.some((b) => b.id === id);
   if (postError !== null && !visible) {
-    return { exitCode: EXIT.FAILED, output: { ok: false, recorded: false, outcome: 'unknown', id, call: null, cost: null, warnings: [...warnings, `the booking may or may not exist (posting it failed: ${sayErr(postError)}${listError ? `; the PR's comments could not be read: ${sayErr(listError)}` : ''}): look for id ${id} on the PR before booking again`] } };
+    return { exitCode: EXIT.FAILED, output: { ok: false, recorded: false, outcome: 'unknown', id, call: null, cost: null, warnings: [...warnings, `the booking may or may not exist (posting it failed: ${sayErr(postError)}${listError ? `; the PR's comments could not be read: ${sayErr(listError)}` : ''}): look for id ${id} on the PR before booking again. A booking made only from a transcript is safe to run again (its ledger adds no tokens or USD twice); a booking with hand amounts (--usd / --input … / --retry) should be run again only after checking the PR for id ${id} a minute later`] } };
   }
   if (!visible) {
     return { exitCode: EXIT.OK, output: { ok: true, recorded: true, id, confirmed: false, call: null, cost: null, warnings: [...warnings, `booked (id ${id}); total not confirmed${listError ? ` (the PR's comments could not be read: ${sayErr(listError)})` : ' (the booking is not in the PR comments yet)'}: do NOT book this call again`] } };
