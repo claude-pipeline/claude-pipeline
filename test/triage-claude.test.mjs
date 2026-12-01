@@ -346,8 +346,8 @@ test('withStateVersion raises the version and never lowers it', () => {
   assert.equal(base.version, 1, 'the argument is not changed');
 });
 
-test('SUPPORTED_STATE_VERSION 12: a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) load', () => {
-  assert.equal(SUPPORTED_STATE_VERSION, 12);
+test('SUPPORTED_STATE_VERSION 13 (13, an Opus arbiter round, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) load', () => {
+  assert.equal(SUPPORTED_STATE_VERSION, 13);
   const dir = mkdtempSync(join(tmpdir(), 'cp-state-version-'));
   try {
     const base = emptyState({ repo: 'a/b', pr: 7, branch: 'x' });

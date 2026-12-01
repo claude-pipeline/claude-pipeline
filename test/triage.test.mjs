@@ -44,6 +44,7 @@ import {
 } from '../pipeline/lib/triage.mjs';
 import { assignIds } from '../pipeline/lib/codex.mjs';
 import { lowerCapTo } from '../pipeline/lib/state.mjs';
+import { reviewEligibilityProblems as eligibilityProblems } from '../pipeline/lib/triage.mjs';
 import { checkCap } from '../pipeline/lib/review-round.mjs';
 
 // ---- fixtures -------------------------------------------------------------------------------
@@ -1921,4 +1922,30 @@ test('roundTripWire: a cached ACCEPT and a post-max FOLLOW-UP are not new accept
   const [coerced] = pm([lowAccept()]);
   const state = { maxRounds: 1, rounds: [round(1, [lowAccept()]), round(2, [cached, cached, coerced]), round(3, [cached])] };
   assert.deepEqual(wire(state).acceptsByRound, [1, 0, 0]);
+});
+
+// ---- who reviewed a Fable-lane round (reviewerProofProblems, run inside reviewEligibilityProblems at review-complete, the final gate and the owner-go path) ----------------
+
+const FABLE = { 'claude-fable-5-2': 3 };
+const OPUS_IDS = { 'claude-opus-5-5': 3 };
+const proven = (n, models, arbiter = {}, rest = {}) => ({ n, fableRequired: true, items: [], arbiter: { proofOk: true, ...arbiter }, modelProof: { models }, ...rest });
+const whole = (n) => proven(n, FABLE, { scope: 'whole-pr', reviewer: 'fable' });
+const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus' }, rest);
+
+// Failure caught: an Opus pass completes a review that no Fable whole-PR pass ever read, or a proof that records no model / mixed families passes the gate.
+test('reviewerProofProblems: Opus without an earlier whole-PR Fable round, empty or mixed models and Opus evidence without fableRequired are refused', () => {
+  const problems = (rounds) => eligibilityProblems({ rounds }).join(' | ');
+  assert.match(problems([opusRound(1)]), /Opus review before any Fable whole-PR review/);
+  assert.match(problems([proven(1, FABLE, { scope: 'round', reviewer: 'fable' }), opusRound(2)]), /no Fable whole-PR review round/);
+  assert.match(problems([whole(1), proven(2, {}, { scope: 'round' })]), /records no model/);
+  assert.match(problems([whole(1), proven(2, { ...FABLE, ...OPUS_IDS }, { scope: 'round', reviewer: 'opus' })]), /mixed or other families/);
+  assert.match(problems([whole(1), opusRound(2, { fableRequired: false })]), /did not need the Fable pass/);
+  assert.match(problems([whole(1), proven(2, OPUS_IDS, { scope: 'round' })]), /does not store reviewer opus/);
+  assert.match(problems([whole(1), opusRound(2, { substitute: { agent: 'substitute-opus' } })]), /Opus substitute/);
+});
+
+// Failure caught: the validator refuses a valid history (Fable round 1, Opus round 2, a Fable refresh later) or a pre-upgrade Fable-only state.
+test('reviewerProofProblems: R1 Fable whole-PR, R2 Opus, R3 Fable refresh passes; a legacy Fable-only state with no stored scope passes', () => {
+  assert.deepEqual(eligibilityProblems({ rounds: [whole(1), opusRound(2), whole(3)] }), []);
+  assert.deepEqual(eligibilityProblems({ rounds: [proven(1, FABLE), proven(2, FABLE)] }), []);
 });

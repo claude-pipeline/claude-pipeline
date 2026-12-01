@@ -762,3 +762,124 @@ test('arbiter needed: a round whose HEAD moved on before its Fable pass shows th
   assert.match(text, /export const w3 = 3;/);
   assert.doesNotMatch(text, /normalise\(3\)/);
 });
+
+// ---- Opus on ordinary later rounds (plan 2026-12-01-cp-opus-later-rounds) ---------------------------------------------------------------------------------------
+
+const OPUS = { model: 'claude-opus-5-5', agentType: 'arbiter-opus-fix', effort: 'medium' };
+
+// Failure caught: the rule never sends a later fix round to Opus (the Fable spend the change exists to cut stays), or sends it to the wrong agent / effort.
+test('Opus later round: a later fix round is arbiter-opus-fix at medium, an Opus transcript proves it, the state needs version 13, and a Fable transcript on it is refused', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.reviewer, r.json.agent, r.json.brief, r.json.effort], ['opus', 'arbiter-opus-fix', 'fix-verify', 'medium']);
+  assert.match(w.inputText(2), /^# Opus review, round 2\nReviewer: opus\nBrief: fix-verify\nScope: round\n/m);
+  const wrong = w.apply(2, r.json, { effort: 'medium', agentType: 'arbiter-opus-fix' }); // a Fable model on an Opus round
+  assertExit(wrong, 1, wrong.stdout);
+  assert.equal(w.state().rounds[1].arbiter.proofOk, undefined, 'a Fable transcript must not prove an Opus round');
+  const ok = w.apply(2, r.json, OPUS);
+  assertExit(ok, 0, ok.stdout);
+  assert.equal(w.state().rounds[1].arbiter.reviewer, 'opus');
+  assert.equal(w.state().version, 13);
+  assert.equal(w.state().rounds[0].arbiter.reviewer, 'fable', 'round 1 stays Fable');
+});
+
+// Failure caught: an Opus older than the pinned minimum proves a round (a stale alias answers it).
+test('Opus later round: claude-opus-5-0 is refused stale-opus, nothing is proven', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  const a = w.apply(2, r.json, { ...OPUS, model: 'claude-opus-5-0' });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'stale-opus');
+  assert.equal(w.state().rounds[1].arbiter.proofOk, undefined);
+});
+
+// Failure caught: an edited state (brief swapped) lets an Opus pass prove an input that stated something else.
+test('Opus later round: an edited stored brief no longer matches the digest-bound input header (input-mismatch)', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  w.edit((s) => { s.rounds[1].arbiter.brief = 'full'; s.rounds[1].arbiter.agent = 'arbiter-opus'; });
+  const a = w.apply(2, r.json, { model: 'claude-opus-5-5', agentType: 'arbiter-opus', effort: 'high' });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'input-mismatch');
+});
+
+// Failure caught: a round whose Codex review was replaced by an Opus substitute is reviewed by Opus twice and by no other model; and a state edit cannot choose Opus for it.
+test('Opus later round: a first review by substitute-opus keeps the round on Fable, and an edited state choosing Opus is refused at apply', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  w.edit((s) => { s.rounds[1].substitute = { agent: 'substitute-opus' }; });
+  const a = w.apply(2, r.json, OPUS);
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'opus-not-eligible');
+  const again = w.needed(2);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.deepEqual([again.json.reviewer, again.json.agent], ['fable', 'arbiter-fix']);
+});
+
+// Failure caught: a later round that adds a sensitive file no Fable round read is waved through by Opus.
+test('Opus later round: a sensitive file outside what Fable read sends the round to Fable; one Fable already read stays Opus', (t) => {
+  const w = fixWorld(t, { yml: `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js, src/b.js]\n` });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.reviewer, r.json.agent], ['fable', 'arbiter-fix']);
+  assert.match(r.json.reviewerReason, /sensitive file/);
+  const covered = fixWorld(t, { yml: YML_OPUS(), files: { 'src/a.js': aFile(false) } }); // src/a.js is sensitive, but the whole-PR pass read it
+  const c = covered.needed(2);
+  assertExit(c, 0, c.stdout + c.stderr);
+  assert.equal(c.json.reviewer, 'opus');
+});
+
+// Failure caught: the off switch is ignored, or read only once (set between needed and apply).
+test('Opus later round: later_rounds_reviewer: fable set after needed refuses the Opus proof (off-switch-changed); set before, needed picks Fable', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  w.repo.write('.claude/pipeline.yml', YML_OPUS('  later_rounds_reviewer: fable\n'));
+  const a = w.apply(2, r.json, OPUS);
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'off-switch-changed');
+  const again = w.needed(2);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(again.json.reviewer, 'fable');
+});
+
+// Failure caught: a range that does not follow the previous round (a re-based or edited state) is reviewed by Opus.
+test('Opus later round: a fromHead that is not the previous round\'s toHead picks Fable (range-mismatch)', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  w.edit((s) => { s.rounds[0].toHead = 'a'.repeat(40); });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'fable');
+  assert.match(r.json.reviewerReason, /previous round/);
+});
+
+// Failure caught: --reviewer fable does not stick (the retry after a stale terminal or an unproven pass goes back to Opus), or an Opus transcript still proves the forced round.
+test('--reviewer fable forces arbiter-fix on an Opus-eligible round, sticks across a plain retry, and an Opus transcript cannot prove it', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const first = w.needed(2);
+  assert.equal(first.json.reviewer, 'opus');
+  const forced = w.cli(['arbiter', 'needed', '--round', '2', '--reviewer', 'fable']);
+  assertExit(forced, 0, forced.stdout + forced.stderr);
+  assert.deepEqual([forced.json.reviewer, forced.json.agent], ['fable', 'arbiter-fix']);
+  const retry = w.needed(2);
+  assert.deepEqual([retry.json.reviewer, retry.json.agent], ['fable', 'arbiter-fix']);
+  assert.equal(w.state().rounds[1].arbiter.forcedFable, true);
+  const a = w.apply(2, retry.json, OPUS);
+  assertExit(a, 1, a.stdout);
+  assert.equal(w.state().rounds[1].arbiter.proofOk, undefined);
+});
+
+// Failure caught: an input issued by the pre-upgrade `needed` (no stored reviewer) is refused after the upgrade, stranding PRs open at install time.
+test('legacy input: a stored arbiter without reviewer / range proves on today\'s path (no header required)', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  w.edit((s) => { for (const k of ['reviewer', 'reviewerReason', 'range', 'inventory']) delete s.rounds[0].arbiter[k]; });
+  const a = w.apply(1, needed.json, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
+  assertExit(a, 0, a.stdout);
+});
