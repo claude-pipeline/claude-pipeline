@@ -90,9 +90,10 @@ test('the owner-granted extra round: the review skill asks with round-request an
   assert.match(readme, /nested `claude -p`, `claude --resume` or\s+`claude --continue`.*see #132 \/ PR #133/s);
 });
 
-test('agents: implementer and verifier inherit effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
+test('agents: implementer pins high and verifier inherits effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
   const front = (doc) => read(doc).split('---')[1];
-  assert.ok(!/^effort:/m.test(front('agents/implementer.md')));
+  assert.match(front('agents/implementer.md'), /^effort: high$/m);
+  assert.match(front('agents/implementer.md'), /^model: sonnet$/m);
   assert.ok(!/^effort:/m.test(front('agents/verifier.md')));
   assert.match(front('agents/judge.md'), /^effort: medium$/m);
   assert.match(front('agents/judge.md'), /^model: sonnet$/m);
