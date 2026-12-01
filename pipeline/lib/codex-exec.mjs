@@ -163,7 +163,7 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     const verdict = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut, spawnError });
     const out = { ok: false, reason: verdict.reason, code: r.code, timedOut: r.timedOut, detail: tail(verdict.message || r.stderr) };
     if (retried) out.retried = retried;
-    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone, priorDisagreed });
+    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone, priorDisagreed: priorDisagreed && isRateLimitBurst({ code: r.code, signal: r.signal, stdout: r.stdout, timedOut: r.timedOut }) });
     if (verdict.reason === 'model') out.modelStop = await modelFacts(verdict, { env, now: now ?? Date.now(), args, requestedModel });
     return out;
   }

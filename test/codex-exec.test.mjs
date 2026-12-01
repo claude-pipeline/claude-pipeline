@@ -327,6 +327,19 @@ test('execCodex: a burst whose first run was logged as another error stays ineli
   assert.equal(r.quota.eligible, false);
 });
 
+test('execCodex: a burst logged as another error, then an explicit usage-limit stop on a thread with no log, is still eligible by the stream (#744)', async (t) => {
+  const dir = scratch(t);
+  // run 1 is a burst on the AUTH_ID thread, whose log says 'other'; run 2 is the real usage-limit stream (thread QUOTA_ID, no log in this home)
+  const home = codexHome(dir, { '2026/11/11': { [`rollout-2026-11-11T15-23-30-${AUTH_ID}.jsonl`]: 'codex-0.154-session-auth.jsonl' } });
+  const seq = join(dir, 'ids');
+  writeFileSync(seq, `${AUTH_ID}\n`);
+  const r = await run(dir, { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_FAIL_ONCE: join(dir, 'failed.flag'), FAKE_CODEX_TURN_FAILED: BURST, FAKE_CODEX_THREAD_ID_SEQ: seq, FAKE_CODEX_EXIT: '1', FAKE_CODEX_STDOUT: QUOTA_STDOUT, CODEX_HOME: home });
+  assert.equal(r.reason, 'quota');
+  assert.match(r.detail, /^You've hit your usage limit/);
+  assert.equal(r.quota.eligible, true);
+  assert.equal(r.quota.proof, 'stream');
+});
+
 test('execCodex: a burst-worded failure whose session log says usage_limit_exceeded is a spent quota and is not retried (no wasted 3-minute wait)', async (t) => {
   const dir = scratch(t);
   const capture = join(dir, 'capture.jsonl');
