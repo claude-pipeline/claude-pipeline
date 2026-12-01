@@ -138,6 +138,8 @@ test('shape validation: a printed field that is not text/number makes the record
     // review round 1: a record the writers' own rules refuse is refused at decode too, so no writer throws on it and no printed map can outgrow the comment
     { cost: cost({ sessions: ['bad id'] }) }, // setGuardBlocks threw on the id on every `P summary`
     { cost: cost({ transcripts: { 'a.jsonl': { input: 0.5, usd: 1 } } }) }, // a fractional ledger count made every re-booking throw
+    { cost: cost({ transcripts: { 'a.jsonl': { input: null, usd: 1 } } }) }, { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: null } } }) }, // null read as zero: the same transcript booked again in full
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: { 'm|std|std': [1] } } } }) }, // a non-object bucket read as an empty prior one
     { cost: cost({ transcripts: { 'a.jsonl': [1, 2] } }) }, { cost: cost({ transcripts: { 'a.jsonl': 5 } }) }, // read as a first booking: tokens counted twice
     { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: -1 } } }) }, { cost: cost({ byPrice: { 'm|std|std': { input: 0.5 } } }) },
     { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`${i}`.padEnd(3500, 'x'), 0])) }) }, // 70,000 printed characters
@@ -169,6 +171,21 @@ test('shape validation: a printed field that is not text/number makes the record
     assert.equal(decoded.status, 'ok', JSON.stringify(good));
     assert.doesNotThrow(() => renderStatusBlock(decoded.record), JSON.stringify(good));
   }
+});
+
+// review round 2: decode refuses more than 100 round / price-table keys and a key over 9 digits, so the writer must stop at the same line instead of writing a record the next read drops.
+test('addCostEntry stops at what decode reads back: 100 rounds / price tables, rounds up to 999999999', () => {
+  const book = (rec, e) => applyCheckpoint(rec, { cost: { entry: { phase: 'review', role: 'judge', input: 1, ...e } } }, CTX);
+  const day = (i) => new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10);
+  let rec = emptyRecord(ID);
+  for (let i = 1; i <= 100; i++) rec = book(rec, { round: i, priceTable: day(i) });
+  const decoded = decodeRecord(withMarker(rec));
+  assert.equal(decoded.status, 'ok'); // the 100th key of each map is what the writer produces and decode reads
+  assert.doesNotThrow(() => book(rec, { round: 100, priceTable: day(100) })); // an existing key is not a new one
+  assert.throws(() => book(rec, { round: 101 }), /at most 100 different rounds/);
+  assert.throws(() => book(rec, { round: 1, priceTable: day(101) }), /at most 100 different price tables/);
+  assert.throws(() => book(emptyRecord(ID), { round: 1000000000 }), /round must be/);
+  assert.equal(decodeRecord(withMarker(book(emptyRecord(ID), { round: 999999999 }))).status, 'ok');
 });
 
 // review round 1: `P summary --outcome` is free text and each pipe becomes 6 characters in the agent-log line; the stored line must stay a record the next checkpoint reads.

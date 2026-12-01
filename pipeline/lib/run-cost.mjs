@@ -80,8 +80,10 @@ export function addCostEntry(cost, entry) {
   next.byRole[role] = addTotals(next.byRole[role], add);
   if (entry?.round !== undefined) {
     const round = entry.round;
-    if (!Number.isInteger(round) || round < 1) throw new Error('round must be a whole number of at least 1');
+    // at most 9 digits and MAX_PRINTED_KEYS rounds: what decode reads back (costShapeProblem), so a booking never writes a record the next read drops
+    if (!Number.isInteger(round) || round < 1 || round > 999999999) throw new Error('round must be a whole number from 1 to 999999999');
     const byRound = isPlainObject(next.byRound) ? next.byRound : {};
+    if (byRound[String(round)] === undefined && Object.keys(byRound).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different rounds`);
     byRound[String(round)] = addTotals(byRound[String(round)], add);
     next.byRound = byRound;
   }
@@ -89,6 +91,7 @@ export function addCostEntry(cost, entry) {
   if (entry?.priceTable !== undefined) {
     if (typeof entry.priceTable !== 'string' || !TABLE_DATE_RE.test(entry.priceTable)) throw new Error('priceTable must be a date (YYYY-MM-DD)');
     const tables = isPlainObject(next.priceTables) ? next.priceTables : {};
+    if (tables[entry.priceTable] === undefined && Object.keys(tables).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different price tables`);
     tables[entry.priceTable] = (Number(tables[entry.priceTable]) || 0) + 1;
     next.priceTables = tables;
   }
@@ -209,13 +212,15 @@ export function costShapeProblem(cost) {
   // Token counts are whole numbers (addCostEntry / mergeByPrice refuse a fractional delta, so a ledger or bucket with one could never be booked against again); USD may be fractional. All finite, none negative.
   const badCount = (v) => bad(v) || (typeof v === 'number' && !(Number.isInteger(v) && v >= 0));
   const badUsd = (v) => bad(v) || (typeof v === 'number' && !(Number.isFinite(v) && v >= 0));
-  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => isPlainObject(b) && BUCKET_FIELDS.some((k) => badCount(b[k])));
+  // a bucket that is not an object would read as an empty prior bucket, so a re-booking would add the whole of it again
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => !isPlainObject(b) || BUCKET_FIELDS.some((k) => badCount(b[k])));
   if (badBuckets(cost.byPrice)) return 'bad cost amount';
   if (cost.transcripts !== undefined) {
     if (!isPlainObject(cost.transcripts)) return 'bad cost';
     for (const e of Object.values(cost.transcripts)) {
       if (!isPlainObject(e)) return 'bad cost'; // an array / number entry would read as "no booking yet" and the transcript's tokens would be counted twice
-      if ((['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice))) return 'bad cost amount';
+      // a ledger amount is a number or absent: a null reads as zero, so the same transcript would be booked again in full
+      if (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => e[k] === null) || ['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice)) return 'bad cost amount';
     }
   }
   return null;
