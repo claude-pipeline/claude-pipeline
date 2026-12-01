@@ -1972,6 +1972,31 @@ test('R2-B3: a restored Opus proof whose range or round kind apply would refuse 
   }
 });
 
+// Failure caught: a restored two-round state whose Fable anchor toHead and Opus round fromHead / reviewBase / range.from are all null compares equal, so the gate accepts a range `arbiter apply` cannot even list (R3-B1).
+test('R3-B1: an Opus proof whose range starts are null or missing on both rounds is a range problem, not a match', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const nulls = opusRound(2, { fromHead: null, reviewBase: null });
+  nulls.arbiter = { ...nulls.arbiter, range: { from: null, to: 'h2' } };
+  assert.match(problems([{ ...whole(1), toHead: null }, nulls]), /round 2: .*state fable-refresh --pr 7/);
+  const missing = opusRound(2, { fromHead: undefined, reviewBase: undefined });
+  missing.arbiter = { ...missing.arbiter, range: { to: 'h2' } };
+  assert.match(problems([{ ...whole(1), toHead: undefined }, missing]), /round 2: .*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real heads still match');
+});
+
+// Failure caught: a later current-Fable round labeled whole-pr whose stored range is only a slice (it starts at the previous head, not the PR's fork point) is credited as a whole-PR pass: it clears an invalid Opus proof
+// and counts as an anchor (R3-B2).
+test('R3-B2: a whole-pr label whose stored range is not fork point..head earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const replacement = (range) => proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range }, { forkPoint: 'h0' });
+  assert.match(problems([whole(1), bad, replacement({ from: 'h2', to: 'h3' })]), /round 2: .*state fable-refresh --pr 7/, 'a slice labeled whole-pr');
+  assert.match(problems([whole(1), bad, replacement({ from: 'h0', to: 'h2' })]), /round 2: /, 'the range does not end at the round head');
+  assert.match(problems([whole(1), bad, replacement(null)]), /round 2: /, 'a stored range that is not a range');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, replacement({ from: 'h0', to: 'h3' })] }), [], 'the real whole-PR range replaces it');
+  assert.match(problems([proven(1, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: 'h5', to: 'h1' } }, { forkPoint: 'h0' }), opusRound(2)]), /no Fable whole-PR review round/, 'a slice labeled whole-pr is no anchor');
+});
+
 // Failure caught: the supersession check uses the default gate, so under an owner hold below MIN_FABLE (or an owner-allowed id) the refresh pass is proven yet the gate keeps asking for `state fable-refresh` (R2-F1).
 test('R2-F1: a refresh pass proven under the owner\'s hold or allowance clears the Opus re-review problem when the registry gate is passed', () => {
   const stale = [whole(1), opusRound(2, { reviewBaseKind: 'conflict' })];

@@ -254,11 +254,19 @@ const fableModelsOf = (r, { threshold = MIN_FABLE, allow = [] } = DEFAULT_GATE) 
   }
   return { stale, current };
 };
+// The label 'whole-pr' counts only with the range `arbiter needed` stored for a whole-PR pass (writeFableDiff: the round's fork point..its head): a stored range that is a slice (or not a range) is not one. A round
+// that stored no range (an older install's) keeps its label; one without a recorded forkPoint is held to its head only (the fork point it fell back to is not on the round).
+const wholePrRangeOk = (r) => {
+  const range = r.arbiter?.range;
+  if (range === undefined) return true;
+  const isId = (v) => typeof v === 'string' && v !== '';
+  return isId(range?.from) && isId(range.to) && range.to === r.toHead && (!isId(r.forkPoint) || range.from === r.forkPoint);
+};
 // A later proven pass that supersedes older ones: every Fable id in it is at or above the threshold, and it reviewed the WHOLE PR
 // (round.arbiter.scope 'whole-pr', stored when arbiter needed wrote the diff). A round without the stored scope is not one.
 const supersedes = (r, gate) => {
   const { stale, current } = fableModelsOf(r, gate);
-  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr';
+  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r);
 };
 // The proven Fable rounds whose recorded Fable model is below the threshold and that no LATER whole-PR pass at or above it replaced:
 // [{ round, models }] in round order. review-complete and the final gate refuse a PR while this is non-empty; `state fable-refresh` is the way out.
@@ -290,7 +298,7 @@ const OPUS_ID = /^claude-opus(-|$)/;
 export const hasFableModel = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => FABLE_ID.test(id));
 export const isOpusRound = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => OPUS_ID.test(id));
 // An anchor round: a Fable-model round that read the WHOLE PR (stored arbiter.scope 'whole-pr': the first pass, a refresh, a stale replacement). An Opus round needs an earlier one.
-export const isAnchorRound = (r) => hasFableModel(r) && r.arbiter?.scope === 'whole-pr';
+export const isAnchorRound = (r) => hasFableModel(r) && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r);
 // A round whose first review was an Opus substitute (the Codex stand-in), or one of whose items a substitute-opus second-reviewed: Opus must not also be the arbiter there.
 export const reviewedByOpusSubstitute = (r) => (isSubstituteRound(r) && r.substitute?.agent !== 'substitute-fable')
   || (Array.isArray(r?.items) && r.items.some((i) => i?.secondReview?.by === 'substitute-opus'));
@@ -308,7 +316,9 @@ export function opusRoundProblem(state, round, { scope, range, forcedFable = fal
   if (reviewedByOpusSubstitute(round)) return no('its first review was an Opus substitute');
   const rounds = state?.rounds ?? [];
   const before = rounds[rounds.findIndex((r) => r.n === round.n) - 1];
-  if (before === undefined || range?.from !== round.fromHead || before.toHead !== round.fromHead || range?.to !== round.toHead || round.reviewBase !== round.fromHead) {
+  const isId = (v) => typeof v === 'string' && v !== '';
+  // Every end of the comparison is a commit id (a null / missing start on both sides must not compare equal: `arbiter apply` could not list such a range).
+  if (before === undefined || !isId(round.fromHead) || !isId(round.toHead) || !isId(before.toHead) || !isId(round.reviewBase) || !isId(range?.from) || !isId(range.to) || range?.from !== round.fromHead || before.toHead !== round.fromHead || range?.to !== round.toHead || round.reviewBase !== round.fromHead) {
     return no("the range is not the previous round's head to this round's head", 'range-mismatch');
   }
   if (!rounds.some((r) => r.n < round.n && isAnchorRound(r))) return no('no earlier Fable whole-PR review round');
