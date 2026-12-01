@@ -54,9 +54,9 @@ export const unavailable = (reason, extra = {}) => new Fail(EXIT.UNAVAILABLE, { 
 
 // A COUNTED round builds on the PUBLISHED history: refuse before the reviewer runs (and again under the final lock) when this copy lacks a published round
 // or grant (stale-history), holds rounds the PR lacks (unpublished-history), or the triage comment cannot be read (history-unreadable). A PR with no triage
-// comment passes; a base-only, resolution-only or catch-up round (it does not count) is not checked.
+// comment passes; a base-only or resolution-only round (it does not count, and its waiver rests on the git history alone) is not checked. A catch-up round is: its waiver is read from the local state's accepted items, so it rests on the published history.
 export const checkPublished = ({ gh, pr, state, flags }) => {
-  if (flags.baseOnly || flags.resolutionOnly || flags.catchUp) return;
+  if (flags.baseOnly || flags.resolutionOnly) return;
   try {
     assertPublishedHistory({ gh, pr, state });
   } catch (err) {
@@ -248,11 +248,31 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
 }
 
 // #716: a 'conflict' round that only catches the PR up with its base branch is reviewed in full but does not count: the history since the last reviewed head is merges of the base branch only (no own
-// commit), no conflict is a non-text one (records), no accepted item still waits for its fix (a typed fix could ride along free) and the patch adds at most CATCH_UP_MAX_ADDED_LINES lines.
-export const CATCH_UP_MAX_ADDED_LINES = 20;
-const addedLines = (patch) => patch.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).length;
-const isCatchUp = ({ review, conflict, patch, waiting }) => review.kind === 'conflict' && conflict?.ownCommits === 0 && conflict.records.length === 0 && waiting.length === 0
-  && !/^GIT binary patch$/m.test(patch) && addedLines(patch) <= CATCH_UP_MAX_ADDED_LINES;
+// commit), no conflict is a non-text one (records), no large binary was left out of the patch, no accepted item still waits for its fix (newAccepted: the last counted round's accepts; unimplemented: any round's, a typed fix could ride
+// along free) and the merge adds and removes at most CATCH_UP_MAX_LINES lines: the lines it adds, plus the lines it removes in files that were NOT conflicted (resolving a conflict drops its markers and the side not kept, so removals inside
+// a conflicted file are free; deleting or gutting any other file is PR work). A binary change counts as unbounded. A range git cannot measure is no catch-up.
+export const CATCH_UP_MAX_LINES = 20;
+export function catchUpLines(from, to, conflicted, o) {
+  const inConflict = new Set(conflicted);
+  let lines = 0;
+  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
+    const [added, removed, ...rest] = rec.split('\t');
+    if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
+    lines += Number(added) + (inConflict.has(rest.join('\t')) ? 0 : Number(removed));
+  }
+  return lines;
+}
+export function isCatchUp({ state, review, conflict, largeBinaries = [], head }, o) {
+  if (!state || review.kind !== 'conflict' || conflict?.ownCommits !== 0 || conflict.records.length !== 0 || largeBinaries.length !== 0) return false;
+  const outcome = roundOutcome(state);
+  if (outcome.newAccepted.length > 0 || outcome.unimplemented.length > 0) return false;
+  try {
+    return catchUpLines(review.base, head, conflict.conflicted, o) <= CATCH_UP_MAX_LINES;
+  } catch (err) {
+    if (err instanceof GitError) return false;
+    throw err;
+  }
+}
 
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
 // for these fields): { state, view, slug, ghRepo, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
@@ -340,7 +360,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
         : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
     });
   }
-  const catchUp = isCatchUp({ review, conflict, patch, waiting });
+  const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head }, o);
   const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp });
   checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
@@ -585,6 +605,15 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     // while the reviewer ran, and it is one of the proof's inputs: prove it again, and only accept the very range it was shown.
     if (adm.resolutionOnly && adm.tryResolution().base !== adm.review.base) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'resolution-changed', message: 'the conflict resolution can no longer be proven while Codex was reviewing; run the round again' });
+    }
+    // The catch-up waiver rests on facts of the local state (no accepted item waits for its fix) and on the conflict proof: both are read again on the fresh state and the fresh base branch, and the very range it was shown must still qualify.
+    if (adm.catchUp) {
+      const proven = adm.tryConflict();
+      const again = proven.unavailable === undefined && proven.base === adm.review.base
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o);
+      if (!again) {
+        throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
+      }
     }
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });

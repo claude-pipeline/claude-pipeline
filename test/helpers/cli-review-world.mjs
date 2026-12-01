@@ -235,7 +235,7 @@ export function mergeMainInto(w, files, { resolve = {}, branch = 'main', evil = 
     }
   } catch (err) {
     if (Object.keys(resolve).length === 0) throw err;
-    for (const [file, content] of Object.entries(resolve)) w.repo.write(file, content);
+    for (const [file, content] of Object.entries(resolve)) (content === null ? w.repo.rm(file) : w.repo.write(file, content)); // null: the merge commit deletes the file
     w.repo.git(['add', '-A']);
     w.repo.git(['commit', '-q', '--no-edit']);
   }
