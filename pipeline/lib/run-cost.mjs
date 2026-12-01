@@ -164,7 +164,8 @@ export function addRetries(cost, n = 1) {
 // (the input is not touched; a patch with none of the parts returns `cost` as it is). The ONE place the arithmetic lives: the record path (applyCheckpoint) and the replay of
 // the append-only cost bookings (cost-booking.mjs#prCost) both call it, so the two can never disagree. Throws, naming the field, on a malformed patch.
 // `mergeGuard` (the replay of bookings only): a booking's per-session guard counts replace just the sessions it names, so two summaries that each counted their own session add up (see setGuardBlocks).
-export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = false } = {}) {
+// `guardFull` (with it): `{}` the replay keeps beside the cost, so the full per-session map outlives the stored one (see setGuardBlocks).
+export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = false, guardFull } = {}) {
   if (!isPlainObject(patchCost)) throw new Error('cost must be an object');
   let next = cost;
   if (patchCost.entry !== undefined) {
@@ -174,25 +175,29 @@ export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = fal
   }
   if (patchCost.retries !== undefined) next = addRetries(next, patchCost.retries);
   if (patchCost.sessions !== undefined) next = addSessions(next, patchCost.sessions, { evict });
-  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession, { merge: mergeGuard });
+  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession, { merge: mergeGuard, full: guardFull });
   return next;
 }
 
 // `bySession` ({sessionId: denies}, at most MAX_SESSIONS of them, the last ones kept) replaces the per-session counts; left out, they stay.
 // `merge` (a replay of bookings): `bySession` replaces only the sessions it names (the larger count wins per session, none is dropped) and the total is the sum of the merged map; with no map, or an empty merged one,
-// the count replaces the total as before.
-export function setGuardBlocks(cost, n, bySession, { merge = false } = {}) {
+// the count replaces the total as before. The stored map is what main keeps (guardBlocks the full count, guardBySession only the last MAX_SESSIONS sessions): the replay merges into the FULL map, which a caller
+// passes as `full` ({ map } it owns, never persisted) so a later booking for a session that fell out of the stored map still merges; without `full` the merge starts from the stored map.
+export function setGuardBlocks(cost, n, bySession, { merge = false, full } = {}) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
   next.guardBlocks = n === null ? null : amount(n, 'guard blocks', { integer: true });
-  if (n === null) next.guardBySession = null;
-  else if (merge && isPlainObject(bySession)) {
-    const merged = isPlainObject(cost?.guardBySession) ? { ...cost.guardBySession } : {};
+  if (n === null) {
+    next.guardBySession = null;
+    if (full) full.map = null;
+  } else if (merge && isPlainObject(bySession)) {
+    const merged = isPlainObject(full?.map) ? { ...full.map } : isPlainObject(cost?.guardBySession) ? { ...cost.guardBySession } : {};
     for (const [id, v] of Object.entries(bySession)) {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
       // the guard log only grows, so a session's count never falls: the larger one is the later reading, whichever booking is replayed first (a summary of a workspace whose log lacks the session says 0)
       merged[id] = Math.max(amount(v, 'guard blocks', { integer: true }), Number(merged[id]) || 0);
     }
-    next.guardBySession = merged;
+    if (full) full.map = merged;
+    next.guardBySession = Object.fromEntries(Object.entries(merged).slice(-MAX_SESSIONS));
     if (Object.keys(merged).length > 0) next.guardBlocks = Object.values(merged).reduce((a, b) => a + (Number(b) || 0), 0);
   } else if (bySession !== undefined) {
     next.guardBySession = Object.fromEntries(Object.entries(bySession ?? {}).slice(-MAX_SESSIONS).map(([id, v]) => {

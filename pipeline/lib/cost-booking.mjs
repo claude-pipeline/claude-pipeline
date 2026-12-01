@@ -115,9 +115,10 @@ export function prCost({ comments, viewer, pr, prNode, complete = true }) {
     if (first.kind === 'unknown') return unavailable(`the legacy cost was not trustworthy when the first booking was made (${first.why})`);
     let cost = first.kind === 'base' ? structuredClone(first.cost) : emptyCost();
     const contributions = new Map();
+    const guardFull = {}; // the full per-session guard map of the replay (the stored one keeps the last 20 only, as main's setGuardBlocks does)
     for (const { id, data } of cls.local) {
       const was = cost.total;
-      cost = applyCostPatch(cost, data, { evict: false, mergeGuard: true });
+      cost = applyCostPatch(cost, data, { evict: false, mergeGuard: true, guardFull });
       const d = (k) => (Number(cost.total[k]) || 0) - (Number(was?.[k]) || 0);
       contributions.set(id, { usd: Math.round(d('usd') * 1e6) / 1e6, input: d('input'), output: d('output'), cacheRead: d('cacheRead'), cacheWrite: d('cacheWrite') });
     }
