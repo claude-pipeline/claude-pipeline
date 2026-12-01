@@ -73,6 +73,54 @@ test('codex-review: PR work after the conflict merge is not a resolution-only ro
   assert.match(w.captured()[1].stdin, /trial-merged with the base branch as it is now/);
 });
 
+// Failure caught (#716): a main merge whose conflict was resolved with typed text (the free proof refuses, not-selection) and NO own commit used up a round of the PR's budget just
+// to catch up with main, so a PR at its cap could not take an "Update branch" at all.
+const typedMerge = (w, extra = '') => {
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand') + extra;
+  return mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': typed } });
+};
+test('codex-review: a conflict round with no own commit since the last reviewed head (typed resolution) is a reviewed catch-up round that does not count', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const merged = typedMerge(w);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: merged });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const round = w.state().rounds[1];
+  assert.deepEqual([round.reviewBaseKind, round.resolutionIneligible, round.catchUp, round.resolutionOnly], ['conflict', 'not-selection', true, undefined]);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1, 'a catch-up round is uncounted');
+  assert.equal(round.admission, undefined);
+  assert.match(patchOf(w, 2), /typedByHand/, 'still fully reviewed: the typed text is in the patch');
+});
+
+test('codex-review: a catch-up round is admitted at the cap (max_rounds 1) instead of refused with round-cap', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, true);
+});
+
+// Failure caught: the typed text of the merge is a bigger edit than a catch-up, and would go unbudgeted.
+test('codex-review: a conflict round whose patch adds more than 20 lines stays counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, Array.from({ length: 25 }, (_, i) => `export const typed${i} = ${i};\n`).join('')) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught: a typed fix for an accepted item could ride along inside the merge and be reviewed for free.
+test('codex-review: an accepted item still waiting for its fix keeps the conflict round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
 // Failure caught: the controller (and the owner's ask) cannot see BEFORE a round why it would be a counted whole-PR round, so a merge of main plus one own commit looks free.
 test('codex-review --plan: shows reviewKind, and resolutionIneligible for a whole-PR fallback; a provable resolution shows reviewKind resolution + resolutionOnly', (t) => {
   const w = worldIgnoringReview(t);
