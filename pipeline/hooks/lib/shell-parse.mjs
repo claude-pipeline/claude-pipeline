@@ -400,10 +400,35 @@ function unwrapCommand(argv) {
 
 const shellCmd = (script) => ({ argv: ['sh', '-c', script], env: {} });
 
+// (#963) the directory sudo's -D DIR / -DDIR / --chdir DIR / --chdir=DIR names, read the way skipOpts steps over the options (the last one wins): a string, or null when no word names it
+function sudoChdir(argv, end, shortVal, longVal) {
+  let dir = null;
+  for (let i = 1; i < end; i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const name = eq < 0 ? t : t.slice(0, eq);
+      if (name === '--chdir') dir = eq >= 0 ? t.slice(eq + 1) : argv[i + 1] ?? null;
+      if (eq < 0 && longVal.includes(t)) i++;
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      if (!shortVal.includes(t[k])) continue;
+      const glued = t.slice(k + 1);
+      if (t[k] === 'D') dir = glued !== '' ? glued : argv[i + 1] ?? null;
+      if (glued === '') i++;
+      break;
+    }
+  }
+  return dir === '' ? null : dir;
+}
+
 function unwrapSudo(shortVal, longVal) {
   return (argv) => {
     const seen = new Set();
     let i = skipOpts(argv, 1, shortVal, longVal, seen);
+    const optEnd = i;
     const env = {};
     for (; i < argv.length; i++) {
       const kv = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(argv[i]);
@@ -411,10 +436,10 @@ function unwrapSudo(shortVal, longVal) {
       setEnv(env, kv[1], kv[2]);
     }
     if (i >= argv.length) return null;
-    const moved = seen.has('D') || seen.has('--chdir'); // (sudo -D DIR / --chdir: runs the command in DIR, not worked out here: unknown)
+    const moved = seen.has('D') || seen.has('--chdir'); // (sudo -D DIR / --chdir: runs the command in DIR; unknown (null) when no word names it)
     // sudo -s / -i 'string': the string runs through a shell (`sh -c`), it is not a program name
     const out = seen.has('s') || seen.has('i') || seen.has('--shell') || seen.has('--login') ? { argv: ['sh', '-c', argv.slice(i).join(' ')], env } : rest(argv, i, env);
-    if (out && moved) Object.defineProperty(out, 'chdir', { value: null, enumerable: false });
+    if (out && moved) Object.defineProperty(out, 'chdir', { value: sudoChdir(argv, optEnd, shortVal, longVal), enumerable: false });
     return out;
   };
 }

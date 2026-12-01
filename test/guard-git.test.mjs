@@ -1828,6 +1828,20 @@ test('#942: everyday PATH settings keep their verdicts: a binary or nothing foun
   ok('export PATH=/opt/homebrew/bin:$PATH; cd /work/repo && git push -u origin agent/x'); // the everyday push of a branch stays allowed
 });
 
+// #963: the git guard follows the directory sudo -D / --chdir names too (before this fix it refused every such line: it could not tell the directory)
+test('#963: sudo -D DIR git ... is judged in DIR: a push to the default branch or a force push stays refused, a read is allowed', () => {
+  for (const l of ['sudo -D /work/repo git push origin main', 'sudo -D sub git push --force origin agent/x', 'sudo --chdir=/work/repo git push origin main', 'sudo --chdir sub git push -f', 'sudo -Dsub git push origin main', 'sudo -u me -D sub git push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ['sudo -D /work/repo/sub git status', 'sudo -D sub git log -1', 'sudo --chdir=/work/repo/sub git push -u origin agent/x']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+  // the branch of the directory it runs in decides a plain `git push`: sub is on main there
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'agent/x', '/work/repo/sub': 'main' } }).decision, 'deny', 'sub is on main');
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'main', '/work/repo/sub': 'agent/x' } }).decision, 'allow', 'sub is on a feature branch');
+});
+
 test('string-running wrappers are unwrapped or scanned', () => {
   const deny = [
     'unbuffer git push origin main',

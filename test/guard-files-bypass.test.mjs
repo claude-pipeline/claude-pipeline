@@ -828,6 +828,18 @@ test('#942: everyday PATH settings keep their verdicts: a binary or nothing foun
   ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_WRITE }); // echo is a shell builtin: the shell never looks it up
 });
 
+// ---- #963: sudo -D DIR ./prog is looked up in DIR (the files guard) -------------------------------------------------------------------------------------------------------
+// The failure: `sudo -D DIR ./prog` set the command's directory to "unknown" and the files guard never looked for ./prog in DIR, so a planted DIR/prog that writes a protected file was allowed.
+test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is read', () => {
+  const planted = { 'sub/prog': SH_WRITE, 'sub/tool': SH_WRITE };
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, `sudo --chdir=${PROJ}/sub ./tool x`, 'sudo -D sub ./prog', 'sudo --chdir sub ./prog', 'sudo -Dsub ./prog', 'sudo -u me -D sub ./prog x', 'sudo -n -D sub -- ./prog', 'sudo -E -D sub ./prog', `sudo -D ${PROJ}/sub env ./prog`]) {
+    const v = bash(l, PROJ, inProj(planted));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // allow side: the same lines with a harmless program, and a directory that cannot be read
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, 'sudo --chdir=sub ./prog', 'sudo -Dsub ./prog', 'sudo -D sub ls', 'sudo -D sub ./prog x']) assert.equal(bash(l, PROJ, inProj({ 'sub/prog': HARMLESS_TEXT })).decision, 'allow', l);
+});
+
 test('script files: the pipeline CLI and node_modules programs are not scanned', () => {
   const files = {
     '/home/u/.claude/pipeline/bin/pipeline.mjs': "writeFileSync(join(home, '.claude', 'settings.json'), x); process.env.PIPELINE_ADMIN = '1'",
