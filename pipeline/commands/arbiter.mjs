@@ -698,6 +698,8 @@ const INPUT_RE = /^ROUND: (\d+)\nINPUT-DIGEST: ([0-9a-f]{64})\n\n([\s\S]*)$/;
 // a marker a threat model or an item could quote) must match what was stored: the digest covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input
 // the agent read. An input without the line at that position is an older install's: accepted when the round stored no reviewer (what that install stored), refused when it did.
 const HEADER_RE = /^REVIEW-HEADER: reviewer=(\S+) brief=(\S+) scope=(\S+) range=(\S+)\n/;
+// The intermediate build's block (no REVIEW-HEADER): the heading, then Reviewer / Brief lines, at the very start of the body. An older install's input has no such line.
+const BLOCK_RE = /^# (?:Fable|Opus) review, round \d+\nReviewer: /;
 function checkInputFile(file, n, digest, stored = null, review = false) {
   let text;
   try {
@@ -717,9 +719,10 @@ function checkInputFile(file, n, digest, stored = null, review = false) {
   if (h) {
     const want = [stored.reviewer, stored.brief, stored.scope, `${stored.range?.from}..${stored.range?.to}`];
     if (want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);
-  } else if (errors.length === 0 && stored !== null && review && typeof stored.reviewer === 'string') {
+  } else if (errors.length === 0 && stored !== null && review && (typeof stored.reviewer === 'string' || BLOCK_RE.test(m[3]) || 'range' in stored || 'reviewerReason' in stored)) {
     // A round that stored a reviewer was issued with the header (this install's `needed`; the build before it wrote a Reviewer / Brief / Scope / Range block instead, which is not read): no header means an older input
-    // whose stored range nothing here can compare, so it is issued again rather than trusted.
+    // whose stored range nothing here can compare, so it is issued again rather than trusted. The same when the reviewer was deleted from the state but the input still carries that block, or the round still stores a
+    // range / reviewerReason (an older install stored neither): a restored state is not read as a legacy one.
     errors.push('input-mismatch: arbiter-input.md carries no REVIEW-HEADER line although the round stored a reviewer (an input from an older build): run `arbiter needed` again');
   }
   return errors;

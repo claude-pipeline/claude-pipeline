@@ -1980,10 +1980,10 @@ test('R3-B1: an Opus proof whose range starts are null or missing on both rounds
   const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
   const nulls = opusRound(2, { fromHead: null, reviewBase: null });
   nulls.arbiter = { ...nulls.arbiter, range: { from: null, to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: null }, nulls]), /round 2: .*state fable-refresh --pr 7/);
+  assert.match(problems([{ ...whole(1), toHead: null }, nulls]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
   const missing = opusRound(2, { fromHead: undefined, reviewBase: undefined });
   missing.arbiter = { ...missing.arbiter, range: { to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: undefined }, missing]), /round 2: .*state fable-refresh --pr 7/);
+  assert.match(problems([{ ...whole(1), toHead: undefined }, missing]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real heads still match');
 });
 
@@ -2021,12 +2021,40 @@ test('R4-B2: a whole-pr round with a stored reviewer but no range earns no whole
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, legacy] }), []);
 });
 
+// Failure caught: a Fable whole-PR range that stops before the round's own head (fork point..B, head C) is an anchor, so a later ordinary Opus round that touches no sensitive file is admitted with B..C never read by Fable (R5-B1).
+test('R5-B1: a whole-pr Fable round whose range does not end at its own head is no anchor', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const short = proven(1, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: H(0), to: H(9) } }, { forkPoint: H(0) });
+  assert.match(problems([short, opusRound(2)]), /no Fable whole-PR review round/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'the genuine range fork point..head still anchors');
+});
+
+// Failure caught: a whole-PR range whose fork point and start are both a blank string compares equal and clears an invalid Opus proof (R5-B3).
+test('R5-B3: a whole-pr range of blank (non commit id) endpoints earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const blank = proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: ' ', to: H(3) } }, { forkPoint: ' ' });
+  assert.match(problems([whole(1), bad, blank]), /round 2: .*state fable-refresh --pr 7/);
+  const word = proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: 'main', to: H(3) } }, { forkPoint: 'main' });
+  assert.match(problems([whole(1), bad, word]), /round 2: /, 'a ref name is not a commit id either');
+});
+
+// Failure caught: `reviewer: null` (a malformed modern record: reviewerReason / range intact or lost) is read as an older install's round and keeps the whole-PR credit with no endpoint comparison (R5-B4). The legacy
+// writer omitted the key entirely.
+test('R5-B4: a whole-pr round whose reviewer key is present but null, with no range, earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const nulled = proven(3, FABLE, { scope: 'whole-pr', reviewer: null, reviewerReason: 'full review' }, { forkPoint: H(0) });
+  assert.match(problems([whole(1), bad, nulled]), /round 2: .*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, proven(3, FABLE, { scope: 'whole-pr' })] }), [], 'no reviewer key at all stays the legacy record');
+});
+
 // Failure caught: identical blank strings on both rounds' starts compare equal and pass for a reviewed commit, so completion accepts an Opus range `arbiter apply` could not inventory (R4-B3).
 test('R4-B3: an Opus proof whose compared endpoints are not full commit ids is a range problem', () => {
   const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
   const blank = opusRound(2, { fromHead: ' ', reviewBase: ' ' });
   blank.arbiter = { ...blank.arbiter, range: { from: ' ', to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: ' ' }, blank]), /round 2: .*state fable-refresh --pr 7/);
+  assert.match(problems([{ ...whole(1), toHead: ' ' }, blank]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real ids still match');
 });
 

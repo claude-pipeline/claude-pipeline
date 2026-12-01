@@ -990,6 +990,22 @@ test('R4-B4: a pending input in the previous block format (no REVIEW-HEADER) is 
   assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
 });
 
+// Failure caught: the intermediate build's pending input (Reviewer / Brief / Scope / Range block, no REVIEW-HEADER) with the stored `reviewer` deleted is taken for an older install's: the stored scope and range are
+// rewritten to whole-pr / fork point..head, the unchanged input, diff and Fable transcript still verify, and the altered fields are saved beside a successful proof (R5-B2).
+test('R5-B2: a pending input in the previous block format is refused even when the stored reviewer was deleted and the scope / range rewritten', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  const old = w.rewriteInput(1, needed.json, (body) => body.replace(/^REVIEW-HEADER: .*\n\n/, '').replace(/^(# Fable review, round 1\n)/m, '$1Reviewer: fable\nBrief: full\nScope: round\nRange: aaaaaaa..bbbbbbb\n'));
+  assert.ok(!w.inputText(1).includes('REVIEW-HEADER: '), 'the fixture is in the previous block format');
+  w.edit((s) => { delete s.rounds[0].arbiter.reviewer; delete s.rounds[0].arbiter.reviewerReason; delete s.rounds[0].arbiter.range; s.rounds[0].arbiter.scope = 'whole-pr'; });
+  const a = w.apply(1, old, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'input-mismatch', a.stdout);
+  assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
+});
+
 // Failure caught: the off switch is ignored, or read only once (set between needed and apply).
 test('Opus later round: later_rounds_reviewer: fable set after needed refuses the Opus proof (off-switch-changed); set before, needed picks Fable', (t) => {
   const w = fixWorld(t, { yml: YML_OPUS() });

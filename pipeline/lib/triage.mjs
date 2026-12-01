@@ -254,18 +254,20 @@ const fableModelsOf = (r, { threshold = MIN_FABLE, allow = [] } = DEFAULT_GATE) 
   }
   return { stale, current };
 };
+const FULL_SHA = /^[0-9a-f]{40}$/;
 // The label 'whole-pr' counts only with the range `arbiter needed` stored for a whole-PR pass (writeFableDiff: the round's fork point..its head): a stored range that is a slice (or not a range) is not one. A round
-// that stored no range AND no reviewer (an older install's, which stored neither) keeps its label: `needed` stores reviewer and range together, so a round with a reviewer and no range is a modern record that lost it. As an ANCHOR
-// (no `first`) only the START is compared, and only against a recorded forkPoint: how far the range reaches is the coverage rule's to judge (arbiter.mjs, R1-B2), which needs the label to stand. To SUPERSEDE (`first` = the
-// first round, the fork-point fallback writeFableDiff uses) the whole range `writeFableDiff` gave the pass must match: start = forkPoint ?? first.reviewBase, end = the round's own toHead.
+// that stored no range AND has no `reviewer` KEY (an older install's, which stored neither; a present key, even null, is a modern record) keeps its label: `needed` stores reviewer and range together, so a round with a reviewer and no
+// range is a modern record that lost it. Both ends are full commit ids and the range ends at the round's own toHead, as an ANCHOR too (one that stops short leaves the commits after it unread, and the coverage rule
+// (arbiter.mjs, R1-B2) skips a round that changed no sensitive file). As an ANCHOR (no `first`) the START is also compared against a recorded forkPoint. To SUPERSEDE (`first` = the first round, the fork-point fallback
+// writeFableDiff uses) the whole range `writeFableDiff` gave the pass must match: start = forkPoint ?? first.reviewBase.
 const wholePrRangeOk = (r, first) => {
   const range = r.arbiter?.range;
-  if (range === undefined) return typeof r.arbiter?.reviewer !== 'string';
-  const isId = (v) => typeof v === 'string' && v !== '';
-  if (!(isId(range?.from) && isId(range.to))) return false;
-  if (first === undefined) return !isId(r.forkPoint) || range.from === r.forkPoint;
+  if (range === undefined) return !('reviewer' in (r.arbiter ?? {}));
+  const isId = (v) => typeof v === 'string' && FULL_SHA.test(v);
+  if (!(isId(range?.from) && isId(range.to) && range.to === r.toHead)) return false;
+  if (first === undefined) return (r.forkPoint ?? '') === '' || range.from === r.forkPoint;
   const start = r.forkPoint ?? first.reviewBase;
-  return isId(start) && range.from === start && range.to === r.toHead;
+  return isId(start) && range.from === start;
 };
 // A later proven pass that supersedes older ones: every Fable id in it is at or above the threshold, and it reviewed the WHOLE PR
 // (round.arbiter.scope 'whole-pr', stored when arbiter needed wrote the diff). A round without the stored scope is not one.
@@ -300,7 +302,6 @@ export const provenNotStale = (r, gate = DEFAULT_GATE) => isProvenFableRound(r) 
 const modelIdsOf = (r) => Object.keys(r?.modelProof?.models && typeof r.modelProof.models === 'object' ? r.modelProof.models : {});
 const FABLE_ID = /^claude-fable(-|$)/;
 const OPUS_ID = /^claude-opus(-|$)/;
-const FULL_SHA = /^[0-9a-f]{40}$/;
 export const hasFableModel = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => FABLE_ID.test(id));
 export const isOpusRound = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => OPUS_ID.test(id));
 // An anchor round: a Fable-model round that read the WHOLE PR (stored arbiter.scope 'whole-pr': the first pass, a refresh, a stale replacement). An Opus round needs an earlier one.
