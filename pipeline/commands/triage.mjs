@@ -39,7 +39,7 @@ import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, st
 import { headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
-import { PROOF_EFFORT, proveSubstituteRun, refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
+import { effortRan, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
 import {
   MAX_INVALID_SECOND_ATTEMPTS, SECOND_EVIDENCE_KINDS, TAG_RE, checkSecondInputOnDisk, countedSecondInvalid, firstPromptFor, inputPathOf, packetIdOf, prepareSecondAttempt, readSecondAttempts,
   routeFileFor, saveSecondAttempts,
@@ -613,7 +613,7 @@ function secondReviewNext(verdicts) {
 
 // What a second review's verdict adds when a Claude substitute gave it instead of Codex: who, on what evidence, and the proof (substituteInventory reads by / evidence / models).
 const substituteVerdictFields = ({ agent, route, proof, transcript }) => ({
-  by: agent, evidence: route.evidence, models: proof.models, proof: { transcript, models: proof.models, effort: PROOF_EFFORT[agent] },
+  by: agent, evidence: route.evidence, models: proof.models, proof: { transcript, models: proof.models, effort: effortRan(proof) },
   // the refused Codex model (the trusted review.codex_model the evidence was recorded for), distinct from `models` (the substitute's own): the published comment names it (render.mjs)
   ...(route.evidence === 'model' && typeof route.model === 'string' ? { codexModelRefused: route.model } : {}),
 });
@@ -944,7 +944,7 @@ async function secondReviewApply(values, ctx) {
           const e = byId.get(item.id);
           return settleSecondReview(item, {
             decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model: Object.keys(proof.models ?? {}).join(', '),
-            effort: PROOF_EFFORT[open.agent], inputDigest: open.digest, ranAt, ...fields,
+            effort: effortRan(proof), inputDigest: open.digest, ranAt, ...fields,
           });
         });
         // Version 4: an older pipeline must not read a substitute second review (state.mjs#stateVersionFor).

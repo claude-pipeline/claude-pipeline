@@ -308,7 +308,7 @@ const visibleSynthetic = (e) => entrySource(e) === 'synthetic' && e.promptSource
 // An INVISIBLE turn: a prompt entry that is not the owner's and not visibleSynthetic, with provenance to say so. F1: an entry carrying a provenance field whose source entrySource
 // cannot place ('unknown': a value Claude Code adds later) counts as invisible too (fail closed); a 'unknown' entry with no such provenance (an interrupt marker, a harness note of the interactive
 // process, a legacy transcript; unplacedProvenance below says what counts) is a plain boundary as before. Only prompt entries are turns: a tool_result user entry is never one (F7). A compaction-summary entry (it carries isCompactSummary or isVisibleInTranscriptOnly; only the
-// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source stays the plain boundary #189 pinned, in every mode.
+// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source with no unplaced provenance stays the plain boundary #189 pinned, in every mode; one that DOES carry unplaced provenance is an invisible turn (#947).
 // R4-F1: does an entry of unknown source carry provenance that says "not the owner's"? Claude Code writes `entrypoint: "cli"` (and userType) on EVERY line of an interactive transcript, and a
 // harness line inside the owner's own visible turn (an isMeta skill body or system-reminder note, a `!` block's output, an interrupt marker) has promptSource / origin / turnOrigin null or
 // absent: none of that is provenance, so such a line is a plain boundary as before #191 and the request printed after it still binds. What counts: a promptSource, origin or turnOrigin that is
@@ -330,7 +330,7 @@ const unplacedTurnProvenance = (e) => unplacedProvenance(e) && !bangStdout(e);
 // (promptProvenance's legacy branch for a stored record predates this and is unchanged). Pinned by test/owner-go-visible-turns.test.mjs (#253).
 const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && !unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined;
 // #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
-// provenance fields (a set but unknown promptSource / turnOrigin does not make a flagged summary an invisible turn, the invisibleTurn exemption needs both flags undefined).
+// provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
 const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;

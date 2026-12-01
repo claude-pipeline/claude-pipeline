@@ -9,6 +9,7 @@ import { EXIT } from './cli.mjs';
 import { Fail } from './cmd-common.mjs';
 import { accountProjectsRoot, transcriptUnderRoot } from './floor-proof.mjs';
 import { seamFlag } from './proc.mjs';
+import { effortsAtLeast } from './fix-verify.mjs';
 
 export const READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob'];
 // The hand-back tool is how a background subagent delivers its report (transcript.mjs); it is not a way to act on the repository.
@@ -28,8 +29,11 @@ export const LINE_NUMBER_TOKENS = 2;
 // stop line; other agents 90), and the agent also needs calls for Grep / Read of the repository around the diff: 15 calls leaves it 25 of the 40. `substitute prepare` and
 // `triage second-review` refuse a packet over this (packet-unreadable) instead of letting the agent burn its attempts on one it cannot finish.
 export const MAX_READ_PAGES = 15;
-// #1019: the effort each substitute agent's frontmatter pins and its proof must show: the Opus stand-in serves only low / medium risk, where Codex runs at medium; Fable serves high risk.
-export const PROOF_EFFORT = { 'substitute-opus': 'medium', 'substitute-fable': 'high' };
+// #1019: the efforts each substitute agent's proof accepts: the Opus stand-in serves only low / medium risk, where Codex runs at medium, and its frontmatter pins medium; a run (or an
+// already recorded proof) at high is stronger and stays accepted ("medium or higher", as for a fix-verify arbiter pass: lib/fix-verify.mjs). Fable serves high risk: high.
+export const PROOF_EFFORT = { 'substitute-opus': effortsAtLeast('medium'), 'substitute-fable': ['high'] };
+// The effort(s) a verified transcript actually ran at, as recorded in the proof (a mixed run reads "medium, high").
+export const effortRan = (proof) => (proof?.efforts && typeof proof.efforts === 'object' ? Object.keys(proof.efforts).join(', ') : '');
 // findSubagentTranscript refuses a non-finite age, so "any age" is a number of milliseconds longer than any file can be old.
 const ANY_AGE_MS = Number.MAX_SAFE_INTEGER;
 

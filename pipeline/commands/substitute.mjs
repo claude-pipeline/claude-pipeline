@@ -20,7 +20,7 @@ import { MAX_AGE_MS, readWeeklyUsage } from '../lib/codex-usage.mjs';
 import { higherRisk, maxRiskOf } from '../lib/state.mjs';
 import { substituteAgentFor } from '../lib/triage.mjs';
 import { extractJsonBlock, findTaggedTranscripts } from '../lib/transcript.mjs';
-import { proveSubstituteRun, refuseTestOnlyFlags, unreadablePacket } from '../lib/substitute-proof.mjs';
+import { effortRan, proveSubstituteRun, refuseTestOnlyFlags, unreadablePacket } from '../lib/substitute-proof.mjs';
 import { reviewDir, roundDir, sha256, withReviewLock, writeFileAtomic, writeJson } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -425,7 +425,7 @@ async function applyLocked({ root, pr, round, ctx, givenTag, projectsDir, maxAge
   }
 
   const baseOk = errors.length === 0 && findings !== null;
-  const efforts = proof.efforts && typeof proof.efforts === 'object' ? Object.keys(proof.efforts).join(', ') : '';
+  const efforts = effortRan(proof);
   const settle = (status, extra = {}) => {
     const entry = { ...open, status, endedAt: new Date().toISOString(), ...extra };
     saveAttempts(root, round, { ...record, attempts: record.attempts.map((a) => (a.k === open.k ? entry : a)) });

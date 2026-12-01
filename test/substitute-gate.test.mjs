@@ -79,8 +79,9 @@ test('substituteRefusal: an unproven substitute round (wrong agent for the risk,
   assert.match(one({ proof: { transcript: '/t', models: {}, effort: 'medium' } }).reason, /records no model/);
   assert.match(one({ proof: { transcript: '/t', models: { 'claude-sonnet-4-5': 1 }, effort: 'medium' } }).reason, /not a Opus/);
   assert.match(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'low' } }).reason, /effort "low" is not medium/);
-  // #1019: the Opus stand-in runs at medium (its agent file pins it), so an Opus proof at high is the wrong effort; Fable still needs high (below)
-  assert.match(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'high' } }).reason, /effort "high" is not medium/);
+  // #1019: the Opus stand-in runs at medium (its agent file pins it) and a proof at medium or higher stands: one recorded at high before the change must not turn substitute-unproven; Fable still needs high (below)
+  assert.equal(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'high' } }), null);
+  assert.equal(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'medium, high' } }), null, 'a mixed run');
   // (a lone Opus round at high risk is an escalation first; with a later whole-PR Fable round that clears it, the Opus round itself is the wrong agent)
   const cleared = substituteRefusal(stateOf(H, [[1, subRound('substitute-opus', 'high')], [2, subRound('substitute-fable', 'high', { wholePr: true })]], { risk: 'high' }));
   assert.match(cleared.reason, /round 1: .*needs substitute-fable, but substitute-opus reviewed it/, 'wrong agent for a high-risk round');
