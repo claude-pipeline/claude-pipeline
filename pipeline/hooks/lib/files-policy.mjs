@@ -4134,6 +4134,15 @@ const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Ref
 const INLINE_NODE_BARE = new Set(['require', 'readFileSync', 'existsSync', 'readdirSync', 'String', 'Number', 'Boolean', 'if', 'for', 'while', 'switch', 'catch']);
 const INLINE_NODE_QUALIFIED = new Set(['JSON.parse', 'JSON.stringify', 'console.log', 'console.error', 'Object.keys', 'Object.values', 'Object.entries', 'Array.isArray']);
 const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync', 'map', 'filter', 'find', 'some', 'every', 'forEach', 'reduce', 'sort', 'flat', 'join', 'split', 'slice', 'includes', 'startsWith', 'endsWith', 'trim', 'match', 'test', 'toFixed', 'padStart', 'padEnd']);
+// #1032: WRITE_HINT on the text of a JavaScript program (a script file, fed text or `node -e` code): there `=>` (an arrow) and `>` (a comparison) are no shell redirects, so they are blanked first, as inlineNodeReadOnly does for its own
+// shape. Only for text that is plainly JavaScript and cannot hand a string to a shell (INLINE_NODE_WORDS: a child process, a template, `process`; or a system / exec / spawn / print word of another language): anything else keeps the
+// redirect reading, since `exec('echo x > F')` and an awk `print > "F"` really write.
+const JS_TEXT = /\b(?:require|console|JSON|const|let)\b|=>/;
+const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subprocess|eval|qx|sh|bash|zsh)\b/i;
+function programWriteHint(text) {
+  const jsOnly = JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !/\\u/i.test(text);
+  return WRITE_HINT.test(jsOnly ? text.replace(/>/g, ' ') : text);
+}
 // R1-B1 (#737): readFileSync(PATH) or readFileSync(PATH, 'encoding'): the second argument, when there is one, is a plain string literal. An options object (inline, held in a variable, spread in) can carry `flag: 'w+'`, which truncates the file it
 // reads. `args` is the text after the opening parenthesis; a closing parenthesis that never comes, a spread, or an unquoted `/` (a regex literal the scan could misread) is not read-only.
 function readFileSyncArgsPlain(args) {
@@ -4553,8 +4562,8 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.aliasLimit = false;
   try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
-  if (hitsProtected && ctx.aliasLimit === true && WRITE_HINT.test(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
-  if (hitsProtected && WRITE_HINT.test(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
+  if (hitsProtected && ctx.aliasLimit === true && programWriteHint(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
+  if (hitsProtected && programWriteHint(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
   return null;
 }
 
@@ -6379,7 +6388,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const name = baseOf(c.argv[0] ?? '');
     if (insideRoot) return true;
     // (inline interpreter code that writes can build any name there)
-    if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && WRITE_HINT.test(c.raw ?? c.argv.join(' '))))) return true;
+    if (opts._writesOnly === true && (impliesCwdWrite(c, ctx) || (runsInlineCode(c, ctx) && programWriteHint(c.raw ?? c.argv.join(' '))))) return true;
     // (a destination word is never filtered: a writer may create a protected name that does not exist yet)
     if (DEST_ONLY.has(name)) {
       if (usesLast(c)) return true; // (T1.7 b)

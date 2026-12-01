@@ -2704,3 +2704,43 @@ test('#902: more than 16 distinct wrapper output files on one command is refused
   assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
   w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
 });
+
+// ---- #1032: `=>` / `>` in the program text of node is no shell redirect ------------------------------------------------------------
+
+// Failure caught: a node script that only READS files was refused as a writer (2026-12-01, the #991 plan pass), because the write-word list (WRITE_HINT) read `=> <word>` and `> 1900000000` in the JavaScript as shell redirects;
+// reworded (no arrow, comparison flipped) it was accepted. Two places judge program text with that list: a `node -e` rerun after a cd into a directory known only at run time, and a script file / fed text that names a protected path.
+const READER_1032 = 'const fs = require("fs"); fs.readdirSync(".").filter(f => f.endsWith(".jsonl")).map(f => fs.statSync(f).mtimeMs > 1900000000)';
+// (a fake file system with one review folder: the unknown directory is judged as that folder, with no real directory walk)
+const FS_1032 = { statId: (p) => ({ '/repo/.review': 'd:1', '/repo/.review/round-1': 'd:2' })[p] ?? null, readDir: (d) => (d === '/repo/.review' ? ['round-1'] : []) };
+const WRITER_1032 = 'const fs = require("fs"); fs.readdirSync(".").filter(f => f.endsWith(".jsonl")).map(f => fs.unlinkSync(f))';
+test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a cd to an unknown directory are no redirect; a real redirect or write still refuses', () => {
+  for (const cmd of [`cd "$X" && node -e '${READER_1032}'`, `cd "$X" && node <<'EOF'\n${READER_1032}\nEOF`, `cd "$X"; node - <<'EOF'\n${READER_1032}\nEOF`]) {
+    const v = verdictOf(cmd, FS_1032);
+    assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason ?? ''}`);
+  }
+  // twins: a real shell redirect after the program, and a program that really writes, are refused for their own reason
+  const redirect = verdictOf(`cd "$X" && node -e '${READER_1032}' > out.txt`, FS_1032);
+  assert.equal(redirect.decision, 'deny');
+  assert.match(redirect.reason, /redirects output to out\.txt/);
+  for (const cmd of [`cd "$X" && node -e '${WRITER_1032}'`, `cd "$X" && node -e 'require("child_process").execSync("echo x > 1")'`]) {
+    const v = verdictOf(cmd, FS_1032);
+    assert.equal(v.decision, 'deny', cmd);
+    assert.match(v.reason, /node refers to a protected pipeline file \(or the directory that holds it\) and is not a read-only command/, `${cmd} -> ${v.reason}`);
+  }
+});
+
+test('#1032: a node script file / fed text that names a protected file and only reads (arrow, `>` comparison) is allowed; one that writes, or hands a redirect to a shell, is refused', () => {
+  const NAMES = 'const s = "/repo/.review/state.json"; ';
+  const reader = `${NAMES}${READER_1032}`;
+  const o = withFiles746({ '/repo/r.mjs': reader, '/repo/w.mjs': `${NAMES}${WRITER_1032}`, '/repo/x.mjs': `${NAMES}require("child_process").execSync("echo x > " + s)`, '/repo/y.mjs': `${NAMES}require("child_process").execSync("echo x >> /repo/.review/state.json")` });
+  for (const cmd of ['node r.mjs', 'node < r.mjs', 'cat r.mjs | node']) {
+    const v = verdictOf(cmd, o);
+    assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason ?? ''}`);
+  }
+  for (const f of ['w.mjs', 'x.mjs', 'y.mjs']) {
+    const v = verdictOf(`node ${f}`, o);
+    assert.equal(v.decision, 'deny', f);
+    assert.match(v.reason, /the program \S+ refers to a protected pipeline file and writes/, `${f} -> ${v.reason}`);
+  }
+});
+
