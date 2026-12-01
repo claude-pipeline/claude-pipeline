@@ -2511,3 +2511,16 @@ test('#990: a guarded push behind `script --` is refused, in each spelling that 
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }
 });
+
+// R1-F1 (#1042): npm's npx / npm exec do not know --cache-dir / --store-dir (an unknown option is a boolean there, it takes no word), so `npx --store-dir git push ...` runs `git push ...`. The failure: the parser always skipped the
+// word after those options, judged a command named `push`, and let the push through. Both readings are judged now (the word is the option's value, or the command).
+test('#1042: a guarded push after a runner directory option that npm reads as a boolean is refused; the everyday value form stays allowed', () => {
+  for (const l of ['npx --store-dir git push --force origin main', 'npx --cache-dir git push --force origin main', 'npx --logs-dir git push --force origin main', 'npm exec --store-dir git push --force origin main', 'npm x --cache-dir git push --force origin main',
+    'pnpx --store-dir git push --force origin main', 'pnpm dlx --cache-dir git push --force origin main', 'npx --logs-dir /tmp/l --store-dir git push --force origin main', 'npx --store-dir /tmp/s git push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ['pnpm exec --store-dir /tmp/x tsc','npx --store-dir /tmp/x tsc', 'npx --cache-dir /tmp/c git status', 'pnpm dlx --store-dir /tmp/s create-vite app', 'npm exec --cache-dir /tmp/c -- vitest run']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});

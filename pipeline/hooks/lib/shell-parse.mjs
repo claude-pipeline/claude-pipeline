@@ -547,8 +547,27 @@ function unwrapPackageRunner(argv, fromIndex, shell = null) {
     if (t === '--call' || t === '-c') { called = true; main = argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]); }
     else if (t.startsWith('--call=')) { called = true; main = shellCmd(t.slice('--call='.length)); }
   }
-  const at = skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache', '--logs-dir', '--cache-dir', '--store-dir']);
-  if (!called) main = rest(argv, at);
+  const LONG_VAL = ['--package', '--prefix', '--workspace', '--registry', '--cache'];
+  const EITHER = ['--logs-dir', '--cache-dir', '--store-dir']; // a value word for the runner that knows the option, a boolean (the next word is the command) for the one that does not: npm / npx know --logs-dir, pnpm the other two
+  const at = skipOpts(argv, fromIndex, 'p', [...LONG_VAL, ...EITHER]);
+  if (!called) {
+    main = rest(argv, at);
+    // (R1-F1) both readings of each of the three: every place the command can start is judged (more readings, never fewer), the reading that skips them all stays the main one
+    const starts = new Set();
+    const seenAt = new Set();
+    const walk = (i) => {
+      if (seenAt.has(i)) return;
+      seenAt.add(i);
+      if (EITHER.includes(argv[i])) { walk(i + 1); walk(i + 2); return; }
+      const j = argv[i] === undefined ? i : skipOpts([argv[i]], 0, 'p', LONG_VAL) + i;
+      if (j === i || argv[i] === '--') { if (j < argv.length) starts.add(j); } else walk(j);
+    };
+    walk(fromIndex);
+    starts.delete(at);
+    const others = [...starts].sort((x, y) => y - x).map((st) => rest(argv, st));
+    if (!main) main = others.shift() ?? null;
+    if (main && others.length) Object.defineProperty(main, 'alts', { value: [...(main.alts ?? []), ...others.map((o) => o.argv)], enumerable: false, configurable: true });
+  }
   let text = null;
   if (shell === 'pnpm') { if (at < argv.length && argv.slice(fromIndex, at).some(SHELL_MODE_FLAG)) text = argv.slice(at).join(' '); } else if (shell === 'yarn') text = argv[at] ?? null;
   if (text === null || text === '') return main;
