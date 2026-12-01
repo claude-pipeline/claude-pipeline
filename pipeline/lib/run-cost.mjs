@@ -214,7 +214,8 @@ export function costShapeProblem(cost) {
   if (cost.transcripts !== undefined) {
     if (!isPlainObject(cost.transcripts)) return 'bad cost';
     for (const e of Object.values(cost.transcripts)) {
-      if (isPlainObject(e) && (['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice))) return 'bad cost amount';
+      if (!isPlainObject(e)) return 'bad cost'; // an array / number entry would read as "no booking yet" and the transcript's tokens would be counted twice
+      if ((['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice))) return 'bad cost amount';
     }
   }
   return null;

@@ -138,6 +138,7 @@ test('shape validation: a printed field that is not text/number makes the record
     // review round 1: a record the writers' own rules refuse is refused at decode too, so no writer throws on it and no printed map can outgrow the comment
     { cost: cost({ sessions: ['bad id'] }) }, // setGuardBlocks threw on the id on every `P summary`
     { cost: cost({ transcripts: { 'a.jsonl': { input: 0.5, usd: 1 } } }) }, // a fractional ledger count made every re-booking throw
+    { cost: cost({ transcripts: { 'a.jsonl': [1, 2] } }) }, { cost: cost({ transcripts: { 'a.jsonl': 5 } }) }, // read as a first booking: tokens counted twice
     { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: -1 } } }) }, { cost: cost({ byPrice: { 'm|std|std': { input: 0.5 } } }) },
     { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`${i}`.padEnd(3500, 'x'), 0])) }) }, // 70,000 printed characters
     { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`s${i}`, 0])) }) },
