@@ -9,6 +9,7 @@
 //                              (lib/codex-exec.mjs): that run reads them INSTEAD of FAKE_CODEX_STDOUT / FAKE_CODEX_EXIT when they are set
 //   FAKE_CODEX_FAIL_ONCE=<f>   when <f> does not exist yet, create it and fail this run at once (exit 1, the FAKE_CODEX_TURN_FAILED events); later runs behave
 //                              normally (FAKE_CODEX_TURN_FAILED is then ignored)
+//   FAKE_CODEX_THREAD_ID_SEQ=<f>  <f> lists thread ids, one per line: each run takes the first line and removes it (the last one stays), so runs can differ in thread id
 //   FAKE_CODEX_SIGNAL=<sig>    after printing, kill this process with that signal (a run killed from outside)
 //   FAKE_CODEX_HANG_ONCE=<f>   hang (until the timeout kills it) when <f> does not exist yet, creating it; later runs behave normally
 //   FAKE_CODEX_NO_WRITE=1      exit 0 without writing the output file (a run that "succeeded" but produced nothing)
@@ -24,6 +25,16 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 
+function threadId() {
+  const seq = process.env.FAKE_CODEX_THREAD_ID_SEQ;
+  if (seq && existsSync(seq)) {
+    const ids = readFileSync(seq, 'utf8').split('\n').filter(Boolean);
+    if (ids.length > 1) writeFileSync(seq, `${ids.slice(1).join('\n')}\n`);
+    if (ids.length > 0) return ids[0];
+  }
+  return process.env.FAKE_CODEX_THREAD_ID || '01a1c97d-8cee-7c50-83a7-9994cab1b194';
+}
+
 let stdin = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) stdin += chunk;
@@ -34,7 +45,7 @@ if (process.env.FAKE_CODEX_CAPTURE) {
 
 if (process.env.FAKE_CODEX_FAIL_ONCE && !existsSync(process.env.FAKE_CODEX_FAIL_ONCE)) {
   writeFileSync(process.env.FAKE_CODEX_FAIL_ONCE, 'failed');
-  const id = process.env.FAKE_CODEX_THREAD_ID || '01a1c97d-8cee-7c50-83a7-9994cab1b194';
+  const id = threadId();
   for (const e of [{ type: 'thread.started', thread_id: id }, { type: 'turn.started' }, { type: 'turn.failed', error: { message: process.env.FAKE_CODEX_TURN_FAILED ?? '' } }]) writeSync(1, `${JSON.stringify(e)}\n`);
   process.exit(1);
 }
@@ -67,7 +78,7 @@ const confirmRun = stdin === 'Reply OK';
 const stdoutFile = confirmRun && process.env.FAKE_CODEX_CONFIRM_STDOUT ? process.env.FAKE_CODEX_CONFIRM_STDOUT : process.env.FAKE_CODEX_STDOUT;
 if (stdoutFile) writeSync(1, readFileSync(stdoutFile));
 if (process.env.FAKE_CODEX_TURN_FAILED && !process.env.FAKE_CODEX_FAIL_ONCE) {
-  const id = process.env.FAKE_CODEX_THREAD_ID || '01a1c97d-8cee-7c50-83a7-9994cab1b194';
+  const id = threadId();
   for (const e of [{ type: 'thread.started', thread_id: id }, { type: 'turn.started' }, { type: 'turn.failed', error: { message: process.env.FAKE_CODEX_TURN_FAILED } }]) writeSync(1, `${JSON.stringify(e)}\n`);
 }
 if (process.env.FAKE_CODEX_SIGNAL) process.kill(process.pid, process.env.FAKE_CODEX_SIGNAL);

@@ -49,11 +49,12 @@ async function attempt({ root, env, args, promptBytes, outPath, maxTimeoutMs = I
 // What a quota failure carries: whether it may be treated as a real quota stop, how that is proven, and when Codex says to come back.
 // The turn.failed message alone proves it ('stream'); the session log of that thread, when it can be found, has the last word: Codex's own
 // typed error there must be usage_limit_exceeded, anything else means the message was not a quota stop.
-function quotaFacts({ message, threadId }, { env, now, timeZone }) {
+// `priorDisagreed`: an earlier attempt of the same burst had a session log that did not say usage_limit_exceeded; a last run with no readable log must not erase that (#744).
+function quotaFacts({ message, threadId }, { env, now, timeZone, priorDisagreed = false }) {
   const logFile = threadId ? findSessionLog(threadId, { env, now }) : null;
   const logged = logFile ? readTaskCompleteError(logFile) : null;
-  const proof = logged ? 'session-log' : 'stream';
-  const eligible = logged ? logged.codexErrorInfo === 'usage_limit_exceeded' : true;
+  const proof = logged || priorDisagreed ? 'session-log' : 'stream';
+  const eligible = logged ? logged.codexErrorInfo === 'usage_limit_exceeded' : !priorDisagreed;
   const reset = parseQuotaReset(message, { now, timeZone });
   const fromLog = reset.resetAt === null && logged?.message ? parseQuotaReset(logged.message, { now, timeZone }) : reset;
   return { eligible, proof, resetAt: fromLog.resetAt, resetText: fromLog.resetText, message, threadId };
@@ -143,10 +144,13 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     await sleep(capacityRetryMs(env));
     ({ r, startedAt } = await attempt({ root, env, args, promptBytes, outPath }));
   }
+  let priorDisagreed = false;
   for (let i = 0; i < RATE_RETRIES && isRateLimitBurst({ code: r.code, signal: r.signal, stdout: r.stdout, timedOut: r.timedOut }); i += 1) {
     const { threadId } = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut });
     const logFile = threadId ? findSessionLog(threadId, { env, now: now ?? Date.now() }) : null;
-    if (logFile && readTaskCompleteError(logFile)?.codexErrorInfo === 'usage_limit_exceeded') break; // a spent quota, not a burst: waiting would not help
+    const logged = logFile ? readTaskCompleteError(logFile) : null;
+    if (logged?.codexErrorInfo === 'usage_limit_exceeded') break; // a spent quota, not a burst: waiting would not help
+    if (logged) priorDisagreed = true;
     retried ??= { reason: 'rate-limit' };
     rmSync(outPath, { force: true });
     await sleep(rateRetryMs(env) * 2 ** i);
@@ -159,7 +163,7 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     const verdict = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut, spawnError });
     const out = { ok: false, reason: verdict.reason, code: r.code, timedOut: r.timedOut, detail: tail(verdict.message || r.stderr) };
     if (retried) out.retried = retried;
-    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone });
+    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone, priorDisagreed });
     if (verdict.reason === 'model') out.modelStop = await modelFacts(verdict, { env, now: now ?? Date.now(), args, requestedModel });
     return out;
   }

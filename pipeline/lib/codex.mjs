@@ -555,13 +555,13 @@ export function isCapacityFailure({ code, signal = null, stdout = '', timedOut =
 
 // A short rate-limit burst (a 429 / "too many requests" that Codex gave up on after its own retries): QUOTA_RE counts it as quota, but it clears within minutes, unlike a spent
 // usage limit. Same discipline as isCapacityFailure: the LAST `turn.failed` message only (never stderr, item.* or top-level error events), and the spent-quota wording
-// (usage limit, insufficient_quota, usage_limit_exceeded) is never a burst. execCodex retries it a bounded number of times; what is left after that is classified as quota as before.
+// (usage limit, quota, usage_limit_exceeded / usage_limit_reached) is never a burst, and a failure analyzeCodexFailure does not call quota (a bare 429 in file:line text) never is. execCodex retries it a bounded number of times; what is left after that is classified as quota as before.
 const RATE_BURST_RE = /\b429\b|too many requests|rate.?limit/i;
-const SPENT_QUOTA_RE = /usage limit|insufficient_quota|hit your usage|usage_limit_exceeded/i;
+const SPENT_QUOTA_RE = /usage limit|quota|hit your usage|usage_limit_(?:exceeded|reached)/i;
 export function isRateLimitBurst({ code, signal = null, stdout = '', timedOut = false } = {}) {
   if (typeof code !== 'number' || code === 0 || signal || timedOut) return false;
   const { turnFailed } = readCodexVerdict(stdout);
-  return turnFailed !== null && RATE_BURST_RE.test(turnFailed) && !SPENT_QUOTA_RE.test(turnFailed);
+  return turnFailed !== null && RATE_BURST_RE.test(turnFailed) && !SPENT_QUOTA_RE.test(turnFailed) && analyzeCodexFailure({ code, stdout }).reason === 'quota';
 }
 
 // -> 'quota' | 'model' | 'auth' | 'unavailable' | 'error' (analyzeCodexFailure also returns the turn.failed message and the thread id).

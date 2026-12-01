@@ -284,6 +284,8 @@ test('isRateLimitBurst: a 429 / too-many-requests last turn.failed is a burst; s
   assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('Rate limit reached, slow down')) }), true);
   assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed("You've hit your usage limit. Try again at 4:21 PM.")) }), false, 'a spent quota is not a burst');
   assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed(`${BURST} insufficient_quota`)) }), false);
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('HTTP 429: You exceeded your current quota')) }), false, 'a spent quota that names a status');
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('error at src/parser.js:429:12')) }), false, 'a line number is not a status');
   assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed(BURST), failed('unexpected status 401 Unauthorized')) }), false, 'the LAST turn.failed decides');
   assert.equal(isRateLimitBurst({ code: 0, stdout: ev(failed(BURST)) }), false);
   assert.equal(isRateLimitBurst({ code: 1, timedOut: true, stdout: ev(failed(BURST)) }), false);
@@ -312,6 +314,17 @@ test("execCodex: a 429 burst that never clears stops after 2 retries (3 runs) as
   assert.equal(r.quota.eligible, false);
   assert.equal(existsSync(join(dir, 'out.json')), false);
   assert.equal(captured(capture).length, 3, 'two retries, no more');
+});
+
+test('execCodex: a burst whose first run was logged as another error stays ineligible when the last run has no log (#744)', async (t) => {
+  const dir = scratch(t);
+  const home = codexHome(dir, { '2026/11/11': AUTH_LOG });
+  // run 1 fails on the thread whose log says 'other'; runs 2 and 3 fail on a thread with no log at all
+  const env = { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_EXIT: '1', FAKE_CODEX_TURN_FAILED: BURST, CODEX_HOME: home, FAKE_CODEX_THREAD_ID_SEQ: join(dir, 'ids') };
+  writeFileSync(env.FAKE_CODEX_THREAD_ID_SEQ, `${QUOTA_ID}\n00000000-0000-4000-8000-000000000000\n`);
+  const r = await run(dir, env);
+  assert.equal(r.reason, 'quota');
+  assert.equal(r.quota.eligible, false);
 });
 
 test('execCodex: a burst-worded failure whose session log says usage_limit_exceeded is a spent quota and is not retried (no wasted 3-minute wait)', async (t) => {
