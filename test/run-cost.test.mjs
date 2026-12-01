@@ -214,8 +214,10 @@ test('list prices: each transcript message at its own model, unknown models add 
 
 // The fake gh REMEMBERS the PR's comments (what a post or an edit wrote is what the next listing shows): `P cost` posts a comment per booking and reads the PR back, so a test runs the
 // real sequence of writers. `stateful` swaps the scenario's scripted gh for it (`comments`: what the PR already holds); `costCli` does so on first use.
-const stateful = (s, comments = []) => {
-  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }] }), { comments });
+// `repos`: what GitHub answers a read of another repository's name ({ 'old/name': 'acme/widgets' }; a slug left out fails the read).
+const stateful = (s, comments = [], repos = {}) => {
+  const lookups = Object.entries(repos).map(([slug, full]) => ({ match: `^api repos/${slug} --jq`, stdout: `${full}\n` }));
+  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, ...lookups] }), { comments });
   return s;
 };
 const ensureStateful = (s) => (typeof s.fake.comments === 'function' ? s : stateful(s));
@@ -225,7 +227,7 @@ function existing(record, sections = '') {
   return { id: 77, user: { login: 'me' }, body, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' };
 }
 // The PR already holds this summary comment (and nothing else): a fresh stateful gh.
-const withComment = (s, comment) => stateful(s, comment ? [comment] : []);
+const withComment = (s, comment, repos) => stateful(s, comment ? [comment] : [], repos);
 // What the PR's comments say now: the summary read the way every reader reads it (the record's cost section plus the bookings, replayed) and the record itself.
 const summaryNow = (s) => summaryFromComments(s.fake.comments(), 'me', PR, 'PR_node_12');
 const written = (s) => {
@@ -327,6 +329,8 @@ test('legacyBase: a summary that cannot be trusted at the first booking makes th
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: '40' } } })), 'unknown', 'a money string');
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: null } } })), 'unknown', 'R1-B7: total.usd nulled while the breakdown still holds $40: frozen as $0 it would book $2 beside $42 of breakdown');
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: 7 } } })), 'unknown', 'R1-B7: the phases add up to $40, the total says $7');
+  const roleOnly = priced(40);
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...roleOnly, total: { ...roleOnly.total, usd: 0 }, byPhase: {} } })), 'unknown', 'R2-B4: total.usd 0, no phases, byRole still $40');
   assert.equal(kind(sumC(1, { ...rec(), cost: priced(40) }), sumC(2, rec())), 'base', 'a fresh own record without cost beside the $40 one (a copy turned into a record by a writer) is not ambiguous');
   assert.deepEqual(legacyBase([sumC(1, { ...rec(), cost: priced(40) })], 'me', PR).baseDecision.cost, priced(40), 'frozen byte-equal');
 });
@@ -497,10 +501,44 @@ test('R1-B1 P cost: a $40 summary copied from another repository\'s PR of the sa
   assert.equal(a.json.cost.total.usd, 2, 'not $42');
   assert.equal(parseEvent(bookingComments(copied)[0].body).data.baseDecision.kind, 'empty');
   assert.match(a.json.warnings.join('\n'), /does not belong|another PR|copied/);
-  const renamed = withComment(scenario(), existing({ ...rec(), repo: 'old/name', cost: priced(40) }));
+  const renamed = withComment(scenario(), existing({ ...rec(), repo: 'old/name', cost: priced(40) }), { 'old/name': 'acme/widgets' });
   const b = book1(renamed);
   assertExit(b, 0, b.stderr + b.stdout);
   assert.equal(b.json.cost.total.usd, 42, 'a repository rename keeps the PR\'s own record: its $40 is frozen');
+});
+
+// R2-B2: a record naming THIS repository and PR is the PR's own whatever its branch (an old record has none; a PR's branch can be renamed): the same rule as stats.
+test('R2-B2 P cost: this repository\'s own $40 record with no branch, or with another branch than the PR\'s, is still frozen; a cost section with no repository is unknown (#1003)', () => {
+  const noBranch = withComment(scenario(), existing({ ...rec(), branch: undefined, cost: priced(40) }));
+  const a = book1(noBranch);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 42, 'a record without a branch is not a copy');
+  const renamedBranch = withComment(scenario(), existing({ ...rec(), repo: 'ACME/Widgets', branch: 'agent/old-name', cost: priced(40) }));
+  const b = book1(renamedBranch);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42, 'a renamed head branch (and a slug that differs only in case) is not a copy');
+  assert.equal(parseEvent(bookingComments(renamedBranch)[0].body).data.baseDecision.kind, 'base');
+  const noRepo = legacyBase([sumC(1, { ...rec(), repo: undefined, cost: priced(40) })], 'me', PR, { repo: 'acme/widgets', branch: 'agent/feature' });
+  assert.equal(noRepo.baseDecision.kind, 'unknown', 'a cost section that cannot be placed is never read as "no legacy cost"');
+});
+
+// R2-B1: a record of another repository with this PR's number AND branch could be a rename or a copy: only GitHub's answer for the old slug tells them apart.
+test('R2-B1 P cost: a $40 summary of another repository with the same PR number and branch is frozen only when GitHub says that repository was renamed to this one; a failed lookup books nothing (#1003)', () => {
+  const foreign = () => existing({ ...rec(), repo: 'other/app', cost: priced(40) });
+  const copied = withComment(scenario(), foreign(), { 'other/app': 'other/app' });
+  const a = book1(copied);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 2, 'a copy of other/app#12 (same branch): not $42');
+  assert.equal(parseEvent(bookingComments(copied)[0].body).data.baseDecision.kind, 'empty');
+  const renamed = withComment(scenario(), foreign(), { 'other/app': 'Acme/Widgets' });
+  const b = book1(renamed);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42, 'GitHub redirects the old slug to this repository: its $40 is frozen');
+  const unread = withComment(scenario(), foreign());
+  const c = book1(unread);
+  assertExit(c, 1);
+  assert.match(c.json.warnings.join('\n'), /not booked: could not confirm that other\/app is this repository renamed/);
+  assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
 });
 
 // R1-B2: the POST landed, its answer was lost and the first read-back did not show the comment yet: looked again, found by id: one booking, confirmed (a retry would have booked a hand amount twice).
@@ -1023,6 +1061,18 @@ test('R1-B4 prCost: two summaries that raced with different sessions keep both s
   assert.equal(totalOnly.cost.guardBlocks, 9, 'a count with no per-session map still replaces the total');
 });
 
+// R2-B5: a summary of a workspace whose guard log lacks a session reports that session as 0; that must not take back a count another workspace booked.
+test('R2-B5 prCost: a later booking that reports a known session as 0 does not erase its earlier count (2 + 3 = 5), in either order (#958)', () => {
+  const first = bk(1, 'f', { ...e2, baseDecision: { kind: 'empty' } });
+  const a = bk(2, 'ga', { sessions: ['sA'], guardBlocks: 2, guardBySession: { sA: 2 } });
+  const bWithoutA = bk(3, 'gb', { sessions: ['sA', 'sB'], guardBlocks: 3, guardBySession: { sA: 0, sB: 3 } });
+  const swap = (x, id) => ({ ...x, id });
+  for (const order of [[a, bWithoutA], [swap(bWithoutA, 2), swap(a, 3)]]) {
+    const r = read([first, ...order]);
+    assert.deepEqual([r.cost.guardBlocks, r.cost.guardBySession], [5, { sA: 2, sB: 3 }]);
+  }
+});
+
 // R1-B6: a booking that does nothing (identity only, or a transcript with no entry) replays as zero: it must read corrupt, never as a confirmed total.
 test('R1-B6 prCost: an identity-only booking and a transcript without an entry are corrupt, so the cost is unavailable (#958)', () => {
   const good = bk(3, 'a', { ...e2, baseDecision: { kind: 'empty' } });
@@ -1031,6 +1081,9 @@ test('R1-B6 prCost: an identity-only booking and a transcript without an entry a
   const transcript = { key: 'a.jsonl', usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, byPrice: {} } };
   assert.match(read([good, bk(4, 'c', { transcript })]).unavailable, /could not be read/, 'a transcript without its entry');
   assert.equal(usdOf(read([good, bk(4, 'd', { retries: 1 })])), 2, 'a retry alone is a booking');
+  // R2-B3: every first booking carries a base decision, so it cannot be what proves the booking did something
+  assert.match(read([bk(3, 'e', { baseDecision: { kind: 'empty' } })]).unavailable, /could not be read/, 'a first booking whose entry was lost');
+  assert.match(read([bk(3, 'f', { baseDecision: { kind: 'empty' }, guardBySession: { sA: 1 } })]).unavailable, /could not be read/, 'per-session counts without the guard total');
 });
 
 // R1-B5: an outcome-only summary posts no booking, so the drift warning of the replay must come from the summary's own read.

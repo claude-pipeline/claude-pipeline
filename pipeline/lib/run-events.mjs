@@ -75,9 +75,9 @@ export function costBookingProblem(data, id) {
       if (typeof d.why !== 'string' || d.why.length > 200) return 'the base decision has no usable reason';
     } else if (d.kind !== 'empty') return 'the base decision has an unknown kind';
   }
-  // a booking does something: an entry (with its transcript, which only means anything beside it), a retry, sessions, guard counts or a base decision; anything else would replay as a silent zero
+  // a booking does something: an entry (with its transcript, which only means anything beside it), a retry, sessions or guard denies; a base decision only starts the replay (every first booking has one), so it proves nothing; anything else would replay as a silent zero
   if (data.transcript !== undefined && data.entry === undefined) return 'the booking has a transcript but no entry';
-  if (['entry', 'retries', 'sessions', 'guardBlocks', 'guardBySession', 'baseDecision'].every((k) => data[k] === undefined)) return 'the booking does nothing';
+  if (['entry', 'retries', 'sessions', 'guardBlocks'].every((k) => data[k] === undefined)) return 'the booking does nothing';
   try {
     const bad = costShapeProblem(applyCostPatch(emptyCost(), data, { evict: false, mergeGuard: true }));
     if (bad) return `the booking makes a cost section nothing can read (${bad})`;

@@ -179,7 +179,7 @@ export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = fal
 }
 
 // `bySession` ({sessionId: denies}, at most MAX_SESSIONS of them, the last ones kept) replaces the per-session counts; left out, they stay.
-// `merge` (a replay of bookings): `bySession` replaces only the sessions it names (the later booking wins per session, none is dropped) and the total is the sum of the merged map; with no map, or an empty merged one,
+// `merge` (a replay of bookings): `bySession` replaces only the sessions it names (the larger count wins per session, none is dropped) and the total is the sum of the merged map; with no map, or an empty merged one,
 // the count replaces the total as before.
 export function setGuardBlocks(cost, n, bySession, { merge = false } = {}) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
@@ -189,7 +189,8 @@ export function setGuardBlocks(cost, n, bySession, { merge = false } = {}) {
     const merged = isPlainObject(cost?.guardBySession) ? { ...cost.guardBySession } : {};
     for (const [id, v] of Object.entries(bySession)) {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
-      merged[id] = amount(v, 'guard blocks', { integer: true });
+      // the guard log only grows, so a session's count never falls: the larger one is the later reading, whichever booking is replayed first (a summary of a workspace whose log lacks the session says 0)
+      merged[id] = Math.max(amount(v, 'guard blocks', { integer: true }), Number(merged[id]) || 0);
     }
     next.guardBySession = merged;
     if (Object.keys(merged).length > 0) next.guardBlocks = Object.values(merged).reduce((a, b) => a + (Number(b) || 0), 0);
@@ -253,10 +254,10 @@ export function costMoneyProblem(cost) {
   }
   // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the breakdown shows (a larger total can only show more, never less).
   const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
-  const phaseUsd = usdOf(cost.byPhase);
+  const breakdownUsd = Math.max(usdOf(cost.byPhase), usdOf(cost.byRole));
   if (cost.total.usd === undefined || cost.total.usd === null) {
-    if (phaseUsd !== 0 || usdOf(cost.byRole) !== 0) return 'total.usd is missing but the breakdown holds money';
-  } else if (phaseUsd - cost.total.usd > 0.01) return 'the per-phase usd is more than total.usd';
+    if (breakdownUsd !== 0) return 'total.usd is missing but the breakdown holds money';
+  } else if (breakdownUsd - cost.total.usd > 0.01) return 'the per-phase or per-role usd is more than total.usd';
   bad = byPriceProblem(cost.byPrice, 'byPrice');
   if (bad) return bad;
   if (cost.transcripts !== undefined && cost.transcripts !== null) {

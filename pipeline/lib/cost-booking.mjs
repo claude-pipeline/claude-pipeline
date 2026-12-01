@@ -8,7 +8,7 @@ import { GhError } from './proc.mjs';
 import { MARKERS } from './render.mjs';
 import { applyCostPatch, costMoneyProblem, costReport, emptyCost, costShapeProblem } from './run-cost.mjs';
 import { classifyBookings, costBookingProblem, isBookingComment, parseEvent, renderEvent } from './run-events.mjs';
-import { adoptRecord, decodeRecord } from './run-record.mjs';
+import { decodeRecord } from './run-record.mjs';
 import { VIEW_FIELDS } from './run-progress.mjs';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -35,7 +35,9 @@ const lastMarkerDamaged = (body) => {
 //   { kind: 'unknown', why } the legacy cost cannot be trusted (a damaged or newer record, two different own sections, an unusable section)
 // -> { baseDecision, warnings }. A copy of another PR's summary is ignored (with a warning): it never suppresses an older own record. A record with NO cost section beside the own one is ignored too: the
 // writers turn a copied summary into a fresh own record without cost, and two racing first upserts can leave a duplicate.
-// `live` = { repo, branch } of the PR (as every record writer binds): a record of the same number in ANOTHER repository and branch is a copy; one whose ONLY mismatch is the repo (a rename / transfer) is still the PR's own (adoptRecord).
+// `live` = { repo, branch, repoName } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
+// one naming ANOTHER repository counts only with this PR's branch AND when `repoName(slug)` (GitHub's answer for the old slug, which redirects a renamed repository) names this repository: else it is a copy. A cost section with no repo to decide
+// with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails: a guess would freeze a copied balance.
 export function legacyBase(comments, viewer, pr, live = {}) {
   const warnings = [];
   const unknown = (why) => ({ baseDecision: { kind: 'unknown', why: String(why).slice(0, 200) }, warnings });
@@ -46,13 +48,34 @@ export function legacyBase(comments, viewer, pr, live = {}) {
     if (!c.body.includes(RECORD_TEXT)) continue; // a marker-free legacy summary holds no cost
     const d = decodeRecord(c.body);
     if (d.status !== 'ok' || lastMarkerDamaged(c.body)) return unknown(`comment ${c.id}: the run record cannot be read (${d.status === 'ok' ? 'its last record marker is damaged' : d.status})`);
-    if (adoptRecord(d.record, { repo: live.repo, pr, branch: live.branch }).record === null) {
+    const hasCost = d.record.cost !== undefined && d.record.cost !== null;
+    const copy = () => {
       copies += 1;
       warnings.push(`comment ${c.id}: a run record of another PR (copied?) is ignored`);
+    };
+    if (d.record.pr !== pr) { copy(); continue; }
+    const recRepo = typeof d.record.repo === 'string' ? d.record.repo : '';
+    if (recRepo === '' && live.repo !== undefined) {
+      if (hasCost) return unknown(`comment ${c.id}: the run record names no repository, so it cannot be told from a copy`);
+      copy();
       continue;
     }
+    if (live.repo !== undefined && recRepo.toLowerCase() !== String(live.repo).toLowerCase()) {
+      // another repository: a rename keeps the PR number and branch; GitHub then answers the old slug with the new name
+      if (live.branch !== undefined && d.record.branch !== live.branch) { copy(); continue; }
+      if (hasCost) {
+        let name;
+        try {
+          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(recRepo) || typeof live.repoName !== 'function') throw new Error('no lookup');
+          name = String(live.repoName(recRepo));
+        } catch {
+          return { refused: `could not confirm that ${recRepo} is this repository renamed`, warnings };
+        }
+        if (name.trim().toLowerCase() !== String(live.repo).toLowerCase()) { copy(); continue; }
+      }
+    }
     owned += 1;
-    if (d.record.cost !== undefined && d.record.cost !== null) sections.push(d.record.cost);
+    if (hasCost) sections.push(d.record.cost);
   }
   const distinct = [...new Set(sections.map(canon))];
   if (distinct.length > 1) return unknown('the run records of this PR hold different cost sections (ambiguous)');
@@ -146,7 +169,8 @@ export function postCostBooking(gh, pr, patchCost) {
   warnings.push(...cls.warnings);
   let baseDecision;
   if (cls.local.length === 0) {
-    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view?.headRefName });
+    const lb = legacyBase(comments, me, pr, { repo: slug, branch: view?.headRefName, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+    if (lb.refused !== undefined) return refused(lb.refused, [...warnings, ...lb.warnings]);
     baseDecision = lb.baseDecision;
     warnings.push(...lb.warnings);
   }
