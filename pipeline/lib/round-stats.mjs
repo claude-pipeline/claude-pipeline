@@ -125,7 +125,8 @@ const cell = (s) => asciiLine(s, 200);
 const usdText = (v) => (v === null || v === undefined ? '-' : `$${v.toFixed(2)}`);
 
 // The plain-text table: one line per PR, then the totals.
-export function renderTable({ since, repos, totals, prs, withoutState }) {
+export function renderTable({ since, repos, totals, prs, withoutState, warnings = [] }) {
+  const leftOut = warnings.filter((w) => /the booked cost is unavailable, so it is left out/.test(String(w))).length;
   const out = [cell(`Review rounds of PRs merged since ${since} in ${repos.join(', ')}`), ''];
   out.push(`${pad('PR', 28)}${pad('limit', 7)}${pad('rounds', 8)}${pad('past', 6)}${pad('cost', 10)}${pad('loop', 6)}past-limit rounds (admission, previous round, found)`);
   for (const p of prs) {
@@ -133,7 +134,7 @@ export function renderTable({ since, repos, totals, prs, withoutState }) {
     out.push(`${pad(p.id, 28)}${pad(p.maxRounds ?? '-', 7)}${pad(p.countedRounds, 8)}${pad(p.pastCapRounds, 6)}${pad(usdText(p.usd), 10)}${pad(p.blockingLoop ? 'yes' : '', 6)}${past}`);
   }
   const list = (o) => Object.entries(o).map(([k, v]) => cell(`${k} ${v}`)).join(', ') || 'none';
-  out.push('', `PRs ${totals.prs} (${totals.prsPastCap} went past the limit) · counted rounds ${totals.countedRounds} · past the limit ${totals.pastCapRounds}${totals.pastCapShare === null ? '' : ` (${(totals.pastCapShare * 100).toFixed(1)}%)`} · booked ${usdText(totals.usd)}`);
+  out.push('', `PRs ${totals.prs} (${totals.prsPastCap} went past the limit) · counted rounds ${totals.countedRounds} · past the limit ${totals.pastCapRounds}${totals.pastCapShare === null ? '' : ` (${(totals.pastCapShare * 100).toFixed(1)}%)`} · booked ${leftOut > 0 ? `(known) ${usdText(totals.usd)}; ${leftOut} PR${leftOut === 1 ? '' : 's'} left out` : usdText(totals.usd)}`);
   out.push(`Past-limit admission: ${list(totals.admission)}`, `Round before them: ${list(totals.previous)}`, `What they found: ${list(totals.found)}`);
   out.push(`Round kinds (counted rounds): ${list(totals.kind)}`, `Why a conflict resolution was not reviewed alone: ${list(totals.ineligible)}`);
   out.push(`Cap-low deferral (review.cap_low_accepts): PRs ${totals.capDeferredPrs} · items ${totals.capDeferredItems} · tightened back to ACCEPT ${totals.capDeferReopened} · PRs whose last-round accepts were all low but ran an extra round ${totals.capLowNotDeferred}`);

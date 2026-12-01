@@ -5,6 +5,7 @@ import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { MAX_PAGES, PAGE, pages } from '../lib/gh-pages.mjs';
 import { adoptRecord, decodeRecord } from '../lib/run-record.mjs';
+import { prCost } from '../lib/cost-booking.mjs';
 import { decodeFromComment } from '../lib/state.mjs';
 import { aggregate, analysePr, isReadableState, renderTable } from '../lib/round-stats.mjs';
 import { MARKERS } from '../lib/render.mjs';
@@ -61,7 +62,8 @@ async function rounds(rest, ctx) {
           };
           // The repository the PR lives in now: the listing's base repo, else the PR read; undefined = unknown (then the slug asked is taken). Only looked up when several slugs are asked or a record names another repository.
           const canonical = () => { const c = baseRepo ?? livePull()?.base?.repo?.full_name; return typeof c === 'string' && c !== '' ? c : undefined; };
-          const comments = pages(gh, `repos/${slug}/issues/${number}/comments`, undefined, () => warnings.push(`${slug}#${number}: the comments were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE} comments): the record or state may be missing or old`));
+          let cut = false;
+          const comments = pages(gh, `repos/${slug}/issues/${number}/comments`, undefined, () => { cut = true; warnings.push(`${slug}#${number}: the comments were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE} comments): the record, state or cost bookings may be missing or old`); });
           let record = null; // the record of THIS repository slug: it wins over an adopted one whatever the comment order
           let adopted = null; // a record of the repository the PR moved from, adopted only when its branch is the live one: { record, from }
           let state = null;
@@ -122,7 +124,13 @@ async function rounds(rest, ctx) {
             continue;
           }
           const movedFrom = record === null && adopted !== null ? adopted.from : null;
-          const p = analysePr({ repo: slug, pr: number, state, record: record ?? adopted?.record ?? null });
+          const picked = record ?? adopted?.record ?? null;
+          // The cost: a PR with bookings (Mode B) costs what its bookings say (the first booking froze the legacy cost), whatever records the listing holds; one without keeps the picked record's cost section (Mode L, unchanged).
+          // A cost that cannot be trusted (a corrupt booking, a cut listing, no node id) leaves the PR's usd out and says so: never a smaller total.
+          const pc = prCost({ comments, viewer: me, pr: number, prNode: nodeId ?? (() => livePull()?.node_id), complete: !cut });
+          for (const w of pc.warnings) warnings.push(`${slug}#${number}: ${asciiLine(w, 200)}`);
+          if (pc.unavailable !== undefined) warnings.push(`${slug}#${number}: the booked cost is unavailable, so it is left out: ${asciiLine(pc.unavailable, 120)}`);
+          const p = analysePr({ repo: slug, pr: number, state, record: picked, cost: pc.mode === 'bookings' ? pc.cost : pc.unavailable !== undefined ? null : picked?.cost });
           if (p === null) withoutState += 1;
           else {
             analysed.push(p);
