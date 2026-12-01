@@ -256,8 +256,14 @@ export function costMoneyProblem(cost) {
   const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
   // byRound only holds the entries booked with --round, so it may be smaller than the total, never larger.
   const breakdownUsd = Math.max(usdOf(cost.byPhase), usdOf(cost.byRole), usdOf(cost.byRound));
-  // addTotals rounds usd to 6 decimals on every add: a breakdown may exceed the total by about a micro-dollar per booked call, not more.
-  const slack = Math.max(1e-6 * (Number(cost.total.calls) || 1), 1e-9) + 1e-9;
+  // Every booked call adds one call to the total, its phase and its role (addCostEntry): when the counts are there they must agree, so total.calls cannot be inflated to widen the slack below.
+  const callsOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.calls) || 0), 0) : 0);
+  if (cost.total.calls !== undefined && cost.total.calls !== null) {
+    if (isPlainObject(cost.byPhase) && Object.keys(cost.byPhase).length > 0 && callsOf(cost.byPhase) !== cost.total.calls) return 'total.calls is not the sum of the per-phase calls';
+    if (isPlainObject(cost.byRole) && Object.keys(cost.byRole).length > 0 && callsOf(cost.byRole) !== cost.total.calls) return 'total.calls is not the sum of the per-role calls';
+  }
+  // addTotals rounds usd to 6 decimals on every add: a breakdown may exceed the total by about a micro-dollar per booked call, not more, and never by a cent whatever the count says.
+  const slack = Math.min(Math.max(1e-6 * (Number(cost.total.calls) || 1), 1e-9), 0.01) + 1e-9;
   if (cost.total.usd === undefined || cost.total.usd === null) {
     if (breakdownUsd !== 0) return 'total.usd is missing but the breakdown holds money';
   } else if (breakdownUsd - cost.total.usd > slack) return 'the per-phase, per-role or per-round usd is more than total.usd';

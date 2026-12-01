@@ -141,7 +141,7 @@ export const run = guarded(async (argv, ctx) => {
     const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
     const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
       repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-      outcome, detail, agentLogLine, host: hostname(), now: Date.now(),
+      outcome, detail, agentLogLine, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
     });
     warnings.push(...guard.warnings, ...ciUsage.warnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0

@@ -75,7 +75,7 @@ function summaryKind(gh, pr, sections, outcome) {
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
     repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-    outcome, host: hostname(), now: Date.now(),
+    outcome, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
   });
   const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
   for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);

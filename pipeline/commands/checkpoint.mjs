@@ -135,7 +135,7 @@ export const run = guarded(async (argv, ctx) => {
 
     const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
+    const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
     warnings.push(...base.warnings);
     let record;
     try {

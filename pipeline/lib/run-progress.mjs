@@ -20,12 +20,12 @@ export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefN
 // A record bound to another branch / PR is replaced, but keeps its `resumed` mark.
 // An INVALID record may have been a resumed one, so its replacement is stamped `resumed` {at, host, head} (head: the PR head the caller
 // knows, else ''): `P merge` keeps asking for the owner's word. An UNSUPPORTED record (a newer CLI wrote it) is not replaced: this throws.
-export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'build', host = hostname(), now = Date.now(), head = '' }) {
+export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'build', host = hostname(), now = Date.now(), head = '', repoName }) {
   const warnings = [];
   let resumed;
   if (existing.status === 'unsupported') throw new Error(UNSUPPORTED);
   if (existing.status === 'ok') {
-    const adopted = adoptRecord(existing.record, { repo, pr, branch });
+    const adopted = adoptRecord(existing.record, { repo, pr, branch, repoName });
     if (adopted.record) return adopted;
     warnings.push(...adopted.warnings);
     // (it is still THIS PR's summary comment, the one the merge gate reads: a branch rename must not clear a resumed mark)
@@ -120,7 +120,7 @@ export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.
         view ??= gh.prView(pr, [...VIEW_FIELDS]);
         const repo = gh.repo().slug;
         const build = (fresh) => {
-          const base = baseRecordFor(fresh, { repo, pr, branch: view.headRefName, baseRef: view.baseRefName, step: initialStep, host, now: now(), head: view.headRefOid });
+          const base = baseRecordFor(fresh, { repo, pr, branch: view.headRefName, baseRef: view.baseRefName, step: initialStep, host, now: now(), head: view.headRefOid, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
           base.warnings.forEach(warn);
           previous = base.record;
           return applyCheckpoint(base.record, patch, { host, now: now() });

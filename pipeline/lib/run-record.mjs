@@ -174,12 +174,27 @@ export function bindRecord(record, { repo, pr, branch }) {
 //  - { record: <it, repo set to the live slug>, warnings: [moved] }: the repo is the ONLY mismatch (same pr and branch), so the repo was renamed or
 //    transferred and this is still the PR's own summary comment: every field (booked cost, sessions, step, resumed ...) is carried over (#641);
 //  - { record: null, warnings: [does not belong] }: another PR / branch (or no recorded repo to compare): the caller starts a fresh record.
+// `live.repoName` (optional, a caller that has gh): slug -> the name GitHub answers for it (a renamed repository's old slug redirects). With it, a repo-only mismatch is a rename only when the answer is the
+// live slug (a record copied from another repository's PR with the same number and branch is not: it is replaced, #1043); a lookup that fails adopts as before, with a warning.
 export function adoptRecord(record, live) {
   const reasons = bindRecord(record, live);
   if (reasons.length === 0) return { record, warnings: [] };
   const repoOnly = reasons.length === 1 && reasons[0].startsWith('repo:') && typeof record.repo === 'string' && record.repo !== '';
   if (repoOnly) {
-    return { record: { ...record, repo: live.repo }, warnings: [`the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
+    const warnings = [];
+    if (typeof live.repoName === 'function' && record.repo.toLowerCase() !== String(live.repo).toLowerCase()) {
+      let name;
+      try {
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(record.repo)) throw new Error('not a slug');
+        name = String(live.repoName(record.repo)).trim();
+      } catch {
+        warnings.push(`could not confirm that ${JSON.stringify(record.repo)} is this repository renamed: carried the run record over unchecked`);
+      }
+      if (name !== undefined && name.toLowerCase() !== String(live.repo).toLowerCase()) {
+        return { record: null, warnings: [`the existing run record does not belong to this PR (repo: the record says ${JSON.stringify(record.repo)}, which GitHub does not say was renamed to ${JSON.stringify(live.repo)}); started a new one`] };
+      }
+    }
+    return { record: { ...record, repo: live.repo }, warnings: [...warnings, `the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
   }
   return { record: null, warnings: [`the existing run record does not belong to this PR (${reasons.join('; ')}); started a new one`] };
 }
@@ -312,12 +327,12 @@ export function applyCheckpoint(record, patch, { host, now }) {
 // when it belongs to this PR, or when only the repo differs (a rename / transfer: kept whole, bound to the live slug, adoptRecord);
 // otherwise a fresh one is made from what the caller knows. An outcome that is not in
 // OUTCOMES is still shown in the comment, but never enters the record: it only adds a warning.
-export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now }) {
+export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, repoName }) {
   const warnings = [];
   let base = existing;
   let carriedResumed = null;
   if (base) {
-    const adopted = adoptRecord(base, { repo, pr, branch });
+    const adopted = adoptRecord(base, { repo, pr, branch, repoName });
     warnings.push(...adopted.warnings);
     if (!adopted.record) carriedResumed = base.resumed ?? null; // (a branch rename must not clear the merge gate's resumed mark: it is still this PR's summary comment)
     base = adopted.record;

@@ -62,7 +62,7 @@ export function legacyBase(comments, viewer, pr, live = {}) {
     }
     if (live.repo !== undefined && recRepo.toLowerCase() !== String(live.repo).toLowerCase()) {
       // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the new name
-      if (live.branch !== undefined && d.record.branch !== undefined && d.record.branch !== live.branch) { copy(); continue; }
+      if (live.branch !== undefined && d.record.branch !== undefined && d.record.branch !== '' && d.record.branch !== live.branch) { copy(); continue; }
       if (hasCost) {
         let name;
         try {

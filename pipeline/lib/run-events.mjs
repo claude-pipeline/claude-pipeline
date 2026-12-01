@@ -78,6 +78,8 @@ export function costBookingProblem(data, id) {
   // a booking does something: an entry (with its transcript, which only means anything beside it), a retry, sessions or guard denies; a base decision only starts the replay (every first booking has one), so it proves nothing; anything else would replay as a silent zero
   if (data.transcript !== undefined && data.entry === undefined) return 'the booking has a transcript but no entry';
   if (data.guardBySession !== undefined && typeof data.guardBlocks !== 'number') return 'the booking has per-session guard counts but no guardBlocks total';
+  // P summary books guardBlocks as the sum of the full per-session map, so a map that does not add up to the total was edited (the replay would show the map's sum)
+  if (isPlain(data.guardBySession) && typeof data.guardBlocks === 'number' && Object.values(data.guardBySession).reduce((a, v) => a + (Number(v) || 0), 0) !== data.guardBlocks) return 'the per-session guard counts do not add up to guardBlocks';
   if (['entry', 'retries', 'sessions', 'guardBlocks'].every((k) => data[k] === undefined)) return 'the booking does nothing';
   try {
     const bad = costShapeProblem(applyCostPatch(emptyCost(), data, { evict: false, mergeGuard: true }));
