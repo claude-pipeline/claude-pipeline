@@ -161,6 +161,16 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
       });
       return { ...needed, digest, tag };
     },
+    // Replaces round n's input body with `fn(body)` (the body after the ROUND / INPUT-DIGEST lines), digest, tag and stored digest following. -> the `needed` output with the new digest and tag.
+    rewriteInput(n, needed, fn) {
+      const file = join(repo.dir, '.review', `round-${n}`, 'arbiter-input.md');
+      const body = fn(readFileSync(file, 'utf8').replace(/^ROUND: \d+\nINPUT-DIGEST: [0-9a-f]{64}\n\n/, ''));
+      const digest = createHash('sha256').update(body).digest('hex');
+      writeFileSync(file, `ROUND: ${n}\nINPUT-DIGEST: ${digest}\n\n${body}`);
+      const tag = `pipeline-arbiter R${n} ${digest.slice(0, 8)}`;
+      w.edit((s) => { Object.assign(s.rounds[n - 1].arbiter, { inputDigest: digest, tag }); });
+      return { ...needed, digest, tag };
+    },
     // The base branch (main) gains a file the PR does not touch and is merged into the PR branch cleanly: Codex round n over it is a base-only round.
     mergeMain(n) {
       const from = w.headNow;
@@ -960,6 +970,23 @@ test('R3-B3: an items heading quoted in the threat-model text does not disable t
   const a = w.apply(1, needed.json, { effort: 'medium', agentType: 'arbiter-fix' });
   assertExit(a, 1, a.stdout);
   assert.equal(a.json.error, 'input-mismatch');
+  assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
+});
+
+// Failure caught: a review input issued by the intermediate build (no REVIEW-HEADER line; the Reviewer / Brief / Scope / Range block after the heading) is still pending when this build applies it. Its body digest
+// matches whatever stored range is in the state and only the first-line header triggers the stored-field comparison, so a range changed in the state after `needed` goes undetected (R4-B4). A round that stored a
+// reviewer must carry the header: the input is regenerated.
+test('R4-B4: a pending input in the previous block format (no REVIEW-HEADER) is refused when the round stored a reviewer', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  const old = w.rewriteInput(1, needed.json, (body) => body.replace(/^REVIEW-HEADER: .*\n\n/, '').replace(/^(# Fable review, round 1\n)/m, '$1Reviewer: fable\nBrief: full\nScope: whole-pr\nRange: aaaaaaa..bbbbbbb\n'));
+  assert.ok(/^Reviewer: fable\nBrief: full\nScope: whole-pr\n/m.test(w.inputText(1)) && !w.inputText(1).includes('REVIEW-HEADER: '), 'the fixture is in the previous block format');
+  w.edit((s) => { s.rounds[0].arbiter.range = { ...s.rounds[0].arbiter.range, to: 'f'.repeat(40) }; });
+  const a = w.apply(1, old, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'input-mismatch', a.stdout);
   assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
 });
 

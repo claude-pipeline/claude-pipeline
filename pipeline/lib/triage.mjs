@@ -255,19 +255,23 @@ const fableModelsOf = (r, { threshold = MIN_FABLE, allow = [] } = DEFAULT_GATE) 
   return { stale, current };
 };
 // The label 'whole-pr' counts only with the range `arbiter needed` stored for a whole-PR pass (writeFableDiff: the round's fork point..its head): a stored range that is a slice (or not a range) is not one. A round
-// that stored no range (an older install's) keeps its label; one without a recorded forkPoint has only a well-formed range required (the fork point it fell back to is not on the round). Only the START is compared: how far the range
-// reaches is the coverage rule's to judge (arbiter.mjs, R1-B2), which needs the label to stand.
-const wholePrRangeOk = (r) => {
+// that stored no range AND no reviewer (an older install's, which stored neither) keeps its label: `needed` stores reviewer and range together, so a round with a reviewer and no range is a modern record that lost it. As an ANCHOR
+// (no `first`) only the START is compared, and only against a recorded forkPoint: how far the range reaches is the coverage rule's to judge (arbiter.mjs, R1-B2), which needs the label to stand. To SUPERSEDE (`first` = the
+// first round, the fork-point fallback writeFableDiff uses) the whole range `writeFableDiff` gave the pass must match: start = forkPoint ?? first.reviewBase, end = the round's own toHead.
+const wholePrRangeOk = (r, first) => {
   const range = r.arbiter?.range;
-  if (range === undefined) return true;
+  if (range === undefined) return typeof r.arbiter?.reviewer !== 'string';
   const isId = (v) => typeof v === 'string' && v !== '';
-  return isId(range?.from) && isId(range.to) && (!isId(r.forkPoint) || range.from === r.forkPoint);
+  if (!(isId(range?.from) && isId(range.to))) return false;
+  if (first === undefined) return !isId(r.forkPoint) || range.from === r.forkPoint;
+  const start = r.forkPoint ?? first.reviewBase;
+  return isId(start) && range.from === start && range.to === r.toHead;
 };
 // A later proven pass that supersedes older ones: every Fable id in it is at or above the threshold, and it reviewed the WHOLE PR
 // (round.arbiter.scope 'whole-pr', stored when arbiter needed wrote the diff). A round without the stored scope is not one.
-const supersedes = (r, gate) => {
+const supersedes = (r, gate, rounds = []) => {
   const { stale, current } = fableModelsOf(r, gate);
-  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r);
+  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r, rounds[0] ?? {});
 };
 // The proven Fable rounds whose recorded Fable model is below the threshold and that no LATER whole-PR pass at or above it replaced:
 // [{ round, models }] in round order. review-complete and the final gate refuse a PR while this is non-empty; `state fable-refresh` is the way out.
@@ -278,7 +282,7 @@ export function staleFableRounds(state, gate = DEFAULT_GATE) {
     if (!isProvenFableRound(r)) continue;
     const { stale } = fableModelsOf(r, gate);
     if (stale.length === 0) continue;
-    if (rounds.some((later) => later.n > r.n && supersedes(later, gate))) continue;
+    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;
@@ -296,6 +300,7 @@ export const provenNotStale = (r, gate = DEFAULT_GATE) => isProvenFableRound(r) 
 const modelIdsOf = (r) => Object.keys(r?.modelProof?.models && typeof r.modelProof.models === 'object' ? r.modelProof.models : {});
 const FABLE_ID = /^claude-fable(-|$)/;
 const OPUS_ID = /^claude-opus(-|$)/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
 export const hasFableModel = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => FABLE_ID.test(id));
 export const isOpusRound = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => OPUS_ID.test(id));
 // An anchor round: a Fable-model round that read the WHOLE PR (stored arbiter.scope 'whole-pr': the first pass, a refresh, a stale replacement). An Opus round needs an earlier one.
@@ -317,8 +322,8 @@ export function opusRoundProblem(state, round, { scope, range, forcedFable = fal
   if (reviewedByOpusSubstitute(round)) return no('its first review was an Opus substitute');
   const rounds = state?.rounds ?? [];
   const before = rounds[rounds.findIndex((r) => r.n === round.n) - 1];
-  const isId = (v) => typeof v === 'string' && v !== '';
-  // Every end of the comparison is a commit id (a null / missing start on both sides must not compare equal: `arbiter apply` could not list such a range).
+  const isId = (v) => typeof v === 'string' && FULL_SHA.test(v);
+  // Every end of the comparison is a full commit id (a null / missing / blank start on both sides must not compare equal: `arbiter apply` could not list such a range).
   if (before === undefined || !isId(round.fromHead) || !isId(round.toHead) || !isId(before.toHead) || !isId(round.reviewBase) || !isId(range?.from) || !isId(range.to) || range?.from !== round.fromHead || before.toHead !== round.fromHead || range?.to !== round.toHead || round.reviewBase !== round.fromHead) {
     return no("the range is not the previous round's head to this round's head", 'range-mismatch');
   }
@@ -345,7 +350,7 @@ export function opusRoundsNeedingReview(state, gate = DEFAULT_GATE) {
   const out = [];
   for (const r of rounds) {
     if (!isOpusRound(r)) continue;
-    if (rounds.some((later) => later.n > r.n && supersedes(later, gate))) continue;
+    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
     const opus = modelIdsOf(r).filter((id) => OPUS_ID.test(id));
     const seen = checkOpusModels(opus);
     const reasons = [];
@@ -1340,7 +1345,7 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
     const known = RISK_LEVELS.includes(r?.risk);
     if (known) seen = seen === undefined || RISK_LEVELS.indexOf(r.risk) > RISK_LEVELS.indexOf(seen) ? r.risk : seen;
     const risk = seen ?? maxRiskOf(state);
-    const floorOk = rounds.some((later) => later.n > r.n && supersedes(later, gate));
+    const floorOk = rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds));
     if (isSubstituteRound(r)) out.push(...substituteProofIssues(r.substitute, risk, gate, `round ${r.n}`, { floorOk, pr: state?.pr }));
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
@@ -1377,7 +1382,7 @@ export function staleSubstituteFableRounds(state, gate = DEFAULT_GATE) {
       judged.add(key);
       for (const m of staleOf({ agent: sr.by, proof: sr.proof })) stale.add(m);
     }
-    if (stale.size === 0 || rounds.some((later) => later.n > r.n && supersedes(later, gate))) continue;
+    if (stale.size === 0 || rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;

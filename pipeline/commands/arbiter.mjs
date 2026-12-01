@@ -696,7 +696,7 @@ const INPUT_RE = /^ROUND: (\d+)\nINPUT-DIGEST: ([0-9a-f]{64})\n\n([\s\S]*)$/;
 // Does the file on disk still hold the input the arbiter was given? Errors are returned, not thrown: they fail the proof.
 // An input that carries the machine header (REVIEW-HEADER, the FIRST line of the digest-checked body, before every section that holds free-form text; read only there, never from the stored fields and never found by
 // a marker a threat model or an item could quote) must match what was stored: the digest covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input
-// the agent read. An input without the line at that position is an older install's.
+// the agent read. An input without the line at that position is an older install's: accepted when the round stored no reviewer (what that install stored), refused when it did.
 const HEADER_RE = /^REVIEW-HEADER: reviewer=(\S+) brief=(\S+) scope=(\S+) range=(\S+)\n/;
 function checkInputFile(file, n, digest, stored = null, review = false) {
   let text;
@@ -717,6 +717,10 @@ function checkInputFile(file, n, digest, stored = null, review = false) {
   if (h) {
     const want = [stored.reviewer, stored.brief, stored.scope, `${stored.range?.from}..${stored.range?.to}`];
     if (want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);
+  } else if (errors.length === 0 && stored !== null && review && typeof stored.reviewer === 'string') {
+    // A round that stored a reviewer was issued with the header (this install's `needed`; the build before it wrote a Reviewer / Brief / Scope / Range block instead, which is not read): no header means an older input
+    // whose stored range nothing here can compare, so it is issued again rather than trusted.
+    errors.push('input-mismatch: arbiter-input.md carries no REVIEW-HEADER line although the round stored a reviewer (an input from an older build): run `arbiter needed` again');
   }
   return errors;
 }
