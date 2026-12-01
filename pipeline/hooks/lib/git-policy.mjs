@@ -2210,7 +2210,8 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     // (#427: the same rule as the files guard's cd narrowing: only a plain `exit` leaves, and no redirection on the closer of its group, `{ exit 1; } < f`)
     // (#694: the one "leaves the body" rule, plainLeave: a plain `continue` / `break` of this loop leaves it too, for a cd directly in the body: `cd d || continue` ends the iteration in the places the body was in before the cd (the cd failed),
     // a `break` / `exit` starts no iteration. The failure-group form `|| { …; continue; }` stays refused in loop texts, see #699)
-    const orExits = next?.sep === '||' && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
+    // (R5-F1: a plain exit keeps main's rule, at any level (`cd d || { exit 1; }`); the same-level test is for the jumps only)
+    const orExits = next?.sep === '||' && (plainExit(next) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
       && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0);
     const sure = surelyHere(c, j) && !(next?.sep === '||' && !orExits);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)

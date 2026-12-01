@@ -655,6 +655,8 @@ test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for
   for (const [what, line] of [
     ['cd sub1 || exit 1; push; cd ..', `for d in sub1 sub2; do cd sub1 || exit 1; ${H}; cd ..; done`],
     ['switch agent/x || exit 1; push', `for b in a b; do git switch agent/x || exit 1; ${H}; done`],
+    // (#694 R5-F1: a one-command exit group is a plain exit one level down; main's loop-end rule counts it, so the loop ends where the cd went)
+    ['cd sub1 || { exit 1; }; push; cd ..', `for d in sub1 sub2; do cd sub1 || { exit 1; }; ${H}; cd ..; done`],
   ]) {
     allows(what, line, sub);
     allows(`${what}, in a script`, RUN_SH, script('echo', line));
