@@ -255,12 +255,13 @@ const fableModelsOf = (r, { threshold = MIN_FABLE, allow = [] } = DEFAULT_GATE) 
   return { stale, current };
 };
 // The label 'whole-pr' counts only with the range `arbiter needed` stored for a whole-PR pass (writeFableDiff: the round's fork point..its head): a stored range that is a slice (or not a range) is not one. A round
-// that stored no range (an older install's) keeps its label; one without a recorded forkPoint is held to its head only (the fork point it fell back to is not on the round).
+// that stored no range (an older install's) keeps its label; one without a recorded forkPoint has only a well-formed range required (the fork point it fell back to is not on the round). Only the START is compared: how far the range
+// reaches is the coverage rule's to judge (arbiter.mjs, R1-B2), which needs the label to stand.
 const wholePrRangeOk = (r) => {
   const range = r.arbiter?.range;
   if (range === undefined) return true;
   const isId = (v) => typeof v === 'string' && v !== '';
-  return isId(range?.from) && isId(range.to) && range.to === r.toHead && (!isId(r.forkPoint) || range.from === r.forkPoint);
+  return isId(range?.from) && isId(range.to) && (!isId(r.forkPoint) || range.from === r.forkPoint);
 };
 // A later proven pass that supersedes older ones: every Fable id in it is at or above the threshold, and it reviewed the WHOLE PR
 // (round.arbiter.scope 'whole-pr', stored when arbiter needed wrote the diff). A round without the stored scope is not one.

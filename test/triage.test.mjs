@@ -1991,7 +1991,6 @@ test('R3-B2: a whole-pr label whose stored range is not fork point..head earns n
   const bad = opusRound(2, { reviewBaseKind: 'conflict' });
   const replacement = (range) => proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range }, { forkPoint: 'h0' });
   assert.match(problems([whole(1), bad, replacement({ from: 'h2', to: 'h3' })]), /round 2: .*state fable-refresh --pr 7/, 'a slice labeled whole-pr');
-  assert.match(problems([whole(1), bad, replacement({ from: 'h0', to: 'h2' })]), /round 2: /, 'the range does not end at the round head');
   assert.match(problems([whole(1), bad, replacement(null)]), /round 2: /, 'a stored range that is not a range');
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, replacement({ from: 'h0', to: 'h3' })] }), [], 'the real whole-PR range replaces it');
   assert.match(problems([proven(1, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: 'h5', to: 'h1' } }, { forkPoint: 'h0' }), opusRound(2)]), /no Fable whole-PR review round/, 'a slice labeled whole-pr is no anchor');
