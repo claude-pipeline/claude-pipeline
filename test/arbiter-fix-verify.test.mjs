@@ -10,12 +10,13 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
-import { SHARED_FLOOR_DIR, floorEnv } from './helpers/floor-env.mjs';
+import { SHARED_FLOOR_DIR, floorEnv, scratchFloorDir } from './helpers/floor-env.mjs';
 import { createFakeGh, NO_COMMENTS, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { BRIEFS, acceptedEfforts, effortsAtLeast, expectationOf, fixRoundCandidate, previousAccepts } from '../pipeline/lib/fix-verify.mjs';
 import { proveModel } from '../pipeline/lib/transcript.mjs';
-import { buildAgentLogLine, countArbiterCalls, countFixVerifyCalls } from '../pipeline/lib/agentlog.mjs';
-import { agentLogLine } from '../pipeline/lib/render.mjs';
+import { buildAgentLogLine, countArbiterCalls, countFixVerifyCalls, countOpusCalls } from '../pipeline/lib/agentlog.mjs';
+import { agentLogLine, summarySections } from '../pipeline/lib/render.mjs';
+import { decodeFromComment, encodeForComment } from '../pipeline/lib/state.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -67,6 +68,14 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const withHead = (sha) => GH.map((e) => (e.match === '^pr view 7' ? { ...e, stdoutJson: { baseRefName: prBase, headRefOid: sha, ...e.stdoutJson } } : e));
   const fake = createFakeGh(withHead(head));
+  // A round's files: { path: content } writes, { path: null } deletes, { path: { mv: oldPath } } renames.
+  const applyFiles = (files) => {
+    for (const [p, c] of Object.entries(files)) {
+      if (c === null) repo.rm(p);
+      else if (typeof c === 'object') repo.git(['mv', c.mv, p]);
+      else repo.write(p, c);
+    }
+  };
   const w = {
     repo, base, head, scratch, headNow: head,
     cli(args, env = {}) {
@@ -119,7 +128,7 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
     },
     // A fix commit touching `files` ({ path: content }), then Codex round 2 over it.
     round2(files = { 'src/b.js': bFile(true) }) {
-      for (const [p, c] of Object.entries(files)) repo.write(p, c);
+      applyFiles(files);
       const sha = repo.commit('fix round');
       fake.setScript(withHead(sha));
       w.headNow = sha;
@@ -129,7 +138,7 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
     // A later fix round n (previous round's head -> new commit over `files`), Codex over it with `findings`.
     nextRound(n, files, findings = findingsOf()) {
       const from = w.headNow;
-      for (const [p, c] of Object.entries(files)) repo.write(p, c);
+      applyFiles(files);
       const sha = repo.commit(`fix round ${n}`);
       fake.setScript(withHead(sha));
       w.headNow = sha;
@@ -137,6 +146,19 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
       return sha;
     },
     needed(n) { return w.cli(['arbiter', 'needed', '--round', String(n)]); },
+    // The base branch (main) gains a file the PR does not touch and is merged into the PR branch cleanly: Codex round n over it is a base-only round.
+    mergeMain(n) {
+      const from = w.headNow;
+      repo.checkout('main');
+      repo.write('docs/main-only.md', 'main moved\n');
+      repo.commit('main moves');
+      repo.checkout('feat/x');
+      repo.git(['merge', '--no-edit', '-q', 'main']);
+      const sha = repo.git(['rev-parse', 'HEAD']).trim();
+      fake.setScript(withHead(sha));
+      w.headNow = sha;
+      return w.codex(n, findingsOf(), { from, to: sha });
+    },
   };
   return w;
 }
@@ -583,6 +605,11 @@ test('telemetry: the agent-log line shows the Fable passes and how many were fix
   assert.match(buildAgentLogLine({ state, pr: 9, title: 't', outcome: 'merged', now: new Date('2026-11-11T00:00:00Z') }), /rounds 5 · arbiter 3 \(fix-verify 2\) · merged$/);
   assert.equal(agentLogLine({ date: '2026-11-11', pr: 1, title: 't', risk: 'low', rounds: 2, arbiterCalls: 1, outcome: 'merged' }), '- 2026-11-11 · #1 · t · risk low · rounds 2 · arbiter 1 · merged');
   assert.equal(agentLogLine({ date: '2026-11-11', pr: 1, title: 't', risk: 'low', rounds: 2, arbiterCalls: 2, fixVerifyCalls: 1, outcome: 'merged' }), '- 2026-11-11 · #1 · t · risk low · rounds 2 · arbiter 2 (fix-verify 1) · merged');
+  // Opus passes are named, so a log reader sees how many of the arbiter passes were not Fable
+  const mixed = { rounds: [{ n: 1, arbiter: { proofOk: true, reviewer: 'fable' }, items: [] }, { n: 2, arbiter: { proofOk: true, brief: 'fix-verify', reviewer: 'opus' }, items: [] }, { n: 3, arbiter: { proofOk: false, reviewer: 'opus' }, items: [] }] };
+  assert.equal(countOpusCalls(mixed), 1, 'only proven Opus passes');
+  assert.match(buildAgentLogLine({ state: mixed, pr: 9, title: 't', outcome: 'merged', now: new Date('2026-11-11T00:00:00Z') }), /rounds 3 · arbiter 2 \(fix-verify 1, opus 1\) · merged$/);
+  assert.match(agentLogLine({ date: '2026-11-11', pr: 1, title: 't', risk: 'low', rounds: 2, arbiterCalls: 2, opusCalls: 1, outcome: 'merged' }), /arbiter 2 \(opus 1\) · merged$/);
 });
 
 test('arbiter needed: a P-path-only round range is the fix-verify brief when risk.ignore_hard_stop_rules lists P-path in BOTH configs, the full brief when it does not', (t) => {
@@ -882,4 +909,260 @@ test('legacy input: a stored arbiter without reviewer / range proves on today\'s
   w.edit((s) => { for (const k of ['reviewer', 'reviewerReason', 'range', 'inventory']) delete s.rounds[0].arbiter[k]; });
   const a = w.apply(1, needed.json, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
   assertExit(a, 0, a.stdout);
+});
+
+// ---- Opus later rounds: deny / selection / retry / cache / coverage / render ---------------------------------------------------------------------------------------------
+
+const OPUS_FULL = { model: 'claude-opus-5-5', agentType: 'arbiter-opus', effort: 'high' };
+const SENS = (list) => `${pipelineYml()}review:\n  arbiter_always_paths: [${list}]\n  max_rounds: 5\n`; // room for a third counted round
+const STALE = { running: '2.1.318', installed: '2.1.322' };
+// <scratch>/claude-code-<installed>/{package.json,bin/claude.exe} and the AI_AGENT string: what makes `arbiter needed` see a terminal older than the install.
+function claudeCode(scratch, { running, installed }) {
+  const root = join(scratch, `claude-code-${installed}`);
+  mkdirSync(join(root, 'bin'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', version: installed }));
+  return { AI_AGENT: `claude-code_${running.replaceAll('.', '-')}_agent`, CLAUDE_CODE_EXECPATH: join(root, 'bin', 'claude.exe') };
+}
+const rule = (id, ruling = 'REJECT') => ({ rulings: [{ id, ruling, confidence: 'high', reasoning: 'src/b.js:5 is fine as it is' }], findings: [] });
+const magic = finding({ title: 'Magic number', line: 5 });
+
+// Failure caught: a whole-PR pass whose stored reviewer / scope were edited to an Opus round is proven by an Opus transcript (the cheaper reviewer reads the whole PR).
+test('Opus later round: a whole-PR pass whose state was edited to reviewer opus + scope round is refused for an Opus transcript', (t) => {
+  const w = world(t, { yml: YML_OPUS() });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const r = w.needed(1);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.reviewer, r.json.scope], ['fable', 'whole-pr']);
+  w.edit((s) => { Object.assign(s.rounds[0].arbiter, { reviewer: 'opus', scope: 'round', agent: 'arbiter-opus' }); });
+  const a = w.apply(1, r.json, { ...OPUS_FULL, answer: rule('R1-S1') });
+  assertExit(a, 1, a.stdout);
+  assert.ok(['input-mismatch', 'opus-not-eligible'].includes(a.json.error), a.stdout);
+  assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
+});
+
+// Failure caught: the full brief of a later round runs on the wrong agent or at the wrong effort (medium proving a full pass).
+test('Opus later round: a later FULL-brief round is arbiter-opus at high, an Opus transcript at high proves it and one at medium does not', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  w.edit((s) => { s.rounds[0].items[0].final.decision = 'REJECT'; }); // no ACCEPT to verify: the full brief
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.reviewer, r.json.brief, r.json.effort, r.json.agent], ['opus', 'full', 'high', 'arbiter-opus']);
+  assertExit(w.apply(2, r.json, { ...OPUS_FULL, effort: 'medium' }), 1);
+  const ok = w.apply(2, r.json, OPUS_FULL);
+  assertExit(ok, 0, ok.stdout);
+  assert.deepEqual(Object.keys(w.state().rounds[1].modelProof.models), ['claude-opus-5-5']);
+});
+
+// Failure caught: a later round that deletes, renames into or renames out of a protected path Fable never read is waved through by Opus (only the new path, or only the live path, was judged).
+test('Opus later round: a deletion of, a rename into and a rename out of a sensitive path no Fable round read all go to Fable', (t) => {
+  const cases = [
+    ['deletion of a protected path', 'src/a.js, src/b.js', { 'src/b.js': null }, /src\/b\.js/],
+    ['rename into a protected path', 'src/a.js, src/c.js', { 'src/c.js': { mv: 'src/b.js' } }, /src\/c\.js/],
+    ['rename out of an uncovered protected path', 'src/a.js, src/b.js', { 'src/d.js': { mv: 'src/b.js' } }, /src\/b\.js/],
+  ];
+  for (const [name, list, files, reason] of cases) {
+    const w = fixWorld(t, { yml: SENS(list), files });
+    const r = w.needed(2);
+    assertExit(r, 0, name + r.stdout + r.stderr);
+    assert.equal(r.json.reviewer, 'fable', name);
+    assert.match(r.json.reviewerReason, reason, name);
+  }
+});
+
+// Failure caught: the working-tree config alone decides (a branch that flips the off switch to opus overrules the trusted config), or an unreadable floor registry is treated as fine.
+test('Opus later round: a trusted / fork-point config that says fable beats a working tree that says opus, and a corrupt floor registry is Fable', (t) => {
+  const w = fixWorld(t); // main (fork point and trusted default branch) says later_rounds_reviewer: fable
+  writeFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), YML_OPUS());
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'fable');
+  assert.match(r.json.reviewerReason, /later_rounds_reviewer/);
+  const o = fixWorld(t, { yml: YML_OPUS() });
+  const dir = scratchFloorDir();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'fable.json'), 'not json');
+  const bad = o.cli(['arbiter', 'needed', '--round', '2'], floorEnv(dir));
+  assertExit(bad, 0, bad.stdout + bad.stderr);
+  assert.equal(bad.json.reviewer, 'fable');
+  assert.match(bad.json.reviewerReason, /floor registry/);
+});
+
+// Failure caught: a stale-terminal stop or an unproven apply drops the Opus choice (or --reviewer fable) so the retry silently runs a different reviewer than the one asked for.
+test('Opus later round: a stale terminal and a refused proof leave the retry on Opus; --reviewer fable survives a stale-terminal stop', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const stale = w.cli(['arbiter', 'needed', '--round', '2'], claudeCode(w.scratch, STALE));
+  assertExit(stale, 1, stale.stdout);
+  assert.equal(stale.json.error, 'stale-terminal');
+  const retry = w.needed(2);
+  assertExit(retry, 0, retry.stdout + retry.stderr);
+  assert.deepEqual([retry.json.reviewer, retry.json.agent], ['opus', 'arbiter-opus-fix']);
+  assertExit(w.apply(2, retry.json, { ...OPUS, model: 'claude-opus-5-0' }), 1);
+  const again = w.needed(2);
+  assert.deepEqual([again.json.reviewer, again.json.agent], ['opus', 'arbiter-opus-fix']);
+  assertExit(w.apply(2, again.json, OPUS), 0);
+  const f = fixWorld(t, { yml: YML_OPUS() });
+  const forcedStop = f.cli(['arbiter', 'needed', '--round', '2', '--reviewer', 'fable'], claudeCode(f.scratch, STALE));
+  assertExit(forcedStop, 1, forcedStop.stdout);
+  assert.equal(f.state().rounds[1].arbiter.forcedFable, true, 'the stop keeps the forced choice');
+  const after = f.needed(2);
+  assert.deepEqual([after.json.reviewer, after.json.agent], ['fable', 'arbiter-fix']);
+});
+
+// Round 1 Fable, round 2 (Opus, or Fable forced) rules REJECT on a Codex item at src/b.js:5, round 3 a Fable refresh-style pass raises the same finding itself.
+function cacheScenario(t, r2Reviewer) {
+  const w = world(t, { yml: YML_OPUS('  max_rounds: 5\n') });
+  w.round1('ACCEPT');
+  w.nextRound(2, { 'src/b.js': bFile(true) }, findingsOf([magic]));
+  const n2 = w.cli(['arbiter', 'needed', '--round', '2', ...(r2Reviewer === 'fable' ? ['--reviewer', 'fable'] : [])]);
+  assert.equal(n2.json.reviewer, r2Reviewer, n2.stdout);
+  assertExit(w.apply(2, n2.json, { ...(r2Reviewer === 'opus' ? OPUS : {}), agentType: n2.json.agent, answer: rule('R2-S1') }), 0);
+  w.nextRound(3, { 'src/extra.js': 'export const e = 1;\n' });
+  const n3 = w.cli(['arbiter', 'needed', '--round', '3', '--reviewer', 'fable']);
+  assertExit(n3, 0, n3.stdout + n3.stderr);
+  const raised = { title: 'Magic number', file: 'src/b.js', line: 5, category: 'maintainability', bucket: 'SUGGESTION', detail: 'w5 is unexplained', ruling: 'ACCEPT', confidence: 'high', reasoning: 'name it' };
+  assertExit(w.apply(3, n3.json, { agentType: n3.json.agent, answer: { rulings: [], findings: [raised] } }), 0);
+  return w.state().rounds[2].items.find((i) => i.source === 'fable');
+}
+
+// Failure caught: a finding Opus dismissed in an earlier round is raised again by a Fable pass and the Fable pass inherits Opus's REJECT from the cache (Fable never ruled on it). The control: Fable's own earlier ruling still comes from the cache.
+test('Opus later round: a finding Opus dismissed, raised again by a Fable pass, is not replaced by the Opus ruling; a Fable ruling still is', (t) => {
+  const control = cacheScenario(t, 'fable');
+  assert.deepEqual([control.final.by, control.final.decision], ['cache', 'REJECT'], 'the cache still serves a Fable ruling');
+  const item = cacheScenario(t, 'opus');
+  assert.deepEqual([item.final.by, item.final.decision], ['arbiter', 'ACCEPT'], 'Fable ruled on it itself');
+});
+
+// Failure caught: a Codex item Opus ruled on is repeated in a round that goes to Fable and Fable inherits the Opus ruling (or the reopened item still reads as already fixed / already filed); an owner ruling is wrongly reopened.
+test('Opus later round: a Codex item Opus ruled on, repeated in a round sent to Fable, is reopened (no final, implemented or followupIssue); an owner ruling is kept', (t) => {
+  const w = world(t, { yml: YML_OPUS('  max_rounds: 5\n') });
+  w.round1('ACCEPT');
+  w.nextRound(2, { 'src/b.js': bFile(true) }, findingsOf([magic]));
+  const n2 = w.needed(2);
+  assert.equal(n2.json.reviewer, 'opus');
+  assertExit(w.apply(2, n2.json, { ...OPUS, answer: rule('R2-S1') }), 0);
+  w.nextRound(3, { 'src/extra.js': 'export const e = 1;\n' }, findingsOf([magic]));
+  const cached = w.state().rounds[2].items[0];
+  assert.deepEqual([cached.final?.by, cached.final?.reviewer], ['cache', 'opus'], 'precondition: Codex round 3 took the Opus ruling from the cache');
+  w.edit((s) => { Object.assign(s.rounds[2].items[0], { implemented: true, implementedAfterRound: 2, followupIssue: 'https://example.invalid/issues/1' }); });
+  const n3 = w.cli(['arbiter', 'needed', '--round', '3', '--reviewer', 'fable']);
+  assertExit(n3, 0, n3.stdout + n3.stderr);
+  assert.ok(n3.json.items.includes('R3-S1'), 'Fable is asked to rule on it');
+  const reopened = w.state().rounds[2].items[0];
+  assert.deepEqual([reopened.final, reopened.implemented, reopened.implementedAfterRound, reopened.followupIssue], [undefined, undefined, undefined, undefined]);
+  w.edit((s) => { s.rounds[2].items[0].final = { decision: 'REJECT', by: 'cache', reviewer: 'opus', needsHuman: false, reason: 'owner said so', ownerQuote: 'drop it' }; });
+  const kept = w.cli(['arbiter', 'needed', '--round', '3', '--reviewer', 'fable']);
+  assertExit(kept, 0, kept.stdout + kept.stderr);
+  assert.equal(w.state().rounds[2].items[0].final?.ownerQuote, 'drop it');
+});
+
+// Failure caught: the round's head moves between `needed` and `apply` (a new push) and the Opus pass still proves a diff it never read.
+test('Opus later round: round.toHead changed between needed and apply refuses the Opus proof', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  const r = w.needed(2);
+  assert.equal(r.json.reviewer, 'opus');
+  w.edit((s) => { s.rounds[1].toHead = s.rounds[0].toHead; });
+  const a = w.apply(2, r.json, OPUS);
+  assertExit(a, 1, a.stdout);
+  assert.ok(['range-mismatch', 'opus-not-eligible'].includes(a.json.error), a.stdout);
+  assert.notEqual(w.state().rounds[1].arbiter.proofOk, true);
+});
+
+// Failure caught: what a Fable-reviewed synthetic / conflict slice read is lost (its stored inventory ignored, or dropped by a state restore), or a legacy Fable round with no inventory is trusted as having read everything.
+test('Opus later round: a Fable-reviewed tree-based slice counts by its stored inventory (also after a state restore); a legacy Fable round without one counts nothing', (t) => {
+  const w = world(t, { yml: SENS('src/a.js, src/b.js') });
+  w.round1('ACCEPT');
+  w.round2();
+  const n2 = w.needed(2);
+  assert.equal(n2.json.reviewer, 'fable', 'src/b.js was never read');
+  assertExit(w.apply(2, n2.json), 0);
+  assert.deepEqual(w.state().rounds[1].arbiter.inventory, ['src/b.js']);
+  w.edit((s) => { s.rounds[1].reviewBaseKind = 'synthetic'; }); // the slice reads as a tree-based one: coverage comes from the stored inventory
+  w.nextRound(3, { 'src/b.js': `${bFile(true)}export const more = 1;\n` });
+  const covered = w.needed(3);
+  assertExit(covered, 0, covered.stdout + covered.stderr);
+  assert.equal(covered.json.reviewer, 'opus', covered.json.reviewerReason);
+  const restored = decodeFromComment(encodeForComment(w.state()));
+  assert.deepEqual(restored.rounds[1].arbiter.inventory, ['src/b.js'], 'the published state carries the inventory');
+  w.edit((s) => { delete s.rounds[1].arbiter.inventory; });
+  const legacy = w.needed(3);
+  assert.equal(legacy.json.reviewer, 'fable');
+  assert.match(legacy.json.reviewerReason, /src\/b\.js/);
+});
+
+// Failure caught: an earlier round's stored inventory is edited to claim a sensitive file was read and the Opus pass proves a round that touches it (the digest does not cover earlier rounds).
+test('Opus later round: an earlier Fable round\'s inventory edited to include a never-reviewed sensitive path does not admit Opus (apply recomputes from git)', (t) => {
+  const w = world(t, { yml: SENS('src/a.js, src/b.js') });
+  w.round1('ACCEPT');
+  w.round2();
+  const r = w.needed(2);
+  assert.equal(r.json.reviewer, 'fable');
+  w.edit((s) => {
+    s.rounds[0].arbiter.inventory = [...(s.rounds[0].arbiter.inventory ?? []), 'src/b.js'];
+    Object.assign(s.rounds[1].arbiter, { reviewer: 'opus', agent: 'arbiter-opus' });
+  });
+  const a = w.apply(2, r.json, OPUS_FULL);
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'opus-not-eligible');
+  assert.match(a.json.message, /src\/b\.js/);
+});
+
+// Failure caught: a legacy PR (proven Fable rounds, no stored whole-PR scope) is sent to Opus with no anchor, or its next pass is round-scoped.
+test('legacy Fable-only state: its next needed writes a whole-PR diff and picks Fable', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  w.edit((s) => { delete s.rounds[0].arbiter.scope; });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.scope, r.json.reviewer], ['whole-pr', 'fable']);
+});
+
+// Failure caught: a Dispute pass (judge disagreement on a round Fable does not review) takes the Opus rule, or loses its reviewer-less Fable proof.
+test('dispute pass: unchanged by the Opus rule: no reviewer stored, a Fable transcript proves it and an Opus one does not', (t) => {
+  const w = world(t, { yml: `${pipelineYml()}` });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const judge = { items: [{ id: 'R1-S1', decision: 'REJECT', confidence: 'low', reason: 'judge: unsure', disputedBug: false, settleTest: { possible: false, plan: '' } }] };
+  assertExit(w.cli(['triage', 'validate', '--round', '1', '--file', w.file('judge-1.json', judge)]), 0);
+  const r = w.needed(1);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.mode, r.json.reviewer, r.json.agent], ['dispute', undefined, 'arbiter']);
+  assert.equal(w.state().rounds[0].arbiter.reviewer, undefined);
+  const answer = { rulings: [{ id: 'R1-S1', ruling: 'ACCEPT', confidence: 'high', reasoning: 'src/b.js:3 is vague' }] };
+  assertExit(w.apply(1, r.json, { model: 'claude-opus-5-5', answer }), 1);
+  assertExit(w.apply(1, r.json, { answer }), 0);
+});
+
+// Failure caught: the substitute rule is too wide: a round first-reviewed by substitute-FABLE (a stronger stand-in, Fable already read it) is kept from Opus.
+test('Opus later round: a round whose first review was a substitute-fable may still go to Opus', (t) => {
+  const w = fixWorld(t, { yml: YML_OPUS() });
+  w.edit((s) => { s.rounds[1].substitute = { agent: 'substitute-fable' }; });
+  const r = w.needed(2);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'opus', r.json.reviewerReason);
+});
+
+// Failure caught: a base-only round (clean main merge) between two reviewed rounds trips a false range-mismatch and sends an ordinary later round back to Fable.
+test('Opus later round: an ordinary previous round right after a base-only round is still Opus-eligible (no range-mismatch)', (t) => {
+  const w = world(t, { yml: YML_OPUS() });
+  w.round1('ACCEPT');
+  const merged = w.mergeMain(2);
+  assertExit(merged, 0, merged.stdout + merged.stderr);
+  assert.equal(merged.json.baseOnly, true, merged.stdout);
+  w.nextRound(3, { 'src/b.js': bFile(true) });
+  const r = w.needed(3);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.reviewer, 'opus', r.json.reviewerReason);
+});
+
+// Failure caught: the summary shows every arbiter finding / ruling / proof as "Fable" although an Opus pass made it (or Opus labels leak onto Fable's).
+test('summary: a mixed-history summary labels Opus findings, rulings and proofs "Opus" and Fable ones "Fable"', () => {
+  const arbiter = (reviewer) => ({ ruling: 'ACCEPT', confidence: 'high', reasoning: `by ${reviewer}` });
+  const fableItem = (id, reviewer) => ({ id, source: 'fable', bucket: 'SUGGESTION', category: 'maintainability', title: `t ${id}`, file: 'a.js', line: 1, arbiter: arbiter(reviewer), final: { decision: 'ACCEPT', by: 'arbiter', reason: 'x', ...(reviewer === 'opus' ? { reviewer } : {}) } });
+  const state = { pr: 7, risk: 'high', maxRounds: 3, rounds: [{ n: 1, items: [fableItem('R1-F1', 'fable')] }, { n: 2, items: [fableItem('R2-F1', 'opus')] }] };
+  const out = summarySections(state, { outcome: 'merged', modelProofs: [{ round: 1, models: { 'claude-fable-5-2': 1 }, transcript: 't1' }, { round: 2, models: { 'claude-opus-5-5': 1 }, transcript: 't2' }] });
+  const text = JSON.stringify(out);
+  assert.match(text, /R1-F1[^\n]*Fable finding/);
+  assert.match(text, /R2-F1[^\n]*Opus finding/);
+  assert.match(text, /R1-F1.*Fable: ACCEPT/);
+  assert.match(text, /R2-F1.*Opus: ACCEPT/);
+  assert.match(text, /Fable proof: t1/);
+  assert.match(text, /Opus proof: t2/);
 });
