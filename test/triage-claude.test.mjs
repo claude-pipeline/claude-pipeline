@@ -352,14 +352,14 @@ test('SUPPORTED_STATE_VERSION 13 (13, an Opus arbiter round, is the newest): a n
   try {
     const base = emptyState({ repo: 'a/b', pr: 7, branch: 'x' });
     assert.equal(base.version, 1, 'ordinary states stay at 1');
-    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
       saveState(dir, { ...base, version });
       assert.equal(loadState(dir).version, version);
       assert.equal(decodeFromComment(encodeForComment({ ...base, version })).version, version);
     }
-    saveState(dir, { ...base, version: 13 });
-    assert.throws(() => loadState(dir), /version 13.*supports.*12/);
-    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 13 })), null);
+    saveState(dir, { ...base, version: 14 });
+    assert.throws(() => loadState(dir), /version 14.*supports.*13/);
+    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 14 })), null);
     mkdirSync(join(dir, '.review'), { recursive: true });
     writeFileSync(join(dir, '.review', 'state.json'), JSON.stringify({ ...base, version: 99 }));
     assert.throws(() => loadState(dir), /newer/);
