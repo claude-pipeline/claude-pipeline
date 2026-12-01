@@ -2412,6 +2412,7 @@ test('#902: a script the line wrote through a wrapper\'s own output option is re
     `script -q n.sh echo ${PUSH_G}; bash n.sh`, `script n.sh echo hi; bash n.sh`, 'time -o n.sh echo hi; bash n.sh', 'time -a -o n.sh echo hi; ./n.sh', 'time --output=n.sh echo hi; source n.sh', 'time -o n.sh echo hi && node n.sh',
     `echo ${PUSH_G} > n.sh; script -q -a n.sh true; bash n.sh`, `echo ${PUSH_G} > n.sh; time -a -o n.sh true; bash n.sh`, 'screen -L -Logfile n.sh ls; bash n.sh',
     'command time -o n.sh ls; bash n.sh', 'env script -q n.sh ls; bash n.sh', 'script -q --log-out=n.sh -- env ls; bash n.sh',
+    'time -o n.sh true > n.sh; bash n.sh', // (#1011) the redirect opens first, the wrapper writes after
   ];
   for (const present of [false, true]) {
     for (const l of rows) {
@@ -2498,11 +2499,14 @@ test('#990: a guarded push behind `script --` is refused when git\'s own -c stan
 test('#990: a guarded push behind `script --` is refused, in each spelling that gives util-linux a command', () => {
   for (const l of [`script -- ${PUSH_G}`, `script -q -- ${PUSH_G}`, `script -q --log-out=/tmp/x.log -- ${PUSH_G}`, `script -q -O /tmp/x.log -- ${PUSH_G}`, `script -qa -- ${PUSH_G}`,
     // the two that were refused before (BSD reading) stay refused
-    `script -q /tmp/x.log -- ${PUSH_G}`, `script -q /dev/null ${PUSH_G}`]) {
+    `script -q /tmp/x.log -- ${PUSH_G}`, `script -q /dev/null ${PUSH_G}`,
+    // #1004: a -c after the typescript file is the child's (BSD), not script's -c; the util-linux -c forms stay refused
+    `script -q /dev/null git -c k=v ${PUSH_G.replace(/^git /, '')}`, `script /dev/null git -c k=v ${PUSH_G.replace(/^git /, '')}`,
+    `script -c '${PUSH_G}'`, `script -qc '${PUSH_G}' /dev/null`]) {
     assert.equal(evaluate(l).decision, 'deny', l);
   }
   // not over-refused: the same shapes with a harmless command, and a child's own `--` after its command
-  for (const l of ['script -- git status', 'script -q -- ls', 'script -q --log-out=/tmp/x.log -- git status', 'script -q /tmp/x.log ls', 'script -q /dev/null git status', 'script -q /dev/null git log -- README.md', 'script -c ls /tmp/x.log']) {
+  for (const l of ['script -- git status', 'script -q -- ls', 'script -q --log-out=/tmp/x.log -- git status', 'script -q /tmp/x.log ls', 'script -q /dev/null git status', 'script -q /dev/null git log -- README.md', 'script -c ls /tmp/x.log', 'script -q /dev/null git -c k=v status']) {
     const v = evaluate(l);
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }
