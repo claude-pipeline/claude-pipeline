@@ -542,7 +542,7 @@ function unwrapPackageRunner(argv, fromIndex) {
     if (t === '--call' || t === '-c') return argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]);
     if (t.startsWith('--call=')) return shellCmd(t.slice('--call='.length));
   }
-  return rest(argv, skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache']));
+  return rest(argv, skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache', '--logs-dir', '--cache-dir', '--store-dir']));
 }
 // `playwright test` options: its config is the word `-c FILE`, `--config FILE` or `--config=FILE`. A word that is a config option or could be one but cannot be named (a cluster holding c, an attached `-cFILE`, a
 // config option with no file) gives null. Playwright uses the LAST config, so `loose` marks a line whose config is not exactly one literal file (several config options, or another word that expands: it may hold one,
@@ -746,19 +746,40 @@ function screenOutputs(argv, childAt) {
   if (logging && !out.length) out.push({ dyn: 'screenlog.*' }); // (screenlog.%n: a name only known at run time, in the command's directory)
   return out;
 }
+// (#991) A package runner's own directories: npm writes its cache, its prefix (global installs, node_modules) and its logs there, pnpm its cache and its store, so a directory option (`--cache DIR`, `--prefix=DIR`, `--logs-dir`,
+// `--cache-dir`, `--store-dir`) read from the runner's own words (before its command), or the setting of the same name in the environment of the line (a prefix assignment, an `env` wrapper), is a place the runner writes below:
+// recorded as a directory target ({ dir }), judged with the questions a wrapper's file is asked, except that only the directory itself or a place inside it counts (a directory ABOVE a protected one is no write to it: `npx --prefix . ls` stays).
+// Every runner takes every one of the names (more readings, never fewer); `npm` and `pnpm` only behind `exec` / `x` / `exe` / `dlx`, the subcommands the parser unwraps.
+const RUNNER_DIR_OPTS = new Set(['--cache', '--prefix', '--logs-dir', '--cache-dir', '--store-dir']);
+const RUNNER_DIR_ENV = /^(?:npm|pnpm)_config_(?:cache|prefix|logs_dir|cache_dir|store_dir)$/i;
+function runnerDirOutputs(argv, childAt, env) {
+  const name = base(argv[0] ?? '');
+  if (name === 'npm' && !RUN_SUBS.has(argv[1])) return [];
+  if (name === 'pnpm' && !['exec', 'dlx'].includes(argv[1])) return [];
+  const out = [];
+  for (let i = name === 'npx' || name === 'pnpx' ? 1 : 2; i < Math.min(childAt, argv.length); i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    if (RUNNER_DIR_OPTS.has(t)) { if (argv[i + 1] !== undefined) out.push({ dir: argv[i + 1] }); i++; continue; }
+    const eq = t.indexOf('=');
+    if (eq > 0 && RUNNER_DIR_OPTS.has(t.slice(0, eq))) out.push({ dir: t.slice(eq + 1) });
+  }
+  for (const k of Object.keys(env ?? {})) if (RUNNER_DIR_ENV.test(k) && typeof env[k] === 'string' && env[k] !== '') out.push({ dir: env[k] });
+  return out;
+}
 // Every wrapper has an answer: a function (its output words), 'none' (it writes no file of its own) or 'shell' (its text becomes `sh -c`, which the shell-hand rule reads). A test walks WRAPPER_NAMES.
 export const WRAPPER_OUTPUTS = {
   script: scriptOutputs, time: timeOutputs, flock: flockOutputs, screen: screenOutputs, nohup: () => [{ tty: 'nohup.out' }],
-  env: 'none', unbuffer: 'none', taskset: 'none', 'sandbox-exec': 'none', ssh: 'shell', parallel: 'shell', wsl: 'none', npx: 'none', bunx: 'none', pnpx: 'none', npm: 'none', pnpm: 'none', yarn: 'none',
+  env: 'none', unbuffer: 'none', taskset: 'none', 'sandbox-exec': 'none', ssh: 'shell', parallel: 'shell', wsl: 'none', npx: runnerDirOutputs, bunx: 'none', pnpx: runnerDirOutputs, npm: runnerDirOutputs, pnpm: runnerDirOutputs, yarn: 'none',
   command: 'none', builtin: 'none', noglob: 'none', nocorrect: 'none', '-': 'none', exec: 'none', setsid: 'none', nice: 'none', ionice: 'none', stdbuf: 'none', timeout: 'none', xargs: 'none',
   sudo: 'none', doas: 'none', su: 'shell', arch: 'none', caffeinate: 'none', busybox: 'none',
 };
 // the candidate output words of the wrapper argv[0] (a string, or { dyn } / { tty } for a name known only at run time / written only under a terminal); childAt: where the child command starts in argv
-export function wrapperOutputs(argv, childAt = argv.length) {
+export function wrapperOutputs(argv, childAt = argv.length, env = {}) {
   const f = WRAPPER_OUTPUTS[base(argv[0] ?? '')];
   if (typeof f !== 'function') return [];
   const seen = new Set();
-  return f(argv, childAt).filter((w) => { const k = typeof w === 'string' ? w : JSON.stringify(w); if (seen.has(k) || (typeof w === 'string' && w === '')) return false; seen.add(k); return true; });
+  return f(argv, childAt, env).filter((w) => { const k = typeof w === 'string' ? w : JSON.stringify(w); if (seen.has(k) || (typeof w === 'string' && w === '')) return false; seen.add(k); return true; });
 }
 export const MAX_WRAPPER_OUTS = 16;
 export const REFUSED_WRAPPER_OUTS = "the command's wrappers name more than 16 possible output files (logs, timing or lock files), too many to check; split the command up";
@@ -3966,9 +3987,9 @@ class Parser {
       if (!un) break;
       { // (#902) the wrapper's own output words, with the directory as it is BEFORE this wrapper's own -C (where the wrapper starts: `env -C D script -q x.log ls` writes D/x.log, `script -q x.log env -C D ls` writes ./x.log)
         const tail = un.argv.length <= a.length && un.argv.every((w, k) => w === a[a.length - un.argv.length + k]) ? a.length - un.argv.length : a.length;
-        for (const w of wrapperOutputs(a, tail)) {
-          const ent = typeof w === 'string' ? { target: w, wrapper: base(a[0]), chdir } : { target: w.dyn ?? w.tty, wrapper: base(a[0]), chdir, ...(w.dyn !== undefined ? { dyn: true } : {}), ...(w.tty !== undefined ? { tty: true, pty: ptyGiven } : {}) };
-          if (!wrapperOuts.some((o) => o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty)) wrapperOuts.push(ent);
+        for (const w of wrapperOutputs(a, tail, env)) {
+          const ent = typeof w === 'string' ? { target: w, wrapper: base(a[0]), chdir } : w.dir !== undefined ? { target: w.dir, wrapper: base(a[0]), chdir, dir: true } : { target: w.dyn ?? w.tty, wrapper: base(a[0]), chdir, ...(w.dyn !== undefined ? { dyn: true } : {}), ...(w.tty !== undefined ? { tty: true, pty: ptyGiven } : {}) };
+          if (!wrapperOuts.some((o) => o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty && o.dir === ent.dir)) wrapperOuts.push(ent);
         }
         if (['script', 'screen', 'unbuffer', 'ssh'].includes(base(a[0]))) ptyGiven = true;
       }

@@ -2665,6 +2665,35 @@ test('#902: `screen -L` with no -Logfile is a run-time name in the command\'s di
   w902(['screen -L ls', 'screen -dmS x -L npm run dev'], 'allow');
 });
 
+// ---- #991: a package runner's own directories (npm cache / prefix / logs, pnpm cache-dir / store-dir) are places it writes below -----------------------------------------------------------
+// The failure: the parser unwrapped `npx --cache <protected dir> ls` to `ls` and dropped the runner's own option, so npm's cache, prefix, log or pnpm's store written into a protected directory was never judged. Recorded like a
+// wrapper's output file (#902), as a DIRECTORY: the directory itself or a place inside it is refused, a directory above a protected one is not (`npx --prefix . ls` in a repo stays allowed).
+test('#991: a protected directory named as a package runner\'s cache, prefix, log, or store directory is refused (every spelling, the setting in the environment too)', () => {
+  w902([
+    `npx --cache ${W_P} ls`, `npx --cache=${W_P} ls`, `npm exec --cache ${W_P} -- ls`, `npx --prefix ${W_P} ls`, `npx --prefix=${W_P}/hooks ls`, `npm exec --prefix ${W_P} ls`, `npm x --prefix=${W_P} ls`, `npx --logs-dir ${W_P} ls`,
+    `pnpm dlx --cache-dir ${W_P} create-vite app`, `pnpm dlx --store-dir=${W_P} create-vite app`, `pnpx --store-dir ${W_P} create-vite app`, `pnpm exec --cache-dir ${W_P} vitest`, `pnpm dlx --store-dir ${W_P}/x -c 'ls'`,
+    `npm_config_cache=${W_P} npx tsc`, `NPM_CONFIG_PREFIX=${W_P} npx tsc`, `env npm_config_prefix=${W_P} npm exec tsc`, `npm_config_cache=${W_P} npm exec -- tsc`, `pnpm_config_store_dir=${W_P} pnpm dlx x`, `npm_config_cache_dir=${W_P} pnpx x`,
+    `NPM_CONFIG_STORE_DIR=${W_P} pnpm exec x`, `sudo npx --cache ${W_P} ls`, `timeout 9 npx --prefix ${W_P} ls`,
+    // a relative directory in a protected one
+    `cd ${W_P} && npx --cache x ls`, `cd ${W_P} && npx --prefix . ls`, `cd ${W_P} && npm_config_cache=x npx ls`, `env -C ${W_P} npx --prefix sub ls`,
+  ], 'deny');
+  assert.match(verdictOf(`npx --cache ${W_P} ls`).reason, /\`npx\` writes below its cache, prefix, log or store directory \/home\/u\/\.claude\/pipeline, which is a protected pipeline directory/);
+});
+
+test('#991: everyday runner lines stay allowed (a project directory, /tmp, a directory above a protected one, no option, the option after the command is the tool\'s)', () => {
+  w902([
+    'npx --prefix ./tools ls', 'npx --prefix . ls', 'npm exec --cache ./.npm-cache -- vitest', 'npx vitest', 'npm_config_cache=/tmp/x npx tsc', 'npm_config_prefix=./tools npm exec tsc', 'npx --cache /tmp/c --prefix /tmp/p ls',
+    'pnpm dlx --cache-dir /tmp/c create-vite my-app', 'pnpm dlx create-vite my-app', 'pnpm exec vitest run', 'pnpm exec --store-dir ./.pnpm-store vitest', 'pnpx --store-dir=/tmp/s create-vite app',
+    'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src', `npx tsc --prefix ${W_P}`.replace('npx tsc', 'echo'),
+    `cd ${W_P} && npx --cache /tmp/x ls`, 'npm_config_yes=true npx prettier .',
+  ], 'allow');
+});
+
+test('#991: a runner directory only known at run time is judged as a wrapper file is: refused inside a protected directory, allowed elsewhere', () => {
+  w902([`cd ${W_P} && npx --cache "$X" ls`, `cd ${W_P} && npm_config_cache=$X npx ls`, `cd ${W_P} && pnpm dlx --store-dir "$X" x`], 'deny');
+  w902(['npx --cache "$X" ls', 'npm_config_cache=$X npx ls', 'pnpm dlx --store-dir "$X" x'], 'allow');
+});
+
 // R4-8: redirect parity for script, time and screen logs in the hooks-mention rule; flock's lock file and the conditional nohup.out are left out
 test('#902: a wrapper log makes a hooks-mentioning line a hook-file write for script / time / screen (as a redirect does), not for flock or nohup', () => {
   w902(['grep hooks .claude/settings.json > /tmp/x.log', 'script -q /tmp/x.log grep hooks .claude/settings.json', 'time -o /tmp/t.txt jq .hooks .claude/settings.json', 'screen -L -Logfile /tmp/x.log grep hooks .claude/settings.json'], 'deny');

@@ -791,7 +791,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
     let total = 0;
     for (const [idx, c] of cmds.entries()) {
       // (#902: a wrapper's file lands in the directory its wrapper moved to first: both spellings are looked at)
-      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter(fileTarget).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
+      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter((r) => fileTarget(r) && !r.dir).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       if (!writer && redirects.length === 0) continue;
@@ -2559,7 +2559,7 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, dir: o.dir === true });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
@@ -5923,12 +5923,14 @@ function evaluateBashForFilesFrame(command, opts) {
     return landings(e, dirs);
   };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
-  const judgeWrite = (verb, target, tdirs, dyn) => {
+  // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
+  const judgeWrite = (verb, target, tdirs, dyn, dir = false) => {
     const e = expandRefs(target, ctx);
     // Why: a target built at run time (`echo settings.json`, an unset name) inside a protected directory can be any file there
     if (((dyn || /[`$]/.test(e)) && tdirs.some((d) => ctx.hit(d) || ctx.hitAncestor(d) || ctx.hitTree(d))) || (protectedAnywhere && LAST_WORD_RE.test(e))) return deny(`${verb} ${target}, a name only known at run time, inside a protected pipeline directory, so the file it reaches cannot be checked; write the path out (${PROTECTED_MSG})`);
     const abs = isAbs(e) ? [pathsFor().normalize(e)] : tdirs.map((d) => pathsFor().join(d, e));
     const viaLink = abs.some((p) => !/[*?[]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)));
+    if (dir) return m.rawHit(target, tdirs) || m.pathHit(target, tdirs, false) || viaLink ? deny(`${verb} ${target}, which is a protected pipeline directory or a place inside one (${PROTECTED_MSG})`) : null;
     if (m.rawHit(target, tdirs) || m.pathHit(target, tdirs, true) || viaLink) return deny(`${verb} ${target}, which is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
     return null;
   };
@@ -5939,10 +5941,10 @@ function evaluateBashForFilesFrame(command, opts) {
       if (r.kind === 'wrapper') {
         checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
         const tdirs = wrapperDirs(r);
-        const verb = `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
+        const verb = r.dir ? `\`${r.wrapper}\` writes below its cache, prefix, log or store directory` : `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
         for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
           if (tdirs === null && !isAbs(toPosix(expandRefs(target, ctx))) && !/^~(?:\/|$)/.test(expandRefs(target, ctx))) return deny(`\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file ${target} in a directory that cannot be told (a wrapper changed it), so the file it reaches cannot be checked; write the full path out`);
-          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn);
+          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn, r.dir);
           if (hit) return hit;
         }
         continue;
