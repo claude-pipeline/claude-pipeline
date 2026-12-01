@@ -331,6 +331,10 @@ test('legacyBase: a summary that cannot be trusted at the first booking makes th
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: 7 } } })), 'unknown', 'R1-B7: the phases add up to $40, the total says $7');
   const roleOnly = priced(40);
   assert.equal(kind(sumC(1, { ...rec(), cost: { ...roleOnly, total: { ...roleOnly.total, usd: 0 }, byPhase: {} } })), 'unknown', 'R2-B4: total.usd 0, no phases, byRole still $40');
+  const roundOnly = { ...priced(40), total: { ...priced(40).total, usd: 0 }, byPhase: {}, byRole: {}, byRound: { 1: { usd: 40, calls: 1 } } };
+  assert.equal(kind(sumC(1, { ...rec(), cost: roundOnly })), 'unknown', 'R3-B3: total.usd 0, no phases or roles, round 1 alone holds $40');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 3 }, byPhase: { build: { usd: 40.005 } } } })), 'unknown', 'R3-B4: a breakdown half a cent over the total is not rounding (3 calls round by a micro-dollar each)');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 5 }, byPhase: { build: { usd: 40.000002 } } } })), 'base', 'R3-B4: the rounding of 5 booked calls (2e-6) is not damage');
   assert.equal(kind(sumC(1, { ...rec(), cost: priced(40) }), sumC(2, rec())), 'base', 'a fresh own record without cost beside the $40 one (a copy turned into a record by a writer) is not ambiguous');
   assert.deepEqual(legacyBase([sumC(1, { ...rec(), cost: priced(40) })], 'me', PR).baseDecision.cost, priced(40), 'frozen byte-equal');
 });
@@ -520,6 +524,23 @@ test('R2-B2 P cost: this repository\'s own $40 record with no branch, or with an
   assert.equal(parseEvent(bookingComments(renamedBranch)[0].body).data.baseDecision.kind, 'base');
   const noRepo = legacyBase([sumC(1, { ...rec(), repo: undefined, cost: priced(40) })], 'me', PR, { repo: 'acme/widgets', branch: 'agent/feature' });
   assert.equal(noRepo.baseDecision.kind, 'unknown', 'a cost section that cannot be placed is never read as "no legacy cost"');
+});
+
+// R3-B2: a record of another slug with NO branch (an old record) is the PR's own only when GitHub says the old slug was renamed to this repository: the same lookup, not a silent drop of its $40.
+test('R3-B2 P cost: a branch-less $40 record of another slug is frozen when GitHub says it was renamed to this repository, a copy (\$2) when it names another repository (#1003)', () => {
+  const old = () => existing({ ...rec(), repo: 'old/name', branch: undefined, cost: priced(40) });
+  const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
+  const a = book1(renamed);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 42, 'the renamed repository\'s branch-less record keeps its $40');
+  const copied = withComment(scenario(), old(), { 'old/name': 'other/app' });
+  const b = book1(copied);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 2, 'a copy from another repository: not $42');
+  assert.match(b.json.warnings.join('\n'), /another PR|copied/);
+  const unread = withComment(scenario(), old());
+  assertExit(book1(unread), 1);
+  assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
 });
 
 // R2-B1: a record of another repository with this PR's number AND branch could be a rename or a copy: only GitHub's answer for the old slug tells them apart.

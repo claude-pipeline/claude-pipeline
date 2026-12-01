@@ -77,6 +77,7 @@ export function costBookingProblem(data, id) {
   }
   // a booking does something: an entry (with its transcript, which only means anything beside it), a retry, sessions or guard denies; a base decision only starts the replay (every first booking has one), so it proves nothing; anything else would replay as a silent zero
   if (data.transcript !== undefined && data.entry === undefined) return 'the booking has a transcript but no entry';
+  if (data.guardBySession !== undefined && typeof data.guardBlocks !== 'number') return 'the booking has per-session guard counts but no guardBlocks total';
   if (['entry', 'retries', 'sessions', 'guardBlocks'].every((k) => data[k] === undefined)) return 'the booking does nothing';
   try {
     const bad = costShapeProblem(applyCostPatch(emptyCost(), data, { evict: false, mergeGuard: true }));

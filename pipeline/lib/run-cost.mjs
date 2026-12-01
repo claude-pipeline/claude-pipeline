@@ -254,10 +254,13 @@ export function costMoneyProblem(cost) {
   }
   // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the breakdown shows (a larger total can only show more, never less).
   const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
-  const breakdownUsd = Math.max(usdOf(cost.byPhase), usdOf(cost.byRole));
+  // byRound only holds the entries booked with --round, so it may be smaller than the total, never larger.
+  const breakdownUsd = Math.max(usdOf(cost.byPhase), usdOf(cost.byRole), usdOf(cost.byRound));
+  // addTotals rounds usd to 6 decimals on every add: a breakdown may exceed the total by about a micro-dollar per booked call, not more.
+  const slack = Math.max(1e-6 * (Number(cost.total.calls) || 1), 1e-9) + 1e-9;
   if (cost.total.usd === undefined || cost.total.usd === null) {
     if (breakdownUsd !== 0) return 'total.usd is missing but the breakdown holds money';
-  } else if (breakdownUsd - cost.total.usd > 0.01) return 'the per-phase or per-role usd is more than total.usd';
+  } else if (breakdownUsd - cost.total.usd > slack) return 'the per-phase, per-role or per-round usd is more than total.usd';
   bad = byPriceProblem(cost.byPrice, 'byPrice');
   if (bad) return bad;
   if (cost.transcripts !== undefined && cost.transcripts !== null) {

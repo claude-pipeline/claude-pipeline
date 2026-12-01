@@ -148,3 +148,9 @@ test('R1-B4 costBookingProblem: a round no reader accepts and an entry that is n
   assert.notEqual(costBookingProblem({ id: 'b-1', ...ID, entry, baseDecision: { kind: 'maybe' } }), null);
   assert.equal(costBookingProblem({ id: 'b-1', ...ID, entry, baseDecision: { kind: 'unknown', why: 'x' } }), null);
 });
+
+// R3-B5: the replay ignores guard counts without a guardBlocks total, so a booking that carries only the per-session map would replay as a silent zero.
+test('R3-B5 costBookingProblem: sessions and guardBySession without guardBlocks is corrupt; with guardBlocks it is a booking', () => {
+  assert.notEqual(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA'], guardBySession: { sA: 3 } }), null);
+  assert.equal(costBookingProblem({ id: 'b-1', ...ID, sessions: ['sA'], guardBlocks: 3, guardBySession: { sA: 3 } }), null);
+});

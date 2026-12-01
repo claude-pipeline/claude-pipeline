@@ -36,7 +36,7 @@ const lastMarkerDamaged = (body) => {
 // -> { baseDecision, warnings }. A copy of another PR's summary is ignored (with a warning): it never suppresses an older own record. A record with NO cost section beside the own one is ignored too: the
 // writers turn a copied summary into a fresh own record without cost, and two racing first upserts can leave a duplicate.
 // `live` = { repo, branch, repoName } of the PR: a record of this number naming THIS repository (case-insensitively) is the PR's own whatever its branch (an old record has none, a PR's branch can be renamed: as `stats rounds` binds);
-// one naming ANOTHER repository counts only with this PR's branch AND when `repoName(slug)` (GitHub's answer for the old slug, which redirects a renamed repository) names this repository: else it is a copy. A cost section with no repo to decide
+// one naming ANOTHER repository counts only with this PR's branch (or none: an old record has no branch) AND when `repoName(slug)` (GitHub's answer for the old slug, which redirects a renamed repository) names this repository: else it is a copy. A cost section with no repo to decide
 // with makes the base unknown. -> { refused } (nothing is decided) when that lookup fails: a guess would freeze a copied balance.
 export function legacyBase(comments, viewer, pr, live = {}) {
   const warnings = [];
@@ -61,8 +61,8 @@ export function legacyBase(comments, viewer, pr, live = {}) {
       continue;
     }
     if (live.repo !== undefined && recRepo.toLowerCase() !== String(live.repo).toLowerCase()) {
-      // another repository: a rename keeps the PR number and branch; GitHub then answers the old slug with the new name
-      if (live.branch !== undefined && d.record.branch !== live.branch) { copy(); continue; }
+      // another repository: a rename keeps the PR number (and the branch, when the record has one); GitHub then answers the old slug with the new name
+      if (live.branch !== undefined && d.record.branch !== undefined && d.record.branch !== live.branch) { copy(); continue; }
       if (hasCost) {
         let name;
         try {
