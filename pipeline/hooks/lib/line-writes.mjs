@@ -446,7 +446,7 @@ function redirectRecords(cmd, idx, next) {
   // `wrapper` names the writer for the refusal's wording; `wchdir` is where its wrapper had moved to BEFORE it started (see locateDest).
   // flock only opens its lock file (empty when it creates it), it never writes content: no record (the files guard still refuses a protected lock file, from wrapperOuts)
   for (const o of wrapperTargetsOf(cmd, next)) {
-    if (typeof o.target !== 'string' || !o.target || o.target === '/dev/null' || o.wrapper === 'flock') continue;
+    if (typeof o.target !== 'string' || !o.target || o.target === '/dev/null' || o.wrapper === 'flock' || o.dir === true) continue; // (#991: a runner's directory holds no one file whose content is judged)
     out.push({ idx, dest: o.target, items: UNKNOWN, append: true, wrapper: o.wrapper, ...(o.chdir !== undefined ? { wchdir: o.chdir } : {}) });
   }
   return out;
