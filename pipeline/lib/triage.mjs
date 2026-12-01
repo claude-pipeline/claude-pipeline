@@ -294,6 +294,9 @@ export const isAnchorRound = (r) => hasFableModel(r) && r.arbiter?.scope === 'wh
 // A round whose first review was an Opus substitute (the Codex stand-in), or one of whose items a substitute-opus second-reviewed: Opus must not also be the arbiter there.
 export const reviewedByOpusSubstitute = (r) => (isSubstituteRound(r) && r.substitute?.agent !== 'substitute-fable')
   || (Array.isArray(r?.items) && r.items.some((i) => i?.secondReview?.by === 'substitute-opus'));
+// Which Claude stands in for Codex on an item's second review: Fable on a round the Opus arbiter proved (a substitute-opus verdict there would make reviewedByOpusSubstitute refuse
+// a proof already made, and a proven round cannot be re-applied), else the risk-based pick.
+export const secondReviewAgentFor = (state, round) => (isOpusRound(round) ? 'substitute-fable' : substituteAgentFor(maxRiskOf(state)));
 
 // Why a recorded Fable-lane review does not stand as to WHO reviewed it, re-judged from the state at every gate (reviewEligibilityProblems): [string], one per problem.
 // Every proven Fable review round holds model ids of ONE family (fable or opus); an Opus round stored reviewer 'opus' and scope 'round', has an EARLIER anchor round and no Opus
