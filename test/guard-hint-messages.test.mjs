@@ -62,6 +62,21 @@ test('#874: a refusal from a working folder inside the protected pipeline folder
   }
 });
 
+// #943. Failure caught: the hint tested only the protected folder itself, so a session started in the config folder (or the codex folder) was refused on `pwd` / `npm --version` with no word about the cause.
+const ABOVE = [['/home/u', '.claude'].join('/'), ['/home/u', '.claude', 'skills'].join('/'), ['/home/u', '.codex'].join('/')];
+test('#943: a refusal from a working folder in or directly above a protected folder gets the working-folder hint and the bare-cd fix', () => {
+  for (const cwd of ABOVE) {
+    for (const command of ['npm --version', 'pwd']) {
+      const r = runIn(command, cwd);
+      assert.equal(r.decision, 'deny', `${cwd}: ${command}`);
+      assert.match(r.reason, /is not a read-only command/, r.reason);
+      assert.ok(r.reason.includes(`working folder (${cwd})`), r.reason);
+      assert.match(r.reason, /in or directly above the protected pipeline folder/, r.reason);
+      assert.ok(r.reason.includes('only `cd <your worktree>`'), r.reason);
+    }
+  }
+});
+
 test('#874: a refusal from a normal worktree gets no working-folder hint (it would send the owner after a cause that is not there)', () => {
   const r = runIn(`node scratch.mjs ${TR}`, '/home/u/proj');
   assert.equal(r.decision, 'deny');
