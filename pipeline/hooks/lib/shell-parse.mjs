@@ -916,10 +916,32 @@ const EQUALS_WORD = /^=[^=(~\s]/;
 export const isEqualsWord = (w) => EQUALS_WORD.test(w);
 // Why: `source NAME` / `. NAME` without a slash looks NAME up in the PATH directories first, then in the cwd (bash; zsh also searches PATH): the record then lists PATH as places to look
 // (only when the line itself sets PATH -- a prefix, `export PATH=...`, `PATH=...; ` -- the hook's own PATH holds the user's tools, not files the line plants)
+export const lineBindsPath = (cmds) => cmds.some((c) => Object.hasOwn(c.env ?? {}, 'PATH') || (c.argv ?? []).some((a) => /^PATH(?:\+?=|\[)/.test(a)));
 export function sourcePathSearch(rec, argv, cmds = []) {
-  if (!cmds.some((c) => Object.hasOwn(c.env ?? {}, 'PATH') || (c.argv ?? []).some((a) => /^PATH(?:\+?=|\[)/.test(a)))) return false;
+  if (!lineBindsPath(cmds)) return false;
   if (!rec || rec.kind !== 'shell' || !['source', '.'].includes(base(argv?.[0] ?? ''))) return false;
   return (rec.words ?? [rec.file]).some((w) => typeof w === 'string' && w !== '' && !w.includes('/'));
+}
+// (#942) A bare command name runs the file it names in the first PATH directory that holds one. `lineSetDirs` lists the directories the line's own PATH values name, in PATH order, each expanded by the policy's `expand`: `dirs` are the
+// ones that are known (an empty entry is the cwd, `$PATH` itself is the hook's own PATH and adds none), `dynamic` says one still holds a `$` / backtick. The shell builtins never look a name up.
+const BARE_NAME = /^[\w.+@%-]+$/;
+const NO_PATH_LOOKUP = new Set(['cd', 'chdir', 'pushd', 'popd', 'dirs', 'export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'set', 'shift', 'echo', 'printf', 'print', 'read', 'test', 'true', 'false', 'pwd', 'type', 'hash', 'alias', 'unalias',
+  'eval', 'exit', 'return', 'break', 'continue', 'wait', 'kill', 'let', 'trap', 'umask', 'ulimit', 'getopts', 'shopt', 'setopt', 'unsetopt', 'builtin', 'command', 'exec', 'source', '.', ':', 'jobs', 'fg', 'bg', 'history', 'times', 'whence', 'where', 'which', 'enable', 'mapfile', 'readarray', 'compgen', 'complete', 'for', 'while', 'until', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'noglob', 'nocorrect', 'repeat']);
+export const looksUpOnPath = (name) => BARE_NAME.test(name) && !NO_PATH_LOOKUP.has(name);
+export function lineSetDirs(values, expand) {
+  const out = [];
+  let dynamic = false;
+  for (const v of values) {
+    const dirs = [];
+    for (const comp of v.split(':')) {
+      if (/^\$\{?PATH\}?$/.test(comp)) continue;
+      const d = comp === '' ? '.' : expand(comp);
+      if (/[$`]/.test(d)) dynamic = true;
+      else dirs.push(d.length > 1 ? d.replace(/\/+$/, '') : d);
+    }
+    out.push(dirs);
+  }
+  return { values: out, dynamic };
 }
 const hasExpansion = (w) => EXPANDS.test(w);
 // A word that is a process substitution: the shell runs a command and reads its output through a /dev/fd path.
@@ -4036,6 +4058,7 @@ class Parser {
     let extCd = false;
     const wrapperOuts = []; // (#902) the wrappers' own output files, see wrapperOutputs
     let ptyGiven = false; // (a script / screen / unbuffer / ssh stood before this point: nohup's stdout may be its pty)
+    const bareRuns = []; // (#942) every bare command name this command looks up on PATH ({ name, chdir, byName, final }): the wrappers' own names (read by name) and the program they start
     const pathRuns = []; // (#904) every path-run program this command was read through BY NAME ({ rec, chdir }): the by-name reading drops the word before any record names the file
     for (let guard = 0; guard < 32 && a.length; guard++) {
       if (base(a[0]) === 'xargs' || base(a[0]) === 'parallel') fanRuns = true;
@@ -4050,6 +4073,7 @@ class Parser {
         }
         if (['script', 'screen', 'unbuffer', 'ssh'].includes(base(a[0]))) ptyGiven = true;
       }
+      if (looksUpOnPath(a[0])) bareRuns.push({ name: a[0], chdir, byName: true, final: false });
       { const pr = pathRunRecord(a); if (pr) pathRuns.push({ rec: pr, chdir }); } // (#904: chdir as it is BEFORE this wrapper's own -C applies: where the wrapper itself is looked up)
       wrapped = true;
       if (base(a[0]) === 'time' || base(a[0]) === 'command' || base(a[0]) === 'builtin') extCd = true; // (`builtin`: dash has none, "not found": the cd never runs and the line goes on in the old directory)
@@ -4088,6 +4112,7 @@ class Parser {
       const byName = /[/]/.test(a[0]) || SHELLS.has(base(a[0])) || base(a[0]) === 'source' || INTERPRETER.test(base(a[0])); // (a plain Windows path word, `.\build.cmd`, is read as the file it is, not by name: no mark)
       if (pr && byName && !(sf && sf.kind === 'exec' && sf.file === a[0])) pathRuns.push({ rec: pr, chdir });
     }
+    if (a.length && looksUpOnPath(a[0])) bareRuns.push({ name: a[0], chdir, byName: SHELLS.has(a[0]) || INTERPRETER.test(a[0]), final: true });
     let bashAlso = null;
     if (a.length && BASH_WORD.test(a[0])) {
       if (this.ctx.bashPlain && BASH_DEFAULT.test(a[0])) { a = ['bash', ...a.slice(1)]; if (this.ctx.bashState) this.ctx.bashState.rewrote = true; }
@@ -4101,6 +4126,7 @@ class Parser {
     if (cmd && seg.typed) Object.defineProperty(cmd, 'typed', { value: seg.typed, enumerable: false });
     if (cmd && chdir !== undefined) Object.defineProperty(cmd, 'chdir', { value: chdir, enumerable: false });
     if (cmd && pathRuns.length) Object.defineProperty(cmd, 'pathRuns', { value: pathRuns, enumerable: false });
+    if (cmd && bareRuns.length) Object.defineProperty(cmd, 'bareRuns', { value: bareRuns, enumerable: false });
     if (cmd && wrapperOuts.length) { // (#902: more distinct output files than the guards resolve one by one: refused, with its own reason)
       if (wrapperOuts.length > MAX_WRAPPER_OUTS) { this.ctx.refused ??= REFUSED_WRAPPER_OUTS; this.ctx.truncated = true; }
       Object.defineProperty(cmd, 'wrapperOuts', { value: wrapperOuts, enumerable: false });

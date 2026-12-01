@@ -1766,6 +1766,68 @@ test('#904: the by-name reading is kept in front of the refusal\'s reach: a guar
   assert.match(w.reason, /was given a string that contains a guarded command/);
 });
 
+// ---- #942: a bare command name run after the line sets PATH to a folder is looked up there ----------------------------------------------------------------------------
+// The failure: `PATH=bin:$PATH tool x` (also `export PATH=...; env x`, `PATH=/work/repo/bin; tool x`) was judged as a command named `tool`: a script planted as bin/tool (bin/env, bin/git) holding a guarded command was never read.
+// The rule: the first file of that name in the directories the line sets runs, and is judged like the same program run by its path (#904); a directory only known at run time is refused when the line mentions a guarded operation.
+const SH_PUSH = `#!/bin/sh\n${PUSH_G}\n`;
+test('#942: a script found in a folder the line puts on PATH is judged like the same program run by its path', () => {
+  const files = { 'bin/tool': SH_PUSH, 'bin/env': SH_PUSH, 'bin/git': SH_PUSH };
+  assert.equal(evaluate('bin/tool x', withFiles(files)).decision, 'deny', 'control: by its path');
+  for (const l of ['PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH env x', 'PATH=/work/repo/bin:$PATH git status', 'export PATH=/work/repo/bin:$PATH; env x', 'PATH=/work/repo/bin; tool x',
+    'export PATH=bin:$PATH && tool x', 'PATH=$PWD/bin:$PATH tool x', 'cd /work/repo && PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH nohup tool x', 'PATH=/work/repo/bin:$PATH env FOO=1 tool x', 'PATH=/work/repo/bin:/usr/bin tool x', 'PATH=:$PATH tool x',
+    'PATH=/other/bin:/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH sudo -u me tool x']) {
+    const v = evaluate(l, withFiles({ ...files, 'tool': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // the directory a wrapper's own -C names, and a file the line writes first
+  assert.equal(evaluate('PATH=bin:$PATH env -C sub tool x', withFiles({ 'sub/bin/tool': SH_PUSH })).decision, 'deny', 'env -C');
+  assert.equal(evaluate('cp push.sh bin/tool && PATH=bin:$PATH tool x', withFiles({ 'push.sh': SH_PUSH })).decision, 'deny', 'written first');
+  // the first file in PATH order runs: a harmless one in front hides the later one only where the guard can tell (it judges every line directory's first match)
+  assert.equal(evaluate('PATH=/work/repo/ok:/work/repo/bin:$PATH tool x', withFiles({ 'ok/tool': '#!/bin/sh\necho ok\n', 'bin/tool': SH_PUSH })).decision, 'allow', 'the first match runs');
+});
+
+test('#942: a TEXT file under a name the guard reads by name is refused (#904 rule), a binary or a node_modules program is not; the name in the message is the one looked up', () => {
+  for (const n of ['env', 'git', 'bash', 'node', 'gh']) {
+    const l = `PATH=/work/repo/bin:$PATH ${n} x`;
+    const v = evaluate(l, withFiles({ [`bin/${n}`]: HARMLESS_TEXT }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`/work/repo/bin/${n}\` on a PATH this line sets`), l);
+    assert.equal(evaluate(l, withFiles({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
+    assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
+  }
+  assert.equal(evaluate('PATH=/work/repo/bin:$PATH env x', withFiles({ 'bin/env': HARMLESS_TEXT }, { realpath: (p) => '/h/lib/node_modules/p/bin/env.js' })).decision, 'allow', 'a link into node_modules');
+});
+
+test('#942: a program of a folder the line sets that is only known at run time is refused when the line mentions a guarded operation, as for `source`', () => {
+  for (const l of [`PATH=$X/bin:$PATH tool x && ${PUSH_G.replace('ma' + 'in', 'agent/x')}`, `export PATH="$(pwd)/bin:$PATH"; ${PUSH_G.replace('ma' + 'in', 'agent/x')}`]) {
+    const v = evaluate(l, withFiles({}));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /a directory this line sets PATH to is only known at run time/, l);
+  }
+  for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls', 'PATH=$X/bin:$PATH git status']) assert.equal(evaluate(l, withFiles({})).decision, 'allow', l);
+});
+
+test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
+  const ok = (line, files = {}, o = {}) => { const v = evaluate(line, withFiles(files, o)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
+  for (const files of [{ '/home/u/.local/bin/codex': BIN_FILE }, { '/opt/homebrew/bin/codex': BIN_FILE }, { '/home/u/.local/bin/codex': '#!/usr/bin/env node\nconsole.log(1)\n' }, {}]) {
+    ok('export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; codex exec x', files);
+    ok('export PATH=~/.local/bin:/opt/homebrew/bin:$PATH && codex exec x', files);
+  }
+  ok('PATH=node_modules/.bin:$PATH vitest run', { 'node_modules/.bin/vitest': '#!/usr/bin/env node\nimport "../vitest/vitest.mjs"\n' });
+  ok('PATH=node_modules/.bin:$PATH vitest run', {});
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '#!/bin/sh\necho ok\n' });
+  ok('PATH=bin:$PATH tool x', {});
+  ok('PATH=/work/repo/bin:$PATH ls', { 'bin/tool': SH_PUSH });
+  ok('PATH=/work/repo/bin:$PATH ls', {});
+  ok('PATH=bin:$PATH git status', {});
+  ok('PATH=bin:$PATH git status', { 'bin/tool': SH_PUSH }); // another name in the folder
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '/work/repo/bin' }); // a directory is no program
+  ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list && git status', { '/opt/homebrew/bin/gh': BIN_FILE });
+  ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_PUSH }); // echo is a shell builtin: the shell never looks it up
+  ok('export PATH=/opt/homebrew/bin:$PATH; cd /work/repo && git push -u origin agent/x'); // the everyday push of a branch stays allowed
+});
+
 test('string-running wrappers are unwrapped or scanned', () => {
   const deny = [
     'unbuffer git push origin main',
