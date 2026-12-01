@@ -384,11 +384,12 @@ export function awaitingReviewComment(reason) {
 
 // Every field is sanitised: one line, markers and mentions defused, pipes escaped (the log is read
 // by people and may be pasted into a table).
-// A run with fix-verify Fable passes reads `arbiter F (fix-verify K)` (F = every Fable pass, K of them the narrow fix-verify brief); one without reads
+// A run with fix-verify passes and / or Opus passes reads `arbiter F (fix-verify K, opus M)` (F = every arbiter pass, K of them the narrow fix-verify brief, M of them Opus); one without reads
 // `arbiter F` as it always did, so old and new lines keep one label for the same count.
-export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, substituteCalls = 0, outcome }) {
+export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, opusCalls = 0, substituteCalls = 0, outcome }) {
   const f = (v) => line(v).replace(/\|/g, '&#124;');
-  const passes = Number(fixVerifyCalls) > 0 ? `arbiter ${f(arbiterCalls)} (fix-verify ${f(fixVerifyCalls)})` : `arbiter ${f(arbiterCalls)}`;
+  const kinds = [...(Number(fixVerifyCalls) > 0 ? [`fix-verify ${f(fixVerifyCalls)}`] : []), ...(Number(opusCalls) > 0 ? [`opus ${f(opusCalls)}`] : [])];
+  const passes = kinds.length > 0 ? `arbiter ${f(arbiterCalls)} (${kinds.join(', ')})` : `arbiter ${f(arbiterCalls)}`;
   const standIn = Number(substituteCalls) > 0 ? ` · substitute ${f(substituteCalls)}` : '';
   return `- ${f(date)} · #${f(pr)} · ${f(title)} · risk ${f(risk)} · rounds ${f(rounds)} · ${passes}${standIn} · ${f(outcome)}`;
 }
