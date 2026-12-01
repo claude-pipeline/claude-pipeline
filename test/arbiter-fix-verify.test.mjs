@@ -899,7 +899,7 @@ test('R1-B2: an earlier Fable round whose stored range no longer ends at its own
   const moved = w.needed(2);
   assertExit(moved, 0, moved.stdout + moved.stderr);
   assert.equal(moved.json.reviewer, 'fable', 'a range ending at round 2\'s head is not what round 1 reviewed');
-  assert.match(moved.json.reviewerReason, /sensitive file/);
+  assert.match(moved.json.reviewerReason, /sensitive file|a whole-PR pass/); // the moved anchor no longer ends at its own head (R5-B1): the pass reads the whole PR
   w.edit((s) => { s.rounds[0].arbiter.range = { from: s.rounds[0].toHead, to: s.rounds[1].toHead }; });
   const wider = w.needed(2);
   assertExit(wider, 0, wider.stdout + wider.stderr);
@@ -1027,7 +1027,7 @@ test('Opus later round: a fromHead that is not the previous round\'s toHead pick
   const r = w.needed(2);
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(r.json.reviewer, 'fable');
-  assert.match(r.json.reviewerReason, /previous round/);
+  assert.match(r.json.reviewerReason, /previous round|a whole-PR pass/); // the edited anchor no longer ends at its own head (R5-B1): the pass reads the whole PR
 });
 
 // Failure caught: --reviewer fable does not stick (the retry after a stale terminal or an unproven pass goes back to Opus), or an Opus transcript still proves the forced round.
