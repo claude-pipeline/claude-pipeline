@@ -322,7 +322,8 @@ export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffor
       asst.push({ line, n });
       const model = isPlainObject(line.message) ? line.message.model : undefined;
       bump(models, String(model));
-      bump(efforts, String(line.effort));
+      // The effort that ran is the per-turn one when a turn overrides the pinned effort.
+      bump(efforts, String(has(line, 'perTurnEffort') && line.perTurnEffort !== null ? line.perTurnEffort : line.effort));
 
       if (prefixOk && !(typeof model === 'string' && model.startsWith(expectModelPrefix))) {
         errors.push(`unexpected model ${String(model)} on line ${n}`);
