@@ -4,6 +4,8 @@
 // run-resumed event, which `resumedRunState` (what `P merge` reads) counts beside the record.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
@@ -329,4 +331,53 @@ test('writeRunRecord: stamping resumed on an unreadable record returns baseRecor
   assert.match(posted.warnings[0], /could not be read; started a new one, marked resumed/);
   assert.equal(baseRecordFor({ status: 'invalid' }, { ...ID, host: 'pc-1', now: NOW }).warnings[0], posted.warnings[0], 'the same wording');
   assert.deepEqual(writeRunRecord(memoryGh(), PR, { record: plain() }).warnings, []);
+});
+
+// ---- #1035: a record that decodes but can never be written back --------------------------------------------------------------
+
+// Hand-edited record marker whose JSON is built as text, so a depth the test cannot recurse into still gets in.
+const handMarker = (json) => `<!-- claude-pipeline:record:${gzipSync(Buffer.from(json)).toString('base64')} -->`;
+const junkFields = () => Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')]));
+
+// Failure caught: 16 unknown fields of ~4,000 chars decode fine but the next write is over GitHub's 65,536-char limit, so every write failed for good.
+test('recorder: a record that decodes but is too big to write back is replaced by a fresh one marked resumed, with the event and a warning', () => {
+  const hostile = `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...junkFields() })}`;
+  assert.ok(hostile.length < 65536, `the hand-edited comment itself fits (${hostile.length})`);
+  const gh = memoryGh([{ id: 7, body: hostile, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok', 'it decodes');
+  const recorder = recorderFor(gh);
+  const rec = recorder.update({ step: 'gate' });
+  assert.ok(rec, JSON.stringify(recorder.warnings));
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  const after = readSummaryComment(gh, PR);
+  assert.deepEqual([after.status, after.record.step, after.record.junk0], ['ok', 'gate', undefined]);
+  assert.deepEqual([after.record.repo, after.record.pr, after.record.branch, after.record.baseRef], [ID.repo, PR, ID.branch, ID.baseRef]);
+  assert.deepEqual(after.record.resumed, { at: new Date(NOW).toISOString(), host: 'pc-1', head: HEAD });
+  assert.ok(recorder.warnings.some((w) => /could not be read; started a new one, marked resumed/.test(w)), JSON.stringify(recorder.warnings));
+  assert.equal(gh.comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed').length, 1);
+});
+
+// Failure caught: an unknown field nested tens of thousands of levels deep passes JSON.parse and the decode checks, then structuredClone / JSON.stringify
+// throw RangeError on every write: the run record could never be updated again.
+test('recorder: a record with an unknown field nested far deeper than any writer makes reads as invalid and is replaced (marked resumed)', () => {
+  const depth = 30000;
+  const deep = `{"a":`.repeat(depth) + '1' + '}'.repeat(depth);
+  const body = `${MARKERS.summary}\n\n${handMarker(`${JSON.stringify(plain()).slice(0, -1)},"deep":${deep}}`)}`;
+  const gh = memoryGh([{ id: 7, body, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'invalid');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  const after = readSummaryComment(gh, PR);
+  assert.deepEqual([after.status, after.record.step, after.record.deep], ['ok', 'gate', undefined]);
+  assert.ok(after.record.resumed);
+});
+
+// Failure caught: the fallback must not loop or post a body GitHub rejects when the SECTIONS are what is too big.
+test('writeRunRecord: a fresh record that still does not fit (huge sections) throws a clear error and writes nothing', () => {
+  const gh = memoryGh();
+  assert.throws(
+    () => writeRunRecord(gh, PR, { record: plain(), sections: 'x'.repeat(66000) }),
+    (err) => err.code === 'record-unwritable' && /65000/.test(err.message),
+  );
+  assert.equal(mineBody(gh), undefined, 'no summary comment was posted');
 });

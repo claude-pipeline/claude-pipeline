@@ -121,17 +121,22 @@ export function emptyRecord({ repo, pr, branch, baseRef }) {
 
 export const encodeRecord = (record) => `<!-- claude-pipeline:record:${packJson(record)} -->`;
 
-// An explicit stack, not recursion: a hostile record can nest as deep as the 1 MB cap allows.
+// A record nests about 7 levels deep (cost.byPrice[key].input ...). A hand-edited one nested tens of thousands of levels deep is parsed by JSON.parse, but
+// structuredClone / JSON.stringify then throw RangeError on every write (#1035): decode refuses anything deeper than this.
+const MAX_DEPTH = 64;
+
+// True for a string (key or value) over MAX_FIELD_CHARS, or a value nested deeper than MAX_DEPTH. An explicit stack, not recursion: a hostile record can nest as deep as the 1 MB cap allows.
 function oversizedText(root) {
-  const stack = [root];
+  const stack = [[root, 0]];
   while (stack.length) {
-    const v = stack.pop();
+    const [v, depth] = stack.pop();
     if (isStr(v)) {
       if (v.length > MAX_FIELD_CHARS) return true;
     } else if (v !== null && typeof v === 'object') {
+      if (depth >= MAX_DEPTH) return true;
       for (const [k, x] of Object.entries(v)) {
         if (k.length > MAX_FIELD_CHARS) return true;
-        stack.push(x);
+        stack.push([x, depth + 1]);
       }
     }
   }
@@ -149,7 +154,7 @@ function shapeProblem(r) {
   if (r.outcome !== null && !OUTCOMES.includes(r.outcome)) return 'unknown outcome';
   if (!Array.isArray(r.tasks) || !Array.isArray(r.history)) return 'tasks/history are not lists';
   if (r.tasks.length > LIMITS.tasks || r.history.length > LIMITS.history) return 'tasks/history are longer than the writers allow';
-  if (oversizedText(r)) return 'a text field is far longer than the writers allow';
+  if (oversizedText(r)) return 'a text field is far longer, or a value far deeper, than the writers allow';
   // Every reader (status block, checkpoint, resume plan) indexes these entries: one bad entry would throw in all of them.
   if (!r.tasks.every((t) => isPlainObject(t) && isStr(t.id) && t.id !== '' && t.id.length <= MAX_TASK_ID && (t.done === undefined || typeof t.done === 'boolean'))) return 'bad task';
   if (!r.history.every(isPlainObject)) return 'bad history entry';

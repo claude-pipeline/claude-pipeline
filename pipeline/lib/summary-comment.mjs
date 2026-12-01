@@ -4,6 +4,8 @@
 import { MARKERS } from './render.mjs';
 import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
+// GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
+const MAX_BODY = 65000;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
 
 // What is left of a summary body once the marker, the status block and the record marker are cut out.
@@ -29,6 +31,8 @@ export function summaryFromComments(comments, viewerLogin) {
   return { ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id };
 }
 
+const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });
+
 export function readSummaryComment(gh, pr) {
   const me = gh.viewer(); // asked first: without a viewer there is nothing to match, so the comments are not even read
   return summaryFromComments(gh.listComments(pr), me);
@@ -37,6 +41,8 @@ export function readSummaryComment(gh, pr) {
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)
 // to avoid reading it twice. An existing record this CLI cannot read (`unsupported`, newer version) is never dropped
 // silently: omit `record` and the write is refused.
+// A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
+// (writeRunRecord answers it with a fresh record).
 // `retry`: wait out a rate limit (the run recorder leaves it off; the comment, summary and checkpoint commands opt in).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
   const current = existing ?? readSummaryComment(gh, pr);
@@ -46,10 +52,16 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
   const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
   const useSections = sections !== undefined ? sections : current.sections;
   const parts = [MARKERS.summary, ''];
-  if (useRecord) parts.push(renderStatusBlock(useRecord), '');
-  if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
-  if (useRecord) parts.push(encodeRecord(useRecord));
+  try {
+    if (useRecord) parts.push(renderStatusBlock(useRecord), '');
+    if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
+    if (useRecord) parts.push(encodeRecord(useRecord));
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw unwritable(`the summary comment cannot be built from this record (${err.message})`);
+    throw err;
+  }
   const body = parts.join('\n').trimEnd();
+  if (body.length > MAX_BODY) throw unwritable(`the summary comment would be ${body.length} characters, over the ${MAX_BODY} limit`);
   // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
   // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
   const opts = retry ? [{ retry: true }] : [];

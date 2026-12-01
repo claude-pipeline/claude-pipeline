@@ -71,8 +71,29 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     }
   }
-  if (out.resumed && !skipResumedEvent && !(fresh.status === 'ok' && fresh.record.resumed)) postResumedEvent(gh, pr, out.resumed);
-  return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+  let eventPosted = false;
+  const postEventFor = (record) => {
+    if (record.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
+      postResumedEvent(gh, pr, record.resumed);
+      eventPosted = true;
+    }
+  };
+  postEventFor(out);
+  try {
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+  } catch (err) {
+    if (err?.code !== 'record-unwritable') throw err;
+    // A record that decodes but cannot be written back (too big, or too deep to serialise) would fail every later write too: replace it exactly as an
+    // invalid one, a fresh record stamped resumed (fail closed), the event posted first. A function `record` is built again on an invalid read, so the caller's
+    // own patch is kept; a ready-made record keeps only its printed fields. Still too big with the fresh one (huge sections): that error goes up, no second fallback.
+    const base = typeof record === 'function'
+      ? record({ status: 'invalid' })
+      : { ...emptyRecord(out), ...Object.fromEntries(['step', 'outcome', 'next', 'detail', 'head'].filter((k) => k in out).map((k) => [k, out[k]])) };
+    const replacement = { ...base, resumed: out.resumed ?? base.resumed ?? stampResumed({ host, now, head: base.head }) };
+    postEventFor(replacement);
+    warnings.push(RESUMED_UNREADABLE);
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
+  }
 }
 
 // The append-only evidence that this run was resumed: one new comment, never edited. Throws when it cannot be posted. The event id is built from
