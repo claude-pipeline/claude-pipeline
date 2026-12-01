@@ -23,7 +23,7 @@ const goYml = (mode = 'chat') => `${ymlFor().replace('{pr} {sha}', '{pr} --match
 const MODELS = { 'substitute-opus': 'claude-opus-4-8', 'substitute-fable': 'claude-fable-5-2' };
 const sub = (agent = 'substitute-opus', over = {}) => ({
   agent, models: { [MODELS[agent]]: 3 }, evidence: 'quota', resetAt: null, outageAt: '2026-11-11T07:23:00.000Z', attempts: 1,
-  proof: { transcript: '/t/x.jsonl', models: { [MODELS[agent]]: 3 }, effort: 'high' }, ...over,
+  proof: { transcript: '/t/x.jsonl', models: { [MODELS[agent]]: 3 }, effort: agent === 'substitute-fable' ? 'high' : 'medium' }, ...over,
 });
 const round = (n, hash, over = {}) => ({ n, fromHead: 'a', toHead: 'b', contentHashAtToHead: hash, items: [], ...over });
 // A state whose rounds are given as [n, extra] pairs; maxRounds 2 is the config default.
@@ -75,10 +75,12 @@ test('substituteRefusal: an unproven substitute round (wrong agent for the risk,
   const one = (over, risk = 'low') => substituteRefusal(stateOf(H, [[1, { ...subRound('substitute-opus', risk), substitute: sub('substitute-opus', over) }]], { risk }));
   assert.equal(one({}), null);
   assert.match(one({ agent: 'someone-else' }).reason, /not substitute-opus or substitute-fable/);
-  assert.match(one({ proof: { transcript: '', models: { 'claude-opus-4-8': 1 }, effort: 'high' } }).reason, /no proof transcript/);
-  assert.match(one({ proof: { transcript: '/t', models: {}, effort: 'high' } }).reason, /records no model/);
-  assert.match(one({ proof: { transcript: '/t', models: { 'claude-sonnet-4-5': 1 }, effort: 'high' } }).reason, /not a Opus/);
-  assert.match(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'low' } }).reason, /effort "low" is not high/);
+  assert.match(one({ proof: { transcript: '', models: { 'claude-opus-4-8': 1 }, effort: 'medium' } }).reason, /no proof transcript/);
+  assert.match(one({ proof: { transcript: '/t', models: {}, effort: 'medium' } }).reason, /records no model/);
+  assert.match(one({ proof: { transcript: '/t', models: { 'claude-sonnet-4-5': 1 }, effort: 'medium' } }).reason, /not a Opus/);
+  assert.match(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'low' } }).reason, /effort "low" is not medium/);
+  // #1019: the Opus stand-in runs at medium (its agent file pins it), so an Opus proof at high is the wrong effort; Fable still needs high (below)
+  assert.match(one({ proof: { transcript: '/t', models: { 'claude-opus-4-8': 1 }, effort: 'high' } }).reason, /effort "high" is not medium/);
   // (a lone Opus round at high risk is an escalation first; with a later whole-PR Fable round that clears it, the Opus round itself is the wrong agent)
   const cleared = substituteRefusal(stateOf(H, [[1, subRound('substitute-opus', 'high')], [2, subRound('substitute-fable', 'high', { wholePr: true })]], { risk: 'high' }));
   assert.match(cleared.reason, /round 1: .*needs substitute-fable, but substitute-opus reviewed it/, 'wrong agent for a high-risk round');
@@ -121,7 +123,7 @@ test('substituteRefusal: a substitute-fable round under a raised floor is cleare
 // A substitute second review as task D stores it (state.mjs secondReview.by + evidence + models + proof).
 const subItem = (id, agent = 'substitute-opus', over = {}, proofOver = {}) => ({
   id, bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: `fp-${id}`,
-  secondReview: { by: agent, decision: 'ACCEPT', evidence: 'quota', models: { [MODELS[agent]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[agent]]: 3 }, effort: 'high' , ...proofOver }, ...over },
+  secondReview: { by: agent, decision: 'ACCEPT', evidence: 'quota', models: { [MODELS[agent]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[agent]]: 3 }, effort: agent === 'substitute-fable' ? 'high' : 'medium', ...proofOver }, ...over },
 });
 
 test('substituteRefusal: a substitute SECOND review is judged like a round (agent, risk at that time, transcript, family, effort, Fable floor); a Codex second review and a proven one are not', () => {
@@ -139,7 +141,7 @@ test('substituteRefusal: a substitute SECOND review is judged like a round (agen
   bad(subItem('R1-B1', 'substitute-opus', {}, { transcript: '' }), /no proof transcript/);
   bad(subItem('R1-B1', 'substitute-opus', {}, { models: {} }), /records no model/);
   bad(subItem('R1-B1', 'substitute-opus', {}, { models: { 'claude-sonnet-4-5': 1 } }), /not a Opus/);
-  bad(subItem('R1-B1', 'substitute-opus', {}, { effort: 'low' }), /effort "low" is not high/);
+  bad(subItem('R1-B1', 'substitute-opus', {}, { effort: 'low' }), /effort "low" is not medium/);
   bad(subItem('R1-B1', 'substitute-opus'), /needs substitute-fable, but substitute-opus reviewed it/, 'high');
   bad(subItem('R1-B1', 'substitute-fable', {}, { models: { 'claude-opus-4-8': 2 } }), /not a Fable/, 'high');
   bad(subItem('R1-B1', 'substitute-fable'), /below the Fable floor/, 'high', { threshold: 'claude-fable-5-3', allow: [] });

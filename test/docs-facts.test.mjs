@@ -123,13 +123,13 @@ test('agents: arbiter-fix is the arbiter (same Fable pin, same body) at the lowe
   assert.equal(BRIEFS.full.effort, 'high');
 });
 
-test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only at effort high', () => {
+test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only (opus at effort medium, fable at high)', () => {
   const front = (doc) => read(doc).split('---')[1];
   const body = (doc) => read(doc).split('---').slice(2).join('---');
   for (const [name, model] of [['substitute-opus', 'opus'], ['substitute-fable', 'fable']]) {
     assert.match(front(`agents/${name}.md`), new RegExp(`^name: ${name}$`, 'm'));
     assert.match(front(`agents/${name}.md`), new RegExp(`^model: ${model}$`, 'm'));
-    assert.match(front(`agents/${name}.md`), /^effort: high$/m);
+    assert.match(front(`agents/${name}.md`), new RegExp(`^effort: ${model === 'opus' ? 'medium' : 'high'}$`, 'm')); // #1019: the proof (PROOF_EFFORT) expects the same per agent
     assert.match(front(`agents/${name}.md`), /^tools: Read, Grep, Glob$/m);
   }
   assert.equal(body('agents/substitute-opus.md'), body('agents/substitute-fable.md'));

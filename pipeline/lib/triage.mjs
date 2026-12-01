@@ -7,6 +7,7 @@ import { MIN_FABLE, compareVersions, parseModelId } from './model-floor.mjs';
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
+import { PROOF_EFFORT } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
@@ -1222,7 +1223,8 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
       if (!floorOk && (stale.length > 0 || current.length === 0)) why(`its Fable ${stale.join(', ') || models.join(', ')} is below the Fable floor ${gate.threshold}: run \`pipeline state fable-refresh${pr === undefined ? '' : ` --pr ${pr}`}\` (one extra Fable pass that re-reviews the whole PR with the current Fable; it is not counted against review.max_rounds)`);
     }
   }
-  if (String(proof?.effort ?? '') !== 'high') why(`effort ${JSON.stringify(proof?.effort ?? null)} is not high`);
+  const wantEffort = PROOF_EFFORT[sub.agent];
+  if (String(proof?.effort ?? '') !== wantEffort) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEffort}`);
   return out;
 }
 

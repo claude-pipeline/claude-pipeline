@@ -28,7 +28,8 @@ export const LINE_NUMBER_TOKENS = 2;
 // stop line; other agents 90), and the agent also needs calls for Grep / Read of the repository around the diff: 15 calls leaves it 25 of the 40. `substitute prepare` and
 // `triage second-review` refuse a packet over this (packet-unreadable) instead of letting the agent burn its attempts on one it cannot finish.
 export const MAX_READ_PAGES = 15;
-export const PROOF_EFFORT = 'high';
+// #1019: the effort each substitute agent's frontmatter pins and its proof must show: the Opus stand-in serves only low / medium risk, where Codex runs at medium; Fable serves high risk.
+export const PROOF_EFFORT = { 'substitute-opus': 'medium', 'substitute-fable': 'high' };
 // findSubagentTranscript refuses a non-finite age, so "any age" is a number of milliseconds longer than any file can be old.
 const ANY_AGE_MS = Number.MAX_SAFE_INTEGER;
 
@@ -159,7 +160,7 @@ export function proveSubstituteRun({ tag, projectsDir, maxAgeMs, agent, expected
   if (tagged.length !== 1) errors.push(`rerolled: ${tagged.length} transcripts carry the tag ${JSON.stringify(tag)}; a tag is one run`);
 
   // The arbiter's proof: pinned model per turn, effort, agent type, no per-call model, one prompt, a complete final answer.
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: PROOF_EFFORT, expectMetaModel: null, expectAgentType: agent });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: PROOF_EFFORT[agent], expectMetaModel: null, expectAgentType: agent });
   errors.push(...proof.errors);
   // Trailing whitespace is not text; everything else must be equal, so nothing can be added in front of or after the fixed prompt.
   // The one blank-line run a builder may add (between promptHeader and the Read line) is whitespace too: accepted, so a pasted blank line does not cost a second review run.
