@@ -213,14 +213,14 @@ export function costShapeProblem(cost) {
   const badCount = (v) => bad(v) || (typeof v === 'number' && !(Number.isInteger(v) && v >= 0));
   const badUsd = (v) => bad(v) || (typeof v === 'number' && !(Number.isFinite(v) && v >= 0));
   // a bucket that is not an object would read as an empty prior bucket, so a re-booking would add the whole of it again
-  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => !isPlainObject(b) || BUCKET_FIELDS.some((k) => badCount(b[k])));
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => !isPlainObject(b) || BUCKET_FIELDS.some((k) => b[k] === null || badCount(b[k])));
   if (badBuckets(cost.byPrice)) return 'bad cost amount';
   if (cost.transcripts !== undefined) {
     if (!isPlainObject(cost.transcripts)) return 'bad cost';
     for (const e of Object.values(cost.transcripts)) {
       if (!isPlainObject(e)) return 'bad cost'; // an array / number entry would read as "no booking yet" and the transcript's tokens would be counted twice
       // a ledger amount is a number or absent: a null reads as zero, so the same transcript would be booked again in full
-      if (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => e[k] === null) || ['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice)) return 'bad cost amount';
+      if (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => e[k] === null) || ['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || (e.byPrice !== undefined && !isPlainObject(e.byPrice)) || badBuckets(e.byPrice)) return 'bad cost amount';
     }
   }
   return null;

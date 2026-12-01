@@ -140,6 +140,8 @@ test('shape validation: a printed field that is not text/number makes the record
     { cost: cost({ transcripts: { 'a.jsonl': { input: 0.5, usd: 1 } } }) }, // a fractional ledger count made every re-booking throw
     { cost: cost({ transcripts: { 'a.jsonl': { input: null, usd: 1 } } }) }, { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: null } } }) }, // null read as zero: the same transcript booked again in full
     { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: { 'm|std|std': [1] } } } }) }, // a non-object bucket read as an empty prior one
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: [] } } }) }, { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: null } } }) }, // a non-object map read as "nothing booked per price": every bucket added again
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: { 'm|std|std': { input: null } } } } }) }, { cost: cost({ byPrice: { 'm|std|std': { messages: null } } }) }, // null read as zero
     { cost: cost({ transcripts: { 'a.jsonl': [1, 2] } }) }, { cost: cost({ transcripts: { 'a.jsonl': 5 } }) }, // read as a first booking: tokens counted twice
     { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: -1 } } }) }, { cost: cost({ byPrice: { 'm|std|std': { input: 0.5 } } }) },
     { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`${i}`.padEnd(3500, 'x'), 0])) }) }, // 70,000 printed characters
