@@ -128,7 +128,7 @@ test('round-request: with per-round bookings the summary names the last round\'s
 
 // The ask shows what the run cost: the record's own cost section (an older CLI's bookings) plus the booking comments of `P cost`, replayed, through the command entry.
 test('round-request: the booked cost is the record\'s legacy cost plus the cost-booking comments, and an unreadable booking says so instead of a wrong figure', (t) => {
-  const cost = { total: totals(23.4, 40), byPhase: { review: totals(18.1, 20) }, byRole: { arbiter: totals(6.2, 5) }, byRound: { '1': totals(8), '2': totals(9.5) }, retries: 0, guardBlocks: null, sessions: [] };
+  const cost = { total: totals(23.4, 40), byPhase: { review: totals(18.1, 40) }, byRole: { arbiter: totals(6.2, 40) }, byRound: { '1': totals(8), '2': totals(9.5) }, retries: 0, guardBlocks: null, sessions: [] };
   const body = `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRecord({ repo: 'acme/widgets', pr: 7, branch: 'feat/x', baseRef: 'main' }), cost })}`;
   const booking = { id: 78, user: { login: 'me' }, body: renderEvent('cost-booking', 'b-1', 'Cost booked.', { id: 'b-1', pr: 7, prNode: 'PR_node_7', baseDecision: { kind: 'base', cost }, entry: { phase: 'review', role: 'judge', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0.5, round: 2 } }) };
   const w = roundWorld(t, { comments: [{ id: 77, user: { login: 'me' }, body }, booking] });
