@@ -241,7 +241,8 @@ export function readGuardLog(file, sessions) {
     return { present: false, blocks: 0, bySession: {}, skipped: 0 };
   }
   const wanted = new Set((sessions ?? []).map(String));
-  const bySession = {};
+  // a Map, not a plain object: a session id like `toString` (SESSION_RE allows it) would read the inherited function (#1037)
+  const counts = new Map();
   let skipped = 0;
   for (const raw of text.split('\n')) {
     if (!raw.trim()) continue;
@@ -256,9 +257,10 @@ export function readGuardLog(file, sessions) {
       skipped += 1;
       continue;
     }
-    if (wanted.has(e.session)) bySession[e.session] = (bySession[e.session] ?? 0) + 1;
+    if (wanted.has(e.session)) counts.set(e.session, (counts.get(e.session) ?? 0) + 1);
   }
-  for (const id of wanted) bySession[id] ??= 0; // (a session with no denies is listed with 0)
+  for (const id of wanted) if (!counts.has(id)) counts.set(id, 0); // (a session with no denies is listed with 0)
+  const bySession = Object.fromEntries(counts); // own data properties, even for `__proto__`
   return { present: true, blocks: Object.values(bySession).reduce((a, b) => a + b, 0), bySession, skipped };
 }
 
