@@ -2412,6 +2412,7 @@ test('#902: a script the line wrote through a wrapper\'s own output option is re
     `script -q n.sh echo ${PUSH_G}; bash n.sh`, `script n.sh echo hi; bash n.sh`, 'time -o n.sh echo hi; bash n.sh', 'time -a -o n.sh echo hi; ./n.sh', 'time --output=n.sh echo hi; source n.sh', 'time -o n.sh echo hi && node n.sh',
     `echo ${PUSH_G} > n.sh; script -q -a n.sh true; bash n.sh`, `echo ${PUSH_G} > n.sh; time -a -o n.sh true; bash n.sh`, 'screen -L -Logfile n.sh ls; bash n.sh',
     'command time -o n.sh ls; bash n.sh', 'env script -q n.sh ls; bash n.sh', 'script -q --log-out=n.sh -- env ls; bash n.sh',
+    'time -o n.sh true > n.sh; bash n.sh', // (#1011) the redirect opens first, the wrapper writes after
   ];
   for (const present of [false, true]) {
     for (const l of rows) {

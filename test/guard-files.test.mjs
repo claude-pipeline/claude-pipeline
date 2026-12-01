@@ -2680,7 +2680,7 @@ test('#902: running a file a wrapper wrote earlier on the line is refused, with 
     for (const line of [
       'time -o n.sh echo hi; bash n.sh', `script -q n.sh ${GUARDED}; bash n.sh`, `echo ${GUARDED} > n.sh; script -q -a n.sh true; bash n.sh`, `echo ${GUARDED} > n.sh; time -a -o n.sh true; bash n.sh`,
       'screen -L -Logfile n.sh ls; bash n.sh', 'time -o n.sh echo hi; ./n.sh', 'time -o n.sh echo hi; source n.sh', 'time -o n.sh echo hi && node n.sh',
-      `time -o n.sh echo hi; cat ${W_S}; bash n.sh`,
+      `time -o n.sh echo hi; cat ${W_S}; bash n.sh`, 'time -o n.sh true > n.sh; bash n.sh', // (#1011) the redirect opens first, the wrapper writes after
     ]) {
       const v = verdictOf(line, o);
       assert.equal(v.decision, 'deny', `${line} (n.sh ${present ? 'present' : 'missing'}) -> ${v.reason ?? ''}`);
