@@ -2559,7 +2559,7 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via, strict: o.strict === true } : {}) });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via, strict: o.strict === true, tree: o.tree === true } : {}) });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
@@ -5975,7 +5975,7 @@ function evaluateBashForFilesFrame(command, opts) {
           if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
             if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
             const absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
-            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)))) return denyDir(target);
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && ctx.hitAncestor(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
           }
           // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time

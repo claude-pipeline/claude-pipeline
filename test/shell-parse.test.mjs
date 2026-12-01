@@ -1644,7 +1644,7 @@ test('#991: a runner that does not unwrap (npm view, npm before exec, exe, pnpm 
 // Failure caught: an option of the CHILD read as the runner's (`npx eslint --cache .` would record `.`), `--global` read as an abbreviation of `--global-dir` (`npm install --global typescript` recorded `typescript`),
 // and an exact `--cache` read ALSO as an abbreviation of `--cache-dir` (two records, the second judged as an unknown layout: `npx --cache ~/.claude ls` refused, the cap row off by one).
 test('#991: option matching: the child\'s option is no record; an exact name is that option only; a word that is itself an option of the runner is never an abbreviation', () => {
-  for (const line of ['npx eslint --cache .', 'npx node -e 0 --cache /x', 'npm install --global typescript', 'npm install --globalconfig /x', 'npm install --global-style', 'npm ci --prefer-offline x', 'npm install --cache-min 5 y',
+  for (const line of ['npx eslint --cache .', 'npx node -e 0 --cache /x', 'npm install --global typescript', 'npm install --globalconfig /x', 'npm install --global-style', 'npm install --prefer-offline x', 'npm install --cache-min 5 y',
     'npm ls --logs-max 3', 'npm ls --loglevel silent', 'npx -c "echo --cache /x"', 'pnpm eslint --cache-dir /x', 'npm run lint -- --cache /x', 'npx ls', 'ls --cache /x']) assert.deepEqual(dirRecs(line), [], line);
   assert.deepEqual(dirRecs('npx --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], 'exactly one record: --cache is not also --cache-dir');
   assert.deepEqual(dirRecs('pnpm dlx --cache /x ls'), [rec('/x', 'pnpm', 'unknown')], 'pnpm has no npm-cache layout');
@@ -1679,6 +1679,21 @@ test('#1054: pnpm -C / --dir (separate, `=`, glued) of an install-family subcomm
     assert.ok(dirRecs(line).every((r) => r.wrapper === 'pnpm' && r.layout === 'prefix'), line);
   }
   for (const line of ['pnpm -C /x ls', 'pnpm -C /x exec ls', 'pnpm -C /x run build', 'pnpm install -- -C /x', 'yarn -C /x install']) assert.deepEqual(dirRecs(line), [], line);
+});
+
+// Failure caught (R2-B3 / R2-B4 / R2-B2 / R2-B1): pnpm's `-r` took `install` as its value (no record at all); a shell variable named `constructor` threw out of the line's assignment table; the session's own npm_config_cache
+// was never read; a plain `npm ci` had no node_modules record.
+test('#991 R2: pnpm no-value flags keep the subcommand; a variable named like an Object member does not throw; the session env is read below the line\'s own; plain `npm ci` records ./node_modules', () => {
+  for (const line of ['pnpm -C /x -r install', 'pnpm -C /x --recursive install', 'pnpm -w -C /x install', 'pnpm -C /x --workspace-root add y']) assert.deepEqual(dirRecs(line).map((r) => r.target), ['/x', '/x/node_modules'], line);
+  for (const line of ['export constructor=x; npm --version', 'export __proto__=x toString=y; npx ls', 'valueOf=1; npm view r']) assert.doesNotThrow(() => simpleCommands(line), line);
+  const sess = (line, env) => simpleCommands(line, { env }).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true).map((o) => ({ target: o.target, layout: o.layout })));
+  assert.deepEqual(sess('npm view react', { npm_config_cache: '/x' }), [{ target: '/x', layout: 'npm-cache' }]);
+  assert.deepEqual(sess('npm_config_cache=/y npm view react', { npm_config_cache: '/x' }), [{ target: '/y', layout: 'npm-cache' }], 'the line\'s own value replaces the session\'s');
+  assert.deepEqual(sess('export npm_config_cache=/y; npm view react', { npm_config_cache: '/x' }), [{ target: '/y', layout: 'npm-cache' }]);
+  assert.deepEqual(sess('npm view react', { HOME: '/x', PATH: '/bin' }), [], 'HOME of the session is npm\'s default place, no setting');
+  assert.deepEqual(dirRecs('npm view react'), [], 'no env given: nothing read');
+  assert.deepEqual(dirRecs('npm ci').map((r) => r.target), ['node_modules']);
+  assert.deepEqual(dirRecs('npm ci --prefix /x').map((r) => r.target), ['/x', '/x/node_modules']);
 });
 
 // Failure caught (edit 6): env keys the list did not hold (`pnpm_config_cache_dir`, `npm_config_virtual_store_dir`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`) and `HOME`, under which npm writes <HOME>/.npm/_logs.

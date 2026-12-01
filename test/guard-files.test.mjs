@@ -2890,6 +2890,37 @@ test('#991 R1-B1: `npm ci` (and its aliases) judges the prefix\'s own node_modul
   r991(['npm --prefix /tmp/p ls', 'npm --prefix /tmp/p view x', 'npm --prefix /tmp/p run build'], 'allow', nm);
 });
 
+// Failure caught (R2-B1): `npm ci` removes what is inside node_modules, so a node_modules linked to a folder ABOVE a protected one (the config folder) lost the protected files with the prefix check passing; a plain `npm ci`
+// (no --prefix) had no record for the current directory's node_modules at all.
+test('#991 R2-B1: `npm ci` refuses a node_modules (its prefix\'s, or the current directory\'s) that is or links to a folder above a protected one; an ordinary node_modules stays allowed', () => {
+  const up = { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? R_C : p) };
+  r991(['npm --prefix /tmp/p ci', 'npm ci --prefix /tmp/p', 'npm -C /tmp/p ci'], 'deny', up);
+  r991(['npm ci', 'npm ci --ignore-scripts'], 'deny', { ...up, cwd: '/tmp/p' });
+  r991(['npm ci', 'npm --prefix /tmp/p ci'], 'allow', { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? '/tmp/other' : p), cwd: '/tmp/p' });
+  r991(['npm --prefix /tmp/p ls'], 'allow', up);
+});
+
+// Failure caught (R2-B2): a runner setting the launching session holds (the hook's own environment) was not read, only the line's own assignments: `npm view react` filled the linked `_logs` of the session's npm_config_cache.
+test('#991 R2-B2: npm_config_cache in the session environment is judged like the line\'s own; the line\'s own value, no setting, and a safe value stay allowed', () => {
+  const lk = linkedChild('_logs');
+  r991(['npm view react', 'npx ls'], 'deny', { ...lk, env: { npm_config_cache: '/tmp/c' } });
+  r991(['npm_config_cache=/tmp/d npm view react', 'export npm_config_cache=/tmp/d; npm view react', 'env -u npm_config_cache npm view react'], 'allow', { ...lk, env: { npm_config_cache: '/tmp/c' } });
+  r991(['npm view react'], 'allow', lk);
+  r991(['npm view react'], 'allow', { env: { npm_config_cache: '/tmp/safe' } });
+});
+
+// Failure caught (R2-B3): `pnpm -C app -r install` took `install` as the value of `-r`, so a linked app/node_modules was not judged (the same line without `-r` is).
+test('#991 R2-B3: pnpm -r / --recursive / -w / --workspace-root keep the subcommand: a linked node_modules into a protected directory is refused with them, a safe one allowed', () => {
+  const nm = { existsSync: (p) => p === '/tmp/app/node_modules', realpath: (p) => (p === '/tmp/app/node_modules' ? R_H : p) };
+  r991(['pnpm -C /tmp/app -r install', 'pnpm -r --dir /tmp/app install', 'pnpm -C /tmp/app --recursive add x', 'pnpm -w -C /tmp/app install'], 'deny', nm);
+  r991(['pnpm -C /tmp/app -r install', 'pnpm -C /tmp/app --recursive install'], 'allow');
+});
+
+// Failure caught (R2-B4): a variable named like an Object member (`constructor`) threw out of the line's assignment table, so the guard denied a harmless runner command with an internal error.
+test('#991 R2-B4: a shell variable named constructor / toString / __proto__ does not make a runner command fail', () => {
+  r991(['export constructor=x; npm --version', 'export toString=x; npx ls', 'export __proto__=x; npm view r', 'constructor=x; npm view r'], 'allow');
+});
+
 // Failure caught (R1-B2): the options of `pnpm install` / `yarn add` after the subcommand (`--store-dir`, `--cache-folder`) were skipped, so a directory inside the config folder that is no protected name got none of the
 // directory-specific refusals the same option before the subcommand gets. Another subcommand's words (`pnpm eslint --cache-dir x`, `pnpm ls --store-dir x`) stay the tool's own.
 test('#991 R1-B2: a directory option after the pnpm / yarn install subcommand is read like one before it; another subcommand\'s words, and a safe directory, stay allowed', () => {
