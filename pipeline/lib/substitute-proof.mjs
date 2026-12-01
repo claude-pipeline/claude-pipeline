@@ -31,7 +31,8 @@ export const LINE_NUMBER_TOKENS = 2;
 export const MAX_READ_PAGES = 15;
 // #1019: the efforts each substitute agent's proof accepts: the Opus stand-in serves only low / medium risk, where Codex runs at medium, and its frontmatter pins medium; a run (or an
 // already recorded proof) at high is stronger and stays accepted ("medium or higher", as for a fix-verify arbiter pass: lib/fix-verify.mjs). Fable serves high risk: high.
-export const PROOF_EFFORT = { 'substitute-opus': effortsAtLeast('medium'), 'substitute-fable': ['high'] };
+// A function, not a constant: fix-verify.mjs imports triage.mjs, which imports this file, so effortsAtLeast is only usable once everything has loaded.
+export const proofEfforts = (agent) => (agent === 'substitute-opus' ? effortsAtLeast('medium') : ['high']);
 // The effort(s) a verified transcript actually ran at, as recorded in the proof (a mixed run reads "medium, high").
 export const effortRan = (proof) => (proof?.efforts && typeof proof.efforts === 'object' ? Object.keys(proof.efforts).join(', ') : '');
 // findSubagentTranscript refuses a non-finite age, so "any age" is a number of milliseconds longer than any file can be old.
@@ -164,7 +165,7 @@ export function proveSubstituteRun({ tag, projectsDir, maxAgeMs, agent, expected
   if (tagged.length !== 1) errors.push(`rerolled: ${tagged.length} transcripts carry the tag ${JSON.stringify(tag)}; a tag is one run`);
 
   // The arbiter's proof: pinned model per turn, effort, agent type, no per-call model, one prompt, a complete final answer.
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: PROOF_EFFORT[agent], expectMetaModel: null, expectAgentType: agent });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix: MODEL_PREFIX[agent] ?? '', expectEffort: proofEfforts(agent), expectMetaModel: null, expectAgentType: agent });
   errors.push(...proof.errors);
   // Trailing whitespace is not text; everything else must be equal, so nothing can be added in front of or after the fixed prompt.
   // The one blank-line run a builder may add (between promptHeader and the Read line) is whitespace too: accepted, so a pasted blank line does not cost a second review run.

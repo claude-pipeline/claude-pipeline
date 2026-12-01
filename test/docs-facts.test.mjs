@@ -129,7 +129,7 @@ test('agents: the two substitute reviewers share one body and differ in the mode
   for (const [name, model] of [['substitute-opus', 'opus'], ['substitute-fable', 'fable']]) {
     assert.match(front(`agents/${name}.md`), new RegExp(`^name: ${name}$`, 'm'));
     assert.match(front(`agents/${name}.md`), new RegExp(`^model: ${model}$`, 'm'));
-    assert.match(front(`agents/${name}.md`), new RegExp(`^effort: ${model === 'opus' ? 'medium' : 'high'}$`, 'm')); // #1019: the proof (PROOF_EFFORT) expects the same per agent
+    assert.match(front(`agents/${name}.md`), new RegExp(`^effort: ${model === 'opus' ? 'medium' : 'high'}$`, 'm')); // #1019: the proof (proofEfforts) expects the same per agent
     assert.match(front(`agents/${name}.md`), /^tools: Read, Grep, Glob$/m);
   }
   assert.equal(body('agents/substitute-opus.md'), body('agents/substitute-fable.md'));

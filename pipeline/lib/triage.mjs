@@ -7,7 +7,7 @@ import { MIN_FABLE, compareVersions, parseModelId } from './model-floor.mjs';
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
-import { PROOF_EFFORT } from './substitute-proof.mjs';
+import { proofEfforts } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
@@ -1224,7 +1224,7 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
     }
   }
   // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
-  const wantEfforts = PROOF_EFFORT[sub.agent];
+  const wantEfforts = proofEfforts(sub.agent);
   const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
   if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
   return out;
