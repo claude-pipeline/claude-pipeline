@@ -1044,7 +1044,7 @@ async function rulingRequest(rest, ctx) {
     const malfunctions = severityRefused ? items.filter((i) => i.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(i))) : [];
     const fixSeparately = severityRefused && malfunctions.length === 0 ? recommendationRefusal({ root, config, state, items, recommend: values.recommend, code: 'fix-separately' }) : null;
     const refused = !severityRefused ? refusedRaw : malfunctions.length > 0
-      ? `${refusedRaw}; ${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no bulk ruling is asked for them: ${RERUN}`
+      ? `${refusedRaw}; ${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no recommendation is made for them; the advice is the re-run (the neutral question, when it is asked, still lets the owner rule): ${RERUN}`
       : fixSeparately === null
         ? `${refusedRaw}; if Claude's own research rates it worth fixing but not in this PR, recommend follow-up with --why fix-separately`
         : `${refusedRaw}; fix-separately is refused too (${fixSeparately}): run ruling-request with no --recommend (the owner can still click Follow-up all)`;

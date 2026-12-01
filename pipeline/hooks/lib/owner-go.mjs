@@ -711,6 +711,8 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
   let text = '';
   let lastTextAt = -1;
   let progressNote = false;
+  let ownText = false; // the dialog's turn printed visible text at any point in the window, even if another turn's text later cleared `text` (never reset)
+  let noteAt = -1; // where the last qualifying progress note sits: with no own text, it is where the reply the owner saw begins (#988)
   for (let i = resultAt + 1; i <= useAt; i++) {
     const e = entries[i];
     if (origin[i] !== origin[useAt]) {
@@ -721,14 +723,14 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
     }
     if (e?.type !== 'assistant') continue;
     const t = i === useAt ? textOf(e, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : textOf(e);
-    if (showsText(t)) lastTextAt = i;
+    if (showsText(t)) { lastTextAt = i; ownText = true; }
     // R1-B1 / R2-F1: a real progress note is a NON-EMPTY `thinking` block, before the target call, on an entry Claude Code marks staysIfReplyIsCut. (`thinkingDisplay: "updates"` is also on ordinary hidden
     // reasoning, whose `thinking` is empty, so it proves nothing.) Hidden or redacted reasoning is not a note.
     const before = i === useAt ? blocksOf(e).slice(0, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : blocksOf(e);
-    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) progressNote = true;
+    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) { progressNote = true; noteAt = i; }
     text += t;
   }
-  for (let i = Math.max(lastTextAt, origin[useAt]) + 1; i < useAt; i++) {
+  for (let i = Math.max(lastTextAt, ownText ? -1 : noteAt, origin[useAt]) + 1; i < useAt; i++) {
     const e = entries[i];
     if (origin[i] === origin[useAt]) continue;
     if (e?.type === 'assistant' && showsText(textOf(e))) return { reason: 'another turn printed text between the reply and the dialog' };
