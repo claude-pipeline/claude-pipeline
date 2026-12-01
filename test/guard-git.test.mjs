@@ -2498,11 +2498,14 @@ test('#990: a guarded push behind `script --` is refused when git\'s own -c stan
 test('#990: a guarded push behind `script --` is refused, in each spelling that gives util-linux a command', () => {
   for (const l of [`script -- ${PUSH_G}`, `script -q -- ${PUSH_G}`, `script -q --log-out=/tmp/x.log -- ${PUSH_G}`, `script -q -O /tmp/x.log -- ${PUSH_G}`, `script -qa -- ${PUSH_G}`,
     // the two that were refused before (BSD reading) stay refused
-    `script -q /tmp/x.log -- ${PUSH_G}`, `script -q /dev/null ${PUSH_G}`]) {
+    `script -q /tmp/x.log -- ${PUSH_G}`, `script -q /dev/null ${PUSH_G}`,
+    // #1004: a -c after the typescript file is the child's (BSD), not script's -c; the util-linux -c forms stay refused
+    `script -q /dev/null git -c k=v ${PUSH_G.replace(/^git /, '')}`, `script /dev/null git -c k=v ${PUSH_G.replace(/^git /, '')}`,
+    `script -c '${PUSH_G}'`, `script -qc '${PUSH_G}' /dev/null`]) {
     assert.equal(evaluate(l).decision, 'deny', l);
   }
   // not over-refused: the same shapes with a harmless command, and a child's own `--` after its command
-  for (const l of ['script -- git status', 'script -q -- ls', 'script -q --log-out=/tmp/x.log -- git status', 'script -q /tmp/x.log ls', 'script -q /dev/null git status', 'script -q /dev/null git log -- README.md', 'script -c ls /tmp/x.log']) {
+  for (const l of ['script -- git status', 'script -q -- ls', 'script -q --log-out=/tmp/x.log -- git status', 'script -q /tmp/x.log ls', 'script -q /dev/null git status', 'script -q /dev/null git log -- README.md', 'script -c ls /tmp/x.log', 'script -q /dev/null git -c k=v status']) {
     const v = evaluate(l);
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }

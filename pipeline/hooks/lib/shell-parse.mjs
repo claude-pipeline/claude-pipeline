@@ -483,20 +483,26 @@ function unwrapTaskset(argv) {
 // script -c 'string' [file]  (util-linux)  /  script [-q] file cmd...  (BSD, macOS)
 // (#990) util-linux also reads `script [options] [file] -- command...`: the words after the `--` are the command, where the BSD reading above takes the first of them for the typescript file
 // (`script -- git push origin main` judged a command named `push`). Both readings are judged: the util-linux one is an `alts` child (see unwrapEnv), the only one when the BSD one has no command left.
+// (#1004) a -c / --command after the first operand (BSD's typescript file) is the child's (`script -q /dev/null git -c k=v push`): the BSD child is the command, util-linux's `sh -c TEXT` an `alts` child; before the file it is util-linux's alone.
 function unwrapScript(argv) {
   const dash = scriptUtilLinux(argv).dash; // (a -c / --command after script's own `--` is the child's: `script -- git -c k=v push`)
-  for (let i = 1; i < (dash >= 0 ? dash : argv.length); i++) {
+  const file = skipOpts(argv, 1, 't'); // BSD's typescript file
+  let at = -1, text;
+  for (let i = 1; i < (dash >= 0 ? dash : argv.length) && at < 0; i++) {
     const t = argv[i];
-    if (t === '--command') return argv[i + 1] === undefined ? null : shellCmd(argv[i + 1]);
-    if (t.startsWith('--command=')) return shellCmd(t.slice('--command='.length));
-    if (/^-[A-Za-z]*c$/.test(t)) return argv[i + 1] === undefined ? null : shellCmd(argv[i + 1]);
+    if (t === '--command' || /^-[A-Za-z]*c$/.test(t)) { at = i; text = argv[i + 1]; }
+    else if (t.startsWith('--command=')) { at = i; text = t.slice('--command='.length); }
   }
-  const out = rest(argv, skipOpts(argv, 1, 't') + 1); // + the typescript file
+  if (at >= 0 && at < file) return text === undefined ? null : shellCmd(text);
+  const out = rest(argv, file + 1); // + the typescript file
+  const alts = [];
+  if (at >= 0 && text !== undefined) alts.push(shellCmd(text).argv);
   const afterDashes = scriptCommandAfterDashes(argv);
-  if (afterDashes === null) return out;
-  if (out === null) return { argv: afterDashes, env: {} };
-  Object.defineProperty(out, 'alts', { value: [afterDashes], enumerable: false });
-  return out;
+  if (afterDashes !== null) alts.push(afterDashes);
+  if (!alts.length) return out;
+  const first = out ?? { argv: alts.shift(), env: {} };
+  if (alts.length) Object.defineProperty(first, 'alts', { value: alts, enumerable: false });
+  return first;
 }
 
 // screen [opts] cmd args  /  screen -X stuff 'string'
