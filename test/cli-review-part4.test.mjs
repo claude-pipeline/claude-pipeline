@@ -77,8 +77,8 @@ test('codex-review: PR work after the conflict merge is not a resolution-only ro
 // to catch up with main, so a PR at its cap could not take an "Update branch" at all.
 // Round 1's items settled as deferred (no judge or arbiter run): a state that has nothing pending, needing a human or accepted, the one a waiver may rest on.
 const deferRound1 = (w) => editState(w, (s) => { for (const i of s.rounds[0].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
-const typedMerge = (w, extra = '', also = {}) => {
-  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand') + extra;
+const typedMerge = (w, extra = '', also = {}, note = '') => {
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', `compute(x.y) + typedByHand${note}`) + extra;
   return mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': typed, ...also } });
 };
 test('codex-review: a conflict round with no own commit since the last reviewed head (typed resolution) is a reviewed catch-up round that does not count', (t) => {
@@ -134,6 +134,45 @@ test('codex-review: a merge that deletes unconflicted lines of the conflicted fi
   const r = w.codex(2, findingsOf(), { from: w.head, to: mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': kept } }) });
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(w.state().rounds[1].reviewBaseKind, 'conflict');
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R3-B2): conflictSpans paired any two marker-shaped lines, so a fixture of the file that quotes a literal opening and closing marker made every line between them "inside a conflict block": deleting 25 agreed-on lines was free and the merge took the waiver.
+const FIXTURE_FILLER = Array.from({ length: 25 }, (_, i) => `export const fx${i} = ${i};`);
+const withMarkerFixture = (text, filler = FIXTURE_FILLER) => { const l = text.split('\n'); l.splice(2, 0, '<<<<<<< fixture', ...filler, '>>>>>>> fixture'); return l.join('\n'); };
+test('codex-review: literal marker lines in shared content do not make the lines between them free: deleting them keeps the conflict round counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t, { baseFiles: { 'src/a.js': withMarkerFixture(aFile(false)) }, featFiles: { 'src/a.js': withMarkerFixture(aFile(true)) } });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const typed = withMarkerFixture(aFile(true), []).replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: mergeMainInto(w, { 'src/a.js': withMarkerFixture(aFile(false)).replace('v12 = 12', 'v12 = 1200') }, { resolve: { 'src/a.js': typed } }) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'conflict');
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R3-B3): the -U0 diff was read with an m-flag ^, which also matches after U+2028, so a typed line quoting a header-shaped text made a forged hunk of 5000 lines (and a longer count would stall admission): the round counted although the merge adds one line.
+test('codex-review: a typed line that quotes a hunk header after U+2028 does not forge a hunk: the catch-up round stays free', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, '', {}, ' //  @@ -1,5000 +1 @@') });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, true);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1);
+});
+
+// Failure caught (#716 R3-B1): the published-vs-local decision check ignored who ruled, so an ACCEPT this copy held from the cache (not new, nothing waits for a round) equalled the published judge ACCEPT (new: it needs a round to review its fix) and the round took the waiver.
+test('codex-review: a cached ACCEPT here that the PR holds as a judge ACCEPT keeps the catch-up round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  editState(w, (s) => { for (const i of s.rounds[0].items) i.implemented = true; });
+  const published = structuredClone(w.state());
+  editState(w, (s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').final.by = 'cache'; });
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(w.state().rounds[1].catchUp, undefined);
   assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
 });

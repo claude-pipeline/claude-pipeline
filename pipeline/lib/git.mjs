@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { planSpawn, run } from './proc.mjs';
 import { parseUnifiedDiff } from './diff.mjs';
-import { MAX_BLOCKS, SearchCap, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
+import { MAX_BLOCKS, SearchCap, blockSpans, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
 
 // Upper bound for a git call that talks to a remote (fetch, push, ls-remote): a hung one inside a lock cannot be reclaimed.
 export const NETWORK_TIMEOUT_MS = 120_000;
@@ -572,6 +572,7 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
   const tick = makeBudget(o?.resolutionSearchBudget);
   const labels = { ours: fromSha, theirs: forkSha };
   const records = [];
+  const spans = new Map(); // path -> the [first, last] marker-blob line spans of its parsed conflict blocks (#716: what a catch-up merge may remove for free)
   for (const c of merged.conflicts) {
     const types = c.types.filter((t) => t !== 'Auto-merging');
     if (types.length === 0) throw fail('evidence', `no message names the conflict at ${c.path}`);
@@ -597,7 +598,11 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
         if (![marker, t2, t3].some((t) => t.includes('\0') || t.includes('\uFFFD'))) {
           const parsed = parseConflictBlocks(splitLines(marker), splitLines(t2), splitLines(t3), tick, labels);
           if (parsed.reason === 'too-many-blocks') throw fail('evidence', `${c.path} has more than ${MAX_BLOCKS} conflict blocks`);
-          if (!parsed.reason) blocks = parsed.blocks;
+          if (!parsed.reason) {
+            blocks = parsed.blocks;
+            const found = blockSpans(parsed, splitLines(marker).length);
+            if (found !== null) spans.set(c.path, found);
+          }
         }
       }
     }
@@ -650,7 +655,7 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
     records.push({ path: c.path, types, messages, stages, head: entryOf(headEntry), headEquals, heads });
   }
   if (revParse(`${headFull}^{tree}`, o) === merged.tree) throw fail('evidence', 'records-only: head equals the marker tree, so there is no patch to review');
-  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records, ownCommits };
+  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records, ownCommits, spans };
 }
 
 // The base for a counted 'conflict' round (the free resolution proof refused): the marker tree of a trial merge of the last reviewed

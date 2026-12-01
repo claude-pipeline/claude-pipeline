@@ -23,7 +23,6 @@ import {
   GitError, NETWORK_TIMEOUT_MS, conflictReviewBase, diffFiles, effectiveReviewBase, git, headSha, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
-import { isMarkerLine, splitLines } from './resolution.mjs';
 import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
@@ -260,7 +259,7 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
         resolutionIneligible = found.ineligible;
         const proven = tryConflict ? tryConflict() : { unavailable: 'not tried' };
         if (proven.unavailable === undefined) {
-          conflict = { conflicted: proven.conflicted, conflictedCount: proven.conflictedCount, records: proven.records, ownCommits: proven.ownCommits };
+          conflict = { conflicted: proven.conflicted, conflictedCount: proven.conflictedCount, records: proven.records, ownCommits: proven.ownCommits, spans: proven.spans };
           review = { base: proven.base, kind: 'conflict' };
         }
       }
@@ -281,50 +280,32 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
 // work). A binary change counts as unbounded. A range git cannot measure is no catch-up.
 export const CATCH_UP_MAX_LINES = 20;
 
-// The 1-based [first, last] line spans of the conflict blocks (opening marker to closing marker) of a marker blob; null when a block is not closed (nothing is then free).
-function conflictSpans(marker) {
-  const lines = splitLines(marker);
-  const spans = [];
-  let open = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (!isMarkerLine(lines[i])) continue;
-    if (open < 0 && lines[i].startsWith('<')) open = i;
-    else if (open >= 0 && lines[i].startsWith('>')) {
-      spans.push([open + 1, i + 1]);
-      open = -1;
-    }
-  }
-  return open >= 0 ? null : spans;
-}
-
-// How many lines of file `file` the change from..to removes OUTSIDE the conflict blocks of the marker blob `from` (a tree): the removals of the hunks (-U0), minus the lines that fall inside a block.
-function removedOutsideBlocks(from, to, file, removed, o) {
-  let marker;
-  try {
-    marker = showFile(from, file, o);
-  } catch (err) {
-    if (err instanceof GitError) return removed;
-    throw err;
-  }
-  const spans = marker === null ? null : conflictSpans(marker);
-  if (spans === null || spans.length === 0) return removed;
+// How many lines of file `file` the change from..to removes OUTSIDE the conflict blocks: the removals of the hunks (-U0), minus the lines that fall inside a block. `spans` are the [first, last] marker-blob lines of the blocks
+// as the stage- and label-verified parse of the conflict admission found them (git.mjs#conflictReviewBase); with none (the parse failed or was not exact) nothing is free. The diff is read as LF-delimited records (git's own: a
+// content line always has a prefix, so only a real header starts with @@) and a hunk that removes more lines than the file lost is no hunk of this change: everything is then charged.
+function removedOutsideBlocks(from, to, file, removed, spans, o) {
+  if (spans === undefined || spans.length === 0) return removed;
   let outside = 0;
   const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
-  for (const m of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+/gm)) {
-    const start = Number(m[1]);
+  for (const rec of diff.split('\n')) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+/.exec(rec);
+    if (m === null) continue;
+    const first = Number(m[1]);
     const count = m[2] === undefined ? 1 : Number(m[2]);
-    for (let n = start; n < start + count; n++) if (!spans.some(([a, b]) => n >= a && n <= b)) outside += 1;
+    if (!(count <= removed)) return removed;
+    const inside = spans.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, first + count - 1) - Math.max(a, first) + 1), 0);
+    outside += count - inside;
   }
-  return outside;
+  return Math.min(outside, removed);
 }
-export function catchUpLines(from, to, conflicted, o) {
-  const inConflict = new Set(conflicted);
+// `spans`: path -> its conflict block spans (a conflicted file with none charges all its removals).
+export function catchUpLines(from, to, spans, o) {
   let lines = 0;
   for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
     const [added, removed, ...rest] = rec.split('\t');
     if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
     const file = rest.join('\t');
-    lines += Number(added) + (inConflict.has(file) ? removedOutsideBlocks(from, to, file, Number(removed), o) : Number(removed));
+    lines += Number(added) + removedOutsideBlocks(from, to, file, Number(removed), spans.get(file), o);
   }
   return lines;
 }
@@ -333,7 +314,7 @@ export function isCatchUp({ state, review, conflict, largeBinaries = [], head },
   const outcome = roundOutcome(state);
   if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.newAccepted.length > 0 || outcome.unimplemented.length > 0) return false;
   try {
-    return catchUpLines(review.base, head, conflict.conflicted, o) <= CATCH_UP_MAX_LINES;
+    return catchUpLines(review.base, head, conflict.spans ?? new Map(), o) <= CATCH_UP_MAX_LINES;
   } catch (err) {
     if (err instanceof GitError) return false;
     throw err;
