@@ -10,7 +10,7 @@ const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
 import { currentContentHash, refreshBaseRef, reviewBaseRef } from './review-context.mjs';
 import { readSummaryComment } from './summary-comment.mjs';
 import { asciiLine, roundOutcome } from './triage.mjs';
-import { classifyReview, requiredBase } from './review-round.mjs';
+import { classifyReview, isCatchUp, requiredBase } from './review-round.mjs';
 import { wholePrOwed } from './review-route.mjs';
 
 // The config committed at the default branch's fork point (the trusted one rateBranch also reads: risk.mjs#trustedBase, anchored on the remote's default branch, not the
@@ -128,7 +128,7 @@ export function gatherRoundStatus({ root, config, state, pr, gh, warnings }) {
 // round). It uses the same classification admitRound makes (review-round.mjs#classifyReview: the review base and kind, the resolution-only proof) without the cap, without
 // writing a review artifact and without touching a grant; git writes at most the trial merge's objects. A judge-to-Fable escalation and a PR that targets another branch than the
 // default are not modelled, so the free kinds (base-only, resolution) are worded as conditional (the real round is a counted one then: whole-PR for the escalation).
-// -> { nextRound: { prediction: true, previousClean, sinceReviewed: {merges, ownCommits} | {rewritten: true, commits}, kind, resolutionIneligible?, alternative?, contentRestored? }, lines: ['Prediction: ...'] }. Throws on a git failure:
+// -> { nextRound: { prediction: true, previousClean, sinceReviewed: {merges, ownCommits} | {rewritten: true, commits}, kind, catchUp?, resolutionIneligible?, alternative?, contentRestored? }, lines: ['Prediction: ...'] }. Throws on a git failure:
 // the caller turns that into a warning.
 export function predictNextRound({ root, config, state, head }) {
   const o = { cwd: root };
@@ -157,15 +157,18 @@ export function predictNextRound({ root, config, state, head }) {
   const owed = wholePrOwed(state); // a whole-PR round is owed: it runs whatever the content, and reverting commits does not clear it
   const forkPoint = mergeBase(baseRef, headFull, o);
   const base = requiredBase(state, forkPoint);
-  const { review, resolutionIneligible } = classifyReview({
+  const { review, conflict, resolutionIneligible } = classifyReview({
     state, wholePr: owed, base, forkPoint, trusted: true,
     tryResolution: () => resolutionReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
     tryConflict: () => conflictReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
   }, o);
   const baseOnly = review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
+  // #716: the same predicate admitRound applies (a large binary is a binary change in its numstat, so it needs no separate list here).
+  const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull }, o);
   const kind = baseOnly ? 'base-only' : review.kind;
   const nextRound = { prediction: true, previousClean, sinceReviewed: rewritten ? { rewritten: true, commits: chain.length } : { merges, ownCommits }, kind };
   if (resolutionIneligible !== undefined) nextRound.resolutionIneligible = asciiLine(resolutionIneligible, 160);
+  if (catchUp) nextRound.catchUp = true;
   // The free kinds are conditional: a judge-to-Fable escalation and a PR that does not target the default branch are not modelled above, and either makes the real round counted (whole-PR for the escalation, the range since the last reviewed head for another base branch).
   const unlessCounted = ' (unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round, whole-PR when the reviewer escalates)';
   // Nothing to revert once the range is already free (base-only), or, with no merge in it, once the content is back to what the last round reviewed (a revert was already made).
@@ -204,10 +207,11 @@ export function predictNextRound({ root, config, state, head }) {
     resolution: `resolution-only: a real review of the conflict resolution, not counted, no owner grant${unlessCounted}`,
     previous: 'a counted round on the commits since the last reviewed head',
     synthetic: 'a counted round on the changes since the last reviewed head (the new default branch merged into it)',
+    'catch-up': `catch-up: a real review of the merge of the default branch (no own commit since the last reviewed head), not counted, no owner grant${unlessCounted}`,
     conflict: "a counted round on the PR's own changes since the last reviewed head and its conflict resolutions (the default branch's commits left out)",
     'merge-base': 'a counted whole-PR round',
     'whole-pr': 'a counted whole-PR round',
-  }[kind] ?? `a ${kind} round`;
+  }[catchUp ? 'catch-up' : kind] ?? `a ${kind} round`;
   const lines = [
     `Prediction: the previous round was ${previousClean ? '' : 'not '}clean.`,
     rewritten

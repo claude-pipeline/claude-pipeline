@@ -1148,9 +1148,18 @@ async function roundRequest(rest, ctx) {
         ? `round ${k} is already granted for this head: run codex-review --round ${n}`
         : `round ${k} is already allowed (${admission === 'auto-extra' ? 'the automatic extra round' : 'within review.max_rounds'}): run codex-review --round ${n}`);
     }
-    const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
-    // Everything below is display only: a failure in it is a warning, never a refusal and never a missing line (Codex R2 P2-4).
+    // Display only: a failure here is a warning, never a refusal and never a missing line (Codex R2 P2-4). Predicted first (#716): a catch-up round is not counted and needs no owner grant, so no extra round is asked for it.
     const warnings = [];
+    // Its lines go in the summary the reply pastes, on every path below, the trip-wire's too.
+    let nextRound;
+    let prediction = [];
+    try {
+      ({ nextRound, lines: prediction } = predictNextRound({ root, config, state, head }));
+    } catch (err) {
+      warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
+    }
+    if (nextRound?.catchUp === true) return refuse(`round ${n} is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)
     try {
@@ -1164,14 +1173,6 @@ async function roundRequest(rest, ctx) {
       shown = roundAskFields({ root, config, state, pr, gh, head, grants: asGrants(strict.grants), grantGap: strict.grantGap, warnings, longReview });
     } catch (err) {
       warnings.push(`the ask could not be summarised (${asciiLine(err?.message, 160)}): the line above still stands`);
-    }
-    // What the next round would be (display only; a failure is a warning). Its lines go in the summary the reply pastes, on every path below, the trip-wire's too.
-    let nextRound;
-    let prediction = [];
-    try {
-      ({ nextRound, lines: prediction } = predictNextRound({ root, config, state, head }));
-    } catch (err) {
-      warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
     if (prediction.length > 0) shown = { ...shown, summary: [shown.summary, ...prediction].filter(Boolean).join('\n') };
     // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file.
