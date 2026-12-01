@@ -3,7 +3,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { analyzeCodexFailure, isCapacityFailure, parseModelNotFound, parseQuotaReset } from './codex.mjs';
+import { analyzeCodexFailure, isCapacityFailure, isRateLimitBurst, parseModelNotFound, parseQuotaReset } from './codex.mjs';
 import { findSessionLog, readSessionModel, readTaskCompleteError } from './codex-session.mjs';
 import { codexCommand, runAsync } from './proc.mjs';
 
@@ -16,6 +16,14 @@ const capacityRetryMs = (env) => {
   const raw = env?.PIPELINE_CODEX_CAPACITY_RETRY_MS;
   const n = raw === undefined || String(raw).trim() === '' ? NaN : Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : CODEX_CAPACITY_RETRY_MS;
+};
+// A short 429 burst is retried at most RATE_RETRIES times, waiting this long before the first retry and twice as long before the second; 0 is allowed (tests).
+export const CODEX_RATE_RETRY_MS = 60 * 1000;
+const RATE_RETRIES = 2;
+const rateRetryMs = (env) => {
+  const raw = env?.PIPELINE_CODEX_RATE_RETRY_MS;
+  const n = raw === undefined || String(raw).trim() === '' ? NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : CODEX_RATE_RETRY_MS;
 };
 // A file system may round mtimes down (1-2 s on some); the file was unlinked before the run, so this only has to
 // tell "written during this run" from "left over from long ago".
@@ -116,7 +124,9 @@ async function modelFacts({ message, threadId }, { env, now, args, requestedMode
 // written by this run, so it is removed first. A timeout, or a failure whose LAST turn.failed says the model is at capacity (isCapacityFailure; after
 // PIPELINE_CODEX_CAPACITY_RETRY_MS, default 30 s), is retried ONCE IN TOTAL with the same prompt bytes, the same outPath and the same remove-first guard
 // (`retried: {reason:'timeout'|'capacity'}` on the result; it is the same attempt, not a new Codex run). A second timeout is unavailable with
-// timedOut:true, never quota; a second capacity failure is classified exactly as before (error). A quota stop is never retried.
+// timedOut:true, never quota; a second capacity failure is classified exactly as before (error). A SPENT quota stop is never retried. A short rate-limit burst (isRateLimitBurst: a 429 /
+// "too many requests" last turn.failed, not the usage-limit wording) is retried up to 2 times, after PIPELINE_CODEX_RATE_RETRY_MS (default 60 s) and twice that, unless the run's session log
+// says usage_limit_exceeded (`retried: {reason:'rate-limit'}` unless a timeout/capacity retry already set it); if the burst outlasts them the result is the ordinary quota failure (#744).
 // -> {ok:true, startedAt, retried?} or {ok:false, reason: quota|model|auth|unavailable|error, code, timedOut, detail, retried?, quota?, modelStop?}.
 // `detail` is the turn.failed message when Codex gave one, else the stderr tail. `quota` (reason 'quota' only) is
 // {eligible, proof: 'session-log'|'stream', resetAt, resetText, message, threadId}.
@@ -131,6 +141,15 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     retried = { reason: 'capacity' };
     rmSync(outPath, { force: true });
     await sleep(capacityRetryMs(env));
+    ({ r, startedAt } = await attempt({ root, env, args, promptBytes, outPath }));
+  }
+  for (let i = 0; i < RATE_RETRIES && isRateLimitBurst({ code: r.code, signal: r.signal, stdout: r.stdout, timedOut: r.timedOut }); i += 1) {
+    const { threadId } = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut });
+    const logFile = threadId ? findSessionLog(threadId, { env, now: now ?? Date.now() }) : null;
+    if (logFile && readTaskCompleteError(logFile)?.codexErrorInfo === 'usage_limit_exceeded') break; // a spent quota, not a burst: waiting would not help
+    retried ??= { reason: 'rate-limit' };
+    rmSync(outPath, { force: true });
+    await sleep(rateRetryMs(env) * 2 ** i);
     ({ r, startedAt } = await attempt({ root, env, args, promptBytes, outPath }));
   }
   if (r.code !== 0 || r.timedOut) {
