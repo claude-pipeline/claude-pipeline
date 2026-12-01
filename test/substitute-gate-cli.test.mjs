@@ -37,7 +37,7 @@ function stateOf(hash, rounds, { risk = 'low' } = {}) {
 const subRound = (agent = 'substitute-opus', risk = 'low', over = {}) => ({ firstReviewer: 'substitute', substitute: sub(agent), risk, ...over });
 const FABLE = { fableRequired: true, fableReasons: ['test'], modelProof: { transcript: '/t/f.jsonl', models: { 'claude-fable-5-2': 2 }, effort: 'high' } };
 const proven = (over = {}) => ({ ...FABLE, arbiter: { proofOk: true, scope: 'whole-pr' }, ...over });
-const secondReview = () => ({ id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', secondReview: { by: 'substitute-opus', decision: 'REJECT', evidence: 'quota', models: ['claude-opus-4-8'], proof: { transcript: '/t/2nd.jsonl', models: { 'claude-opus-4-8': 3 }, effort: 'medium' } }, judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false } });
+const secondReview = () => ({ id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', secondReview: { by: 'substitute-opus', decision: 'REJECT', evidence: 'quota', models: ['claude-opus-4-8'], proof: { transcript: '/t/2nd.jsonl', models: { 'claude-opus-4-8': 3 }, effort: 'high' } }, judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false } });
 
 // ---- P review-complete ------------------------------------------------------------------------------------------------------------------
 
