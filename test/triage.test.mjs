@@ -1930,18 +1930,38 @@ const FABLE = { 'claude-fable-5-2': 3 };
 const OPUS_IDS = { 'claude-opus-5-5': 3 };
 const proven = (n, models, arbiter = {}, rest = {}) => ({ n, fableRequired: true, items: [], arbiter: { proofOk: true, ...arbiter }, modelProof: { models }, ...rest });
 const whole = (n) => proven(n, FABLE, { scope: 'whole-pr', reviewer: 'fable' });
-const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus' }, rest);
+const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous', ...rest });
 
 // Failure caught: an Opus pass completes a review that no Fable whole-PR pass ever read, or a proof that records no model / mixed families passes the gate.
 test('reviewerProofProblems: Opus without an earlier whole-PR Fable round, empty or mixed models and Opus evidence without fableRequired are refused', () => {
   const problems = (rounds) => eligibilityProblems({ rounds }).join(' | ');
   assert.match(problems([opusRound(1)]), /Opus review before any Fable whole-PR review/);
   assert.match(problems([proven(1, FABLE, { scope: 'round', reviewer: 'fable' }), opusRound(2)]), /no Fable whole-PR review round/);
-  assert.match(problems([whole(1), proven(2, {}, { scope: 'round' })]), /records no model/);
+  assert.match(problems([whole(1), proven(2, {}, { scope: 'round', reviewer: 'fable' })]), /records no model/);
   assert.match(problems([whole(1), proven(2, { ...FABLE, ...OPUS_IDS }, { scope: 'round', reviewer: 'opus' })]), /mixed or other families/);
   assert.match(problems([whole(1), opusRound(2, { fableRequired: false })]), /did not need the Fable pass/);
   assert.match(problems([whole(1), proven(2, OPUS_IDS, { scope: 'round' })]), /does not store reviewer opus/);
   assert.match(problems([whole(1), opusRound(2, { substitute: { agent: 'substitute-opus' } })]), /Opus substitute/);
+});
+
+// Failure caught: a restored Opus proof on a model older than the shipped minimum, or on a round that was not a plain previous-round slice, completes a review `arbiter apply` would have refused. A later whole-PR
+// Fable pass (state fable-refresh, as for a stale Fable proof) re-reviews the PR and clears it; a round with no later pass is refused with that remedy, so no open PR is stranded.
+test('reviewerProofProblems: an Opus proof below MIN_OPUS or on a non-previous review base is refused until a later whole-PR Fable pass replaces it', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'a current Opus on a previous-round slice stands');
+  const stale = proven(2, { 'claude-opus-5-0': 3 }, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous' });
+  assert.match(problems([whole(1), stale]), /round 2: .*claude-opus-5-0.*older than claude-opus-5-5.*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), stale, whole(3)] }), [], 'a later whole-PR Fable pass replaces it');
+  assert.match(problems([whole(1), opusRound(2, { reviewBaseKind: 'conflict' })]), /round 2: .*"conflict".*state fable-refresh --pr 7/);
+  assert.match(problems([whole(1), opusRound(2, { reviewBaseKind: undefined })]), /round 2: .*null/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2, { reviewBaseKind: 'conflict' }), whole(3)] }), []);
+  assert.match(problems([whole(1), proven(2, { 'claude-opus-six': 3 }, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous' })]), /round 2: .*claude-opus-six/);
+});
+
+// Failure caught: a proven Fable round stored before rounds recorded a model id (no `arbiter.reviewer`) is refused by every gate and no command clears it; only a round whose `needed` stored a reviewer must record a model.
+test('reviewerProofProblems: a legacy proven round with no model ids passes; one that stored a reviewer must record a model', () => {
+  assert.deepEqual(eligibilityProblems({ rounds: [whole(1), proven(2, {}, { scope: 'round' })] }), []);
+  assert.match(eligibilityProblems({ rounds: [whole(1), proven(2, {}, { scope: 'round', reviewer: 'fable' })] }).join(' | '), /records no model/);
 });
 
 // Failure caught: the validator refuses a valid history (Fable round 1, Opus round 2, a Fable refresh later) or a pre-upgrade Fable-only state.

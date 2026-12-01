@@ -3,7 +3,7 @@
 // this file does. Everything is pure: functions return new values and never mutate their inputs.
 import { createHash } from 'node:crypto';
 import { CATEGORIES } from './codex.mjs';
-import { MIN_FABLE, compareVersions, parseModelId } from './model-floor.mjs';
+import { MIN_FABLE, MIN_OPUS, checkOpusModels, compareVersions, parseModelId } from './model-floor.mjs';
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
@@ -301,6 +301,9 @@ export const secondReviewAgentFor = (state, round) => (isOpusRound(round) ? 'sub
 // Why a recorded Fable-lane review does not stand as to WHO reviewed it, re-judged from the state at every gate (reviewEligibilityProblems): [string], one per problem.
 // Every proven Fable review round holds model ids of ONE family (fable or opus); an Opus round stored reviewer 'opus' and scope 'round', has an EARLIER anchor round and no Opus
 // substitute first review; Opus evidence on a round that needed no Fable is a problem; an Opus round anywhere needs an anchor round in the PR. Legacy rounds carry Fable ids only and pass.
+// What `arbiter apply` required of an Opus proof is re-judged too (a restored state can hold what apply would refuse): every Opus id at or above MIN_OPUS and a plain previous-round slice (reviewBaseKind
+// 'previous'). A later whole-PR Fable pass at the current threshold re-reviews the PR and clears both, the way it clears a stale Fable proof (staleFableRounds): `state fable-refresh`.
+// A proven round with no model id is flagged only when its `needed` stored a reviewer (this version's); an older round passes as it always did.
 export function reviewerProofProblems(state) {
   const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
   const out = [];
@@ -310,7 +313,7 @@ export function reviewerProofProblems(state) {
     if (!isProvenFableRound(r)) continue;
     const fable = ids.filter((id) => FABLE_ID.test(id));
     const opus = ids.filter((id) => OPUS_ID.test(id));
-    if (ids.length === 0 || fable.length + opus.length !== ids.length || (fable.length > 0 && opus.length > 0)) {
+    if ((ids.length === 0 && typeof r.arbiter?.reviewer === 'string') || (ids.length > 0 && (fable.length + opus.length !== ids.length || (fable.length > 0 && opus.length > 0)))) {
       out.push(`round ${r.n}: the proven Fable review records ${ids.length === 0 ? 'no model' : `models of mixed or other families (${ids.join(', ')})`}`);
     }
     if (opus.length === 0) continue;
@@ -318,6 +321,11 @@ export function reviewerProofProblems(state) {
     if (r.arbiter?.scope !== 'round') out.push(`round ${r.n}: an Opus proof of a pass that is not round-scoped`);
     if (!rounds.some((a) => a.n < r.n && isAnchorRound(a))) out.push(`round ${r.n}: an Opus review before any Fable whole-PR review`);
     if (reviewedByOpusSubstitute(r)) out.push(`round ${r.n}: an Opus review of a round whose first review was an Opus substitute`);
+    if (rounds.some((later) => later.n > r.n && supersedes(later, DEFAULT_GATE))) continue;
+    const seen = checkOpusModels(opus);
+    const fix = `run \`pipeline state fable-refresh${state?.pr === undefined ? '' : ` --pr ${state.pr}`}\` (one extra Fable pass that re-reviews the whole PR; it is not counted against review.max_rounds)`;
+    if (seen.older.length > 0 || seen.unparseable.length > 0) out.push(`round ${r.n}: the Opus proof (${[...seen.older, ...seen.unparseable].join(', ')}) is older than ${MIN_OPUS} or unreadable: ${fix}`);
+    if (r.reviewBaseKind !== 'previous') out.push(`round ${r.n}: an Opus proof of a round whose review base kind is ${JSON.stringify(r.reviewBaseKind ?? null)}, not a plain previous-round slice: ${fix}`);
   }
   if (rounds.some(isOpusRound) && !rounds.some(isAnchorRound)) out.push('an Opus review round, but no Fable whole-PR review round in this PR');
   return out;
