@@ -496,6 +496,7 @@ test('round-request nextRound: a catch-up prediction for a PR that targets anoth
   assertExit(r, 0, r.stderr + r.stdout);
   assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
   assert.match(r.json.summary, /catch-up: .*unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round/);
+  assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
 });
 
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,

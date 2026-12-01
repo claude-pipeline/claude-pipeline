@@ -202,12 +202,14 @@ export function predictNextRound({ root, config, state, head }) {
   }
   const nothingNew = contentRestored && !owed; // contentRestored alone still hides the alternative (a revert was made); the owed whole-PR round keeps the counted prediction
   if (nothingNew) nextRound.contentRestored = true;
+  // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#catchUpIsCertain is false).
+  const catchUpUnless = `${unlessCounted.slice(0, -1)}; the ask also stays when this copy's decisions are not the published ones or GitHub or git could not be read)`;
   const words = {
     'base-only': `base-only: only the default branch was merged in, free, no Codex, not counted${unlessCounted}`,
     resolution: `resolution-only: a real review of the conflict resolution, not counted, no owner grant${unlessCounted}`,
     previous: 'a counted round on the commits since the last reviewed head',
     synthetic: 'a counted round on the changes since the last reviewed head (the new default branch merged into it)',
-    'catch-up': `catch-up: a real review of the merge of the default branch (no own commit since the last reviewed head), not counted, no owner grant${unlessCounted}`,
+    'catch-up': `catch-up: a real review of the merge of the default branch (no own commit since the last reviewed head), not counted, no owner grant${catchUpUnless}`,
     conflict: "a counted round on the PR's own changes since the last reviewed head and its conflict resolutions (the default branch's commits left out)",
     'merge-base': 'a counted whole-PR round',
     'whole-pr': 'a counted whole-PR round',
