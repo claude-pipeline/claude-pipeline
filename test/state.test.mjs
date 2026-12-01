@@ -21,6 +21,7 @@ import {
   STATE_VERSION_CAP_LOW,
   STATE_VERSION_CONFLICT,
   STATE_VERSION_CAP_LOWERED,
+  STATE_VERSION_OPUS_REVIEWER,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
   STATE_VERSION_OWNER_DEFERRAL,
@@ -527,7 +528,7 @@ test('state version 4 is what is SAVED and PUBLISHED: saveState and encodeForCom
     assert.equal(loadState(dir).version, 4);
     assert.equal(decodeFromComment(encodeForComment(stale)).version, 4);
     saveState(dir, { ...s, version: SUPPORTED_STATE_VERSION + 1 });
-    assert.throws(() => loadState(dir), /version 13.*supports.*12/);
+    assert.throws(() => loadState(dir), new RegExp(`version ${SUPPORTED_STATE_VERSION + 1}.*supports.*${SUPPORTED_STATE_VERSION}`));
     assert.equal(decodeFromComment(encodeForComment({ ...s, version: SUPPORTED_STATE_VERSION + 1 })), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -585,7 +586,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_CAP_LOWERED);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_OPUS_REVIEWER);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
