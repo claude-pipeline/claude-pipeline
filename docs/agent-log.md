@@ -403,3 +403,4 @@ full record.
 - 2026-11-28 · #999 · Guard: a wrapper's own output file (script log, time -o, screen log, flock lock, nohup.out) is judged like a > redirect; util-linux script -- is read (#902 #990) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 1013 runs (415 high)
 - 2026-11-28 · #1008 · Test helper writes its state in one step (Windows flake); a run record's repo/branch must be text (#998 #1002) · risk high · rounds 4 · arbiter 4 (fix-verify 2) · substitute 1 · awaiting-owner-merge · Codex 7d: 1021 runs (417 high)
 - 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk unknown · rounds 0 · arbiter 0 · awaiting-review · Codex 7d: 669 runs (276 high)
+- 2026-12-01 · #1020 · A short Codex busy spell (429) is retried twice instead of stopping the review (#744) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 603 runs (251 high)
