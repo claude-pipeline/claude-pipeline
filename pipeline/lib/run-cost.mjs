@@ -144,6 +144,7 @@ export function deductBookedTranscript(cost, entry, booking) {
 
 export function addSessions(cost, ids) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
+  if (!Array.isArray(next.sessions)) next.sessions = [];
   for (const id of ids ?? []) {
     if (!SESSION_RE.test(String(id))) throw new Error(`session id ${JSON.stringify(String(id).slice(0, 20))}… is not a plain id`);
     if (!next.sessions.includes(String(id))) next.sessions.push(String(id));
@@ -193,6 +194,16 @@ export function costShapeProblem(cost) {
   for (const map of [cost.byPhase, cost.byRole, cost.byRound]) if (isPlainObject(map) && Object.values(map).some((e) => isPlainObject(e) && badTotals(e))) return 'bad cost amount';
   if (isPlainObject(cost.guardBySession) && Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
   if (isPlainObject(cost.priceTables) && Object.values(cost.priceTables).some(bad)) return 'bad cost amount';
+  // The unprinted fields the writers read back (#1027): addSessions / readGuardLog iterate `sessions`, mergeByPrice / deductBookedTranscript Number() every bucket and ledger amount; an object there throws on every booking.
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((id) => typeof id === 'string'))) return 'bad cost sessions';
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => isPlainObject(b) && BUCKET_FIELDS.some((k) => bad(b[k]) || (typeof b[k] === 'number' && !Number.isFinite(b[k]))));
+  if (badBuckets(cost.byPrice)) return 'bad cost amount';
+  if (cost.transcripts !== undefined) {
+    if (!isPlainObject(cost.transcripts)) return 'bad cost';
+    for (const e of Object.values(cost.transcripts)) {
+      if (isPlainObject(e) && (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => bad(e[k])) || badBuckets(e.byPrice))) return 'bad cost amount';
+    }
+  }
   return null;
 }
 

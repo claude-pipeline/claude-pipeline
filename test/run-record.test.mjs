@@ -127,6 +127,14 @@ test('shape validation: a printed field that is not text/number makes the record
     { cost: cost({ byPhase: { build: { usd: evil, input: 1, output: 1 } } }) }, { cost: cost({ byRole: { judge: { usd: 1, input: [evil], output: 1 } } }) },
     { cost: cost({ byRound: { 1: { usd: [evil], input: 1, output: 1 } } }) }, { cost: cost({ guardBlocks: 1, guardBySession: { s1: evil } }) },
     { cost: cost({ priceTables: { '2026-10-01': evil } }) }, { cost: cost({ priceTables: { '2026-10-01': [evil] } }) },
+    // #1027: the unprinted cost fields the writers read back (addSessions / readGuardLog / mergeByPrice / deductBookedTranscript threw on every booking)
+    { cost: cost({ sessions: 5 }) }, { cost: cost({ sessions: {} }) }, { cost: cost({ sessions: [evil] }) }, { cost: cost({ sessions: null }) },
+    { cost: cost({ byPrice: { 'm|std|std': { input: evil } } }) }, { cost: cost({ byPrice: { 'm|std|std': { messages: [evil] } } }) },
+    { cost: cost({ transcripts: 5 }) }, { cost: cost({ transcripts: { 'a.jsonl': { input: evil, usd: 1 } } }) },
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 1, byPrice: { 'm|std|std': { output: [evil] } } } } }) },
+    // #1024: one oversized text field made the comment body too big for GitHub, so no write was ever accepted again
+    { round: 'x'.repeat(100000) }, { request: 'x'.repeat(100000) }, { inFlight: inFlight({ host: 'x'.repeat(100000) }) }, { history: [{ step: 'build', host: 'x'.repeat(100000) }] },
+    { history: Array.from({ length: 21 }, () => ({ step: 'build' })) }, { tasks: Array.from({ length: 51 }, (_, i) => ({ id: `T${i}` })) },
   ]) {
     const rec = { ...emptyRecord(ID), ...bad };
     assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(rec)}`).status, 'invalid', JSON.stringify(bad));
@@ -136,6 +144,13 @@ test('shape validation: a printed field that is not text/number makes the record
   for (const good of [
     { round: '2' }, { round: 3 }, { round: null }, { head: null }, { head: 'abc1234' }, { inFlight: inFlight({ maxMinutes: null }) }, { inFlight: inFlight() },
     { heartbeat: { host: '', at: '2026-10-12T08:30:00.000Z' } }, { heartbeat: null }, { next: 'go', detail: 'd' }, { cost: booked }, { cost: cost() },
+    // every text field at the size the writers clip it to (LIMITS), lists at their caps
+    {
+      request: 'x'.repeat(LIMITS.request), next: 'x'.repeat(LIMITS.text), detail: 'x'.repeat(LIMITS.text),
+      tasks: Array.from({ length: LIMITS.tasks }, (_, i) => ({ id: `T${i}`, title: 'x'.repeat(LIMITS.title), spec: 'x'.repeat(LIMITS.spec), done: false })),
+      history: Array.from({ length: LIMITS.history }, () => ({ step: 'build', head: 'abc1234', host: 'h', at: '2026-10-12T08:30:00.000Z' })),
+      cost: cost({ sessions: ['s1', 's2'], byPrice: { 'm|std|std': { input: 1, messages: 2 } }, transcripts: { 'a.jsonl': { input: 1, usd: 0.5, byPrice: { 'm|std|std': { output: 3 } } } } }),
+    },
   ]) {
     const decoded = decodeRecord(`${MARKERS.summary}\n${rawMarker({ ...emptyRecord(ID), ...good })}`);
     assert.equal(decoded.status, 'ok', JSON.stringify(good));
