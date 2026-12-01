@@ -468,6 +468,20 @@ test('#983: a progress note followed by another turn\'s text before the dialog i
   assert.match(c.reason, /another turn printed text between the reply and the dialog/);
 });
 
+test('#988: another turn\'s status text printed BEFORE the progress note does not refuse the click; the same text AFTER the note still does', async (t) => {
+  // Failure caught (#988): a note-only reply leaves no own text, so the intervening-turn scan started at the turn's prompt and an earlier status update from another turn refused a click the owner saw correctly (a typed go was needed).
+  const other = [{ prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }];
+  const before = await world(t, { flush: true, reply: [...other, progress] });
+  assert.ok((await before.hook()).recorded);
+  assert.equal(before.claim().status, 'claimed');
+  assert.equal(before.apply().decision, 'deny', 'the go is spent by the claim');
+  const after = await world(t, { flush: true, reply: [progress, ...other] });
+  assert.ok((await after.hook()).recorded);
+  const c = after.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
+});
+
 test('R1-B7: a PENDING click (the label is not known yet) on a dialog with no reply text tells the agent to recover only if the owner chose to apply, and to stop otherwise', async (t) => {
   // Failure caught: the pending click line told the agent unconditionally to show the dialog again, so after the owner's "Not yet" the agent asked for the same approval at once.
   const w = await world(t, { reply: [] });

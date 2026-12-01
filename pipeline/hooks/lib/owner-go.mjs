@@ -711,6 +711,7 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
   let text = '';
   let lastTextAt = -1;
   let progressNote = false;
+  let noteAt = -1; // where the last qualifying progress note sits: with no own text, it is where the reply the owner saw begins (#988)
   for (let i = resultAt + 1; i <= useAt; i++) {
     const e = entries[i];
     if (origin[i] !== origin[useAt]) {
@@ -725,10 +726,10 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
     // R1-B1 / R2-F1: a real progress note is a NON-EMPTY `thinking` block, before the target call, on an entry Claude Code marks staysIfReplyIsCut. (`thinkingDisplay: "updates"` is also on ordinary hidden
     // reasoning, whose `thinking` is empty, so it proves nothing.) Hidden or redacted reasoning is not a note.
     const before = i === useAt ? blocksOf(e).slice(0, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : blocksOf(e);
-    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) progressNote = true;
+    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) { progressNote = true; noteAt = i; }
     text += t;
   }
-  for (let i = Math.max(lastTextAt, origin[useAt]) + 1; i < useAt; i++) {
+  for (let i = Math.max(lastTextAt, lastTextAt < 0 ? noteAt : -1, origin[useAt]) + 1; i < useAt; i++) {
     const e = entries[i];
     if (origin[i] === origin[useAt]) continue;
     if (e?.type === 'assistant' && showsText(textOf(e))) return { reason: 'another turn printed text between the reply and the dialog' };
