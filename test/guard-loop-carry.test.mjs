@@ -805,6 +805,20 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
     ['coproc { loop with an exit group; }', `coproc { for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; }; ${H}`],
   ]) denied(what, line, BRANCH, R);
   denies('in a script, ( loop with an exit group ); push', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `( for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done )`) }, BRANCH);
+  // (round 3, F1: a loop that is the LAST stage of a pipeline runs in a child too: its exit ends only that child, the handler's switch of main is the repository's)
+  denied('loop as the last pipeline stage, push after done', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH, R);
+  denies('in a script, loop as the last pipeline stage, push after done', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; ${H}`) }, BRANCH);
+  // (round 3, B1 / F2: a handler that is not inert and ends in a plain exit opens no failure group unless that exit ends everything the walk judges (level 0, not under a child): the merge-base reading,
+  // what its commands did stays as walked, no branch of another repository is forgotten. Allowed on origin/main too)
+  for (const [what, line, files] of [
+    ['( loop with a pwd exit group ); push in another worktree', `( for d in a; do cd ${R}/sub || { pwd; exit 1; }; echo ok; done ); ${GF}`, other],
+    ['the subshell inside the body, a pwd exit group', `for d in a; do ( cd ${R}/sub || { pwd; exit 1; }; echo ok ); done; ${GF}`, other],
+    ['in a script, a pwd exit group mid-body, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; exit 1; }; echo hi; done`) }],
+    ['in a script, a pwd exit group last in the body, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; exit 1; }; done`) }],
+    ['on the line, a pwd exit group last in the body, push in another worktree after done', `for d in a b; do cd ${R} || { pwd; exit 1; }; done; ${GF}`, other],
+    ['on the line, an ls exit group last in the body', `for d in a b; do cd ${R} || { ls; exit 1; }; done; ${GF}`, other],
+    ['on the line, a log write exit group last in the body', `for d in a b; do cd ${R} || { echo msg >> build.log; exit 1; }; done; ${GF}`, other],
+  ]) allows(what, line, files);
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);

@@ -3421,7 +3421,8 @@ function evalString(str, startDir, ctx, level, child = false) {
     const after = k >= 0 && evAt ? exitFollows(shapeTop.top, evAt, k, inLoop ? ci.loops : undefined, inLoop ? cmds.loopUps?.get(ci.loops?.at(-1)) : undefined) : -1;
     return after >= 1 ? cmds.indexOf(shapeTop.top[after - 1]) : -1; // (the exit is the construct's last command; a substitution of the command after it is listed after the exit)
   };
-  const exitsAsGroup = (i) => exitOfGroup(i) >= 0;
+  // (#699 R2-F1 / R3-F1: an exit under a ( ) subshell, a coproc, a process text or a pipeline stage (a `|` before the level: no lastpipe) ends only that child, the shell goes on)
+  const exitUnderChild = (g) => (g.up ?? []).some((u) => u.kind === 'sub' || u.co === true || u.proc || u.sep === '|');
   // Truncated means part of the line was never looked at, so nothing on it can be called harmless (`g''it push` after
   // 500 `true;` must not slip through on a word match).
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
@@ -3590,7 +3591,8 @@ function evalString(str, startDir, ctx, level, child = false) {
   const restoreAfterGroup = () => {
     dir = failGroup.snap.dir;
     // (#478 R2-F1: when the cd / checkout was itself uncertain, the snapshot is an optimistic state: forgotten, not put back; R2-B1: an entry first made in the group is not in the snapshot: unknown)
-    if (failGroup.doubt && !inertGroup()) forgetState();
+    // (#699 R3-F2: a directory-led group of a loop text is open only when its handler is inert or its plain exit ends everything the walk judges (see the opening): past the body's end the names stay the snapshot's, only the directory is unknown)
+    if (failGroup.doubt && !inertGroup() && !(failGroup.loopExit && failGroup.byDir)) forgetState();
     else {
       if (failGroup.doubt) dir = null;
       const was = new Map(failGroup.snap.names);
@@ -3693,8 +3695,8 @@ function evalString(str, startDir, ctx, level, child = false) {
       // (#554: in a nested text the group's exit ends only that text, so the group may have run when the caller goes on: unless the group is inert (the end-of-text test below) the branches stay unknown)
       // (#699 R1: at the top level only an `exit` ends the shell for good; a group that ends in continue / break goes on, so what its commands did lives on unless each of them is inert)
       const groupExit = cmds[failGroup.to];
-      // (#699 R2-F1: an exit under a ( ) subshell, a coproc or a process text ends only that child: the shell goes on, so neither the shortcut nor the deferred forget below holds for it)
-      const underChild = (groupExit.up ?? []).some((u) => u.kind === 'sub' || u.co === true || u.proc);
+      // (#699 R2-F1: under a child the shell goes on, so neither the shortcut nor the deferred forget below holds, see exitUnderChild)
+      const underChild = exitUnderChild(groupExit);
       const inert = (level === 0 && groupExit.argv[0] === 'exit' && !underChild) || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
       // (#699: a change made directly in a loop body is proven by the group's leaving command for the rest of that body: while this command is still in the body (the levels of its tracker) the snapshot is the state. A command past the body's end
       // (the group was the body's last command, a `break` / `continue` before it may have skipped the cd) keeps the doubt: the tracker was given back just above, and the loop's next pass restarts with no group, see the pass start)
@@ -3891,8 +3893,10 @@ function evalString(str, startDir, ctx, level, child = false) {
       const redirOnly = how === 'redir' && c.sep !== '&&';
       // (#699 R2-B1: a group that ends in continue / break and is not inert opens no failure group: its commands stay as walked, the merge-base reading. Restoring the snapshot over them and then forgetting every branch
       // refused an unrelated push after `cd d || { pwd; continue; }`; what such a group switches is still forgotten by the walk itself, at its first command)
+      // (#699 R3-B1 / F2 / F1: one gate for a loop text (no shape): a handler that is not inert opens a group only when its exit ends everything the walk still judges: level 0, a plain `exit`, not under a child (a subshell, a coproc, a pipeline stage); every other one keeps the merge-base reading, its commands stay as walked)
       const groupTo = changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) ? exitOfGroup(i) : -1;
-      if (groupTo >= 0 && !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)))) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null };
+      const loopExit = groupTo >= 0 && !cmds.shape && cmds[groupTo].argv[0] === 'exit' && level === 0 && !exitUnderChild(cmds[groupTo]);
+      if (groupTo >= 0 && (cmds.shape ? !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx))) : loopExit || cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)))) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null, loopExit };
       if (how) {
         trackers.push(x);
         const top = levels?.[levels.length - 1];
