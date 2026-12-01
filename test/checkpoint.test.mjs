@@ -294,13 +294,37 @@ test('checkpoint: a retried attempt looks at the live PR head even when the reco
         { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' },
         { stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } },
       ] },
-      liveHeads([s.head, OTHER]), // the command's own head check, then the look made by the retried attempt
+      liveHeads([s.head, s.head, OTHER]), // the command's own head check, the first attempt's look (unmoved), then the retried attempt's look
     ],
   }));
   const r = checkpoint(s, ['--step', 'verify']);
   assertExit(r, 2);
   assert.match(r.json.message, new RegExp(`PR head moved to ${OTHER}`));
   assert.equal(recordWrites(s.fake).length, 1, 'only the rate-limited PATCH was sent');
+});
+
+// Failure caught (R4-B1): the live-head look was skipped on the first call of the record builder, but the retried unit starts at the comment READ: a rate limit on that read made the
+// post-wait attempt look like the first one, so a head pushed during the wait (record unchanged, still naming this command's head) was written over and reported as success.
+test('checkpoint: a rate-limited comment read is retried with a live-head look, and a head pushed during the wait is refused', () => {
+  const s = scenario();
+  const OTHER = 'b'.repeat(40);
+  const same = existingSummary({ record: baseRecord({ step: 'review', head: s.head }) });
+  s.fake.setScript(ghEntries({
+    prHead: s.head,
+    extra: [
+      { match: 'repos/acme/widgets/issues/12/comments --paginate', sequence: [
+        { stdoutJson: [same] }, // the command's own read
+        { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' }, // the writer's read, before any build
+        { stdoutJson: [same] },
+      ] },
+      PATCH_77,
+      liveHeads([s.head, OTHER]), // the command's own head check, then the look made by the first build after the wait
+    ],
+  }));
+  const r = checkpoint(s, ['--step', 'verify']);
+  assertExit(r, 2);
+  assert.match(r.json.message, new RegExp(`PR head moved to ${OTHER}`));
+  assert.deepEqual(recordWrites(s.fake), [], 'nothing was written');
 });
 
 // Failure caught (R2-B2): another session pushed B and checkpointed B between this command's head check (A) and its first read of the comment, so BOTH reads show B and

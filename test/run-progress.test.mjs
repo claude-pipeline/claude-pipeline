@@ -433,8 +433,14 @@ test('writeRunRecord: a stored record whose bare body fits but whose empty check
   const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
   const tooBig = (record) => { try { rendered(record); return false; } catch (err) { if (err.code === 'record-unwritable') return true; throw err; } };
   const grown = (record) => applyCheckpoint(record, {}, { host: 'pc-1', now: NOW });
-  let n = 0;
-  while (!tooBig(grown(withLast(n)))) n += 1; // the first length at which the empty checkpoint tips the record over
+  assert.ok(tooBig(grown(withLast(big.length))), 'the longest fixture string tips the record over with the empty checkpoint (the fixture is too small to cross the limit)');
+  let [lo, hi] = [0, big.length]; // bisection (the size only grows with n): the first length at which the empty checkpoint tips the record over
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (tooBig(grown(withLast(mid)))) hi = mid;
+    else lo = mid + 1;
+  }
+  const n = lo;
   const stored = withLast(n);
   assert.ok(!tooBig(stored), 'the stored record fits bare');
   assert.ok(tooBig(grown(stored)), 'but not with the heartbeat and history entry');
@@ -550,6 +556,29 @@ test('writeRunRecord: after the run-resumed event is posted, a rate-limited summ
   assert.ok(posted.record.resumed, 'the record returned is marked resumed');
   assert.deepEqual(readSummaryComment(gh, PR).record.resumed, eventsOf(gh)[0].data);
   assert.equal(eventsOf(gh).length, 1, 'the event was not posted a second time');
+});
+
+// Failure caught (R4-B2): the mark the fresh read carried was saved only after the builder returned, so a builder that threw on a rate-limited attempt (its own live-head look)
+// lost it, and a stale writer's ordinary record on the retry was written unmarked.
+test('writeRunRecord: a resumed mark seen on a fresh read survives a builder that throws a rate limit, silently', () => {
+  const gh = memoryGh();
+  seed(gh, resumedRecord()); // another session marked the run (a legacy mark: no event yet)
+  gh.retrying = makeRetrier({ exec: () => ({ code: 0, stdout: '', stderr: '' }), env: {}, retry: { sleep: () => {}, log: () => {} } });
+  let calls = 0;
+  const build = (fresh) => {
+    calls += 1;
+    if (calls === 1) {
+      seed(gh, plain()); // the stale writer restores an ordinary record during the wait
+      throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api', 'x'] });
+    }
+    return buildOn(fresh);
+  };
+  const posted = writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(calls, 2);
+  assert.deepEqual(posted.record.resumed, RESUMED, 'the record written is still marked resumed');
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, RESUMED);
+  assert.equal(eventsOf(gh).length, 1, 'the event is posted once, on the attempt whose fresh read lacked the mark');
+  assert.deepEqual(posted.warnings, [], 'a carried stamp is not an unreadable record');
 });
 
 // Failure caught (R3-B2 / R3-F1): attempt 1 got its resumed mark from the fresh read itself (another session marked the run after the caller's first look), so no event was

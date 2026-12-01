@@ -69,6 +69,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
 function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, posted }) {
   const fresh = readSummaryComment(gh, pr);
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
+  if (fresh.status === 'ok' && fresh.record.resumed) posted.pending = fresh.record.resumed; // saved BEFORE the builder runs: a builder that throws (a rate-limited look of its own) must not lose a mark this read saw
   let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
   if (!out.resumed) {
