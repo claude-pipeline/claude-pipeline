@@ -414,3 +414,4 @@ full record.
 - 2026-12-01 · #1058 · Pin the implementer to high effort · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 690 runs (286 high)
 - 2026-12-01 · #1042 · Guard: a package runner's cache/prefix folders are writes, and its shell-text modes are read (#991 #920) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 695 runs (288 high)
 - 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 5 · arbiter 5 (fix-verify 2) · blocked · Codex 7d: 702 runs (291 high)
+- 2026-12-01 · #1036 · Cost bookings: append-only, bound to the PR, on a frozen legacy base (#958 #1003 #1013) · risk high · rounds 6 · arbiter 6 (fix-verify 1) · awaiting-owner-merge · Codex 7d: 719 runs (299 high)
