@@ -1978,12 +1978,14 @@ test('R2-B3: a restored Opus proof whose range or round kind apply would refuse 
 // Failure caught: a restored two-round state whose Fable anchor toHead and Opus round fromHead / reviewBase / range.from are all null compares equal, so the gate accepts a range `arbiter apply` cannot even list (R3-B1).
 test('R3-B1: an Opus proof whose range starts are null or missing on both rounds is a range problem, not a match', () => {
   const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
-  const nulls = opusRound(2, { fromHead: null, reviewBase: null });
-  nulls.arbiter = { ...nulls.arbiter, range: { from: null, to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: null }, nulls]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
-  const missing = opusRound(2, { fromHead: undefined, reviewBase: undefined });
-  missing.arbiter = { ...missing.arbiter, range: { to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: undefined }, missing]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
+  // The anchor stays genuine (range ends at its own head); the previous round's head is the one that is null / missing.
+  const mid = (toHead) => proven(2, FABLE, { scope: 'round', reviewer: 'fable', range: { from: H(1), to: toHead } }, { toHead, fromHead: H(1), reviewBase: H(1), reviewBaseKind: 'previous' });
+  const nulls = opusRound(3, { fromHead: null, reviewBase: null });
+  nulls.arbiter = { ...nulls.arbiter, range: { from: null, to: H(3) } };
+  assert.match(problems([whole(1), mid(null), nulls]), /round 3: .*state fable-refresh --pr 7/);
+  const missing = opusRound(3, { fromHead: undefined, reviewBase: undefined });
+  missing.arbiter = { ...missing.arbiter, range: { to: H(3) } };
+  assert.match(problems([whole(1), mid(undefined), missing]), /round 3: .*state fable-refresh --pr 7/);
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real heads still match');
 });
 
@@ -2052,9 +2054,10 @@ test('R5-B4: a whole-pr round whose reviewer key is present but null, with no ra
 // Failure caught: identical blank strings on both rounds' starts compare equal and pass for a reviewed commit, so completion accepts an Opus range `arbiter apply` could not inventory (R4-B3).
 test('R4-B3: an Opus proof whose compared endpoints are not full commit ids is a range problem', () => {
   const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
-  const blank = opusRound(2, { fromHead: ' ', reviewBase: ' ' });
-  blank.arbiter = { ...blank.arbiter, range: { from: ' ', to: H(2) } };
-  assert.match(problems([{ ...whole(1), toHead: ' ' }, blank]), /round 2: .*(state fable-refresh --pr 7|no Fable whole-PR review round)/);
+  const mid = proven(2, FABLE, { scope: 'round', reviewer: 'fable', range: { from: H(1), to: ' ' } }, { toHead: ' ', fromHead: H(1), reviewBase: H(1), reviewBaseKind: 'previous' });
+  const blank = opusRound(3, { fromHead: ' ', reviewBase: ' ' });
+  blank.arbiter = { ...blank.arbiter, range: { from: ' ', to: H(3) } };
+  assert.match(problems([whole(1), mid, blank]), /round 3: .*state fable-refresh --pr 7/);
   assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real ids still match');
 });
 

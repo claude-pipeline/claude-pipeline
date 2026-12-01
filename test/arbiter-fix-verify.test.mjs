@@ -891,19 +891,27 @@ test('Opus later round: a sensitive file outside what Fable read sends the round
 // Failure caught: a restored earlier round whose stored range was moved to cover a LATER round's files (to) or a wider start (from) is credited with the Fable pass nobody ran,
 // so a sensitive file Fable never read goes to Opus. A range counts only when it is the one its own round's heads and scope imply.
 test('R1-B2: an earlier Fable round whose stored range no longer ends at its own toHead / starts at its own base contributes no coverage', (t) => {
-  const w = fixWorld(t, { yml: SENS('src/a.js, src/b.js') });
-  const honest = w.needed(2);
+  // Round 1 is a genuine whole-PR anchor; the range under test is round 2's (a Fable slice that read src/b.js), which round 3 (src/b.js again) relies on.
+  const w = world(t, { yml: SENS('src/a.js, src/b.js') });
+  w.round1('ACCEPT');
+  w.round2();
+  const n2 = w.needed(2);
+  assert.equal(n2.json.reviewer, 'fable', 'src/b.js is sensitive and no Fable round read it');
+  assertExit(w.apply(2, n2.json), 0);
+  w.nextRound(3, { 'src/b.js': `${bFile(true)}export const more = 1;\n` });
+  const honest = w.needed(3);
   assertExit(honest, 0, honest.stdout + honest.stderr);
-  assert.equal(honest.json.reviewer, 'fable', 'src/b.js is sensitive and no Fable round read it');
-  w.edit((s) => { s.rounds[0].arbiter.range.to = s.rounds[1].toHead; });
-  const moved = w.needed(2);
+  assert.equal(honest.json.reviewer, 'opus', honest.json.reviewerReason);
+  w.edit((s) => { s.rounds[1].arbiter.range.to = s.rounds[2].toHead; });
+  const moved = w.needed(3);
   assertExit(moved, 0, moved.stdout + moved.stderr);
-  assert.equal(moved.json.reviewer, 'fable', 'a range ending at round 2\'s head is not what round 1 reviewed');
-  assert.match(moved.json.reviewerReason, /sensitive file|a whole-PR pass/); // the moved anchor no longer ends at its own head (R5-B1): the pass reads the whole PR
-  w.edit((s) => { s.rounds[0].arbiter.range = { from: s.rounds[0].toHead, to: s.rounds[1].toHead }; });
-  const wider = w.needed(2);
+  assert.equal(moved.json.reviewer, 'fable', 'a range ending at round 3\'s head is not what round 2 reviewed');
+  assert.match(moved.json.reviewerReason, /sensitive file/);
+  w.edit((s) => { s.rounds[1].arbiter.range = { from: w.base, to: s.rounds[1].toHead }; });
+  const wider = w.needed(3);
   assertExit(wider, 0, wider.stdout + wider.stderr);
   assert.equal(wider.json.reviewer, 'fable');
+  assert.match(wider.json.reviewerReason, /sensitive file/);
 });
 
 // Failure caught: after a history rewrite the reviewer reads the direct previous-head..new-head patch while the sensitive-path check lists the merge-base diff, so a file only the direct patch shows
@@ -1023,11 +1031,11 @@ test('Opus later round: later_rounds_reviewer: fable set after needed refuses th
 // Failure caught: a range that does not follow the previous round (a re-based or edited state) is reviewed by Opus.
 test('Opus later round: a fromHead that is not the previous round\'s toHead picks Fable (range-mismatch)', (t) => {
   const w = fixWorld(t, { yml: YML_OPUS() });
-  w.edit((s) => { s.rounds[0].toHead = 'a'.repeat(40); });
+  w.edit((s) => { s.rounds[0].toHead = 'a'.repeat(40); s.rounds[0].arbiter.range.to = 'a'.repeat(40); }); // the anchor stays genuine: its range still ends at its own head
   const r = w.needed(2);
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(r.json.reviewer, 'fable');
-  assert.match(r.json.reviewerReason, /previous round|a whole-PR pass/); // the edited anchor no longer ends at its own head (R5-B1): the pass reads the whole PR
+  assert.match(r.json.reviewerReason, /previous round/);
 });
 
 // Failure caught: --reviewer fable does not stick (the retry after a stale terminal or an unproven pass goes back to Opus), or an Opus transcript still proves the forced round.
