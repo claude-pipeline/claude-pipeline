@@ -413,3 +413,4 @@ full record.
 - 2026-12-01 · #1026 · Guard: a cd / switch in a loop body proven by &#124;&#124; continue or &#124;&#124; break is known for the rest of that body (#694 part) · risk high · rounds 6 · arbiter 6 · awaiting-owner-merge · Codex 7d: 678 runs (279 high)
 - 2026-12-01 · #1058 · Pin the implementer to high effort · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 690 runs (286 high)
 - 2026-12-01 · #1042 · Guard: a package runner's cache/prefix folders are writes, and its shell-text modes are read (#991 #920) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 695 runs (288 high)
+- 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 5 · arbiter 5 (fix-verify 2) · blocked · Codex 7d: 702 runs (291 high)
