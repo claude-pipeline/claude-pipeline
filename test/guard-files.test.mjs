@@ -2684,9 +2684,14 @@ test('#991: everyday runner lines stay allowed (a project directory, /tmp, a dir
   w902([
     'npx --prefix ./tools ls', 'npx --prefix . ls', 'npm exec --cache ./.npm-cache -- vitest', 'npx vitest', 'npm_config_cache=/tmp/x npx tsc', 'npm_config_prefix=./tools npm exec tsc', 'npx --cache /tmp/c --prefix /tmp/p ls',
     'pnpm dlx --cache-dir /tmp/c create-vite my-app', 'pnpm dlx create-vite my-app', 'pnpm exec vitest run', 'pnpm exec --store-dir ./.pnpm-store vitest', 'pnpx --store-dir=/tmp/s create-vite app',
-    'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src', `npx tsc --prefix ${W_P}`.replace('npx tsc', 'echo'),
+    'pnpm exec --store-dir /tmp/x tsc', 'npx --store-dir /tmp/x tsc', 'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src',
     `cd ${W_P} && npx --cache /tmp/x ls`, 'npm_config_yes=true npx prettier .',
   ], 'allow');
+  // R1-S1: the option after the command is the tool's own, not a runner directory (judged on the parsed runner words: the verdict of such a line never reaches the runner parser's boundary)
+  const dirsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir).map((o) => o.target));
+  assert.deepEqual(dirsOf(`npx tool --prefix ${W_P}`), [], 'npx tool --prefix DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npm exec tool --cache ${W_P}`), [], 'npm exec tool --cache DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npx --prefix ${W_P} tool`), [W_P], 'npx --prefix DIR tool: one runner directory');
 });
 
 test('#991: a runner directory only known at run time is judged as a wrapper file is: refused inside a protected directory, allowed elsewhere', () => {
