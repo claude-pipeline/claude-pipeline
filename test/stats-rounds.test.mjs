@@ -459,3 +459,16 @@ test('stats rounds: a comment list cut by the page limit leaves the PR cost out 
   assert.equal(r.json.prs[0].usd, null, 'the part seen is not the PR total');
   assert.match(r.json.warnings.join('\n'), /widgets#7: the comments were cut after 30 pages/);
 });
+
+// R1-B8: page 2 of the comments answers an empty body (null): the list read so far is not the PR's whole history, so a cost taken from page 1 alone must not be printed.
+test('R1-B8 stats rounds: a second comments page that answers nothing leaves the PR cost out with a warning (not page 1\'s bookings as the total)', () => {
+  const page = Array.from({ length: 100 }, (_, i) => (i === 0 ? mine(1, triageBody(state7)) : i === 1 ? bookingOf(2, 'w-1', 2, frozen9) : mine(i + 1, 'noise')));
+  const r = statsCli([
+    { match: '^api repos/acme/widgets/issues/7/comments\\?per_page=100&page=1$', stdoutJson: page },
+    { match: '^api repos/acme/widgets/issues/7/comments\\?per_page=100&page=2$', stdout: '' },
+    pullB('acme/widgets'),
+  ], ['--json', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.prs[0].usd, null, 'the part seen is not the PR total');
+  assert.match(r.json.warnings.join('\n'), /widgets#7: .*(cost is unavailable|incomplete)/);
+});
