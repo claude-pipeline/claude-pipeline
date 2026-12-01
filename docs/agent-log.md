@@ -409,3 +409,4 @@ full record.
 - 2026-12-01 · #1025 · Guard: script's -c after the typescript file is the child's on macOS; a wrapper's output lands after the line's redirects (#1004 #1011) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 611 runs (253 high)
 - 2026-12-01 · #1034 · Summary record decode refuses odd cost fields and oversized text (#1027 #1024) · risk high · rounds 4 · arbiter 4 (fix-verify 1) · awaiting-owner-merge · Codex 7d: 640 runs (267 high)
 - 2026-12-01 · #1038 · Stray summary entry can't bind a merge; hint above protected folders; Opus stand-in at medium (#947 #943 #1019) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 662 runs (276 high)
+- 2026-12-01 · #1030 · A hand-fixed main-merge conflict with no PR changes is reviewed but no longer counted against the round limit (#716) · risk high · rounds 5 · arbiter 5 (fix-verify 1) · awaiting-owner-merge · Codex 7d: 678 runs (279 high)
