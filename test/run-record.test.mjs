@@ -111,6 +111,38 @@ test('shape validation: a repo or branch that is present but not a string (null 
   assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(old)}`).status, 'ok');
 });
 
+// #1010: the status block prints these fields; one that is not text (or a number) passed decode as ok and renderStatusBlock threw, so the summary comment could never be rewritten.
+test('shape validation: a printed field that is not text/number makes the record invalid; every shape the writers produce stays ok', () => {
+  const evil = { toString: null };
+  const cost = (o) => ({ total: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 1, calls: 1 }, byPhase: {}, byRole: {}, retries: 0, guardBlocks: null, sessions: [], ...o });
+  const inFlight = (o) => ({ kind: 'merge', host: 'pc-1', startedAt: '2026-10-12T08:30:00.000Z', maxMinutes: 30, ...o });
+  for (const bad of [
+    { detail: evil }, { detail: [evil] }, { detail: 5 }, { next: evil }, { next: [evil] }, { head: evil }, { head: [evil] }, { head: 5 },
+    { round: evil }, { round: [evil] }, { round: true },
+    { inFlight: inFlight({ kind: evil }) }, { inFlight: inFlight({ kind: [evil] }) }, { inFlight: inFlight({ host: evil }) }, { inFlight: inFlight({ host: [evil] }) },
+    { inFlight: inFlight({ startedAt: evil }) }, { inFlight: inFlight({ startedAt: 5 }) }, { inFlight: inFlight({ maxMinutes: evil }) }, { inFlight: inFlight({ maxMinutes: '30' }) },
+    { heartbeat: { host: evil, at: 'x' } }, { heartbeat: { host: [evil], at: 'x' } }, { heartbeat: { host: 'h', at: evil } }, { heartbeat: { host: 'h', at: 5 } },
+    // the cost lines of the same block (costLines Number()s / formats these: an object or an array holding one throws)
+    { cost: cost({ retries: evil }) }, { cost: cost({ retries: [evil] }) }, { cost: cost({ total: { ...cost().total, usd: evil } }) }, { cost: cost({ total: { ...cost().total, calls: [evil] } }) },
+    { cost: cost({ byPhase: { build: { usd: evil, input: 1, output: 1 } } }) }, { cost: cost({ byRole: { judge: { usd: 1, input: [evil], output: 1 } } }) },
+    { cost: cost({ byRound: { 1: { usd: [evil], input: 1, output: 1 } } }) }, { cost: cost({ guardBlocks: 1, guardBySession: { s1: evil } }) },
+    { cost: cost({ priceTables: { '2026-10-01': evil } }) }, { cost: cost({ priceTables: { '2026-10-01': [evil] } }) },
+  ]) {
+    const rec = { ...emptyRecord(ID), ...bad };
+    assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(rec)}`).status, 'invalid', JSON.stringify(bad));
+  }
+  // What the writers produce: round is a number (0 by default, `--round R` through intOption); a string round is tolerated input; head / maxMinutes / inFlight / heartbeat / guardBlocks may be null.
+  const booked = applyCheckpoint(emptyRecord(ID), { cost: { entry: { phase: 'review', role: 'judge', round: 1, input: 10, output: 5, usd: 0.5, priceTable: '2026-10-01' }, retries: 1, guardBlocks: 2, guardBySession: { s1: 2 } } }, CTX).cost;
+  for (const good of [
+    { round: '2' }, { round: 3 }, { round: null }, { head: null }, { head: 'abc1234' }, { inFlight: inFlight({ maxMinutes: null }) }, { inFlight: inFlight() },
+    { heartbeat: { host: '', at: '2026-10-12T08:30:00.000Z' } }, { heartbeat: null }, { next: 'go', detail: 'd' }, { cost: booked }, { cost: cost() },
+  ]) {
+    const decoded = decodeRecord(`${MARKERS.summary}\n${rawMarker({ ...emptyRecord(ID), ...good })}`);
+    assert.equal(decoded.status, 'ok', JSON.stringify(good));
+    assert.doesNotThrow(() => renderStatusBlock(decoded.record), JSON.stringify(good));
+  }
+});
+
 test('shape validation: a bad task or history entry makes the record invalid, never a throw downstream', () => {
   const ok = { id: 'T1', title: 't', spec: 's', done: false };
   for (const bad of [

@@ -185,6 +185,14 @@ export function costShapeProblem(cost) {
     if (!isPlainObject(cost.byRound)) return 'bad cost';
     for (const [k, v] of Object.entries(cost.byRound)) if (!/^[1-9]\d{0,8}$/.test(k) || !isPlainObject(v)) return 'bad cost';
   }
+  // costLines Number()s and formats every amount below: an object (or an array holding one) would throw in the status block (#1010). The writers
+  // (amount / addTotals) store numbers only; null / absent stays allowed.
+  const bad = (v) => v != null && typeof v !== 'number';
+  const badTotals = (t) => ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'].some((k) => bad(t[k]));
+  if (bad(cost.retries) || badTotals(cost.total)) return 'bad cost amount';
+  for (const map of [cost.byPhase, cost.byRole, cost.byRound]) if (isPlainObject(map) && Object.values(map).some((e) => isPlainObject(e) && badTotals(e))) return 'bad cost amount';
+  if (isPlainObject(cost.guardBySession) && Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  if (isPlainObject(cost.priceTables) && Object.values(cost.priceTables).some(bad)) return 'bad cost amount';
   return null;
 }
 
