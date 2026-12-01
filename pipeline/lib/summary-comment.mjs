@@ -43,7 +43,8 @@ export function readSummaryComment(gh, pr) {
 // silently: omit `record` and the write is refused.
 // A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
 // (writeRunRecord answers it with a fresh record).
-// `retry`: wait out a rate limit (the run recorder leaves it off; the comment, summary and checkpoint commands opt in).
+// `retry`: wait out a rate limit on the write alone (the run recorder leaves it off). The read behind `existing` and the body are NOT redone, so the three commands that
+// must not re-send a stale body go through writeRunRecord instead, which retries read, build and write as one (#276).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
   const current = existing ?? readSummaryComment(gh, pr);
   if (record === undefined && current.status === 'unsupported') {

@@ -11,6 +11,8 @@ import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-
 import { readSummaryComment, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
+import { GhError } from '../pipeline/lib/proc.mjs';
+import { makeRetrier } from '../pipeline/lib/gh-retry.mjs';
 
 const PR = 4;
 const HEAD = 'c'.repeat(40);
@@ -380,4 +382,53 @@ test('writeRunRecord: a fresh record that still does not fit (huge sections) thr
     (err) => err.code === 'record-unwritable' && /65000/.test(err.message),
   );
   assert.equal(mineBody(gh), undefined, 'no summary comment was posted');
+});
+
+// ---- #276: a rate-limit retry re-reads before it re-sends -----------------------------------------------------------------------
+
+// The first summary write hits a secondary rate limit; `between` is what another session does during the wait. Real retrier, sleep stubbed.
+function rateLimitedOnce(gh, between) {
+  const waits = [];
+  gh.retrying = makeRetrier({ exec: () => ({ code: 0, stdout: '', stderr: '' }), env: {}, retry: { sleep: (ms) => waits.push(ms), log: () => {} } });
+  const upsert = gh.upsertComment;
+  let limited = false;
+  gh.upsertComment = (...args) => {
+    if (!limited) {
+      limited = true;
+      between();
+      throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api', 'x'] });
+    }
+    return upsert(...args);
+  };
+  return waits;
+}
+const BOOKED = { phase: 'build', role: 'implementer', input: 10, output: 5, cacheRead: 0, cacheWrite: 0, usd: 1.25 };
+
+// Failure caught: the PATCH after the wait carried the record built from the pre-wait read, erasing a booking another session made during the wait.
+test('writeRunRecord: after a rate-limit wait the record is built again on a fresh read, so a booking made during the wait survives', () => {
+  const gh = memoryGh();
+  seed(gh, plain());
+  const waits = rateLimitedOnce(gh, () => seed(gh, applyCheckpoint(plain(), { cost: { entry: BOOKED } }, { host: 'pc-2', now: NOW })));
+  const seen = [];
+  const build = (fresh) => { seen.push(fresh.record.cost?.total?.usd ?? 0); return applyCheckpoint(fresh.record, { step: 'gate' }, { host: 'pc-1', now: NOW }); };
+  const posted = writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.deepEqual(waits, [60_000]);
+  assert.deepEqual(seen, [0, 1.25], 'built on the old read, then on the new one');
+  const after = readSummaryComment(gh, PR);
+  assert.deepEqual([after.record.step, after.record.cost.total.usd, posted.record.cost.total.usd], ['gate', 1.25, 1.25]);
+});
+
+// Failure caught: an event post repeated on every retried attempt (gh.createComment is not idempotent) would leave two run-resumed events.
+test('writeRunRecord: a retried attempt posts the run-resumed event once, and the recorder (retry off) never waits', () => {
+  const gh = memoryGh([{ id: 7, body: INVALID_BODY, user: { login: 'me' } }]);
+  const waits = rateLimitedOnce(gh, () => {});
+  writeRunRecord(gh, PR, { record: plain(), firstRead: { status: 'invalid' }, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(waits.length, 1);
+  assert.equal(gh.comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed').length, 1);
+  assert.equal(readSummaryComment(gh, PR).record.resumed.host, 'pc-1');
+  // without retry the rate limit goes straight up and nothing sleeps
+  const gh2 = memoryGh();
+  const waits2 = rateLimitedOnce(gh2, () => {});
+  assert.throws(() => writeRunRecord(gh2, PR, { record: plain(), host: 'pc-1', now: NOW }), GhError);
+  assert.deepEqual(waits2, []);
 });

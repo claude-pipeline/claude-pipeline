@@ -20,6 +20,8 @@ import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, rea
 import { adoptPublishedGrants, compareHistory, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
+import { GhError } from '../pipeline/lib/proc.mjs';
+import { makeRetrier } from '../pipeline/lib/gh-retry.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -200,6 +202,51 @@ test('publishTriage: a failed upsert leaves the baseline alone', (t) => {
   gh.fail = true;
   assert.throws(() => publishTriage({ gh, root, pr: 7, state: mk([it('R1-B1')]) }), /boom/);
   assert.equal(readBaseline(root, 7), null);
+});
+
+// #276: a rate-limit wait of a minute or more happens inside the retried call, so what the retry writes must rest on a read made AFTER the wait. A gh whose
+// first upsert hits a secondary rate limit (while `between` runs: another copy publishing), with the real retrier and a stubbed sleep.
+function rateLimitedOnce(gh, between) {
+  const waits = [];
+  gh.retrying = makeRetrier({ exec: () => ({ code: 0, stdout: '', stderr: '' }), env: {}, retry: { sleep: (ms) => waits.push(ms), log: () => {} } });
+  const upsert = gh.upsertComment;
+  let limited = false;
+  gh.upsertComment = (...args) => {
+    if (!limited) {
+      limited = true;
+      gh.upserts += 1;
+      between();
+      throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api', 'x'] });
+    }
+    return upsert(...args);
+  };
+  return waits;
+}
+
+test('publishTriage: after a rate-limit wait the retried attempt re-reads the PR: a copy that published meanwhile makes it stale-publication, never an overwrite', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const theirs = change(s0, 'R1-B1', { reason: 'theirs' });
+  const waits = rateLimitedOnce(gh, () => { gh.comments[0].body = triageBody(theirs); });
+  refused(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), 'stale-publication');
+  assert.deepEqual(waits, [60_000], 'it did wait once');
+  assert.equal(gh.upserts, 1, 'the retried attempt wrote nothing');
+  assert.equal(gh.comments[0].body, triageBody(theirs), "the other copy's state is still what the PR holds");
+  assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
+});
+
+test('publishTriage: a rate limit with nothing changed meanwhile retries the whole call, writes once, and moves the baseline after the successful write', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const waits = rateLimitedOnce(gh, () => {});
+  const s1 = change(s0, 'R1-B1', { reason: 'mine' });
+  assert.equal(publishTriage({ gh, root, pr: 7, state: s1 }).action, 'updated');
+  assert.equal(waits.length, 1);
+  assert.equal(readBaseline(root, 7), reviewContentHash(s1));
 });
 
 // ---- published history: rounds and owner grants are add-only (plan 2026-11-12-legacy-round-grants.md, A) ---------------------------------

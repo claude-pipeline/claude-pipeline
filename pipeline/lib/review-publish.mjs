@@ -118,9 +118,18 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
+  // A rate limit makes the write wait a minute or more: the read, the history and stale checks and the write are ONE attempt, run again from the read after the wait (#276),
+  // so a copy that published meanwhile is refused (stale-publication), not overwritten. Fail throws are not rate limits and go up unchanged.
+  const mine = reviewContentHash(state);
+  const attempt = () => publishOnce({ gh, root, pr, state, replaceGrants, mine });
+  const result = typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
+  writeBaseline(root, pr, mine);
+  return result;
+}
+
+function publishOnce({ gh, root, pr, state, replaceGrants, mine }) {
   const published = readPublished(gh, pr);
   if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-  const mine = reviewContentHash(state);
   if (published.state !== null && published.hash !== mine) {
     // Before the baseline question, and on both paths: a baseline equal to the PR's hash proves only that this copy saw it, not that it kept it.
     const kept = historyPreserved(state, published.state);
@@ -143,15 +152,9 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
       });
     }
   }
-  let result;
-  if (published.state !== null && published.hash === mine) {
-    result = { action: 'unchanged' };
-  } else {
-    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state), { retry: true });
-    result = { action: r.action, url: r.url, id: r.id };
-  }
-  writeBaseline(root, pr, mine);
-  return result;
+  if (published.state !== null && published.hash === mine) return { action: 'unchanged' };
+  const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
+  return { action: r.action, url: r.url, id: r.id };
 }
 
 /**

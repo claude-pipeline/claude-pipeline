@@ -57,9 +57,16 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //    leave the run unmarked and without an event.
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
-// `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
-// the run recorder never does, so merge, update-branch and cost never sleep).
+// `retry`: the WHOLE read-build-write waits out a rate limit (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge,
+// update-branch and cost never sleep). A retried attempt starts again at the read, so a `record` function is built on the comment as it is after the wait, and the
+// kept sections and resumed mark come from that read (#276); a ready-made `record` object is re-sent as it is. The run-resumed event is posted once, not once per attempt.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false }) {
+  const posted = { event: false }; // outlives the attempts: the event is not idempotent
+  const attempt = () => writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, posted });
+  return retry && typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
+}
+
+function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, posted }) {
   const fresh = readSummaryComment(gh, pr);
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
   let out = typeof record === 'function' ? record(fresh) : record;
@@ -71,16 +78,15 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     }
   }
-  let eventPosted = false;
   const postEventFor = (record) => {
-    if (record.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
+    if (record.resumed && !skipResumedEvent && !posted.event && !(fresh.status === 'ok' && fresh.record.resumed)) {
       postResumedEvent(gh, pr, record.resumed);
-      eventPosted = true;
+      posted.event = true;
     }
   };
   postEventFor(out);
   try {
-    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
     // A record that decodes but cannot be written back (too big, or too deep to serialise) would fail every later write too: replace it exactly as an
@@ -92,7 +98,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     const replacement = { ...base, resumed: out.resumed ?? base.resumed ?? stampResumed({ host, now, head: base.head }) };
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
-    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
   }
 }
 
