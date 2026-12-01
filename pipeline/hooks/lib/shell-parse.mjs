@@ -251,9 +251,11 @@ export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.
 // A plain `continue` / `break` (alone or with the literal count 1, no wrapper / child / redirect, as plainExit): inside the body of a loop it leaves that body just as a plain exit does, the rest of the body is not reached.
 // `continue 2` / `break 2` end an OUTER loop's turn and prove nothing here.
 const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
-// The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere) a plain continue / break of that same loop, in a command that is no function or trap body.
+// The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
+// and in no subshell, substitution, `bash -c` text, process substitution or coproc of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
 // (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it.)
-export const plainLeave = (c, loops) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i]));
+export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
+  && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
 export function shapeAt(shape) {
   const evAt = new Map();
@@ -264,7 +266,7 @@ export function shapeAt(shape) {
 // of its own (not a pipeline stage or a background job: those leave only a subshell), in the same construct as the cd. The same for a brace group, `cd DIR || { echo "no dir"; exit 1; }`: its last command is the exit and
 // every command before it is joined by ; or a newline, so the exit surely runs when the group does. top: the commands of the text's own level, evAt: shapeAt(its shape), k: the index of the cd.
 // Returns the index of the command that surely follows a cd that succeeded, or -1. loops: the cd's own loop marks when it stands directly in a loop body (plainLeave: then a plain continue / break leaves too).
-export function exitFollows(top, evAt, k, loops) {
+export function exitFollows(top, evAt, k, loops, ownUp) {
   const x = top[k + 1];
   if (x === undefined) return -1;
   const opens = evAt.get(k + 1);
@@ -283,7 +285,8 @@ export function exitFollows(top, evAt, k, loops) {
   // R1-B2: a redirection on the exit, or on the group's closer (`} < f`, read as a command of no words that holds it), may fail before the exit runs, and then the shell goes on: no narrowing.
   // (a redirection on a command before the exit, `{ echo no >&2; exit 1; }`, only fails that command)
   // R1-F1: `exit` alone or with ONE literal number; `exit 1 2` is refused ("too many arguments") and the shell goes on, and a run-time word (`exit $X`) may split into two
-  if (!plainLeave(e, loops)) return -1; // (shell-parse's plainLeave: the one rule, the git guard's settle / orExits read it too)
+  if (!plainLeave(e, loops, ownUp)) return -1; // (shell-parse's plainLeave: the one rule, the git guard's settle / orExits read it too)
+  if (loops !== undefined && (e.pipe || e.bg || e.maybeBg)) return -1; // (#699: in a loop text the closer's operator is not read (loopGroupAt): a leaving command that is a pipeline stage or in the background leaves a child only, as in settle)
   if (opens !== undefined && top[last + 1] !== undefined && top[last + 1].argv.length === 0 && (top[last + 1].redirects ?? []).length > 0) return -1;
   const y = top[last + 1];
   return y === undefined || y.sep === ';' || y.sep === '&&' ? last + 1 : -1;

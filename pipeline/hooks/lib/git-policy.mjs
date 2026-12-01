@@ -2213,10 +2213,10 @@ function loopEndDirs(cmds, loop, from, ctx, cdp, groupAt) {
     // the shell or jumps on its own (cd, continue, break before its last command) is not read: the general rule below keeps both places.)
     let leave = null; // { to: the last command of the failure part, jump: its word }
     if (next?.sep === '||' && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&' && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0)
-      && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops)) leave = { to: j + 1, jump: next.argv[0] };
+      && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1)))) leave = { to: j + 1, jump: next.argv[0] };
     else if (next?.sep === '||' && DIR_CHANGERS.includes(nm)) {
       const ge = groupAt(j);
-      if (ge > j && plainLeave(cmds[ge], c.loops) && cmds.slice(j + 1, ge).every((m) => !DIR_CHANGERS.includes(baseName(m.argv[0] ?? '')) && !['continue', 'break'].includes(m.argv[0]))) leave = { to: ge, jump: cmds[ge].argv[0] };
+      if (ge > j && plainLeave(cmds[ge], c.loops, cmds.loopUps?.get(c.loops?.at(-1))) && cmds.slice(j + 1, ge).every((m) => !DIR_CHANGERS.includes(baseName(m.argv[0] ?? '')) && !['continue', 'break'].includes(m.argv[0]))) leave = { to: ge, jump: cmds[ge].argv[0] };
     }
     const sure = surelyHere(c, j) && !(next?.sep === '||' && leave === null);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)
@@ -2782,7 +2782,7 @@ const DIR_CHANGERS = ['cd', 'chdir', 'pushd', 'popd']; // (#372: zsh's chdir is 
 // alias spelling ...), and the list of ways kept growing. Any git command in the group leaves the names forgotten, exactly as on origin/main (no regression: main forgets
 // them for every such group). A path to a program of the same name (`/work/repo/echo`), a package runner's lookup (viaRunner / binPath), a package script's PATH
 // (scriptBinDir), a PATH the group sets, and a redirection that writes a file are not inert.
-const INERT_DATA = new Set(['echo', 'printf', ':', 'true', 'false', 'exit']);
+const INERT_DATA = new Set(['echo', 'printf', ':', 'true', 'false', 'exit', 'continue', 'break']); // (continue / break: a jump changes no branch or directory; whether it leaves is plainLeave's, the group's proof)
 const SYSTEM_BIN_PATH = /^\/(?:usr\/)?s?bin\/[^/]+$/;
 const INPUT_REDIRECTS = new Set(['<', '<<', '<<-', '<<<']);
 const FD_DUP_TARGET = /^&(?:\d+|-)$/; // (`>&2`, `2>&1`, `>&-`: a descriptor duplicate or close; `>&file` writes a file)
@@ -3418,7 +3418,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     shapeTop ??= { top: cmds.filter((c) => !(c.depth > 0)), evAt: cmds.shape ? shapeAt(cmds.shape) : null }; // (the commands inside a substitution are listed before the one that holds them; the events count the text's own level only)
     const k = shapeTop.top.indexOf(ci);
     const evAt = inLoop && k >= 0 ? loopGroupAt(shapeTop.top, k) : shapeTop.evAt;
-    const after = k >= 0 && evAt ? exitFollows(shapeTop.top, evAt, k, inLoop ? ci.loops : undefined) : -1;
+    const after = k >= 0 && evAt ? exitFollows(shapeTop.top, evAt, k, inLoop ? ci.loops : undefined, inLoop ? cmds.loopUps?.get(ci.loops?.at(-1)) : undefined) : -1;
     return after >= 1 ? cmds.indexOf(shapeTop.top[after - 1]) : -1; // (the exit is the construct's last command; a substitution of the command after it is listed after the exit)
   };
   const exitsAsGroup = (i) => exitOfGroup(i) >= 0;
@@ -3492,7 +3492,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (op === '&&') return true;
       // (#427: only a plain `exit` leaves (not `return`, not one with a redirection or extra words), and no redirection on the closer of its group right after it)
       // (#694: the one rule, plainLeave: in a loop body a plain `continue` / `break` of that loop leaves it too, for a change made directly in that body: proven for the REST OF THAT BODY only, kept soft and forgotten where the body ends, as D)
-      if (op === '||' && plainLeave(c, x.loopOnly ? x.loops : undefined) && !c.pipe && !c.bg && !c.maybeBg && !(cmds[i + 1] !== undefined && cmds[i + 1].argv.length === 0 && (cmds[i + 1].redirects ?? []).length > 0)) {
+      if (op === '||' && plainLeave(c, x.loopOnly ? x.loops : undefined, x.loopUp) && !c.pipe && !c.bg && !c.maybeBg && !(cmds[i + 1] !== undefined && cmds[i + 1].argv.length === 0 && (cmds[i + 1].redirects ?? []).length > 0)) {
         if (!deeper) return exits(x);
         // (#427 merge of main: `cd X || { exit 1; }`: the exit is the first command the `||` reaches (its own sep is ||) through `{ }` / if / while openings of this shell (no subshell level
         // between), so it runs when the change failed. Not in a function or trap body the change is not in (`cd X || function g { exit 1; }` only defines g), and no redirection on a closer
@@ -3585,11 +3585,14 @@ function evalString(str, startDir, ctx, level, child = false) {
   let pendingForget = false;
   // #352 R6: the loops being walked, outermost first, each a frame: its range, the state at its entry, its carry (what its body may leave for the next iteration), the places its body can start in and
   // the carry each was judged with, and the walk state to start a pass from. A frame is finished when no start is left that was not judged with the carry as it is now.
+  // (#699 R1: a group opened by a directory change in which every command is inert changes no branch whatever the doubt about the change: only the directory stays unknown, the snapshot's branch names and mark are sound)
+  const inertGroup = () => failGroup.byDir && cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
   const restoreAfterGroup = () => {
     dir = failGroup.snap.dir;
     // (#478 R2-F1: when the cd / checkout was itself uncertain, the snapshot is an optimistic state: forgotten, not put back; R2-B1: an entry first made in the group is not in the snapshot: unknown)
-    if (failGroup.doubt) forgetState();
+    if (failGroup.doubt && !inertGroup()) forgetState();
     else {
+      if (failGroup.doubt) dir = null;
       const was = new Map(failGroup.snap.names);
       for (const [k, e] of ctx.branches) e.name = was.has(k) ? was.get(k) : null;
       ctx.branchesUnknown = failGroup.snap.unknown;
@@ -3685,11 +3688,12 @@ function evalString(str, startDir, ctx, level, child = false) {
     // state the cd left, and after the group it is put back over whatever the group's level gave back)
     if (failGroup && failGroup.snap === null) {
       failGroup.snap = { dir, names: [...ctx.branches.entries()].map(([k, e]) => [k, e.name]), unknown: ctx.branchesUnknown === true };
-      forgetState();
+      if (inertGroup()) dir = null; else forgetState();
     } else if (failGroup && i > failGroup.to) {
       // (#554: in a nested text the group's exit ends only that text, so the group may have run when the caller goes on: unless the group is inert (the end-of-text test below) the branches stay unknown)
-      const inert = level === 0 || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
+      // (#699 R1: at the top level only an `exit` ends the shell for good; a group that ends in continue / break goes on, so what its commands did lives on unless each of them is inert)
       const groupExit = cmds[failGroup.to];
+      const inert = (level === 0 && groupExit.argv[0] === 'exit') || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
       // (#699: a change made directly in a loop body is proven by the group's leaving command for the rest of that body: while this command is still in the body (the levels of its tracker) the snapshot is the state. A command past the body's end
       // (the group was the body's last command, a `break` / `continue` before it may have skipped the cd) keeps the doubt: the tracker was given back just above, and the loop's next pass restarts with no group, see the pass start)
       if (failGroup.tracker && failGroup.tracker.up.every((e, k) => c.up[k] === e)) failGroup.doubt = false;
@@ -3877,7 +3881,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     if (argv.length > 0 && (changesStateWords || changedState)) {
       // (#662: 'pipe': a switch in the last stage of a pipeline that the `&&` after it proves, see pipeSwitchProven. It lives only for that && chain: cond and and, never promoted by an exit)
       const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd)) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
-      const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
+      const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, loopUp: cmds.loopUps?.get(c.loops?.at(-1)), soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
       // (#478 R1-B1: `cd X || { …; exit 1; }`, read by exitOfGroup; doubt: not certain, or only for a chain (in a loop / branch / function body: the walk's state after the group would be one pass's)
       // (#557: a git command opens the group only when it can move a branch: a read ending a nested text with an exit would leave every branch unknown for the caller)
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)
@@ -3906,7 +3910,7 @@ function evalString(str, startDir, ctx, level, child = false) {
   // that could switch the caller's branch where the walk cannot see it; R2-B1: otherwise every branch name is forgotten, including one the group itself recorded through an absolute -C directory)
   // (before the levels are closed: a level still open hands back what it did over the restored names, as for a command that ends it)
   if (failGroup?.snap) {
-    if (failGroup.byDir && cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx))) restoreAfterGroup();
+    if (inertGroup()) restoreAfterGroup();
     else forgetBranches(ctx);
   }
   if (pendingForget) forgetBranches(ctx);

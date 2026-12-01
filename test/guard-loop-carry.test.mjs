@@ -766,6 +766,32 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
   ]) denied(what, line, BRANCH);
   // (a cd in an inner loop is proven for the inner body only)
   denied('inner continue, push in the outer body', `for d in a b; do for e in c; do cd ${R} || continue; ${H}; done; ${H}; done`, BRANCH);
+  // (review round 1) a jump inside a subshell / substitution / `bash -c` text of the body does not leave the body (Bash 5 resets the loop state there): no proof, the push meets main
+  for (const [what, line] of [
+    ['switch || continue inside ( )', `for b in a b; do ( git switch agent/x || continue; ${H} ); done`],
+    ['switch || continue inside $( )', `for b in a b; do x=$( git switch agent/x || continue; ${H} ); done`],
+    ['switch || continue inside bash -c', `for b in a b; do bash -c 'git switch agent/x || continue; ${H}'; done`],
+    ['switch || break inside ( )', `for b in a b; do ( git switch agent/x || break; ${H} ); done`],
+    // (the group's exit in the background leaves only a child; the group's closer is read as `;`, but the exit before it is not)
+    ['group exit in the background', `for b in a b; do git switch agent/x || { echo failed; exit 1 & }; ${H}; done`],
+    ['group exit in a pipeline', `for b in a b; do git switch agent/x || { echo failed; exit 1 | cat; }; ${H}; done`],
+  ]) denied(what, line, DIRS);
+  // (a group that ends in break / continue lets its own switch live on: the snapshot put back after the group must not forget it, after the loop and for the next iteration)
+  denied('group switches main, break, push after done', `for d in a; do cd ${R} || { ${SWITCH_MAIN}; break; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH);
+  denied('group switches main, continue, next iteration', `for d in a b; do ${H}; cd /work/other || { ${SWITCH_MAIN}; continue; }; echo hi; done`, DIRS, R);
+  // (a directory-led group of inert commands keeps the branch names and the every-branch mark: only the directory is unknown. The line is on origin/main allowed too)
+  const other = { '../repo2/.keep': '' };
+  const GF = `git -C /work/repo2 ${PUSH} origin HEAD`;
+  for (const [what, line, files] of [
+    ['cd, exit group last in the body, push in another worktree after done', `for d in a b; do cd ${R} || { echo missing; exit 1; }; done; ${GF}`, other],
+    ['cd, continue group last in the body', `for d in a b; do cd ${R} || { echo missing; continue; }; done; ${GF}`, other],
+    ['redirected cd, exit group (tracker unknown)', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; ${GF}; done`, other],
+    ['redirected cd, exit group, push after done', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; done; ${GF}`, other],
+    ['redirected pushd, exit group', `for d in a b; do pushd ${R} >/dev/null || { echo no >&2; exit 1; }; ${GF}; popd; done`, other],
+    ['in a script, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; done`) }],
+    ['in a script, a logging group ending in continue', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; continue; }; done') }],
+    ['in a script, a logging group ending in break', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; break; }; done') }],
+  ]) allows(what, line, files);
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);
