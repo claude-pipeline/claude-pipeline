@@ -4785,14 +4785,15 @@ function changesClaudeCode(cmds, scanRaw) {
 // would let a fake satisfy the merge gate. (The installed CLI also ignores them; this is the hook side.)
 const SEAM_VARS = /^PIPELINE_(?:GH|CODEX|VERCEL|TEST_MODE|UPDATE_REMOTE|INSTALL_RETIRED_SKILLS)$/i;
 const RUNTIMES = new Set(['node', 'nodejs', 'bun', 'deno', 'npx', 'tsx']);
-// #884: `node --check LIB` (or `-c`) only parses the file and never runs it. Exactly that: three words (node or nodejs, the flag, ONE literal file word), no assignment prefix (NODE_OPTIONS=--import=…), no redirect, not the receiving side of a pipe, on a flat line (no alias or function can stand in for node).
-function isSyntaxCheckOnly(cmds, ci, ctx) {
+// #884: `node --check LIB` (or `-c`) only parses the file and never runs it. Exactly that: three words (node or nodejs, the flag, ONE literal file word), no assignment prefix (NODE_OPTIONS=--import=…), no redirect, not the receiving side of a pipe, on a flat line (no alias or function can stand in for node). Like readsInlineNode: not wrapped (the raw text starts with node: env, npx, xargs, sudo … can carry a preload), no NODE_OPTIONS anywhere on the line (an earlier export), and the file word is a plain path: no leading `-` (`--import=LIB`), no brace or glob character.
+function isSyntaxCheckOnly(cmds, ci, ctx, raw) {
   const c = cmds[ci];
   const a = c.argv;
   if (a.length !== 3 || !['node', 'nodejs'].includes(baseOf(a[0])) || !['--check', '-c'].includes(a[1])) return false;
   if (Object.keys(c.env ?? {}).length || (c.redirects ?? []).length || c.sep === '|' || !isFlatLine(cmds)) return false;
+  if (!/^node(?:js)?\s/.test(c.raw.trimStart()) || /NODE_OPTIONS/.test(raw)) return false;
   const file = toPosix(expandRefs(a[2], ctx));
-  return a[2] !== '-' && !/[$`]/.test(a[2]) && !/[$`]/.test(file);
+  return !/^-|[{}*?[\]]/.test(a[2]) && !/[$`]/.test(a[2]) && !/[$`]/.test(file);
 }
 // #472 (R2-B1 R2-F1 R2-F2) Whether the line is flat enough to trust a reading of one command's OWN stdin source: simple commands joined by && || ; | |& or a newline, every one at depth 0 (so no `$(…)`, backticks, `bash -c`,
 // process substitution or other nested text), none command-less (a redirect on a group or subshell stands alone), no `exec` carrying a redirect (it rebinds the stdin of every command after it), no group, subshell, compound
@@ -5782,7 +5783,7 @@ function evaluateBashForFilesFrame(command, opts) {
   for (const [ci, c] of cmds.entries()) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
     if (!c.argv.length) continue;
-    if (isSyntaxCheckOnly(cmds, ci, ctx)) continue; // #884: a parse-only check runs nothing, so none of the checks below apply to it
+    if (isSyntaxCheckOnly(cmds, ci, ctx, raw)) continue; // #884: a parse-only check runs nothing, so none of the checks below apply to it
     const runs = RUNTIMES.has(baseOf(c.argv[0])) || OWNER_GO_RECORDER.test(toPosix(c.argv[0]));
     if (runs && c.argv.some((w) => OWNER_GO_WORD.test(toPosix(expandRefs(w, ctx))))) {
       return deny('the owner-go recorder records the owner\'s chat "merge" (and the database registry writer rewrites which databases count as live); only Claude Code runs them, on a prompt the owner types; to change its source, edit the source with the Edit tool (a program that runs or rewrites it is refused; PIPELINE_ADMIN=1 for the owner)');

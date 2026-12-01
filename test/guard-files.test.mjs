@@ -1086,6 +1086,10 @@ test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any othe
     'node --check pipeline/hooks/lib/owner-go.mjs pipeline/hooks/lib/db-refs.mjs', // (a second file)
     'echo x | node --check pipeline/hooks/lib/owner-go.mjs', // (the receiving side of a pipe)
     'node --check pipeline/hooks/lib/owner-go.mjs$X', // (a file word built at run time)
+    'node --check --import=./pipeline/hooks/lib/owner-go.mjs', // (R1-B1: the third word is a preload option that fits the three-word shape)
+    'export NODE_OPTIONS=--import=./x.mjs; node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B2: an earlier export carries the preload)
+    'npx --node-options=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapper carries the preload)
+    'env node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapped command)
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
