@@ -273,7 +273,6 @@ function reviewSection(state, round, diff, fix = null, reviewer = 'fable') {
   ].join('; ') || 'reviewed by Fable in an earlier round';
   const out = [
     `# ${reviewer === 'opus' ? 'Opus' : 'Fable'} review, round ${round.n}`,
-    // The machine-readable header `apply` re-reads from the digest-checked file and compares with what `needed` stored (Range below completes it).
     `Reviewer: ${reviewer}`,
     `Brief: ${fix ? BRIEF_FIX_VERIFY : BRIEF_FULL}`,
     `Scope: ${diff.scope}`,
@@ -670,7 +669,9 @@ async function neededLocked(values, n, root, ctx) {
   const moved = typeof round.toHead === 'string' && headSha({ cwd: root }) !== round.toHead
     ? [`NOTE: the repository is checked out at a later commit than this round's reviewed head ${round.toHead.slice(0, 12)}; rule on the diff and excerpts given: a file read from the repository may hold later code, so do not rest a ruling on code that is in neither.`, '']
     : [];
-  const body = [...moved, ...(review ? [...(tm.section ? [tm.section.join('\n')] : []), ...(regression ? [regressionSection(regression).join('\n')] : []), reviewSection(state, round, diff, fix, reviewer), ''] : []), ...itemsPart].join('\n');
+  // The machine header comes first: ahead of the notes, the threat model and the items, whose text a PR or a config can write (checkInputFile reads it only from here).
+  const machineHeader = review ? [`REVIEW-HEADER: reviewer=${reviewer} brief=${fix ? BRIEF_FIX_VERIFY : BRIEF_FULL} scope=${diff.scope} range=${range.from}..${range.to}`, ''] : [];
+  const body = [...machineHeader, ...moved, ...(review ? [...(tm.section ? [tm.section.join('\n')] : []), ...(regression ? [regressionSection(regression).join('\n')] : []), reviewSection(state, round, diff, fix, reviewer), ''] : []), ...itemsPart].join('\n');
   const digest = sha256(body);
   const digest8 = digest.slice(0, 8);
   const tag = `pipeline-arbiter R${n} ${digest8}`;
@@ -693,9 +694,10 @@ async function neededLocked(values, n, root, ctx) {
 const INPUT_RE = /^ROUND: (\d+)\nINPUT-DIGEST: ([0-9a-f]{64})\n\n([\s\S]*)$/;
 
 // Does the file on disk still hold the input the arbiter was given? Errors are returned, not thrown: they fail the proof.
-// An input that carries the header block (Reviewer / Brief / Scope right after the title, then the Range line; found in the digest-checked body, never from the stored fields) must match what was stored: the digest
-// covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input the agent read. An input without the block is an older install's.
-const HEADER_RE = /^# (?:Fable|Opus) review, round \d+\nReviewer: (\S+)\nBrief: (\S+)\nScope: (\S+)\n[\s\S]*?^Range: (\S+)$/m;
+// An input that carries the machine header (REVIEW-HEADER, the FIRST line of the digest-checked body, before every section that holds free-form text; read only there, never from the stored fields and never found by
+// a marker a threat model or an item could quote) must match what was stored: the digest covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input
+// the agent read. An input without the line at that position is an older install's.
+const HEADER_RE = /^REVIEW-HEADER: reviewer=(\S+) brief=(\S+) scope=(\S+) range=(\S+)\n/;
 function checkInputFile(file, n, digest, stored = null, review = false) {
   let text;
   try {
@@ -710,9 +712,8 @@ function checkInputFile(file, n, digest, stored = null, review = false) {
   if (Number(m[1]) !== n) errors.push(`arbiter-input.md is for round ${m[1]}, not ${n}`);
   if (m[2] !== digest) errors.push('arbiter-input.md header digest differs from the one stored by `arbiter needed`');
   if (sha256(m[3]) !== digest) errors.push('arbiter-input.md body no longer matches the stored digest (edited since `arbiter needed`)');
-  // The header is generated before the items: only a Fable review round has one, and a finding that quotes one in its detail (after `# Items to rule on`) is not it.
-  const items = m[3].search(/^# Items to rule on \(/m);
-  const h = errors.length === 0 && stored !== null && review ? HEADER_RE.exec(items < 0 ? m[3] : m[3].slice(0, items)) : null;
+  // Only a review round has the header, and only as the first line of the body: a quote of one further down (a threat model, an item's detail) is not it.
+  const h = errors.length === 0 && stored !== null && review ? HEADER_RE.exec(m[3]) : null;
   if (h) {
     const want = [stored.reviewer, stored.brief, stored.scope, `${stored.range?.from}..${stored.range?.to}`];
     if (want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);

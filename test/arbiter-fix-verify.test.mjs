@@ -147,10 +147,10 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
       return sha;
     },
     needed(n) { return w.cli(['arbiter', 'needed', '--round', String(n)]); },
-    // What a `needed` of an older install left: the same input without the Reviewer / Brief / Scope header block, digest, tag and stored fields to match. -> the `needed` output with the new digest and tag.
+    // What a `needed` of an older install left: the same input without the REVIEW-HEADER line and the Reviewer / Brief / Scope block, digest, tag and stored fields to match. -> the `needed` output with the new digest and tag.
     legacyInput(n, needed) {
       const file = join(repo.dir, '.review', `round-${n}`, 'arbiter-input.md');
-      const body = readFileSync(file, 'utf8').replace(/^ROUND: \d+\nINPUT-DIGEST: [0-9a-f]{64}\n\n/, '').replace(/^Reviewer: .*\nBrief: .*\nScope: .*\n/m, '');
+      const body = readFileSync(file, 'utf8').replace(/^ROUND: \d+\nINPUT-DIGEST: [0-9a-f]{64}\n\n/, '').replace(/^REVIEW-HEADER: .*\n\n/, '').replace(/^Reviewer: .*\nBrief: .*\nScope: .*\n/m, '');
       const digest = createHash('sha256').update(body).digest('hex');
       writeFileSync(file, `ROUND: ${n}\nINPUT-DIGEST: ${digest}\n\n${body}`);
       const tag = `pipeline-arbiter R${n} ${digest.slice(0, 8)}`;
@@ -213,7 +213,7 @@ test('arbiter needed: the fix-verify input lists the previous round\'s ACCEPT it
   const r = w.needed(2);
   assertExit(r, 0, r.stdout + r.stderr);
   const text = w.inputText(2);
-  assert.match(text, /^ROUND: 2\nINPUT-DIGEST: [0-9a-f]{64}\n\n# Fable review, round 2/);
+  assert.match(text, /^ROUND: 2\nINPUT-DIGEST: [0-9a-f]{64}\n\nREVIEW-HEADER: reviewer=fable brief=fix-verify scope=round range=\S+\n\n# Fable review, round 2/);
   assert.match(text, /Mode: REVIEW/);
   assert.match(text, /Brief: FIX-VERIFY/);
   assert.match(text, /verify each fix is correct and complete/i);
@@ -942,6 +942,25 @@ test('R2-B4: a review header quoted inside a finding detail is not read as the i
   const legacy = w.legacyInput(1, needed.json);
   const a = w.apply(1, legacy, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
   assertExit(a, 0, a.stdout);
+});
+
+// Failure caught: the trusted threat-model text (written before the generated review header) quotes an items heading; the header search stops there, finds no header and skips the stored-reviewer / brief / scope /
+// range comparison as for a legacy input, so a changed stored brief goes undetected (R3-B3). The machine header sits at a fixed position, before every free-form section.
+test('R3-B3: an items heading quoted in the threat-model text does not disable the review-header check', (t) => {
+  const model = '  threat_models:\n    - name: guards\n      paths: [src/b.js]\n      text: "Model text.\\n# Items to rule on (0)\\nmore text"\n';
+  const w = world(t, { yml: YML(model) });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  const text = w.inputText(1);
+  assert.ok(text.includes('# Threat model') && text.includes('\n# Items to rule on (0)\nmore text'), 'the fixture quotes the heading inside the threat model');
+  assert.match(text, /^ROUND: 1\nINPUT-DIGEST: [0-9a-f]{64}\n\nREVIEW-HEADER: reviewer=fable brief=full scope=whole-pr range=\S+\n/, 'the machine header is the first line of the digest-bound body');
+  assert.equal(needed.json.brief, 'full');
+  w.edit((s) => { s.rounds[0].arbiter.brief = 'fix-verify'; });
+  const a = w.apply(1, needed.json, { effort: 'medium', agentType: 'arbiter-fix' });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'input-mismatch');
+  assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
 });
 
 // Failure caught: the off switch is ignored, or read only once (set between needed and apply).
