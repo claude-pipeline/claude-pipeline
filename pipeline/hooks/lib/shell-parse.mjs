@@ -536,13 +536,26 @@ function unwrapWsl(argv) {
 }
 
 // npx / bunx / pnpx [opts] cmd args, `-c 'string'`; npm|pnpm|yarn exec|dlx|x [opts] cmd args
-function unwrapPackageRunner(argv, fromIndex) {
-  for (let k = fromIndex; k < argv.length; k++) {
+// (#920) `shell` names a runner that also runs a STRING through a shell, an extra reading judged next to the one above ('pnpm': `-c` / `--shell-mode` is a boolean flag among pnpm's own options, and the command words, joined by single
+// spaces, run with `sh -c`; 'yarn': `yarn exec` (yarn 2+) parses its first word as shell text). The guard cannot tell the manager's version, so the reading is ADDED, never swapped for the other one.
+const SHELL_MODE_FLAG = (t) => t === '-c' || t === '--shell-mode' || (t.startsWith('--shell-mode=') && !/^(?:false|0|)$/i.test(t.slice('--shell-mode='.length)));
+function unwrapPackageRunner(argv, fromIndex, shell = null) {
+  let main;
+  let called = false;
+  for (let k = fromIndex; k < argv.length && !called; k++) {
     const t = argv[k];
-    if (t === '--call' || t === '-c') return argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]);
-    if (t.startsWith('--call=')) return shellCmd(t.slice('--call='.length));
+    if (t === '--call' || t === '-c') { called = true; main = argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]); }
+    else if (t.startsWith('--call=')) { called = true; main = shellCmd(t.slice('--call='.length)); }
   }
-  return rest(argv, skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache', '--logs-dir', '--cache-dir', '--store-dir']));
+  const at = skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache', '--logs-dir', '--cache-dir', '--store-dir']);
+  if (!called) main = rest(argv, at);
+  let text = null;
+  if (shell === 'pnpm') { if (at < argv.length && argv.slice(fromIndex, at).some(SHELL_MODE_FLAG)) text = argv.slice(at).join(' '); } else if (shell === 'yarn') text = argv[at] ?? null;
+  if (text === null || text === '') return main;
+  if (!main) return shellCmd(text);
+  const alts = [...(main.alts ?? []), shellCmd(text).argv];
+  Object.defineProperty(main, 'alts', { value: alts, enumerable: false, configurable: true });
+  return main;
 }
 // `playwright test` options: its config is the word `-c FILE`, `--config FILE` or `--config=FILE`. A word that is a config option or could be one but cannot be named (a cluster holding c, an attached `-cFILE`, a
 // config option with no file) gives null. Playwright uses the LAST config, so `loose` marks a line whose config is not exactly one literal file (several config options, or another word that expands: it may hold one,
@@ -574,7 +587,7 @@ const unwrapNpx = (argv, trust) => {
   if (cfg && r && r.argv[0] !== 'playwright') return { ...r, alts: [argv.slice(1)] };
   return cfg && !r ? rest(argv, 1) : r;
 };
-const runnerAt = (subs) => (argv) => (subs.includes(argv[1]) ? unwrapPackageRunner(argv, 2) : null);
+const runnerAt = (subs, shellOf = () => null) => (argv) => (subs.includes(argv[1]) ? unwrapPackageRunner(argv, 2, shellOf(argv[1])) : null);
 
 const WRAPPERS = {
   env: unwrapEnv,
@@ -588,10 +601,10 @@ const WRAPPERS = {
   wsl: unwrapWsl,
   npx: unwrapNpx,
   bunx: (argv) => unwrapPackageRunner(argv, 1),
-  pnpx: (argv) => unwrapPackageRunner(argv, 1),
+  pnpx: (argv) => unwrapPackageRunner(argv, 1, 'pnpm'),
   npm: runnerAt(['exec', 'x']),
-  pnpm: runnerAt(['exec', 'dlx']),
-  yarn: runnerAt(['exec', 'dlx']),
+  pnpm: runnerAt(['exec', 'dlx'], () => 'pnpm'),
+  yarn: runnerAt(['exec', 'dlx'], (sub) => (sub === 'exec' ? 'yarn' : null)),
   command: unwrapCommand,
   builtin: plain(),
   noglob: plain(), // (zsh precommand modifiers: `noglob read k` runs read; #56 Fable review of 2edea61)
@@ -806,6 +819,24 @@ const RUN_BOOL = new Set(['-y', '--yes', '--no-yes', '--no', '--no-install', '-q
   '--ignore-scripts', '--foreground-scripts', '--include-workspace-root', '--workspaces', '-ws', '--no-workspaces', '--legacy-peer-deps', '--force', '-f', '--global', '-g', '--if-present', '--ignore-existing', '--always-spawn', '--shell-auto-fallback']);
 const RUN_WS = /^(?:-w.*|--workspaces?(?:=.*)?)$/; // (`-w`, `-ws`, `-wDIR`, `--workspace[=D]`, `--workspaces[=B]`)
 const RUN_SUBS = new Set(['exec', 'x', 'exe']); // (`exe` is the unique abbreviation npm reads as exec)
+// (#920) `npm explore PKG` with no command (nothing after the package, nothing after a `--`) starts the script shell in the package's directory, which reads its stdin as shell commands. A command word after the package, or after a
+// `--`, is run through a shell by npm (the package-script judgment reads it), so only the bare shape reads stdin. npm reads `explo`, `explor` and `explore` as the subcommand.
+const EXPLORE_RUN_SUB = /^explo(?:r(?:e)?)?$/;
+function exploreBare(argv, from, workspace, info) {
+  const words = [];
+  for (let k = from; k < argv.length; k++) {
+    const t = argv[k];
+    if (t === '--') { words.push(...argv.slice(k + 1)); break; }
+    if (t.startsWith('-') && t !== '-') {
+      if (RUN_INFO.has(t)) info = true;
+      if (RUN_WS.test(t)) workspace = true;
+      if (RUN_VALUE.has(t)) k++;
+      continue;
+    }
+    words.push(t);
+  }
+  return words.length <= 1 && !info ? { workspace } : null;
+}
 function bareRunner(argv) {
   const name = base(argv[0] ?? '');
   if (name !== 'npx' && name !== 'npm') return null;
@@ -833,7 +864,9 @@ function bareRunner(argv) {
   };
   if (name === 'npm') {
     // npm [global options] exec|x|exe [exec options] [--]
-    if (scan(1, true) !== 'sub' || !RUN_SUBS.has(argv[i])) return null; // (`npm help exec`, another subcommand, none, or a -c text before it)
+    if (scan(1, true) !== 'sub') return null; // (`npm help exec`, another subcommand, none, or a -c text before it)
+    if (EXPLORE_RUN_SUB.test(argv[i])) return exploreBare(argv, i + 1, workspace, info);
+    if (!RUN_SUBS.has(argv[i])) return null;
     const r = scan(i + 1, false);
     return r === 'bare' && !info ? { workspace } : null;
   }
