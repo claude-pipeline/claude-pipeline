@@ -405,3 +405,4 @@ full record.
 - 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk unknown · rounds 0 · arbiter 0 · awaiting-review · Codex 7d: 669 runs (276 high)
 - 2026-12-01 · #1020 · A short Codex busy spell (429) is retried twice instead of stopping the review (#744) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 603 runs (251 high)
 - 2026-12-01 · #1021 · Run record: a printed field of the wrong type is refused, so the status block cannot crash (#1010) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 603 runs (251 high)
+- 2026-12-01 · #1022 · Click asks: malfunction wording, progress-note scan start, tall-block warning at the click (#1006 #988 #989) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 604 runs (251 high)
