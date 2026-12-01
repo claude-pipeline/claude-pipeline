@@ -111,6 +111,31 @@ test('shape validation: a repo or branch that is present but not a string (null 
   assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(old)}`).status, 'ok');
 });
 
+// #1010: the status block prints these fields; one that is not text (or a number) passed decode as ok and renderStatusBlock threw, so the summary comment could never be rewritten.
+test('shape validation: a printed field that is not text/number makes the record invalid; every shape the writers produce stays ok', () => {
+  const evil = { toString: null };
+  const inFlight = (o) => ({ kind: 'merge', host: 'pc-1', startedAt: '2026-10-12T08:30:00.000Z', maxMinutes: 30, ...o });
+  for (const bad of [
+    { detail: evil }, { detail: [evil] }, { detail: 5 }, { next: evil }, { next: [evil] }, { head: evil }, { head: [evil] }, { head: 5 },
+    { round: evil }, { round: [evil] }, { round: true },
+    { inFlight: inFlight({ kind: evil }) }, { inFlight: inFlight({ kind: [evil] }) }, { inFlight: inFlight({ host: evil }) }, { inFlight: inFlight({ host: [evil] }) },
+    { inFlight: inFlight({ startedAt: evil }) }, { inFlight: inFlight({ startedAt: 5 }) }, { inFlight: inFlight({ maxMinutes: evil }) }, { inFlight: inFlight({ maxMinutes: '30' }) },
+    { heartbeat: { host: evil, at: 'x' } }, { heartbeat: { host: [evil], at: 'x' } }, { heartbeat: { host: 'h', at: evil } }, { heartbeat: { host: 'h', at: 5 } },
+  ]) {
+    const rec = { ...emptyRecord(ID), ...bad };
+    assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(rec)}`).status, 'invalid', JSON.stringify(bad));
+  }
+  // What the writers produce: --round is a string (checkpoint.mjs), the default 0 a number; head / maxMinutes / inFlight / heartbeat may be null.
+  for (const good of [
+    { round: '2' }, { round: 3 }, { round: null }, { head: null }, { head: 'abc1234' }, { inFlight: inFlight({ maxMinutes: null }) }, { inFlight: inFlight() },
+    { heartbeat: { host: '', at: '2026-10-12T08:30:00.000Z' } }, { heartbeat: null }, { next: 'go', detail: 'd' },
+  ]) {
+    const decoded = decodeRecord(`${MARKERS.summary}\n${rawMarker({ ...emptyRecord(ID), ...good })}`);
+    assert.equal(decoded.status, 'ok', JSON.stringify(good));
+    assert.doesNotThrow(() => renderStatusBlock(decoded.record), JSON.stringify(good));
+  }
+});
+
 test('shape validation: a bad task or history entry makes the record invalid, never a throw downstream', () => {
   const ok = { id: 'T1', title: 't', spec: 's', done: false };
   for (const bad of [

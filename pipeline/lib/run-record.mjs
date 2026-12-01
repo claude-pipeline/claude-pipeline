@@ -81,6 +81,8 @@ export const LIMITS = Object.freeze({ request: 2048, spec: 1024, title: 200, tex
 const MAX_TASK_ID = 64;
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v) => typeof v === 'string';
+// An optional printed field: absent, null or text (the writers: text() / String() / null).
+const isStrOrNull = (v) => v == null || isStr(v);
 
 // base64 never contains "--", so the payload cannot terminate the HTML comment early.
 export const packJson = (value) => gzipSync(Buffer.from(JSON.stringify(value))).toString('base64');
@@ -130,8 +132,19 @@ function shapeProblem(r) {
   // Every reader (status block, checkpoint, resume plan) indexes these entries: one bad entry would throw in all of them.
   if (!r.tasks.every((t) => isPlainObject(t) && isStr(t.id) && t.id !== '' && t.id.length <= MAX_TASK_ID && (t.done === undefined || typeof t.done === 'boolean'))) return 'bad task';
   if (!r.history.every(isPlainObject)) return 'bad history entry';
-  if (r.inFlight != null && !isPlainObject(r.inFlight)) return 'bad inFlight';
-  if (r.heartbeat != null && !isPlainObject(r.heartbeat)) return 'bad heartbeat';
+  // The status block prints these: an object or array where text belongs would throw in renderStatusBlock (#1010). `round` is a number (0 by
+  // default) or the text of `--round R`; maxMinutes a number or null (normaliseInFlight); the rest text or null.
+  if (!isStrOrNull(r.next) || !isStrOrNull(r.detail) || !isStrOrNull(r.head)) return 'bad next/detail/head';
+  if (!(r.round == null || isStr(r.round) || typeof r.round === 'number')) return 'bad round';
+  if (r.inFlight != null) {
+    const f = r.inFlight;
+    if (!isPlainObject(f)) return 'bad inFlight';
+    if (!isStrOrNull(f.kind) || !isStrOrNull(f.host) || !isStrOrNull(f.startedAt) || !(f.maxMinutes == null || typeof f.maxMinutes === 'number')) return 'bad inFlight field';
+  }
+  if (r.heartbeat != null) {
+    if (!isPlainObject(r.heartbeat)) return 'bad heartbeat';
+    if (!isStrOrNull(r.heartbeat.host) || !isStrOrNull(r.heartbeat.at)) return 'bad heartbeat field';
+  }
   // `proofs` is optional too (only a merge of a repo with verify.deferrable_steps writes it).
   if (r.proofs !== undefined) {
     const why = proofsProblem(r.proofs);
