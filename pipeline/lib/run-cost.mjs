@@ -163,7 +163,8 @@ export function addRetries(cost, n = 1) {
 // The cost part of a run-record patch: { entry, transcript?, retries?, sessions?, guardBlocks?, guardBySession? } applied to `cost` in this order. Returns a NEW cost
 // (the input is not touched; a patch with none of the parts returns `cost` as it is). The ONE place the arithmetic lives: the record path (applyCheckpoint) and the replay of
 // the append-only cost bookings (cost-booking.mjs#prCost) both call it, so the two can never disagree. Throws, naming the field, on a malformed patch.
-export function applyCostPatch(cost, patchCost, { evict = true } = {}) {
+// `mergeGuard` (the replay of bookings only): a booking's per-session guard counts replace just the sessions it names, so two summaries that each counted their own session add up (see setGuardBlocks).
+export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = false } = {}) {
   if (!isPlainObject(patchCost)) throw new Error('cost must be an object');
   let next = cost;
   if (patchCost.entry !== undefined) {
@@ -173,16 +174,26 @@ export function applyCostPatch(cost, patchCost, { evict = true } = {}) {
   }
   if (patchCost.retries !== undefined) next = addRetries(next, patchCost.retries);
   if (patchCost.sessions !== undefined) next = addSessions(next, patchCost.sessions, { evict });
-  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession);
+  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession, { merge: mergeGuard });
   return next;
 }
 
 // `bySession` ({sessionId: denies}, at most MAX_SESSIONS of them, the last ones kept) replaces the per-session counts; left out, they stay.
-export function setGuardBlocks(cost, n, bySession) {
+// `merge` (a replay of bookings): `bySession` replaces only the sessions it names (the later booking wins per session, none is dropped) and the total is the sum of the merged map; with no map, or an empty merged one,
+// the count replaces the total as before.
+export function setGuardBlocks(cost, n, bySession, { merge = false } = {}) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
   next.guardBlocks = n === null ? null : amount(n, 'guard blocks', { integer: true });
   if (n === null) next.guardBySession = null;
-  else if (bySession !== undefined) {
+  else if (merge && isPlainObject(bySession)) {
+    const merged = isPlainObject(cost?.guardBySession) ? { ...cost.guardBySession } : {};
+    for (const [id, v] of Object.entries(bySession)) {
+      if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
+      merged[id] = amount(v, 'guard blocks', { integer: true });
+    }
+    next.guardBySession = merged;
+    if (Object.keys(merged).length > 0) next.guardBlocks = Object.values(merged).reduce((a, b) => a + (Number(b) || 0), 0);
+  } else if (bySession !== undefined) {
     next.guardBySession = Object.fromEntries(Object.entries(bySession ?? {}).slice(-MAX_SESSIONS).map(([id, v]) => {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
       return [id, amount(v, 'guard blocks', { integer: true })];
@@ -240,6 +251,12 @@ export function costMoneyProblem(cost) {
       if (bad) return bad;
     }
   }
+  // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the one shown.
+  const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
+  const phaseUsd = usdOf(cost.byPhase);
+  if (cost.total.usd === undefined || cost.total.usd === null) {
+    if (phaseUsd !== 0 || usdOf(cost.byRole) !== 0) return 'total.usd is missing but the breakdown holds money';
+  } else if (Math.abs(phaseUsd - cost.total.usd) > 0.01) return 'the per-phase usd does not add up to total.usd';
   bad = byPriceProblem(cost.byPrice, 'byPrice');
   if (bad) return bad;
   if (cost.transcripts !== undefined && cost.transcripts !== null) {
