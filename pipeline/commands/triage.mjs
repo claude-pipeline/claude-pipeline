@@ -39,7 +39,7 @@ import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, st
 import { headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
-import { PROOF_EFFORT, proveSubstituteRun, refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
+import { effortRan, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
 import {
   MAX_INVALID_SECOND_ATTEMPTS, SECOND_EVIDENCE_KINDS, TAG_RE, checkSecondInputOnDisk, countedSecondInvalid, firstPromptFor, inputPathOf, packetIdOf, prepareSecondAttempt, readSecondAttempts,
   routeFileFor, saveSecondAttempts,
@@ -129,7 +129,7 @@ export const meta = {
     '  -> review.substitute.mode and min_wait_minutes are read as the stricter of the working-tree config and the config committed at the fork point of the default branch (mode off when either says off or the base cannot be read); a mode-off refusal or verdict carries modeOffFrom, which config said off and why',
     '  -> review.substitute.min_wait_minutes and the readability limit apply to a second review as to a first: a quota reset within the wait is substitute {eligible: false, why: reset-near, waitUntil}; an input the agent cannot read in full (more than 15 Read calls, counted from its lines and its estimated tokens, or one line alone of more than 20000 estimated tokens, or a NUL byte) is substitute {eligible: false, why: packet-unreadable, pages, maxPages, files} (or longLine {rel, line, tokens} / unreadableFile {rel, reason}) (nothing written, no attempt opened). It also may carry `warnings` (output beside `substitute`): the machine-wide Codex record that the PR now waits for Codex could not be written (best effort: it never changes the exit code or the substitute verdict)',
     'pipeline triage second-review --apply --pr N --tag TAG [--repo DIR]   (--projects-dir DIR and --max-age-ms N: test suite only, exit 2 test-only-flag without PIPELINE_TEST_MODE)',
-    '  -> proves the transcript tagged TAG exactly as `substitute apply` does (lib/substitute-proof.mjs: exactly ONE transcript, agent type, pinned model per turn, Fable floor, effort high, only Read/Grep/Glob, the first prompt EXACTLY the prepared one, successful Reads that cover EVERY line of the input (coverage is credited from the line numbers and the text each Read RETURNED, not from its offset / limit: a returned row counts only when its text equals the file\'s line, a row cut short ends the credit, and the pages together must leave no gap),',
+    '  -> proves the transcript tagged TAG exactly as `substitute apply` does (lib/substitute-proof.mjs: exactly ONE transcript, agent type, pinned model per turn, Fable floor, effort medium for substitute-opus and high for substitute-fable, only Read/Grep/Glob, the first prompt EXACTLY the prepared one, successful Reads that cover EVERY line of the input (coverage is credited from the line numbers and the text each Read RETURNED, not from its offset / limit: a returned row counts only when its text equals the file\'s line, a row cut short ends the credit, and the pages together must leave no gap),',
     '     the input on disk is still what was written, route-2nd-<packetId8>.json holds evidence quota (model, budget and governor are accepted kinds; no record or none / pending: refused no-route / no-evidence), and the review state is still the one asked about (HEAD, each finding\'s text, each final, no second review yet on any id:',
     '     head-moved, finding-changed, final-changed, item-changed), then stores each verdict like a Codex one with secondReview.by substitute-opus|substitute-fable (+ evidence, models, proof), version 4; the stricter-of-two rule is unchanged. A first-review transcript proves nothing (tag, mode header, fixed prompt and input digest differ)',
     '  -> unproven or a wrong-schema answer: exit 1 {ok: false, errors, attempt, retry: second-review|park}, the attempt recorded invalid, nothing stored; no transcript with the tag: exit 2 not-found; --round / --ids are not accepted (the tag names them). The Rulings row says claude+codex, claude+substitute-opus or claude+substitute-fable',
@@ -613,7 +613,7 @@ function secondReviewNext(verdicts) {
 
 // What a second review's verdict adds when a Claude substitute gave it instead of Codex: who, on what evidence, and the proof (substituteInventory reads by / evidence / models).
 const substituteVerdictFields = ({ agent, route, proof, transcript }) => ({
-  by: agent, evidence: route.evidence, models: proof.models, proof: { transcript, models: proof.models, effort: PROOF_EFFORT },
+  by: agent, evidence: route.evidence, models: proof.models, proof: { transcript, models: proof.models, effort: effortRan(proof) },
   // the refused Codex model (the trusted review.codex_model the evidence was recorded for), distinct from `models` (the substitute's own): the published comment names it (render.mjs)
   ...(route.evidence === 'model' && typeof route.model === 'string' ? { codexModelRefused: route.model } : {}),
 });
@@ -944,7 +944,7 @@ async function secondReviewApply(values, ctx) {
           const e = byId.get(item.id);
           return settleSecondReview(item, {
             decision: e.decision, confidence: e.confidence, reasoning: clip(e.reasoning.trim(), REASONING_MAX), model: Object.keys(proof.models ?? {}).join(', '),
-            effort: PROOF_EFFORT, inputDigest: open.digest, ranAt, ...fields,
+            effort: effortRan(proof), inputDigest: open.digest, ranAt, ...fields,
           });
         });
         // Version 4: an older pipeline must not read a substitute second review (state.mjs#stateVersionFor).
@@ -1044,7 +1044,7 @@ async function rulingRequest(rest, ctx) {
     const malfunctions = severityRefused ? items.filter((i) => i.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(i))) : [];
     const fixSeparately = severityRefused && malfunctions.length === 0 ? recommendationRefusal({ root, config, state, items, recommend: values.recommend, code: 'fix-separately' }) : null;
     const refused = !severityRefused ? refusedRaw : malfunctions.length > 0
-      ? `${refusedRaw}; ${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no bulk ruling is asked for them: ${RERUN}`
+      ? `${refusedRaw}; ${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no recommendation is made for them; the advice is the re-run (the neutral question, when it is asked, still lets the owner rule): ${RERUN}`
       : fixSeparately === null
         ? `${refusedRaw}; if Claude's own research rates it worth fixing but not in this PR, recommend follow-up with --why fix-separately`
         : `${refusedRaw}; fix-separately is refused too (${fixSeparately}): run ruling-request with no --recommend (the owner can still click Follow-up all)`;

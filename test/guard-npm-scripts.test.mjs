@@ -655,3 +655,51 @@ test('#903 everyday runner lines stay allowed by both guards (a setting that is 
     'echo hi | timeout 30 npx prettier .', 'echo hi | env FOO=1 npx prettier --stdin-filepath x.js', 'echo hi | xargs npx prettier', 'echo hi | npx --foo hi there']) ok(cmd, t);
   ok(`npx -q tool <<'EOF'\nconst a = []; a.${PUSH}(1);\nEOF`, t);
 });
+
+// ---- #920: a package runner runs a string (or its stdin) through a shell, and the guards judged the words as a program ---------------------------------------------------------------
+// pnpm exec / dlx / pnpx with -c / --shell-mode (or the shell-mode setting) run the command words, joined by single spaces, with /bin/sh -c; yarn 2+ `yarn exec TEXT` parses its first word as shell text; `npm explore PKG` with no
+// command reads its stdin as shell commands. Main read each as one program word (`pnpm exec --shell-mode 'G'` ran a command named G), so the text was never judged. The call reading of pnpm's -c (the NEXT word is the text) stays.
+// The files guard's payload is a relative write after a cd: a single word naming the protected path is refused by an older rule (the whole word is "a protected path"), which would hide a missing shell reading.
+const SH_FILES = `cd ~/${CL} && echo x > settings.json`;
+const shellBoth = (line, why = '') => {
+  const g = git(line.replaceAll('@G', BAD_GIT), {});
+  assert.equal(g.decision, 'deny', `git: ${line} -> allowed ${why}`);
+  const f = filesGuard(line.replaceAll('@G', SH_FILES), {});
+  assert.equal(f.decision, 'deny', `files: ${line} -> allowed ${why}`);
+};
+const SHELL_MODE_REASON = /`(?:npm|pnpm)_config_shell_mode` on the line/;
+
+test('#920 pnpm: -c / --shell-mode run the joined command words with a shell, wherever the flag sits among pnpm\'s own options (both guards); the -c call reading stays', () => {
+  for (const line of [
+    `pnpm exec --shell-mode '@G'`, `pnpm exec --shell-mode=true '@G'`, `pnpm dlx -c '@G'`, `pnpx -c '@G'`, `pnpm exec -c '@G'`, `pnpm dlx --shell-mode '@G'`, `pnpx --shell-mode=true '@G'`, `pnpx --shell-mode '@G'`,
+    `pnpm exec --shell-mode echo hi '&&' @G`, `pnpm exec -c echo hi '&&' @G`, `pnpm dlx --yes --shell-mode '@G'`, `pnpm -r exec --shell-mode '@G'`, `pnpm --shell-mode exec '@G'`, `pnpm -c exec '@G'`, `pnpm -r dlx --shell-mode '@G'`,
+    `sudo pnpm exec --shell-mode '@G'`, `env FOO=1 pnpx -c '@G'`,
+  ]) shellBoth(line);
+});
+test('#920 pnpm: the shell-mode setting (an environment name, any case, a prefix, `env` or an export) is refused for a runner, with the setting named (both guards)', () => {
+  for (const line of [
+    `npm_config_shell_mode=true pnpm exec '@G'`, `pnpm_config_shell_mode=1 pnpm dlx x`, `PNPM_CONFIG_SHELL_MODE=true pnpm exec x`, `NPM_CONFIG_SHELL_MODE=true pnpx x`, `env pnpm_config_shell_mode=true pnpm exec x`, `env 'npm_config_shell_mode=true' pnpm dlx x`,
+    `export npm_config_shell_mode=true; pnpm exec x`, `npm_config_shell_mode=true pnpm -r exec x`,
+  ]) {
+    const g = git(line.replaceAll('@G', BAD_GIT), {});
+    assert.equal(g.decision, 'deny', `git: ${line}`);
+    assert.match(g.reason, SHELL_MODE_REASON, `git: ${line}`);
+    const f = filesGuard(line.replaceAll('@G', BAD_FILES), {});
+    assert.equal(f.decision, 'deny', `files: ${line}`);
+    assert.match(f.reason, SHELL_MODE_REASON, `files: ${line}`);
+  }
+});
+test('#920 yarn: `yarn exec TEXT` parses its first word as shell text (yarn 2+), the program-plus-arguments reading stays (both guards)', () => {
+  for (const line of [`yarn exec '@G'`, `yarn exec -- '@G'`, `yarn exec '@G' arg`, `yarn --silent exec '@G'`, `corepack yarn exec '@G'`, `sudo yarn exec '@G'`]) shellBoth(line);
+  ok('yarn exec echo hi', {});
+});
+test('#920 npm explore: with no command it reads its stdin as shell text, exactly as sh would; a command after `--` is run through a shell (both guards)', () => {
+  for (const line of [`echo '@G' | npm explore some-pkg`, `npm explore some-pkg <<< '@G'`, `echo '@G' | npm explore @scope/pkg`, `echo '@G' | npm explore some-pkg --`, `echo '@G' | npm --silent explore some-pkg`, `echo '@G' | npm explor some-pkg`,
+    `printf '%s\\n' '@G' | npm explore some-pkg`, `npm explore some-pkg -- '@G'`, `npm explore some-pkg -- echo ok '&&' @G`]) shellBoth(line);
+  sameAsShell((P, r) => `echo '${P}' | ${r}`, 'npm explore some-pkg');
+});
+test('#920 everyday runner lines stay allowed by both guards (no shell mode, a plain command, shell text that is harmless, a command given to explore, data piped to a command)', () => {
+  for (const cmd of ['pnpm exec vitest run', 'pnpm exec tsc -p .', 'pnpm dlx create-vite my-app', 'pnpm -C packages/web exec eslint .', "pnpm exec -c 'echo hi && ls'", "pnpm exec --shell-mode 'echo hi && ls'", 'pnpm exec --shell-mode=false vitest run',
+    "pnpm dlx -c 'echo hi'", "pnpx -c 'echo hi'", "yarn exec 'tsc && echo done'", 'yarn exec tsc --noEmit', 'yarn exec eslint .', 'npm explore lodash -- ls', 'npm explore lodash', 'echo hi | npm explore lodash -- ls', 'echo hi | npm explore lodash ls',
+    'pnpm exec vitest --config vitest.config.ts', 'pnpm_config_registry=https://r.example pnpm dlx create-vite app', 'npm_config_yes=true npx prettier .', 'pnpm --filter web exec tsc -p .']) ok(cmd, {});
+});

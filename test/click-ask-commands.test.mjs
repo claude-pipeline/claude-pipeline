@@ -587,6 +587,12 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   const malfunctionRefused = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused;
   assert.match(malfunctionRefused, /not low severity.*R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
   assert.doesNotMatch(malfunctionRefused, /no --recommend/);
+  // failure caught (#1006): the refusal saying "no bulk ruling is asked for them" while the same response issues the neutral dialog for the id (the owner may still rule a needs-human malfunction item)
+  const malfunctionAsk = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual(malfunctionAsk.ask.questions[0].options.map((o) => o.label), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
+  assert.match(malfunctionAsk.ask.questions[0].question, /R1-B1/);
+  assert.doesNotMatch(malfunctionRefused, /no bulk ruling is asked/);
+  assert.match(malfunctionRefused, /no recommendation is made for them.*neutral question/);
   // failure caught (#956 review R4): the fix-separately probe stops at the FIRST refused item (a serious open accepted fix), so a malfunction wait behind it was sent to the owner again
   const both = triageWorld(CHAT(), { final: DEFERRABLE });
   const bothFile = join(both.repo.dir, '.review', 'state.json');

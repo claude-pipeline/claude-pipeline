@@ -428,13 +428,6 @@ function stdoutItems(cmd) {
 const FD_DUP = /^&(?:\d+|-)$/; // (>&2, >&-: the only duplications)
 function redirectRecords(cmd, idx, next) {
   const out = [];
-  // (#902) a wrapper's own output file (script log, time -o, screen log, nohup.out): the name is certain, the content is not. It appends, so it is never a certain replacement of what the line wrote before.
-  // `wrapper` names the writer for the refusal's wording; `wchdir` is where its wrapper had moved to BEFORE it started (see locateDest).
-  // flock only opens its lock file (empty when it creates it), it never writes content: no record (the files guard still refuses a protected lock file, from wrapperOuts)
-  for (const o of wrapperTargetsOf(cmd, next)) {
-    if (typeof o.target !== 'string' || !o.target || o.target === '/dev/null' || o.wrapper === 'flock' || o.dir === true) continue; // (#991: a runner's directory is no file the line names)
-    out.push({ idx, dest: o.target, items: UNKNOWN, append: true, wrapper: o.wrapper, ...(o.chdir !== undefined ? { wchdir: o.chdir } : {}) });
-  }
   for (const r of cmd.redirects ?? []) {
     if (!WRITE_OPS.has(r.op) || typeof r.target !== 'string' || !r.target || FD_DUP.test(r.target) || r.target === '/dev/null') continue;
     let items;
@@ -448,6 +441,13 @@ function redirectRecords(cmd, idx, next) {
     out.push({ idx, dest: r.target, items, parts: items.parts, append: r.op === '>>' || r.op === '&>>' });
     // Why: `>&"&"n.sh` reaches us as the target `&n.sh`: a file named with the & (and the shell may read the & as part of the operator: n.sh)
     if (r.target.startsWith('&') && r.target.length > 1) out.push({ idx, dest: r.target.slice(1), items, parts: items.parts, append: r.op === '>>' || r.op === '&>>' });
+  }
+  // (#902) a wrapper's own output file (script log, time -o, screen log, nohup.out): the name is certain, the content is not. It appends, so it is never a certain replacement of what the line wrote before. It goes after the redirects (#1011: the shell opens the line's redirects before the wrapper writes).
+  // `wrapper` names the writer for the refusal's wording; `wchdir` is where its wrapper had moved to BEFORE it started (see locateDest).
+  // flock only opens its lock file (empty when it creates it), it never writes content: no record (the files guard still refuses a protected lock file, from wrapperOuts)
+  for (const o of wrapperTargetsOf(cmd, next)) {
+    if (typeof o.target !== 'string' || !o.target || o.target === '/dev/null' || o.wrapper === 'flock' || o.dir === true) continue; // (#991: a runner's directory holds no one file whose content is judged)
+    out.push({ idx, dest: o.target, items: UNKNOWN, append: true, wrapper: o.wrapper, ...(o.chdir !== undefined ? { wchdir: o.chdir } : {}) });
   }
   return out;
 }

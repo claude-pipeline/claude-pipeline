@@ -173,7 +173,7 @@ export function pmCall(allWords) {
   if (words[i] === '--') i++; // (`npm -- run x`: the words after `--` are positional, the first is the subcommand)
   const sub = (words[i] ?? '').toLowerCase();
   const rest = words.slice(i + 1);
-  const call = { pm, sub, names: [], gate: [], main: null, extra: [], dir: null, workspace: false, mover: false, dynamic: false, dirDynamic: false, unresolved: null, bin: null, execText: null, explore: null, startDefault: false, installGroup: false };
+  const call = { pm, sub, names: [], gate: [], main: null, extra: [], dir: null, workspace: false, mover: false, dynamic: false, dirDynamic: false, unresolved: null, bin: null, execText: null, explore: null, execAlts: [], startDefault: false, installGroup: false };
   const finish = () => {
     call.dir = st.dir; call.workspace ||= st.workspace; call.mover ||= st.mover;
     call.dirDynamic = call.dir !== null && RUN_TIME.test(call.dir);
@@ -318,6 +318,20 @@ export function pmCall(allWords) {
     }
     call.execText = text ?? rest.slice(k).map(shellQuote).join(' ');
     if (!call.execText.trim()) call.execText = null;
+    // #920: the readings that run a string through a shell, judged next to the one above (pnpm: -c / --shell-mode among its own options, the joined command words; yarn exec: the first word is shell text)
+    if (pm === 'pnpm' || (pm === 'yarn' && sub === 'exec')) {
+      let c = 0;
+      let mode = false;
+      for (; c < rest.length; c++) {
+        const w = rest[c];
+        if (w === '--') { c++; break; }
+        if (!w.startsWith('-')) break;
+        if (w === '-c' || w === '--shell-mode' || (w.startsWith('--shell-mode=') && !/^(?:false|0|)$/i.test(w.slice(13)))) mode = true;
+        if (optKind(w, pm) === 'value' || w === '-p' || w === '--package') c++;
+      }
+      const shellText = pm === 'pnpm' ? (mode ? rest.slice(c).join(' ') : '') : rest[c] ?? '';
+      if (shellText.trim()) call.execAlts.push(shellText);
+    }
   }
   // any other subcommand: unknown to the guard, so every lifecycle script and every word as a script name may run
   scanRest();
@@ -335,10 +349,13 @@ export const pmMoverName = (names) => { for (const n of names) if (MOVER_NAME.te
 
 // #903 A: a package runner (npx, npm exec) takes its shell text from `npm_config_call` and the program that runs it from `npm_config_script_shell`: neither is read by the guards, so a line that binds one for a runner is refused.
 // Not the whole mover family: `npm_config_yes=true npx prettier .` stays allowed. `names`: the names the line binds (each policy's own sources); the first match is returned, or null.
-export const runnerShellSetting = (names) => { for (const n of names) if (/^npm_config_(?:call|script_shell)$/i.test(n)) return n; return null; };
+// (#920: `shell_mode` too: pnpm exec / dlx read it as the shell-mode flag, and run the command words with a shell)
+export const runnerShellSetting = (names) => { for (const n of names) if (/^npm_config_(?:call|script_shell)$/i.test(n) || /^(?:npm|pnpm)_config_shell_mode$/i.test(n)) return n; return null; };
 // Is this command a package runner's: the parser unwrapped it through one (`viaRunner`), its own name is `npx` / `bunx` / `pnpx` (a bare one is not unwrapped), or `pmCall` reads it as an exec / x / dlx call (manager options before the subcommand included)?
 export const isRunnerCommand = (c, argv) => c.viaRunner === true || ['npx', 'bunx', 'pnpx'].includes(baseName(argv[0] ?? '')) || EXEC_SUBS.has(pmCall(argv)?.sub);
-export const runnerSettingReason = (name) => (/call$/i.test(name)
+export const runnerSettingReason = (name) => (/shell_mode$/i.test(name)
+  ? `package runner: \`${/^pnpm/i.test(name) ? 'pnpm' : 'npm'}_config_shell_mode\` on the line makes \`pnpm exec\` / \`pnpm dlx\` run its command words with a shell, which the guard does not read from a setting. Pass the flag as \`pnpm exec -c '…'\` instead.`
+  : /call$/i.test(name)
   ? 'package runner: `npm_config_call` on the line gives `npx` the shell text it runs, which the guard does not read from a setting. Pass the text as `npx -c \'…\'` instead.'
   : 'package runner: `npm_config_script_shell` on the line picks the program `npx` runs its text with, which the guard does not follow. Remove the setting from the runner\'s environment.');
 
@@ -569,6 +586,10 @@ export function packageScripts(call, env) {
     const label = `${call.pm} ${call.explore !== null ? 'explore' : 'exec'} command`;
     direct = [{ name: null, label, text: call.execText, dir: env.cwd, file: env.cwd, binDir: start }];
     if (start !== env.cwd) direct.push({ name: null, label: `${label} (bins of the working directory)`, text: call.execText, dir: env.cwd, file: env.cwd, binDir: env.cwd });
+  }
+  for (const text of call.execAlts ?? []) { // (#920: the shell-text readings of pnpm -c / --shell-mode and yarn exec)
+    direct.push({ name: null, label: `${call.pm} exec command (as shell text)`, text, dir: env.cwd, file: env.cwd, binDir: start });
+    if (start !== env.cwd) direct.push({ name: null, label: `${call.pm} exec command (as shell text, bins of the working directory)`, text, dir: env.cwd, file: env.cwd, binDir: env.cwd });
   }
   const read = (pj) => {
     if (cache.has(pj)) return cache.get(pj);

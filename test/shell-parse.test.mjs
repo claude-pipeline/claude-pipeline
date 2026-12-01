@@ -1681,7 +1681,7 @@ test('#991: environment keys: every [p]npm_config_<directory option>, the yarn /
   ]) assert.deepEqual(dirRecs(line), [want], line);
   assert.deepEqual(dirRecs('HOME=/x pnpm dlx ls'), [], 'HOME is npm\'s: no pnpm record');
   assert.deepEqual(dirRecs('HOME=/x ls'), [], 'only a runner is read');
-  assert.deepEqual(dirRecs('npm_config_cache=/x env -u npm_config_cache npx ls'), [], 'removed again before the runner');
+  assert.deepEqual(dirRecs('npm_config_cache=/x env -u npm_config_cache npx ls'), [{ target: '/x', wrapper: 'npx', dir: true, layout: undefined }], 'removed again before the runner: no npm-cache record of this reading, but the unwrap reading (#1042) still reads the setting: its layout-less record stays (more readings, never fewer)');
   assert.deepEqual(dirRecs('env -i npm_config_cache=/x npx ls'), [rec('/x', 'npx', 'npm-cache')], '-i clears the environment, then the assignment is set');
   assert.deepEqual(dirRecs('npm_config_cache=/x env --foo npx ls'), [rec('/x', 'npx', 'npm-cache')], 'an unknown env option: the removal may not have happened');
 });
@@ -1702,4 +1702,18 @@ test('#991: the 16-record cap counts directory records: 15 files + 1 --logs-dir 
   assert.equal(over.truncated, true);
   assert.match(over.refused ?? '', /more than 16 possible output files/);
   assert.equal(simpleCommands(`npx ${Array.from({ length: 17 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`).truncated, true);
+});
+
+// #1004: on macOS `script [opts] file cmd...` a -c after the file is the child's (git -c k=v), not util-linux's `-c TEXT`; both readings are judged
+test('#1004: a -c after script\'s typescript file is the child\'s; the util-linux `sh -c` reading stays an extra child', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  const gc = `git -c k=v ${['pu' + 'sh', 'origin', 'ma' + 'in'].join(' ')}`;
+  for (const line of [`script -q /dev/null ${gc}`, `script /dev/null ${gc}`]) {
+    const a = argvs(line);
+    assert.ok(a.includes(gc), line);
+    assert.ok(a.includes('sh -c k=v'), line);
+  }
+  // a -c among script's own options (before the file) is util-linux's alone, as before
+  assert.ok(!argvs(`script -qc 'git status' /dev/null`).includes('git status /dev/null'));
+  assert.ok(argvs(`script -qc '${G}' /dev/null`).includes(G));
 });

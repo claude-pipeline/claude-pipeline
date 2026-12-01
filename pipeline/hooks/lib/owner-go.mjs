@@ -308,7 +308,7 @@ const visibleSynthetic = (e) => entrySource(e) === 'synthetic' && e.promptSource
 // An INVISIBLE turn: a prompt entry that is not the owner's and not visibleSynthetic, with provenance to say so. F1: an entry carrying a provenance field whose source entrySource
 // cannot place ('unknown': a value Claude Code adds later) counts as invisible too (fail closed); a 'unknown' entry with no such provenance (an interrupt marker, a harness note of the interactive
 // process, a legacy transcript; unplacedProvenance below says what counts) is a plain boundary as before. Only prompt entries are turns: a tool_result user entry is never one (F7). A compaction-summary entry (it carries isCompactSummary or isVisibleInTranscriptOnly; only the
-// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source stays the plain boundary #189 pinned, in every mode.
+// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source with no unplaced provenance stays the plain boundary #189 pinned, in every mode; one that DOES carry unplaced provenance is an invisible turn (#947).
 // R4-F1: does an entry of unknown source carry provenance that says "not the owner's"? Claude Code writes `entrypoint: "cli"` (and userType) on EVERY line of an interactive transcript, and a
 // harness line inside the owner's own visible turn (an isMeta skill body or system-reminder note, a `!` block's output, an interrupt marker) has promptSource / origin / turnOrigin null or
 // absent: none of that is provenance, so such a line is a plain boundary as before #191 and the request printed after it still binds. What counts: a promptSource, origin or turnOrigin that is
@@ -330,12 +330,12 @@ const unplacedTurnProvenance = (e) => unplacedProvenance(e) && !bangStdout(e);
 // (promptProvenance's legacy branch for a stored record predates this and is unchanged). Pinned by test/owner-go-visible-turns.test.mjs (#253).
 const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && !unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined;
 // #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
-// provenance fields (a set but unknown promptSource / turnOrigin does not make a flagged summary an invisible turn, the invisibleTurn exemption needs both flags undefined).
+// provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
 const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
   const source = entrySource(e);
-  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined);
+  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && !isHiddenSummary(e)); // #947: a summary flag exempts only the fully flagged compaction summary, never an entry with unplaced provenance
 };
 // R5-F1 (Fable): a note of unknown source WITHOUT unplaced provenance (unplacedNote) is visible or not as the turn it ORIGINATES from, the principle of R1-B1 below: a headless run (top prompt
 // promptSource sdk, invisible) can write a skill body or system-reminder note whose own fields look interactive (isMeta, null provenance, entrypoint cli), and what it prints after it must not bind.
@@ -711,6 +711,8 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
   let text = '';
   let lastTextAt = -1;
   let progressNote = false;
+  let ownText = false; // the dialog's turn printed visible text at any point in the window, even if another turn's text later cleared `text` (never reset)
+  let noteAt = -1; // where the last qualifying progress note sits: with no own text, it is where the reply the owner saw begins (#988)
   for (let i = resultAt + 1; i <= useAt; i++) {
     const e = entries[i];
     if (origin[i] !== origin[useAt]) {
@@ -721,14 +723,14 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
     }
     if (e?.type !== 'assistant') continue;
     const t = i === useAt ? textOf(e, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : textOf(e);
-    if (showsText(t)) lastTextAt = i;
+    if (showsText(t)) { lastTextAt = i; ownText = true; }
     // R1-B1 / R2-F1: a real progress note is a NON-EMPTY `thinking` block, before the target call, on an entry Claude Code marks staysIfReplyIsCut. (`thinkingDisplay: "updates"` is also on ordinary hidden
     // reasoning, whose `thinking` is empty, so it proves nothing.) Hidden or redacted reasoning is not a note.
     const before = i === useAt ? blocksOf(e).slice(0, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : blocksOf(e);
-    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) progressNote = true;
+    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) { progressNote = true; noteAt = i; }
     text += t;
   }
-  for (let i = Math.max(lastTextAt, origin[useAt]) + 1; i < useAt; i++) {
+  for (let i = Math.max(lastTextAt, ownText ? -1 : noteAt, origin[useAt]) + 1; i < useAt; i++) {
     const e = entries[i];
     if (origin[i] === origin[useAt]) continue;
     if (e?.type === 'assistant' && showsText(textOf(e))) return { reason: 'another turn printed text between the reply and the dialog' };

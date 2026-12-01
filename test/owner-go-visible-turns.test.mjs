@@ -114,6 +114,18 @@ test('#191 F1: a future promptSource value (provenance field, source unknown) is
   }
 });
 
+// #947. Failure caught: a summary flag (even `false`) on an entry with unplaced provenance (an unknown promptSource) made it a plain boundary instead of an invisible turn; the walk then went
+// entry -> the owner's prompt (the chain a resumed headless turn gets) -> visible, and the request printed under it bound to the owner's "merge".
+test('#947: a summary flag does not make an entry with unplaced provenance a visible turn: the request chained through it to the owner prompt binds nothing', () => {
+  for (const kind of Object.keys(KINDS)) {
+    for (const flags of [{ isCompactSummary: false }, { isVisibleInTranscriptOnly: false }, { isCompactSummary: true }]) {
+      const o = prompt('ship it');
+      const stray = { ...prompt('poll', { ...FUTURE, ...flags }), parentUuid: o.uuid };
+      assert.equal(run(kind, [o, stray, of(stray, said(KINDS[kind].ask)), prompt(KINDS[kind].answer)]), false, `${kind}: ${JSON.stringify(flags)}`);
+    }
+  }
+});
+
 // ---- A3: cut-off origin -----------------------------------------------------------------------------------------------------------
 
 test('#191 A3: a window that starts inside a turn (its prompt cut off) never yields that turn as a reply, for all three recorders', () => {

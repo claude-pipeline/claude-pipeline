@@ -7,6 +7,7 @@ import { MIN_FABLE, compareVersions, parseModelId } from './model-floor.mjs';
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
+import { proofEfforts } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
@@ -1200,7 +1201,7 @@ export function substituteSummary(state) {
 
 // Why ONE recorded substitute review (a round's `substitute`, or the {agent, proof} of a second review) does not stand as proof: [string], one per problem, each led by `label`.
 // The agent is one of the two pinned ones and is the strength the risk needed (`risk`: where the highest risk so far was high needs substitute-fable; a stronger agent than needed is
-// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is high, and a Fable is not below the floor (`gate` = { threshold,
+// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is the agent's (substitute-opus: medium or higher; substitute-fable: high), and a Fable is not below the floor (`gate` = { threshold,
 // allow } as for staleFableRounds: a floor raised between the apply and the merge makes the review stale).
 // `floorOk`: a later whole-PR pass at or above the floor replaced this review's Fable (staleFableRounds' supersession rule): its Fable being old is then no problem. `pr` names the fix.
 function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } = {}) {
@@ -1222,7 +1223,10 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
       if (!floorOk && (stale.length > 0 || current.length === 0)) why(`its Fable ${stale.join(', ') || models.join(', ')} is below the Fable floor ${gate.threshold}: run \`pipeline state fable-refresh${pr === undefined ? '' : ` --pr ${pr}`}\` (one extra Fable pass that re-reviews the whole PR with the current Fable; it is not counted against review.max_rounds)`);
     }
   }
-  if (String(proof?.effort ?? '') !== 'high') why(`effort ${JSON.stringify(proof?.effort ?? null)} is not high`);
+  // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
+  const wantEfforts = proofEfforts(sub.agent);
+  const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
+  if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
   return out;
 }
 
