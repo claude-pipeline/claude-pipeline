@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,6 +147,20 @@ function world(t, { yml = YML(), initFiles = {}, parentYml } = {}) {
       return sha;
     },
     needed(n) { return w.cli(['arbiter', 'needed', '--round', String(n)]); },
+    // What a `needed` of an older install left: the same input without the Reviewer / Brief / Scope header block, digest, tag and stored fields to match. -> the `needed` output with the new digest and tag.
+    legacyInput(n, needed) {
+      const file = join(repo.dir, '.review', `round-${n}`, 'arbiter-input.md');
+      const body = readFileSync(file, 'utf8').replace(/^ROUND: \d+\nINPUT-DIGEST: [0-9a-f]{64}\n\n/, '').replace(/^Reviewer: .*\nBrief: .*\nScope: .*\n/m, '');
+      const digest = createHash('sha256').update(body).digest('hex');
+      writeFileSync(file, `ROUND: ${n}\nINPUT-DIGEST: ${digest}\n\n${body}`);
+      const tag = `pipeline-arbiter R${n} ${digest.slice(0, 8)}`;
+      w.edit((s) => {
+        const a = s.rounds[n - 1].arbiter;
+        for (const k of ['reviewer', 'reviewerReason', 'range', 'inventory']) delete a[k];
+        Object.assign(a, { inputDigest: digest, tag });
+      });
+      return { ...needed, digest, tag };
+    },
     // The base branch (main) gains a file the PR does not touch and is merged into the PR branch cleanly: Codex round n over it is a base-only round.
     mergeMain(n) {
       const from = w.headNow;
@@ -516,10 +531,11 @@ test('arbiter apply: round state from before this change (no brief fields) is th
   const w = fixWorld(t);
   const needed = w.needed(2).json;
   assert.equal(needed.brief, 'fix-verify');
-  w.edit((s) => { for (const k of ['brief', 'effort', 'agent', 'reviewer', 'reviewerReason', 'range', 'inventory']) delete s.rounds[1].arbiter[k]; });
-  const medium = w.apply(2, needed, { effort: 'medium', agentType: 'arbiter-fix' });
+  const legacy = w.legacyInput(2, needed);
+  w.edit((s) => { for (const k of ['brief', 'effort', 'agent']) delete s.rounds[1].arbiter[k]; });
+  const medium = w.apply(2, legacy, { effort: 'medium', agentType: 'arbiter-fix' });
   assertExit(medium, 1, medium.stdout);
-  const high = w.apply(2, needed, { effort: 'high', agentType: 'arbiter' });
+  const high = w.apply(2, legacy, { effort: 'high', agentType: 'arbiter' });
   assertExit(high, 0, high.stdout);
   assert.equal(w.state().rounds[1].arbiter.proofOk, true);
 });
@@ -941,9 +957,23 @@ test('legacy input: a stored arbiter without reviewer / range proves on today\'s
   assertExit(w.codex(1, findingsOf([finding()])), 0);
   const needed = w.cli(['arbiter', 'needed', '--round', '1']);
   assertExit(needed, 0, needed.stdout + needed.stderr);
-  w.edit((s) => { for (const k of ['reviewer', 'reviewerReason', 'range', 'inventory']) delete s.rounds[0].arbiter[k]; });
-  const a = w.apply(1, needed.json, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
+  const legacy = w.legacyInput(1, needed.json);
+  const a = w.apply(1, legacy, { answer: { rulings: [{ id: 'R1-S1', ruling: 'REJECT', confidence: 'high', reasoning: 'src/b.js:3 is fine' }], findings: [] } });
   assertExit(a, 0, a.stdout);
+});
+
+// Failure caught: deleting the stored reviewer from a round whose input carries the digest-bound header skips the header check, so the lower-effort arbiter-fix proves an input that says `Brief: full`.
+test('arbiter apply: a stored reviewer deleted under an input that carries the header is an input-mismatch, not a legacy input', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  assert.equal(needed.json.brief, 'full');
+  w.edit((s) => { delete s.rounds[0].arbiter.reviewer; s.rounds[0].arbiter.brief = 'fix-verify'; });
+  const a = w.apply(1, needed.json, { effort: 'medium', agentType: 'arbiter-fix' });
+  assertExit(a, 1, a.stdout);
+  assert.equal(a.json.error, 'input-mismatch');
+  assert.notEqual(w.state().rounds[0].arbiter.proofOk, true);
 });
 
 // ---- Opus later rounds: deny / selection / retry / cache / coverage / render ---------------------------------------------------------------------------------------------

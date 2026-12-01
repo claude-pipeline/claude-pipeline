@@ -688,8 +688,8 @@ async function neededLocked(values, n, root, ctx) {
 const INPUT_RE = /^ROUND: (\d+)\nINPUT-DIGEST: ([0-9a-f]{64})\n\n([\s\S]*)$/;
 
 // Does the file on disk still hold the input the arbiter was given? Errors are returned, not thrown: they fail the proof.
-// A review input issued by a `needed` that stores a reviewer (stored.reviewer) must also carry the header block of what was stored (Reviewer / Brief / Scope right after the title, then the Range line): the digest
-// covers it, so an edited state that swaps the reviewer, the brief, the scope or the range no longer matches the input the agent read.
+// An input that carries the header block (Reviewer / Brief / Scope right after the title, then the Range line; found in the digest-checked body, never from the stored fields) must match what was stored: the digest
+// covers it, so an edited state that swaps or drops the reviewer, the brief, the scope or the range no longer matches the input the agent read. An input without the block is an older install's.
 const HEADER_RE = /^# (?:Fable|Opus) review, round \d+\nReviewer: (\S+)\nBrief: (\S+)\nScope: (\S+)\n[\s\S]*?^Range: (\S+)$/m;
 function checkInputFile(file, n, digest, stored = null) {
   let text;
@@ -705,10 +705,10 @@ function checkInputFile(file, n, digest, stored = null) {
   if (Number(m[1]) !== n) errors.push(`arbiter-input.md is for round ${m[1]}, not ${n}`);
   if (m[2] !== digest) errors.push('arbiter-input.md header digest differs from the one stored by `arbiter needed`');
   if (sha256(m[3]) !== digest) errors.push('arbiter-input.md body no longer matches the stored digest (edited since `arbiter needed`)');
-  if (errors.length === 0 && typeof stored?.reviewer === 'string' && stored.mode === 'review') {
-    const h = HEADER_RE.exec(m[3]);
+  const h = errors.length === 0 && stored !== null ? HEADER_RE.exec(m[3]) : null;
+  if (h) {
     const want = [stored.reviewer, stored.brief, stored.scope, `${stored.range?.from}..${stored.range?.to}`];
-    if (!h || want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);
+    if (want.some((w, i) => h[i + 1] !== w)) errors.push(`input-mismatch: arbiter-input.md does not state the reviewer / brief / scope / range \`arbiter needed\` stored (${want.join(' ')})`);
   }
   return errors;
 }
