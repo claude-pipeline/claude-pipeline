@@ -2,19 +2,26 @@
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
 import { recordClick } from './owner-go-click.mjs';
 import { replyBeforeToolUse } from './owner-go.mjs';
+import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
 const HEAD = '[claude-pipeline owner-go]';
 
 // #741 (B1b): a live-database click is claimed only when the reply right before its dialog ends with the block (live-db-guard.mjs). The guard says why it refuses only when Claude calls the Supabase write; this says it
-// at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a hidden turn, another turn's block; a progress note only is accepted, see below);
+// at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a hidden turn, another turn's block; a progress note only is accepted when the dialog's question is short enough, see below);
 // silent when the dialog's tool_use entry is not in the transcript yet (no false refusal before the write lands) and for every click that is not a live-database one. null | the line.
 function liveDbDialogRefusal(input, result) {
   if (result?.pending?.kind !== 'live-db' && result?.recorded?.kind !== 'live-db-go') return null;
   let shown;
   try { shown = replyBeforeToolUse(String(input?.transcript_path ?? ''), input?.tool_use_id); } catch { return null; }
   if (shown.reason === undefined || shown.missing === true) return null;
-  // #983: a progress note instead of text is not a refusal: the guard accepts the click on the block the dialog's own question carries (live-db-guard.mjs), so nothing is said here
-  if (shown.progressNote === true) return null;
+  // #983: a progress note instead of text is not a refusal: the guard accepts the click on the block the dialog's own question carries (live-db-guard.mjs), unless that block is over PROGRESS_NOTE_BLOCK_MAX_ROWS screen rows (#989):
+  // then the guard will refuse it at the write, so it is said here, with the same recovery (the block as reply text). The question is title, blank line, block (the guard's own cut); the rows are counted, the block is not rebuilt.
+  if (shown.progressNote === true) {
+    const question = String(input?.tool_input?.questions?.[0]?.question ?? '');
+    const cut = question.indexOf('\n\n');
+    if (cut < 0 || renderedRows(question.slice(cut + 2)) <= PROGRESS_NOTE_BLOCK_MAX_ROWS) return null;
+    shown = { reason: `Claude Code recorded only a progress note before the dialog, and the block in the dialog is over ${PROGRESS_NOTE_BLOCK_MAX_ROWS} screen rows, too tall to count as shown without the reply text` };
+  }
   // a pending click does not say which label the owner chose (the answer is not in the transcript yet), so the recovery is conditional on an approval; a recorded click is a Yes
   const again = 'run live-db present again, end the reply with its block as text (the last thing before the dialog) and show the dialog again, or ask the owner to type the go';
   if (result?.pending) return `${HEAD} the owner's click on the live-database dialog is received, and if it approves the guard will not accept it: ${shown.reason}. Nothing is applied. If the owner chose to apply, ${again}; if they chose not to, stop: nothing is applied`;

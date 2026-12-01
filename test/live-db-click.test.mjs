@@ -380,6 +380,17 @@ test('#983: a dialog whose message holds only a progress note is accepted when t
   assert.equal(w2.apply().decision, 'allow');
 });
 
+test('#989: a progress-note click on a block over the guard\'s row limit is refused at the click, naming the recovery; a block within the limit stays silent', async (t) => {
+  // Failure caught (#989): the click hook saying nothing (then "the click is recorded") for a 45-line block the guard will refuse at the write, so the agent finds out only when the write is denied.
+  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  const line = await clickHookLine(long.input, { home: long.home, now: () => long.t, sleep: noSleep, pollMs: 0, check: OK });
+  assert.match(line ?? '', /will not be accepted.*progress note.*40 screen rows.*end the reply with its block as text/);
+  assert.equal(long.claim().status, 'unverified', 'the guard does refuse it');
+  const short = await world(t, { op: 'data', flush: true, reply: [progress] });
+  assert.doesNotMatch(await clickHookLine(short.input, { home: short.home, now: () => short.t, sleep: noSleep, pollMs: 0, check: OK }) ?? '', /will not be accepted|progress note/);
+});
+
 test('#983: a progress note stands in for the reply only when the question carries the block: a question without it is not claimed; no progress note and no text is still refused', async (t) => {
   // Failure caught: the progress-note exception accepting any click without checking the block, or widening to a turn with no text at all.
   const w = await world(t, { flush: true, reply: [progress] });
