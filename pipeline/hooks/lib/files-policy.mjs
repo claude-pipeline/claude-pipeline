@@ -2559,7 +2559,7 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via, strict: o.strict === true, tree: o.tree === true } : {}) });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via, strict: o.strict === true, tree: o.tree === true, up: o.up === true } : {}) });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
@@ -5926,6 +5926,30 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
     return landings(e, dirs);
   };
+  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found.
+  // Read with the guard's own readText / readDir; a package.json that is missing, too big or not JSON declares none.
+  const workspaceModules = (proj) => {
+    let ws;
+    try { ws = JSON.parse(ctx.readText(pathsFor().join(proj, 'package.json')) ?? 'null')?.workspaces; } catch { return []; }
+    if (ws && !Array.isArray(ws)) ws = ws.packages;
+    if (!Array.isArray(ws)) return [];
+    const found = [];
+    const walk = (base, segs, depth) => {
+      if (found.length >= 64 || depth > 6) return;
+      if (!segs.length) { found.push(pathsFor().join(base, 'node_modules')); return; }
+      const [sg, ...rest] = segs;
+      if (sg === '.' || sg === '') return walk(base, rest, depth + 1);
+      if (!/[*?[]/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
+      if (sg === '**') walk(base, rest, depth + 1); // (zero levels)
+      const names = ctx.readDir(base);
+      if (!Array.isArray(names)) return;
+      if (sg === '**') { for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
+      const re = new RegExp(`^${sg.split('*').map(escapeRe).join('.*')}$`);
+      for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
+    };
+    for (const w of ws.slice(0, 32)) if (typeof w === 'string' && !w.startsWith('!') && !isAbs(w)) walk(proj, toPosix(w).split('/'), 0);
+    return found;
+  };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
   // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
   const judgeWrite = (verb, target, tdirs, dyn, dir = false) => {
@@ -5974,8 +5998,13 @@ function evaluateBashForFilesFrame(command, opts) {
           }
           if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
             if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
-            const absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
-            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && ctx.hitAncestor(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
+            let absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
+            if (r.tree) {
+              // (R3-B1: a plain `npm ci` finds its project by walking up from the directory: the node_modules of each directory above counts too. R3-B2: it also empties the node_modules of every declared workspace of that project)
+              if (r.up && !isAbs(e) && !/[*?[`$]/.test(e)) absP = absP.flatMap((p) => { const up = [p]; for (let q = pathsFor().dirname(pathsFor().dirname(p)); up.length < 64; q = pathsFor().dirname(q)) { up.push(pathsFor().join(q, 'node_modules')); if (pathsFor().dirname(q) === q) break; } return up; });
+              absP = unique(absP.flatMap((p) => [p, ...workspaceModules(pathsFor().dirname(p))]));
+            }
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api))))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
           }
           // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time

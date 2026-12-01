@@ -1741,3 +1741,14 @@ test('#1004: a -c after script\'s typescript file is the child\'s; the util-linu
   assert.ok(!argvs(`script -qc 'git status' /dev/null`).includes('git status /dev/null'));
   assert.ok(argvs(`script -qc '${G}' /dev/null`).includes(G));
 });
+
+// Failure caught (R3-S2): a repeated directory record dropped the `tree` flag of the second (`--prefix x/node_modules --prefix x`, a runner read twice), so `npm ci`'s emptying of x/node_modules was judged as a plain directory.
+test('#991 R3-S2: a repeated record keeps the tree flag; plain `npm ci` walks up, an exact CLI prefix does not, an env prefix or an abbreviation is one more reading', () => {
+  const trees = (line, env) => simpleCommands(line, env ? { env } : {}).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true && o.tree === true).map((o) => ({ target: o.target, up: o.up === true })));
+  assert.deepEqual(trees('npm ci --prefix x/node_modules --prefix x').map((r) => r.target), ['x/node_modules', 'x/node_modules/node_modules']);
+  assert.deepEqual(trees('npx --prefix x/node_modules npm ci --prefix x').map((r) => r.target), ['x/node_modules']);
+  assert.deepEqual(trees('npm ci'), [{ target: 'node_modules', up: true }]);
+  assert.deepEqual(trees('npm ci --pref x').map((r) => r.up), [false, true], 'an abbreviation is read as a prefix too, and the walk up stays');
+  assert.deepEqual(trees('npm_config_prefix=x npm ci').map((r) => r.up), [false, true]);
+  assert.deepEqual(trees('npm ci -C x'), [{ target: 'x/node_modules', up: false }]);
+});

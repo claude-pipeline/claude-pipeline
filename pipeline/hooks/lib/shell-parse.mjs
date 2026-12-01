@@ -812,16 +812,16 @@ export function runnerDirOutputs(argv, env = {}, inherited = {}, session = {}) {
   if (!PACKAGE_RUNNERS.has(name)) return [];
   const npmFamily = name === 'npx' || name === 'npm';
   const out = [];
-  let prefixed = false; // (a prefix of any spelling was read: `npm ci` without one empties the node_modules of the current directory)
+  let prefixed = false; // (R3-B1: npm was given a CLI `--prefix` / `-C` word, exactly spelled: only that moves the project root off the walk up from the current directory; an abbreviation or an environment value is one more reading, never a removal of a check)
   const ci = name === 'npm' && argv.slice(1, argv.includes('--') ? argv.indexOf('--') : undefined).some((w) => NPM_CI_CMDS.has(w)); // (as the scan: every word up to `--`)
   // (npm resolves an empty path OPTION to the current directory, measured: `--logs-dir=` writes its log into the cwd, `--cache=` its `_logs`; an empty ENV value is skipped, see below)
   const add = (dir, layout, via) => {
-    if (typeof dir === 'string' && dir !== '' && ci && layout === 'prefix') prefixed = true;
+    if (typeof dir === 'string' && dir !== '' && ci && layout === 'prefix' && /^-+(?:prefix|C)$/.test(via)) prefixed = true;
     if (typeof dir !== 'string') return;
     const d = dir === '' ? '.' : dir;
     if (!out.some((o) => o.dir === d && o.layout === layout)) out.push({ dir: d, layout, via });
     // (R1-B1: `npm ci` empties the `node_modules` under its prefix, following a link there: the prefix's own `node_modules` is judged too, as the prefix word is)
-    if (ci && layout === 'prefix') { const nd = `${d.replace(/\/+$/, '')}/node_modules`; if (!out.some((o) => o.dir === nd && o.layout === layout)) out.push({ dir: nd, layout, via: `${via}, \`npm ci\` empties its node_modules`, tree: true }); }
+    if (ci && layout === 'prefix') { const nd = `${d.replace(/\/+$/, '')}/node_modules`; const ex = out.find((o) => o.dir === nd && o.layout === layout); if (ex) ex.tree = true; else out.push({ dir: nd, layout, via: `${via}, \`npm ci\` empties its node_modules`, tree: true }); } // (R3-S2: a record already there, spelled without the flag, gets it)
   };
   const pdirs = []; // (#1054: pnpm's `-C D` / `--dir D`, `-C=D`, `-CD`, `--dir=D`: the directory pnpm works in; read only for an install-family subcommand, below)
   // all: the runner reads its options past positionals, up to `--`; else its words end at the first positional. Returns the index of that positional, or -1.
@@ -878,7 +878,7 @@ export function runnerDirOutputs(argv, env = {}, inherited = {}, session = {}) {
     const layout = Object.hasOwn(RUNNER_DIR_ENV, nk) ? RUNNER_DIR_ENV[nk] : cfg !== undefined && Object.hasOwn(RUNNER_DIR_OPTS, cfg) ? runnerDirLayout(cfg, npmFamily) : undefined;
     if (layout !== undefined) add(v, layout, k);
   }
-  if (ci && !prefixed) out.push({ dir: 'node_modules', layout: 'prefix', via: '`npm ci` empties the node_modules of the current directory', tree: true }); // (R2-B1)
+  if (ci && !prefixed) out.push({ dir: 'node_modules', layout: 'prefix', via: '`npm ci` empties the node_modules of its project, found from the current directory upward', tree: true, up: true }); // (R2-B1, R3-B1: `up`: the node_modules of the current directory and of each directory above it)
   return out;
 }
 // (R1-B3) the assignments the commands of the line BEFORE this one made to the shell's own variables: bare `X=v` and the words of `export` / `declare` / `typeset` / `local` / `readonly`, exported or not, as startupValues reads them (more readings, never fewer)
@@ -4152,8 +4152,9 @@ class Parser {
       if (runnerIn === null && !fan) runnerIn = bareRunner(a); // (not behind an xargs / parallel: the pipe is that program's stdin, not the runner's)
       // (#991) a package runner's own directories, read from its argv BEFORE the unwrap (a runner that does not unwrap, `npm view r --cache D`, is read too) with the environment in force here
       if (PACKAGE_RUNNERS.has(base(a[0]))) for (const d of runnerDirOutputs(a, env, lineAssignments(this.ctx.out), this.ctx.sessionEnv)) {
-        const ent = { target: d.dir, wrapper: base(a[0]), chdir, dir: true, layout: d.layout, via: d.via, ...(d.tree ? { tree: true } : {}) };
-        if (!wrapperOuts.some((o) => o.dir === true && o.target === ent.target && o.chdir === ent.chdir && o.layout === ent.layout)) wrapperOuts.push(ent);
+        const ent = { target: d.dir, wrapper: base(a[0]), chdir, dir: true, layout: d.layout, via: d.via, ...(d.tree ? { tree: true } : {}), ...(d.up ? { up: true } : {}) };
+        const dup = wrapperOuts.find((o) => o.dir === true && o.target === ent.target && o.chdir === ent.chdir && o.layout === ent.layout);
+        if (dup) { if (ent.tree) dup.tree = true; if (ent.up) dup.up = true; } else wrapperOuts.push(ent); // (R3-S2: the flags of a repeated record are merged onto the first)
       }
       const un = unwrap(a, this.ctx.runnerPlain);
       if (!un) break;

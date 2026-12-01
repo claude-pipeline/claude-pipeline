@@ -2949,3 +2949,22 @@ test('#991 R1-B3: a runner setting exported (or assigned) earlier on the line re
     'export npm_config_cache=/tmp/c; npm_config_cache= npx ls', 'npx -c true'], 'allow', lk);
   r991(['export npm_config_cache=/tmp/c; npx ls', 'export npm_config_cache=/tmp/c; npm_config_logs_dir=/tmp/l npx ls', 'export HOME=/tmp/h; npx ls', `export npm_config_prefix=./tools; npx ls`], 'allow');
 });
+
+// Failure caught (R3-B1 / R3-B2 / R3-B3): `npm ci` from a subdirectory emptied the PROJECT's node_modules above it (only the current directory's was judged, and an environment prefix switched even that off); the node_modules of a declared workspace
+// was never judged; a node_modules linked to a transcript folder passed the tree check (hitAncestor leaves transcript directories out).
+test('#991 R3: `npm ci` judges the node_modules of every directory above the cwd (an env prefix does not move the project; a CLI prefix does), of the declared workspaces, and a link to a transcript folder', () => {
+  const lnk = (at, to) => ({ existsSync: (p) => p === at, realpath: (p) => (p === at ? to : p) });
+  const above = { ...lnk('/tmp/p/node_modules', R_C), cwd: '/tmp/p/src' };
+  r991(['npm ci', 'npm_config_prefix=/tmp/q npm ci', 'npm ci --pref /tmp/q', 'export npm_config_prefix=/tmp/q; npm ci'], 'deny', above);
+  r991(['npm ci --prefix /tmp/q', 'npm -C /tmp/q ci', 'npm ls'], 'allow', above);
+  r991(['npm ci'], 'allow', { ...lnk('/tmp/p/node_modules', '/tmp/other'), cwd: '/tmp/p/src' });
+  const ws = (json, over = {}) => ({ existsSync: (p) => p === '/tmp/p/packages/a/node_modules', realpath: (p) => (p === '/tmp/p/packages/a/node_modules' ? R_C : p), cwd: '/tmp/p',
+    readText: (p) => (p === '/tmp/p/package.json' ? json : null), readDir: (p) => (p === '/tmp/p/packages' ? ['a', 'b'] : p === '/tmp/p' ? ['packages'] : null), ...over });
+  r991(['npm ci', 'npm ci --prefix /tmp/p'], 'deny', ws('{"workspaces":["packages/*"]}'));
+  r991(['npm ci'], 'deny', ws('{"workspaces":{"packages":["packages/a"]}}'));
+  r991(['npm ci'], 'deny', ws('{"workspaces":["**"]}'));
+  r991(['npm ci'], 'allow', ws('{"workspaces":["tools/*"]}'));
+  r991(['npm ci'], 'allow', ws('{"name":"x"}'));
+  r991(['npm ci'], 'allow', ws('{"workspaces":["packages/*"]}', { realpath: (p) => p }));
+  r991(['npm ci', 'npm --prefix /tmp/p ci'], 'deny', { ...lnk('/tmp/p/node_modules', '/home/u/.claude/projects/-repo'), cwd: '/tmp/p' });
+});
