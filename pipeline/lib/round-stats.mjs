@@ -59,7 +59,7 @@ export function analysePr({ repo, pr, state, record }) {
   let prev = null;
   for (const r of state.rounds) {
     if (!countsTowardCap(r)) {
-      if (r.baseOnly !== true && r.fableRefresh !== true && r.catchUp !== true) prev = r;
+      if (r.baseOnly !== true && r.fableRefresh !== true) prev = r;
       continue;
     }
     k += 1;
