@@ -740,17 +740,81 @@ function screenOutputs(argv, childAt) {
   if (logging && !out.length) out.push({ dyn: 'screenlog.*' }); // (screenlog.%n: a name only known at run time, in the command's directory)
   return out;
 }
+
+// (#991) A package runner's own directory options and config environment: the directories the RUNNER fills (npm's cache and logs, pnpm's store, yarn's cache folder), whatever its child does.
+// Returns [{ dir, layout, via }]. Reads the runner's ORIGINAL argv: its own words only (npx / pnpx / bunx: up to the first positional or `--`; npm: every word up to `--`;
+// pnpm / yarn: the option words before the subcommand, and after exec / dlx up to the first positional or `--`). The option list is a union over the runners.
+// Matching: an exact name is that option only; a long option of 4+ letters that is a prefix of a name counts as it (nopt takes an unambiguous abbreviation: more readings, never fewer), unless the word is itself an
+// option of the runner (`--global` is no abbreviation of `--global-dir`, `--cache` none of `--cache-dir`). Layouts: `npm-cache` = npm's `<dir>/_logs, _cacache, _npx, _tuf, _update-notifier-last-checked` (npx / npm only);
+// `logs` = npm's --logs-dir, whose file names are only known at run time; `prefix` = npm's --prefix, where npm writes nothing (measured); `unknown` = another tool's directory.
+const RUNNER_DIR_OPTS = { cache: 'npm-cache', 'logs-dir': 'logs', prefix: 'prefix', 'store-dir': 'unknown', 'cache-dir': 'unknown', 'virtual-store-dir': 'unknown', 'global-dir': 'unknown', 'cache-folder': 'unknown', 'global-folder': 'unknown' };
+const RUNNER_DIR_ENV = { yarn_cache_folder: 'unknown', yarn_global_folder: 'unknown', bun_install_cache_dir: 'unknown' }; // (the other tools' own keys; npm and pnpm read every option as [p]npm_config_<name>)
+const RUNNER_OTHER_OPTS = new Set(['global', 'globalconfig', 'global-style', 'prefer-offline', 'prefer-online', 'prefer-dedupe', 'cache-min', 'cache-max', 'logs-max', 'loglevel', 'prefer-frozen-lockfile', 'prefer-workspace-packages', 'global-bin-dir']);
+const runnerDirLayout = (n, npmFamily) => (n === 'cache' && !npmFamily ? 'unknown' : RUNNER_DIR_OPTS[n]); // (`--cache` is npm's; pnpm / yarn / bun spell it --cache-dir / --cache-folder: not measured, unknown layout)
+const runnerDirLayouts = (opt, npmFamily) => {
+  if (Object.hasOwn(RUNNER_DIR_OPTS, opt)) return [runnerDirLayout(opt, npmFamily)];
+  if (RUNNER_OTHER_OPTS.has(opt) || opt.length < 4) return [];
+  const out = new Set();
+  for (const n of Object.keys(RUNNER_DIR_OPTS)) if (n.startsWith(opt)) out.add(runnerDirLayout(n, npmFamily));
+  return [...out];
+};
+export function runnerDirOutputs(argv, env = {}) {
+  const name = base(argv[0] ?? '');
+  if (!PACKAGE_RUNNERS.has(name)) return [];
+  const npmFamily = name === 'npx' || name === 'npm';
+  const out = [];
+  // (npm resolves an empty path OPTION to the current directory, measured: `--logs-dir=` writes its log into the cwd, `--cache=` its `_logs`; an empty ENV value is skipped, see below)
+  const add = (dir, layout, via) => { if (typeof dir !== 'string') return; const d = dir === '' ? '.' : dir; if (!out.some((o) => o.dir === d && o.layout === layout)) out.push({ dir: d, layout, via }); };
+  // all: the runner reads its options past positionals, up to `--`; else its words end at the first positional. Returns the index of that positional, or -1.
+  const scan = (from, all) => {
+    for (let i = from; i < argv.length; i++) {
+      const t = argv[i];
+      if (t === '--') return -1;
+      if (t.length < 2 || t[0] !== '-') { if (all) continue; return i; }
+      if (t === '-c' || t === '--call') { i++; continue; } // (the child's text)
+      if (t.startsWith('--call=')) continue;
+      const eq = t.indexOf('=');
+      if (t[1] === '-') {
+        const opt = eq < 0 ? t.slice(2) : t.slice(2, eq);
+        const layouts = runnerDirLayouts(opt, npmFamily);
+        if (layouts.length) {
+          const v = eq >= 0 ? t.slice(eq + 1) : argv[i + 1];
+          for (const l of layouts) add(v, l, `--${opt}`);
+          if (eq < 0 && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; // (a word after the option is its value; one that starts with `-` is ALSO read as an option)
+          continue;
+        }
+      }
+      if (npmFamily && t === '-C') { add(argv[i + 1], 'prefix', '-C'); if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; continue; } // (npm's shorthand of --prefix)
+      if (eq >= 0 || RUN_BOOL.has(t) || RUN_INFO.has(t) || /^-p./.test(t)) continue;
+      if (RUN_VALUE.has(t)) { i++; continue; }
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; // (an option not known: the next word may be its value (npx-cli); the walk goes on after it)
+    }
+    return -1;
+  };
+  if (name === 'npm') scan(1, true);
+  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); }
+  else scan(1, false);
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (typeof v !== 'string' || v === '' || envUnset(env, k) === true) continue; // (npm skips an empty environment value; a key that was removed again is gone; an unsure removal (null) is kept)
+    if (k === 'HOME') { if (npmFamily) add(`${v.replace(/\/+$/, '')}/.npm`, 'npm-cache', 'HOME'); continue; } // (measured: HOME=D writes D/.npm/_logs)
+    const nk = String(k).toLowerCase().replace(/-/g, '_');
+    const cfg = /^p?npm_config_(.+)$/.exec(nk)?.[1].replace(/_/g, '-');
+    const layout = Object.hasOwn(RUNNER_DIR_ENV, nk) ? RUNNER_DIR_ENV[nk] : cfg !== undefined && Object.hasOwn(RUNNER_DIR_OPTS, cfg) ? runnerDirLayout(cfg, npmFamily) : undefined;
+    if (layout !== undefined) add(v, layout, k);
+  }
+  return out;
+}
 // Every wrapper has an answer: a function (its output words), 'none' (it writes no file of its own) or 'shell' (its text becomes `sh -c`, which the shell-hand rule reads). A test walks WRAPPER_NAMES.
 export const WRAPPER_OUTPUTS = {
   script: scriptOutputs, time: timeOutputs, flock: flockOutputs, screen: screenOutputs, nohup: () => [{ tty: 'nohup.out' }],
-  env: 'none', unbuffer: 'none', taskset: 'none', 'sandbox-exec': 'none', ssh: 'shell', parallel: 'shell', wsl: 'none', npx: 'none', bunx: 'none', pnpx: 'none', npm: 'none', pnpm: 'none', yarn: 'none',
+  env: 'none', unbuffer: 'none', taskset: 'none', 'sandbox-exec': 'none', ssh: 'shell', parallel: 'shell', wsl: 'none', npx: runnerDirOutputs, bunx: runnerDirOutputs, pnpx: runnerDirOutputs, npm: runnerDirOutputs, pnpm: runnerDirOutputs, yarn: runnerDirOutputs,
   command: 'none', builtin: 'none', noglob: 'none', nocorrect: 'none', '-': 'none', exec: 'none', setsid: 'none', nice: 'none', ionice: 'none', stdbuf: 'none', timeout: 'none', xargs: 'none',
   sudo: 'none', doas: 'none', su: 'shell', arch: 'none', caffeinate: 'none', busybox: 'none',
 };
 // the candidate output words of the wrapper argv[0] (a string, or { dyn } / { tty } for a name known only at run time / written only under a terminal); childAt: where the child command starts in argv
 export function wrapperOutputs(argv, childAt = argv.length) {
   const f = WRAPPER_OUTPUTS[base(argv[0] ?? '')];
-  if (typeof f !== 'function') return [];
+  if (typeof f !== 'function' || f === runnerDirOutputs) return []; // (#991: a runner's directories are collected by process() itself, before the unwrap)
   const seen = new Set();
   return f(argv, childAt).filter((w) => { const k = typeof w === 'string' ? w : JSON.stringify(w); if (seen.has(k) || (typeof w === 'string' && w === '')) return false; seen.add(k); return true; });
 }
@@ -3956,13 +4020,18 @@ class Parser {
     for (let guard = 0; guard < 32 && a.length; guard++) {
       if (base(a[0]) === 'xargs' || base(a[0]) === 'parallel') fanRuns = true;
       if (runnerIn === null && !fan) runnerIn = bareRunner(a); // (not behind an xargs / parallel: the pipe is that program's stdin, not the runner's)
+      // (#991) a package runner's own directories, read from its argv BEFORE the unwrap (a runner that does not unwrap, `npm view r --cache D`, is read too) with the environment in force here
+      if (PACKAGE_RUNNERS.has(base(a[0]))) for (const d of runnerDirOutputs(a, env)) {
+        const ent = { target: d.dir, wrapper: base(a[0]), chdir, dir: true, layout: d.layout, via: d.via };
+        if (!wrapperOuts.some((o) => o.dir === true && o.target === ent.target && o.chdir === ent.chdir && o.layout === ent.layout)) wrapperOuts.push(ent);
+      }
       const un = unwrap(a, this.ctx.runnerPlain);
       if (!un) break;
       { // (#902) the wrapper's own output words, with the directory as it is BEFORE this wrapper's own -C (where the wrapper starts: `env -C D script -q x.log ls` writes D/x.log, `script -q x.log env -C D ls` writes ./x.log)
         const tail = un.argv.length <= a.length && un.argv.every((w, k) => w === a[a.length - un.argv.length + k]) ? a.length - un.argv.length : a.length;
         for (const w of wrapperOutputs(a, tail)) {
           const ent = typeof w === 'string' ? { target: w, wrapper: base(a[0]), chdir } : { target: w.dyn ?? w.tty, wrapper: base(a[0]), chdir, ...(w.dyn !== undefined ? { dyn: true } : {}), ...(w.tty !== undefined ? { tty: true, pty: ptyGiven } : {}) };
-          if (!wrapperOuts.some((o) => o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty)) wrapperOuts.push(ent);
+          if (!wrapperOuts.some((o) => o.dir !== true && o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty)) wrapperOuts.push(ent);
         }
         if (['script', 'screen', 'unbuffer', 'ssh'].includes(base(a[0]))) ptyGiven = true;
       }

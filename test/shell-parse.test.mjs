@@ -1579,6 +1579,7 @@ test('#902: every wrapper the parser unwraps has an output disposition (a reader
   assert.deepEqual(missing, [], 'wrappers with no disposition');
   for (const n of SP.WRAPPER_NAMES) assert.ok(typeof SP.WRAPPER_OUTPUTS[n] === 'function' || ['none', 'shell'].includes(SP.WRAPPER_OUTPUTS[n]), n);
   for (const n of ['script', 'time', 'flock', 'screen']) assert.equal(typeof SP.WRAPPER_OUTPUTS[n], 'function', n);
+  for (const n of ['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn']) assert.equal(typeof SP.WRAPPER_OUTPUTS[n], 'function', `#991: ${n} answers with its directory reader`);
 });
 
 // ---- #990: `script -- CMD` (util-linux) runs CMD; the child split read only the BSD form (the first word after `--` was taken as the log file) ------------------------------------
@@ -1593,4 +1594,112 @@ test('#990: the words after `script ... --` are a command too, when util-linux w
   // two operands before the `--` is no util-linux command (it refuses), and a child's own `--` is the child's: no extra command
   assert.ok(!argvs('script -q /dev/null grep -- hooks').includes('hooks'));
   assert.ok(!argvs('script -q /dev/null cat -- /tmp/x').includes('/tmp/x'));
+});
+
+// ---- #991: a package runner's own cache / logs / store directory is a write the RUNNER makes, whatever its child does ---------------------------------------------------------------
+// The failure: `npx --cache <protected dir> ls` left the parser with `ls` only (skipOpts dropped the option and its value, WRAPPER_OUTPUTS said the runners write 'none'), so the runner filled the
+// protected directory with its debug log / cache and no guard ever saw the path. Records are `{ target, wrapper, dir: true, layout, via }` on the emitted command's wrapperOuts; the child argv is unchanged.
+// Platform facts the rows rest on (npm 11.11.0, macOS, 12-01): `--cache D` writes D/_logs/<ts>-debug-0.log; `--prefix D` writes NOTHING in D; an EMPTY `--cache=` / `--logs-dir=` writes into the current directory;
+// an empty env value is skipped; `HOME=D` writes D/.npm/_logs; `npx --foo bar --cache D` and `npm exe --cache D` use D; `npx --cach D` is refused by npm (ambiguous) but kept as a reading.
+const dirRecs = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true).map((o) => ({ target: o.target, wrapper: o.wrapper, dir: o.dir, layout: o.layout })));
+const rec = (target, wrapper, layout) => ({ target, wrapper, dir: true, layout });
+
+test('#991: each runner family records its own directory option (exact { target, wrapper, dir, layout }) and the child argv stays what main gave', () => {
+  const rows = [
+    ['npx --cache /x ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npx --cache=/x ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npm exec ls --cache /x', [rec('/x', 'npm', 'npm-cache')], 'ls --cache /x'], // (npm exec: the child keeps every word after it, as on main)
+    ['npm exec --cache /x -- ls', [rec('/x', 'npm', 'npm-cache')], 'ls'],
+    ['npx --logs-dir=/x ls', [rec('/x', 'npx', 'logs')], 'ls'],
+    ['npx --logs-d=/x ls', [rec('/x', 'npx', 'logs')], 'ls'],
+    ['pnpm dlx --store-dir=/x ls', [rec('/x', 'pnpm', 'unknown')], 'ls'],
+    ['pnpm dlx --cache-dir=/x ls', [rec('/x', 'pnpm', 'unknown')], 'ls'],
+    ['yarn dlx --cache-folder=/x ls', [rec('/x', 'yarn', 'unknown')], 'ls'],
+    ['bunx --cache-dir=/x ls', [rec('/x', 'bunx', 'unknown')], 'ls'],
+    ['pnpx --prefix /x ls', [rec('/x', 'pnpx', 'prefix')], 'ls'],
+    ['npx -C /x ls', [rec('/x', 'npx', 'prefix')], null], // (null: main's own child reading of this option is its quirk, unchanged and not pinned here)
+    ['npm exec --prefi /x ls', [rec('/x', 'npm', 'prefix')], null],
+    ['npm_config_prefix=/x npx ls', [rec('/x', 'npx', 'prefix')], 'ls'],
+    ['npm_config_cache=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['NPM_CONFIG_CACHE=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['env npm_config_cache=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npm_config_logs_dir=/x npx ls', [rec('/x', 'npx', 'logs')], 'ls'],
+  ];
+  for (const [line, want, child] of rows) {
+    assert.deepEqual(dirRecs(line), want, line);
+    if (child !== null) assert.ok(argvs(line).includes(child), `${line}: child argv ${JSON.stringify(argvs(line))}`);
+  }
+});
+
+// Failure caught (R2-1): the records were taken only for a runner that unwraps, so `npm --cache D exec ls` (npm is not unwrapped before `exec`), `npm exe ls` and `npm view r --cache D` filled D unseen.
+test('#991: a runner that does not unwrap (npm view, npm before exec, exe, pnpm --store-dir dlx) is read too, and its argv is untouched', () => {
+  for (const [line, want] of [
+    ['npm --cache /x exec ls', rec('/x', 'npm', 'npm-cache')], ['npm exe --cache /x ls', rec('/x', 'npm', 'npm-cache')], ['npm view r --cache /x', rec('/x', 'npm', 'npm-cache')],
+    ['npm install --cache /x', rec('/x', 'npm', 'npm-cache')], ['pnpm --store-dir /x dlx ls', rec('/x', 'pnpm', 'unknown')], ['npx --foo bar --cache /x ls', rec('/x', 'npx', 'npm-cache')],
+  ]) assert.deepEqual(dirRecs(line), [want], line);
+  assert.ok(argvs('npm view r --cache /x').includes('npm view r --cache /x'), 'a runner that does not unwrap is still the emitted command');
+  assert.ok(argvs('npm --cache /x exec ls').includes('npm --cache /x exec ls'), 'npm with an option before exec is not unwrapped (as on main)');
+});
+
+// Failure caught: an option of the CHILD read as the runner's (`npx eslint --cache .` would record `.`), `--global` read as an abbreviation of `--global-dir` (`npm install --global typescript` recorded `typescript`),
+// and an exact `--cache` read ALSO as an abbreviation of `--cache-dir` (two records, the second judged as an unknown layout: `npx --cache ~/.claude ls` refused, the cap row off by one).
+test('#991: option matching: the child\'s option is no record; an exact name is that option only; a word that is itself an option of the runner is never an abbreviation', () => {
+  for (const line of ['npx eslint --cache .', 'npx node -e 0 --cache /x', 'npm install --global typescript', 'npm install --globalconfig /x', 'npm install --global-style', 'npm ci --prefer-offline x', 'npm install --cache-min 5 y',
+    'npm ls --logs-max 3', 'npm ls --loglevel silent', 'npx -c "echo --cache /x"', 'pnpm eslint --cache-dir /x', 'npm run lint -- --cache /x', 'npx ls', 'ls --cache /x']) assert.deepEqual(dirRecs(line), [], line);
+  assert.deepEqual(dirRecs('npx --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], 'exactly one record: --cache is not also --cache-dir');
+  assert.deepEqual(dirRecs('pnpm dlx --cache /x ls'), [rec('/x', 'pnpm', 'unknown')], 'pnpm has no npm-cache layout');
+  assert.deepEqual(dirRecs('bunx --cache /x ls'), [rec('/x', 'bunx', 'unknown')]);
+  // --cach is not a real npm abbreviation (ambiguous) but is kept as more readings: the npm layout is among them
+  assert.ok(dirRecs('npx --cach /x ls').some((r) => r.target === '/x' && r.layout === 'npm-cache'));
+});
+
+// Failure caught: an EMPTY option value was dropped, but npm resolves it to the current directory: `cd <hooks> && npx --logs-dir= ls` wrote the debug log into the hooks directory unseen. An empty ENV value is skipped by npm: no record.
+test('#991: an empty option value is the current directory ("."); an empty environment value gives no record', () => {
+  for (const [line, layout] of [['npx --logs-dir= ls', 'logs'], ['npx --cache= ls', 'npm-cache'], ['npx --cache "" ls', 'npm-cache'], ["npm ls --logs-dir ''", 'logs']]) assert.deepEqual(dirRecs(line), [rec('.', line.startsWith('npm ') ? 'npm' : 'npx', layout)], line);
+  for (const line of ['npm_config_cache= npx ls', 'npm_config_logs_dir= npx ls', 'HOME= npx ls']) assert.deepEqual(dirRecs(line), [], line);
+});
+
+// Failure caught (edit 7): `npx --cach --cache H ls` — a walk that lets the unknown-looking `--cach` take `--cache` as its value never read H (npm uses H).
+test('#991: the walk: a dash-leading word after a directory option is also read as an option; npx stops at its first positional, npm reads past it up to `--`, pnpm / yarn read nothing after another subcommand', () => {
+  assert.ok(dirRecs('npx --cach --cache /x ls').some((r) => r.target === '/x' && r.layout === 'npm-cache'));
+  assert.deepEqual(dirRecs('npx --foo bar --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], 'an unknown option may take `bar`; the walk goes on');
+  assert.deepEqual(dirRecs('npx -c "echo hi" --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], '-c text is the child\'s');
+  assert.deepEqual(dirRecs('npx -p typescript --cache /x tsc'), [rec('/x', 'npx', 'npm-cache')], 'a RUN_VALUE option skips its value');
+  assert.deepEqual(dirRecs('npx eslint --cache /x'), [], 'npx stops at the first positional');
+  assert.deepEqual(dirRecs('npm exec node --cache /x -- -e 0'), [rec('/x', 'npm', 'npm-cache')], 'npm reads past positionals');
+  assert.deepEqual(dirRecs('npm exec -- ls --cache /x'), [], 'and stops at --');
+  assert.deepEqual(dirRecs('pnpm ls --store-dir /x'), [], 'pnpm: nothing after another subcommand');
+  assert.deepEqual(dirRecs('pnpm exec --store-dir /x ls'), [rec('/x', 'pnpm', 'unknown')]);
+});
+
+// Failure caught (edit 6): env keys the list did not hold (`pnpm_config_cache_dir`, `npm_config_virtual_store_dir`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`) and `HOME`, under which npm writes <HOME>/.npm/_logs.
+test('#991: environment keys: every [p]npm_config_<directory option>, the yarn / bun keys, and HOME for npx / npm (<HOME>/.npm, the npm layout); removal by env -u / -i is honoured; an unsure env option keeps it', () => {
+  for (const [line, want] of [
+    ['pnpm_config_cache_dir=/x pnpm dlx ls', rec('/x', 'pnpm', 'unknown')], ['npm_config_virtual_store_dir=/x npx ls', rec('/x', 'npx', 'unknown')], ['npm_config_global_dir=/x npx ls', rec('/x', 'npx', 'unknown')],
+    ['NPM_CONFIG_STORE_DIR=/x npx ls', rec('/x', 'npx', 'unknown')], ['YARN_CACHE_FOLDER=/x yarn dlx ls', rec('/x', 'yarn', 'unknown')], ['YARN_GLOBAL_FOLDER=/x yarn dlx ls', rec('/x', 'yarn', 'unknown')],
+    ['BUN_INSTALL_CACHE_DIR=/x bunx ls', rec('/x', 'bunx', 'unknown')], ['HOME=/x npx ls', rec('/x/.npm', 'npx', 'npm-cache')], ['HOME=/x/ npm ls', rec('/x/.npm', 'npm', 'npm-cache')], ['env HOME=/x npx ls', rec('/x/.npm', 'npx', 'npm-cache')],
+  ]) assert.deepEqual(dirRecs(line), [want], line);
+  assert.deepEqual(dirRecs('HOME=/x pnpm dlx ls'), [], 'HOME is npm\'s: no pnpm record');
+  assert.deepEqual(dirRecs('HOME=/x ls'), [], 'only a runner is read');
+  assert.deepEqual(dirRecs('npm_config_cache=/x env -u npm_config_cache npx ls'), [], 'removed again before the runner');
+  assert.deepEqual(dirRecs('env -i npm_config_cache=/x npx ls'), [rec('/x', 'npx', 'npm-cache')], '-i clears the environment, then the assignment is set');
+  assert.deepEqual(dirRecs('npm_config_cache=/x env --foo npx ls'), [rec('/x', 'npx', 'npm-cache')], 'an unknown env option: the removal may not have happened');
+});
+
+// Failure caught: the file-record dedupe merged a file and a directory of one name (`time -o c npx --cache c ls`), hiding one of them; a repeated directory must count once for the cap.
+test('#991: a directory record and a file record of one name are two records; a repeated directory is one', () => {
+  const c = simpleCommands('time -o c npx --cache c ls')[0];
+  assert.deepEqual(c.wrapperOuts.map((o) => [o.target, o.dir === true]).sort(), [['c', false], ['c', true]]);
+  assert.equal(simpleCommands('npx --cache /x --cache /x ls')[0].wrapperOuts.length, 1);
+});
+
+// Failure caught: the shared cap of 16 was off by one for a `--cache` (two records) or the dir records escaped it; the over-cap text names "output files" and the git guard refuses a truncated line too.
+test('#991: the 16-record cap counts directory records: 15 files + 1 --logs-dir is allowed, 15 files + 2 directories is truncated; a `--cache` is one record', () => {
+  const t15 = Array.from({ length: 15 }, (_, i) => `time -o /tmp/t${i}`).join(' ');
+  assert.equal(simpleCommands(`${t15} npx --logs-dir /tmp/l ls`).truncated, false);
+  assert.equal(simpleCommands(`${t15} npx --cache /tmp/c ls`).truncated, false, 'one record, not two');
+  const over = simpleCommands(`${t15} npx --logs-dir /tmp/l --cache /tmp/c ls`);
+  assert.equal(over.truncated, true);
+  assert.match(over.refused ?? '', /more than 16 possible output files/);
+  assert.equal(simpleCommands(`npx ${Array.from({ length: 17 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`).truncated, true);
 });
