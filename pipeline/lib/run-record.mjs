@@ -5,7 +5,7 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { MARKERS, clip, line } from './render.mjs';
 import { MAX_PROOFS, MAX_PROOF_STEP } from './config.mjs';
-import { applyCostPatch, costLines, costShapeProblem, setGuardBlocks } from './run-cost.mjs';
+import { applyCostPatch, costLines, costShapeProblem } from './run-cost.mjs';
 
 export const RECORD_VERSION = 1;
 
@@ -294,9 +294,7 @@ export function applyCheckpoint(record, patch, { host, now }) {
   if (patch.cliVersion !== undefined) next.cliVersion = patch.cliVersion;
   if (patch.cost != null) {
     if (!isPlainObject(patch.cost)) throw new Error('cost must be an object');
-    let cost = applyCostPatch(next.cost, patch.cost);
-    if (patch.cost.guardBlocks !== undefined) cost = setGuardBlocks(cost, patch.cost.guardBlocks, patch.cost.guardBySession);
-    next.cost = cost;
+    next.cost = applyCostPatch(next.cost, patch.cost);
   }
   // A resumed record stays resumed: `null` / absent never clears it (only a record made fresh can lack it).
   if (patch.resumed != null) {

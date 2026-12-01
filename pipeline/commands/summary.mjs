@@ -117,7 +117,7 @@ export const run = guarded(async (argv, ctx) => {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   const ciUsage = await pushedWhileReadyOf({ root, gh, pr }); // ci.draft_while_iterating only; report only, never throws
   return guardGh(async () => {
-    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid']);
+    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid', 'id']);
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
     const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note });
@@ -126,7 +126,7 @@ export const run = guarded(async (argv, ctx) => {
     const usageText = codexUsageSuffix(usage);
     const agentLogLine = buildAgentLogLine({ state, pr, title, outcome }) + usageText;
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
-    const existing = readSummaryComment(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const guard = guardBlocksFor(existing, values.session ?? [], ctx);
     const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
@@ -134,7 +134,7 @@ export const run = guarded(async (argv, ctx) => {
       outcome, detail, agentLogLine, host: hostname(), now: Date.now(), sessions: values.session, guardBlocks: guard.blocks, guardBySession: guard.bySession,
     });
     warnings.push(...guard.warnings, ...ciUsage.warnings);
-    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
+    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
     const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;

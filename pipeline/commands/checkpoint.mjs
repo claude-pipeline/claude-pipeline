@@ -133,7 +133,7 @@ export const run = guarded(async (argv, ctx) => {
       patch.resumed = { at: new Date().toISOString(), host: hostname(), head: local };
     }
 
-    const existing = readSummaryComment(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
     warnings.push(...base.warnings);
@@ -150,7 +150,7 @@ export const run = guarded(async (argv, ctx) => {
       postResumedEvent(gh, pr, patch.resumed);
     }
     // (the guarded writer re-reads first, which only narrows the window for a concurrent writer's `resumed` mark: the run-resumed event is the durable evidence)
-    const posted = writeRunRecord(gh, pr, { record, skipResumedEvent: Boolean(values.resumed), retry: true });
+    const posted = writeRunRecord(gh, pr, { record, skipResumedEvent: Boolean(values.resumed), retry: true, prNode: view.id });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };

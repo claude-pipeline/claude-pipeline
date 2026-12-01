@@ -11,7 +11,8 @@ import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { readSummaryComment, writeSummaryComment } from './summary-comment.mjs';
 
-export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName']);
+// (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
+export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
 
 // The record to build on: the one in the summary comment when it is readable and belongs to this PR, else a fresh one
 // (with a warning when a record existed but was not usable). `existing` is a readSummaryComment result.
@@ -59,8 +60,8 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
 // `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
 // the run recorder never does, so merge, update-branch and cost never sleep).
-export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false }) {
-  const fresh = readSummaryComment(gh, pr);
+export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
+  const fresh = readSummaryComment(gh, pr, { prNode });
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
   let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
@@ -124,7 +125,7 @@ export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.
           previous = base.record;
           return applyCheckpoint(base.record, patch, { host, now: now() });
         };
-        const posted = writeRunRecord(gh, pr, { record: build, host, now: now() });
+        const posted = writeRunRecord(gh, pr, { record: build, host, now: now(), prNode: view.id });
         posted.warnings.forEach(warn);
         return posted.record;
       } catch (err) {

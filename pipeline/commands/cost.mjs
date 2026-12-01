@@ -3,17 +3,14 @@
 // by phase and role. The PR's cost is the replay of those comments on top of the run record's own cost section (run-cost.mjs#prCost): no
 // writer can overwrite another's booking, because nothing is ever edited. `--retry` counts a retry; `--session ID` names a Claude session of this run
 // (its guard denies are counted at `P summary`). Display only: a failure is a warning or an exit code, never a decision of the pipeline.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
-import { OutboundScanBlocked, createGitHub, guardGh } from '../lib/github.mjs';
-import { GhError } from '../lib/proc.mjs';
-import { VIEW_FIELDS } from '../lib/run-progress.mjs';
-import { costBookingProblem, postEvent } from '../lib/run-events.mjs';
-import { summaryFromComments } from '../lib/summary-comment.mjs';
-import { PRICE_TABLE_DATE, costReport, modelFamily, normalisePhase, normaliseRole, priceMessage, usageFromTranscript } from '../lib/run-cost.mjs';
+import { createGitHub, guardGh } from '../lib/github.mjs';
+import { postCostBooking } from '../lib/cost-booking.mjs';
+import { PRICE_TABLE_DATE, modelFamily, normalisePhase, normaliseRole, priceMessage, usageFromTranscript } from '../lib/run-cost.mjs';
 
 export const meta = {
   summary: 'book tokens / USD / retries of one agent call as its own PR comment (the PR cost shown by `P summary` is their sum)',
@@ -57,15 +54,6 @@ export function transcriptUsage(file, root, defaultModel, { sleep = sleepSync, t
   if (size > MAX_TRANSCRIPT_BYTES) throw new UsageError(`--from-transcript: ${file} is ${size} bytes, at most ${MAX_TRANSCRIPT_BYTES} allowed`);
   return usageFromTranscript(readFileSync(abs, 'utf8'), { defaultModel });
 }
-
-// What this booking added to the total: its contribution to the replay (the total after it minus the total before it, in comment-id order: AFTER the transcript dedupe, so it can be less than the entry)
-// plus what the entry names. null for a retry / session-only booking.
-function callOf(entry, added) {
-  if (entry === undefined || added === undefined) return null;
-  return { ...added, phase: entry.phase, role: entry.role, ...(entry.round !== undefined ? { round: entry.round } : {}) };
-}
-
-const sayErr = (err) => String(err?.message ?? err).slice(0, 200);
 
 export const run = guarded(async (argv, ctx) => {
   const { values } = parseCommandArgs(argv, {
@@ -149,67 +137,13 @@ export const run = guarded(async (argv, ctx) => {
   if (emptyTranscript && !values.session?.length) {
     return { exitCode: EXIT.OK, output: { ok: true, recorded: false, skipped: 'empty-transcript', bucketed: false, call: null, cost: null, warnings: notes } };
   }
-  // One id per `P cost` run, kept in the booking: the way to find out whether a booking whose answer got lost reached the PR, and what a replay deduplicates by.
-  const id = randomUUID();
-  const data = { ...patch.cost, id };
-  const problem = costBookingProblem(data);
-  const sentence = patch.cost.entry
-    ? `Cost booked: ${patch.cost.entry.phase} / ${patch.cost.entry.role}${patch.cost.entry.round !== undefined ? `, round ${patch.cost.entry.round}` : ''}, ${patch.cost.transcript ? `transcript total so far $${patch.cost.entry.usd} (the PR's cost adds only what it gained since its last booking)` : `$${patch.cost.entry.usd}`}. Never edited: the PR's cost adds these comments up.`
-    : "Cost booking: a retry or a session. Never edited: the PR's cost adds these comments up.";
-  const recorded = !emptyTranscript;
-
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const refused = (why) => ({ exitCode: EXIT.FAILED, output: { ok: false, recorded: false, bucketed: false, call: null, cost: null, warnings: [...notes, `not booked: ${why}`] } });
-    if (problem !== null) return refused(problem);
-    // Before the post: the PR must be one (createComment accepts a plain issue too), and the repo is looked up (the outbound scan needs it): a failure here means nothing was posted.
-    try {
-      gh.repo();
-      gh.prView(pr, [...VIEW_FIELDS]);
-    } catch (err) {
-      return refused(sayErr(err));
-    }
-    let postError = null;
-    try {
-      postEvent(gh, pr, 'cost-booking', id, sentence, data);
-    } catch (err) {
-      // An outbound-scan refusal (or any error that is not gh's) is thrown BEFORE anything is sent: definitely not booked. A gh error may be a lost answer to a POST that landed.
-      if (!(err instanceof GhError) || err instanceof OutboundScanBlocked) return refused(sayErr(err));
-      postError = err;
-    }
-    // One listing: the booking's own contribution and the new total come from the same replay.
-    let found = null;
-    let listError = null;
-    try {
-      const me = gh.viewer();
-      found = summaryFromComments(gh.listComments(pr), me, pr);
-    } catch (err) {
-      listError = err;
-    }
-    const visible = found?.costBookings.bookings.some((b) => b.id === id) === true;
-    if (postError !== null && !visible) {
-      return {
-        exitCode: EXIT.FAILED,
-        output: {
-          ok: false, recorded: false, outcome: 'unknown', id, bucketed: false, call: null, cost: null,
-          warnings: [...notes, `the booking may or may not exist (posting it failed: ${sayErr(postError)}${listError ? `; the PR's comments could not be read: ${sayErr(listError)}` : ''}): look for id ${id} on the PR before booking again`],
-        },
-      };
-    }
-    const base = { ok: true, recorded, ...(emptyTranscript ? { skipped: 'empty-transcript' } : {}), id, bucketed };
-    if (!visible) {
-      return {
-        exitCode: EXIT.OK,
-        output: { ...base, confirmed: false, call: null, cost: null, warnings: [...notes, `booked (id ${id}); total not confirmed${listError ? ` (the PR's comments could not be read: ${sayErr(listError)})` : ' (the booking is not in the PR comments yet)'}: do NOT book this call again`] },
-      };
-    }
-    const eff = found.cost;
-    const warnings = [...notes, ...eff.warnings];
-    if (postError !== null) warnings.push(`posting the booking reported an error (${sayErr(postError)}), but it is on the PR (id ${id})`);
-    if (eff.unavailable !== undefined) {
-      warnings.push(`booked (id ${id}); cost unavailable: ${eff.unavailable}`);
-      return { exitCode: EXIT.OK, output: { ...base, confirmed: true, call: null, cost: null, warnings } };
-    }
-    return { exitCode: EXIT.OK, output: { ...base, confirmed: true, call: callOf(patch.cost.entry, eff.contributions.get(id)), cost: costReport(eff.cost), warnings } };
+    const { exitCode, output } = postCostBooking(gh, pr, patch.cost);
+    const posted = output.recorded === true;
+    return {
+      exitCode,
+      output: { ...output, recorded: posted && !emptyTranscript, ...(emptyTranscript ? { skipped: 'empty-transcript' } : {}), bucketed: output.ok === true && bucketed, warnings: [...notes, ...output.warnings] },
+    };
   });
 });

@@ -160,9 +160,9 @@ export function addRetries(cost, n = 1) {
   return next;
 }
 
-// The cost part of a run-record patch (everything but the guard-deny counts): { entry, transcript?, retries?, sessions? } applied to `cost` in this order. Returns a NEW cost
+// The cost part of a run-record patch: { entry, transcript?, retries?, sessions?, guardBlocks?, guardBySession? } applied to `cost` in this order. Returns a NEW cost
 // (the input is not touched; a patch with none of the parts returns `cost` as it is). The ONE place the arithmetic lives: the record path (applyCheckpoint) and the replay of
-// the append-only cost bookings (prCost) both call it, so the two can never disagree. Throws, naming the field, on a malformed patch.
+// the append-only cost bookings (cost-booking.mjs#prCost) both call it, so the two can never disagree. Throws, naming the field, on a malformed patch.
 export function applyCostPatch(cost, patchCost, { evict = true } = {}) {
   if (!isPlainObject(patchCost)) throw new Error('cost must be an object');
   let next = cost;
@@ -173,41 +173,8 @@ export function applyCostPatch(cost, patchCost, { evict = true } = {}) {
   }
   if (patchCost.retries !== undefined) next = addRetries(next, patchCost.retries);
   if (patchCost.sessions !== undefined) next = addSessions(next, patchCost.sessions, { evict });
+  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession);
   return next;
-}
-
-// ---- the cost of a PR as the append-only bookings say it ------------------------------------------------------------
-
-// The PR's cost: a base (the cost section of the run record, written by an older CLI or by the summary / checkpoint writers; absent => nothing) with every
-// booking (`bookings`: [{ id, data }] in GitHub comment-id order, `data` a cost patch) applied on top through applyCostPatch, the arithmetic the record path uses, so a replay
-// equals what the old read-modify-write would have totalled when nothing raced. `evict: false`: the replay is never written back, so no transcript may fall out of its ledger and no session out of the list.
-// -> { mode: 'bookings', cost, contributions: Map<id, {usd, input, output, cacheRead, cacheWrite}> (what each booking added to the total), warnings }
-//    or { mode: 'legacy', warnings } when the PR has no booking (the caller shows the run record's own cost section, as before bookings existed)
-//    or { unavailable: <reason>, warnings } when the record is unreadable (`baseStatus` invalid | unsupported) under bookings, a booking of the viewer's is corrupt (`corrupt`: the reasons) or the replay fails.
-// Never throws: a display must not be able to stop a command. A number that cannot be trusted is never printed as a smaller total.
-export function prCost({ base, baseStatus = 'ok', bookings = [], corrupt = [] }) {
-  const warnings = [];
-  if (corrupt.length > 0) return { unavailable: `a cost booking could not be read (${corrupt[0]})`, warnings };
-  if (bookings.length === 0) return { mode: 'legacy', warnings };
-  if (baseStatus === 'invalid' || baseStatus === 'unsupported') return { unavailable: `the run record is ${baseStatus}`, warnings };
-  try {
-    if (base !== undefined && base !== null && costShapeProblem(base)) return { unavailable: 'the run record has a cost section nothing can read', warnings };
-    let cost = isPlainObject(base) ? structuredClone(base) : emptyCost();
-    const contributions = new Map();
-    for (const { id, data } of bookings) {
-      const was = cost.total;
-      cost = applyCostPatch(cost, data, { evict: false });
-      const d = (k) => (Number(cost.total[k]) || 0) - (Number(was?.[k]) || 0);
-      contributions.set(id, { usd: Math.round(d('usd') * 1e6) / 1e6, input: d('input'), output: d('output'), cacheRead: d('cacheRead'), cacheWrite: d('cacheWrite') });
-    }
-    // The record's sessions and the booked ones carry no order against each other, so the replay (never written back) caps none of them: all stay, as `evict: false` keeps every transcript.
-    if (Array.isArray(base?.sessions)) cost = addSessions(cost, base.sessions, { evict: false });
-    const bad = costShapeProblem(cost);
-    if (bad) return { unavailable: `the cost bookings could not be added up (${bad})`, warnings };
-    return { mode: 'bookings', cost, contributions, warnings };
-  } catch (err) {
-    return { unavailable: `the cost bookings could not be added up (${String(err?.message ?? err).slice(0, 120)})`, warnings };
-  }
 }
 
 // `bySession` ({sessionId: denies}, at most MAX_SESSIONS of them, the last ones kept) replaces the per-session counts; left out, they stay.
@@ -237,6 +204,60 @@ export function costShapeProblem(cost) {
     if (!isPlainObject(cost.byRound)) return 'bad cost';
     for (const [k, v] of Object.entries(cost.byRound)) if (!/^[1-9]\d{0,8}$/.test(k) || !isPlainObject(v)) return 'bad cost';
   }
+  return null;
+}
+
+// The strict check for the cost path (frozen bases and replays): everything the replay or `costLines` reads must be absent, null or a finite number >= 0, so a string ("40"), NaN or
+// Infinity in a legacy cost section can never turn into a wrong total. null when usable, else why not. `costShapeProblem` is not changed (it is also the merge gate's resumed check).
+const isAmount = (v) => v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+const TOTAL_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'];
+const TRANSCRIPT_KEY_RE = /^[\w.-]{1,120}$/;
+function amountsProblem(o, fields, what) {
+  if (!isPlainObject(o)) return `${what} is not an object`;
+  for (const k of fields) if (!isAmount(o[k])) return `${what}.${k} is not a number`;
+  return null;
+}
+function byPriceProblem(by, what) {
+  if (by === undefined || by === null) return null;
+  if (!isPlainObject(by)) return `${what} is not an object`;
+  for (const [key, b] of Object.entries(by)) {
+    if (!BUCKET_KEY_RE.test(key)) return `${what} has a malformed key`;
+    const bad = amountsProblem(b, BUCKET_FIELDS, `${what} bucket`);
+    if (bad) return bad;
+  }
+  return null;
+}
+export function costMoneyProblem(cost) {
+  const shape = costShapeProblem(cost);
+  if (shape) return shape;
+  if (cost === undefined || cost === null) return null;
+  let bad = amountsProblem(cost.total, TOTAL_FIELDS, 'total');
+  if (bad) return bad;
+  for (const part of ['byPhase', 'byRole', 'byRound']) {
+    if (cost[part] === undefined) continue;
+    for (const [k, v] of Object.entries(cost[part])) {
+      bad = amountsProblem(v, TOTAL_FIELDS, `${part}.${k.slice(0, 40)}`);
+      if (bad) return bad;
+    }
+  }
+  bad = byPriceProblem(cost.byPrice, 'byPrice');
+  if (bad) return bad;
+  if (cost.transcripts !== undefined && cost.transcripts !== null) {
+    if (!isPlainObject(cost.transcripts)) return 'transcripts is not an object';
+    for (const [key, v] of Object.entries(cost.transcripts)) {
+      if (!TRANSCRIPT_KEY_RE.test(key)) return 'transcripts has a malformed key';
+      bad = amountsProblem(v, ['input', 'output', 'cacheRead', 'cacheWrite', 'usd'], 'a transcript ledger entry') ?? byPriceProblem(v.byPrice, 'a transcript ledger byPrice');
+      if (bad) return bad;
+    }
+  }
+  if (!isAmount(cost.retries)) return 'retries is not a number';
+  if (!isAmount(cost.guardBlocks)) return 'guardBlocks is not a number';
+  if (cost.guardBySession !== undefined && cost.guardBySession !== null) {
+    if (!isPlainObject(cost.guardBySession)) return 'guardBySession is not an object';
+    for (const v of Object.values(cost.guardBySession)) if (!isAmount(v)) return 'guardBySession holds a non-number';
+  }
+  if (cost.priceTables !== undefined) for (const v of Object.values(cost.priceTables)) if (!isAmount(v)) return 'priceTables holds a non-number';
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((s) => typeof s === 'string' && SESSION_RE.test(s)))) return 'sessions is not a list of session ids';
   return null;
 }
 

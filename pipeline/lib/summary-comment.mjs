@@ -2,8 +2,7 @@
 // `P summary`, `P comment --kind summary` and `P checkpoint` all go through it, so whichever part the caller does not
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { MARKERS } from './render.mjs';
-import { prCost } from './run-cost.mjs';
-import { readCostBookings } from './run-events.mjs';
+import { prCost } from './cost-booking.mjs';
 import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
@@ -20,26 +19,25 @@ export function sectionsOf(body) {
 
 // The newest summary comment the viewer wrote that STARTS with the marker: the same one upsertComment edits.
 // -> {status: ok|absent|legacy|unsupported|invalid, record?, sections, url, id, cost}
-// `summaryFromComments(comments, viewerLogin, pr)` works on a comment list the caller already holds.
-// `cost` is the PR's cost as the append-only cost bookings (`P cost`, one comment each) say it on top of the record's own cost section, a SIBLING of `record` (also when there is no
-// summary comment yet): the record keeps only the legacy base, so the two are never added twice. -> run-cost.mjs#prCost ({ mode: 'bookings', cost, contributions, warnings },
-// { mode: 'legacy', warnings } (no booking: show the record's own cost section) or { unavailable, warnings }).
-export function summaryFromComments(comments, viewerLogin, pr) {
-  const costBookings = readCostBookings({ comments, viewer: viewerLogin });
+// `summaryFromComments(comments, viewerLogin, pr, prNode)` works on a comment list the caller already holds.
+// `cost` is the PR's cost (cost-booking.mjs#prCost: { mode: 'bookings', cost, contributions, warnings } | { mode: 'legacy', warnings } (no booking: show the record's own cost section) | { unavailable, warnings }),
+// a SIBLING of `record`, computed LAZILY on first read (a getter) so a reader that never displays a cost never asks for the PR's node id (`prNode`: a string or a function returning it).
+export function summaryFromComments(comments, viewerLogin, pr, prNode) {
+  let memo;
+  const withCost = (out) => Object.defineProperty(out, 'cost', { enumerable: false, configurable: true, get: () => (memo ??= prCost({ comments, viewer: viewerLogin, pr, prNode })) });
   const mine = comments
     .filter((c) => typeof c.body === 'string' && c.body.startsWith(MARKERS.summary) && c.user?.login === viewerLogin)
     .sort((a, b) => Number(a.id) - Number(b.id));
   const found = mine.at(-1);
-  if (!found) return { status: 'absent', sections: '', url: null, id: null, costBookings, cost: prCost({ baseStatus: 'absent', ...costBookings }) };
+  if (!found) return withCost({ status: 'absent', sections: '', url: null, id: null });
   const decoded = decodeRecord(found.body);
-  // A record bound to another PR (a summary copied over by hand) is no base: stats and every record writer drop it, so its cost must not show here either.
-  const base = decoded.status === 'ok' && decoded.record.pr === pr ? decoded.record.cost : undefined;
-  return { ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id, costBookings, cost: prCost({ base, baseStatus: decoded.status, ...costBookings }) };
+  return withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
 }
 
-export function readSummaryComment(gh, pr) {
+// `prNode`: the PR's node id when the caller holds it (a string), else read lazily (`gh pr view --json id`), only if a cost is displayed and the PR has a booking comment.
+export function readSummaryComment(gh, pr, { prNode } = {}) {
   const me = gh.viewer(); // asked first: without a viewer there is nothing to match, so the comments are not even read
-  return summaryFromComments(gh.listComments(pr), me, pr);
+  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? (() => gh.prView(pr, ['id']).id));
 }
 
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)
