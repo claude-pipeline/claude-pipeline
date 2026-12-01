@@ -1132,6 +1132,22 @@ test('R2-B5 prCost: a later booking that reports a known session as 0 does not e
   }
 });
 
+// R5-1036: main's costShapeProblem refuses a guardBySession of more than MAX_SESSIONS ids, and setGuardBlocks keeps the full count in guardBlocks with only the last MAX_SESSIONS in the map: the replay stores the same shape, while an evicted session still merges.
+test('R5 prCost: bookings of 25 sessions replay to the full guardBlocks sum with only the last 20 sessions in the map, and a later count of an evicted session still counts', () => {
+  const sess = (from, to, v = 1) => Object.fromEntries(Array.from({ length: to - from }, (_, i) => [`s${from + i}`, v]));
+  const first = bk(1, 'f', { ...e2, baseDecision: { kind: 'empty' } });
+  const a = bk(2, 'ga', { sessions: Object.keys(sess(0, 15)), guardBlocks: 15, guardBySession: sess(0, 15) });
+  const b = bk(3, 'gb', { sessions: Object.keys(sess(15, 25)), guardBlocks: 10, guardBySession: sess(15, 25) });
+  const r = read([first, a, b]);
+  assert.equal(r.cost.guardBlocks, 25, 'the total is the sum of all 25 sessions');
+  assert.deepEqual(Object.keys(r.cost.guardBySession), Object.keys(sess(5, 25)), 'only the last 20 sessions are stored');
+  assert.equal(costShapeProblem(r.cost), null);
+  const later = read([first, a, b, bk(4, 'gc', { guardBlocks: 5, guardBySession: { s0: 5 } })]);
+  assert.equal(later.cost.guardBlocks, 29, 'the evicted session s0 went from 1 to 5: the replay still holds its count');
+  assert.equal(Object.keys(later.cost.guardBySession).length, 20);
+  assert.equal(costShapeProblem(later.cost), null);
+});
+
 // R1-B6: a booking that does nothing (identity only, or a transcript with no entry) replays as zero: it must read corrupt, never as a confirmed total.
 test('R1-B6 prCost: an identity-only booking and a transcript without an entry are corrupt, so the cost is unavailable (#958)', () => {
   const good = bk(3, 'a', { ...e2, baseDecision: { kind: 'empty' } });
