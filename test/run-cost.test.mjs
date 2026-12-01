@@ -760,7 +760,7 @@ test('P cost: a round\'s cost is added to, not replaced, by bookings made under 
   })();
   assert.equal(old.repo, 'ianjamila/claude-pipeline');
   assert.deepEqual([old.cost.total.usd, old.cost.byRound['11'].usd, old.cost.byRound['11'].calls], [31.1, 2.14, 2]);
-  withComment(s, existing(old));
+  withComment(s, existing(old), { 'ianjamila/claude-pipeline': 'acme/widgets' }); // GitHub answers the old slug with the renamed repository
   s.repo.write('.review/agent-old.jsonl', `${JSON.stringify({ message: { id: 'm1', usage: { input_tokens: 10, output_tokens: 20 } } })}\n`);
   s.repo.write('.review/agent-new.jsonl', `${JSON.stringify({ message: { id: 'n1', usage: { input_tokens: 7, output_tokens: 9 } } })}\n`);
   // [args, usd the call adds]: the new transcript has no price (no model), the pre-move one is already in the ledger, so both add 0 USD but each is still a call
