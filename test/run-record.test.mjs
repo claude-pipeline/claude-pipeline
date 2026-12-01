@@ -135,10 +135,22 @@ test('shape validation: a printed field that is not text/number makes the record
     // #1024: one oversized text field made the comment body too big for GitHub, so no write was ever accepted again
     { round: 'x'.repeat(100000) }, { request: 'x'.repeat(100000) }, { inFlight: inFlight({ host: 'x'.repeat(100000) }) }, { history: [{ step: 'build', host: 'x'.repeat(100000) }] },
     { history: Array.from({ length: 21 }, () => ({ step: 'build' })) }, { tasks: Array.from({ length: 51 }, (_, i) => ({ id: `T${i}` })) },
+    // review round 1: a record the writers' own rules refuse is refused at decode too, so no writer throws on it and no printed map can outgrow the comment
+    { cost: cost({ sessions: ['bad id'] }) }, // setGuardBlocks threw on the id on every `P summary`
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 0.5, usd: 1 } } }) }, // a fractional ledger count made every re-booking throw
+    { cost: cost({ transcripts: { 'a.jsonl': { input: 1, usd: -1 } } }) }, { cost: cost({ byPrice: { 'm|std|std': { input: 0.5 } } }) },
+    { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`${i}`.padEnd(3500, 'x'), 0])) }) }, // 70,000 printed characters
+    { cost: cost({ guardBlocks: 0, guardBySession: Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`s${i}`, 0])) }) },
+    { cost: cost({ priceTables: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`${i}`.padEnd(3500, 'x'), 1])) }) }, { cost: cost({ priceTables: { '2026-10-01\n@owner': 1 } }) },
+    { cost: cost({ byRound: Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [String(1000 + i), {}])) }) }, // ~81,000 printed characters
   ]) {
     const rec = { ...emptyRecord(ID), ...bad };
     assert.equal(decodeRecord(`${MARKERS.summary}\n${rawMarker(rec)}`).status, 'invalid', JSON.stringify(bad));
   }
+  // JSON cannot hold an infinity, but a hand-edited `-1e999` parses to one and made the booking delta Infinity
+  const inf = JSON.stringify({ ...emptyRecord(ID), cost: cost({ transcripts: { 'a.jsonl': { input: 7, usd: 1 } } }) }).replace('"input":7', '"input":-1e999');
+  const infMarker = `<!-- claude-pipeline:record:${gzipSync(Buffer.from(inf)).toString('base64')} -->`;
+  assert.equal(decodeRecord(`${MARKERS.summary}\n${infMarker}`).status, 'invalid');
   // What the writers produce: round is a number (0 by default, `--round R` through intOption); a string round is tolerated input; head / maxMinutes / inFlight / heartbeat / guardBlocks may be null.
   const booked = applyCheckpoint(emptyRecord(ID), { cost: { entry: { phase: 'review', role: 'judge', round: 1, input: 10, output: 5, usd: 0.5, priceTable: '2026-10-01' }, retries: 1, guardBlocks: 2, guardBySession: { s1: 2 } } }, CTX).cost;
   for (const good of [
@@ -156,6 +168,14 @@ test('shape validation: a printed field that is not text/number makes the record
     assert.equal(decoded.status, 'ok', JSON.stringify(good));
     assert.doesNotThrow(() => renderStatusBlock(decoded.record), JSON.stringify(good));
   }
+});
+
+// review round 1: `P summary --outcome` is free text and each pipe becomes 6 characters in the agent-log line; the stored line must stay a record the next checkpoint reads.
+test('a long agentLogLine written by the writer still decodes (the next checkpoint does not start a fresh record)', () => {
+  const written = applyCheckpoint(emptyRecord(ID), { agentLogLine: '|'.repeat(700).replaceAll('|', '&#124;') }, CTX);
+  const decoded = decodeRecord(withMarker(written));
+  assert.equal(decoded.status, 'ok');
+  assert.ok(decoded.record.agentLogLine.length <= LIMITS.request);
 });
 
 test('shape validation: a bad task or history entry makes the record invalid, never a throw downstream', () => {

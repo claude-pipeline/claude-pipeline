@@ -15,6 +15,8 @@ export const PHASES = Object.freeze(['build', 'verify', 'pr', 'review', 'gate', 
 export const COST_PHASES = Object.freeze(['plan', ...PHASES]);
 
 export const MAX_SESSIONS = 20;
+// Most keys of the printed byRound / priceTables maps a decoded record may hold (a run has a handful of review rounds and price tables).
+const MAX_PRINTED_KEYS = 100;
 const SESSION_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -185,23 +187,34 @@ export function costShapeProblem(cost) {
   if (cost.byRound !== undefined) {
     if (!isPlainObject(cost.byRound)) return 'bad cost';
     for (const [k, v] of Object.entries(cost.byRound)) if (!/^[1-9]\d{0,8}$/.test(k) || !isPlainObject(v)) return 'bad cost';
+    if (Object.keys(cost.byRound).length > MAX_PRINTED_KEYS) return 'bad cost';
   }
+  // costLines prints these two maps' keys in full: only the keys the writers make (a date), and no more of them than a run books, keep the status block under GitHub's size limit (#1024).
+  if (isPlainObject(cost.priceTables) && (Object.keys(cost.priceTables).length > MAX_PRINTED_KEYS || !Object.keys(cost.priceTables).every((d) => TABLE_DATE_RE.test(d)))) return 'bad cost';
   // costLines Number()s and formats every amount below: an object (or an array holding one) would throw in the status block (#1010). The writers
   // (amount / addTotals) store numbers only; null / absent stays allowed.
   const bad = (v) => v != null && typeof v !== 'number';
   const badTotals = (t) => ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'].some((k) => bad(t[k]));
   if (bad(cost.retries) || badTotals(cost.total)) return 'bad cost amount';
   for (const map of [cost.byPhase, cost.byRole, cost.byRound]) if (isPlainObject(map) && Object.values(map).some((e) => isPlainObject(e) && badTotals(e))) return 'bad cost amount';
-  if (isPlainObject(cost.guardBySession) && Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  if (isPlainObject(cost.guardBySession)) {
+    // printed key by key too: the writer's own rules (setGuardBlocks: a plain session id, at most MAX_SESSIONS of them)
+    const ids = Object.keys(cost.guardBySession);
+    if (ids.length > MAX_SESSIONS || !ids.every((id) => SESSION_RE.test(id))) return 'bad cost';
+    if (Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  }
   if (isPlainObject(cost.priceTables) && Object.values(cost.priceTables).some(bad)) return 'bad cost amount';
   // The unprinted fields the writers read back (#1027): addSessions / readGuardLog iterate `sessions`, mergeByPrice / deductBookedTranscript Number() every bucket and ledger amount; an object there throws on every booking.
-  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((id) => typeof id === 'string'))) return 'bad cost sessions';
-  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => isPlainObject(b) && BUCKET_FIELDS.some((k) => bad(b[k]) || (typeof b[k] === 'number' && !Number.isFinite(b[k]))));
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((id) => typeof id === 'string' && SESSION_RE.test(id)))) return 'bad cost sessions';
+  // Token counts are whole numbers (addCostEntry / mergeByPrice refuse a fractional delta, so a ledger or bucket with one could never be booked against again); USD may be fractional. All finite, none negative.
+  const badCount = (v) => bad(v) || (typeof v === 'number' && !(Number.isInteger(v) && v >= 0));
+  const badUsd = (v) => bad(v) || (typeof v === 'number' && !(Number.isFinite(v) && v >= 0));
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => isPlainObject(b) && BUCKET_FIELDS.some((k) => badCount(b[k])));
   if (badBuckets(cost.byPrice)) return 'bad cost amount';
   if (cost.transcripts !== undefined) {
     if (!isPlainObject(cost.transcripts)) return 'bad cost';
     for (const e of Object.values(cost.transcripts)) {
-      if (isPlainObject(e) && (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => bad(e[k])) || badBuckets(e.byPrice))) return 'bad cost amount';
+      if (isPlainObject(e) && (['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || badBuckets(e.byPrice))) return 'bad cost amount';
     }
   }
   return null;

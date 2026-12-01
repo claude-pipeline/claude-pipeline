@@ -323,7 +323,8 @@ export function applyCheckpoint(record, patch, { host, now }) {
   if (patch.round !== undefined) next.round = patch.round;
   if (patch.mergeSha !== undefined) next.mergeSha = patch.mergeSha;
   if (patch.inFlight !== undefined) next.inFlight = normaliseInFlight(patch.inFlight);
-  if (patch.agentLogLine !== undefined) next.agentLogLine = patch.agentLogLine;
+  // clipped like the other free text: `P summary --outcome` pipes are escaped to 6 characters each, and decode refuses a field over MAX_FIELD_CHARS (#1024)
+  if (patch.agentLogLine !== undefined) next.agentLogLine = patch.agentLogLine == null ? null : clip(String(patch.agentLogLine), LIMITS.request);
   if (patch.proofs !== undefined) next.proofs = normaliseProofs(patch.proofs);
   if (patch.cliVersion !== undefined) next.cliVersion = patch.cliVersion;
   if (patch.cost != null) {
