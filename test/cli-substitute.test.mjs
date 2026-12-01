@@ -60,14 +60,14 @@ function world(t, opts = {}) {
 // A substitute transcript for a prepared round, under a loose projects folder (found with --projects-dir).
 function install(w, prep, o = {}) {
   const {
-    models = [OPUS], agentType = prep.agent, effort = agentType === 'substitute-fable' ? 'high' : 'medium', answer = ANSWER, tag = prep.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [], readInput = (p) => ({ file_path: p }),
+    models = [OPUS], agentType = prep.agent, effort = agentType === 'substitute-fable' ? 'high' : 'medium', answer = ANSWER, perTurnEffort = effort, tag = prep.tag, agentId = 'a1', projects = w.projects, skipRead = [], extraTools = [], readInput = (p) => ({ file_path: p }),
     prompt = `${prep.promptHeader}\nRead ${prep.inputPath} and review the pull request.\n`,
   } = o;
   const dir = join(projects, '-tmp-work', 'session-1', 'subagents');
   mkdirSync(dir, { recursive: true });
   const reads = [prep.inputPath, ...prep.files.map((f) => join(dirname(prep.inputPath), 'substitute', f))].filter((p) => !skipRead.includes(p));
   const calls = [...reads.map((p) => ({ name: 'Read', input: readInput(p) })), ...extraTools];
-  const turn = (model, id, stop, content) => ({ type: 'assistant', effort, perTurnEffort: effort, requestId: `req_${id}`, message: { model, id, role: 'assistant', stop_reason: stop, content }, uuid: id });
+  const turn = (model, id, stop, content) => ({ type: 'assistant', effort, perTurnEffort, requestId: `req_${id}`, message: { model, id, role: 'assistant', stop_reason: stop, content }, uuid: id });
   const lines = [
     { type: 'user', message: { role: 'user', content: prompt }, uuid: 'u0' },
     turn(models[0], 'm0', 'tool_use', calls.map((c, i) => ({ type: 'tool_use', id: `t${i}`, name: c.name, input: c.input }))),
@@ -122,6 +122,15 @@ test('apply: an Opus run at high effort (a stronger run than the medium the agen
   const r = w.apply(install(w, prep, { effort: 'high' }));
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(w.state().rounds[0].substitute.proof.effort, 'high');
+});
+
+// A turn whose per-turn effort overrides the pinned one ran at the per-turn value: the record must say so, not the pinned value.
+test('apply: an Opus run pinned high whose turns ran at medium records medium', (t) => {
+  const w = world(t);
+  const prep = w.ready();
+  const r = w.apply(install(w, prep, { effort: 'high', perTurnEffort: 'medium' }));
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(w.state().rounds[0].substitute.proof.effort, 'medium');
 });
 
 test('prepare refusals: no route, evidence that is not quota/budget/governor, another head / patch / prompt, a passed reset (judged here), mode off, a moved HEAD', (t) => {
