@@ -4496,7 +4496,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
   const entries = c.bareRuns ?? [];
   if (!entries.length || !lineBindsPath(cmds)) return null;
   const P = pathsFor();
-  const values = pathValuesOf(c, cmds);
+  const values = pathValuesOf(c, cmds, { keepEmpty: true });
   let unknown = false;
   const seen = new Set();
   for (const e of entries) {

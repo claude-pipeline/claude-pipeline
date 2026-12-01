@@ -2490,11 +2490,12 @@ export function shebangShell(text) {
 
 // The values PATH may have for `cmd` (words as written), where zsh looks up `=tool`: its own prefix replaces every other source, unless it
 // refers to `$PATH` (`PATH=bin:$PATH cmd`), which stands for them; those are every assignment on the line, what the policy knows and the hook's environment.
-// (R1-B11) An explicitly empty PATH (`PATH= cmd`, `export PATH=; cmd`) is kept as '': bash looks a bare name up in the current directory then (lineSetDirs reads the empty component as `.`).
-export function pathValuesOf(cmd, cmds = [], { env = {}, inherited = () => [] } = {}) {
-  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') ? cmd.env.PATH : undefined;
+// (R1-B11) `keepEmpty` (only the bare-name lookup passes it): an explicitly empty PATH (`PATH= cmd`, `export PATH=; cmd`) is kept as '': bash looks a bare name up in the current directory then (lineSetDirs reads the empty component as `.`).
+// (R2-B1) Without it an empty PATH is no source: zsh expands `=tool` before the child gets its empty PATH, so `PATH= bash =tool` still looks in the other sources.
+export function pathValuesOf(cmd, cmds = [], { env = {}, inherited = () => [], keepEmpty = false } = {}) {
+  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') && (cmd.env.PATH !== '' || keepEmpty) ? cmd.env.PATH : undefined;
   if (own !== undefined && !/\$\{?PATH\b/.test(own)) return [own];
-  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited, true)])];
+  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited, keepEmpty)])];
 }
 
 // What the line assigns to the startup variables, for the scripts it runs in this shell (`BASH_ENV=f.sh; source outer.sh`): {NAME: [values]}.

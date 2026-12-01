@@ -1633,7 +1633,7 @@ function pathRunRefusal(rec, dir, ctx) {
 function barePathLookup(c, cmds, dirOf, dir, ctx, level) {
   const entries = c.bareRuns ?? [];
   if (!entries.length || !lineBindsPath(cmds)) return null;
-  const values = pathValuesOf(c, cmds);
+  const values = pathValuesOf(c, cmds, { keepEmpty: true });
   let unknown = false;
   const seen = new Set();
   for (const e of entries) {
