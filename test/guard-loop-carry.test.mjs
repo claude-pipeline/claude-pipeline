@@ -710,7 +710,7 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
   allows('group, continue', body('cd sub1 || { echo no >&2; continue; }'), sub);
   allows('group, break', body('cd sub1 || { echo no >&2; break; }'), sub);
   const at = (cmd, cwd = '/work/other') => evaluateGitCommand(cmd, {
-    cwd, home: '/home/u', currentBranch: (d) => (unwin(d).startsWith(GIT_ROOT) ? 'agent/x' : MAIN), pushDestination: () => null, issueLabels: () => [], realpath: (p) => p, ...fakeFs(cwd, { [`${GIT_ROOT}/.keep`]: '', '/work/other/.keep': '' }),
+    cwd, home: '/home/u', currentBranch: (d) => (unwin(d).startsWith(GIT_ROOT) ? 'agent/x' : MAIN), pushDestination: () => null, issueLabels: () => [], realpath: (p) => p, ...fakeFs(cwd, { [`${GIT_ROOT}/.keep`]: '', [`${GIT_ROOT}/sub/.keep`]: '', '/work/other/.keep': '' }),
   });
   const denied = (what, line, reason, cwd) => {
     const r = at(line, cwd);
@@ -792,6 +792,19 @@ test('#699 / #694: a failure group or a plain continue / break after a cd / swit
     ['in a script, a logging group ending in continue', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; continue; }; done') }],
     ['in a script, a logging group ending in break', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; break; }; done') }],
   ]) allows(what, line, files);
+  // (round 2, B1: a handler that is not inert but ends in continue / break gets the merge-base reading, what its commands did stays as walked: it forgets no branch of another repository, on the line and in a script. Allowed on origin/main too)
+  for (const [what, line, files] of [
+    ['cd, pwd then break, push in another worktree in the body', `for d in a; do cd ${R} || { pwd; break; }; ${GF}; done`, other],
+    ['cd, a log write then continue, push in another worktree after done', `for d in a b; do cd ${R} || { echo x >> log; continue; }; done; ${GF}`, other],
+    ['in a script, a pwd handler ending in break, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; break; }; done`) }],
+  ]) allows(what, line, files);
+  // (round 2, F1: an exit under a ( ) subshell or a coproc ends only that child: the handler's switch of main is the repository's, and the push after it meets main)
+  for (const [what, line] of [
+    ['( loop with an exit group ); push', `( for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done ); ${H}`],
+    ['the subshell inside the body, push after done', `for d in a; do ( cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi ); done; git -C ${R} ${PUSH} origin HEAD`],
+    ['coproc { loop with an exit group; }', `coproc { for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; }; ${H}`],
+  ]) denied(what, line, BRANCH, R);
+  denies('in a script, ( loop with an exit group ); push', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `( for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done )`) }, BRANCH);
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);

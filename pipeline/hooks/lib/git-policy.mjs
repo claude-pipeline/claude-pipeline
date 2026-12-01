@@ -3693,14 +3693,16 @@ function evalString(str, startDir, ctx, level, child = false) {
       // (#554: in a nested text the group's exit ends only that text, so the group may have run when the caller goes on: unless the group is inert (the end-of-text test below) the branches stay unknown)
       // (#699 R1: at the top level only an `exit` ends the shell for good; a group that ends in continue / break goes on, so what its commands did lives on unless each of them is inert)
       const groupExit = cmds[failGroup.to];
-      const inert = (level === 0 && groupExit.argv[0] === 'exit') || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
+      // (#699 R2-F1: an exit under a ( ) subshell, a coproc or a process text ends only that child: the shell goes on, so neither the shortcut nor the deferred forget below holds for it)
+      const underChild = (groupExit.up ?? []).some((u) => u.kind === 'sub' || u.co === true || u.proc);
+      const inert = (level === 0 && groupExit.argv[0] === 'exit' && !underChild) || cmds.slice(failGroup.from + 1, failGroup.to + 1).every((g) => inertInFailGroup(g, ctx));
       // (#699: a change made directly in a loop body is proven by the group's leaving command for the rest of that body: while this command is still in the body (the levels of its tracker) the snapshot is the state. A command past the body's end
       // (the group was the body's last command, a `break` / `continue` before it may have skipped the cd) keeps the doubt: the tracker was given back just above, and the loop's next pass restarts with no group, see the pass start)
       if (failGroup.tracker && failGroup.tracker.up.every((e, k) => c.up[k] === e)) failGroup.doubt = false;
       restoreAfterGroup();
       // (#609: deferred only for a bare, unwrapped `exit` (plainExit, no child-launch flag, and the WRITTEN first word is `exit`: wrapper classification uses the basename, so an external `/usr/bin/time exit 1` reads as the shell's own `time` and cannot end the shell); everything else forgets at once, as before)
       if (!inert) {
-        if (level > 0 && child === true && !ctx.budget.exitMayBeRedefined && groupExit && plainExit(groupExit) && groupExit.spawn !== true && /^\s*exit(?:[\s;}]|$)/.test(groupExit.raw ?? '')) pendingForget = true;
+        if (level > 0 && child === true && !underChild && !ctx.budget.exitMayBeRedefined && groupExit && plainExit(groupExit) && groupExit.spawn !== true && /^\s*exit(?:[\s;}]|$)/.test(groupExit.raw ?? '')) pendingForget = true;
         else forgetBranches(ctx);
       }
     }
@@ -3887,7 +3889,10 @@ function evalString(str, startDir, ctx, level, child = false) {
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)
       // (an exit behind a wrapper (`env exit 1`, `command exit 1`, `/usr/bin/time exit 1`) may leave no shell: it proves nothing about the redirected move)
       const redirOnly = how === 'redir' && c.sep !== '&&';
-      if (changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) && exitsAsGroup(i)) failGroup = { to: exitOfGroup(i), snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null };
+      // (#699 R2-B1: a group that ends in continue / break and is not inert opens no failure group: its commands stay as walked, the merge-base reading. Restoring the snapshot over them and then forgetting every branch
+      // refused an unrelated push after `cd d || { pwd; continue; }`; what such a group switches is still forgotten by the walk itself, at its first command)
+      const groupTo = changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) ? exitOfGroup(i) : -1;
+      if (groupTo >= 0 && !(['continue', 'break'].includes(cmds[groupTo].argv[0]) && !cmds.slice(i + 1, groupTo + 1).every((g) => inertInFailGroup(g, ctx)))) failGroup = { to: groupTo, snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name), tracker: x.loopOnly ? x : null };
       if (how) {
         trackers.push(x);
         const top = levels?.[levels.length - 1];
