@@ -400,7 +400,7 @@ function unwrapCommand(argv) {
 
 const shellCmd = (script) => ({ argv: ['sh', '-c', script], env: {} });
 
-// (#963) the directory sudo's -D DIR / -DDIR / --chdir DIR / --chdir=DIR names, read the way skipOpts steps over the options (the last one wins): a string, or null when no word names it
+// (#963) the directory sudo's -D DIR / -DDIR / --chdir DIR / --chdir=DIR names, read the way skipOpts steps over the options (the last one wins): a string, or null when no word names it or the shell expands the word before sudo starts (a glob, a brace list, a leading ~): which directory that is stays unknown, as it always was
 function sudoChdir(argv, end, shortVal, longVal) {
   let dir = null;
   for (let i = 1; i < end; i++) {
@@ -421,7 +421,7 @@ function sudoChdir(argv, end, shortVal, longVal) {
       break;
     }
   }
-  return dir === '' ? null : dir;
+  return dir === '' || /[*?[{]|^~/.test(dir) ? null : dir;
 }
 
 function unwrapSudo(shortVal, longVal) {

@@ -840,6 +840,14 @@ test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is
   for (const l of [`sudo -D ${PROJ}/sub ./prog`, 'sudo --chdir=sub ./prog', 'sudo -Dsub ./prog', 'sudo -D sub ls', 'sudo -D sub ./prog x']) assert.equal(bash(l, PROJ, inProj({ 'sub/prog': HARMLESS_TEXT })).decision, 'allow', l);
 });
 
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a planted ./prog that writes a protected file is not skipped', () => {
+  const planted = { prog: SH_WRITE }; // (the files guard reads the program in the starting directory when DIR is unknown, as for sudo -D "$X"; a file inside a literal release-* is not read)
+  for (const l of ['sudo -D release-* ./prog', 'sudo -D release-? ./prog', 'sudo -D release-[1] ./prog', 'sudo -D "{a,b}" ./prog', 'sudo -D ~/x ./prog', 'sudo --chdir=release-* ./prog', 'sudo --chdir release-* ./prog', 'sudo -Drelease-* ./prog']) {
+    assert.equal(bash(l, PROJ, inProj(planted)).decision, 'deny', l);
+  }
+});
+
 // ---- #156: a script that does an absolute cd, sources an env file and runs `npm run dev` (predev: mkdir -p .next && xattr ...) is not refused for the sourced file ---------------------------------
 // The failure: the dev-server helper script was refused ("after a cd into a directory known only at run time, mkdir refers to a protected pipeline file") although the sourced env file only exports variables. Does not reproduce on this branch
 // (the sourced file with no cd keeps the known directory); these rows pin it, and pin the refusals that must stay: a sourced file that cd's into a run-time directory, and one that cannot be read.

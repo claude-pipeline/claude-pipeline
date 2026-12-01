@@ -1842,6 +1842,15 @@ test('#963: sudo -D DIR git ... is judged in DIR: a push to the default branch o
   assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'main', '/work/repo/sub': 'agent/x' } }).decision, 'allow', 'sub is on a feature branch');
 });
 
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base (a literal DIR is the row above)
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a relative program is refused, not looked up in the literal word', () => {
+  for (const l of ['sudo -D release-* ./check', 'sudo -D release-? ./check', 'sudo -D release-[1] ./check', 'sudo -D "{a,b}" ./check', 'sudo -D ~/x ./check', 'sudo --chdir=release-* ./check', 'sudo --chdir release-* ./check', 'sudo -Drelease-* ./check']) {
+    const v = evaluate(l, withFiles({ 'release-1/check': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /cannot tell which directory/, l);
+  }
+});
+
 test('string-running wrappers are unwrapped or scanned', () => {
   const deny = [
     'unbuffer git push origin main',
