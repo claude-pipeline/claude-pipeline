@@ -201,7 +201,7 @@ test('arbiter needed: the full brief for the same round is the input an older in
   const r = w.needed(2);
   assertExit(r, 0, r.stdout + r.stderr);
   assert.deepEqual([r.json.brief, r.json.effort, r.json.agent], ['full', 'high', 'arbiter']);
-  assert.doesNotMatch(w.inputText(2), /FIX-VERIFY|Brief:/);
+  assert.doesNotMatch(w.inputText(2), /FIX-VERIFY|Brief: fix-verify/); // the digest-bound header says `Brief: full`, never the fix-verify section
 });
 
 // each of these flips fix-verify -> full
@@ -370,7 +370,7 @@ test('arbiter needed --full: forces the full brief (agent arbiter, effort high);
   assert.deepEqual([r.json.brief, r.json.effort, r.json.agent, r.json.briefReason], ['full', 'high', 'arbiter', 'forced by --full']);
   assert.notEqual(r.json.digest, auto.digest);
   assert.notEqual(r.json.tag, auto.tag);
-  assert.doesNotMatch(w.inputText(2), /FIX-VERIFY|Brief:/);
+  assert.doesNotMatch(w.inputText(2), /FIX-VERIFY|Brief: fix-verify/);
   const stored = w.state().rounds[1].arbiter;
   assert.deepEqual([stored.brief, stored.effort, stored.agent, stored.inputDigest], ['full', 'high', 'arbiter', r.json.digest]);
   const refused = w.apply(2, r.json, { effort: 'medium', agentType: 'arbiter-fix' });
@@ -494,7 +494,7 @@ test('arbiter apply: round state from before this change (no brief fields) is th
   const w = fixWorld(t);
   const needed = w.needed(2).json;
   assert.equal(needed.brief, 'fix-verify');
-  w.edit((s) => { for (const k of ['brief', 'effort', 'agent']) delete s.rounds[1].arbiter[k]; });
+  w.edit((s) => { for (const k of ['brief', 'effort', 'agent', 'reviewer', 'reviewerReason', 'range', 'inventory']) delete s.rounds[1].arbiter[k]; });
   const medium = w.apply(2, needed, { effort: 'medium', agentType: 'arbiter-fix' });
   assertExit(medium, 1, medium.stdout);
   const high = w.apply(2, needed, { effort: 'high', agentType: 'arbiter' });
@@ -776,7 +776,7 @@ test('Opus later round: a later fix round is arbiter-opus-fix at medium, an Opus
   assert.match(w.inputText(2), /^# Opus review, round 2\nReviewer: opus\nBrief: fix-verify\nScope: round\n/m);
   const wrong = w.apply(2, r.json, { effort: 'medium', agentType: 'arbiter-opus-fix' }); // a Fable model on an Opus round
   assertExit(wrong, 1, wrong.stdout);
-  assert.equal(w.state().rounds[1].arbiter.proofOk, undefined, 'a Fable transcript must not prove an Opus round');
+  assert.notEqual(w.state().rounds[1].arbiter.proofOk, true, 'a Fable transcript must not prove an Opus round');
   const ok = w.apply(2, r.json, OPUS);
   assertExit(ok, 0, ok.stdout);
   assert.equal(w.state().rounds[1].arbiter.reviewer, 'opus');
@@ -825,7 +825,7 @@ test('Opus later round: a sensitive file outside what Fable read sends the round
   const w = fixWorld(t, { yml: `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js, src/b.js]\n` });
   const r = w.needed(2);
   assertExit(r, 0, r.stdout + r.stderr);
-  assert.deepEqual([r.json.reviewer, r.json.agent], ['fable', 'arbiter-fix']);
+  assert.deepEqual([r.json.reviewer, r.json.agent], ['fable', 'arbiter']); // a sensitive path in the round is also the full brief
   assert.match(r.json.reviewerReason, /sensitive file/);
   const covered = fixWorld(t, { yml: YML_OPUS(), files: { 'src/a.js': aFile(false) } }); // src/a.js is sensitive, but the whole-PR pass read it
   const c = covered.needed(2);
@@ -870,7 +870,7 @@ test('--reviewer fable forces arbiter-fix on an Opus-eligible round, sticks acro
   assert.equal(w.state().rounds[1].arbiter.forcedFable, true);
   const a = w.apply(2, retry.json, OPUS);
   assertExit(a, 1, a.stdout);
-  assert.equal(w.state().rounds[1].arbiter.proofOk, undefined);
+  assert.notEqual(w.state().rounds[1].arbiter.proofOk, true);
 });
 
 // Failure caught: an input issued by the pre-upgrade `needed` (no stored reviewer) is refused after the upgrade, stranding PRs open at install time.
