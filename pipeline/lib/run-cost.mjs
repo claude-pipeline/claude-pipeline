@@ -15,6 +15,8 @@ export const PHASES = Object.freeze(['build', 'verify', 'pr', 'review', 'gate', 
 export const COST_PHASES = Object.freeze(['plan', ...PHASES]);
 
 export const MAX_SESSIONS = 20;
+// Most keys of the printed byRound / priceTables maps a decoded record may hold (a run has a handful of review rounds and price tables).
+const MAX_PRINTED_KEYS = 100;
 const SESSION_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -78,8 +80,10 @@ export function addCostEntry(cost, entry) {
   next.byRole[role] = addTotals(next.byRole[role], add);
   if (entry?.round !== undefined) {
     const round = entry.round;
-    if (!Number.isInteger(round) || round < 1) throw new Error('round must be a whole number of at least 1');
+    // at most 9 digits and MAX_PRINTED_KEYS rounds: what decode reads back (costShapeProblem), so a booking never writes a record the next read drops
+    if (!Number.isInteger(round) || round < 1 || round > 999999999) throw new Error('round must be a whole number from 1 to 999999999');
     const byRound = isPlainObject(next.byRound) ? next.byRound : {};
+    if (byRound[String(round)] === undefined && Object.keys(byRound).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different rounds`);
     byRound[String(round)] = addTotals(byRound[String(round)], add);
     next.byRound = byRound;
   }
@@ -87,6 +91,7 @@ export function addCostEntry(cost, entry) {
   if (entry?.priceTable !== undefined) {
     if (typeof entry.priceTable !== 'string' || !TABLE_DATE_RE.test(entry.priceTable)) throw new Error('priceTable must be a date (YYYY-MM-DD)');
     const tables = isPlainObject(next.priceTables) ? next.priceTables : {};
+    if (tables[entry.priceTable] === undefined && Object.keys(tables).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different price tables`);
     tables[entry.priceTable] = (Number(tables[entry.priceTable]) || 0) + 1;
     next.priceTables = tables;
   }
@@ -144,6 +149,7 @@ export function deductBookedTranscript(cost, entry, booking) {
 
 export function addSessions(cost, ids) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
+  if (!Array.isArray(next.sessions)) next.sessions = [];
   for (const id of ids ?? []) {
     if (!SESSION_RE.test(String(id))) throw new Error(`session id ${JSON.stringify(String(id).slice(0, 20))}… is not a plain id`);
     if (!next.sessions.includes(String(id))) next.sessions.push(String(id));
@@ -184,15 +190,39 @@ export function costShapeProblem(cost) {
   if (cost.byRound !== undefined) {
     if (!isPlainObject(cost.byRound)) return 'bad cost';
     for (const [k, v] of Object.entries(cost.byRound)) if (!/^[1-9]\d{0,8}$/.test(k) || !isPlainObject(v)) return 'bad cost';
+    if (Object.keys(cost.byRound).length > MAX_PRINTED_KEYS) return 'bad cost';
   }
+  // costLines prints these two maps' keys in full: only the keys the writers make (a date), and no more of them than a run books, keep the status block under GitHub's size limit (#1024).
+  if (isPlainObject(cost.priceTables) && (Object.keys(cost.priceTables).length > MAX_PRINTED_KEYS || !Object.keys(cost.priceTables).every((d) => TABLE_DATE_RE.test(d)))) return 'bad cost';
   // costLines Number()s and formats every amount below: an object (or an array holding one) would throw in the status block (#1010). The writers
   // (amount / addTotals) store numbers only; null / absent stays allowed.
   const bad = (v) => v != null && typeof v !== 'number';
   const badTotals = (t) => ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'].some((k) => bad(t[k]));
   if (bad(cost.retries) || badTotals(cost.total)) return 'bad cost amount';
   for (const map of [cost.byPhase, cost.byRole, cost.byRound]) if (isPlainObject(map) && Object.values(map).some((e) => isPlainObject(e) && badTotals(e))) return 'bad cost amount';
-  if (isPlainObject(cost.guardBySession) && Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  if (isPlainObject(cost.guardBySession)) {
+    // printed key by key too: the writer's own rules (setGuardBlocks: a plain session id, at most MAX_SESSIONS of them)
+    const ids = Object.keys(cost.guardBySession);
+    if (ids.length > MAX_SESSIONS || !ids.every((id) => SESSION_RE.test(id))) return 'bad cost';
+    if (Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  }
   if (isPlainObject(cost.priceTables) && Object.values(cost.priceTables).some(bad)) return 'bad cost amount';
+  // The unprinted fields the writers read back (#1027): addSessions / readGuardLog iterate `sessions`, mergeByPrice / deductBookedTranscript Number() every bucket and ledger amount; an object there throws on every booking.
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((id) => typeof id === 'string' && SESSION_RE.test(id)))) return 'bad cost sessions';
+  // Token counts are whole numbers (addCostEntry / mergeByPrice refuse a fractional delta, so a ledger or bucket with one could never be booked against again); USD may be fractional. All finite, none negative.
+  const badCount = (v) => bad(v) || (typeof v === 'number' && !(Number.isInteger(v) && v >= 0));
+  const badUsd = (v) => bad(v) || (typeof v === 'number' && !(Number.isFinite(v) && v >= 0));
+  // a bucket that is not an object would read as an empty prior bucket, so a re-booking would add the whole of it again
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => !isPlainObject(b) || BUCKET_FIELDS.some((k) => b[k] === null || badCount(b[k])));
+  if (badBuckets(cost.byPrice)) return 'bad cost amount';
+  if (cost.transcripts !== undefined) {
+    if (!isPlainObject(cost.transcripts)) return 'bad cost';
+    for (const e of Object.values(cost.transcripts)) {
+      if (!isPlainObject(e)) return 'bad cost'; // an array / number entry would read as "no booking yet" and the transcript's tokens would be counted twice
+      // a ledger amount is a number or absent: a null reads as zero, so the same transcript would be booked again in full
+      if (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => e[k] === null) || ['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || (e.byPrice !== undefined && !isPlainObject(e.byPrice)) || badBuckets(e.byPrice)) return 'bad cost amount';
+    }
+  }
   return null;
 }
 
