@@ -374,14 +374,44 @@ test('recorder: a record with an unknown field nested far deeper than any writer
   assert.ok(after.record.resumed);
 });
 
-// Failure caught: the fallback must not loop or post a body GitHub rejects when the SECTIONS are what is too big.
-test('writeRunRecord: a fresh record that is still too big (huge sections) throws a clear error and writes nothing', () => {
-  const gh = memoryGh();
+const eventsOf = (gh) => gh.comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
+const buildOn = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), { step: 'gate' }, { host: 'pc-1', now: NOW });
+const hostileBody = (extra = {}) => `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...junkFields(), ...extra })}`;
+
+// Failure caught (R1-B5): the fallback posted the append-only run-resumed event BEFORE it found the replacement body is over the limit too, so a failed command
+// left an ordinary PR needing the owner's word for good.
+test('writeRunRecord: a record too big to write back whose replacement is still too big (huge sections) throws, writes nothing and posts no run-resumed event', () => {
+  const gh = memoryGh([{ id: 7, body: hostileBody(), user: { login: 'me' } }]);
+  const before = mineBody(gh);
   assert.throws(
-    () => writeRunRecord(gh, PR, { record: plain(), sections: 'x'.repeat(66000) }),
+    () => writeRunRecord(gh, PR, { record: buildOn, sections: 'x'.repeat(66000), host: 'pc-1', now: NOW }),
     (err) => err.code === 'record-unwritable' && /65000/.test(err.message),
   );
-  assert.equal(mineBody(gh), undefined, 'no summary comment was posted');
+  assert.equal(mineBody(gh), before, 'the comment is untouched');
+  assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
+});
+
+// Failure caught (R1-B4): a healthy record plus a large --built made the whole body too big, and the fallback answered by replacing the healthy record
+// (tasks, cost, history) with an empty one, marked resumed, and reported success.
+test('writeRunRecord: when only the SECTIONS make the body too big, the error goes up and the healthy record stays (no replacement, no event)', () => {
+  const healthy = `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), junk0: randomBytes(3010).toString('base64') })}`;
+  const gh = memoryGh([{ id: 7, body: healthy, user: { login: 'me' } }]);
+  const before = mineBody(gh);
+  const sections = 'x'.repeat(63800);
+  assert.doesNotThrow(() => writeSummaryComment(memoryGh(), PR, { record: emptyRecord(ID), sections }), 'the sections fit beside an empty record');
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B6): a stored `resumed: false` beat the fresh stamp in the fallback (nullish coalescing), so the replacement was written unmarked and eventless.
+test('recorder: a too-big record that stores resumed:false is still replaced marked resumed, with the event', () => {
+  const gh = memoryGh([{ id: 7, body: hostileBody({ resumed: false }), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  assert.ok(readSummaryComment(gh, PR).record.resumed, 'the replacement carries a resumed stamp');
+  assert.equal(eventsOf(gh).length, 1);
 });
 
 // ---- #276: a rate-limit retry re-reads before it re-sends -----------------------------------------------------------------------
@@ -431,4 +461,25 @@ test('writeRunRecord: a retried attempt posts the run-resumed event once, and th
   const waits2 = rateLimitedOnce(gh2, () => {});
   assert.throws(() => writeRunRecord(gh2, PR, { record: plain(), host: 'pc-1', now: NOW }), GhError);
   assert.deepEqual(waits2, []);
+});
+
+// Failure caught (R1-B2): attempt 1 read an invalid record, its required event POST was rate limited, and a stale writer restored an ordinary record during the
+// wait: attempt 2 saw an ordinary comment, forgot the requirement, and wrote an unmarked record without ever posting the event.
+test('writeRunRecord: a rate-limited run-resumed event post is not forgotten when the retried attempt reads an ordinary record', () => {
+  const gh = memoryGh([{ id: 7, body: INVALID_BODY, user: { login: 'me' } }]);
+  gh.retrying = makeRetrier({ exec: () => ({ code: 0, stdout: '', stderr: '' }), env: {}, retry: { sleep: () => {}, log: () => {} } });
+  const create = gh.createComment;
+  let limited = false;
+  gh.createComment = (...args) => {
+    if (!limited) {
+      limited = true;
+      seed(gh, plain()); // the stale writer restores an ordinary record during the wait
+      throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api', 'x'] });
+    }
+    return create(...args);
+  };
+  const posted = writeRunRecord(gh, PR, { record: buildOn, retry: true, host: 'pc-1', now: NOW });
+  assert.ok(posted.record.resumed, 'the record written is marked resumed');
+  assert.equal(eventsOf(gh).length, 1, 'the event was posted on the retry');
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, eventsOf(gh)[0].data);
 });

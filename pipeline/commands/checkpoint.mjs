@@ -151,11 +151,16 @@ export const run = guarded(async (argv, ctx) => {
     // (the guarded writer re-reads first, which only narrows the window for a concurrent writer's `resumed` mark: the run-resumed event is the durable evidence)
     // The record is built inside the writer, on its own read (again after a rate-limit wait, #276): the patch lands on the comment as it is when written.
     const build = (fresh) => {
+      // A retried attempt (after a rate-limit wait) can find the record another session checkpointed at a newer head: the patch was prepared for THIS head, so it must not be laid over that.
+      const seen = fresh.status === 'ok' ? fresh.record.head : null;
+      if (seen && seen !== local && seen !== (existing.status === 'ok' ? existing.record.head : null)) {
+        throw new UsageError(`the PR head moved to ${seen} during the wait; re-run checkpoint`);
+      }
       const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
       for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
       return applyCheckpoint(b.record, patch, { host: hostname(), now: Date.now() });
     };
-    const posted = writeRunRecord(gh, pr, { record: build, skipResumedEvent: Boolean(values.resumed), retry: true });
+    const posted = writeRunRecord(gh, pr, { record: build, skipResumedEvent: Boolean(values.resumed), firstRead: existing, retry: true });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };

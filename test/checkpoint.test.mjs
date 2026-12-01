@@ -253,6 +253,40 @@ test('checkpoint: a rate-limited write is retried on a fresh read, so a field an
   assert.equal(r.json.record.request, 'written by another session');
 });
 
+// Failure caught (R1-B3): the retried attempt applied the patch prepared for head A onto the record another session had since checkpointed at head B, setting record.head back to A and reporting success.
+test('checkpoint: a rate-limited write whose retry finds the record checkpointed at another head fails and writes nothing more', () => {
+  const s = scenario();
+  const OLD = 'a'.repeat(40);
+  const OTHER = 'b'.repeat(40);
+  const before = existingSummary({ record: baseRecord({ step: 'review', head: OLD }) });
+  const meanwhile = existingSummary({ record: baseRecord({ step: 'review', head: OTHER, request: 'written by another session' }) });
+  s.fake.setScript(ghEntries({
+    prHead: s.head,
+    extra: [
+      { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[before], [before], [meanwhile]] },
+      { match: '-X PATCH repos/acme/widgets/issues/comments/77', sequence: [
+        { code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Retry-After: 0 (HTTP 403)' },
+        { stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } },
+      ] },
+    ],
+  }));
+  const r = checkpoint(s, ['--step', 'verify']);
+  assertExit(r, 2);
+  assert.match(r.json.message, new RegExp(`PR head moved to ${OTHER}`));
+  assert.equal(recordWrites(s.fake).length, 1, 'only the rate-limited PATCH was sent: the obsolete head was never written');
+});
+
+// Failure caught (R1-B1): the writer got neither a stamp nor `firstRead` from P checkpoint, so an invalid first read followed by a stale writer's ordinary record was saved unmarked with no event.
+test('P checkpoint: a first read that saw an invalid record still ends marked resumed with the event posted, when a stale writer PATCHed an ordinary record in between', () => {
+  const s = staleWriterScenario();
+  const r = checkpoint(s, ['--step', 'review']);
+  assertExit(r, 0);
+  assert.equal(eventWrites(s.fake).length, 1, 'the run-resumed event was posted');
+  const written = recordWrites(s.fake);
+  assert.equal(written.length, 1);
+  assert.deepEqual(written[0].record.resumed, eventWrites(s.fake)[0].event.data);
+});
+
 test('checkpoint: the resting steps keep the outcome', () => {
   const s = scenario();
   withComment(s, existingSummary({ record: baseRecord({ step: 'awaiting-owner-merge', outcome: 'awaiting-owner-merge' }) }));

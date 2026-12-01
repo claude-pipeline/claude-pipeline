@@ -50,6 +50,19 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
   if (record === undefined && current.status === 'unsupported') {
     throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
   }
+  const { body, useRecord } = summaryBody(current, { record, sections });
+  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
+  // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
+  const opts = retry ? [{ retry: true }] : [];
+  const posted = current.id != null && typeof gh.updateComment === 'function'
+    ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
+    : gh.upsertComment(pr, MARKERS.summary, body, ...opts);
+  return { ...posted, record: useRecord };
+}
+
+// The body writeSummaryComment would post (same defaults: an omitted record / sections are kept from `current`), without posting it: throws the
+// 'record-unwritable' error when it cannot be built or is over the limit. writeRunRecord uses it to find out WHAT is too big before it replaces anything.
+export function summaryBody(current, { record, sections } = {}) {
   const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
   const useSections = sections !== undefined ? sections : current.sections;
   const parts = [MARKERS.summary, ''];
@@ -63,11 +76,5 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
   }
   const body = parts.join('\n').trimEnd();
   if (body.length > MAX_BODY) throw unwritable(`the summary comment would be ${body.length} characters, over the ${MAX_BODY} limit`);
-  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
-  // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
-  const opts = retry ? [{ retry: true }] : [];
-  const posted = current.id != null && typeof gh.updateComment === 'function'
-    ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
-    : gh.upsertComment(pr, MARKERS.summary, body, ...opts);
-  return { ...posted, record: useRecord };
+  return { body, useRecord };
 }
