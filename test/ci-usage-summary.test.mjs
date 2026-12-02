@@ -364,3 +364,14 @@ test('R3-B2 (a): two own summary comments, the older holding the line and the ne
   assert.match(body(fake), /\*\*merged-externally\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12} \(/);
   assert.ok(fake.lines().some((l) => l.includes('-X PATCH repos/acme/widgets/issues/comments/6 ')), 'the newest comment is the one edited');
 });
+
+test('R4-B1: two own summary comments naming different heads (two first writers, a force push between): the next summary names both', () => {
+  // failure caught: only the newest comment's line was carried, so the head the older duplicate named (a) was dropped from the line
+  const older = earlierComment('Pushed to the ready PR without `pipeline redraft` first once: aaaaaaaaaaaa (a push to a ready PR starts the full CI suite).');
+  const newer = { ...earlierComment(EARLIER_LINE), id: 6 };
+  const fake = gh({ runs: closedRuns, state: 'closed', comments: [older, newer] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.warnings, []);
+  assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: a{12}, b{12} \(/);
+});

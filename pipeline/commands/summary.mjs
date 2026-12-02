@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { CLOSED_PR_WARNING, carriedPushedNote, earlierPushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { CLOSED_PR_WARNING, carriedPushedNote, earlierPushedNote, pushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -136,11 +136,16 @@ export const run = guarded(async (argv, ctx) => {
     // The earlier summary is the comment the writer re-reads just before it writes (a summary posted since our first read is not erased), so the sections are rendered from that read.
     const ciWarnings = [...ciUsage.warnings];
     let closedUnchecked = false;
-    // the earlier line: from the newest own summary comment, else from the newest older one that holds one (two first writers can each have created a comment)
+    // the earlier line: the newest own summary comment's, merged with the lines of the older ones (two first writers can each have created a comment, naming different heads)
     const earlierOf = (fresh) => {
       const newest = earlierPushedNote(fresh.sections);
-      if (newest.note !== undefined) return newest;
-      return (fresh.olderSections ?? []).map(earlierPushedNote).find((e) => e.note !== undefined) ?? newest;
+      const older = (fresh.olderSections ?? []).map(earlierPushedNote);
+      const rendered = newest.rendered;
+      // the entries of every line this module wrote, oldest comment first; a line that cannot be parsed back is not merged (with fewer than two parseable ones the newest line stands as it is)
+      const named = [newest, ...older].reverse().map((e) => /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(e.note ?? '')?.[1].split(', ')).filter((h) => h !== undefined);
+      // carriedPushedNote keeps the entries of the line it is given and takes over an equal entry of the next one once, so a head both comments name counts once
+      const note = named.length < 2 ? newest.note ?? older.find((e) => e.note !== undefined)?.note : named.slice(1).reduce((acc, h) => carriedPushedNote(acc, h), pushedNote(named[0]));
+      return { rendered, note };
     };
     const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     const sections = ciUsage.noVerdict
