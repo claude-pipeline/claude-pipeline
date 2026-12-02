@@ -955,6 +955,13 @@ test('#402: an unanswered prompt that is not a near-miss of the answer, or whose
     assert.equal(run(kind, withOwner(kind, [...ask, typo, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: a reply whose parent is outside the window`);
     assert.equal(run(kind, withOwner(kind, [...ask, typo, SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: the same unresolved reply behind a hidden compaction summary`);
   }
+  // R2-B1. Failure caught: nearMiss compared whole strings, so an unanswered refusal "merge none" / "merge no" read as a typo of "merge now" (edit distance <= 2): the skip passed over what may be a
+  // refusal and the later "merge now" bound the earlier request. A near-miss is per word, one slip each, and never a negation word. (control: a real typo "merge nw" still binds)
+  const mergeAsk = [prompt('ship it'), said(KINDS.merge.ask)];
+  for (const refusal of ['merge none', 'merge no']) {
+    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt('merge now')], 'merge now'), false, `merge: an unanswered "${refusal}" is a boundary`);
+  }
+  assert.equal(run('merge', [...mergeAsk, prompt('merge nw'), prompt('merge now')], 'merge now'), true, 'merge: an unanswered typo of the two-word answer still binds');
 });
 
 // #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost.
