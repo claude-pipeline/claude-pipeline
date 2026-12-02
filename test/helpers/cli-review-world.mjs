@@ -392,7 +392,8 @@ export const gotPr = (view) => GH.map((e) => (e.match === '^pr view 7' ? { ...e,
 export const SENSITIVE_YML = `${pipelineYml()}review:\n  arbiter_always_paths: [src/a.js]\n`;
 export const FABLE_CLEAN = { rulings: [], findings: [] };
 
-// Round 1: a proven Fable pass raises finding1 (FOLLOW-UP). Round 2 (an unrelated change): Fable raises it again as ACCEPT.
+// Round 1: a proven Fable pass raises finding1 (FOLLOW-UP). Round 2 (an unrelated change): a later ordinary round is an Opus round
+// (review.later_rounds_reviewer defaults to opus), so applyRound2 drives the agent `arbiter needed` names with an Opus transcript.
 export function twoFableRounds(t) {
   const w = world(t, { yml: SENSITIVE_YML });
   assertExit(w.codex(1, findingsOf()), 0);
@@ -409,8 +410,8 @@ export function twoFableRounds(t) {
   assert.deepEqual([needed2.json.mode, needed2.json.scope], ['review', 'round']);
   const applyRound2 = (agentId) => w.cli(['arbiter', 'apply', '--round', '2', '--projects-dir', installTranscript(w, {
     agentId,
-    jsonl: transcript({ prompt: promptFor(needed2.json.digest, 2), text: fenced({ rulings: [], findings: [{ ...finding1, ruling: 'ACCEPT' }] }) }),
-    meta: { agentType: 'arbiter', description: needed2.json.tag },
+    jsonl: transcript({ prompt: promptFor(needed2.json.digest, 2), text: fenced({ rulings: [], findings: [{ ...finding1, ruling: 'ACCEPT' }] }), model: 'claude-opus-5-5', effort: needed2.json.effort }),
+    meta: { agentType: needed2.json.agent, description: needed2.json.tag },
   })]);
   return { w, applyRound2 };
 }

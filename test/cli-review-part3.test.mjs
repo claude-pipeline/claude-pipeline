@@ -53,6 +53,18 @@ test('codex-review: a clean main merge that edits lines next to the PR hunk chan
   assert.equal(done.json.ok, true);
 });
 
+// Failure caught: review-complete completes (and posts its marker) for a PR whose only Fable-lane proof is an Opus round with no whole-PR Fable round before it.
+test('review-complete: a proven Opus round with no earlier Fable whole-PR round is refused', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const state = w.state();
+  Object.assign(state.rounds[0], { fableRequired: true, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { 'claude-opus-5-5': 1 } } });
+  writeFileSync(join(w.repo.dir, '.review', 'state.json'), JSON.stringify(state));
+  const done = w.cli(['review-complete', '--pr', '7']);
+  assertExit(done, 1, done.stderr + done.stdout);
+  assert.match(done.stdout, /Opus review before any Fable whole-PR review/);
+});
+
 test('codex-review: a conflicting main merge resolved by choosing lines, after an accept: Codex reviews the resolution (not empty-range) and the accept still needs its fix round', (t) => {
   const w = worldIgnoringReview(t);
   assertExit(w.codex(1, findingsOf([finding()])), 0);

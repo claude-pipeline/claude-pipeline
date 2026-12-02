@@ -691,3 +691,16 @@ test('apply refuses a refused-model record whose trusted model has changed since
   assert.match(applied.json.message, /the trusted Codex model is now gpt-6\.2-astra, not the refused gpt-older-1/);
   assert.equal(w.item('R1-B1').secondReview, undefined, 'nothing recorded');
 });
+
+// Failure caught: a medium-risk PR whose round the Opus arbiter proved gets its item's second review from substitute-opus; the Opus-evidence gate then refuses the round
+// (reviewedByOpusSubstitute) and no command clears a proven round, so review-complete stays refused. The second review of an Opus-arbitrated round goes to substitute-fable.
+test('R1-B1: the second review of an item of an Opus-arbitrated round is handed to substitute-fable, whatever the PR risk', (t) => {
+  const w = world(t);
+  assert.equal(w.ready('R1-B1').agent, 'substitute-opus', 'an ordinary round keeps the risk-based pick');
+  w.edit((s) => {
+    Object.assign(s.rounds[0], { fableRequired: true, baseOnly: false, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { [OPUS]: 3 } } });
+  });
+  const sub = w.ready('R1-B1');
+  assert.equal(sub.agent, 'substitute-fable');
+  assert.equal(w.route(sub.tag.split(' ')[2]).agent, 'substitute-fable');
+});

@@ -68,7 +68,7 @@ export function issueBody(item, pr) {
     String(item.detail ?? '').trim(),
     '',
     item.source === 'fable'
-      ? `**Raised by the Fable review:** ${String(item.arbiter?.reasoning ?? '').trim()}`
+      ? `**Raised by the ${item.arbiter?.reviewer === 'opus' ? 'Opus' : 'Fable'} review:** ${String(item.arbiter?.reasoning ?? '').trim()}`
       : `**Codex reasoning:** ${String(item.codexReasoning ?? '').trim()}`,
     '',
     `**${decidedBy} (why this is a follow-up, not part of the PR):** ${String(item.final?.reason ?? item.judge?.reason ?? '').trim()}`,
