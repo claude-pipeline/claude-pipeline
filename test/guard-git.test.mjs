@@ -1646,6 +1646,21 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   assert.equal(binInterpreter("#!/usr/bin/env -S A='x\\\\y' ./runner\n", site), '/w/./runner', 'an escaped backslash inside single quotes');
   assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), '/w/./runner', 'a backslash-blank inside double quotes is consumed as a pair (env -S), one setting');
   assert.equal(binInterpreter('#!/usr/bin/env -S A=\\ ./runner\n', site), null, 'control: a backslash outside quotes is not guessed');
+  // R4-B1: GNU env's grouped short options ending in S (-vS, -iS, -i0vS) split like a bare -S
+  for (const o of ['-vS', '-iS', '-i0vS']) {
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} build.label="use node here" sh\n`), false, `${o}: the quoted value is one word, sh runs`);
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} build.label="use node here" sh\n`, site), null, `${o}: boundaries unknown`);
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} MODE="prod" ./runner\n`, site), '/w/./runner', `${o}: a balanced quoted setting is skipped`);
+  }
+  assert.equal(binIsProgram('#!/usr/bin/env -vS MODE="prod" node\n'), true, 'control: -vS with a balanced setting before node');
+  assert.equal(binIsProgram('#!/usr/bin/env -v build.label="use node here" sh\n'), true, 'control: -v alone reads no quotes (blank-split words: the setting is `build.label="use`, node runs)');
+  // R4-B2: outside quotes an escaped backslash / quote cannot move a word boundary; a backslash before a blank, `\_`, `\c` or a trailing one still can
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK=C:\\\\sdk ./runner\n', site), '/w/./runner', 'two backslashes outside quotes are one escaped backslash');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\"y ./runner\n', site), '/w/./runner', 'an escaped quote outside quotes does not open one');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A=x\\'y ./runner\n", site), '/w/./runner', 'an escaped single quote outside quotes does not open one');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_y ./runner\n', site), null, 'control: \\_ is an env -S special');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), null, 'control: \\c is an env -S special');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'control: a trailing backslash');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.

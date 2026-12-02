@@ -861,9 +861,10 @@ export function localBin(name, env) {
 // place a link leads to are never a reason. A shebang whose interpreter (after `env`, `env -S`, `--split-string`, its options) is one the guard knows (node nodejs bun deno tsx ts-node python python2 python3[.N] ruby perl php): a program. Any
 // other shebang (a shell, awk, make, pwsh, busybox, a name not listed) or none at all: opened as a shell script. Binary content (ELF or Mach-O magic, a NUL byte in the first 512): a program. An unreadable file is not decided here (the caller opens it).
 const PROGRAM_INTERPRETERS = /^(?:node|nodejs|bun|deno|tsx|ts-node|python[23]?(?:\.\d+)*|ruby|perl|php)$/;
-// R1-B2 / R2 / R3: the index of the last word of the `NAME=value` setting that starts at tokens[i]. Only after a bare `-S` / `--split-string` (`split`) does env read quotes: `A="x y" node` is one setting and then node;
-// -1 when the words cannot be told apart there: a quote that never closes, or a backslash outside quotes. A quote that closes inside its own word (`MODE="prod"`) and every backslash inside quotes (an escaped pair, or a literal
+// R1-B2 / R2 / R3: the index of the last word of the `NAME=value` setting that starts at tokens[i]. Only after a bare or grouped (`-vS`) `-S` / `--split-string` (`split`) does env read quotes: `A="x y" node` is one setting and then node;
+// -1 when the words cannot be told apart there: a quote that never closes, or a backslash outside quotes that is not an escaped backslash / quote. A quote that closes inside its own word (`MODE="prod"`) and every backslash inside quotes (an escaped pair, or a literal
 // one in `'C:\sdk'`) are plain. Without -S env reads no quotes or backslashes: the one blank-split word is the setting.
+const ENV_GROUPED_S = /^-[i0v]+S$/; // (GNU env: no-value short options grouped before S)
 function envSettingEnd(tokens, i, split) {
   if (!split) return i;
   let q = null;
@@ -873,8 +874,8 @@ function envSettingEnd(tokens, i, split) {
       const c = t[k];
       if (c === '\\') {
         const n = t[k + 1];
-        if (q === null) return -1;
-        if (q === '"' || n === "'" || n === '\\') k++; // (env -S consumes the pair: inside double quotes a backslash and the next character, inside single quotes only \\ and \')
+        if (q === null && n !== '\\' && n !== '"' && n !== "'") return -1; // (outside quotes only an escaped backslash or quote keeps the word boundary known; a trailing one, `\ `, `\_`, `\c` do not)
+        if (q === null || q === '"' || n === "'" || n === '\\') k++; // (env -S consumes the pair: inside double quotes a backslash and the next character, inside single quotes only \\ and \')
       } else if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
     }
     if (q === null) return j;
@@ -899,7 +900,7 @@ export function binIsProgram(text, site = null) {
       let split = false;
       for (i = 1; i < tokens.length; i++) {
         const t = tokens[i];
-        if (t === '-S' || t === '--split-string') split = true; // (the words after it are split with quotes)
+        if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true; // (the words after it are split with quotes; `-vS` / `-i0vS`: grouped no-value options ending in S split too)
         if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
@@ -982,7 +983,7 @@ export function binInterpreter(text, site = null) {
   let split = false;
   for (; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t === '-S' || t === '--split-string') split = true;
+    if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true;
     if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
