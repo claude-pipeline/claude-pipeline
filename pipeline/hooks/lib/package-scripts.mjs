@@ -861,14 +861,21 @@ export function localBin(name, env) {
 // place a link leads to are never a reason. A shebang whose interpreter (after `env`, `env -S`, `--split-string`, its options) is one the guard knows (node nodejs bun deno tsx ts-node python python2 python3[.N] ruby perl php): a program. Any
 // other shebang (a shell, awk, make, pwsh, busybox, a name not listed) or none at all: opened as a shell script. Binary content (ELF or Mach-O magic, a NUL byte in the first 512): a program. An unreadable file is not decided here (the caller opens it).
 const PROGRAM_INTERPRETERS = /^(?:node|nodejs|bun|deno|tsx|ts-node|python[23]?(?:\.\d+)*|ruby|perl|php)$/;
-// R1-B2 / R2: the index of the last whitespace-split word of the `NAME=value` setting that starts at tokens[i] (`env -S` reads quotes: `A="x y" node` is one setting and then node), or -1 when the words cannot be
-// told apart: a backslash anywhere in it, or a quote that never closes. A quote that closes inside its own word (`MODE="prod"`) is a plain setting.
-function envSettingEnd(tokens, i) {
+// R1-B2 / R2 / R3: the index of the last word of the `NAME=value` setting that starts at tokens[i]. Only after a bare `-S` / `--split-string` (`split`) does env read quotes: `A="x y" node` is one setting and then node;
+// -1 when the words cannot be told apart there: a quote that never closes, or a backslash that can move a boundary (outside quotes; inside double quotes before a quote, backslash or blank; before a quote or backslash inside
+// single quotes). A quote that closes inside its own word (`MODE="prod"`) and a backslash that is literal (`'C:\sdk'`) are plain. Without -S env reads no quotes or backslashes: the one blank-split word is the setting.
+function envSettingEnd(tokens, i, split) {
+  if (!split) return i;
   let q = null;
   for (let j = i; j < tokens.length; j++) {
-    for (const c of tokens[j]) {
-      if (c === '\\') return -1;
-      if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
+    const t = tokens[j];
+    for (let k = 0; k < t.length; k++) {
+      const c = t[k];
+      if (c === '\\') {
+        const n = t[k + 1];
+        if (q === null || (q === '"' ? n === undefined || /["\\\s]/.test(n) : n === undefined || n === "'" || n === '\\')) return -1;
+        k++;
+      } else if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
     }
     if (q === null) return j;
   }
@@ -889,13 +896,15 @@ export function binIsProgram(text, site = null) {
     let viaEnv = false;
     if (nm(tokens[0]) === 'env') {
       viaEnv = true;
+      let split = false;
       for (i = 1; i < tokens.length; i++) {
         const t = tokens[i];
+        if (t === '-S' || t === '--split-string') split = true; // (the words after it are split with quotes)
         if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
         else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
-        else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i); if (i < 0) return false; } // (a setting whose quotes do not close inside the line's words: the boundaries are unknown, so the file is opened)
+        else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return false; } // (a setting whose quotes do not close inside the line's words: the boundaries are unknown, so the file is opened)
       }
     }
     const prog = nm(tokens[i]);
@@ -970,13 +979,15 @@ export function binInterpreter(text, site = null) {
   if (!tokens.length) return null;
   if (nm(tokens[0]) !== 'env' || !(isAbs(tokens[0]) && !site.inside?.(tokens[0]))) return place(tokens[0]); // (a project's own file named env is the interpreter itself)
   let i = 1;
+  let split = false;
   for (; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t === '-S' || t === '--split-string') split = true;
     if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
     else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
-    else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i); if (i < 0) return null; } // (as binIsProgram: unknown word boundaries)
+    else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return null; } // (as binIsProgram: unknown word boundaries)
   }
   const w = tokens[i];
   if (w === undefined || nm(w) === '') return null;

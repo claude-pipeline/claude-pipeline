@@ -1633,6 +1633,15 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   const withRunner = { 'package.json': '{}', 'node_modules/.bin/tool': '#!/usr/bin/env -S MODE="prod" ./runner\n', 'runner': 'git push origin main\n' };
   assert.equal(evaluate('npx tool', withFiles(withRunner)).decision, 'deny', "the project's ./runner is opened");
   assert.equal(evaluate('npx tool', withFiles({ ...withRunner, runner: 'echo ok\n' })).decision, 'allow', 'control: a harmless ./runner');
+  // R3-F1: without -S env reads no quotes or backslashes: each `=` word is one plain setting (the kernel splits on blanks)
+  assert.equal(binInterpreter('#!/usr/bin/env SDK=C:\\sdk ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter("#!/usr/bin/env MSG=it's ./runner\n", site), '/w/./runner');
+  assert.equal(binIsProgram('#!/usr/bin/env A="x y" node\n'), false, 'env runs `y"`, so the bin is opened');
+  assert.equal(binInterpreter('#!/usr/bin/env A=" ./evil" node\n', site), '/w/./evil"');
+  // R3-B1: under -S a backslash inside single quotes is literal, in double quotes only before a quote / backslash / blank changes a boundary
+  assert.equal(binInterpreter("#!/usr/bin/env -S SDK_PATH='C:\\sdk' ./runner\n", site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\sdk" ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), null, 'control: an escape that moves a boundary is not guessed');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
