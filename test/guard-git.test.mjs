@@ -1623,6 +1623,16 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   assert.equal(binInterpreter(shebang, site), null);
   const files = { 'node_modules/.bin/tool': `${shebang}git push origin main\n` };
   assert.equal(evaluate('./node_modules/.bin/tool', withFiles(files)).decision, 'deny', 'the shell body is read');
+  // R2-B2: a quote balanced inside its own word is a plain setting; the program behind it is still read
+  assert.equal(binIsProgram('#!/usr/bin/env -S MODE="prod" node\n'), true, 'control: a balanced quoted setting before node');
+  assert.equal(binIsProgram('#!/usr/bin/env -S NODE_OPTIONS="--no-warnings" node\n'), true, 'control: NODE_OPTIONS with a quoted value');
+  assert.equal(binIsProgram('#!/usr/bin/env -S A="x y" B=\'z\' node\n'), true, 'a quoted value that spans words is skipped whole, then node');
+  // R2-B1: the interpreter after a quoted setting is still placed, so the project's own file is opened
+  assert.equal(binInterpreter('#!/usr/bin/env -S MODE="prod" ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x y" ./runner\n', site), '/w/./runner');
+  const withRunner = { 'package.json': '{}', 'node_modules/.bin/tool': '#!/usr/bin/env -S MODE="prod" ./runner\n', 'runner': 'git push origin main\n' };
+  assert.equal(evaluate('npx tool', withFiles(withRunner)).decision, 'deny', "the project's ./runner is opened");
+  assert.equal(evaluate('npx tool', withFiles({ ...withRunner, runner: 'echo ok\n' })).decision, 'allow', 'control: a harmless ./runner');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.

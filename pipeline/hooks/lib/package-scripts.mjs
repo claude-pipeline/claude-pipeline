@@ -861,6 +861,19 @@ export function localBin(name, env) {
 // place a link leads to are never a reason. A shebang whose interpreter (after `env`, `env -S`, `--split-string`, its options) is one the guard knows (node nodejs bun deno tsx ts-node python python2 python3[.N] ruby perl php): a program. Any
 // other shebang (a shell, awk, make, pwsh, busybox, a name not listed) or none at all: opened as a shell script. Binary content (ELF or Mach-O magic, a NUL byte in the first 512): a program. An unreadable file is not decided here (the caller opens it).
 const PROGRAM_INTERPRETERS = /^(?:node|nodejs|bun|deno|tsx|ts-node|python[23]?(?:\.\d+)*|ruby|perl|php)$/;
+// R1-B2 / R2: the index of the last whitespace-split word of the `NAME=value` setting that starts at tokens[i] (`env -S` reads quotes: `A="x y" node` is one setting and then node), or -1 when the words cannot be
+// told apart: a backslash anywhere in it, or a quote that never closes. A quote that closes inside its own word (`MODE="prod"`) is a plain setting.
+function envSettingEnd(tokens, i) {
+  let q = null;
+  for (let j = i; j < tokens.length; j++) {
+    for (const c of tokens[j]) {
+      if (c === '\\') return -1;
+      if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
+    }
+    if (q === null) return j;
+  }
+  return -1;
+}
 // The interpreter that really runs may be a file the project controls (the allowlist names it, the project supplies it): a relative path (`#!./node`, `#!node_modules/x/node`, a bare `#!node`, resolved against the
 // working directory), an absolute path inside the project, or -- through `env` -- a name that has an entry in a node_modules/.bin of the lookup chain (the managers put those first on the PATH). Each of these is opened as a
 // shell script. `site` (binSite): { inside(abs) -> boolean, hasBin(name) -> boolean }; without it nothing is known about the project and only the shebang's own words count.
@@ -882,7 +895,7 @@ export function binIsProgram(text, site = null) {
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
         else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
-        else if (!t.startsWith('-') && /["'\\]/.test(t)) return false; // (R1-B2: a quoted setting value: the word boundaries are unknown, so the file is opened)
+        else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i); if (i < 0) return false; } // (a setting whose quotes do not close inside the line's words: the boundaries are unknown, so the file is opened)
       }
     }
     const prog = nm(tokens[i]);
@@ -963,7 +976,7 @@ export function binInterpreter(text, site = null) {
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
     else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
-    else if (!t.startsWith('-') && /["'\\]/.test(t)) return null; // (R1-B2: a quoted setting value: the word boundaries are unknown, no interpreter is named)
+    else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i); if (i < 0) return null; } // (as binIsProgram: unknown word boundaries)
   }
   const w = tokens[i];
   if (w === undefined || nm(w) === '') return null;
