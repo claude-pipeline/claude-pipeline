@@ -5946,7 +5946,7 @@ function evaluateBashForFilesFrame(command, opts) {
       if (names === false) cut = true; // (R4-B1: a read error is an unknown list)
       if (!Array.isArray(names)) return;
       if (sg === '**') { if (names.length > 64) cut = true; for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
-      const re = new RegExp(`^${/^@?[A-Za-z0-9._*-]+$/.test(sg) ? sg.split('*').map(escapeRe).join('.*') : '.*'}$`);
+      const re = new RegExp(`^${/^@?[A-Za-z0-9._*-]+$/.test(sg) ? sg.split('*').map(escapeRe).join('.*') : '.*'}$`, 'i'); // (npm's glob ignores case on darwin / win32: over-reading is allowed)
       if (names.length > 256) cut = true;
       for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
     };
@@ -6003,14 +6003,15 @@ function evaluateBashForFilesFrame(command, opts) {
           if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
             if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
             let wsCut = false;
+            const wsP = []; // (the directories of declared workspaces: real names, never skipped for a glob character the way a path built from a command word is)
             let absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
             if (r.tree) {
               // (R3-B1: a plain `npm ci` finds its project by walking up from the directory: the node_modules of each directory above counts too. R3-B2: it also empties the node_modules of every declared workspace of that project)
               if (r.up && !isAbs(e) && !/[*?[`$]/.test(e)) absP = absP.flatMap((p) => { const up = [p]; for (let q = pathsFor().dirname(pathsFor().dirname(p)); up.length < 64; q = pathsFor().dirname(q)) { up.push(pathsFor().join(q, 'node_modules')); if (pathsFor().dirname(q) === q) break; } return up; });
-              absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; return [p, ...(wm ?? [])]; }));
+              absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; wsP.push(...(wm ?? [])); return [p]; }));
               if (wsCut) return deny(`${verbD} ${target}, in a project with more workspaces (or a deeper pattern) than the guard lists, so the node_modules \`npm ci\` empties cannot all be checked; name fewer workspaces or run it elsewhere (${PROTECTED_MSG})`); // (R4-B1: an incomplete list is no list)
             }
-            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api))))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
           }
           // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time
