@@ -912,27 +912,20 @@ test('#898 R3-B1: a turnOrigin-human stdout entry under a parentless plain-bound
   }
 });
 
-// #402. Failure caught: the owner typed a typo ("extra rund") and the right words ("extra round") seconds apart; Claude Code never answered the typo, so its empty slot was "the reply right before the
-// prompt" and the round request one slot earlier was lost: the grant was silently not recorded and the next round was refused until the owner typed it a third time.
-test('#402: an owner-typed prompt nothing answered is skipped, so the ask before it still binds (merge, round, past round)', () => {
-  for (const kind of STRICT) {
-    const typo = KINDS[kind].answer.slice(0, -1); // ("extra roun", "merg": a near-miss of the answer being recorded)
-    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(typo)])), true, `${kind}: one unanswered typo`);
-    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(typo), prompt(KINDS[kind].answer.slice(0, -2))])), true, `${kind}: two unanswered typos`);
-    // Failure caught: an unanswered prompt that was itself an answer (already recorded) must not let a second answer reach back to the same ask.
-    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(KINDS[kind].answer)])), false, `${kind}: an unanswered answer is a boundary`);
-  }
-  // the ruling reader keeps its rule: an owner turn between the ask and the answer is a boundary, answered or not
-  assert.equal(run('ruling', withOwner('ruling', [prompt('ship it'), said(RULING_ASK), prompt('oops typo')])), false, 'ruling: unchanged');
-});
-
-// Deny side: the skip never revives an older request. Failure caught if the skip were too wide: an ask the owner already moved past (they typed something and the agent answered it, even in plain text
-// or with tool calls only) would bind a later "extra round"; so would a harness notice that nothing answered.
-test('#402: a typed prompt that got any assistant output, or a prompt that is not the owner\'s, still hides the ask before it', () => {
+// #402 (typo skip removed by the owner, fail closed as on main). Failure caught if an unanswered owner prompt ever stopped being a boundary: the typed text may be a refusal, a withdrawn instruction or a
+// different PR ("do not merge", "merge'no", "unmerge", "merge:no", "merge 1 23?"), and a later bare answer would then bind the request before it: an approval the owner never gave. The cost accepted
+// instead: a real typo ("extra rund") costs one re-ask, and the hook says so (below).
+test('#402: an unanswered owner prompt is always a boundary: the ask before it binds nothing (merge, round, past round, ruling)', () => {
   for (const kind of Object.keys(KINDS)) {
     const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    const typo = KINDS[kind].answer.slice(0, -1);
+    for (const words of [typo, 'oops typo', 'do not merge', 'merge none', 'merge no!', 'merge:no', "merge'no", 'unmerge', 'merge 1 23?', 'purge them?', `${KINDS[kind].answer} 59`, KINDS[kind].answer]) {
+      assert.equal(run(kind, withOwner(kind, [...ask, prompt(words)])), false, `${kind}: an unanswered "${words}" is a boundary`);
+    }
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), prompt(KINDS[kind].answer.slice(0, -2))])), false, `${kind}: two unanswered typos`);
     assert.equal(run(kind, withOwner(kind, [...ask, prompt('what is this?'), said('Sure, here is the answer.')])), false, `${kind}: answered with text without a request line`);
     assert.equal(run(kind, withOwner(kind, [...ask, prompt('check it'), toolOnly(), toolResult()])), false, `${kind}: answered with tool calls only`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: an unresolved reply behind a hidden compaction summary`);
   }
   for (const kind of STRICT) { // (the ruling reader never counts a synthetic prompt as a turn at all, so a silent one never voided its ask)
     const ask = [prompt('ship it'), said(KINDS[kind].ask)];
@@ -941,52 +934,9 @@ test('#402: a typed prompt that got any assistant output, or a prompt that is no
   }
 });
 
-// R1-B1. Failure caught: any unanswered owner text was skipped, so an orphaned "Leave #58 open. Switch to #59." (a withdrawn or crash-orphaned prompt) or "do not merge" no longer voided the request for #58 and
-// a later bare answer bound it: a wrong-PR approval instead of one re-ask. Only a near-miss of the answer being recorded is a typo; a different number is a different instruction.
-// R1-F1. Failure caught: "unanswered" meant "no entry chained to the prompt", so a reply whose parentUuid chain does not resolve (dropped from every slot, yet possibly shown) still let the older request bind.
-test('#402: an unanswered prompt that is not a near-miss of the answer, or whose reply entry does not chain, still hides the ask before it', () => {
-  for (const kind of STRICT) {
-    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
-    for (const words of ['Leave #58 open. Switch to #59.', 'do not merge', 'oops typo', `${KINDS[kind].answer} 59`]) {
-      assert.equal(run(kind, withOwner(kind, [...ask, prompt(words)])), false, `${kind}: an unanswered "${words}" is a boundary`);
-    }
-    const typo = prompt(KINDS[kind].answer.slice(0, -1));
-    assert.equal(run(kind, withOwner(kind, [...ask, typo, said('Here you go.')])), false, `${kind}: a reply that does not chain still answered the typo`);
-    assert.equal(run(kind, withOwner(kind, [...ask, typo, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: a reply whose parent is outside the window`);
-    assert.equal(run(kind, withOwner(kind, [...ask, typo, SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: the same unresolved reply behind a hidden compaction summary`);
-  }
-  // R2-B1. Failure caught: nearMiss compared whole strings, so an unanswered refusal "merge none" / "merge no" read as a typo of "merge now" (edit distance <= 2): the skip passed over what may be a
-  // refusal and the later "merge now" bound the earlier request. A near-miss is per word, one slip each, and never a negation word. (control: a real typo "merge nw" still binds)
-  const mergeAsk = [prompt('ship it'), said(KINDS.merge.ask)];
-  for (const refusal of ['merge none', 'merge no']) {
-    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt('merge now')], 'merge now'), false, `merge: an unanswered "${refusal}" is a boundary`);
-  }
-  assert.equal(run('merge', [...mergeAsk, prompt('merge nw'), prompt('merge now')], 'merge now'), true, 'merge: an unanswered typo of the two-word answer still binds');
-  // R3-B1. Failure caught: punctuation hid the refusal word ("no!" is not in the set, one slip from "now!"), so an unanswered "merge no!" was skipped and "merge now!" bound the earlier request.
-  for (const [refusal, answer] of [['merge no!', 'merge now!'], ['merge no.', 'merge now'], ['merge no,', 'merge now.']]) {
-    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt(answer)], answer), false, `merge: an unanswered "${refusal}" is a boundary`);
-  }
-  // R4-B1. Failure caught: a refusal joined to the command by punctuation ("merge:no") stayed one space-split word, never read as "no", and was two edits from "merge now": it was skipped and "merge now" bound the earlier ask.
-  for (const refusal of ['merge:no', 'merge-no', 'merge,no']) {
-    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt('merge now')], 'merge now'), false, `merge: an unanswered "${refusal}" is a boundary`);
-  }
-  // R4-B2. Failure caught: digits were compared with the separators removed, so an unanswered question about PRs 1 and 23 ("merge 1 23?") read as a typo of "merge 123" and was skipped.
-  assert.equal(run('merge', [...mergeAsk, prompt('merge 1 23?'), prompt('merge 123')], 'merge 123'), false, 'merge: an unanswered "merge 1 23?" is a boundary');
-  // (controls: plain-word typos still bind)
-  for (const [typed, answer] of [['mer', 'merge'], ['merg', 'merge']]) {
-    assert.equal(run('merge', [...mergeAsk, prompt(typed), prompt(answer)], answer), true, `merge: an unanswered "${typed}" is a typo`);
-  }
-  for (const typed of ['extra roun', 'extra rou']) {
-    assert.equal(run('round', [prompt('ship it'), said(KINDS.round.ask), prompt(typed), prompt('extra round')], 'extra round'), true, `round: an unanswered "${typed}" is a typo`);
-  }
-  // R3-B2. Failure caught: per-word distances let a three-edit different instruction ("purge them?") pass as a typo of "merge them.", so the question was skipped and the answer bound.
-  assert.equal(run('merge', [...mergeAsk, prompt('purge them?'), prompt('merge them.')], 'merge them.'), false, 'merge: an unanswered "purge them?" is a boundary');
-  // R3-S1. Failure caught: the per-word rule demanded the same word count, so a missing space ("extraround") stopped being a typo and the grant was lost. (control: records)
-  assert.equal(run('round', [prompt('ship it'), said(KINDS.round.ask), prompt('extraround'), prompt('extra round')], 'extra round'), true, 'round: an unanswered "extraround" is a typo, the grant is recorded');
-});
-
-// #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost.
-test('#402: the hook says nothing was recorded when "extra round" / past-round words find no request line; a recorded grant stays quiet', (t) => {
+// #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost (the typo shape, "extra rund" then
+// "extra round", is exactly such a silent loss: nothing is recorded, and the nudge is the way out).
+test('#402: the hook says nothing was recorded when "extra round" / past-round words find no request line, also after an unanswered typo', (t) => {
   const none = [prompt('ship it'), said('nothing to ask')];
   for (const answer of ['extra round', 'approve past round']) {
     const r = runHook(t, { entries: none, prompt: answer });
@@ -994,7 +944,9 @@ test('#402: the hook says nothing was recorded when "extra round" / past-round w
     assert.equal(r.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, `${answer}: one line naming that nothing was recorded`);
   }
   assert.equal(runHook(t, { entries: [...none, prompt('hm'), said('x')], prompt: 'extra round' }).stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'an ask the owner already moved past');
-  assert.doesNotMatch(runHook(t, { entries: [prompt('ship it'), said(ROUND_ASK), prompt('extra rund')], prompt: 'extra round' }).stdout, /nothing was recorded/, 'the #402 shape records and says so');
+  const typo = runHook(t, { entries: [prompt('ship it'), said(ROUND_ASK), prompt('extra rund')], prompt: 'extra round' });
+  assert.equal(typo.record, null, 'the #402 shape: the unanswered typo is a boundary, nothing is recorded');
+  assert.equal(typo.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'the #402 shape: and the hook says so');
   assert.doesNotMatch(runHook(t, { entries: none, prompt: 'thanks, looks good' }).stdout, /nothing was recorded/, 'ordinary words are not nudged');
   assert.equal(runHook(t, { entries: none, prompt: 'extra round', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`, 'a queued answer keeps the queued nudge');
 });

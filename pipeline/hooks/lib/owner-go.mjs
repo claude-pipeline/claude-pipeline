@@ -584,26 +584,6 @@ function originsOf(entries) {
 export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, prompt, skipSynthetic = false, liveDb = false } = {}) {
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
-// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? A case-insensitive edit distance of at most 2 over the whole string, under half the answer's length, so "merg" / "extra rund" are,
-// and "do not merge" / "Leave #58 open. Switch to #59." are not. (R4-B1/B2) Fail closed: only plain words qualify, on BOTH sides: letters, apostrophes (curly read as plain) and single spaces. A digit or any other
-// punctuation in either means no skip (a different PR or round number, "merge:no" or "merge 1 23?" are never typos): one re-ask. (R2-B1/R3-B1) Never when a space-split word is a refusal word: "merge none" /
-// "merge no" are one slip from "merge now" but may be a refusal.
-const REFUSAL_WORDS = new Set(['no', 'not', 'none', 'nope', 'dont', "don't", 'stop', 'hold', 'wait', 'cancel', 'never']);
-function nearMiss(typed, answer) {
-  const norm = (t) => plain(t).toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
-  const a = norm(typed);
-  const b = norm(answer);
-  const words = /^[\p{L}']+(?: [\p{L}']+)*$/u;
-  if (!words.test(a) || !words.test(b) || Math.abs(a.length - b.length) > 2) return false;
-  if (a.split(' ').some((w) => REFUSAL_WORDS.has(w.replace(/^'+|'+$/g, '')))) return false;
-  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-    row = next;
-  }
-  return row[b.length] <= 2 && row[b.length] * 2 < b.length;
-}
 function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}) {
   const { origin, parent, forward } = originsOf(entries);
   const verdicts = new Map(); // memoised hidden(i), shared by every chain walk (#246)
@@ -677,17 +657,8 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   const newest = [...turns].reverse().find((t) => t.kind !== 'skip');
   // R2-B1: a flagged summary (plainBoundary) is never the current submission, whatever its text: a hidden one whose text equals the answer must not hide the request above it. (A legacy typed prompt of unknown source still is one.)
   const current = newest?.kind === 'slot' && !plainBoundary(newest.e) && newest.content.length === 0 && (prompt === undefined || plain(prompt) === promptTextOf(newest.e));
-  let candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
-  // #402: a prompt the owner TYPED that nothing ever answered (no entry sits between it and the next prompt entry: a typo resubmitted seconds later) showed the owner nothing, so the request before it is
-  // still the last thing they saw: trailing slots of that kind are skipped, but only by the strict readers (merge, round: the ruling reader keeps "an owner turn between the ask and the answer is a boundary")
-  // and only when the typed text is a NEAR-MISS of the answer being recorded (nearMiss: "extra rund" then "extra round"). Any other unanswered owner text ("Leave #58 open. Switch to #59.", "do not merge")
-  // stays a boundary: the assistant's silence is no evidence it was a typo. Never one that itself reads as an answer (it may be recorded already: a second answer must not revive the ask). Unanswered is
-  // POSITIONAL (R1-F1): any user / assistant entry before the next prompt entry makes the slot a real turn, even one whose parent chain does not resolve (dropped from the slot, but possibly shown to the
-  // owner); a harness / synthetic / unknown-source prompt is never skipped: an older request is still never revived by a later answer.
-  const unanswered = (x) => { for (let j = x.turn.pos + 1; j < entries.length && (!isPromptEntry(entries[j]) || isHiddenSummary(entries[j])); j++) if ((entries[j]?.type === 'user' || entries[j]?.type === 'assistant') && !isHiddenSummary(entries[j])) return false; return true; };
-  const unansweredTyped = (x) => !skipSynthetic && prompt !== undefined && !x.promoted && x.turn.kind === 'slot' && !plainBoundary(x.turn.e) && x.turn.content.length === 0 && entrySource(x.turn.e) === 'owner' && !readsAsAnswer(promptTextOf(x.turn.e)) && nearMiss(promptTextOf(x.turn.e), prompt) && unanswered(x);
-  while (candidates.length > 0 && unansweredTyped(candidates[candidates.length - 1])) candidates = candidates.slice(0, -1);
-  const last =candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
+  const candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
+  const last = candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
   // R2-B1: assistant text of ANY other visible slot after the selected slot's last SHOWN entry was the last thing the owner was shown: the selected request is stale, exactly like a mute.
   // R3-B1: the selected slot's last shown entry is its last assistant text (textPos), not lastPos: a tool-only entry or a tool result of the selected slot shows nothing and must not hide
   // a later request of another slot. #241: a tool block of another visible slot that surfaces an ask (shownPos) counts as shown too, not the selected slot's own. R3-F1: so does a visibleSynthetic skip turn's.
@@ -979,20 +950,17 @@ export function parseGo(prompt) {
   const m = /^\s*go[ \t]+(migration|data)\s+([A-Za-z0-9_.-]{0,119}[A-Za-z0-9_-])[.!]?\s*$/i.exec(t);
   return m ? { op: m[1].toLowerCase(), arg: m[2] } : null;
 }
-// Does this prompt read as one of the owner's answers (a "merge", a go, an "extra round" / past-round approval, a ruling answer)? (#190.3b: the caps apply to the words after a pasted glyph)
-function readsAsAnswer(answer) {
-  const body = answerBody(answer);
-  return parseApproval(answer) !== null
-    || parseGo(answer) !== null
-    || (body.length <= ROUND_GRANT_PROMPT_MAX && (parseRoundGrant(answer) !== null || parsePastRoundGrant(answer) !== null))
-    || (body.length <= RULING_PROMPT_MAX && PAIRS_ONLY.test(body.replace(/\s+/g, ' ').trim()));
-}
 export function queuedNudge(input) {
   try {
     if (notOwnerPrompt(input)) return null;
     const answer = input?.prompt;
     if (typeof answer !== 'string') return null;
-    if (!readsAsAnswer(answer) || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
+    const body = answerBody(answer); // (#190.3b: the caps apply to the words after a pasted glyph)
+    const readsAsAnswer = parseApproval(answer) !== null
+      || parseGo(answer) !== null
+      || (body.length <= ROUND_GRANT_PROMPT_MAX && (parseRoundGrant(answer) !== null || parsePastRoundGrant(answer) !== null))
+      || (body.length <= RULING_PROMPT_MAX && PAIRS_ONLY.test(body.replace(/\s+/g, ' ').trim()));
+    if (!readsAsAnswer || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
     return queuedAnswer(input) ? QUEUED_NUDGE : null;
   } catch {
     return null;
