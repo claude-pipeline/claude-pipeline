@@ -7,7 +7,6 @@
 // read-then-write here is NOT atomic: re-reading right before the write (writeRunRecord) only narrows the window in which a concurrent writer's
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
-import { emptyCost, emptyTotals, costShapeProblem } from './run-cost.mjs';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
@@ -39,8 +38,6 @@ export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'bui
 }
 
 export const RESUMED_UNREADABLE = "the existing run record could not be read; started a new one, marked resumed (the merge then needs the owner's word)";
-export const COST_COMPACTED = 'the stored cost section was too big for the replacement run record: only its spend totals were carried (the per-session and per-round detail is gone)';
-export const COST_NOT_CARRIED = 'the stored cost section could not be carried into the replacement run record: the PR cost may read lower until bookings are made';
 const UNSUPPORTED = 'the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first';
 // A stored stamp reduced to {at, host, head} strings (as applyCheckpoint does), or null when it is not a plain object.
 // Only string fields are copied (decode does not check the shape: an object with a null toString would throw in String()); anything else becomes ''.
@@ -48,12 +45,6 @@ const cleanStamp = (r) => {
   if (r === null || typeof r !== 'object' || Array.isArray(r)) return null;
   const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
   return { at: text(r.at, 64), host: text(r.host, 200), head: text(r.head, 200) };
-};
-// The spend totals of a stored cost section in the shape a booking's opening balance reads (total + retries), or null when it has none that can be trusted.
-const compactCost = (c) => {
-  if (c === null || costShapeProblem(c)) return null;
-  const total = Object.fromEntries(Object.keys(emptyTotals()).map((k) => [k, Number(c.total[k]) || 0]));
-  return { ...emptyCost(), total, retries: Number(c.retries) || 0 };
 };
 const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString(), host: String(host ?? ''), head: String(head ?? '') });
 
@@ -133,29 +124,15 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     // A record that decodes but cannot be written back would fail every later write too (#1035): replace it exactly as an invalid one, a fresh record stamped resumed
     // (fail closed), the event posted first. A function `record` is built again on an invalid read, so the caller's own patch is kept; a ready-made record keeps only
     // its printed fields. The stored `resumed` stamp is reduced to {at, host, head} (decode does not check its shape: junk inside it would make the replacement unwritable too),
-    // and the stored cost section is carried (a legacy cost the first booking has not frozen yet must not vanish). The replacement is checked against the limit BEFORE the event
+    // and the stored cost section is carried whole (a legacy cost the first booking has not frozen yet must not vanish). The replacement is checked against the limit BEFORE the event
     // is posted (the event is append-only): still too big with the fresh one (huge sections) throws with nothing posted, no second fallback.
     const base = typeof record === 'function'
       ? record({ status: 'invalid' })
       : { ...emptyRecord(out), ...Object.fromEntries(['step', 'outcome', 'next', 'detail', 'head'].filter((k) => k in out).map((k) => [k, out[k]])) };
     const stamp = cleanStamp(out.resumed) ?? cleanStamp(base.resumed) ?? stampResumed({ host, now, head: base.head }); // a stored `resumed: false` must not defeat the stamp
     let replacement = { ...base, resumed: stamp };
-    // When the full cost section does not fit, its spend totals are carried instead (the first booking freezes its opening balance from the stored cost, so an empty one would lose the legacy spend for good).
-    if (base.cost === undefined && fresh.record.cost !== undefined) {
-      const compact = compactCost(fresh.record.cost);
-      let carried = null;
-      for (const cost of [fresh.record.cost, compact]) {
-        if (cost === null || carried !== null) continue;
-        try {
-          summaryBody(fresh, { record: { ...replacement, cost }, sections });
-          carried = cost;
-        } catch (probe) {
-          if (probe?.code !== 'record-unwritable') throw probe;
-        }
-      }
-      if (carried !== null) replacement = { ...replacement, cost: carried };
-      if (carried !== fresh.record.cost) warnings.push(carried === null ? COST_NOT_CARRIED : COST_COMPACTED);
-    }
+    // The stored cost section is carried whole: it is the only copy of a legacy spend the first booking has not frozen yet. When it does not fit, the replacement is refused below (nothing written, no event), never shrunk.
+    if (base.cost === undefined && fresh.record.cost !== undefined) replacement = { ...replacement, cost: fresh.record.cost };
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);

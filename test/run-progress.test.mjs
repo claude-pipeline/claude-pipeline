@@ -9,7 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
-import { COST_COMPACTED, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
@@ -496,6 +496,7 @@ test('recorder: replacing a too-big record carries its cost section over', () =>
   assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
   const after = readSummaryComment(gh, PR).record;
   assert.deepEqual([after.step, after.junk0, after.cost?.retries], ['gate', undefined, 3]);
+  assert.deepEqual(after.cost, withCost.cost, 'the whole stored section is carried (R3-B4: a shrunk copy next to its full twin would make the opening balance read unknown)');
   assert.ok(after.resumed);
 });
 
@@ -589,21 +590,18 @@ test('writeRunRecord: a stored record that fits with the cost display the writer
   assert.deepEqual(eventsOf(gh), []);
 });
 
-// Failure caught (R2-B3): when the stored cost section did not fit the replacement it was dropped, so the first booking after it froze an EMPTY opening balance and the legacy spend
-// (the only copy of it was that section) was lost for good. Its spend totals are carried instead.
-test('writeRunRecord: a stored cost section too big for the replacement is carried as its spend totals, so the first booking still counts the legacy spend', () => {
+// Failure caught (R2-B3, R3-B1 B2 B3): a stored cost section too big for the replacement was dropped or shrunk (totals only), so the legacy spend was lost, a transcript already in
+// the total was booked again, or an inconsistent section was frozen as a smaller total. The section is carried whole or the write is refused: nothing replaced, no resumed event.
+test('writeRunRecord: a stored cost section too big for the replacement refuses the write (record-unwritable); no replacement, no event, the stored comment unchanged', () => {
   const legacy = legacyCost();
-  const gh = withId(memoryGh([{ id: 7, body: storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(2800).toString("base64"), cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
+  const gh = withId(memoryGh([{ id: 7, body: storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(2800).toString('base64'), cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
   assert.ok(mineBody(gh).length < 65536, `the stored comment fits GitHub (${mineBody(gh).length})`);
   assert.equal(readSummaryComment(gh, PR, { prNode: 'PR_node_4' }).status, 'ok');
   const sized = (cost) => summaryBody({ status: 'none', sections: '' }, { record: { ...buildOn({ status: 'none' }), resumed: RESUMED, ...(cost ? { cost } : {}) }, sections: '', limit: 1e9 }).body.length;
   const sections = 'x'.repeat(64400 - sized(null));
   assert.ok(sized(null) + sections.length < 64500 && sized(legacy) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
-  const result = writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' });
-  assert.ok(result.warnings.includes(COST_COMPACTED), JSON.stringify(result.warnings));
-  assert.equal(eventsOf(gh).length, 1, 'the replacement is marked resumed');
-  const booked = postCostBooking(gh, PR, { retries: 1 }).output;
-  assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
-  const total = readSummaryComment(gh, PR, { prNode: 'PR_node_4' }).cost;
-  assert.deepEqual([total.mode, total.cost.total.usd, total.cost.total.calls, total.cost.retries], ['bookings', 12.5, 4, 3], 'the legacy spend is still in the PR total');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the stored comment is unchanged');
+  assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
 });
