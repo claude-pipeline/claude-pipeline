@@ -6,7 +6,22 @@ import { MAX_PAGES, PAGE, pages } from './gh-pages.mjs';
 import { headProvable, pushedWhileReady } from './ci-usage.mjs';
 import { asciiLine } from './triage.mjs';
 
-// -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string }. Nothing is read from GitHub unless the config says true.
+// The start of the summary comment's line about pushes to a ready PR: the note is built with it and an earlier line is found by it, so the two cannot drift.
+export const PUSHED_READY_NOTE = 'Pushed to the ready PR without `pipeline redraft` first';
+// The warning when a PR is no longer open and no earlier summary was rendered to carry the line over from.
+export const CLOSED_PR_WARNING = 'pushed-while-ready check: the PR is no longer open (merged or closed), so GitHub no longer links its workflow runs to it: its pushes could not be checked';
+// -> { rendered, note }: whether an earlier summary comment's sections hold a rendered summary (an Outcome section; a comment a checkpoint wrote holds only the run record), and the line of it that this module wrote (undefined if none).
+// The line is always the last of the Outcome section, so only the text under the LAST `### Outcome` heading is searched (the build text above it is free prose and may quote the line).
+export function earlierPushedNote(sections) {
+  const lines = String(sections ?? '').split('\n');
+  const at = lines.lastIndexOf('### Outcome');
+  if (at < 0) return { rendered: false, note: undefined };
+  return { rendered: true, note: lines.slice(at + 1).find((l) => l.startsWith(PUSHED_READY_NOTE)) };
+}
+
+// -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string, closed?: true, noVerdict?: true }. Nothing is read from GitHub unless the config says true.
+// `noVerdict: true`: the check reached no verdict (the PR is closed, GitHub could not be read, or a list was cut): an earlier line is still true (a push while ready, once found, stays true), so the caller carries it over from the summary comment.
+// `closed: true` (with noVerdict): the PR is no longer open (GitHub unlinks its runs): no warning here, the caller warns when there is no earlier line to carry.
 export async function pushedWhileReadyOf({ root, gh, pr }) {
   const none = { warnings: [] };
   try {
@@ -22,8 +37,8 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     let incomplete = false;
     const cut = (what) => () => { incomplete = true; warnings.push(`pushed-while-ready check: the ${what} were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE}): the PR could not be checked, so no head is named`); };
     const pull = gh.api('GET', `repos/${slug}/pulls/${pr}`);
-    // GitHub fills a run's pull_requests only from the OPEN PRs when it is read: after a merge or a close every run of this PR is unlinked, so nothing can be judged (and nothing is said that would erase an earlier line)
-    if (pull?.state === 'closed') return { warnings: [`pushed-while-ready check: the PR is no longer open (merged or closed), so GitHub no longer links its workflow runs to it: its pushes could not be checked`] };
+    // GitHub fills a run's pull_requests only from the OPEN PRs when it is read: after a merge or a close every run of this PR is unlinked, so nothing can be judged again; the re-rendered comment would drop an earlier line, so the caller carries it over (`closed`)
+    if (pull?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
     const branch = pull?.head?.ref;
     if (typeof branch !== 'string' || branch === '' || typeof pull?.created_at !== 'string') throw new Error('the PR has no branch or creation time');
     const created = Date.parse(pull.created_at);
@@ -33,7 +48,7 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     if (totalRuns !== null && totalRuns > listing.length && listing.length < MAX_PAGES * PAGE) { incomplete = true; warnings.push(`pushed-while-ready check: GitHub lists ${totalRuns} workflow runs for this branch but returned ${listing.length} (it caps a search at 1000 results): the PR could not be checked, so no head is named`); }
     const timeline = pages(gh, `repos/${slug}/issues/${pr}/timeline`, undefined, cut('timeline events'));
     const commits = pages(gh, `repos/${slug}/pulls/${pr}/commits`, undefined, cut('commits'));
-    if (incomplete) return { warnings };
+    if (incomplete) return { warnings, noVerdict: true };
     // GitHub returns the OLDEST 250 commits, so the heads it left out are the newest; with no commit record the classifier would call an update-branch merge there a push
     const capped = Number.isInteger(pull?.commits) && pull.commits > commits.length;
     if (capped) warnings.push(`pushed-while-ready check: GitHub lists ${pull.commits} commits for this PR but returned ${commits.length} (it caps the commits of a PR at 250): the heads of the commits it left out could not be checked`);
@@ -48,14 +63,20 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     // a head with no commit record (past the cap, or dropped by a force push: an update-branch merge there would look like a push) is not named
     const checked = judgeable.filter((h) => headProvable(h.sha, commits));
     if (checked.length < judgeable.length && !capped) warnings.push(`pushed-while-ready check: ${judgeable.length - checked.length} head(s) pushed while the PR was ready are not in its commit list (a force push dropped them), so they could not be checked and are left out`);
-    if (checked.length === 0) return { warnings };
+    // nothing named, but a head was left out (cap, force push, unlinked run) or no run is linked to this PR any more (a merge between the PR read and this listing unlinks them, or leaves them linked to another PR only): the check could not judge, so an earlier line is carried over, not erased
+    if (checked.length === 0) {
+      if (found.heads.length > 0 || unlinkedHeads.size > 0 || (sinceCreated.length > 0 && runs.length === 0)) return { warnings, noVerdict: true };
+      // a merge between two run-list pages unlinks only the later page's runs, so some stay linked and the list looks whole: the PR read again after listing says whether it was still open
+      if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
+      return { warnings };
+    }
     const count = checked.length;
     const heads = checked.map((h) => h.sha.slice(0, 12));
     const times = count === 1 ? 'once' : `${count} times`;
     warnings.push(`pushed to the ready PR without \`P redraft\` first ${count} time(s): ${heads.join(', ')}; a push to a ready PR starts the full CI suite`);
-    return { warnings, field: { count, heads }, note: `Pushed to the ready PR without \`pipeline redraft\` first ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
+    return { warnings, field: { count, heads }, note: `${PUSHED_READY_NOTE} ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
   } catch (err) {
     warnings.push(`pushed-while-ready check skipped: GitHub could not be read (${asciiLine(err?.message, 120)})`);
-    return { warnings };
+    return { warnings, noVerdict: true };
   }
 }

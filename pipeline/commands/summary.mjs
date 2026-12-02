@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { CLOSED_PR_WARNING, earlierPushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -129,21 +129,28 @@ export const run = guarded(async (argv, ctx) => {
     const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid', 'id']);
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
-    const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note });
+    // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
+    const existing = readSummaryComment(gh, pr, { prNode: view.id });
+    if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
+    // A check that reached no verdict (a PR that is no longer open: GitHub unlinks its runs; a GitHub read error; a cut list) must not erase what an earlier summary held: that line is carried over. A closed PR with no earlier rendered summary says the check could not be made (the other cases already carry their own warning).
+    // The earlier summary is the comment the writer re-reads just before it writes (a summary posted since our first read is not erased), so the sections are rendered from that read.
+    const ciWarnings = [...ciUsage.warnings];
+    let closedUnchecked = false;
+    const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
+    const sections = ciUsage.noVerdict
+      ? (fresh) => { const earlier = earlierPushedNote(fresh.sections); closedUnchecked = !earlier.rendered; return render(earlier.note); } // no comment yet, or only a run record (a checkpoint wrote it): no earlier summary to carry from
+      : render(ciUsage.note);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
     const usage = codexUsage({ env: ctx.env, ...(ctx.home ? { home: ctx.home } : {}) });
     const usageText = codexUsageSuffix(usage);
     const agentLogLine = buildAgentLogLine({ state, pr, title, outcome }) + usageText;
-    // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
-    const existing = readSummaryComment(gh, pr, { prNode: view.id });
-    if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const known = knownSessions(existing);
     const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
     const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
       repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
       outcome, detail, agentLogLine, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
     });
-    warnings.push(...guard.warnings, ...ciUsage.warnings);
+    warnings.push(...guard.warnings, ...ciWarnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
     // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
     const bookingPatch = { ...(values.session?.length ? { sessions: values.session } : {}), ...(guard.blocks !== undefined ? { guardBlocks: guard.blocks, guardBySession: guard.bySession } : {}) };
@@ -154,6 +161,7 @@ export const run = guarded(async (argv, ctx) => {
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    if (closedUnchecked && ciUsage.closed) warnings.push(CLOSED_PR_WARNING);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
