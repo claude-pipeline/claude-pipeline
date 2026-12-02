@@ -237,10 +237,10 @@ test('round-request: while a round that ran under the old higher cap still needs
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
 const WIRE_NOT_FALLING = { review: '  trip_wire_not_falling: 1\n' };
 
-test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, nothing written (state or PR)', (t) => {
+test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, no ask file, nothing posted to the PR; the state gains ONLY the processReviewIssued record for this head/round (#855)', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
-  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const before = [JSON.parse(w.stateText()), JSON.stringify(w.fake.comments())];
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
   assert.deepEqual([r.json.ok, r.json.error], [false, 'trip-wire']);
@@ -253,7 +253,10 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   assert.match(r.json.processReview.summary, /a prompt, not a gate/);
   assert.match(r.json.processReview.summary, /New accepts per round: 1, 1/);
   assert.match(r.json.processReview.summary, /Rounds: 2 reviewed/);
-  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before);
+  assert.equal(r.json.ask, undefined, 'no ask file is issued');
+  const { processReviewIssued, ...after } = JSON.parse(w.stateText());
+  assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
+  assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
@@ -278,6 +281,7 @@ test('round-request --after-process-review is honoured only after the trip-wire 
   assert.equal(first.json.ask, undefined, 'no ask is issued');
   assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
   assertExit(ask(w), 1, 'the process review');
+  w.repo.write('src/after-process-review.js', 'export const afterProcessReview = 1;\n');
   w.repo.commit('fix after the process review');
   const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(stale, 1, stale.stderr + stale.stdout);
