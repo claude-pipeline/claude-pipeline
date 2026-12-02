@@ -504,7 +504,7 @@ export function createQueueRoute({
           if (confirmed.done) return confirmed.done;
           // The stop conditions are looked at once before reporting (a pause / needs-human that appeared while the re-queue was sent dequeues it, as the watch's first poll did): budget 0 = one pass.
           // A pass that could not evaluate them (the read threw, or no entry was seen) is tried again, ONE_PASS_TRIES times confirmPollMs apart, then pollMs apart until the run's own budget
-          // ends: the first removal is reported at the first pass that checked, never held back by a longer watch (a merge or a second removal in between would lose it). Never reported as checked
+          // ends (never fewer than ONE_PASS_TRIES + 1 reads): the first removal is reported at the first pass that checked, never held back by a longer watch (a merge or a second removal in between would lose it). Never reported as checked
           // when no pass was: the last unchecked pass is then the plain still-queued answer below.
           if (firstRemoval !== null && confirmed.gone !== true) {
             const until = now() + budgetMs;
@@ -512,7 +512,7 @@ export function createQueueRoute({
               first = await watch(0);
               if (first.state !== 'still-queued') break;
               if (first.checked === true) return requeuedOut(firstRemoval);
-              if (now() >= until) break;
+              if (pass >= ONE_PASS_TRIES && now() >= until) break; // (at least ONE_PASS_TRIES + 1 reads, as the pass loop and the watch's own first poll made before)
               await sleep(Math.min(pass < ONE_PASS_TRIES - 1 ? timing.confirmPollMs : timing.pollMs, Math.max(0, until - now())));
             }
           }
