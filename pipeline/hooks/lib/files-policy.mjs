@@ -793,7 +793,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
     let total = 0;
     for (const [idx, c] of cmds.entries()) {
       // (#902: a wrapper's file lands in the directory its wrapper moved to first: both spellings are looked at)
-      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter(fileTarget).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
+      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter((r) => fileTarget(r) && !r.dir).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       if (!writer && redirects.length === 0) continue;
@@ -2561,7 +2561,7 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, dir: o.dir === true });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
@@ -4787,6 +4787,16 @@ function changesClaudeCode(cmds, scanRaw) {
 // would let a fake satisfy the merge gate. (The installed CLI also ignores them; this is the hook side.)
 const SEAM_VARS = /^PIPELINE_(?:GH|CODEX|VERCEL|TEST_MODE|UPDATE_REMOTE|INSTALL_RETIRED_SKILLS)$/i;
 const RUNTIMES = new Set(['node', 'nodejs', 'bun', 'deno', 'npx', 'tsx']);
+// #884: `node --check LIB` (or `-c`) only parses the file and never runs it. Exactly that: three words (node or nodejs, the flag, ONE literal file word), no assignment prefix (NODE_OPTIONS=--import=…), no redirect, not the receiving side of a pipe, on a flat line (no alias or function can stand in for node). Like readsInlineNode: not wrapped (the raw text starts with node: env, npx, xargs, sudo … can carry a preload), no NODE_OPTIONS in the text of this command or an earlier one on the line (an earlier export; a later command cannot change a process that has started), and the file word is a plain path: no leading `-` (`--import=LIB`), no brace or glob character.
+function isSyntaxCheckOnly(cmds, ci, ctx) {
+  const c = cmds[ci];
+  const a = c.argv;
+  if (a.length !== 3 || !['node', 'nodejs'].includes(baseOf(a[0])) || !['--check', '-c'].includes(a[1])) return false;
+  if (Object.keys(c.env ?? {}).length || (c.redirects ?? []).length || c.sep === '|' || !isFlatLine(cmds)) return false;
+  if (!/^node(?:js)?\s/.test(c.raw.trimStart()) || cmds.slice(0, ci + 1).some((x) => /NODE_OPTIONS/.test(x.raw ?? ''))) return false;
+  const file = toPosix(expandRefs(a[2], ctx));
+  return !/^-|[{}*?[\]]/.test(a[2]) && !/[$`]/.test(a[2]) && !/[$`]/.test(file);
+}
 // #472 (R2-B1 R2-F1 R2-F2) Whether the line is flat enough to trust a reading of one command's OWN stdin source: simple commands joined by && || ; | |& or a newline, every one at depth 0 (so no `$(…)`, backticks, `bash -c`,
 // process substitution or other nested text), none command-less (a redirect on a group or subshell stands alone), no `exec` carrying a redirect (it rebinds the stdin of every command after it), no group, subshell, compound
 // command or function, and no command that redefines a name (an alias, `eval`, `source`…: the parser's REDEF_CMDS; R5-F1) (the parser's flatSeq, which also fails on a cut-short parse or a heredoc it cannot place). Each of those hands a runtime stdin that the walk below does not follow, so such a line is read as a whole.
@@ -5182,8 +5192,8 @@ export const evaluateBashForFiles = (command, opts = {}) => {
   try { verdict = evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; }
   return nested ? verdict : withCwdHint(verdict, opts);
 };
-// #874: wording only. When the session's own working folder (the hook's cwd, not a `cd` target and not merely a folder above a protected one) is inside a protected
-// pipeline folder, a refusal of a line may be caused by that (a relative or bare command resolves under it), and the reason alone ("<name> refers to a protected pipeline file ...")
+// #874 / #943: wording only. When the session's own working folder (the hook's cwd, not a `cd` target) is inside a protected pipeline folder, or in / directly above one (the config folder,
+// its skills folder, the codex folder, a repo's review folder, a project's transcript folder: the cwd cases insideRoot refuses, ctx.hitAncestor / hitTranscriptBelow), a refusal of a line may be caused by that (a relative or bare command resolves under it), and the reason alone ("<name> refers to a protected pipeline file ...")
 // does not say so. The one place that sees every verdict of the outermost call adds the possible cause and the fix; the decision and the original reason are untouched. The hint
 // cannot tell which refusals depend on the folder, so it says that a command naming a protected file itself stays refused from any folder. `logReason` keeps the unhinted text: the
 // guard log classifies on it, so a folder name holding "plugin" or "force" cannot recode the denial.
@@ -5191,8 +5201,9 @@ function withCwdHint(verdict, opts) {
   if (verdict?.decision !== 'deny') return verdict;
   try {
     const ctx = makeCtx(opts);
-    if (!ctx.hit(ctx.cwd)) return verdict;
-    return { ...verdict, logReason: verdict.reason, reason: `${verdict.reason} (This session's working folder (${ctx.cwd}) is itself inside the protected pipeline folder, so many commands there are refused: if this refusal comes from the folder, run a Bash call that is only \`cd <your worktree>\` first, then retry. A command that itself names a protected file stays refused from any folder.)` };
+    const inside = ctx.hit(ctx.cwd);
+    if (!inside && !ctx.hitAncestor(ctx.cwd) && !ctx.hitTranscriptBelow(ctx.cwd)) return verdict;
+    return { ...verdict, logReason: verdict.reason, reason: `${verdict.reason} (This session's working folder (${ctx.cwd}) is itself ${inside ? 'inside' : 'in or directly above'} the protected pipeline folder, so many commands there are refused: if this refusal comes from the folder, run a Bash call that is only \`cd <your worktree>\` first, then retry. A command that itself names a protected file stays refused from any folder.)` };
   } catch { return verdict; }
 }
 // The same text judged again with other options (a cwd assumed, writes only): what the tool's shell reads is unchanged, so `opts.shell` stays as the caller has it (the outermost call's tool shell, or
@@ -5774,6 +5785,7 @@ function evaluateBashForFilesFrame(command, opts) {
   for (const [ci, c] of cmds.entries()) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
     if (!c.argv.length) continue;
+    if (isSyntaxCheckOnly(cmds, ci, ctx)) continue; // #884: a parse-only check runs nothing, so none of the checks below apply to it
     const runs = RUNTIMES.has(baseOf(c.argv[0])) || OWNER_GO_RECORDER.test(toPosix(c.argv[0]));
     if (runs && c.argv.some((w) => OWNER_GO_WORD.test(toPosix(expandRefs(w, ctx))))) {
       return deny('the owner-go recorder records the owner\'s chat "merge" (and the database registry writer rewrites which databases count as live); only Claude Code runs them, on a prompt the owner types; to change its source, edit the source with the Edit tool (a program that runs or rewrites it is refused; PIPELINE_ADMIN=1 for the owner)');
@@ -5925,12 +5937,14 @@ function evaluateBashForFilesFrame(command, opts) {
     return landings(e, dirs);
   };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
-  const judgeWrite = (verb, target, tdirs, dyn) => {
+  // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
+  const judgeWrite = (verb, target, tdirs, dyn, dir = false) => {
     const e = expandRefs(target, ctx);
     // Why: a target built at run time (`echo settings.json`, an unset name) inside a protected directory can be any file there
     if (((dyn || /[`$]/.test(e)) && tdirs.some((d) => ctx.hit(d) || ctx.hitAncestor(d) || ctx.hitTree(d))) || (protectedAnywhere && LAST_WORD_RE.test(e))) return deny(`${verb} ${target}, a name only known at run time, inside a protected pipeline directory, so the file it reaches cannot be checked; write the path out (${PROTECTED_MSG})`);
     const abs = isAbs(e) ? [pathsFor().normalize(e)] : tdirs.map((d) => pathsFor().join(d, e));
     const viaLink = abs.some((p) => !/[*?[]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)));
+    if (dir) return m.rawHit(target, tdirs) || m.pathHit(target, tdirs, false) || viaLink ? deny(`${verb} ${target}, which is a protected pipeline directory or a place inside one (${PROTECTED_MSG})`) : null;
     if (m.rawHit(target, tdirs) || m.pathHit(target, tdirs, true) || viaLink) return deny(`${verb} ${target}, which is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
     return null;
   };
@@ -5941,10 +5955,10 @@ function evaluateBashForFilesFrame(command, opts) {
       if (r.kind === 'wrapper') {
         checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
         const tdirs = wrapperDirs(r);
-        const verb = `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
+        const verb = r.dir ? `\`${r.wrapper}\` writes below its cache, prefix, log or store directory` : `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
         for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
           if (tdirs === null && !isAbs(toPosix(expandRefs(target, ctx))) && !/^~(?:\/|$)/.test(expandRefs(target, ctx))) return deny(`\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file ${target} in a directory that cannot be told (a wrapper changed it), so the file it reaches cannot be checked; write the full path out`);
-          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn);
+          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn, r.dir);
           if (hit) return hit;
         }
         continue;

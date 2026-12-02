@@ -52,7 +52,7 @@ export function roundWorld(t, { max = 1, review = '', yml = '', comments = [], s
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const issueUrl = (n) => `https://github.com/${slug}/issues/${n}`;
   const script = (sha) => [
-    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'main', headRefOid: sha } },
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'main', headRefOid: sha, id: 'PR_node_7' } },
     { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: slug, url: `https://github.com/${slug}` } },
     { match: '^pr edit 7 ', code: 0 },
     { match: `^api repos/${slug}/issues\\?creator=me&state=all&per_page=100 --paginate`, stdout: '[]' },

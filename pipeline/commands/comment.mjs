@@ -70,14 +70,14 @@ async function reportPath(root) {
 // The summary comment also carries the run record: write the sections through the one writer, which keeps an existing
 // record (and sets how the run ended on it).
 function summaryKind(gh, pr, sections, outcome) {
-  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid']);
-  const existing = readSummaryComment(gh, pr);
+  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid', 'id']);
+  const existing = readSummaryComment(gh, pr, { prNode: view.id });
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
   const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
     repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-    outcome, host: hostname(), now: Date.now(),
+    outcome, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
   });
-  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
+  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
   for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);
   return { exitCode: EXIT.OK, output: { ok: true, kind: 'summary', pr, action: r.action, url: r.url, id: r.id, step: r.record.step, warnings } };
 }

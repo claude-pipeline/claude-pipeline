@@ -7,6 +7,7 @@ import { MIN_FABLE, MIN_OPUS, checkOpusModels, compareVersions, parseModelId } f
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
+import { proofEfforts } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
@@ -1307,7 +1308,7 @@ export function substituteSummary(state) {
 
 // Why ONE recorded substitute review (a round's `substitute`, or the {agent, proof} of a second review) does not stand as proof: [string], one per problem, each led by `label`.
 // The agent is one of the two pinned ones and is the strength the risk needed (`risk`: where the highest risk so far was high needs substitute-fable; a stronger agent than needed is
-// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is high, and a Fable is not below the floor (`gate` = { threshold,
+// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is the agent's (substitute-opus: medium or higher; substitute-fable: high), and a Fable is not below the floor (`gate` = { threshold,
 // allow } as for staleFableRounds: a floor raised between the apply and the merge makes the review stale).
 // `floorOk`: a later whole-PR pass at or above the floor replaced this review's Fable (staleFableRounds' supersession rule): its Fable being old is then no problem. `pr` names the fix.
 function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } = {}) {
@@ -1329,14 +1330,18 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
       if (!floorOk && (stale.length > 0 || current.length === 0)) why(`its Fable ${stale.join(', ') || models.join(', ')} is below the Fable floor ${gate.threshold}: run \`pipeline state fable-refresh${pr === undefined ? '' : ` --pr ${pr}`}\` (one extra Fable pass that re-reviews the whole PR with the current Fable; it is not counted against review.max_rounds)`);
     }
   }
-  if (String(proof?.effort ?? '') !== 'high') why(`effort ${JSON.stringify(proof?.effort ?? null)} is not high`);
+  // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
+  // (#1040: a NEW Opus second review is proven at high at the apply step (proveSubstituteRun, use 'second'); the gate keeps the first-review set so a second review already recorded at medium stands, as the #1019 proofs do, instead of dead-ending the PR.)
+  const wantEfforts = proofEfforts(sub.agent);
+  const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
+  if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
   return out;
 }
 
 // Why a recorded substitute review does not stand as proof, or []. Re-judged from the state at every gate (a state file is just JSON): every substitute FIRST review (a round) and every
 // substitute SECOND review (an item whose secondReview.by starts with `substitute`), by the same rules (substituteProofIssues). The risk a round needed: the highest known up to and
 // including it, else (no risk recorded) the PR's, failing toward the stronger reviewer; a second review is judged at the round that first holds it (a cached copy in a later round is
-// the same review, listed once as in the inventory). [string] one per problem.
+// the same review, listed once as in the inventory; the same finding re-reviewed under ANOTHER proof transcript is a distinct review, judged too). [string] one per problem.
 export function substituteProofProblems(state, gate = DEFAULT_GATE) {
   const out = [];
   const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
@@ -1351,7 +1356,7 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       out.push(...substituteProofIssues({ agent: sr.by, proof: sr.proof }, risk, gate, `second review of ${String(item.id)}`, { floorOk, pr: state?.pr }));
@@ -1378,7 +1383,7 @@ export function staleSubstituteFableRounds(state, gate = DEFAULT_GATE) {
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       for (const m of staleOf({ agent: sr.by, proof: sr.proof })) stale.add(m);

@@ -1594,3 +1594,17 @@ test('#990: the words after `script ... --` are a command too, when util-linux w
   assert.ok(!argvs('script -q /dev/null grep -- hooks').includes('hooks'));
   assert.ok(!argvs('script -q /dev/null cat -- /tmp/x').includes('/tmp/x'));
 });
+
+// #1004: on macOS `script [opts] file cmd...` a -c after the file is the child's (git -c k=v), not util-linux's `-c TEXT`; both readings are judged
+test('#1004: a -c after script\'s typescript file is the child\'s; the util-linux `sh -c` reading stays an extra child', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  const gc = `git -c k=v ${['pu' + 'sh', 'origin', 'ma' + 'in'].join(' ')}`;
+  for (const line of [`script -q /dev/null ${gc}`, `script /dev/null ${gc}`]) {
+    const a = argvs(line);
+    assert.ok(a.includes(gc), line);
+    assert.ok(a.includes('sh -c k=v'), line);
+  }
+  // a -c among script's own options (before the file) is util-linux's alone, as before
+  assert.ok(!argvs(`script -qc 'git status' /dev/null`).includes('git status /dev/null'));
+  assert.ok(argvs(`script -qc '${G}' /dev/null`).includes(G));
+});

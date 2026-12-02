@@ -1069,6 +1069,36 @@ test('#58 owner-go: running the recorder by hand (installed or a source copy) is
   ]) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// #884. Failure caught: `node --check` of a recorder library (a parse-only syntax check that runs nothing) was refused like running it, so an agent editing one could not check its own syntax.
+// The deny rows are the ways a "check" line could still run the file or load code: each must stay refused.
+test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any other way of running or loading around a library stays refused', () => {
+  for (const lib of ['owner-go', 'owner-go-click', 'owner-go-click-hook', 'live-db-go', 'live-db-auto', 'db-refs']) {
+    assert.equal(bash(`node --check pipeline/hooks/lib/${lib}.mjs`), 'allow', lib);
+  }
+  for (const cmd of [
+    'node -c pipeline/hooks/lib/owner-go.mjs',
+    'nodejs --check pipeline/hooks/lib/db-refs.mjs',
+    'node --check pipeline/hooks/lib/owner-go.mjs && git grep NODE_OPTIONS', // (R2-B2: a later command cannot change the environment of a node process that has started)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'node --check --import ./x.mjs pipeline/hooks/lib/live-db-auto.mjs', // (--import runs a preload)
+    'node -r ./x.cjs --check pipeline/hooks/lib/owner-go.mjs', // (-r runs a preload)
+    'NODE_OPTIONS=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (an assignment prefix carries a preload)
+    'node pipeline/hooks/lib/owner-go.mjs --check', // (the file comes first: this RUNS it)
+    'node --check pipeline/hooks/lib/owner-go.mjs && node pipeline/hooks/lib/owner-go.mjs', // (a second command runs it)
+    'bun --check pipeline/hooks/lib/owner-go.mjs', // (another runtime)
+    "node --check - <<< 'import \"./pipeline/hooks/lib/owner-go.mjs\"'", // (a program from stdin that names a library)
+    'node --check pipeline/hooks/lib/owner-go.mjs < /tmp/in.mjs', // (a stdin source on the check)
+    'node --check pipeline/hooks/lib/owner-go.mjs pipeline/hooks/lib/db-refs.mjs', // (a second file)
+    'echo x | node --check pipeline/hooks/lib/owner-go.mjs', // (the receiving side of a pipe)
+    'node --check pipeline/hooks/lib/owner-go.mjs$X', // (a file word built at run time)
+    'node --check --import=./pipeline/hooks/lib/owner-go.mjs', // (R1-B1: the third word is a preload option that fits the three-word shape)
+    'export NODE_OPTIONS=--import=./x.mjs; node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B2: an earlier export carries the preload)
+    'npx --node-options=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapper carries the preload)
+    'env node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapped command)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #472 (Task 7): the click libraries record an owner "merge" from a dialog answer. A pending marker keeps the capture-time hook fingerprint the hook passed in, so a hand-run
 // recorder with an injected check would write a pending with a made-up capture. Running them by hand is refused on every route, like the recorder itself.
 test('#472 owner-go-click: running the click libraries by hand (a path, program text, a heredoc, a here-string) is refused; reading, testing and committing them is not', () => {
@@ -2670,6 +2700,40 @@ test('#902: `screen -L` with no -Logfile is a run-time name in the command\'s di
   w902(['screen -L ls', 'screen -dmS x -L npm run dev'], 'allow');
 });
 
+// ---- #991: a package runner's own directories (npm cache / prefix / logs, pnpm cache-dir / store-dir) are places it writes below -----------------------------------------------------------
+// The failure: the parser unwrapped `npx --cache <protected dir> ls` to `ls` and dropped the runner's own option, so npm's cache, prefix, log or pnpm's store written into a protected directory was never judged. Recorded like a
+// wrapper's output file (#902), as a DIRECTORY: the directory itself or a place inside it is refused, a directory above a protected one is not (`npx --prefix . ls` in a repo stays allowed).
+test('#991: a protected directory named as a package runner\'s cache, prefix, log, or store directory is refused (every spelling, the setting in the environment too)', () => {
+  w902([
+    `npx --cache ${W_P} ls`, `npx --cache=${W_P} ls`, `npm exec --cache ${W_P} -- ls`, `npx --prefix ${W_P} ls`, `npx --prefix=${W_P}/hooks ls`, `npm exec --prefix ${W_P} ls`, `npm x --prefix=${W_P} ls`, `npx --logs-dir ${W_P} ls`,
+    `pnpm dlx --cache-dir ${W_P} create-vite app`, `pnpm dlx --store-dir=${W_P} create-vite app`, `pnpx --store-dir ${W_P} create-vite app`, `pnpm exec --cache-dir ${W_P} vitest`, `pnpm dlx --store-dir ${W_P}/x -c 'ls'`,
+    `npm_config_cache=${W_P} npx tsc`, `NPM_CONFIG_PREFIX=${W_P} npx tsc`, `env npm_config_prefix=${W_P} npm exec tsc`, `npm_config_cache=${W_P} npm exec -- tsc`, `pnpm_config_store_dir=${W_P} pnpm dlx x`, `npm_config_cache_dir=${W_P} pnpx x`,
+    `NPM_CONFIG_STORE_DIR=${W_P} pnpm exec x`, `sudo npx --cache ${W_P} ls`, `timeout 9 npx --prefix ${W_P} ls`,
+    // a relative directory in a protected one
+    `cd ${W_P} && npx --cache x ls`, `cd ${W_P} && npx --prefix . ls`, `cd ${W_P} && npm_config_cache=x npx ls`, `env -C ${W_P} npx --prefix sub ls`,
+  ], 'deny');
+  assert.match(verdictOf(`npx --cache ${W_P} ls`).reason, /\`npx\` writes below its cache, prefix, log or store directory \/home\/u\/\.claude\/pipeline, which is a protected pipeline directory/);
+});
+
+test('#991: everyday runner lines stay allowed (a project directory, /tmp, a directory above a protected one, no option, the option after the command is the tool\'s)', () => {
+  w902([
+    'npx --prefix ./tools ls', 'npx --prefix . ls', 'npm exec --cache ./.npm-cache -- vitest', 'npx vitest', 'npm_config_cache=/tmp/x npx tsc', 'npm_config_prefix=./tools npm exec tsc', 'npx --cache /tmp/c --prefix /tmp/p ls',
+    'pnpm dlx --cache-dir /tmp/c create-vite my-app', 'pnpm dlx create-vite my-app', 'pnpm exec vitest run', 'pnpm exec --store-dir ./.pnpm-store vitest', 'pnpx --store-dir=/tmp/s create-vite app',
+    'pnpm exec --store-dir /tmp/x tsc', 'npx --store-dir /tmp/x tsc', 'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src',
+    `cd ${W_P} && npx --cache /tmp/x ls`, 'npm_config_yes=true npx prettier .',
+  ], 'allow');
+  // R1-S1: the option after the command is the tool's own, not a runner directory (judged on the parsed runner words: the verdict of such a line never reaches the runner parser's boundary)
+  const dirsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir).map((o) => o.target));
+  assert.deepEqual(dirsOf(`npx tool --prefix ${W_P}`), [], 'npx tool --prefix DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npm exec -- tool --cache ${W_P}`), [], 'npm exec -- tool --cache DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npx --prefix ${W_P} tool`), [W_P], 'npx --prefix DIR tool: one runner directory');
+});
+
+test('#991: a runner directory only known at run time is judged as a wrapper file is: refused inside a protected directory, allowed elsewhere', () => {
+  w902([`cd ${W_P} && npx --cache "$X" ls`, `cd ${W_P} && npm_config_cache=$X npx ls`, `cd ${W_P} && pnpm dlx --store-dir "$X" x`], 'deny');
+  w902(['npx --cache "$X" ls', 'npm_config_cache=$X npx ls', 'pnpm dlx --store-dir "$X" x'], 'allow');
+});
+
 // R4-8: redirect parity for script, time and screen logs in the hooks-mention rule; flock's lock file and the conditional nohup.out are left out
 test('#902: a wrapper log makes a hooks-mentioning line a hook-file write for script / time / screen (as a redirect does), not for flock or nohup', () => {
   w902(['grep hooks .claude/settings.json > /tmp/x.log', 'script -q /tmp/x.log grep hooks .claude/settings.json', 'time -o /tmp/t.txt jq .hooks .claude/settings.json', 'screen -L -Logfile /tmp/x.log grep hooks .claude/settings.json'], 'deny');
@@ -2685,7 +2749,7 @@ test('#902: running a file a wrapper wrote earlier on the line is refused, with 
     for (const line of [
       'time -o n.sh echo hi; bash n.sh', `script -q n.sh ${GUARDED}; bash n.sh`, `echo ${GUARDED} > n.sh; script -q -a n.sh true; bash n.sh`, `echo ${GUARDED} > n.sh; time -a -o n.sh true; bash n.sh`,
       'screen -L -Logfile n.sh ls; bash n.sh', 'time -o n.sh echo hi; ./n.sh', 'time -o n.sh echo hi; source n.sh', 'time -o n.sh echo hi && node n.sh',
-      `time -o n.sh echo hi; cat ${W_S}; bash n.sh`,
+      `time -o n.sh echo hi; cat ${W_S}; bash n.sh`, 'time -o n.sh true > n.sh; bash n.sh', // (#1011) the redirect opens first, the wrapper writes after
     ]) {
       const v = verdictOf(line, o);
       assert.equal(v.decision, 'deny', `${line} (n.sh ${present ? 'present' : 'missing'}) -> ${v.reason ?? ''}`);

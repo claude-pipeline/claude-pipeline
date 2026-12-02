@@ -90,9 +90,10 @@ test('the owner-granted extra round: the review skill asks with round-request an
   assert.match(readme, /nested `claude -p`, `claude --resume` or\s+`claude --continue`.*see #132 \/ PR #133/s);
 });
 
-test('agents: implementer and verifier inherit effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
+test('agents: implementer pins high and verifier inherits effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
   const front = (doc) => read(doc).split('---')[1];
-  assert.ok(!/^effort:/m.test(front('agents/implementer.md')));
+  assert.match(front('agents/implementer.md'), /^effort: high$/m);
+  assert.match(front('agents/implementer.md'), /^model: sonnet$/m);
   assert.ok(!/^effort:/m.test(front('agents/verifier.md')));
   assert.match(front('agents/judge.md'), /^effort: medium$/m);
   assert.match(front('agents/judge.md'), /^model: sonnet$/m);
@@ -123,13 +124,13 @@ test('agents: arbiter-fix is the arbiter (same Fable pin, same body) at the lowe
   assert.equal(BRIEFS.full.effort, 'high');
 });
 
-test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only at effort high', () => {
+test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only (opus at effort medium, fable at high)', () => {
   const front = (doc) => read(doc).split('---')[1];
   const body = (doc) => read(doc).split('---').slice(2).join('---');
   for (const [name, model] of [['substitute-opus', 'opus'], ['substitute-fable', 'fable']]) {
     assert.match(front(`agents/${name}.md`), new RegExp(`^name: ${name}$`, 'm'));
     assert.match(front(`agents/${name}.md`), new RegExp(`^model: ${model}$`, 'm'));
-    assert.match(front(`agents/${name}.md`), /^effort: high$/m);
+    assert.match(front(`agents/${name}.md`), new RegExp(`^effort: ${model === 'opus' ? 'medium' : 'high'}$`, 'm')); // #1019: the proof (proofEfforts) expects the same per agent
     assert.match(front(`agents/${name}.md`), /^tools: Read, Grep, Glob$/m);
   }
   assert.equal(body('agents/substitute-opus.md'), body('agents/substitute-fable.md'));

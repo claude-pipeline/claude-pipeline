@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { aggregate, analysePr, isReadableState, isSecurityItem, renderTable } from '../pipeline/lib/round-stats.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
+import { renderEvent } from '../pipeline/lib/run-events.mjs';
 import { encodeForComment } from '../pipeline/lib/state.mjs';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
@@ -411,4 +412,63 @@ test('analysePr: capLowNotDeferred is a PR whose last allowed round accepted onl
   const deferredPr = analysePr({ repo: 'a/b', pr: 3, state: stateOf([round(1, [capLow('R1-S1')])]), record: null });
   assert.deepEqual([ran.capLowNotDeferred, heavy.capLowNotDeferred, deferredPr.capLowNotDeferred], [true, false, false]);
   assert.equal(aggregate([ran, heavy, deferredPr]).capLowNotDeferred, 1);
+});
+
+// ---- cost bookings (#958 / #1003): a PR with bookings costs what they say ---------------------------------------------------------------------------------
+
+const NODE7 = 'PR_node_7';
+const bookingOf = (n, id, usd, extra = {}) => mine(n, renderEvent('cost-booking', id, 'Cost booked.', { id, pr: 7, prNode: NODE7, entry: { phase: 'review', role: 'judge', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd, round: 2 }, ...extra }));
+const frozen9 = { baseDecision: { kind: 'base', cost: cost7 } };
+const pullB = (slug) => ({ match: `^api repos/${slug}/pulls/7$`, stdoutJson: { number: 7, node_id: NODE7, head: { ref: 'feat/x' }, base: { repo: { full_name: 'acme/widgets' } } } });
+
+// R9-B1: the unreadable older summary used to make "bookings only" look like the PR's total; the first booking froze the legacy $9, so the total is $14 whatever the summary holds.
+test('R9-B1 stats rounds: a PR with a booking counts the frozen base plus the bookings, even beside an unreadable older summary', () => {
+  const broken = mine(1, `${MARKERS.summary}\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->`);
+  const r = statsCli([{ match: '^api repos/acme/widgets/issues/7/comments', stdoutJson: [broken, mine(2, triageBody(state7)), bookingOf(3, 'w-1', 5, frozen9)] }, pullB('acme/widgets')], ['--json', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.prs[0].usd, r.json.totals.usd], [14, 14]);
+  assert.doesNotMatch(r.json.warnings.join('\n'), /booked cost is unavailable/);
+});
+
+// R9-B2: a failed PR read means the booking cannot be told from a copy: usd is left out and the footer says so, never a bookings-only $5.
+test('R9-B2 stats rounds: a failed PR read with a booking present leaves the PR\'s usd out and the footer says how many PRs are left out', () => {
+  const comments = { match: '^api repos/acme/widgets/issues/7/comments', stdoutJson: [mine(2, triageBody(state7)), bookingOf(3, 'w-1', 5, frozen9)] };
+  const pullFails = { match: '^api repos/acme/widgets/pulls/7$', code: 1, stderr: 'HTTP 502' };
+  const r = statsCli([comments, pullFails], ['--json', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.prs[0].usd, null);
+  assert.match(r.json.warnings.join('\n'), /widgets#7: the booked cost is unavailable, so it is left out/);
+  const text = statsCli([comments, pullFails], ['--pr', '7']);
+  assert.match(text.stdout, /booked \(known\) \$0\.00; 1 PR left out/);
+});
+
+// Review Focus 6: one Mode B PR reached under two slugs counts once with the same usd, in either order.
+test('stats rounds: one PR with bookings reached under two slugs counts once at the same usd in both orders (Review Focus 6)', () => {
+  const comments = (slug) => ({ match: `^api repos/${slug}/issues/7/comments`, stdoutJson: [mine(2, triageBody(state7)), bookingOf(3, 'w-1', 5, frozen9)] });
+  const run = (order) => statsCli([comments('acme/widgets'), comments('old/widgets'), pullB('acme/widgets'), pullB('old/widgets')], ['--json', '--pr', '7', ...order.flatMap((s) => ['--repo-slug', s])]);
+  const a = run(['acme/widgets', 'old/widgets']);
+  const b = run(['old/widgets', 'acme/widgets']);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.deepEqual([a.json.totals.prs, a.json.totals.usd, b.json.totals.prs, b.json.totals.usd], [1, 14, 1, 14]);
+});
+
+test('stats rounds: a comment list cut by the page limit leaves the PR cost out instead of printing a partial total', () => {
+  const page = Array.from({ length: 100 }, (_, i) => (i === 0 ? mine(1, triageBody(state7)) : i === 1 ? bookingOf(2, 'w-1', 2, frozen9) : mine(i + 1, 'noise')));
+  const r = statsCli([{ match: '^api repos/acme/widgets/issues/7/comments', stdoutJson: page }, pullB('acme/widgets')], ['--json', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.prs[0].usd, null, 'the part seen is not the PR total');
+  assert.match(r.json.warnings.join('\n'), /widgets#7: the comments were cut after 30 pages/);
+});
+
+// R1-B8: page 2 of the comments answers an empty body (null): the list read so far is not the PR's whole history, so a cost taken from page 1 alone must not be printed.
+test('R1-B8 stats rounds: a second comments page that answers nothing leaves the PR cost out with a warning (not page 1\'s bookings as the total)', () => {
+  const page = Array.from({ length: 100 }, (_, i) => (i === 0 ? mine(1, triageBody(state7)) : i === 1 ? bookingOf(2, 'w-1', 2, frozen9) : mine(i + 1, 'noise')));
+  const r = statsCli([
+    { match: '^api repos/acme/widgets/issues/7/comments\\?per_page=100&page=1$', stdoutJson: page },
+    { match: '^api repos/acme/widgets/issues/7/comments\\?per_page=100&page=2$', stdout: '' },
+    pullB('acme/widgets'),
+  ], ['--json', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.prs[0].usd, null, 'the part seen is not the PR total');
+  assert.match(r.json.warnings.join('\n'), /widgets#7: .*(cost is unavailable|incomplete)/);
 });
