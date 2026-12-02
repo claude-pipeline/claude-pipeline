@@ -140,7 +140,7 @@ pipeline checkpoint --pr N --step build|verify|pr|review|gate|awaiting-owner-mer
   --verify-report: copy {head, tree, mode, ok, failedStep} of the verify report, only when its head and tree are this HEAD's (otherwise a warning)
 ```
 
-Exit: 0 recorded · 1 `unpushed` (local HEAD is ahead of the PR head on GitHub: push first) / `behind` (the PR has newer commits: pull) / `diverged` (neither is an ancestor of the other, or the PR head is not fetched here: nothing is written) · 2 usage (unknown `--step`, a `--request-file` over 2 KB or not text, a bad `--tasks-file`, a record from a newer pipeline version) · 3 GitHub (`gh`) unavailable.
+Exit: 0 recorded · 1 `unpushed` (local HEAD is ahead of the PR head on GitHub: push first) / `behind` (the PR has newer commits: pull) / `diverged` (neither is an ancestor of the other, or the PR head is not fetched here: nothing is written) / `record-unwritable` (the summary comment does not fit GitHub's size limit: shorten `--detail`, `--request-file` or `--tasks-file`; the summary comment was not written) · 2 usage (unknown `--step`, a `--request-file` over 2 KB or not text, a bad `--tasks-file`, a record from a newer pipeline version) · 3 GitHub (`gh`) unavailable.
 
 `--resumed` is passed by a session that takes over a stalled run (or adopts a PR) as its first checkpoint (kept so records written by the removed `ship resume` stay guarded): it first posts a `run-resumed` event (its own never-edited PR comment written by the viewer; if it cannot be posted the command fails with exit 3 and writes no record), then stamps `record.resumed` `{at, host, head}`, which later checkpoints keep. Either one makes `merge` demand the owner's recorded "merge" for the exact head and owner-item set (`--owner-approved-head` + `--owner-approved-items`, checked against the owner-go records). It sets the heartbeat (`os.hostname()` and the time) and keeps the summary sections already in the comment. `--verify-report` copies the report at `verify.report` only when its head and tree are this HEAD's; otherwise it is ignored and `warnings` says why. A step other than `ended` / `awaiting-owner-merge` clears a previous `outcome` (the run is going again).
 
@@ -309,7 +309,7 @@ pipeline comment --pr N --kind triage|summary|needs-human|blocked|awaiting-revie
   an ACCEPT item not yet implemented (a fix is coming) and the PR is READY. Advice only, never a failure: no such item, a draft PR or a PR that cannot be read gets none.
 ```
 
-Exit: 0 comment posted/updated · 2 usage · 3 GitHub (`gh`) unavailable.
+Exit: 0 comment posted/updated · 1 `record-unwritable` (`--kind summary` only: the summary comment does not fit GitHub's size limit: shorten `--built`; it was not written) · 2 usage · 3 GitHub (`gh`) unavailable.
 
 ## config
 
@@ -1021,7 +1021,7 @@ upsert the PR summary comment and print the agent-log line.
 pipeline summary --pr N --outcome O [--built TEXT] [--session ID]... [--repo DIR]   -> {ok, url, agentLogLine, pendingLogLine?, cost, codexUsage, testsAdded?}   (testsAdded: "Tests added: N files, M cases; changed source lines : test lines = a : b" from the PR diff and integrity.test_globs; a soft signal, left out when it cannot be computed or the diff has no changed line)   (pendingLogLine: only for --outcome merged, the same line with outcome "merged — prod smoke pending"; both lines end with " · Codex 7d: N runs (H high[, X xhigh])" when the pipeline ran Codex in the last 7 days, any repo: codexUsage {runs, high, xhigh, failed}, from <home>/.claude/pipeline-state/codex-usage.jsonl)
 ```
 
-Exit: 0 · 2 usage / no state · 3 GitHub (`gh`) unavailable.
+Exit: 0 · 1 `record-unwritable` (the summary comment does not fit GitHub's size limit: shorten `--built`; it was not written) · 2 usage / no state · 3 GitHub (`gh`) unavailable.
 
 In a repository with `ci.draft_while_iterating: true` the output also carries `pushedWhileReady: {count, heads: [sha12, ...]}` (and a `warnings` line, and one line in the summary comment) when the PR's head commits were pushed while it was ready, without `pipeline redraft` first (a push to a ready PR starts the full CI suite; whether that run completed is not checked). It is the classifier of `pipeline ci-usage` (heads from the PR's timeline, commits and `pull_request` runs; catch-ups, re-runs and the opening head left out). Only runs whose `pull_requests` link this PR count; a head that also has an unlinked `pull_request` run in the branch's run list is not judged (its first run may be the unlinked one) and one warning says how many heads could not be checked. Report only: it never redrafts and never fails the summary; a read error is a warning. With the setting `false` or absent nothing extra is read.
 

@@ -64,6 +64,6 @@ export function errorResult(err) {
   if (err instanceof UnavailableError) return { exitCode: EXIT.UNAVAILABLE, output: { ...err.extra, ok: false, error: 'unavailable', message: err.message } };
   if (err instanceof OutboundScanBlocked) return { exitCode: EXIT.FAILED, output: { ...err.extra, ok: false, error: 'outbound-scan-blocked', message: err.message } };
   // A summary comment that does not fit (summary-comment.mjs#summaryBody): a clean refusal that names the size and the limit, not a crash.
-  if (err?.code === 'record-unwritable') return { exitCode: EXIT.FAILED, output: { ok: false, error: 'record-unwritable', message: `${err.message}: shorten the text this command was given (--detail, --request-file, --tasks-file, --built) and run it again; nothing was written` } };
+  if (err?.code === 'record-unwritable') return { exitCode: EXIT.FAILED, output: { ok: false, error: 'record-unwritable', message: `${err.message}: shorten the text this command was given (--detail, --request-file, --tasks-file, --built) and run it again; the summary comment was not written` } };
   return { exitCode: EXIT.USAGE, output: { ok: false, error: 'internal', message: String(err?.stack || err) } };
 }
