@@ -249,6 +249,12 @@ test('#497: a request block plus an approval word in the prompt gets the pasted 
   assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge\nWhy did that fail?` }).stdout, '', 'a quoted transcript with a question after it');
   assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge` }).stdout, '', 'a glyph-prefixed merge is a copied transcript line');
   assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\nmerge\nWhy did that fail?` }).stdout, '', 'the approval word is not the last line');
+  // R3-B1: the approval typed FIRST with the block pasted below it (nothing but request lines after it) records nothing either, so the line is said; any other line after the block keeps it silent
+  const block = OTHER.split('\n').slice(1).join('\n'); // (the Head and Ready lines only: the helper's first line is prose)
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}\nWhy did that fail?` }).stdout, '', 'a line that is no request line after the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `❯ merge\n${block}` }).stdout, '', 'a glyph-prefixed first line is a copied transcript line');
   // an approval word that is only part of a question is no approval either
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
   // the pasted block does not take over a block this session did show: both present, only the unseen one counts
