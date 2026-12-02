@@ -570,3 +570,20 @@ test('R6-B1: a run linked to [9, 5, 7] that predates #9 but not #5 or #7 is char
   }
   assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
 });
+
+test('R7-B1: a run shared by #7 and another PR, earlier on the head than the ready-time run, leaves that head out of the count (not a push while ready)', () => {
+  // failure caught: the shared run (charged to neither PR) was no first-run evidence, so the later ready-time run on the head looked like its first run and was reported as a push made without redrafting
+  const shared = run(3201, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('09:45'), run_started_at: T('09:45'), updated_at: plus(T('09:45'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:45'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+  assert.equal(repo.totals.pushesWhileReady, 0);
+});

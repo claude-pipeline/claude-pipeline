@@ -166,6 +166,7 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
   // Several linked PRs that existed then: the run does not say which one triggered it, so it is charged to none (unclassified). A linked PR that was not read, or whose creation time is unusable, cannot be judged: the run is left unclassified too.
   const createdOf = new Map([...readPr].map(([n, d]) => [n, Date.parse(d.pr.createdAt)]));
   const ownerOf = new Map(); // run -> PR number
+  const sharedHeads = new Map(); // PR number -> heads of the runs it shared with other PRs (charged to none, yet possibly the first run of the head)
   for (const run of listed) {
     if (run.event !== 'pull_request') continue;
     const links = linksOf(run);
@@ -178,7 +179,10 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
     }
     if (blocked) continue;
     if (accepting.length === 1) { ownerOf.set(run, accepting[0]); if (kept.has(run)) prOfRun.set(run.id, accepting[0]); }
-    else if (kept.has(run) && links.length > 0) { if (accepting.length === 0) predating += 1; else shared += 1; }
+    else {
+      if (accepting.length > 1 && run.head_sha) for (const n of accepting) { if (!sharedHeads.has(n)) sharedHeads.set(n, []); sharedHeads.get(n).push(run.head_sha); }
+      if (kept.has(run) && links.length > 0) { if (accepting.length === 0) predating += 1; else shared += 1; }
+    }
   }
   // a head that also has a pull_request run GitHub did not link to any PR: which run came first on it cannot be proven, so it is not judged (see analysePrUsage)
   const unlinkedPrRuns = listed.filter((r) => r.event === 'pull_request' && (r.pull_requests ?? []).length === 0 && r.head_sha);
@@ -197,8 +201,8 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
     const all = group.all.filter(own);
     // the PR was read for a heavy run that turned out not to be its own: with none left it is no PR of this report (no row), and its remaining runs go to the last pass like those of any PR without a heavy run
     if (!prRuns.some(isCandidate)) { readPr.delete(n); continue; }
-    // like the summary: only an unlinked run created since this PR was created can have been the first run of one of its heads
-    const ambiguousHeads = incomplete ? all.map((r) => r.head_sha) : unlinkedPrRuns.filter((r) => !(Date.parse(r.created_at) < Date.parse(data.pr.createdAt))).map((r) => r.head_sha);
+    // like the summary: only an unlinked run created since this PR was created can have been the first run of one of its heads; so can a run this PR shared with others (owned by none, so not in `all`)
+    const ambiguousHeads = incomplete ? all.map((r) => r.head_sha) : [...unlinkedPrRuns.filter((r) => !(Date.parse(r.created_at) < Date.parse(data.pr.createdAt))).map((r) => r.head_sha), ...(sharedHeads.get(n) ?? [])];
     const row = analysePrUsage({ number: n, ...data, runs: prRuns, evidenceRuns: all, jobsByRun, rates, viewer, sinceMs, evidenceFromMs, isPrivate, ambiguousHeads });
     if (viewer === null) row.wastedRedrafts = null; // whose redraft it was cannot be told
     classified.push(...row.classified);
