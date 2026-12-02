@@ -331,6 +331,10 @@ const unplacedTurnProvenance = (e) => unplacedProvenance(e) && !bangStdout(e);
 const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && !unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined;
 // #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
 // provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
+// #552: the lines Claude Code writes for a slash command the owner ran between an ask and the answer (/model: an isMeta caveat, the command note, its stdout): an unplaced note whose whole text is
+// local-command blocks. Typed words are never one (entrySource 'owner'), nor is anything with provenance (unplacedNote). They are no turn: the owner did not answer or reply, so the ask above stands.
+const LOCAL_COMMAND_OPEN = /^<(local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
+const localCommandNote = (e) => unplacedNote(e) && onlyShellBlocks(promptTextOf(e), LOCAL_COMMAND_OPEN);
 const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
@@ -535,7 +539,7 @@ function originsOf(entries) {
   const origin = new Array(entries.length).fill(-1); // entry index -> index of its originating prompt entry (-1: none)
   const forward = new Array(entries.length).fill(false); // R3-B1: entry index -> its chain was rejected by the order rule (a forward link): unbindable, but what it shows still counts as shown
   const parent = new Array(entries.length).fill(-1); // prompt entry index -> index of the prompt its parentUuid chain resolves to (-1: none; R5-F1)
-  const isPrompt = (e) => isPromptEntry(e) && !isHiddenSummary(e);
+  const isPrompt = (e) => isPromptEntry(e) && !isHiddenSummary(e) && !localCommandNote(e);
   if (!entries.some((e) => typeof e?.uuid === 'string')) {
     let latest = -1;
     entries.forEach((e, i) => { if (isPrompt(e)) latest = i; origin[i] = latest; });
@@ -595,7 +599,7 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   entries.forEach((e, i) => {
     const content = e?.message?.content;
     if (e?.type === 'user' && isHiddenSummary(e)) return;
-    if (e?.type === 'user' && isPromptEntry(e)) {
+    if (e?.type === 'user' && isPromptEntry(e) && !localCommandNote(e)) {
       // skip (ruling reader): a turn whose prompt the owner did not type; mute (every other reader): an invisible turn, a boundary whose text is never added (#191 A2); slot: everything else
       // #905: a hidden plain boundary stays a slot (it ends the slot before it, as on the base) but a blank one: nothing printed under it is a request
       const blank = plainBoundary(e) && hidden(i);
@@ -749,11 +753,11 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
 // that opens this way is not recorded either, and the owner is asked again.) And the blocks Claude Code writes for `!` commands and slash commands.
 const ENVELOPE_START = /^(?:<task-notification>|<system-reminder>|Another Claude session sent a message:|The [\w.-]{1,64} plugin sent a message:)/;
 const SHELL_BLOCK_OPEN = /^<(bash-input|bash-stdout|bash-stderr|local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
-function onlyShellBlocks(text) {
+function onlyShellBlocks(text, open = SHELL_BLOCK_OPEN) {
   let rest = text.trim();
   if (rest === '') return false;
   while (rest !== '') {
-    const m = SHELL_BLOCK_OPEN.exec(rest);
+    const m = open.exec(rest);
     const end = m ? rest.indexOf(`</${m[1]}>`, m[0].length) : -1;
     if (end < 0) return false;
     rest = rest.slice(end + m[1].length + 3).trimStart();
