@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME } from './git-policy.mjs';
@@ -5362,6 +5362,8 @@ function evaluateBashForFilesFrame(command, opts) {
     // Why (#84): too long to scan in the time budget, so refused whatever it says (a padded `bash w.sh` names no protected file itself); the same cap judges script texts
     return deny(`the command line is too long to check (${raw.length} characters; the limit is ${MAX_LINE_CHARS}); split it into simpler commands, or write long text to a file with the Write tool`);
   }
+  // #1073: a carriage return is a word character to bash and zsh, a line end to PowerShell; the line and every script, sourced or startup file read to judge it (each comes through this frame) is refused for it
+  if (ctx.shell !== 'powershell' && raw.includes('\r')) return deny(CARRIAGE_RETURN);
 
   // 1 and 2: the admin switch and the hook switch, however the words are quoted or escaped
   const flat = raw.replace(/['"`]\s*\+\s*['"`]/g, '').replace(/['"`\\]/g, ''); // 'PIPELINE_'+'ADMIN' reads as one word

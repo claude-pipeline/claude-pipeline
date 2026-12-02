@@ -2659,3 +2659,28 @@ test('#1059: a child git -c after a package runner\'s command word is git\'s opt
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }
 });
+
+// #1073: bash and zsh read a CR as part of a word and a backslash before it as an escape (not a continuation); the parser reads it as a blank. The guard refuses the text instead of reading it differently.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const script = (text) => ({ pathExists: (p) => p === resolve('/other/step.sh'), readText: (p) => (p === resolve('/other/step.sh') ? text : null) });
+  const rows = [
+    [`echo hi${CR}# ; git push`, {}],
+    [`echo hi${CR}# ; bash /other/step.sh`, script('echo other\n')],
+    [`echo a\\${CR}\ngit push`, {}],
+    [`echo a \\${CR}\ngit push`, {}],
+    [`echo a\\${CR}\nbash /other/step.sh`, script('echo other\n')],
+    ['bash /other/step.sh', script(`echo one${CR}\necho two${CR}\n`)],
+    ['source /other/step.sh', script(`echo one${CR}\n`)],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text, a comment, a script with LF lines and a CR that is only written as $'\r' stay allowed
+  for (const [command, o] of [['echo hi # note', {}], ['bash /other/step.sh', script('echo other # note\n')], ["printf 'a\\r\\n'; echo $'\\r' # note", {}]]) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+});

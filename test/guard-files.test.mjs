@@ -2773,3 +2773,28 @@ test('#902: more than 16 distinct wrapper output files on one command is refused
   assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
   w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
 });
+
+// #1073: see the same test in guard-git.test.mjs.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const CFG = '/home/u/.claude';
+  const rows = [
+    [`echo hi${CR}# ; cp /work/x ${CFG}/settings.json`, {}],
+    [`echo a\\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    [`echo a \\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    ['bash /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\necho two${CR}\n` })],
+    ['source /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\n` })],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...o });
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text with a comment, an LF script, a cp whose FILE CONTENT holds CRLF (not shell text) and a PowerShell command (a CR is a line end there)
+  const crlfFile = withFiles746({ '/work/x': `a${CR}\nb${CR}\n`, '/other/step.sh': 'echo other # note\n' });
+  for (const command of ['echo hi # note', 'cp /work/x /work/y', 'bash /other/step.sh']) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...crlfFile });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+});
