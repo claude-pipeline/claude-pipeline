@@ -967,6 +967,25 @@ export function queuedNudge(input) {
   }
 }
 
+// #497, the hook's third nudge: the owner's prompt CONTAINS a merge request block (a `🔀 Ready to merge` line or a `Head <sha12> · items … · repo …` line), typically pasted from another session,
+// that this session's last reply did not show. Nothing is recorded from pasted text (recordApproval binds a "merge" only to what THIS session's last reply showed: that binding is the safety property and is
+// untouched); the agent is told at once, instead of the owner finding out when `P merge` refuses. A block this session's own reply printed (the owner pasting it back) is no news. The caller prints it only
+// when no usable record was written. Never for a prompt that is not the owner's. Never throws.
+export const PASTED_NUDGE = '[claude-pipeline owner-go] the merge request in the owner\'s prompt was pasted from another session, so nothing was recorded from it: run `P merge --pr N --dry-run --owner-go` here, end the reply with its closing lines, and ask the owner to type "merge" again.';
+export function pastedRequestNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const prompt = input?.prompt;
+    if (typeof prompt !== 'string' || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
+    const marks = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '' && (READY_FULL_LINE.test(l) || HEAD_LINE.test(l)));
+    if (marks.length === 0) return null;
+    const shown = lastReplyText(String(input?.transcript_path ?? ''), { prompt }).split(/\r?\n/).map((l) => l.trim());
+    return marks.every((l) => shown.includes(l)) ? null : PASTED_NUDGE;
+  } catch {
+    return null;
+  }
+}
+
 // Every valid "merge" record younger than maxAgeMs, from one session's file or (session null) from all of them. Never throws.
 export function readApprovals(opts = {}) {
   return readRecords(opts).filter((r) => r.kind === undefined).map((r) => ({

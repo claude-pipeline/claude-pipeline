@@ -7,7 +7,7 @@
 // the owner's message). On UserPromptSubmit, stdout is added to the model's context: one line says what was recorded, so the
 // agent can run `P merge` with the matching flags; nothing is printed otherwise, except (#128) one line when the owner's prompt reads as a ruling
 // answer that nothing was recorded for (the agent must ask again), and (#191) one line when the owner's "merge", "extra round" or ruling answer was typed
-// while the agent was still working (a queued prompt records nothing).
+// while the agent was still working (a queued prompt records nothing), and (#497) one line when the owner's prompt carries a merge request this session's last reply did not show (pasted from another session: nothing is recorded from it).
 // (#261) The SAME script is also registered on PostToolUse for AskUserQuestion (click-to-approve, lib/owner-go-click.mjs): the owner's click on a dialog the pipeline
 // issued is verified against the transcript and recorded like the typed words (lib/owner-go-click-hook.mjs). PostToolUse plain stdout does NOT reach the model, so the line goes out as JSON hookSpecificOutput.additionalContext (R1-F1): one line says the
 // click is recorded, declined (nothing approved), received and verified when used (#472: Claude Code 2.1.323 writes the answer to the transcript only after this hook returns, so the
@@ -17,13 +17,14 @@
 // in, so the guard (lib/files-policy.mjs OWNER_GO_RECORDER) refuses a runtime that runs them in the direct shapes: a path, program text, or a program read from stdin (a heredoc, a here-string, a pipe).
 // Not closed: a hand-written script FILE that imports a click library can write a pending click with a made-up capture-time hook result, which skips only the dialog-hook check (see lib/owner-go-click.mjs).
 async function onPrompt(input) {
-  const { recordApproval, recordRuling, recordRoundGrant, recordPastRoundGrant, rulingNudge, queuedNudge } = await import('./lib/owner-go.mjs');
+  const { recordApproval, recordRuling, recordRoundGrant, recordPastRoundGrant, rulingNudge, queuedNudge, pastedRequestNudge } = await import('./lib/owner-go.mjs');
   const record = recordApproval(input);
   const ruling = recordRuling(input);
   const round = recordRoundGrant(input);
   const past = recordPastRoundGrant(input); // (the 🔂 line and the 🔁 line are exclusive: at most one of round / past records)
   // (#191 F3) a queued answer records nothing; its nudge takes precedence over the ruling nudge
-  const nudge = ruling || round || past ? null : (queuedNudge(input) ?? rulingNudge(input));
+  // (#497) a merge request pasted from another session records nothing; said once when no usable record was written (a record with a repo means the request was this session's)
+  const nudge = ruling || round || past ? null : (queuedNudge(input) ?? (record?.requests?.some((q) => q.repo) ? null : pastedRequestNudge(input)) ?? rulingNudge(input));
   if (ruling) process.stdout.write(`[claude-pipeline owner-go] the owner's ruling is recorded for ${ruling.repo} #${ruling.pr}: ${ruling.ids.join(', ')} (pass words from it as --owner-quote).\n`);
   if (round) process.stdout.write(`[claude-pipeline owner-go] the owner's extra round is recorded for ${round.repo} #${round.pr} counted round ${round.k} head ${round.head.slice(0, 12)}: run P codex-review --pr ${round.pr} --round <the n from round-request>\n`);
   else if (past) process.stdout.write(`[claude-pipeline owner-go] the owner's past-round approval is recorded for ${past.repo} #${past.pr} counted round ${past.k} head ${past.head.slice(0, 12)}: run P state past-round-grant --pr ${past.pr} --round <the n from round-request --past>\n`);

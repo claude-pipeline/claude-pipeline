@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
+  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, PASTED_NUDGE, RULING_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, link, linesOf, mergeRequest, pastRoundRequest, roundRequest, rulingRequest, runHook } from './helpers/owner-go.mjs';
 
@@ -224,6 +224,24 @@ test('#191 B1: the hook prints the queued nudge and records nothing for a queued
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`);
   // a typed ruling-shaped prompt with no ask keeps the ruling nudge
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept' }).stdout, `${RULING_NUDGE}\n`);
+});
+
+// #497: a merge request pasted from another session binds nothing (the binding is to THIS session's last reply). Without the line the owner's "merge" looked like it worked until `P merge` refused it.
+test('#497: a merge request block in the prompt that this session did not show gets the pasted nudge and no record; typed "merge" after this session\'s own lines, or its own block pasted back, does not', (t) => {
+  const OTHER = mergeRequest(77, 'f'.repeat(40), ITEMS);
+  const pasted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge` });
+  assert.equal(pasted.status, 0);
+  assert.equal(pasted.record, null, 'nothing is recorded from pasted text');
+  assert.equal(pasted.stdout, `${PASTED_NUDGE}\n`);
+  const typed = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: 'merge' });
+  assert.notEqual(typed.record, null, 'the typed word still records');
+  assert.doesNotMatch(typed.stdout, /pasted from another session/);
+  const own = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${MERGE_ASK}\nmerge` });
+  assert.doesNotMatch(own.stdout, /pasted from another session/, 'this session\'s own block is no news');
+  // the pasted block does not take over a block this session did show: both present, only the unseen one counts
+  const both = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.equal(both.stdout, `${PASTED_NUDGE}\n`);
+  assert.equal(both.record, null);
 });
 
 test('#191 F3/F6: the nudge text tells the agent what happened and what to do', () => {
