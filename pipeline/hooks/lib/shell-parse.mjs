@@ -381,6 +381,13 @@ function unwrapEnv(argv) {
     const eq = t.indexOf('=');
     if (eq < 0) break;
     const name = t.slice(0, eq);
+    // (R1-B1/F1: a word the shell rewrites before env sees it is no setting by its written text. A `$` or backtick before the `=` (`${X:=git}`, `$A=1`, `$(x)=1`) is a run-time word: stop there as the
+    // base did, the head stays run-time. zsh `=git` is the path of git: stop there too (commandName reads it as git), and also read it as a literal empty-name setting, `env =1 git push`.)
+    if (/[$`]/.test(name)) break;
+    if (EQUALS_WORD.test(t)) {
+      if (i + 1 < a.length) alts.push(['env', ...a.slice(i + 1)]);
+      break;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) setEnv(env, name, t.slice(eq + 1));
     i++;
   }

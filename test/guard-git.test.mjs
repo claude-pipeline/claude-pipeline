@@ -8,7 +8,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateGitCommand, VAR_BUILTINS, DIR_CHANGERS } from '../pipeline/hooks/lib/git-policy.mjs';
 import { WRAPPER_NAMES, SHELLS, INTERPRETER, shebangShell } from '../pipeline/hooks/lib/shell-parse.mjs';
-import { binInterpreter } from '../pipeline/hooks/lib/package-scripts.mjs';
+import { binInterpreter, binIsProgram } from '../pipeline/hooks/lib/package-scripts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOOK = resolve(HERE, '../pipeline/hooks/guard-git.mjs');
@@ -1596,6 +1596,33 @@ test('env with an odd assignment word (a.b=1, X%%=1) still judges the command be
   assert.equal(evaluate('env AB=1 git push', { branch: 'main' }).decision, 'deny', 'control: an ordinary name');
   assert.equal(evaluate('env a.b=1 git push', { branch: 'agent/x' }).decision, 'allow', 'control: a push from a feature branch');
   assert.equal(evaluate('env -- a.b=1 git push', { branch: 'main' }).decision, 'deny', 'after --');
+});
+
+// #1074 review R1-B1 / R1-F1: a word the SHELL rewrites before env sees it is not a setting by its written text. zsh EQUALS makes `=git` the path of git; `${X:=git}`, `$A=1`, a backtick or `$(...)` word
+// expand at run time (a `$A` may split into a program). The base stopped at each of these words (the head was run-time or `=git`, judged as git); the odd-name rule must not swallow them.
+test('env does not take a zsh `=cmd` or an expansion word holding "=" as a setting (#1074 R1)', () => {
+  for (const c of ['env =git push', 'env ${X:=git} push', 'env ${X=git} push', 'env $A=1 git push origin agent/x', 'env `x`=1 git push origin agent/x', 'env $(x)=1 git push origin agent/x']) {
+    assert.equal(evaluate(c, { branch: 'main' }).decision, 'deny', `${c} (on main)`);
+  }
+  for (const c of ['env $A=1 git push origin agent/x', 'env `x`=1 git push origin agent/x']) {
+    assert.equal(evaluate(c, { branch: 'agent/x' }).decision, 'deny', `${c} (run-time program, on a feature branch)`);
+  }
+  assert.equal(evaluate('env a.b=1 git status', { branch: 'main' }).decision, 'allow', 'control: an odd name is still consumed');
+  assert.equal(evaluate('env AB=1 git push', { branch: 'agent/x' }).decision, 'allow', 'control: an ordinary name from a feature branch');
+  assert.equal(evaluate('env =1 git push', { branch: 'main' }).decision, 'deny', 'control: =1 is not a command name');
+});
+
+// #1074 review R1-B2: `#!/usr/bin/env -S build.label="use node here" sh` runs sh (the quoted value is one word of env -S); splitting on blanks skipped `build.label="use` and landed on `node`, so the
+// shell body of the bin was taken for a program and never read. A skipped setting word holding a quote or backslash: the word boundaries are unknown, so the file is opened.
+test('a shebang env -S with a quoted setting value opens the bin instead of reading the interpreter from inside the value (#1074 R1)', () => {
+  const shebang = '#!/usr/bin/env -S build.label="use node here" sh\n';
+  assert.equal(binIsProgram(shebang), false);
+  assert.equal(binIsProgram("#!/usr/bin/env -S a.b=\\ node sh\n"), false);
+  assert.equal(binIsProgram('#!/usr/bin/env a.b=1 node\n'), true, 'control: a plain odd setting is still skipped');
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  assert.equal(binInterpreter(shebang, site), null);
+  const files = { 'node_modules/.bin/tool': `${shebang}git push origin main\n` };
+  assert.equal(evaluate('./node_modules/.bin/tool', withFiles(files)).decision, 'deny', 'the shell body is read');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
