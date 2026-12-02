@@ -293,6 +293,64 @@ test('R3-B2 #487: stop-condition reads that keep failing after the re-queue, the
   assert.equal(s.enqueueCalls().length, 2);
 });
 
+// R4-B1 (#487): the lag is not one poll: ANY number of confirm polls can still show the timeline at the first removal. The pending attempt must survive them all (a second stale read used to
+// find it dropped and take the old removal for the re-queue's own: confirm said "removed again", the watch queue-removed, while the retry was live).
+test('R4-B1 #487: three lagging confirm polls after the re-queue (no entry, timeline at the first removal), then the entry: stillQueued with the first removal, never queue-removed, no third enqueue', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ env: { PIPELINE_QUEUE_CONFIRM_MS: '30000' }, after: [[Q(), OUT(first)], [OUT(first), OUT(first), OUT(first), Q(1, again), Q(1, again), M()]] });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.requeued, 1);
+  assert.equal(r.json.removal?.reason, 'failed_checks');
+  assert.notEqual(r.json.error, 'queue-removed');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  const rec = s.record();
+  assert.equal(rec.terminal, null, 'the record stays live');
+  assert.equal(rec.attempts, 2);
+  assert.equal(rec.removals.length, 1);
+  assert.equal(rec.pending, null);
+});
+
+// R4-B1, the other end of the window: a retry GitHub never shows is still dropped (not counted) when the confirm window ends with stale reads only.
+test('R4-B1 #487: confirm polls that keep showing nothing until the window ends: enqueue-failed, and the attempt is not counted', () => {
+  const first = [added(), removed('failed_checks')];
+  const s = world({ env: { PIPELINE_QUEUE_CONFIRM_MS: '150' }, after: [[Q(), OUT(first)], [OUT(first)]] });
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'enqueue-failed');
+  const rec = s.record();
+  assert.equal(rec.attempts, 1, 'only the first attempt counts');
+  assert.equal(rec.pending, null);
+});
+
+// R4-B2 (#487): once the unread passes are used up, the first removal is reported at the first poll that checked the stop conditions, not after a long watch (a merge in between lost it).
+test('R4-B2 #487: stop-condition reads fail three times after the re-queue, the next poll reads them and the entry then merges: the first removal is reported at that poll (stillQueued), not merged', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), Q(1, again), Q(1, again), Q(1, again), M()]] });
+  s.q.set({ failPrViewFromEnqueue: 2, failPrViewTimes: 3 });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.merged, false, 'the poll after the first checked one was never needed');
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.removal?.reason, 'failed_checks');
+  assert.equal(s.enqueueCalls().length, 2);
+});
+
+// R4-B2: a merge reached while the passes are still unread carries the first removal.
+test('R4-B2 #487: the re-queued entry merges while the stop-condition reads still fail: merged, and the first removal is named', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), M()]] });
+  s.q.set({ failPrViewFromEnqueue: 2, failPrViewTimes: 9 });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.merged, true);
+  assert.equal(r.json.firstRemoval?.reason, 'failed_checks');
+});
+
 // #244: the wait used to print nothing. Progress goes to stderr, one "merge: " line each; stdout stays the ONE JSON result a script parses.
 test('P merge in queue mode narrates the wait on stderr (heartbeat, removal, re-queue, merge) and stdout is still exactly one JSON object (#244)', () => {
   const first = [added(), removed('failed_checks')];
