@@ -140,6 +140,40 @@ test('observer dead after the confirm: a later failed_checks removal is re-queue
   assert.match(w.said[0], /removed from the merge queue \(reason failed_checks\); failing: e2e: timed_out after one automatic re-queue; needs-human is back/);
 });
 
+// R1-F1 (#487): `P merge` now ends right after the confirmed re-queue, so the sweep often meets a just-re-queued record (attempts 2, one removal). GitHub's queue state and timeline are separate reads: the entry
+// can be gone while no removed / merged event shows after the last added one yet. The older removal must not read as a new failure (a third enqueue under the same approval).
+test('R1-F1: a re-queued record whose entry is gone but whose timeline shows no outcome yet is unsettled: no third enqueue, the record and the hold stay', async () => {
+  const root = repoDir();
+  const w = world();
+  entryRecord(root);
+  const gh = stub({ states: [st(), inQ(1), st()], events: [[addedAt(), removedAt('failed_checks')], [addedAt(), removedAt('failed_checks'), addedAt('09:00:00')]] });
+  assert.deepEqual((await sweep(root, w, gh)).settled.map((x) => x.outcome), ['requeued']);
+  const again = await sweep(root, w, gh);
+  assert.deepEqual(again.settled.map((x) => x.outcome), ['unsettled']);
+  assert.deepEqual(gh.calls, [`enqueue 7 ${HEAD.slice(0, 8)}`], 'no second re-queue');
+  const rec = readQueueRecord(root, 7);
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.attempts, 2);
+  assert.equal(rec.hold.owner, 'entry');
+  assert.deepEqual(w.said, []);
+});
+
+// R2-B1 (#487): the same, with the timeline still at the first attempt's pair (the second added event is not visible yet): the first removal is not a new failure.
+test('R2-B1: a re-queued record whose timeline still ends at the first removal is unsettled: no third enqueue, the record and the hold stay', async () => {
+  const root = repoDir();
+  const w = world();
+  entryRecord(root);
+  const gh = stub({ states: [st(), inQ(1), st()], events: [[addedAt(), removedAt('failed_checks')], [addedAt(), removedAt('failed_checks')]] });
+  assert.deepEqual((await sweep(root, w, gh)).settled.map((x) => x.outcome), ['requeued']);
+  const again = await sweep(root, w, gh);
+  assert.deepEqual(again.settled.map((x) => x.outcome), ['unsettled']);
+  assert.deepEqual(gh.calls, [`enqueue 7 ${HEAD.slice(0, 8)}`], 'no second re-queue');
+  const rec = readQueueRecord(root, 7);
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.removals.length, 1);
+  assert.equal(rec.hold.owner, 'entry');
+});
+
 test('F1: a sweep while a `P merge` holds PR 7\'s lock leaves record 7 untouched and settles record 8', async () => {
   const root = repoDir();
   const w = world();

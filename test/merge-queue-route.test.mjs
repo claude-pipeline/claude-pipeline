@@ -144,14 +144,30 @@ test('queue on, head moved since approval (--owner-go): head-moved, nothing enqu
   assert.equal(s.enqueueCalls().length, 0);
 });
 
-test('removed once (group checks): the same head is re-queued once, then merged; requeued 1', () => {
+// #487: a deterministic failure used to be reported only after the SECOND removal (the re-queue was watched for ~25 min first). The one automatic re-queue is kept, but the
+// run reports the first removal as soon as the re-queue is confirmed; the merged phase of the fake is never read by that run, a relaunch (which only watches) reaches it.
+test('#487 removed once (group checks): the same head is re-queued once and reported at once (stillQueued, removal.failing) without watching it; a relaunch watches and merges', () => {
   const first = [added(), removed('failed_checks')];
-  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), M()]] });
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), M()]] }); // (the confirm reads the entry, then the one stop-condition pass: M is for the relaunch)
   const r = s.run();
   assertExit(r, 0);
-  assert.equal(r.json.merged, true);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.merged, false, 'the re-queue was not watched to the end');
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.queued, true);
   assert.equal(r.json.requeued, 1);
+  assert.equal(r.json.removal.reason, 'failed_checks');
+  assert.equal(r.json.removal.beforeCommit, QUEUE_COMMIT);
+  assert.deepEqual(r.json.removal.failing, ['ci: failure']);
+  assert.match(r.json.note, /was removed from the merge queue \(reason failed_checks; failing: ci: failure\) and re-queued once at [0-9a-f]{12}: .*fix it now.*relaunch P merge/);
+  assert.equal(s.record().terminal, null, 'the record stays live for the relaunch');
+  assert.equal(s.dequeueCalls().length, 0);
   assert.equal(s.enqueueCalls().length, 2);
+  const relaunch = s.run();
+  assertExit(relaunch, 0);
+  assert.equal(relaunch.json.merged, true);
+  assert.equal(relaunch.json.requeued, 1, 'a relaunch reports the re-queue the record remembers');
+  assert.equal(s.enqueueCalls().length, 2, 'the relaunch only watches: no third enqueue');
   assert.deepEqual(s.enqueueCalls().map((c) => c.argv.find((a) => a.startsWith('expectedHeadOid='))), [`expectedHeadOid=${s.head}`, `expectedHeadOid=${s.head}`], 'the SAME head both times');
   const rec = s.record();
   assert.equal(rec.attempts, 2);
@@ -160,17 +176,137 @@ test('removed once (group checks): the same head is re-queued once, then merged;
   never(s, /--disable-auto/, 'auto-merge is never touched');
 });
 
+// R1-B1 (#487): before the early report the watch's first poll (stop conditions + confirmed dequeue) used to run on the re-queued entry. A pause issue that opens while the re-queue is sent must still dequeue it.
+test('R1-B1 #487: a pipeline-pause issue opened while the re-queue was sent dequeues it before the run reports it: blocked, dequeued, no stillQueued', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), OUT(again)]] });
+  s.q.set({ pauseFromEnqueue: 2 });
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'blocked');
+  assert.equal(r.json.dequeued, true);
+  assert.equal(r.json.stillQueued, undefined);
+  assert.match(r.json.reasons.join(' '), /pipeline-pause issue #9/);
+  assert.equal(s.dequeueCalls().length, 1);
+  assert.equal(s.enqueueCalls().length, 2);
+  assert.equal(s.record().terminal, 'blocked');
+});
+
+// R1-B2 (#487): after the re-queue the relaunch can see no entry yet and no removal event after the second added one (two separate reads). The first removal must not read as a new one.
+test('R1-B2 #487: a relaunch that finds the re-queued entry gone with no outcome on the timeline yet refuses (queue-unreadable) without a third enqueue; the record stays live', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), M()]] });
+  const run1 = s.run();
+  assertExit(run1, 0);
+  assert.equal(run1.json.stillQueued, true);
+  s.q.show([OUT(again)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(r.json.merged, false);
+  assert.equal(r.json.requeued, 1);
+  assert.match(r.json.reasons[0], /re-queue of PR #12 .* confirmed but GitHub shows no queue entry and no removal/);
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  const rec = s.record();
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.attempts, 2);
+});
+
+// R2-B2 (#487): a stop-condition read that threw (or a pass that saw no entry) is not a check: the pass is repeated before the re-queue is reported as still queued and clean.
+test('R2-B2 #487: the one stop-condition pass after the re-queue whose PR read fails once is repeated, and only the pass that read it is reported', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), Q(1, again), M()]] });
+  s.q.set({ failPrViewFromEnqueue: 2 });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.removal.reason, 'failed_checks');
+  assert.equal(s.q.read().prViewReadsAfter, 2, 'the failed stop-condition read was repeated before the re-queue was reported');
+  assert.equal(s.enqueueCalls().length, 2);
+});
+
+// R2-B1 (#487): the timeline can still end at the FIRST attempt's added + removed pair when the relaunch reads it (the re-queue's own added event is not visible yet): that removal is already on the record, not a new outcome.
+test('R2-B1 #487: a relaunch whose timeline still ends at the first removed(failed_checks) pair refuses (queue-unreadable) without a third enqueue; the record keeps one removal', () => {
+  const first = [added(), removed('failed_checks')];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), M()]] });
+  assertExit(s.run(), 0);
+  s.q.show([OUT(first)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  const rec = s.record();
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.attempts, 2);
+  assert.equal(rec.removals.length, 1);
+});
+
+// R3-B1 (#487): a confirm poll that lags (GitHub shows no entry yet) makes reconcile drop the pending attempt; the entry seen on the next poll must count that attempt again, or the
+// record reads "attempts 1, removals 1" and the old removal authorises a third enqueue. Both on the re-queue's confirm and on the FIRST enqueue's.
+test('R3-B1 #487: the re-queue\'s first confirm poll lags (no entry yet), the second sees it: a relaunch with the timeline still at the first removal refuses, no third enqueue', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ env: { PIPELINE_QUEUE_CONFIRM_MS: '30000' }, after: [[Q(), OUT(first)], [OUT(first), Q(1, again), Q(1, again), M()]] }); // (the lagging poll must not depend on the confirm window: each poll is a process)
+  const run1 = s.run();
+  assertExit(run1, 0);
+  assert.equal(run1.json.stillQueued, true);
+  assert.equal(s.record().attempts, 2, 'the confirmed re-queue is counted');
+  s.q.show([OUT(first)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  assert.equal(s.record().terminal, null);
+  assert.equal(s.record().removals.length, 1);
+});
+
+test('R3-B1 #487: the FIRST enqueue\'s confirm poll lags: the re-queue after its removal is still counted, and a relaunch at the first removal makes no third enqueue', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ env: { PIPELINE_QUEUE_CONFIRM_MS: '30000' }, after: [[OUT([]), Q(), OUT(first)], [Q(1, again), Q(1, again), M()]] });
+  const run1 = s.run();
+  assertExit(run1, 0);
+  assert.equal(run1.json.stillQueued, true);
+  assert.equal(s.record().attempts, 2);
+  s.q.show([OUT(first)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  assert.equal(s.record().removals.length, 1);
+});
+
+// R3-B2 (#487): after the stop-condition passes that could not read are used up, the normal watch takes over; once ITS poll checks the stop conditions the first removal is reported (not a plain stillQueued).
+test('R3-B2 #487: stop-condition reads that keep failing after the re-queue, then a watch whose poll reads them: stillQueued still carries the first removal and its failing check', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ env: { PIPELINE_QUEUE_WAIT_MS: '150' }, after: [[Q(), OUT(first)], [Q(1, again)]] });
+  s.q.set({ failPrViewFromEnqueue: 2, failPrViewTimes: 3 });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.removal?.reason, 'failed_checks');
+  assert.deepEqual(r.json.removal?.failing, ['ci: failure']);
+  assert.equal(s.enqueueCalls().length, 2);
+});
+
 // #244: the wait used to print nothing. Progress goes to stderr, one "merge: " line each; stdout stays the ONE JSON result a script parses.
 test('P merge in queue mode narrates the wait on stderr (heartbeat, removal, re-queue, merge) and stdout is still exactly one JSON object (#244)', () => {
   const first = [added(), removed('failed_checks')];
-  const s = world({ env: { PIPELINE_QUEUE_HEARTBEAT_MS: '1' }, after: [[Q(), Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), M()]] });
+  const s = world({ env: { PIPELINE_QUEUE_HEARTBEAT_MS: '1' }, after: [[Q(), Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), Q(1, [...first, added()]), Q(1, [...first, added()]), M()]] });
+  const run1 = s.run(); // (#487: the re-queue is reported at once; the relaunch below watches it to the merge)
+  assertExit(run1, 0);
+  assert.match(run1.stderr, /merge: PR #12 was removed from the merge queue \(reason failed_checks; failing: ci: failure\) and re-queued once/);
   const r = s.run();
   assertExit(r, 0);
   assert.deepEqual(JSON.parse(r.stdout), r.json, 'stdout is one JSON document and nothing else');
   const err = r.stderr.split('\n').filter((l) => l.startsWith('merge: '));
-  assert.ok(err.some((l) => /^merge: PR #12 queued \d+ min: AWAITING_CHECKS, position 1, group commit b{12}: checks 1 passed \/ 0 pending \/ 1 failed \(failed: ci\)$/.test(l)), r.stderr);
-  assert.ok(err.includes('merge: PR #12 was removed from the merge queue (reason failed_checks)'), r.stderr);
-  assert.ok(err.includes("merge: PR #12: re-queuing it once (the group's checks removed it)"), r.stderr);
+  assert.ok(run1.stderr.split('\n').some((l) => /^merge: PR #12 queued \d+ min: AWAITING_CHECKS, position 1, group commit b{12}: checks 1 passed \/ 0 pending \/ 1 failed \(failed: ci\)$/.test(l)), run1.stderr);
+  assert.ok(run1.stderr.split('\n').includes('merge: PR #12 was removed from the merge queue (reason failed_checks)'), run1.stderr);
+  assert.ok(run1.stderr.split('\n').includes("merge: PR #12: re-queuing it once (the group's checks removed it)"), run1.stderr);
   assert.ok(err.includes(`merge: PR #12 merged as ${MERGE_SHA.slice(0, 12)}`), r.stderr);
 });
 
@@ -254,16 +390,17 @@ test('resumed watch at another head (--owner-go) from the SAME worktree that que
 test('removed twice: queue-removed naming the failing check; no third enqueue', () => {
   const first = [added(), removed('failed_checks')];
   const second = [...first, added(), removed('failed_checks', QUEUE_COMMIT_2)];
-  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), OUT(second)]] });
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), OUT(second)]] });
+  assertExit(s.run(), 0); // (#487: the first removal is reported at once with the re-queue running; the relaunch below finds the second)
   const r = s.run();
   assertExit(r, 1);
   assert.equal(r.json.error, 'queue-removed');
   assert.equal(r.json.merged, false);
-  assert.equal(r.json.requeued, 1);
+  assert.equal(r.json.requeued, 1, 'the relaunch reads the spent re-queue from the record');
   assert.equal(r.json.removal.reason, 'failed_checks');
   assert.equal(r.json.removal.beforeCommit, QUEUE_COMMIT_2);
   assert.deepEqual(r.json.removal.failing, ['e2e: timed_out']);
-  assert.match(r.json.reasons[0], /e2e: timed_out/);
+  assert.match(r.json.reasons[0], /removed from the merge queue \(reason failed_checks\) after one automatic re-queue; failing: e2e: timed_out/);
   assert.equal(s.enqueueCalls().length, 2);
   assert.equal(s.record().terminal, 'removed');
 });

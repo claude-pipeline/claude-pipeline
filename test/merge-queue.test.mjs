@@ -523,7 +523,7 @@ test('watchQueue: thrown poll retried; budget => still-queued, no dequeue', asyn
   confirmAttempt(root, 7, 'MQE_1');
   const gh = stubGh({ states: [new Error('rate limited'), inQ(4)] });
   const r = await watchQueue({ gh, root, pr: 7, head: HEAD, budgetMs: 360_000, pollMs: 90_000, blockers: noBlockers, now: c.now, sleep: c.sleep });
-  assert.deepEqual(r, { state: 'still-queued', position: 4 });
+  assert.deepEqual(r, { state: 'still-queued', position: 4, checked: true });
   assert.deepEqual(gh.calls, [], 'budget expiry never dequeues');
   assert.equal(readQueueRecord(root, 7).terminal, null);
   assert.ok(c.t - Date.parse('2026-11-09T09:00:00Z') <= 360_000, 'never sleeps past the budget');
