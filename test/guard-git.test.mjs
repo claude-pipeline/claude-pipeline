@@ -2511,3 +2511,110 @@ test('#990: a guarded push behind `script --` is refused, in each spelling that 
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }
 });
+
+// ---- #746 D/E: a loop name the line also assigns plainly; a name used after `source` of a plain env file ---------------------------------------------------------------------------
+// Failure caught (D): `for v in a b c; do sh ./$v.sh; …; done; v=z; for v in d e; do echo $v; done` was refused ("$v is assigned more than once") and forced an owner-run line, although only ONE loop does work and the other
+// stretches of the line under that name run inert commands. The neighbours that keep a second use of the name, a value carried into another name, a write, a cd, an export or a loop word that is not literal stay refused.
+const HINT_D = /If it is a loop name, give the plain assignment \(or the other loop\) a name of its own\./;
+const D_FILES = { '/work/a.sh': 'echo a\n', '/work/b.sh': 'echo b\n', '/work/c.sh': 'echo c\n', '/work/d.sh': 'echo d\n', '/work/e.sh': 'echo e\n', '/work/z.sh': 'echo z\n', '/work/bad.sh': `${PUSH_G} --force\n` };
+const D_LINE = 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done';
+// (the read set is every script the guard opened, deduplicated: a pass cannot come from reading nothing)
+function judged746(command, files = D_FILES, o = {}) {
+  const abs = Object.fromEntries(Object.entries(files).map(([k, v]) => [resolve(k), v]));
+  const reads = new Set();
+  const v = evaluate(command, { cwd: '/work', ...o, readText: (p) => { const r = resolve(p); if (typeof abs[r] !== 'string') return null; reads.add(r); return abs[r]; }, pathExists: (p) => resolve(p) in abs });
+  return { v, reads: [...reads].sort() };
+}
+const readsOf = (...names) => names.map((n) => resolve(`/work/${n}`)).sort();
+
+test('#746 D: a loop name also assigned plainly is allowed when one loop does the work and the rest is inert (the issue line, as a line and as a script; the two-statement forms)', () => {
+  const files = { ...D_FILES, '/work/line.sh': `${D_LINE}\n` };
+  const rows = [
+    [D_LINE, readsOf('a.sh', 'b.sh', 'c.sh')],
+    ['sh /work/line.sh', readsOf('line.sh', 'a.sh', 'b.sh', 'c.sh')],
+    ['bash /work/line.sh', readsOf('line.sh', 'a.sh', 'b.sh', 'c.sh')],
+    ['for v in a b; do sh ./$v.sh; done; v=z', readsOf('a.sh', 'b.sh')],
+    ['v=z; echo $v; for v in a b; do sh ./$v.sh; done', readsOf('a.sh', 'b.sh')],
+    ['for v in a b; do $v --version; done; v=z', []], // (the words are judged as command names: no script is opened)
+  ];
+  for (const [line, reads] of rows) {
+    const r = judged746(line, files);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+    assert.deepEqual(r.reads, reads, line);
+  }
+});
+
+test('#746 D: the working loop is still judged word by word (a script with a blocked command, a guarded command named by the loop word)', () => {
+  const bad = judged746('for v in a bad; do sh ./$v.sh; done; v=z; echo $v');
+  assert.equal(bad.v.decision, 'deny');
+  assert.match(bad.v.reason, /the script \.\/bad\.sh would run a blocked command/);
+  assert.deepEqual(bad.reads, readsOf('a.sh', 'bad.sh'));
+  const head = judged746('for v in git b; do $v push origin main; done; v=z');
+  assert.equal(head.v.decision, 'deny');
+  assert.match(head.v.reason, /^the command that runs is only known at run time/);
+});
+
+test('#746 D: a value of the loop name carried into another name, a second use, a write, a cd or a loop name used anywhere else keeps the refusal (and the hint where it applies)', () => {
+  const rows = [
+    // value carried over
+    ['for v in a b; do X=$v; done; v=c; sh ./$X$v.sh', null, 'X'],
+    ['for v in a b; do export X=$v; done; v=c; sh ./$X.sh', null, 'X'],
+    ['for v in a b; do sh ./$v.sh; done; v=z; Y=$v; sh ./$Y.sh', null],
+    // two working epochs
+    ['for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; v=z; npm test', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh; for v in c d; do sh ./$v.sh; done', HINT_D],
+    // a write, a cd, a pipe or a substitution outside the working loop
+    ['for v in a b; do sh ./$v.sh; done; v=z; echo x > $v.sh', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; v=z; printf %s $v > out', HINT_D],
+    ['v=z; cd /work/$v; for v in a b; do sh ./$v.sh; done', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; v=z; echo $v | sh', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; v=z; echo $(id)', HINT_D],
+    // a site that may not run, or sits in a scope of its own
+    ['for v in a b; do sh ./$v.sh; done; true && v=z', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done; (v=z)', HINT_D],
+    ['for v in a b; do sh ./$v.sh; v=z; done', HINT_D],
+    ['for v in a b; do for v in c d; do sh ./$v.sh; done; done; v=z', HINT_D],
+    // exported or bound by another command
+    ['export v; for v in a b; do sh ./$v.sh; done; v=z', null],
+    ['set -a; for v in a b; do sh ./$v.sh; done; v=z', null],
+    ['for v in a b; do sh ./$v.sh; done; v=z; read v', null],
+    ['for v in a b; do sh ./$v.sh; done; v=$HOME', null],
+    ["for v in a b; do sh ./$v.sh; done; v='z'", null],
+    // a loop word that is not literal
+    ['for v in a $(ls); do sh ./$v.sh; done; v=z', null],
+    ['for v in *.sh; do sh ./$v; done; v=z', null],
+    // the inert epoch must stay inert (#746 Rev 2: no expansion that assigns, printf, a redirect on the loop's closer or a site)
+    ['for v in a b; do sh ./$v.sh; done; v=z; echo ${X=$v}', null],
+    ['for v in a b; do sh ./$v.sh; done; v=z; echo ${v:=q}', null],
+    ['for v in a b; do sh ./$v.sh; done; v=z; printf %s $v', HINT_D],
+    ['for v in a b; do sh ./$v.sh; done > out; v=z', null],
+    ['v=z 2>f; for v in a b; do sh ./$v.sh; done', null],
+    ['sh ./x.sh; for v in a b; do sh ./$v.sh; done; v=z', null],
+    ['for v in a b; do :; done; sh ./$v.sh; v=z', null],
+    // (R4-5: only `do` / `then` / `else` come off the front of an inert echo: an `if` is a command of its own)
+    ['for v in a b; do sh ./$v.sh; done; v=z; if true; then echo $v; fi', HINT_D],
+  ];
+  for (const [line, hint, name = 'v'] of rows) {
+    const r = judged746(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, new RegExp(`^\\$${name} is assigned more than once \\(or where it may not run\\) on this line`), `${line} -> ${r.v.reason}`);
+    if (hint) assert.match(r.v.reason, hint, line);
+    if (name !== 'v') assert.doesNotMatch(r.v.reason, HINT_D, line); // (the hint is for the loop name: the carried name X is no loop name)
+  }
+  // a loop word that names git is a command known only at run time: refused by its own rule, whatever D says
+  assert.match(judged746('for v in git b; do $v push origin main; done; v=z').v.reason, /^the command that runs is only known at run time/);
+  // (the pipe stage loop is not the working loop either)
+  assert.match(judged746('for v in a b; do sh ./$v.sh; done | cat; v=z').v.reason, /^\$v is assigned more than once/);
+  // the hint is for a loop name only: a plain name assigned twice carries none
+  const plain = judged746('B=main; false && B=agent/x; git push origin $B');
+  assert.equal(plain.v.decision, 'deny');
+  assert.match(plain.v.reason, /\$B is assigned more than once/);
+  assert.doesNotMatch(plain.v.reason, HINT_D);
+});
+
+test('#746 D: a line whose loop does no work in its name and later picks by it is refused, while the same line with no pick after the loop stays allowed', () => {
+  // (R3-4: the allow twin proves the refusal above comes from the pick that follows `done`, not from the shape)
+  assert.equal(judged746('for v in a b; do :; done; sh ./x.sh; v=z').v.decision, 'allow');
+  assert.equal(judged746('for v in a b; do :; done; sh ./$v.sh; v=z').v.decision, 'deny');
+});
