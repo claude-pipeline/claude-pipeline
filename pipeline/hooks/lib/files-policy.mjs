@@ -28,7 +28,7 @@ import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStri
 import { wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
-import { SETS_BY_NAME } from './git-policy.mjs';
+import { SETS_BY_NAME, loopEpochName } from './git-policy.mjs';
 
 const posix = path.posix;
 const MAX_SCRIPT_BYTES = 1_000_000;
@@ -3743,6 +3743,7 @@ function collectVars(cmds, ctx) {
     if (!loop) {
       raws.set(k, (raws.get(k) ?? new Set()).add(String(v)));
       if (aPins?.has(k)) v = aPins.get(k);
+      if (workingNames.has(k)) return;
     }
     const was = given.get(k);
     if (was && was.v !== String(v) && (loop || was.loop)) unknown.add(k);
@@ -3752,6 +3753,9 @@ function collectVars(cmds, ctx) {
     kept[k] = applyTransform(expandHomeRefs(substVars(toPosix(String(v).replace(/\\/g, bs)).replace(USER_RE, ctx.user), kept, ctx.budget), ctx.homePosix).split(bs).join('\\'), t);
   };
   const pins = ctx.loopPins; // (see loopReadings: the word each loop variable holds in this reading, or null: every one is only known at run time)
+  // #746 D: a loop name with one working loop (loopEpochName): its plain assignments are in inert stretches, so only the loop's pin is its value
+  const workingNames = new Set();
+  if (typeof ctx.ghLine === 'string') for (const c of cmds) if (c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '') && !workingNames.has(c.argv[1]) && loopEpochName(cmds, c.argv[1], ctx.ghLine, { tainted: false })) workingNames.add(c.argv[1]);
   for (const c of cmds) {
     // (#269 R10-F4) A `select NAME` reads its value at run time, and so does a two-word `for NAME` (the parser ends the header there: zsh's `for f (echo FILE) cp x $f` takes its words from the
     // list that follows, not from "$@"): the name is only known at run time wherever it is used (ctx.unknownVars: a writer that uses it is refused)
@@ -5278,9 +5282,12 @@ const LOOP_NOT_RUN = Symbol('loop not run');
 function loopReadings(command, opts) {
   const cmds = simpleCommands(command, { env: opts.env ?? process.env });
   const loops = new Map();
+  const workingOf = new Map(); // (#746 D: a loop name the line also assigns plainly, one working loop and inert stretches elsewhere: only that loop's words are read, see loopEpochName)
   for (const c of cmds) {
     // (only the plain one-name forms are pinned here; a loop with several names is unknown in the header pass: #269 R11-F2)
     if (c.argv[0] !== 'for' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
+    if (!workingOf.has(c.argv[1])) workingOf.set(c.argv[1], loopEpochName(cmds, c.argv[1], command, { tainted: false }));
+    if (workingOf.get(c.argv[1]) && cmds[workingOf.get(c.argv[1]).site] !== c) continue;
     const words = c.argv[2] === 'in' ? c.argv.slice(3) : ['$@'];
     loops.set(c.argv[1], [...new Set([...(loops.get(c.argv[1]) ?? []), ...(words.length ? words : ['']), LOOP_NOT_RUN])]);
   }
