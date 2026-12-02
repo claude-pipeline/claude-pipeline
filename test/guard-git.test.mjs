@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateGitCommand, VAR_BUILTINS, DIR_CHANGERS } from '../pipeline/hooks/lib/git-policy.mjs';
-import { WRAPPER_NAMES, SHELLS, INTERPRETER } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { WRAPPER_NAMES, SHELLS, INTERPRETER, shebangShell } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { binInterpreter, binIsProgram } from '../pipeline/hooks/lib/package-scripts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOOK = resolve(HERE, '../pipeline/hooks/guard-git.mjs');
@@ -43,6 +44,7 @@ function evaluate(command, o = {}) {
     },
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
+    ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -1580,6 +1582,127 @@ test('a script file is read and judged by what it runs', () => {
   assert.equal(v.decision, 'deny');
 });
 
+// #1074: real env treats EVERY word holding "=" before the program as a setting, whatever its name. The guard read `a.b=1` as the program, so the command behind it
+// (a bare push on main, a script that pushes) was never judged. Each deny row has NO literal guarded text, so only the unwrapping can catch it.
+test('env with an odd assignment word (a.b=1, X%%=1) still judges the command behind it (#1074)', () => {
+  const files = { 'push.sh': 'git push origin main\n', 'ok.sh': 'git status\n' };
+  for (const w of ['a.b=1', "'X%%=1'", 'a-b=', '1x=y', 'A.B=1 C.D=2']) {
+    assert.equal(evaluate(`env ${w} git push`, { branch: 'main' }).decision, 'deny', `env ${w} git push (on main)`);
+    assert.equal(evaluate(`env -i ${w} git push`, { branch: 'main' }).decision, 'deny', `env -i ${w} git push (on main)`);
+    assert.equal(evaluate(`env ${w} bash push.sh`, withFiles(files)).decision, 'deny', `env ${w} bash push.sh`);
+    assert.equal(evaluate(`env ${w} git status`, { branch: 'main' }).decision, 'allow', `env ${w} git status`);
+    assert.equal(evaluate(`env ${w} bash ok.sh`, withFiles(files)).decision, 'allow', `env ${w} bash ok.sh`);
+  }
+  assert.equal(evaluate('env =1 git push', { branch: 'main' }).decision, 'deny', 'an empty name is still consumed, the rest judged');
+  assert.equal(evaluate('env AB=1 git push', { branch: 'main' }).decision, 'deny', 'control: an ordinary name');
+  assert.equal(evaluate('env a.b=1 git push', { branch: 'agent/x' }).decision, 'allow', 'control: a push from a feature branch');
+  assert.equal(evaluate('env -- a.b=1 git push', { branch: 'main' }).decision, 'deny', 'after --');
+});
+
+// #1074 review R1-B1 / R1-F1: a word the SHELL rewrites before env sees it is not a setting by its written text. zsh EQUALS makes `=git` the path of git; `${X:=git}`, `$A=1`, a backtick or `$(...)` word
+// expand at run time (a `$A` may split into a program). The base stopped at each of these words (the head was run-time or `=git`, judged as git); the odd-name rule must not swallow them.
+test('env does not take a zsh `=cmd` or an expansion word holding "=" as a setting (#1074 R1)', () => {
+  for (const c of ['env =git push', 'env ${X:=git} push', 'env ${X=git} push', 'env $A=1 git push origin agent/x', 'env `x`=1 git push origin agent/x', 'env $(x)=1 git push origin agent/x']) {
+    assert.equal(evaluate(c, { branch: 'main' }).decision, 'deny', `${c} (on main)`);
+  }
+  for (const c of ['env $A=1 git push origin agent/x', 'env `x`=1 git push origin agent/x']) {
+    assert.equal(evaluate(c, { branch: 'agent/x' }).decision, 'deny', `${c} (run-time program, on a feature branch)`);
+  }
+  assert.equal(evaluate('env a.b=1 git status', { branch: 'main' }).decision, 'allow', 'control: an odd name is still consumed');
+  assert.equal(evaluate('env AB=1 git push', { branch: 'agent/x' }).decision, 'allow', 'control: an ordinary name from a feature branch');
+  assert.equal(evaluate('env =1 git push', { branch: 'main' }).decision, 'deny', 'control: =1 is not a command name');
+});
+
+// #1074 review R1-B2: `#!/usr/bin/env -S build.label="use node here" sh` runs sh (the quoted value is one word of env -S); splitting on blanks skipped `build.label="use` and landed on `node`, so the
+// shell body of the bin was taken for a program and never read. A skipped setting word holding a quote or backslash: the word boundaries are unknown, so the file is opened.
+test('a shebang env -S with a quoted setting value opens the bin instead of reading the interpreter from inside the value (#1074 R1)', () => {
+  const shebang = '#!/usr/bin/env -S build.label="use node here" sh\n';
+  assert.equal(binIsProgram(shebang), false);
+  assert.equal(binIsProgram("#!/usr/bin/env -S a.b=\\ node sh\n"), false);
+  assert.equal(binIsProgram('#!/usr/bin/env a.b=1 node\n'), true, 'control: a plain odd setting is still skipped');
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  assert.equal(binInterpreter(shebang, site), null);
+  const files = { 'node_modules/.bin/tool': `${shebang}git push origin main\n` };
+  assert.equal(evaluate('./node_modules/.bin/tool', withFiles(files)).decision, 'deny', 'the shell body is read');
+  // R2-B2: a quote balanced inside its own word is a plain setting; the program behind it is still read
+  assert.equal(binIsProgram('#!/usr/bin/env -S MODE="prod" node\n'), true, 'control: a balanced quoted setting before node');
+  assert.equal(binIsProgram('#!/usr/bin/env -S NODE_OPTIONS="--no-warnings" node\n'), true, 'control: NODE_OPTIONS with a quoted value');
+  assert.equal(binIsProgram('#!/usr/bin/env -S A="x y" B=\'z\' node\n'), true, 'a quoted value that spans words is skipped whole, then node');
+  // R2-B1: the interpreter after a quoted setting is still placed, so the project's own file is opened
+  assert.equal(binInterpreter('#!/usr/bin/env -S MODE="prod" ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x y" ./runner\n', site), '/w/./runner');
+  const withRunner = { 'package.json': '{}', 'node_modules/.bin/tool': '#!/usr/bin/env -S MODE="prod" ./runner\n', 'runner': 'git push origin main\n' };
+  assert.equal(evaluate('npx tool', withFiles(withRunner)).decision, 'deny', "the project's ./runner is opened");
+  assert.equal(evaluate('npx tool', withFiles({ ...withRunner, runner: 'echo ok\n' })).decision, 'allow', 'control: a harmless ./runner');
+  // R3-F1: without -S env reads no quotes or backslashes: each `=` word is one plain setting (the kernel splits on blanks)
+  assert.equal(binInterpreter('#!/usr/bin/env SDK=C:\\sdk ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter("#!/usr/bin/env MSG=it's ./runner\n", site), '/w/./runner');
+  assert.equal(binIsProgram('#!/usr/bin/env A="x y" node\n'), false, 'env runs `y"`, so the bin is opened');
+  assert.equal(binInterpreter('#!/usr/bin/env A=" ./evil" node\n', site), '/w/./evil"');
+  // R3-B1: under -S a backslash inside single quotes is literal, in double quotes only before a quote / backslash / blank changes a boundary
+  assert.equal(binInterpreter("#!/usr/bin/env -S SDK_PATH='C:\\sdk' ./runner\n", site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\sdk" ./runner\n', site), '/w/./runner');
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\\\sdk" ./runner\n', site), '/w/./runner', 'two backslashes in double quotes are one escaped backslash');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\"y" ./runner\n', site), '/w/./runner', 'an escaped quote inside double quotes does not close it');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A='x\\\\y' ./runner\n", site), '/w/./runner', 'an escaped backslash inside single quotes');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), null, 'R5: backslash-blank is no env -S escape: unknown boundaries, so the base reading (`A="x\\` skipped, then `y"`)');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=\\ ./runner\n', site), '/w/./runner', 'R5: backslash-blank outside quotes: unknown boundaries, so the base reading (identifier setting skipped, ./runner)');
+  // R4-B1: GNU env's grouped short options ending in S (-vS, -iS, -i0vS) split like a bare -S
+  for (const o of ['-vS', '-iS', '-i0vS']) {
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} build.label="use node here" sh\n`), false, `${o}: the quoted value is one word, sh runs`);
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} build.label="use node here" sh\n`, site), null, `${o}: boundaries unknown`);
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} MODE="prod" ./runner\n`, site), '/w/./runner', `${o}: a balanced quoted setting is skipped`);
+  }
+  assert.equal(binIsProgram('#!/usr/bin/env -vS MODE="prod" node\n'), true, 'control: -vS with a balanced setting before node');
+  assert.equal(binIsProgram('#!/usr/bin/env -v build.label="use node here" sh\n'), true, 'control: -v alone reads no quotes (blank-split words: the setting is `build.label="use`, node runs)');
+  // R4-B2: outside quotes an escaped backslash / quote cannot move a word boundary; a backslash before a blank, `\_`, `\c` or a trailing one still can
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK=C:\\\\sdk ./runner\n', site), '/w/./runner', 'two backslashes outside quotes are one escaped backslash');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\"y ./runner\n', site), '/w/./runner', 'an escaped quote outside quotes does not open one');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A=x\\'y ./runner\n", site), '/w/./runner', 'an escaped single quote outside quotes does not open one');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_y ./runner\n', site), null, 'R5: \\_ ends the setting; env runs `y`, which is no project bin');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), '/w/./runner', 'R5: \\c: unknown boundaries, so the base reading');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'a trailing backslash: the base reading (nothing follows)');
+});
+
+// #1074 review R5-B1: a boundary that cannot be told apart (-1) must never leave the project interpreter unplaced where the base (an identifier-named setting skipped as one blank word) placed it. env -S's escapes
+// that give one literal character (\\ \" \' \# \$ \f \n \r \t \v) keep the word boundary known; \_ ends the setting word outside quotes and is a blank inside double quotes; the rest falls back to the base reading.
+test('a shebang env -S escape giving a literal character keeps the project interpreter placed; an unreadable one falls back to the base reading (#1074 R5)', () => {
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  for (const o of ['-S', '-vS']) {
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} PRICE=\\$5 ./runner\n`, site), '/w/./runner', `${o}: an escaped dollar`);
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} PRICE=\\$5 node\n`, site), false, `${o}: node is a project bin here, so it is opened`);
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} PRICE=\\$5 node\n`), true, `${o}: control: without a project node the escaped dollar is a plain setting`);
+  }
+  for (const e of ['\\#', '\\t', '\\n', '\\f', '\\r', '\\v']) {
+    assert.equal(binInterpreter(`#!/usr/bin/env -S A=x${e}y ./runner\n`, site), '/w/./runner', `outside quotes: ${e}`);
+    assert.equal(binInterpreter(`#!/usr/bin/env -S A="x${e}y" ./runner\n`, site), '/w/./runner', `inside double quotes: ${e}`);
+  }
+  // \_ outside quotes ends the setting word: env sets A=x and runs ./runner (with `node` as its argument), not node
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_./runner node\n', site), '/w/./runner', '\\_ in the middle of a word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_ ./runner\n', site), '/w/./runner', '\\_ at the end of a word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\_y" ./runner\n', site), '/w/./runner', 'inside double quotes \\_ is a blank of the same word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_B="y ./runner\n', site), '/w/./runner', 'a word left over after \\_ that holds a quote: unknown boundaries, so the base reading');
+  // unknown or unreadable: exactly the base reading of the whole line (an identifier setting skipped as one blank word)
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), '/w/./runner', '\\c');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\cy" ./runner\n', site), '/w/./runner', '\\c inside double quotes');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'a trailing backslash (the base reading finds no program)');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=${X} ./runner\n', site), '/w/./runner', 'an unescaped ${VAR}');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x ./runner\n', site), '/w/./runner', 'an unclosed double quote');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A='x ./runner\n", site), '/w/./runner', 'an unclosed single quote');
+  // the bin stays opened (fail-closed) whenever the boundaries are unknown, whatever the base reading says
+  for (const t of ['A=x\\cy node', 'A=${X} node', 'A="x node', 'A=\\ node']) assert.equal(binIsProgram(`#!/usr/bin/env -S ${t}\n`), false, t);
+  const files = { 'package.json': '{}', 'node_modules/.bin/tool': '#!/usr/bin/env -S PRICE=\\$5 ./runner\n', 'runner': 'git push origin main\n' };
+  assert.equal(evaluate('npx tool', withFiles(files)).decision, 'deny', "the project's ./runner is opened");
+  assert.equal(evaluate('npx tool', withFiles({ ...files, runner: 'echo ok\n' })).decision, 'allow', 'control: a harmless ./runner');
+});
+
+// #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
+test('a shebang through env with an odd assignment word names the same shell / project interpreter as one with an ordinary word (#1074)', () => {
+  assert.deepEqual(shebangShell('#!/usr/bin/env a.b=1 bash -x\n'), ['bash', '-x']);
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  assert.equal(binInterpreter('#!/usr/bin/env a.b=1 node\nx', site), '/w/node_modules/.bin/node');
+});
+
 test('a shell script that exists but cannot be read is denied; one that does not exist is not', () => {
   const unreadable = { readText: () => null, pathExists: () => true };
   assert.equal(evaluate('bash big.sh', unreadable).decision, 'deny');
@@ -1764,6 +1887,117 @@ test('#904: the by-name reading is kept in front of the refusal\'s reach: a guar
   const w = evaluate(`./node_modules/.bin/npx -c '${PUSH_G}'`, withFiles({ 'node_modules/.bin/npx': HARMLESS_TEXT }));
   assert.equal(w.decision, 'deny');
   assert.match(w.reason, /was given a string that contains a guarded command/);
+});
+
+// ---- #942: a bare command name run after the line sets PATH to a folder is looked up there ----------------------------------------------------------------------------
+// The failure: `PATH=bin:$PATH tool x` (also `export PATH=...; env x`, `PATH=/work/repo/bin; tool x`) was judged as a command named `tool`: a script planted as bin/tool (bin/env, bin/git) holding a guarded command was never read.
+// The rule: the first file of that name in the directories the line sets runs, and is judged like the same program run by its path (#904); a directory only known at run time is refused when the line mentions a guarded operation.
+const SH_PUSH = `#!/bin/sh\n${PUSH_G}\n`;
+test('#942: a script found in a folder the line puts on PATH is judged like the same program run by its path', () => {
+  const files = { 'bin/tool': SH_PUSH, 'bin/env': SH_PUSH, 'bin/git': SH_PUSH };
+  assert.equal(evaluate('bin/tool x', withFiles(files)).decision, 'deny', 'control: by its path');
+  for (const l of ['PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH env x', 'PATH=/work/repo/bin:$PATH git status', 'export PATH=/work/repo/bin:$PATH; env x', 'PATH=/work/repo/bin; tool x',
+    'export PATH=bin:$PATH && tool x', 'PATH=$PWD/bin:$PATH tool x', 'cd /work/repo && PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH nohup tool x', 'PATH=/work/repo/bin:$PATH env FOO=1 tool x', 'PATH=/work/repo/bin:/usr/bin tool x', 'PATH=:$PATH tool x',
+    'PATH=/other/bin:/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH sudo -u me tool x']) {
+    const v = evaluate(l, withFiles({ ...files, 'tool': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // the directory a wrapper's own -C names, and a file the line writes first
+  assert.equal(evaluate('PATH=bin:$PATH env -C sub tool x', withFiles({ 'sub/bin/tool': SH_PUSH })).decision, 'deny', 'env -C');
+  assert.equal(evaluate('cp push.sh bin/tool && PATH=bin:$PATH tool x', withFiles({ 'push.sh': SH_PUSH })).decision, 'deny', 'written first');
+  // the first file in PATH order runs: a harmless one in front hides the later one only where the guard can tell (it judges every line directory's first match)
+  assert.equal(evaluate('PATH=/work/repo/ok:/work/repo/bin:$PATH tool x', withFiles({ 'ok/tool': '#!/bin/sh\necho ok\n', 'bin/tool': SH_PUSH })).decision, 'allow', 'the first match runs');
+});
+
+// (R1-B11) an explicitly empty PATH is the current directory in bash: `PATH= helper` runs ./helper
+test('#942: an explicitly empty PATH looks the program up in the current directory', () => {
+  for (const l of ['PATH= helper x', 'export PATH=; helper x', 'PATH=; helper x', "PATH='' helper x", 'PATH=: helper x']) {
+    assert.equal(evaluate(l, withFiles({ helper: SH_PUSH })).decision, 'deny', l);
+    assert.equal(evaluate(l, withFiles({ helper: HARMLESS_TEXT })).decision, 'allow', `${l} (harmless)`);
+    assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
+  }
+});
+
+test('#942: a TEXT file under a name the guard reads by name is refused (#904 rule), a binary or a node_modules program is not; the name in the message is the one looked up', () => {
+  for (const n of ['env', 'git', 'bash', 'node', 'gh']) {
+    const l = `PATH=/work/repo/bin:$PATH ${n} x`;
+    const v = evaluate(l, withFiles({ [`bin/${n}`]: HARMLESS_TEXT }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`(?:[A-Za-z]:)?[\\\\/]work[\\\\/]repo[\\\\/]bin[\\\\/]${n}\` on a PATH this line sets`), l); // (Windows CI shows the file as D:\work\repo\bin\NAME)
+    assert.equal(evaluate(l, withFiles({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
+    assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
+  }
+  assert.equal(evaluate('PATH=/work/repo/bin:$PATH env x', withFiles({ 'bin/env': HARMLESS_TEXT }, { realpath: (p) => '/h/lib/node_modules/p/bin/env.js' })).decision, 'allow', 'a link into node_modules');
+});
+
+test('#942: a program of a folder the line sets that is only known at run time is refused when the line mentions a guarded operation, as for `source`', () => {
+  for (const l of [`PATH=$X/bin:$PATH tool x && ${PUSH_G.replace('ma' + 'in', 'agent/x')}`, `export PATH="$(pwd)/bin:$PATH"; ${PUSH_G.replace('ma' + 'in', 'agent/x')}`]) {
+    const v = evaluate(l, withFiles({}));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /a directory this line sets PATH to is only known at run time/, l);
+  }
+  for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls', 'PATH=$X/bin:$PATH git status']) assert.equal(evaluate(l, withFiles({})).decision, 'allow', l);
+});
+
+// (R1-F1) the run-time-directory refusal is for the line the agent typed: a project script that sets PATH from a run-time value before the branch push is everyday
+test('#942: a script or sourced file that sets PATH from a run-time value does not refuse the feature-branch push that follows it', () => {
+  const PUSH_OK = 'git push -u origin agent/x';
+  const ok = (line, files) => { const v = evaluate(line, withFiles(files)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  const testSh = '#!/bin/bash\nROOT=$(cd "$(dirname "$0")" && pwd); export PATH="$ROOT/node_modules/.bin:$PATH"; vitest run\n';
+  ok(`bash scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`./scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`source .venv/bin/activate && pytest && ${PUSH_OK}`, { '.venv/bin/activate': 'VIRTUAL_ENV=/work/repo/.venv\nPATH="$VIRTUAL_ENV/bin:$PATH"\nexport PATH\n' });
+  ok(`bash scripts/env.sh && ${PUSH_OK}`, { 'scripts/env.sh': 'export PATH="/opt/x/bin${PATH:+:$PATH}"\nvitest run\n' });
+  // kept: the line the agent typed itself, and a script's folder known to be a text program that pushes to the default branch
+  const v = evaluate(`PATH=$X/bin:$PATH tool x && ${PUSH_OK}`, withFiles({}));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /a directory this line sets PATH to is only known at run time/);
+  const w = evaluate('bash scripts/test.sh', withFiles({ 'scripts/test.sh': 'PATH=bin:$PATH tool x\n', 'scripts/bin/tool': SH_PUSH, 'bin/tool': SH_PUSH }));
+  assert.equal(w.decision, 'deny', 'a text tool in the script\'s known folder that pushes to the default branch');
+});
+
+test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
+  const ok = (line, files = {}, o = {}) => { const v = evaluate(line, withFiles(files, o)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
+  for (const files of [{ '/home/u/.local/bin/codex': BIN_FILE }, { '/opt/homebrew/bin/codex': BIN_FILE }, { '/home/u/.local/bin/codex': '#!/usr/bin/env node\nconsole.log(1)\n' }, {}]) {
+    ok('export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; codex exec x', files);
+    ok('export PATH=~/.local/bin:/opt/homebrew/bin:$PATH && codex exec x', files);
+  }
+  ok('PATH=node_modules/.bin:$PATH vitest run', { 'node_modules/.bin/vitest': '#!/usr/bin/env node\nimport "../vitest/vitest.mjs"\n' });
+  ok('PATH=node_modules/.bin:$PATH vitest run', {});
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '#!/bin/sh\necho ok\n' });
+  ok('PATH=bin:$PATH tool x', {});
+  ok('PATH=/work/repo/bin:$PATH ls', { 'bin/tool': SH_PUSH });
+  ok('PATH=/work/repo/bin:$PATH ls', {});
+  ok('PATH=bin:$PATH git status', {});
+  ok('PATH=bin:$PATH git status', { 'bin/tool': SH_PUSH }); // another name in the folder
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '/work/repo/bin' }); // a directory is no program
+  ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list && git status', { '/opt/homebrew/bin/gh': BIN_FILE });
+  ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_PUSH }); // echo is a shell builtin: the shell never looks it up
+  ok('export PATH=/opt/homebrew/bin:$PATH; cd /work/repo && git push -u origin agent/x'); // the everyday push of a branch stays allowed
+});
+
+// #963: the git guard follows the directory sudo -D / --chdir names too (before this fix it refused every such line: it could not tell the directory)
+test('#963: sudo -D DIR git ... is judged in DIR: a push to the default branch or a force push stays refused, a read is allowed', () => {
+  for (const l of ['sudo -D /work/repo git push origin main', 'sudo -D sub git push --force origin agent/x', 'sudo --chdir=/work/repo git push origin main', 'sudo --chdir sub git push -f', 'sudo -Dsub git push origin main', 'sudo -u me -D sub git push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ['sudo -D /work/repo/sub git status', 'sudo -D sub git log -1', 'sudo --chdir=/work/repo/sub git push -u origin agent/x']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+  // the branch of the directory it runs in decides a plain `git push`: sub is on main there
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'agent/x', '/work/repo/sub': 'main' } }).decision, 'deny', 'sub is on main');
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'main', '/work/repo/sub': 'agent/x' } }).decision, 'allow', 'sub is on a feature branch');
+});
+
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base (a literal DIR is the row above)
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a relative program is refused, not looked up in the literal word', () => {
+  for (const l of ['sudo -D release-* ./check', 'sudo -D release-? ./check', 'sudo -D release-[1] ./check', 'sudo -D "{a,b}" ./check', 'sudo -D ~/x ./check', 'sudo --chdir=release-* ./check', 'sudo --chdir release-* ./check', 'sudo -Drelease-* ./check']) {
+    const v = evaluate(l, withFiles({ 'release-1/check': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /cannot tell which directory/, l);
+  }
 });
 
 test('string-running wrappers are unwrapped or scanned', () => {
@@ -2522,5 +2756,116 @@ test('#1042: a guarded push after a runner directory option that npm reads as a 
   for (const l of ['pnpm exec --store-dir /tmp/x tsc','npx --store-dir /tmp/x tsc', 'npx --cache-dir /tmp/c git status', 'pnpm dlx --store-dir /tmp/s create-vite app', 'npm exec --cache-dir /tmp/c -- vitest run']) {
     const v = evaluate(l);
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});
+
+// #1059: the child's own `-c` (git's `-c k=v`) stands after the runner's command word; it is the child's option, never the runner's --call, so the push behind it was never judged. A -c / --call is the runner's only where a reading
+// of the runner's own options reaches it before the command word; where the readings differ (--logs-dir / --cache-dir / --store-dir) both are judged.
+test('#1059: a child git -c after a package runner\'s command word is git\'s option, the push behind it is judged; the runner\'s own -c / --call stays shell text', () => {
+  const runners = ['npx', 'npm exec', 'npm x', 'pnpm exec', 'pnpm dlx', 'pnpx', 'yarn exec', 'bunx'];
+  for (const r of runners) {
+    for (const l of [`${r} git -c k=v push origin main`, `${r} git -c core.x=1 push --force origin agent/x`, `${r} -y git -c k=v push origin main`]) {
+      assert.equal(evaluate(l).decision, 'deny', l);
+    }
+  }
+  for (const l of ['npm exec -- git -c k=v push origin main', 'npx -- git -c k=v push origin main', 'npx -p git git -c k=v push origin main', 'npx --store-dir git -c k=v push origin main', 'npx --logs-dir /tmp/l git -c k=v push origin main', 'pnpm dlx --cache-dir git -c k=v push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  // the runner's own -c / --call: still shell text (before the command word), also next to an option that either reading may take as its value
+  for (const l of ["npx -c 'git push origin main'", "npm exec -c 'git push origin main'", "npx --call 'git push origin main'", "npx --call='git push origin main'", "pnpm exec -c 'git push origin main'", "npx -p pkg -c 'git push origin main'",
+    "npx tool -c 'git push origin main'", "pnpm exec tool --call='git push origin main'", "npx --logs-dir -c 'git push origin main'", "npx --store-dir -c 'git push origin main'", "npx --store-dir /tmp/s -c 'git push origin main'", "pnpm exec --shell-mode git push origin main"]) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ["npx -c 'echo hi'", 'npx git -c k=v status', "npm exec -c 'node -v'", 'npx -y git -c user.email=a@b.c commit -m x', 'pnpm exec git -c k=v log -1', 'yarn exec git -c k=v status', 'bunx git -c k=v status', 'npm exec -- git -c k=v status',
+    "npx --store-dir /tmp/s -c 'echo hi'", 'npx --store-dir /tmp/s git -c k=v status', 'npx --logs-dir /tmp/l git -c k=v status']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});
+
+// #1073: bash and zsh read a CR as part of a word and a backslash before it as an escape (not a continuation); the parser reads it as a blank. The guard refuses the text instead of reading it differently.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const script = (text) => ({ pathExists: (p) => p === resolve('/other/step.sh'), readText: (p) => (p === resolve('/other/step.sh') ? text : null) });
+  const rows = [
+    [`echo hi${CR}# ; git push`, {}],
+    [`echo hi${CR}# ; bash /other/step.sh`, script('echo other\n')],
+    [`echo a\\${CR}\ngit push`, {}],
+    [`echo a \\${CR}\ngit push`, {}],
+    [`echo a\\${CR}\nbash /other/step.sh`, script('echo other\n')],
+    ['bash /other/step.sh', script(`echo one${CR}\necho two${CR}\n`)],
+    ['source /other/step.sh', script(`echo one${CR}\n`)],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text, a comment, a script with LF lines and a CR that is only written as $'\r' stay allowed
+  for (const [command, o] of [['echo hi # note', {}], ['bash /other/step.sh', script('echo other # note\n')], ["printf 'a\\r\\n'; echo $'\\r' # note", {}]]) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // R1-S1 (R2-S1: String.raw, so the typed line holds no real CR and only the DECODED -c / eval text does): a CR the typed line only SPELLS ($'\r') but a -c / eval text DECODES to is read as a blank by the parser: `# ; git push` after it hid the push, a backslash-CR-LF joined two lines
+  for (const command of [String.raw`bash -c $'echo hi\r# ; git push'`, String.raw`bash -c $'echo a\\\r\ngit push'`, String.raw`sh -c $'echo hi\r# ; git push'`, String.raw`su -c $'echo hi\r# ; git push' u`, String.raw`eval $'echo hi\r# ; git push'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
+    const v = evaluate(command);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1: the PowerShell tool's own text may hold CRLF line ends (they are line ends there); what it hands to a POSIX shell stays refused
+  assert.equal(evaluate(`Get-Date${CR}\nGet-Location${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  const viaBash = evaluate(`Get-Date${CR}\nbash -c $'echo hi\r# ; git push'`, { shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  const viaScript = evaluate(`Get-Date${CR}\nbash /other/step.sh`, { shell: 'powershell', ...script(`echo one${CR}\n`) });
+  assert.equal(viaScript.decision, 'deny');
+  assert.match(viaScript.reason, /carriage return/);
+  // R2-F1: a backtick line continuation is everyday PowerShell; the lexer hands the span after the backtick to a nested parse, which must not refuse it
+  assert.equal(evaluate(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload (decoded -EncodedCommand, or -Command text) is PowerShell's own: CRLF is a line end there; a denied push on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluate(enc(`Get-Date${CR}\nGet-Location${CR}\n`)).decision, 'allow');
+  const encPush = evaluate(enc(`Get-Date${CR}\ngit ${'push'} origin main${CR}\n`));
+  assert.equal(encPush.decision, 'deny');
+  assert.doesNotMatch(encPush.reason, /carriage return/);
+  assert.equal(evaluate(String.raw`pwsh -c $'Get-Date\r\nGet-Location'`).decision, 'allow');
+  // R2-B1 / R2-F2: PowerShell ends a line at CRLF, at a lone CR and at LF, a comment too, and a backslash before the end is a path separator: each is judged like its `;` twin
+  const ps = (command, branch) => { const v = evaluate(command, { shell: 'powershell', branch }); return [v.decision, v.calls.branchDirs.length]; };
+  const twin = ps('Get-ChildItem C:\\ ; git push');
+  assert.ok(twin[1] > 0, 'the twin looks the branch up');
+  for (const command of [`Get-ChildItem C:\\${CR}\ngit push`, 'Get-ChildItem C:\\\ngit push', `Get-ChildItem C:\\${CR}git push`]) assert.deepEqual(ps(command), twin, JSON.stringify(command));
+  const twin2 = ps('echo hi ; git push');
+  assert.ok(twin2[1] > 0, 'the twin looks the branch up');
+  for (const command of [`echo hi${CR}git push`, `echo hi${CR}\ngit push`, `# note${CR}git push`]) assert.deepEqual(ps(command), twin2, JSON.stringify(command));
+  assert.deepEqual(ps(`# note${CR}git ${'push'} origin main`), ps(`git ${'push'} origin main`));
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data PowerShell prints, not shell text: allowed; what the payload hands to a POSIX shell is still refused
+  assert.equal(evaluate(enc(`Write-Output 'first${CR}\nsecond'`)).decision, 'allow');
+  assert.equal(evaluate(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`).decision, 'allow');
+  assert.equal(evaluate(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`)).decision, 'allow');
+  const encBash = evaluate(enc(`bash -c "echo hi${CR}# ; git ${'push'} origin main"`));
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape in a multi-line double-quoted PowerShell string is not a command substitution; the CRLF inside is data (level 0 and in a payload)
+  assert.equal(evaluate(`git commit -m "Line one\`nstill${CR}\n${CR}\nLine two"`, { shell: 'powershell' }).decision, 'allow');
+  assert.equal(evaluate(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`)).decision, 'allow');
+  const psBash = evaluate(`Get-Date; bash -c "echo hi${CR}# ; git ${'push'} origin main"`, { shell: 'powershell' });
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick right before a line end, outside quotes, continues the line in PowerShell: judged as one line
+  for (const end of [`${CR}\n`, '\n', CR]) {
+    assert.equal(evaluate(`git commit \`${end} -m "x"`, { shell: 'powershell' }).decision, 'allow', JSON.stringify(end));
+    assert.deepEqual(ps(`git \`${end}${'push'} origin main`), ps(`git ${'push'} origin main`), JSON.stringify(end));
+  }
+  assert.equal(ps(`git \`${CR}\n${'push'} origin main`)[0], 'deny');
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell (CRLF is a line end): benign allowed, a push on its second line judged like the LF twin; a nested bash -c with a CR still denied
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(ps(`${iex} 'Get-Date${CR}\nGet-Location'`)[0], 'allow', iex);
+    const crPush = ps(`${iex} 'Get-Date${CR}\ngit ${'push'} origin main'`);
+    assert.deepEqual(crPush, ps(`${iex} 'Get-Date\ngit ${'push'} origin main'`), iex);
+    assert.equal(crPush[0], 'deny', iex);
+    const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
   }
 });

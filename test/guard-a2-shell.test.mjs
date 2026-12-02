@@ -110,6 +110,9 @@ test('S1: bash =tool runs the file tool resolves to on PATH: a PATH the line set
   denyBoth('PATH=bin2:$PATH bash =tool', SPEC, { env: { PATH: 'bin' } });
   allowBoth('PATH=bin2 bash =tool', SPEC, { env: { PATH: 'bin' } });
   allowBoth('export PATH=bin; PATH=bin2 bash =tool', SPEC);
+  // (R2-B1) zsh expands `=tool` before the child gets its empty PATH: the other sources still count
+  denyBoth('PATH= bash =tool', SPEC, { env: { PATH: 'bin' } });
+  allowBoth('PATH= bash =tool', SPEC, { env: { PATH: 'bin2' } });
   denyBoth('export PATH=bin; PATH=bin2:$PATH bash =tool', SPEC);
   allowBoth('echo =tool', SPEC, { env: { PATH: 'bin' } });
 });

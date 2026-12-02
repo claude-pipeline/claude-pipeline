@@ -73,6 +73,195 @@ test('codex-review: PR work after the conflict merge is not a resolution-only ro
   assert.match(w.captured()[1].stdin, /trial-merged with the base branch as it is now/);
 });
 
+// Failure caught (#716): a main merge whose conflict was resolved with typed text (the free proof refuses, not-selection) and NO own commit used up a round of the PR's budget just
+// to catch up with main, so a PR at its cap could not take an "Update branch" at all.
+// Round 1's items settled as deferred (no judge or arbiter run): a state that has nothing pending, needing a human or accepted, the one a waiver may rest on.
+const deferRound1 = (w) => editState(w, (s) => { for (const i of s.rounds[0].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+const typedMerge = (w, extra = '', also = {}, note = '') => {
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', `compute(x.y) + typedByHand${note}`) + extra;
+  return mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': typed, ...also } });
+};
+test('codex-review: a conflict round with no own commit since the last reviewed head (typed resolution) is a reviewed catch-up round that does not count', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const merged = typedMerge(w);
+  const plan = w.cli(['codex-review', '--pr', '7', '--round', '2', '--base', w.head, '--head', merged, '--plan']);
+  assertExit(plan, 0, plan.stderr + plan.stdout);
+  assert.deepEqual([plan.json.plan.reviewKind, plan.json.plan.catchUp], ['conflict', true], 'the plan says the round will not count (R1-S1)');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: merged });
+  assertExit(r, 0, r.stderr + r.stdout);
+  const round = w.state().rounds[1];
+  assert.deepEqual([round.reviewBaseKind, round.resolutionIneligible, round.catchUp, round.resolutionOnly], ['conflict', 'not-selection', true, undefined]);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1, 'a catch-up round is uncounted');
+  assert.equal(round.admission, undefined);
+  assert.equal(r.json.catchUp, true, 'the result says the round did not count (R1-S1)');
+  assert.match(patchOf(w, 2), /typedByHand/, 'still fully reviewed: the typed text is in the patch');
+});
+
+test('codex-review: a catch-up round is admitted at the cap (max_rounds 1) instead of refused with round-cap', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, true);
+});
+
+// Failure caught: the typed text of the merge is a bigger edit than a catch-up, and would go unbudgeted.
+test('codex-review: a conflict round whose patch adds more than 20 lines stays counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, Array.from({ length: 25 }, (_, i) => `export const typed${i} = ${i};\n`).join('')) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R1-B1): a merge commit that resolves the conflict AND deletes (or guts) a conflict-free file adds no lines, so it took the waiver although the deletion is PR work.
+test('codex-review: a merge that also deletes a conflict-free file is PR work: the conflict round stays counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, '', { 'src/big.js': null }) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R2-B1): the removals of a conflicted file were all free, so a merge that resolved the conflict with one typed line and also deleted an agreed-on part of the same file measured 1 line and took the waiver.
+test('codex-review: a merge that deletes unconflicted lines of the conflicted file is PR work: the conflict round stays counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const kept = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').split('\n').slice(6, 13).join('\n').replace('compute(x.y)', 'compute(x.y) + typedByHand') + '\n'; // lines 1-6 and 14-30 (23 lines outside the conflict block at line 12) are gone
+  const r = w.codex(2, findingsOf(), { from: w.head, to: mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': kept } }) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'conflict');
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R3-B2): conflictSpans paired any two marker-shaped lines, so a fixture of the file that quotes a literal opening and closing marker made every line between them "inside a conflict block": deleting 25 agreed-on lines was free and the merge took the waiver.
+const FIXTURE_FILLER = Array.from({ length: 25 }, (_, i) => `export const fx${i} = ${i};`);
+const withMarkerFixture = (text, filler = FIXTURE_FILLER) => { const l = text.split('\n'); l.splice(2, 0, '<<<<<<< fixture', ...filler, '>>>>>>> fixture'); return l.join('\n'); };
+test('codex-review: literal marker lines in shared content do not make the lines between them free: deleting them keeps the conflict round counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t, { baseFiles: { 'src/a.js': withMarkerFixture(aFile(false)) }, featFiles: { 'src/a.js': withMarkerFixture(aFile(true)) } });
+  assertExit(w.codex(1, findingsOf()), 0);
+  const typed = withMarkerFixture(aFile(true), []).replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  const r = w.codex(2, findingsOf(), { from: w.head, to: mergeMainInto(w, { 'src/a.js': withMarkerFixture(aFile(false)).replace('v12 = 12', 'v12 = 1200') }, { resolve: { 'src/a.js': typed } }) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'conflict');
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R3-B3): the -U0 diff was read with an m-flag ^, which also matches after U+2028, so a typed line quoting a header-shaped text made a forged hunk of 5000 lines (and a longer count would stall admission): the round counted although the merge adds one line.
+test('codex-review: a typed line that quotes a hunk header after U+2028 does not forge a hunk: the catch-up round stays free', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, '', {}, ' //  @@ -1,5000 +1 @@') });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, true);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 1);
+});
+
+// Failure caught (#716 R3-B1): the published-vs-local decision check ignored who ruled, so an ACCEPT this copy held from the cache (not new, nothing waits for a round) equalled the published judge ACCEPT (new: it needs a round to review its fix) and the round took the waiver.
+test('codex-review: a cached ACCEPT here that the PR holds as a judge ACCEPT keeps the catch-up round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  editState(w, (s) => { for (const i of s.rounds[0].items) i.implemented = true; });
+  const published = structuredClone(w.state());
+  editState(w, (s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').final.by = 'cache'; });
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R1-B4): reviewPatch leaves a large binary out of the patch, so a 5 MiB image changed in the merge commit was invisible to the binary test and rode along free.
+test('codex-review: a merge that also changes a large binary stays counted (no catch-up)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w, '', { 'assets/pic.png': '\0'.repeat(5 * 1024 * 1024 + 1) }) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R1-B3): newAccepted stops at the last counted round, so an ACCEPT from round 1 that round 2 never implemented was invisible and a typed merge in round 3 rode along free.
+test('codex-review: an accepted item of an EARLIER round that was never implemented keeps the conflict round counted', (t) => {
+  const w = worldIgnoringReview(t, { yml: `${pipelineYml()}review:\n  max_rounds: 5\n` });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  const head2 = w.repo.commit('a different change');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: head2 }), 0);
+  const r = w.codex(3, findingsOf(), { from: head2, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[2].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 3);
+});
+
+// Failure caught (#716 R2-F1): an item no one had ruled yet was invisible to the waiver (only accepts were read), so ruling it ACCEPT after the free round left a recorded catch-up round beside an accepted item, its typed fix reviewed for free.
+test('codex-review: an item of an earlier round that is not ruled yet keeps the conflict round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught (#716 R1-B2): a ruling recorded while the reviewer ran turned an item into an ACCEPT waiting for its fix, yet the saved waiver still recorded the round as uncounted.
+test('codex-review: an item accepted while the catch-up reviewer runs is refused under the lock (catch-up-changed), nothing recorded', (t) => {
+  const w = worldIgnoringReview(t, { yml: MAX1 });
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w); // ruled before the round (an unruled item keeps the round counted at admission, R2-F1), so only the lock re-check can catch the re-ruling below
+  const during = `node "${join(here, 'helpers', 'reaccept-during.mjs')}" "${join(w.repo.dir, '.review', 'state.json')}"`;
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w), env: { FAKE_CODEX_DURING: during } });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'catch-up-changed');
+  assert.equal(w.state().rounds.length, 1, 'no round recorded');
+  assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the ruling made meanwhile is kept');
+});
+
+// Failure caught (#716 R1-B6): the waiver skipped the published-history check, so a checkout missing a published round ran a full review and saved a round 2 the PR's history refuses.
+test('codex-review: a catch-up round still needs the local history to match the published one (stale-history)', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf()), 0);
+  const s1 = w.state();
+  w.setGh([...GH, commentsEntry([triageNote({ ...s1, rounds: [...s1.rounds, { ...s1.rounds[0], n: 2 }] })])]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'stale-history');
+  assert.equal(w.captured().length, 1, 'Codex was not started for round 2');
+  assert.equal(w.state().rounds.length, 1);
+});
+
+// Failure caught (#716 R2-B2): the history check compares rounds and grants, not decisions, so a checkout that still held a finding as FOLLOW-UP while the PR's triage comment held it as an ACCEPT waiting for its fix recorded a free catch-up round.
+test('codex-review: a catch-up round needs the local decisions to be the published ones: a published ACCEPT this copy lacks keeps the round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  deferRound1(w);
+  const published = structuredClone(w.state());
+  published.rounds[0].items[0].final = { ...published.rounds[0].items[0].final, decision: 'ACCEPT' };
+  w.setGh([...GH, commentsEntry([triageNote(published)])]);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
+// Failure caught: a typed fix for an accepted item could ride along inside the merge and be reviewed for free.
+test('codex-review: an accepted item still waiting for its fix keeps the conflict round counted', (t) => {
+  const w = worldIgnoringReview(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  const r = w.codex(2, findingsOf(), { from: w.head, to: typedMerge(w) });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.state().rounds[1].catchUp, undefined);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2);
+});
+
 // Failure caught: the controller (and the owner's ask) cannot see BEFORE a round why it would be a counted whole-PR round, so a merge of main plus one own commit looks free.
 test('codex-review --plan: shows reviewKind, and resolutionIneligible for a whole-PR fallback; a provable resolution shows reviewKind resolution + resolutionOnly', (t) => {
   const w = worldIgnoringReview(t);
@@ -248,7 +437,9 @@ test('codex-review: a resolution that types new text into a block stays a counte
   assertExit(w.codex(1, findingsOf()), 0);
   const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
   mergeMainInto(w, { 'src/a.js': MAIN_EDITS_V12() }, { resolve: { 'src/a.js': typed } });
-  const capped = w.codex(2, findingsOf(), { from: w.head, to: w.repo.git(['rev-parse', 'HEAD']).trim() });
+  // #716: typed text alone (no own commit since the merge) is an uncounted catch-up round; with the PR's own commit after it the round is PR work again
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  const capped = w.codex(2, findingsOf(), { from: w.head, to: w.repo.commit('own change after the merge') });
   assertExit(capped, 2, capped.stdout);
   assert.equal(capped.json.error, 'round-cap', 'typed text is PR work: counted, so capped');
 });
@@ -800,6 +991,31 @@ test('review-complete and the final gate refuse a PR whose Fable round was prove
   assertExit(refreshOf(w), 2, 'nothing is stale any more');
 });
 
+// Failure caught: review-complete tells the operator to run `state fable-refresh` for an Opus proof below MIN_OPUS, but the command admits only stale Fable proofs and exits nothing-stale, so the PR is stranded (R2-B2).
+test('R2-B2: state fable-refresh admits a PR whose only stale proof is an Opus round, and its whole-PR Fable pass clears review-complete', (t) => {
+  const w = oldProofWorld(t, { models: { 'claude-fable-5-2': 1 } });
+  editState(w, (s) => {
+    const r1 = s.rounds[0];
+    s.rounds.push({
+      ...structuredClone(r1), n: 2, fromHead: r1.toHead, reviewBase: r1.toHead, reviewBaseKind: 'previous', items: [],
+      arbiter: { ...r1.arbiter, scope: 'round', reviewer: 'opus', range: { from: r1.toHead, to: r1.toHead } }, modelProof: { models: { 'claude-opus-5-0': 1 } },
+    });
+  });
+  const refused = w.cli(['review-complete', '--pr', '7']);
+  assertExit(refused, 1, refused.stdout + refused.stderr);
+  assert.match(refused.json.reason, /round 2: .*claude-opus-5-0.*run `pipeline state fable-refresh --pr 7`/);
+  const r = refreshOf(w);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.deepEqual([r.json.round, r.json.scope, r.json.staleRounds], [3, 'whole-pr', [{ round: 2, models: ['claude-opus-5-0'] }]]);
+  const { needed, applied } = proveRound(w, 3);
+  assertExit(applied, 0, applied.stdout);
+  assert.equal(needed.json.scope, 'whole-pr');
+  assert.equal(needed.json.reviewer, 'fable');
+  const ok = w.cli(['review-complete', '--pr', '7']);
+  assertExit(ok, 0, ok.stdout + ok.stderr);
+  assertExit(refreshOf(w), 2, 'nothing is stale any more');
+});
+
 test('R1-B3: a substitute-fable round under a raised floor is refused by review-complete with the working advice, and a proven fable-refresh round clears it', (t) => {
   const w = oldProofWorld(t, { models: { 'claude-fable-5-2': 1 } });
   editState(w, (s) => {
@@ -876,7 +1092,9 @@ test('state fable-refresh works past review.max_rounds with no new commit, and t
   assert.deepEqual(w.cli(['state', 'outcome']).json.fablePending, []);
 });
 
-test('Fable refresh: a later codex-review round starts at the refresh round\'s head, and its Fable pass reviews only its own slice', (t) => {
+// An ordinary later round after a whole-PR Fable refresh is an Opus round (review.later_rounds_reviewer, default opus): the test drives the agent `arbiter needed` names.
+// Failure caught: the later round starts at the wrong base, or reviews more than its own slice.
+test('Fable refresh: a later codex-review round starts at the refresh round\'s head, and its (Opus) arbiter pass reviews only its own slice', (t) => {
   const w = oldProofWorld(t);
   assertExit(refreshOf(w), 0);
   assertExit(proveRound(w, 2).applied, 0);
@@ -888,9 +1106,14 @@ test('Fable refresh: a later codex-review round starts at the refresh round\'s h
   assert.equal(wrongBase.json.error, 'base-mismatch');
   assertExit(w.codex(3, findingsOf(), { from: w.head, to: head2 }), 0);
   assert.equal(w.state().rounds[2].fromHead, w.head);
-  const { needed, applied } = proveRound(w, 3);
+  const needed = w.cli(['arbiter', 'needed', '--round', '3']);
+  assertExit(needed, 0, needed.stdout + needed.stderr);
+  assert.deepEqual([needed.json.reviewer, needed.json.agent, needed.json.scope], ['opus', 'arbiter-opus', 'round'], 'the refresh pass at 5.2 counts as the earlier pass; the later round is an Opus one');
+  const projects = installTranscript(w, {
+    agentId: 'a3', jsonl: transcript({ prompt: promptFor(needed.json.digest, 3), text: fenced(FABLE_CLEAN), model: 'claude-opus-5-5', effort: needed.json.effort }), meta: { agentType: needed.json.agent, description: needed.json.tag },
+  });
+  const applied = w.cli(['arbiter', 'apply', '--round', '3', '--projects-dir', projects]);
   assertExit(applied, 0, applied.stdout);
-  assert.equal(needed.json.scope, 'round', 'the refresh pass at 5.2 counts as the earlier pass');
   assertExit(w.cli(['review-complete', '--pr', '7']), 0);
 });
 

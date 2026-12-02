@@ -237,10 +237,10 @@ test('round-request: while a round that ran under the old higher cap still needs
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
 const WIRE_NOT_FALLING = { review: '  trip_wire_not_falling: 1\n' };
 
-test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, nothing written (state or PR)', (t) => {
+test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, no ask file, nothing posted to the PR; the state gains ONLY the processReviewIssued record for this head/round (#855)', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
-  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const before = [JSON.parse(w.stateText()), JSON.stringify(w.fake.comments())];
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
   assert.deepEqual([r.json.ok, r.json.error], [false, 'trip-wire']);
@@ -253,17 +253,42 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   assert.match(r.json.processReview.summary, /a prompt, not a gate/);
   assert.match(r.json.processReview.summary, /New accepts per round: 1, 1/);
   assert.match(r.json.processReview.summary, /Rounds: 2 reviewed/);
-  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before);
+  assert.equal(r.json.ask, undefined, 'no ask file is issued');
+  const { processReviewIssued, ...after } = JSON.parse(w.stateText());
+  assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
+  assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   const { h2 } = w.atCap();
+  assertExit(ask(w), 1, 'the process review (the trip-wire refusal) runs first (#855)');
   const r = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
   assert.equal(r.json.tripWire.tripped, true);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
+});
+
+// Failure caught (#855): a controller that skips the process review passes --after-process-review on the first call and the dialog tells the owner "You chose one more round at the process review" for a choice they never made.
+test('round-request --after-process-review is honoured only after the trip-wire refusal ran at this head: a first call, and a record from an older head, are refused', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const first = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(first, 1, first.stderr + first.stdout);
+  assert.equal(first.json.error, 'no-process-review');
+  assert.equal(first.json.line, undefined);
+  assert.equal(first.json.ask, undefined, 'no ask is issued');
+  assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
+  assertExit(ask(w), 1, 'the process review');
+  w.repo.write('src/after-process-review.js', 'export const afterProcessReview = 1;\n');
+  w.repo.commit('fix after the process review');
+  const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(stale, 1, stale.stderr + stale.stdout);
+  assert.equal(stale.json.error, 'no-process-review', 'the record is for the older head');
+  assertExit(ask(w), 1, 'the process review at the new head');
+  const ok = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
 });
 
 test('round-request trip-wire: the hard limit (review.trip_wire_extra_rounds) trips on its own; the smaller of the working-tree and fork-point values applies', (t) => {
@@ -455,6 +480,48 @@ test('round-request nextRound: a main merge with a provable conflict resolution 
   assert.deepEqual([counted.json.nextRound.kind, counted.json.nextRound.sinceReviewed], ['conflict', { merges: 1, ownCommits: 1 }]);
   assert.match(counted.json.nextRound.resolutionIneligible, /^history-nonmerge/);
   assert.match(counted.json.summary, /^Prediction: the next round would be a counted round on the PR's own changes since the last reviewed head and its conflict resolutions \(the default branch's commits left out\)[^\n]*\.$/m);
+});
+
+// Failure caught (#716 R1-F1): a typed main merge with no own commit is an uncounted catch-up round, but the ask still said "a counted round" and sent the owner a click for an extra round it does not need.
+const typedMergeWorld = (t) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  w.repo.checkout('main');
+  w.repo.write('src/a.js', aFile(false).replace('v12 = 12', 'v12 = 1200'));
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  try {
+    w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  } catch {
+    w.repo.write('src/a.js', typed);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['commit', '-q', '--no-edit']);
+  }
+  return w;
+};
+
+test('round-request nextRound: a typed main merge with no own commit is a catch-up round: no extra round is asked for, and the reason says it is not counted', (t) => {
+  const w = typedMergeWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+});
+
+// Failure caught (#716 R2-B3): the prediction models the default branch as the target, so for a PR on another base branch (where admission reviews the plain slice and COUNTS the round) round-request refused the ask and codex-review refused round-cap: no way to the owner's grant.
+test('round-request nextRound: a catch-up prediction for a PR that targets another base branch keeps the ask line, worded as conditional', (t) => {
+  const w = typedMergeWorld(t);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'parent', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  assert.match(r.json.summary, /catch-up: .*unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round/);
+  assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
 });
 
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,

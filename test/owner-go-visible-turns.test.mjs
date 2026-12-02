@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
+  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, ROUND_UNRECORDED_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, link, linesOf, mergeRequest, pastRoundRequest, roundRequest, rulingRequest, runHook } from './helpers/owner-go.mjs';
 
@@ -910,4 +910,43 @@ test('#898 R3-B1: a turnOrigin-human stdout entry under a parentless plain-bound
       assert.equal(run(kind, [o, of(o, said('working')), input, out, of(out, said(KINDS[kind].ask)), prompt(KINDS[kind].answer)]), false, `${kind}: ${name}`);
     }
   }
+});
+
+// #402 (typo skip removed by the owner, fail closed as on main). Failure caught if an unanswered owner prompt ever stopped being a boundary: the typed text may be a refusal, a withdrawn instruction or a
+// different PR ("do not merge", "merge'no", "unmerge", "merge:no", "merge 1 23?"), and a later bare answer would then bind the request before it: an approval the owner never gave. The cost accepted
+// instead: a real typo ("extra rund") costs one re-ask, and the hook says so (below).
+test('#402: an unanswered owner prompt is always a boundary: the ask before it binds nothing (merge, round, past round, ruling)', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    const typo = KINDS[kind].answer.slice(0, -1);
+    for (const words of [typo, 'oops typo', 'do not merge', 'merge none', 'merge no!', 'merge:no', "merge'no", 'unmerge', 'merge 1 23?', 'purge them?', `${KINDS[kind].answer} 59`, KINDS[kind].answer]) {
+      assert.equal(run(kind, withOwner(kind, [...ask, prompt(words)])), false, `${kind}: an unanswered "${words}" is a boundary`);
+    }
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), prompt(KINDS[kind].answer.slice(0, -2))])), false, `${kind}: two unanswered typos`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('what is this?'), said('Sure, here is the answer.')])), false, `${kind}: answered with text without a request line`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('check it'), toolOnly(), toolResult()])), false, `${kind}: answered with tool calls only`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: an unresolved reply behind a hidden compaction summary`);
+  }
+  for (const kind of STRICT) { // (the ruling reader never counts a synthetic prompt as a turn at all, so a silent one never voided its ask)
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('task finished', NOTICE)])), false, `${kind}: an unanswered harness notice`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('queued note', FUTURE)])), false, `${kind}: an unanswered prompt of unknown source`);
+  }
+});
+
+// #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost (the typo shape, "extra rund" then
+// "extra round", is exactly such a silent loss: nothing is recorded, and the nudge is the way out).
+test('#402: the hook says nothing was recorded when "extra round" / past-round words find no request line, also after an unanswered typo', (t) => {
+  const none = [prompt('ship it'), said('nothing to ask')];
+  for (const answer of ['extra round', 'approve past round']) {
+    const r = runHook(t, { entries: none, prompt: answer });
+    assert.equal(r.record, null, answer);
+    assert.equal(r.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, `${answer}: one line naming that nothing was recorded`);
+  }
+  assert.equal(runHook(t, { entries: [...none, prompt('hm'), said('x')], prompt: 'extra round' }).stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'an ask the owner already moved past');
+  const typo = runHook(t, { entries: [prompt('ship it'), said(ROUND_ASK), prompt('extra rund')], prompt: 'extra round' });
+  assert.equal(typo.record, null, 'the #402 shape: the unanswered typo is a boundary, nothing is recorded');
+  assert.equal(typo.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'the #402 shape: and the hook says so');
+  assert.doesNotMatch(runHook(t, { entries: none, prompt: 'thanks, looks good' }).stdout, /nothing was recorded/, 'ordinary words are not nudged');
+  assert.equal(runHook(t, { entries: none, prompt: 'extra round', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`, 'a queued answer keeps the queued nudge');
 });

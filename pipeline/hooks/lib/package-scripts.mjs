@@ -861,6 +861,39 @@ export function localBin(name, env) {
 // place a link leads to are never a reason. A shebang whose interpreter (after `env`, `env -S`, `--split-string`, its options) is one the guard knows (node nodejs bun deno tsx ts-node python python2 python3[.N] ruby perl php): a program. Any
 // other shebang (a shell, awk, make, pwsh, busybox, a name not listed) or none at all: opened as a shell script. Binary content (ELF or Mach-O magic, a NUL byte in the first 512): a program. An unreadable file is not decided here (the caller opens it).
 const PROGRAM_INTERPRETERS = /^(?:node|nodejs|bun|deno|tsx|ts-node|python[23]?(?:\.\d+)*|ruby|perl|php)$/;
+// R1-B2 / R2 / R3 / R5: the index of the last word of the `NAME=value` setting that starts at tokens[i]. Only after a bare or grouped (`-vS`) `-S` / `--split-string` (`split`) does env read quotes and backslashes: `A="x y" node` is one setting and then node;
+// -1 when the words cannot be told apart there: a quote that never closes, an unescaped `$` (env -S expands `${VAR}`), `\c`, a trailing backslash, or an escape env -S does not define. The escapes that give one literal character (\\ \" \' \# \$ \f \n \r \t \v) are consumed as a pair,
+// outside quotes and inside double quotes (inside single quotes only \\ and \'; any other backslash there is literal). `\_` is a blank inside double quotes and ends the word outside them: what follows it in the same token becomes the next word
+// (tokens[j] is rewritten, and the index before it returned). Without -S env reads no quotes or backslashes: the one blank-split word is the setting.
+const ENV_GROUPED_S = /^-[i0v]+S$/; // (GNU env: no-value short options grouped before S)
+const ENV_S_LITERAL = '\\"\'#$fnrtv';
+function envSettingEnd(tokens, i, split) {
+  if (!split) return i;
+  let q = null;
+  for (let j = i; j < tokens.length; j++) {
+    const t = tokens[j];
+    for (let k = 0; k < t.length; k++) {
+      const c = t[k];
+      if (c === '\\') {
+        const n = t[k + 1];
+        if (n === undefined) return -1; // (a backslash at the end of the word: it escapes the blank, or the end of the line)
+        if (q === "'") { if (n === '\\' || n === "'") k++; continue; }
+        if (ENV_S_LITERAL.includes(n)) k++;
+        else if (n === '_' && q === '"') k++;
+        else if (n === '_') {
+          const rest = t.slice(k + 2);
+          if (/["'\\$]/.test(rest)) return -1; // (the next word would need the same reading; leave it to the caller's fallback)
+          if (rest === '') return j;
+          tokens[j] = rest;
+          return j - 1;
+        } else return -1;
+      } else if (c === '$') return -1;
+      else if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
+    }
+    if (q === null) return j;
+  }
+  return -1;
+}
 // The interpreter that really runs may be a file the project controls (the allowlist names it, the project supplies it): a relative path (`#!./node`, `#!node_modules/x/node`, a bare `#!node`, resolved against the
 // working directory), an absolute path inside the project, or -- through `env` -- a name that has an entry in a node_modules/.bin of the lookup chain (the managers put those first on the PATH). Each of these is opened as a
 // shell script. `site` (binSite): { inside(abs) -> boolean, hasBin(name) -> boolean }; without it nothing is known about the project and only the shebang's own words count.
@@ -876,12 +909,15 @@ export function binIsProgram(text, site = null) {
     let viaEnv = false;
     if (nm(tokens[0]) === 'env') {
       viaEnv = true;
+      let split = false;
       for (i = 1; i < tokens.length; i++) {
         const t = tokens[i];
+        if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true; // (the words after it are split with quotes; `-vS` / `-i0vS`: grouped no-value options ending in S split too)
         if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
-        else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+        else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+        else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return false; } // (the words cannot be told apart: the bin is opened, whatever the base reading says)
       }
     }
     const prog = nm(tokens[i]);
@@ -947,6 +983,28 @@ export const lineNames = (text) => {
   for (const w of words) out.push(...w.split(/[`$()<>|&;=,:{}[\]*?\\/]+/));
   return out.filter((n) => n && n !== '.' && n !== '..');
 };
+// The base (merge-base) reading of the whole shebang: every identifier-named `NAME=value` word is one blank-split setting, nothing else is read. binInterpreter returns it where envSettingEnd cannot tell the words apart.
+function binInterpreterBase(text, site) {
+  if (typeof text !== 'string' || !text.startsWith('#!') || !site) return null;
+  const tokens = text.slice(2).split(/\r?\n/, 1)[0].trim().split(/\s+/).filter(Boolean);
+  const nm = (w) => nodePath.posix.basename(String(w ?? '').replaceAll('\\', '/'));
+  const isAbs = (w) => (site.win ? /^(?:\/|[A-Za-z]:[\\/])/ : /^\//).test(String(w ?? ''));
+  const place = (w) => (isAbs(w) ? (site.inside?.(String(w)) ? String(w) : null) : (site.resolve?.(String(w)) ?? null));
+  if (!tokens.length) return null;
+  if (nm(tokens[0]) !== 'env' || !(isAbs(tokens[0]) && !site.inside?.(tokens[0]))) return place(tokens[0]);
+  let i = 1;
+  for (; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
+    else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
+    else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
+    else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+  }
+  const w = tokens[i];
+  if (w === undefined || nm(w) === '') return null;
+  if (/[\\/]/.test(w)) return place(w);
+  return site.findBin?.(nm(w)) ?? null;
+}
 export function binInterpreter(text, site = null) {
   if (typeof text !== 'string' || !text.startsWith('#!') || !site) return null;
   const tokens = text.slice(2).split(/\r?\n/, 1)[0].trim().split(/\s+/).filter(Boolean);
@@ -956,12 +1014,15 @@ export function binInterpreter(text, site = null) {
   if (!tokens.length) return null;
   if (nm(tokens[0]) !== 'env' || !(isAbs(tokens[0]) && !site.inside?.(tokens[0]))) return place(tokens[0]); // (a project's own file named env is the interpreter itself)
   let i = 1;
+  let split = false;
   for (; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true;
     if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
-    else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+    else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+    else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return binInterpreterBase(text, site); } // (R5: unknown word boundaries: exactly what the base reading of the whole line places, never less)
   }
   const w = tokens[i];
   if (w === undefined || nm(w) === '') return null;

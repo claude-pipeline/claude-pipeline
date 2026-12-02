@@ -99,6 +99,11 @@ export function countFixVerifyCalls(state) {
   return (state?.rounds ?? []).filter((r) => r?.arbiter?.brief === 'fix-verify' && r.arbiter.proofOk === true).length;
 }
 
+// How many of those the Opus arbiter did (an ordinary later round of a Fable-lane PR: review.later_rounds_reviewer, lib/fix-verify.mjs#opusRoundProblem).
+export function countOpusCalls(state) {
+  return (state?.rounds ?? []).filter((r) => r?.arbiter?.reviewer === 'opus' && r.arbiter.proofOk === true).length;
+}
+
 // How many reviews a Claude stand-in gave for Codex: its rounds, plus its second reviews (a Codex second review is not one).
 export function countSubstituteCalls(state) {
   const rounds = state?.rounds ?? [];
@@ -115,6 +120,7 @@ export function buildAgentLogLine({ state, pr, title, outcome, now = new Date() 
     rounds: state?.rounds?.length ?? 0,
     arbiterCalls: countArbiterCalls(state),
     fixVerifyCalls: countFixVerifyCalls(state),
+    opusCalls: countOpusCalls(state),
     substituteCalls: countSubstituteCalls(state),
     outcome,
   });

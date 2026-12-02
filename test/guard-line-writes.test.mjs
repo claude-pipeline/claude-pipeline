@@ -2249,7 +2249,9 @@ test('#902: writtenTo places a wrapper log from the directory the command starts
   assert.equal(reaches('env -C sub script -q x.log ls', '/w/x.log'), null, 'and not in the start directory');
   assert.notEqual(reaches('script -q x.log env -C sub ls', '/w/x.log'), null, 'the wrapper starts in the start directory');
   assert.equal(reaches('script -q x.log env -C sub ls', '/w/sub/x.log'), null);
-  assert.notEqual(reaches('sudo -D sub time -o x.log ls', '/w/other.txt'), null, 'an unknown directory: it may be any file');
+  assert.notEqual(reaches('sudo -D \'\' time -o x.log ls', '/w/other.txt'), null, 'an unknown directory (no word names it): it may be any file');
+  assert.notEqual(reaches('sudo -D sub time -o x.log ls', '/w/sub/x.log'), null, '#963: sudo -D DIR is read like env -C: the log lands in sub');
+  assert.equal(reaches('sudo -D sub time -o x.log ls', '/w/other.txt'), null, 'and no other file');
   assert.equal(reaches('script -q x.log ls', '/w/other.txt'), null, 'a log is no write to any other file');
   // append: an earlier echo into the file is still a possible content (never a certain replacement)
   const w = reaches('echo keep > x.log; script -q -a x.log true', '/w/x.log');

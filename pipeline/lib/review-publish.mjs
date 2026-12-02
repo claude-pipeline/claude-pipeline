@@ -19,7 +19,7 @@ import { Fail } from './cmd-common.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
-import { canonicalJson, compareHistory, historyDiff, historyPreserved, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
+import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
 export const reviewContentHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
 
@@ -183,6 +183,17 @@ export function assertPublishedHistory({ gh, pr, state }) {
     ok: false, error: 'stale-history',
     message: `this copy's review history is not the published one${kept.ok ? '' : ` (the PR holds ${lossText(kept)} that this copy lacks or holds differently)`}: run \`pipeline state show --pr ${pr}\` to restore the published state here, then run the round again`,
   });
+}
+
+/**
+ * Does the PR's triage comment hold the same item decisions as `state` (review-context.mjs#decisionsDiff)? A PR with no triage comment holds none to differ from (true); a comment that cannot be read does not
+ * confirm anything (false). Read only; GhError is the caller's. Why: assertPublishedHistory passes a copy whose round identities and grants match whatever decisions it holds.
+ */
+export function decisionsArePublished({ gh, pr, state }) {
+  const published = readPublished(gh, pr);
+  if (published.undecodable) return false;
+  if (published.state === null) return true;
+  return decisionsDiff(state, published.state).same;
 }
 
 /**
