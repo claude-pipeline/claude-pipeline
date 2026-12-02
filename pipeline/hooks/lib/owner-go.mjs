@@ -679,7 +679,7 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   // stays a boundary: the assistant's silence is no evidence it was a typo. Never one that itself reads as an answer (it may be recorded already: a second answer must not revive the ask). Unanswered is
   // POSITIONAL (R1-F1): any user / assistant entry before the next prompt entry makes the slot a real turn, even one whose parent chain does not resolve (dropped from the slot, but possibly shown to the
   // owner); a harness / synthetic / unknown-source prompt is never skipped: an older request is still never revived by a later answer.
-  const unanswered = (x) => { for (let j = x.turn.pos + 1; j < entries.length && !isPromptEntry(entries[j]); j++) if (entries[j]?.type === 'user' || entries[j]?.type === 'assistant') return false; return true; };
+  const unanswered = (x) => { for (let j = x.turn.pos + 1; j < entries.length && (!isPromptEntry(entries[j]) || isHiddenSummary(entries[j])); j++) if ((entries[j]?.type === 'user' || entries[j]?.type === 'assistant') && !isHiddenSummary(entries[j])) return false; return true; };
   const unansweredTyped = (x) => !skipSynthetic && prompt !== undefined && !x.promoted && x.turn.kind === 'slot' && !plainBoundary(x.turn.e) && x.turn.content.length === 0 && entrySource(x.turn.e) === 'owner' && !readsAsAnswer(promptTextOf(x.turn.e)) && nearMiss(promptTextOf(x.turn.e), prompt) && unanswered(x);
   while (candidates.length > 0 && unansweredTyped(candidates[candidates.length - 1])) candidates = candidates.slice(0, -1);
   const last =candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)

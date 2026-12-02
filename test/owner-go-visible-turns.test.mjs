@@ -953,6 +953,7 @@ test('#402: an unanswered prompt that is not a near-miss of the answer, or whose
     const typo = prompt(KINDS[kind].answer.slice(0, -1));
     assert.equal(run(kind, withOwner(kind, [...ask, typo, said('Here you go.')])), false, `${kind}: a reply that does not chain still answered the typo`);
     assert.equal(run(kind, withOwner(kind, [...ask, typo, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: a reply whose parent is outside the window`);
+    assert.equal(run(kind, withOwner(kind, [...ask, typo, SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: the same unresolved reply behind a hidden compaction summary`);
   }
 });
 
