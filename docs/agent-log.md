@@ -421,3 +421,4 @@ full record.
 - 2026-12-02 · #1061 · Summary writer: odd session names, unwritable records, and retries that re-read first (#1037 #1035 #276) · risk high · rounds 5 · arbiter 5 (fix-verify 2) · needs-human · Codex 7d: 750 runs (309 high)
 - 2026-12-02 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 7 · arbiter 7 (fix-verify 3) · substitute 1 · awaiting-owner-merge · Codex 7d: 755 runs (312 high)
 - 2026-12-02 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 8 · arbiter 8 (fix-verify 3) · substitute 1 · awaiting-owner-merge · Codex 7d: 764 runs (313 high)
+- 2026-12-02 · #1077 · Guard: read the real program behind runner -c, line-set PATH and sudo -D (#1059 #942 #963 #156) · risk high · rounds 4 · arbiter 4 · awaiting-owner-merge · Codex 7d: 766 runs (313 high)
