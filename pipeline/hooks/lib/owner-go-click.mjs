@@ -607,8 +607,7 @@ function noteRefusal({ out, ask, askId, session, toolUseId, home, now }) {
       writeExclusive(clickFile(askId, clickId, 'settled', home), { v: 1, askId, clickId, outcome: 'refused', reason: out.refused, settledAt: new Date(now()).toISOString() }, home);
     }
   } catch { /* the refusal is still returned */ }
-  // #629: the hook line names the typed answers of the dialog the owner clicked, so a refused click on the Follow up dialog says "follow up" too (the refusal itself is unchanged)
-  return typeof out?.refused === 'string' && out.refused !== 'spent' && ask.variant === 'round-v2-follow-up' ? { ...out, variant: ask.variant } : out;
+  return out;
 }
 
 // Why (#472): the checks on a verified transcript entry that both recorders share, the immediate one above and the deferred one (settlePendingClicks): the session, the dialog, the build allowlist, the

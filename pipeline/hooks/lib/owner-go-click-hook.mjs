@@ -1,6 +1,6 @@
 // Why (#261): the PostToolUse half of hooks/owner-go.mjs, kept here so a test can hand it a home and a recorder (the hook script itself always runs, takes the account's real home
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
-import { recordClick } from './owner-go-click.mjs';
+import { readAsk, recordClick } from './owner-go-click.mjs';
 import { replyBeforeToolUse } from './owner-go.mjs';
 import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
@@ -60,7 +60,7 @@ function pendingLine(p) {
 }
 
 // The line for one click result, in the style of the typed lines (hooks/owner-go.mjs). null prints nothing.
-export function clickLine(result) {
+export function clickLine(result, { followUpVariant = false } = {}) {
   if (result?.pending) return pendingLine(result.pending);
   if (result?.instruction === 'follow-up') {
     const n = Array.isArray(result.prs) ? result.prs.find(Number.isInteger) : undefined;
@@ -85,7 +85,7 @@ export function clickLine(result) {
   }
   if (result?.declined !== undefined) return `${HEAD} the owner chose ${JSON.stringify(String(result.declined))}: nothing is approved; stop and say what stays open`;
   // #629: a refused click on the Follow up dialog (round-v2-follow-up) leaves the refusal on record, so the owner may type "follow up" (defer-fixes then needs --typed-follow-up) or "extra round"
-  if (result?.refused && result.variant === 'round-v2-follow-up') return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead: "follow up" (then run P triage defer-fixes with --typed-follow-up; the refused click is on record) or "extra round"`;
+  if (result?.refused && followUpVariant === true) return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead: "follow up" (then run P triage defer-fixes with --typed-follow-up; the refused click is on record) or "extra round"`;
   if (result?.refused) return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead`;
   return null;
 }
@@ -107,12 +107,25 @@ export async function dialogHookCheck({ home, input }, load = () => import('./di
   }
 }
 
+// #629: was the refused click on the round dialog whose first option is Follow up (variant round-v2-follow-up)? Read from the issued ask, never from the click result (whose shape stays { refused }).
+function refusedFollowUp(input, result, home) {
+  try {
+    if (typeof result?.refused !== 'string' || result.refused === 'spent') return false;
+    const asked = input?.tool_input?.questions?.[0]?.question;
+    const ids = typeof asked === 'string' ? [...new Set(asked.split('\n')[0].match(/\bask-[0-9a-f]{12}\b/g) ?? [])] : [];
+    if (ids.length !== 1) return false;
+    const loaded = readAsk(ids[0], home === undefined ? {} : { home });
+    return loaded.ok === true && loaded.ask.kind === 'round' && loaded.ask.variant === 'round-v2-follow-up';
+  } catch {
+    return false;
+  }
+}
 // `record` and `check` are injectable for tests; the options go to recordClick (home, now, sleep, pollMs).
 export async function clickHookLine(input, { record = recordClick, check = dialogHookCheck, ...opts } = {}) {
   try {
     if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'AskUserQuestion') return null;
     const result = await record(input, { ...opts, hookCheck: check });
-    return liveDbDialogRefusal(input, result) ?? clickLine(result);
+    return liveDbDialogRefusal(input, result) ?? clickLine(result, { followUpVariant: refusedFollowUp(input, result, opts.home) });
   } catch {
     return null;
   }
