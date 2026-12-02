@@ -2821,4 +2821,25 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
     assert.equal(evaluateBashForFiles(text, o).decision, 'deny', JSON.stringify(text));
   }
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data, not shell text; what the payload hands to bash is still refused
+  const L = { ...LINUX, cwd: '/work' };
+  assert.equal(evaluateBashForFiles(enc(`Write-Output 'first${CR}\nsecond'`), L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`, L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`), L).decision, 'allow');
+  const encBash = evaluateBashForFiles(enc(`bash -c "echo hi${CR}# ; cp /work/x ${CFG}/settings.json"`), { ...L, ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape inside a multi-line double-quoted PowerShell string is data, not a command substitution
+  const W = { ...WIN, cwd: 'C:\\repo', shell: 'powershell' };
+  assert.equal(evaluateBashForFiles(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`, W).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`), L).decision, 'allow');
+  const psBash = evaluateBashForFiles(`Get-Date; bash -c "echo hi${CR}# ; cp /work/x C:/u/.claude/settings.json"`, W);
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick before a line end outside quotes continues the line: allowed when benign, judged like the one-line twin when it writes a guarded file
+  for (const end of [`${CR}\n`, '\n']) {
+    assert.equal(evaluateBashForFiles(`Get-ChildItem \`${end} -Recurse`, W).decision, 'allow', JSON.stringify(end));
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(`cp \`${end}/work/x ${CFG}/settings.json`, o).decision, 'deny', JSON.stringify(end));
+  }
 });

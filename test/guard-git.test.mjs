@@ -2717,4 +2717,23 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
   assert.ok(twin2[1] > 0, 'the twin looks the branch up');
   for (const command of [`echo hi${CR}git push`, `echo hi${CR}\ngit push`, `# note${CR}git push`]) assert.deepEqual(ps(command), twin2, JSON.stringify(command));
   assert.deepEqual(ps(`# note${CR}git ${'push'} origin main`), ps(`git ${'push'} origin main`));
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data PowerShell prints, not shell text: allowed; what the payload hands to a POSIX shell is still refused
+  assert.equal(evaluate(enc(`Write-Output 'first${CR}\nsecond'`)).decision, 'allow');
+  assert.equal(evaluate(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`).decision, 'allow');
+  assert.equal(evaluate(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`)).decision, 'allow');
+  const encBash = evaluate(enc(`bash -c "echo hi${CR}# ; git ${'push'} origin main"`));
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape in a multi-line double-quoted PowerShell string is not a command substitution; the CRLF inside is data (level 0 and in a payload)
+  assert.equal(evaluate(`git commit -m "Line one\`nstill${CR}\n${CR}\nLine two"`, { shell: 'powershell' }).decision, 'allow');
+  assert.equal(evaluate(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`)).decision, 'allow');
+  const psBash = evaluate(`Get-Date; bash -c "echo hi${CR}# ; git ${'push'} origin main"`, { shell: 'powershell' });
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick right before a line end, outside quotes, continues the line in PowerShell: judged as one line
+  for (const end of [`${CR}\n`, '\n', CR]) {
+    assert.equal(evaluate(`git commit \`${end} -m "x"`, { shell: 'powershell' }).decision, 'allow', JSON.stringify(end));
+    assert.deepEqual(ps(`git \`${end}${'push'} origin main`), ps(`git ${'push'} origin main`), JSON.stringify(end));
+  }
+  assert.equal(ps(`git \`${CR}\n${'push'} origin main`)[0], 'deny');
 });

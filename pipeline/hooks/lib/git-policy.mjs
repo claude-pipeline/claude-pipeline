@@ -3447,7 +3447,7 @@ function evalString(str, startDir, ctx, level, child = false) {
   // (#1073: the typed line and every script, sourced file and startup file read to judge it come through here. R1-B1: only the PowerShell tool's own outermost text may hold one, a line end there; whatever it hands to a POSIX shell (level > 0) is refused)
   if (level === 0 && ctx.shell === 'powershell') str = psLineEnds(str); // (R2: PowerShell's line ends and its backslash read as PowerShell reads them, see psLineEnds)
   if (str.includes('\r') && !(level === 0 && ctx.shell === 'powershell')) return deny(CARRIAGE_RETURN); // (what is left at level 0 sits inside a quote: data, refused where it is run as a script)
-  const cmds = simpleCommands(str, { env: ctx.env, bashState: ctx.bashState, expired: () => budgetExpired(ctx.budget) }); // a scan that outlasts the deadline gives up: truncated, so denied
+  const cmds = simpleCommands(str, { ps: level === 0 && ctx.shell === 'powershell', env: ctx.env, bashState: ctx.bashState, expired: () => budgetExpired(ctx.budget) }); // a scan that outlasts the deadline gives up: truncated, so denied
   // #452: the group form `cd d || { echo "no d" >&2; exit 1; }; git push`, read by shell-parse's exitFollows, the files guard's rule (a group entered by ||, its last command a plain exit, no redirection on its closer)
   let shapeTop; // (the commands of the text's own level and their shape events, built when first asked)
   // #478 R1-B1: the index in cmds of the group's last command, its `exit` (-1: not this form). The commands after i up to it run only when the cd / checkout FAILED.
