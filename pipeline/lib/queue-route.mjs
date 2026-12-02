@@ -199,7 +199,7 @@ export function createQueueRoute({
     try {
       const rec = readQueueRecord(root, pr);
       const group = rec?.removals?.filter((r) => r.reason === REASON_GROUP_CHECKS).length ?? 0;
-      return rec != null && !rec.adopted && rec.head === head && (group >= 2 || (group === 1 && rec.entryIds.length >= 2)) ? 1 : 0;
+      return rec != null && !rec.adopted && rec.head === head && (group >= 2 || (group === 1 && rec.attempts >= 2)) ? 1 : 0;
     } catch {
       return 0;
     }
