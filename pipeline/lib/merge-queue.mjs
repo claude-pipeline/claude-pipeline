@@ -360,13 +360,14 @@ export function confirmAttempt(root, pr, entryId) {
   });
 }
 
+const removalKey = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
+
 // Records a removal once. The same removal read again (a restarted job, the sweep) is one removal: the key is its time + queue commit.
 export function noteRemoval(root, pr, removal) {
   return mutate(root, pr, (rec) => {
     const entryId = removal.entryId ?? rec.entryIds[rec.entryIds.length - 1] ?? null;
     const item = { entryId, reason: removal.reason ?? null, beforeCommit: removal.beforeCommit ?? null, at: removal.at ?? null };
-    const key = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
-    if (!rec.removals.some((r) => key(r) === key(item))) rec.removals.push(item);
+    if (!rec.removals.some((r) => removalKey(r) === removalKey(item))) rec.removals.push(item);
   });
 }
 
@@ -465,7 +466,9 @@ export function reconcileNow({ gh, root, pr, head, log = () => {} }) {
     return mergedAt.beforeCommit && FULL_SHA.test(mergedAt.beforeCommit) ? { kind: 'merged', mergeSha: mergedAt.beforeCommit } : { kind: 'merged', lookup: { first: null } };
   }
   const removal = [...after].reverse().find((e) => e.type === 'removed');
-  if (removal && ours) {
+  // A removal already on the record, while a confirmed attempt is newer than the last removal, is the OLD one read again (the timeline has not caught up with the re-queue): no new outcome (#487)
+  const seenAlready = removal && rec != null && attemptAfterLastRemoval(rec) && rec.removals.some((r) => removalKey(r) === removalKey({ at: removal.at ?? null, beforeCommit: removal.beforeCommit ?? null, reason: removal.reason ?? null, entryId: rec.entryIds[rec.entryIds.length - 1] ?? null }));
+  if (removal && ours && !seenAlready) {
     return { kind: 'removed', removal: { entryId: rec?.entryIds[rec.entryIds.length - 1] ?? null, reason: removal.reason, beforeCommit: removal.beforeCommit, actor: removal.actor, at: removal.at } };
   }
   if (rec?.pending) {
@@ -489,7 +492,8 @@ const CONFIRM_TRIES = 6; // after a dequeue: look this many times (pollMs apart,
 // waitBlockers(gh, { base: null }) — today's stop conditions (needs-human / pipeline-blocked / awaiting-review labels, open pause or
 // rollback issues). NEVER exemptHold: once the entry exists the lifted label is off, so a needs-human on the PR now is a NEW hold.
 // A blocker => gh.dequeue, then confirm the entry left (a merge in that race is reported as merged, with a warning). A poll that throws
-// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore.
+// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore; its `checked` says whether the
+// latest poll really evaluated the stop conditions (a poll that threw, or saw no entry, did not).
 // Ends the record only where nothing else is owed: merged, or blocked when no lifted label is left to restore. A removal is noted on the
 // record (once); what to do about it (re-queue, restore) stays with the caller.
 // The head compared with GitHub's is the LIVE record's head when there is one, else `head` (#230): a watch resumed from a worktree at another commit
@@ -510,9 +514,11 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
   let position = null;
   let seen = false; // an entry was seen at least once
   let pollFailed = false; // the latest poll threw, so `entry` is the last known state
+  let checked = false; // the latest poll saw the entry AND ran the stop conditions to the end with no blocker (a one-pass caller needs to know)
   for (;;) {
     let outcome = null;
     pollFailed = false;
+    checked = false;
     try {
       outcome = await pollOnce();
     } catch (err) {
@@ -522,7 +528,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     if (outcome) return finish(outcome);
     heartbeat();
     const left = deadline - now();
-    if (left <= 0) return finish({ state: 'still-queued', position });
+    if (left <= 0) return finish({ state: 'still-queued', position, checked });
     await sleep(Math.min(pollMs, left));
   }
 
@@ -583,7 +589,10 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     seen = true;
     const view = gh.prView(pr, ['state', 'labels', ...(check.fields ?? [])]);
     const problems = await check(view);
-    if (problems.length === 0) return null;
+    if (problems.length === 0) {
+      checked = true;
+      return null;
+    }
     return dequeueAndConfirm(problems, view);
   }
 

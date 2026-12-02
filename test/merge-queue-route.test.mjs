@@ -214,6 +214,36 @@ test('R1-B2 #487: a relaunch that finds the re-queued entry gone with no outcome
   assert.equal(rec.attempts, 2);
 });
 
+// R2-B2 (#487): a stop-condition read that threw (or a pass that saw no entry) is not a check: the pass is repeated before the re-queue is reported as still queued and clean.
+test('R2-B2 #487: the one stop-condition pass after the re-queue whose PR read fails once is repeated, and only the pass that read it is reported', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, again), Q(1, again), Q(1, again), M()]] });
+  s.q.set({ failPrViewFromEnqueue: 2 });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.stillQueued, true);
+  assert.equal(r.json.removal.reason, 'failed_checks');
+  assert.equal(s.q.read().prViewReadsAfter, 2, 'the failed stop-condition read was repeated before the re-queue was reported');
+  assert.equal(s.enqueueCalls().length, 2);
+});
+
+// R2-B1 (#487): the timeline can still end at the FIRST attempt's added + removed pair when the relaunch reads it (the re-queue's own added event is not visible yet): that removal is already on the record, not a new outcome.
+test('R2-B1 #487: a relaunch whose timeline still ends at the first removed(failed_checks) pair refuses (queue-unreadable) without a third enqueue; the record keeps one removal', () => {
+  const first = [added(), removed('failed_checks')];
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), M()]] });
+  assertExit(s.run(), 0);
+  s.q.show([OUT(first)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  const rec = s.record();
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.attempts, 2);
+  assert.equal(rec.removals.length, 1);
+});
+
 // #244: the wait used to print nothing. Progress goes to stderr, one "merge: " line each; stdout stays the ONE JSON result a script parses.
 test('P merge in queue mode narrates the wait on stderr (heartbeat, removal, re-queue, merge) and stdout is still exactly one JSON object (#244)', () => {
   const first = [added(), removed('failed_checks')];

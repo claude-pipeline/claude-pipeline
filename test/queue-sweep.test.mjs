@@ -158,6 +158,22 @@ test('R1-F1: a re-queued record whose entry is gone but whose timeline shows no 
   assert.deepEqual(w.said, []);
 });
 
+// R2-B1 (#487): the same, with the timeline still at the first attempt's pair (the second added event is not visible yet): the first removal is not a new failure.
+test('R2-B1: a re-queued record whose timeline still ends at the first removal is unsettled: no third enqueue, the record and the hold stay', async () => {
+  const root = repoDir();
+  const w = world();
+  entryRecord(root);
+  const gh = stub({ states: [st(), inQ(1), st()], events: [[addedAt(), removedAt('failed_checks')], [addedAt(), removedAt('failed_checks')]] });
+  assert.deepEqual((await sweep(root, w, gh)).settled.map((x) => x.outcome), ['requeued']);
+  const again = await sweep(root, w, gh);
+  assert.deepEqual(again.settled.map((x) => x.outcome), ['unsettled']);
+  assert.deepEqual(gh.calls, [`enqueue 7 ${HEAD.slice(0, 8)}`], 'no second re-queue');
+  const rec = readQueueRecord(root, 7);
+  assert.equal(rec.terminal, null);
+  assert.equal(rec.removals.length, 1);
+  assert.equal(rec.hold.owner, 'entry');
+});
+
 test('F1: a sweep while a `P merge` holds PR 7\'s lock leaves record 7 untouched and settles record 8', async () => {
   const root = repoDir();
   const w = world();

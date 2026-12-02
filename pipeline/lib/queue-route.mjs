@@ -22,6 +22,7 @@ import { approvalGap } from '../hooks/lib/owner-go.mjs';
 const CONFIRM_MS = 60_000; // GitHub shows the entry within this long of an accepted enqueue, or the enqueue failed
 const OUTPUT_LINES = 20;
 
+const ONE_PASS_TRIES = 3; // the stop-condition pass after the confirmed re-queue: how often an unchecked one is repeated before the normal watch takes over
 // Test switches (they can only shorten a wait, like PIPELINE_MERGE_WAIT_MS): PIPELINE_QUEUE_POLL_MS (watch poll; production 90 s, the shared
 // GitHub API budget), PIPELINE_QUEUE_CONFIRM_MS / PIPELINE_QUEUE_CONFIRM_POLL_MS, PIPELINE_QUEUE_WAIT_MS (the watch budget),
 // PIPELINE_QUEUE_HEARTBEAT_MS / PIPELINE_QUEUE_STALL_MS (the progress line and the "not moved" warning; production 4 min / 30 min, shortened only).
@@ -497,9 +498,15 @@ export function createQueueRoute({
           const confirmed = await confirm(await sendEnqueue());
           if (confirmed.done) return confirmed.done;
           // The stop conditions are looked at once before reporting (a pause / needs-human that appeared while the re-queue was sent dequeues it, as the watch's first poll did): budget 0 = one pass.
+          // A pass that could not evaluate them (the read threw, or no entry was seen) is tried again a few times, then the normal watch takes over: never reported as checked.
           if (firstRemoval !== null && confirmed.gone !== true) {
-            first = await watch(0);
-            if (first.state === 'still-queued') return requeuedOut(firstRemoval);
+            for (let pass = 0; pass < ONE_PASS_TRIES; pass += 1) {
+              first = await watch(0);
+              if (first.state !== 'still-queued') break;
+              if (first.checked === true) return requeuedOut(firstRemoval);
+              first = null;
+              if (pass < ONE_PASS_TRIES - 1) await sleep(timing.confirmPollMs);
+            }
           }
         }
         enqueueNow = true;
