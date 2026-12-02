@@ -3825,7 +3825,8 @@ function collectVars(cmds, ctx) {
     changed = false;
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
-      const srcs = [...g.v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]);
+      // (a copy assignReadings pinned to a value it worked out still depends on the names its assignment reads: `n=1; : $((n+=6)); S=s$n.sh`)
+      const srcs = [...[g.v, ...(aPins?.handled?.has(k) ? raws.get(k) ?? [] : [])].flatMap((x) => [...x.matchAll(/\$\{?(\w+)/g)])].map((m) => m[1]);
       // #1076: a name copied from a name that holds more than one value on the line (assigned twice, a loop name with several loops, or one a loop also gives a plain value) holds a value the readings of
       // that name do not pair with this one (a copy G of F, then F changed: only the diagonal was judged): it is only known at run time, as one built from an unknown name is
       // (R1-B4: unless assignReadings judges the copy over every value of its source: aPins.handled)
