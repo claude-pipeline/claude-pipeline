@@ -166,7 +166,7 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
   // Several linked PRs that existed then: the run does not say which one triggered it, so it is charged to none (unclassified). A linked PR that was not read, or whose creation time is unusable, cannot be judged: the run is left unclassified too.
   const createdOf = new Map([...readPr].map(([n, d]) => [n, Date.parse(d.pr.createdAt)]));
   const ownerOf = new Map(); // run -> PR number
-  const sharedHeads = new Map(); // PR number -> heads of the runs it shared with other PRs (charged to none, yet possibly the first run of the head)
+  const sharedHeads = new Map(); // PR number -> heads of the runs it was linked to that no PR owns (shared, or tied to an unreadable PR): possibly the first run of the head
   for (const run of listed) {
     if (run.event !== 'pull_request') continue;
     const links = linksOf(run);
@@ -174,15 +174,13 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
     const accepting = [];
     for (const n of links) {
       const c = createdOf.get(n);
-      if (!Number.isFinite(c)) { blocked = true; break; }
+      if (!Number.isFinite(c)) { blocked = true; continue; }
       if (Date.parse(run.created_at) >= c) accepting.push(n);
     }
-    if (blocked) continue;
-    if (accepting.length === 1) { ownerOf.set(run, accepting[0]); if (kept.has(run)) prOfRun.set(run.id, accepting[0]); }
-    else {
-      if (accepting.length > 1 && run.head_sha) for (const n of accepting) { if (!sharedHeads.has(n)) sharedHeads.set(n, []); sharedHeads.get(n).push(run.head_sha); }
-      if (kept.has(run) && links.length > 0) { if (accepting.length === 0) predating += 1; else shared += 1; }
-    }
+    if (!blocked && accepting.length === 1) { ownerOf.set(run, accepting[0]); if (kept.has(run)) prOfRun.set(run.id, accepting[0]); continue; }
+    // no single owner: the run is charged to none, yet it may be the first run of its head on every read PR that existed when it started (a PR that was not read does not stop that)
+    if (run.head_sha) for (const n of accepting) { if (!sharedHeads.has(n)) sharedHeads.set(n, []); sharedHeads.get(n).push(run.head_sha); }
+    if (!blocked && kept.has(run) && links.length > 0) { if (accepting.length === 0) predating += 1; else shared += 1; }
   }
   // a head that also has a pull_request run GitHub did not link to any PR: which run came first on it cannot be proven, so it is not judged (see analysePrUsage)
   const unlinkedPrRuns = listed.filter((r) => r.event === 'pull_request' && (r.pull_requests ?? []).length === 0 && r.head_sha);

@@ -587,3 +587,14 @@ test('R7-B1: a run shared by #7 and another PR, earlier on the head than the rea
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
   assert.equal(repo.totals.pushesWhileReady, 0);
 });
+
+test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no heavy run), still leaves its head out of the count', () => {
+  // failure caught: a run linked to a PR that was never read (#8 has no heavy run) was skipped before its head was recorded for #7, so a later ready-time run on that head was reported as a push made without redrafting
+  const shared = run(3301, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('09:45'), run_started_at: T('09:45'), updated_at: plus(T('09:45'), 0.5) });
+  const r = usage(world({ runs: [...RUNS, shared] }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+  assert.equal(repo.totals.pushesWhileReady, 0);
+});
