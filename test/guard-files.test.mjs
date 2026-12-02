@@ -2773,3 +2773,84 @@ test('#902: more than 16 distinct wrapper output files on one command is refused
   assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
   w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
 });
+
+// #1073: see the same test in guard-git.test.mjs.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const CFG = '/home/u/.claude';
+  const rows = [
+    [`echo hi${CR}# ; cp /work/x ${CFG}/settings.json`, {}],
+    [`echo a\\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    [`echo a \\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    ['bash /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\necho two${CR}\n` })],
+    ['source /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\n` })],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...o });
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text with a comment, an LF script, a cp whose FILE CONTENT holds CRLF (not shell text) and a PowerShell command (a CR is a line end there)
+  const crlfFile = withFiles746({ '/work/x': `a${CR}\nb${CR}\n`, '/other/step.sh': 'echo other # note\n' });
+  for (const command of ['echo hi # note', 'cp /work/x /work/y', 'bash /other/step.sh']) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...crlfFile });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R1-S1 (R2-S1: String.raw, the typed line holds no real CR): a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
+  for (const command of [String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, String.raw`sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, String.raw`eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work' });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1 (the files side): PowerShell text handed to bash stays refused
+  const viaBash = evaluateBashForFiles(`Get-Date${CR}\nbash -c $'echo hi\r# ; cp /work/x C:/u/.claude/settings.json'`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  // R2-F1: a backtick line continuation in CRLF PowerShell is allowed (the span after the backtick is nested parse input)
+  assert.equal(evaluateBashForFiles(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload is PowerShell's own text: CRLF is a line end there, and a write on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluateBashForFiles(enc(`Get-Date${CR}\nGet-Location${CR}\n`), { ...LINUX, cwd: '/work' }).decision, 'allow');
+  const encCp = evaluateBashForFiles(enc(`Get-Date${CR}\ncp /work/x ${CFG}/settings.json${CR}\n`), { ...LINUX, cwd: '/work', ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encCp.decision, 'deny');
+  assert.doesNotMatch(encCp.reason, /carriage return/);
+  // R2-F2 / R2-B1: PowerShell ends a line at a lone CR, a `#` comment included, and at a backslash-LF: the cp after it is judged like its `;` twin
+  for (const text of [`echo hi${CR}cp /work/x ${CFG}/settings.json`, `# note${CR}cp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\${CR}\ncp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\\ncp /work/x ${CFG}/settings.json`]) {
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(text, o).decision, 'deny', JSON.stringify(text));
+  }
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data, not shell text; what the payload hands to bash is still refused
+  const L = { ...LINUX, cwd: '/work' };
+  assert.equal(evaluateBashForFiles(enc(`Write-Output 'first${CR}\nsecond'`), L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`, L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`), L).decision, 'allow');
+  const encBash = evaluateBashForFiles(enc(`bash -c "echo hi${CR}# ; cp /work/x ${CFG}/settings.json"`), { ...L, ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape inside a multi-line double-quoted PowerShell string is data, not a command substitution
+  const W = { ...WIN, cwd: 'C:\\repo', shell: 'powershell' };
+  assert.equal(evaluateBashForFiles(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`, W).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`), L).decision, 'allow');
+  const psBash = evaluateBashForFiles(`Get-Date; bash -c "echo hi${CR}# ; cp /work/x C:/u/.claude/settings.json"`, W);
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick before a line end outside quotes continues the line: allowed when benign, judged like the one-line twin when it writes a guarded file
+  for (const end of [`${CR}\n`, '\n']) {
+    assert.equal(evaluateBashForFiles(`Get-ChildItem \`${end} -Recurse`, W).decision, 'allow', JSON.stringify(end));
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(`cp \`${end}/work/x ${CFG}/settings.json`, o).decision, 'deny', JSON.stringify(end));
+  }
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell: benign CRLF allowed, a guarded cp on its second line denied (not as a CR refusal); a nested bash -c with a CR still refused
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(evaluateBashForFiles(`${iex} 'Get-Date${CR}\nGet-Location'`, W).decision, 'allow', iex);
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    const iexCp = evaluateBashForFiles(`${iex} 'Get-Date${CR}\ncp /work/x ${CFG}/settings.json'`, o);
+    assert.equal(iexCp.decision, 'deny', iex);
+    assert.doesNotMatch(iexCp.reason, /carriage return/, iex);
+    const iexBash = evaluateBashForFiles(`${iex} "bash -c 'echo hi${CR}# ; cp /work/x ${CFG}/settings.json'"`, o);
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
+  }
+});

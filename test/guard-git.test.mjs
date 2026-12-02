@@ -44,6 +44,7 @@ function evaluate(command, o = {}) {
     },
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
+    ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -2779,5 +2780,92 @@ test('#1059: a child git -c after a package runner\'s command word is git\'s opt
     "npx --store-dir /tmp/s -c 'echo hi'", 'npx --store-dir /tmp/s git -c k=v status', 'npx --logs-dir /tmp/l git -c k=v status']) {
     const v = evaluate(l);
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});
+
+// #1073: bash and zsh read a CR as part of a word and a backslash before it as an escape (not a continuation); the parser reads it as a blank. The guard refuses the text instead of reading it differently.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const script = (text) => ({ pathExists: (p) => p === resolve('/other/step.sh'), readText: (p) => (p === resolve('/other/step.sh') ? text : null) });
+  const rows = [
+    [`echo hi${CR}# ; git push`, {}],
+    [`echo hi${CR}# ; bash /other/step.sh`, script('echo other\n')],
+    [`echo a\\${CR}\ngit push`, {}],
+    [`echo a \\${CR}\ngit push`, {}],
+    [`echo a\\${CR}\nbash /other/step.sh`, script('echo other\n')],
+    ['bash /other/step.sh', script(`echo one${CR}\necho two${CR}\n`)],
+    ['source /other/step.sh', script(`echo one${CR}\n`)],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text, a comment, a script with LF lines and a CR that is only written as $'\r' stay allowed
+  for (const [command, o] of [['echo hi # note', {}], ['bash /other/step.sh', script('echo other # note\n')], ["printf 'a\\r\\n'; echo $'\\r' # note", {}]]) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // R1-S1 (R2-S1: String.raw, so the typed line holds no real CR and only the DECODED -c / eval text does): a CR the typed line only SPELLS ($'\r') but a -c / eval text DECODES to is read as a blank by the parser: `# ; git push` after it hid the push, a backslash-CR-LF joined two lines
+  for (const command of [String.raw`bash -c $'echo hi\r# ; git push'`, String.raw`bash -c $'echo a\\\r\ngit push'`, String.raw`sh -c $'echo hi\r# ; git push'`, String.raw`su -c $'echo hi\r# ; git push' u`, String.raw`eval $'echo hi\r# ; git push'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
+    const v = evaluate(command);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1: the PowerShell tool's own text may hold CRLF line ends (they are line ends there); what it hands to a POSIX shell stays refused
+  assert.equal(evaluate(`Get-Date${CR}\nGet-Location${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  const viaBash = evaluate(`Get-Date${CR}\nbash -c $'echo hi\r# ; git push'`, { shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  const viaScript = evaluate(`Get-Date${CR}\nbash /other/step.sh`, { shell: 'powershell', ...script(`echo one${CR}\n`) });
+  assert.equal(viaScript.decision, 'deny');
+  assert.match(viaScript.reason, /carriage return/);
+  // R2-F1: a backtick line continuation is everyday PowerShell; the lexer hands the span after the backtick to a nested parse, which must not refuse it
+  assert.equal(evaluate(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload (decoded -EncodedCommand, or -Command text) is PowerShell's own: CRLF is a line end there; a denied push on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluate(enc(`Get-Date${CR}\nGet-Location${CR}\n`)).decision, 'allow');
+  const encPush = evaluate(enc(`Get-Date${CR}\ngit ${'push'} origin main${CR}\n`));
+  assert.equal(encPush.decision, 'deny');
+  assert.doesNotMatch(encPush.reason, /carriage return/);
+  assert.equal(evaluate(String.raw`pwsh -c $'Get-Date\r\nGet-Location'`).decision, 'allow');
+  // R2-B1 / R2-F2: PowerShell ends a line at CRLF, at a lone CR and at LF, a comment too, and a backslash before the end is a path separator: each is judged like its `;` twin
+  const ps = (command, branch) => { const v = evaluate(command, { shell: 'powershell', branch }); return [v.decision, v.calls.branchDirs.length]; };
+  const twin = ps('Get-ChildItem C:\\ ; git push');
+  assert.ok(twin[1] > 0, 'the twin looks the branch up');
+  for (const command of [`Get-ChildItem C:\\${CR}\ngit push`, 'Get-ChildItem C:\\\ngit push', `Get-ChildItem C:\\${CR}git push`]) assert.deepEqual(ps(command), twin, JSON.stringify(command));
+  const twin2 = ps('echo hi ; git push');
+  assert.ok(twin2[1] > 0, 'the twin looks the branch up');
+  for (const command of [`echo hi${CR}git push`, `echo hi${CR}\ngit push`, `# note${CR}git push`]) assert.deepEqual(ps(command), twin2, JSON.stringify(command));
+  assert.deepEqual(ps(`# note${CR}git ${'push'} origin main`), ps(`git ${'push'} origin main`));
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data PowerShell prints, not shell text: allowed; what the payload hands to a POSIX shell is still refused
+  assert.equal(evaluate(enc(`Write-Output 'first${CR}\nsecond'`)).decision, 'allow');
+  assert.equal(evaluate(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`).decision, 'allow');
+  assert.equal(evaluate(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`)).decision, 'allow');
+  const encBash = evaluate(enc(`bash -c "echo hi${CR}# ; git ${'push'} origin main"`));
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape in a multi-line double-quoted PowerShell string is not a command substitution; the CRLF inside is data (level 0 and in a payload)
+  assert.equal(evaluate(`git commit -m "Line one\`nstill${CR}\n${CR}\nLine two"`, { shell: 'powershell' }).decision, 'allow');
+  assert.equal(evaluate(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`)).decision, 'allow');
+  const psBash = evaluate(`Get-Date; bash -c "echo hi${CR}# ; git ${'push'} origin main"`, { shell: 'powershell' });
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick right before a line end, outside quotes, continues the line in PowerShell: judged as one line
+  for (const end of [`${CR}\n`, '\n', CR]) {
+    assert.equal(evaluate(`git commit \`${end} -m "x"`, { shell: 'powershell' }).decision, 'allow', JSON.stringify(end));
+    assert.deepEqual(ps(`git \`${end}${'push'} origin main`), ps(`git ${'push'} origin main`), JSON.stringify(end));
+  }
+  assert.equal(ps(`git \`${CR}\n${'push'} origin main`)[0], 'deny');
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell (CRLF is a line end): benign allowed, a push on its second line judged like the LF twin; a nested bash -c with a CR still denied
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(ps(`${iex} 'Get-Date${CR}\nGet-Location'`)[0], 'allow', iex);
+    const crPush = ps(`${iex} 'Get-Date${CR}\ngit ${'push'} origin main'`);
+    assert.deepEqual(crPush, ps(`${iex} 'Get-Date\ngit ${'push'} origin main'`), iex);
+    assert.equal(crPush[0], 'deny', iex);
+    const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
   }
 });

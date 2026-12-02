@@ -1486,8 +1486,52 @@ function interpReadsStdin(argv) {
 const PWSH_VALUE_FLAGS = ['executionpolicy', 'windowstyle', 'workingdirectory', 'inputformat', 'outputformat', 'version', 'configurationname', 'settingsfile', 'custompipename'];
 const PWSH_VALUE_ALIASES = ['ep', 'w', 'wd', 'if', 'of', 'o', 'v', 'config'];
 
+// (#1073 R2: PowerShell text, as the bash parser below reads it. PowerShell ends a line at CRLF, at a lone CR and at LF (a `#` comment too), and a backslash before the line end is a path separator, no continuation: so every line end OUTSIDE
+// quotes is written as LF and a backslash right before one is doubled (bash then reads a literal backslash and a line end, the twin of `C:\ ; cmd`). A CR inside a quote is data PowerShell hands on as it is (to a `bash -c "…"`, which reads it as a word
+// character): it stays, and wherever that text is run as a script the nested parse refuses it. Quotes and comments are followed as the bash lexer follows them, so both read the same text outside. Only the PowerShell tool's own text and a pwsh payload go through it; bash text keeps its rules.)
+export function psLineEnds(text) {
+  const s = String(text);
+  const n = s.length;
+  let out = '';
+  let q = '';
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    if (q) {
+      out += c;
+      if (q === '"' && c === '\\' && i + 1 < n) out += s[++i];
+      else if (c === q) q = '';
+    } else if (c === '\r') {
+      if (s[i + 1] === '\n') i++;
+      out += '\n';
+    } else if (c === '\\') {
+      const nx = s[i + 1];
+      if (nx === '\n' || nx === '\r') out += '\\\\';
+      else if (nx === undefined) out += c;
+      else { out += c + nx; i++; }
+    } else if (c === '`') {
+      const nx = s[i + 1];
+      if (nx === '\n' || nx === '\r') { out += ' '; if (nx === '\r' && s[i + 2] === '\n') i++; i++; } // (R3-B3: PowerShell's line continuation: the next line goes on this one)
+      else if (nx === '`') { out += '``'; i++; } // (an escaped backtick, no continuation)
+      else out += c;
+    } else if (c === "'" || c === '"') {
+      q = c;
+      out += c;
+    } else if (c === '#' && (i === 0 || /[\s;|&(){}]/.test(s[i - 1]))) {
+      let j = i;
+      while (j < n && s[j] !== '\r' && s[j] !== '\n') j++;
+      out += s.slice(i, j);
+      i = j - 1;
+    } else out += c;
+  }
+  return out;
+}
+
 // pwsh -NoProfile -Command "script" / -c / -EncodedCommand <base64 utf16le> / positional script text
 function pwshInvocation(argv) {
+  const text = pwshText(argv);
+  return text === null ? null : psLineEnds(text);
+}
+function pwshText(argv) {
   for (let i = 1; i < argv.length; i++) {
     const f = argv[i].toLowerCase();
     if (f[0] !== '-' && f[0] !== '/') return argv.slice(i).join(' ');
@@ -2679,6 +2723,7 @@ class Parser {
   constructor(ctx, src) {
     this.ctx = ctx;
     this.src = src;
+    this.ps = false; // this text is PowerShell's own (see subParse)
     this.i = 0;
     this.queue = []; // finished segments waiting for their heredoc bodies before they are interpreted
     this.hd = []; // heredocs whose bodies start after the current line
@@ -2729,10 +2774,13 @@ class Parser {
   // Parses text found inside this one (backticks, bash -c, eval, ...) as its own script at `depth`.
   // Returns the segments that parse interpreted (used to find what a substitution prints).
   // (hold: the levels that hold the text, see emit: up. While a command is being finished (finalize) it is that command's own, ctx.upHold; from the lexer, the current text's levels and the operator being read)
-  subParse(text, depth, hold = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }]) {
+  subParse(text, depth, hold = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }], ps = false) {
     const ctx = this.ctx;
     if (depth > ctx.maxDepth) { ctx.truncated = true; return []; }
+    // (#1073 R1-S1: the text of a `bash -c $'a\rb'`, an eval or a script a pipe feeds a shell is DECODED text: it may hold a carriage return the typed line only spelled, which the shells read as a word character and this parser as a blank)
+    if (!ps && text.includes('\r')) { ctx.refused ??= CARRIAGE_RETURN; ctx.truncated = true; return []; } // (R3: ps = PowerShell's own text, a pwsh payload or a backtick span of PowerShell text: a quoted CR there is data; a POSIX shell it hands the text to reads it with ps off)
     const p = new Parser(ctx, text);
+    p.ps = ps;
     const up = ctx.up;
     const upHold = ctx.upHold;
     ctx.up = hold;
@@ -2840,7 +2888,7 @@ class Parser {
       this.i++;
     }
     this.lexedBeforePending();
-    this.subAcc.push(...this.inGroup(() => this.subParse(body, depth + 1, this.ctx.up)));
+    this.subAcc.push(...this.inGroup(() => this.subParse(body, depth + 1, this.ctx.up, this.ps)));
     return s.slice(start, this.i);
   }
 
@@ -4372,10 +4420,10 @@ class Parser {
     if (hold) hold[hold.length - 1].proc = true;
   }
 
-  runScript(seg, words, text, depth) {
+  runScript(seg, words, text, depth, ps = false) {
     // Why: `eval "$(cat f)"`: the script is f's text, judged as it is (noteWords); read again, the text `$(cat f)` would be a command word, which is split (scanned)
     if (this.noteWords(seg, words, depth, true)) return;
-    this.subParse(text, depth);
+    this.subParse(text, depth, undefined, ps);
   }
 
   runStdin(seg, depth) {
@@ -4510,10 +4558,10 @@ class Parser {
       this.tmux(argv, seg, depth);
     } else if (name === 'pwsh' || name === 'powershell') {
       const text = pwshInvocation(argv);
-      if (text) { this.markProc(); this.runScript(seg, argv.slice(1), text, depth); }
+      if (text) { this.markProc(); this.runScript(seg, argv.slice(1), text, depth, true); }
     } else if (name === 'iex' || name === 'invoke-expression') {
       const words = argv.slice(1).filter((w) => !/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/i.test(w));
-      if (words.length) this.runScript(seg, words, words.join(' '), depth);
+      if (words.length) { const text = words.join(' '); this.runScript(seg, words, this.ps ? psLineEnds(text) : text, depth, this.ps); } // (R4-B2: in PowerShell text the iex text is PowerShell, like a pwsh payload)
     } else if (name === 'start-process' || name === 'saps' || name === 'start') {
       this.startLauncher(argv, seg, name);
     } else if (name === 'cmd') {
@@ -4547,6 +4595,9 @@ export function withoutComments(src, maxDepth, expired) {
 // The reason a policy gives for a line whose parse is undecidable (see readHeredocs)
 export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells read differently (a backslash-newline or a carriage return in its body or delimiter), so it cannot be said what is body text and what is a command. Rewrite it with a plain delimiter and no trailing backslash or carriage return in the body (or write the text to a file first).';
 
+// #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
+export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'.";
+
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;
   // opts.expired: () => true once the evaluation's deadline (CPU limit or hard wall cap, see budgetExpired) has passed; scans that can run long poll it and give up (truncated)
@@ -4556,6 +4607,7 @@ export function simpleCommands(str, opts) {
   let parser = null;
   try {
     parser = new Parser(ctx, String(str ?? ''));
+    parser.ps = opts?.ps === true; // (the PowerShell tool's own text, already through psLineEnds)
     ctx.rootSrc = parser.src;
     // Why: every text of an evaluation (script, startup file, file the line wrote, heredoc body, nested frame) is parsed apart, but another text may bind BASH for the shell that runs this
     // one. The first text that can bind it ends the rewrite for every text after it; a text already rewritten before that is stale, and the policy reruns the evaluation (bashState.bound)
