@@ -9,7 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
-import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
@@ -608,20 +608,30 @@ test('writeRunRecord: a stored cost section too big for the replacement refuses 
 
 // Failure caught (R4-B1): once a first booking existed, the stored cost section was still carried whole, so a section too big for the replacement refused the write for good (#1035) although
 // prCost rebuilds the total from the booking's frozen base plus later bookings and never reads that section. The replacement is written without it and the total does not move.
-test('writeRunRecord: in bookings mode a stored cost section too big for the replacement is left out, and the PR total is unchanged', () => {
+for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a stored cost section too big for the replacement is ${drifted ? 'kept (refused) when it drifted from the first booking\'s base' : 'left out, and the PR total is unchanged'}`, () => {
   const sessions = Array.from({ length: 20 }, () => randomBytes(40).toString('hex')); // random ids: the encoded record compresses, so repeated text would make the section small
   const legacy = { ...legacyCost(), sessions, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])) };
   const gh = withId(memoryGh([{ id: 7, body: storedBody({ cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
+  const stored = drifted ? { ...legacy, total: { ...legacy.total, usd: 15 } } : legacy; // R5-B1: an older CLI booked $2.50 more into the record after the first booking froze its base
   const booked = postCostBooking(gh, PR, { retries: 1 }).output;
   assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
-  gh.comments.find((c) => c.id === 7).body = storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(1300).toString('base64'), cost: legacy }); // the record grew after the booking
+  gh.comments.find((c) => c.id === 7).body = storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(1300).toString('base64'), cost: stored }); // the record grew after the booking
   assert.ok(mineBody(gh).length < 65536, `the stored comment fits GitHub (${mineBody(gh).length})`);
   const readFresh = () => readSummaryComment(gh, PR, { prNode: 'PR_node_4' });
   const before = readFresh();
   assert.equal(before.cost.mode, 'bookings', JSON.stringify(before.cost));
+  assert.equal(before.cost.warnings.includes(DRIFT), drifted, JSON.stringify(before.cost.warnings));
   const sized = (cost) => summaryBody(before, { record: { ...buildOn({ status: 'none' }), resumed: RESUMED, ...(cost ? { cost } : {}) }, sections: '', limit: 1e9 }).body.length;
   const sections = 'x'.repeat(64400 - sized(null));
-  assert.ok(sized(null) + sections.length < 64500 && sized(legacy) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
+  assert.ok(sized(null) + sections.length < 64500 && sized(stored) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
+  if (drifted) {
+    // Failure caught (R5-B1): the drifted section is the only copy of the older CLI's spend; dropping it lost that spend and silenced the drift warning.
+    const stays = mineBody(gh);
+    assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+    assert.equal(mineBody(gh), stays, 'the stored comment is unchanged');
+    assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
+    return;
+  }
   const total = JSON.stringify(before.cost.cost.total);
   const written = writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' });
   assert.ok(written.record.resumed && written.record.cost === undefined, 'the replacement was written without the cost section');

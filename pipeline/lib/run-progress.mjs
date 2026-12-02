@@ -12,6 +12,8 @@ import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
+// The warning prCost (cost-booking.mjs) gives when the run record's cost section no longer matches what the first booking froze; defined here so the writer can test for it without importing cost-booking.
+export const DRIFT = 'the run record\'s cost changed after the first booking (an older CLI booked here?): that spend is not in this total';
 export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
 
 // The record to build on: the one in the summary comment when it is readable and belongs to this PR, else a fresh one
@@ -133,14 +135,15 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     let replacement = { ...base, resumed: stamp };
     // The stored cost section is carried whole: it is the only copy of a legacy spend the first booking has not frozen yet. When it does not fit, the replacement is refused below (nothing written, no event), never shrunk.
     // Once a first booking exists (bookings mode) prCost rebuilds the total from that booking's frozen base plus the later bookings and the record's own section only feeds the old-CLI drift warning,
-    // so there the replacement is checked again without the section and written that way (R4-B1). A legacy or unavailable spend keeps the strict rule.
+    // so there the replacement is checked again without the section and written that way (R4-B1), but only while the section still matches that frozen base: a drifted one (prCost warns
+    // that the record's cost changed after the first booking) is the only copy of what an older CLI booked and keeps the strict rule (R5-B1), as do a legacy or unavailable spend.
     const carried = base.cost === undefined && fresh.record.cost !== undefined ? { ...replacement, cost: fresh.record.cost } : null;
     if (carried) {
       try {
         summaryBody(fresh, { record: carried, sections });
         replacement = carried;
       } catch (tooBig) {
-        if (tooBig?.code !== 'record-unwritable' || fresh.cost?.mode !== 'bookings') throw tooBig;
+        if (tooBig?.code !== 'record-unwritable' || fresh.cost?.mode !== 'bookings' || (fresh.cost.warnings ?? []).includes(DRIFT)) throw tooBig;
       }
     }
     summaryBody(fresh, { record: replacement, sections });
