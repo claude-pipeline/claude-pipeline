@@ -17,15 +17,15 @@ const run = (id, head, created, over = {}) => ({
 // PR 12 opened as a draft at 09:00, marked ready at 10:00
 const TIMELINE = [ev('ready_for_review', T('10:00'))];
 const commitOf = (c) => ({ sha: sha(c), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } });
-const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state, stateSeq, comments = [] } = {}) => {
+const gh = ({ runs, runsReply, timelineReply, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state, stateSeq, comments = [] } = {}) => {
   const pull = (st) => ({ number: PR, created_at: T('09:00'), draft: false, ...(st === undefined ? {} : { state: st }), ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } });
   return createFakeGh([
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feat', baseRefName: 'main', headRefOid: sha('b') } },
   ME, REPO,
   { match: '^api repos/acme/widgets/pulls/12/commits', stdoutJson: commits },
   { match: '^api repos/acme/widgets/pulls/12\\b', ...(stateSeq === undefined ? { stdoutJson: pull(state) } : { stdoutJsonSeq: stateSeq.map(pull) }) },
-  timelineFail ? { match: '^api repos/acme/widgets/issues/12/timeline', code: 1, stderr: 'gh: HTTP 502' } : { match: '^api repos/acme/widgets/issues/12/timeline', stdoutJson: TIMELINE },
-  { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
+  timelineFail ? { match: '^api repos/acme/widgets/issues/12/timeline', code: 1, stderr: 'gh: HTTP 502' } : { match: '^api repos/acme/widgets/issues/12/timeline', stdoutJson: timelineReply ?? TIMELINE },
+  { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: runsReply ?? { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
   { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: comments },
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
   { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
@@ -291,4 +291,14 @@ test('R8-B3: a head with a pull_request run linked only to other PRs is not judg
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
   assert.match((r.json.warnings ?? []).join('\n'), /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked/);
+});
+
+test('R1-B6: an earlier summary saved with CRLF line endings (a web-UI edit) still has its line carried over', () => {
+  // failure caught: splitting on \n left the heading as `### Outcome\r`, the exact lookup failed, and the next no-verdict summary dropped the finding (and warned it could not check)
+  const crlf = { ...earlierComment(EARLIER_LINE), body: earlierComment(EARLIER_LINE).body.replace(/\n/g, '\r\n') };
+  const fake = gh({ runs: closedRuns, state: 'closed', comments: [crlf] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.warnings, []);
+  assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first once: b{12}/);
 });

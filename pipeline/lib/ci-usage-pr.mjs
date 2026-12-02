@@ -13,7 +13,7 @@ export const CLOSED_PR_WARNING = 'pushed-while-ready check: the PR is no longer 
 // -> { rendered, note }: whether an earlier summary comment's sections hold a rendered summary (an Outcome section; a comment a checkpoint wrote holds only the run record), and the line of it that this module wrote (undefined if none).
 // The line is always the last of the Outcome section, so only the text under the LAST `### Outcome` heading is searched (the build text above it is free prose and may quote the line).
 export function earlierPushedNote(sections) {
-  const lines = String(sections ?? '').split('\n');
+  const lines = String(sections ?? '').split(/\r?\n/);
   const at = lines.lastIndexOf('### Outcome');
   if (at < 0) return { rendered: false, note: undefined };
   return { rendered: true, note: lines.slice(at + 1).find((l) => l.startsWith(PUSHED_READY_NOTE)) };
