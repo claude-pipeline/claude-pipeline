@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync, readFileSync, cpSync 
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluateGitCommand, VAR_BUILTINS, DIR_CHANGERS } from '../pipeline/hooks/lib/git-policy.mjs';
+import { evaluateGitCommand, plainEnvFile, VAR_BUILTINS, DIR_CHANGERS } from '../pipeline/hooks/lib/git-policy.mjs';
 import { WRAPPER_NAMES, SHELLS, INTERPRETER } from '../pipeline/hooks/lib/shell-parse.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -2617,4 +2617,176 @@ test('#746 D: a line whose loop does no work in its name and later picks by it i
   // (R3-4: the allow twin proves the refusal above comes from the pick that follows `done`, not from the shape)
   assert.equal(judged746('for v in a b; do :; done; sh ./x.sh; v=z').v.decision, 'allow');
   assert.equal(judged746('for v in a b; do :; done; sh ./$v.sh; v=z').v.decision, 'deny');
+});
+
+// ---- #746 E: a name used after `source` of a plain env file ----------------------------------------------------------------------------------------------------------------------------
+// Failure caught: `WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs` was refused ("$WT may be reassigned by the file source runs") and forced an owner-run line, although the file holds
+// only `export NAME="literal"` lines: nothing in it can move the directory or change a name the line uses. Only a file PROVEN plain (read once, the same bytes walked and proved, every line of the allow-list,
+// no write to it earlier on the line, a clean shell around it) keeps the state; every neighbour keeps today's refusal, with a hint where one helps.
+const HINT_E = /\(A sourced file the guard can follow holds only plain NAME=value \/ export NAME="value" lines\.\)/;
+const HINT_DIR = /The directory is unknown because a file was sourced; a sourced file of plain NAME=value \/ export lines keeps it\./;
+const MAY_BE = /\$WT may be reassigned by the file source runs/;
+const ENV_P = '/abs/e2e/fixtures/test-env.sh';
+const ENV_PLAIN = '# env for the e2e tests (a backtick ` in a full-line comment)\nexport API_URL="http://127.0.0.1:54321"   # it\'s the local stack\nexport TOKEN_A=\'abc\'\n\nexport PASS="abc"\nSEED_MODE=fast\n  export  PORT=4000\t# tab\n';
+const E_LINE = 'WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs';
+const E_FILES = { [ENV_P]: ENV_PLAIN, '/abs/seed-db.mjs': 'console.log(1)\n', '/abs/x.mjs': 'console.log(2)\n', '/abs/bad.mjs': `require('child_process').execSync('${PUSH_G} --force')\n`, '/work/e.sh': `${E_LINE}\n` };
+const E_DIRS = new Set(['/abs', '/abs/e2e', '/abs/e2e/fixtures']);
+function judgedE(command, files = E_FILES, o = {}) {
+  const abs = Object.fromEntries(Object.entries(files).map(([k, v]) => [resolve(k), v]));
+  const dirs = new Set([...E_DIRS].map((d) => resolve(d)));
+  const reads = [];
+  const v = evaluate(command, { cwd: '/work', ...o, readText: o.readText ?? ((p) => { const r = resolve(p); if (typeof abs[r] !== 'string') return null; reads.push(r); return abs[r]; }), pathExists: (p) => resolve(p) in abs || dirs.has(resolve(p)), readDir: (p) => (dirs.has(resolve(p)) ? [] : null) });
+  return { v, reads: [...new Set(reads)].sort() };
+}
+const readsE = (...names) => names.map((n) => resolve(n)).sort();
+
+test('#746 E: a plain env file keeps the directory and the names it does not assign (the line, zsh / bash on a script, E2 with set -a, set -euo pipefail before it); the program is read', () => {
+  const rows = [
+    [E_LINE, readsE(ENV_P, '/abs/seed-db.mjs')],
+    ['zsh /work/e.sh', readsE('/work/e.sh', ENV_P, '/abs/seed-db.mjs')],
+    ['bash /work/e.sh', readsE('/work/e.sh', ENV_P, '/abs/seed-db.mjs')],
+    ['set -a; cd /abs; source e2e/fixtures/test-env.sh; SEED=/abs/x.mjs; node $SEED', readsE(ENV_P, '/abs/x.mjs')], // E2
+    ['set -euo pipefail; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs', readsE(ENV_P, '/abs/seed-db.mjs')],
+    ['set -o pipefail; WT=/abs; cd $WT; source ./e2e/fixtures/test-env.sh; node $WT/seed-db.mjs', readsE(ENV_P, '/abs/seed-db.mjs')],
+    ['WT=/abs; cd $WT; . e2e/fixtures/test-env.sh; node $WT/seed-db.mjs', readsE(ENV_P, '/abs/seed-db.mjs')],
+    ['cd /abs; source /abs/e2e/fixtures/test-env.sh; node ./seed-db.mjs', readsE(ENV_P, '/abs/seed-db.mjs')],
+  ];
+  for (const [line, reads] of rows) {
+    const r = judgedE(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+    assert.deepEqual(r.reads, reads, line);
+  }
+  // the kept directory and value reach the judge: the program that is run is judged, not skipped
+  const bad = judgedE('WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/bad.mjs');
+  assert.equal(bad.v.decision, 'deny');
+  assert.match(bad.v.reason, /the program \$WT\/bad\.mjs contains a guarded command|the program .*bad\.mjs contains a guarded command/);
+  const bad2 = judgedE('set -a; cd /abs; source e2e/fixtures/test-env.sh; SEED=/abs/bad.mjs; node $SEED');
+  assert.equal(bad2.v.decision, 'deny');
+  assert.match(bad2.v.reason, /contains a guarded command/);
+});
+
+test('#746 E: the source is read exactly once, and what decides is the text that was walked (a stub whose second read differs changes nothing)', () => {
+  const texts = (first, second) => { let n = 0; const seen = []; return { seen, readText: (p) => { const r = resolve(p); if (r === resolve(ENV_P)) { seen.push(r); return n++ === 0 ? first : second; } if (r === resolve('/abs/seed-db.mjs')) return 'x\n'; return null; } }; };
+  const a = texts(ENV_PLAIN, 'cd /other\n');
+  const ra = judgedE(E_LINE, E_FILES, { readText: a.readText });
+  assert.equal(ra.v.decision, 'allow', ra.v.reason);
+  assert.equal(a.seen.length, 1);
+  const b = texts('cd /other\n', ENV_PLAIN);
+  const rb = judgedE(E_LINE, E_FILES, { readText: b.readText });
+  assert.equal(rb.v.decision, 'deny');
+  assert.match(rb.v.reason, MAY_BE);
+  assert.equal(b.seen.length, 1);
+});
+
+test('#746 E: a file that is not plain, assigns the used name, or is spelled in a way the proof does not cover keeps the refusal (and the hint)', () => {
+  const NOT_PLAIN = [
+    'cd /other\n', 'node(){ :; }\n', 'alias node=x\n', "trap 'cd /' EXIT\n", 'exec 3>f\n', 'set -a\n', 'eval x\n', 'source ./more.sh\n', 'export -n A\n', 'export A="$(id)"\n', 'if true; then export A=1; fi\n',
+    'PATH=/x\n', 'CDPATH=/x\n', 'HOME=/x\n', 'IFS=:\n', 'path=/x\n', 'NODE_OPTIONS=--x\n', 'NODE_ENV=test\n', 'cat <<EOF\nx\nEOF\n',
+    'A=1 export B=2\n', 'export -p\n', 'export --\n',
+    'A=(/work/*(e:\'cd /other\':))\n', 'A=([WT=7]=x)\n', 'A=(x y)\n', 'export A=(a b)\n', 'A=<(true)\n', 'A=~/x\n', 'A=`id`\n', 'A=$HOME\n', 'A="$HOME"\n', 'A="a\\b"\n', 'A=x*\n', 'A=a;b\n', 'A=a#b\n',
+    'export XDG_CONFIG_HOME="/x"\n', 'export LANG="C"\n', 'export LC_ALL="C"\n', 'export GLOBIGNORE="*"\n', 'export OPTIND=1\n', 'export REPLY=1\n', 'export GIT_DIR="/x"\n', 'export GH_REPO="o/r"\n', 'export a="x"\n',
+    'A=1\r# x; cd /other\nexport B="y"\n', 'A=1\n\u0001B=2\n', 'A=1 # ok\nA=2\x1b[0m\n',
+  ];
+  for (const text of NOT_PLAIN) {
+    const r = judgedE(E_LINE, { ...E_FILES, [ENV_P]: text });
+    assert.equal(r.v.decision, 'deny', JSON.stringify(text));
+    assert.match(r.v.reason, MAY_BE, JSON.stringify(text));
+    assert.match(r.v.reason, HINT_E, JSON.stringify(text));
+  }
+  // the file assigns the very name the line uses
+  const same = judgedE(E_LINE, { ...E_FILES, [ENV_P]: 'export WT="/x"\n' });
+  assert.equal(same.v.decision, 'deny');
+  assert.match(same.v.reason, MAY_BE);
+  const ROWS = [
+    ['WT=/abs; ENVF=e2e/fixtures/test-env.sh; cd $WT; source $ENVF; node $WT/seed-db.mjs'], // not the exact file
+    ['WT=/abs; cd $WT; source test-env.sh; node $WT/seed-db.mjs', { '/abs/test-env.sh': ENV_PLAIN }], // no slash: a PATH search
+    ['WT=/abs; cd $WT; source e2e/fixtures/*.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/fixtures/test-env.sh extra; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; builtin source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/fixtures/missing.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; [ -f e2e/fixtures/test-env.sh ] && source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; true && source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/fixtures/test-env.sh | cat; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/fixtures/test-env.sh &; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; if true; then source e2e/fixtures/test-env.sh; fi; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; for i in 1; do source e2e/fixtures/test-env.sh; done; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; (source e2e/fixtures/test-env.sh); node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/fixtures/test-env.sh 2>/dev/null; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; A=1 source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source "e2e/fixtures/test-env.sh"; node $WT/seed-db.mjs'],
+    ['WT=/abs; cd $WT; source e2e/../e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'], // a `..` component: the filesystem may follow a link first
+    ['WT=/abs; cd $WT; source e2e/./fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ["WT=/abs; cd $WT; source '~/env.sh'; node $WT/seed-db.mjs", { '/home/u/env.sh': ENV_PLAIN }], // a tilde in any form is the home or a literal directory: not proven
+    ['WT=/abs; cd $WT; source ~/env.sh; node $WT/seed-db.mjs', { '/home/u/env.sh': ENV_PLAIN }],
+    ['WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs', { [`${ENV_P}.zwc`]: 'x' }], // a compiled sibling zsh would read instead
+    // written, or possibly changed, earlier on the line
+    ["echo 'cd /other' > /abs/e2e/fixtures/test-env.sh; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/x.mjs"],
+    ['make env; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['npm run x; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    // a caller-side change of what a name means or how the shell reads
+    ['declare -n REF=WT; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['typeset -n REF=WT; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['export OTHER=1; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['readonly OTHER=1; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    ['eval "declare -n REF=WT"; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs'],
+    // the frame it runs in
+    ['zsh -o x /work/e.sh'],
+    ['zsh /work/e.sh', { '/home/u/.zshenv': '' }], // a startup file that exists, even empty
+    ['BASH_ENV=/work/none.sh bash /work/e.sh'],
+    ['A=1 bash /work/e.sh'],
+    ['bash -x /work/e.sh'],
+    ['env bash /work/e.sh'],
+  ];
+  for (const [line, extra = {}] of ROWS) {
+    const r = judgedE(line, { ...E_FILES, ...extra });
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, MAY_BE, `${line} -> ${r.v.reason}`);
+  }
+  // a state hazard before the source (the walk already lost the directory there): refused by that rule, or by this one, never allowed
+  for (const line of ['shopt -s expand_aliases', "trap 'X' DEBUG", 'emulate sh', 'set -o posix', 'alias node=x', 'f(){ :; }']) {
+    const r = judgedE(`${line}; WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs`);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, /^(?:\$WT may be reassigned by the file source runs|cannot tell which directory this runs in)/, `${line} -> ${r.v.reason}`);
+  }
+  // the frame it runs in: an outer nameref, a function body (other, earlier rules refuse these as well: never allowed)
+  for (const line of ['declare -n WT=OTHER; source /work/e.sh', 'f(){ WT=/abs; cd $WT; source e2e/fixtures/test-env.sh; node $WT/seed-db.mjs; }; f']) {
+    const r = judgedE(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, /\$WT (?:is assigned more than once|may be reassigned)/, `${line} -> ${r.v.reason}`);
+  }
+  // (the hint is for the refusal after a source the guard could not follow)
+  assert.match(judgedE(E_LINE, { ...E_FILES, [ENV_P]: 'cd /other\n' }).v.reason, HINT_E);
+});
+
+test('#746 E: a directory lost to a source says so (E2 with a file that is not plain); once the directory is known again and lost for another reason the hint is gone', () => {
+  const e2 = judgedE('set -a; cd /abs; source e2e/fixtures/test-env.sh; SEED=/abs/x.mjs; node $SEED', { ...E_FILES, [ENV_P]: 'cd /other\n' });
+  assert.equal(e2.v.decision, 'deny');
+  assert.match(e2.v.reason, /^cannot tell which directory this runs in, so which \$SEED runs/);
+  assert.match(e2.v.reason, HINT_DIR);
+  const lost = judgedE('source ./g.sh; node ./x.mjs', { ...E_FILES, '/work/g.sh': 'cd /other\n' });
+  assert.equal(lost.v.decision, 'deny');
+  assert.match(lost.v.reason, /^cannot tell which directory this runs in, so which \.\/x\.mjs runs/);
+  assert.match(lost.v.reason, HINT_DIR);
+  // the same diagnostic after the source: the directory known again by a cd, then unknown for another reason: no source hint
+  const other = judgedE('source ./g.sh; cd /abs; cd "$UNSET"; node ./x.mjs', { ...E_FILES, '/work/g.sh': 'cd /other\n' });
+  assert.equal(other.v.decision, 'deny');
+  assert.match(other.v.reason, /^cannot tell which directory this runs in, so which \.\/x\.mjs runs/);
+  assert.doesNotMatch(other.v.reason, HINT_DIR);
+  // a plain refusal of the same message with no source on the line has none either
+  const none = judgedE('cd "$UNSET"; node ./x.mjs');
+  assert.equal(none.v.decision, 'deny');
+  assert.doesNotMatch(none.v.reason, HINT_DIR);
+});
+
+test('#746 E: plainEnvFile reads a file shaped like the real 98-line env file (comments with a backtick and an apostrophe, export lines with trailing comments) and nothing the parser reads differently', () => {
+  const lines = ['# Local test environment (the values are harmless literals)', '# the keys below come from `supabase status`', ''];
+  for (let k = 0; k < 95; k++) lines.push(k % 7 === 0 ? `export NAME_${k}="value-${k}"   # it's number ${k}` : `export NAME_${k}="value-${k}"`);
+  const text = lines.join('\n') + '\n';
+  assert.equal(text.split('\n').length, 98 + 1);
+  const names = plainEnvFile(text, { env: {} });
+  assert.ok(names instanceof Set);
+  assert.equal(names.size, 95);
+  // a value or a line the allow-list does not cover, a control character, and a line the parser would read as two commands
+  for (const bad of ['export A=\'x\'y\n', 'export A="x"y\n', 'export A=x;export B=y\n', 'export A=x && cd /\n', 'A=1 B=2 export C\n', 'export A=\u0000\n', 'export A="x\n', 'export  A=(x)\n']) assert.equal(plainEnvFile(bad, { env: {} }), null, JSON.stringify(bad));
+  assert.equal(plainEnvFile('A=1 B="2"\nexport C D=3\n', { env: {} })?.size, 4);
 });

@@ -1610,7 +1610,7 @@ function pathRunRefusal(rec, dir, ctx) {
   const spelled = (r) => isNodeModulesOrPipelineHome('/' + path.posix.normalize(r));
   const asPath = home.replace(/\\/g, '/'), asShell = home.replace(/\\(.)/g, '$1');
   if (spelled(asPath) && (!isNodeModulesOrPipelineHome('/' + asShell) || spelled(asShell))) return null;
-  if (dir === null && !path.isAbsolute(home)) return deny(`cannot tell which directory this runs in, so which ${word0} runs cannot be verified. Use an absolute path, or chain the cd with &&. (A virtualenv or other program after a cd the guard cannot follow: run it from a known directory or by its full path.)`);
+  if (dir === null && !path.isAbsolute(home)) return deny(`cannot tell which directory this runs in, so which ${word0} runs cannot be verified. Use an absolute path, or chain the cd with &&. (A virtualenv or other program after a cd the guard cannot follow: run it from a known directory or by its full path.)${sourceDirHint(ctx)}`);
   const abs = path.resolve(dir ?? ctx.cwd, home);
   checkDeadline(ctx.budget);
   if (isNodeModulesOrPipelineHome(abs)) return null;
@@ -1647,7 +1647,7 @@ function checkScriptFile(sf, dir, ctx, level) {
   // a relative script after a cd that may not have run: which file runs is unknown, never the starting directory's
   // (a scan word is a guess at a file name, not a script: it is looked up in the starting directory instead)
   // Why: a `~/…` word (also the as-written reading of an rc glob such as ~/.psqlrc-*) is the home, whatever directory the line is in
-  if (dir === null && sf.kind !== 'scan' && !path.isAbsolute(home) && !(sf.candidate && /^~(?:\/|$)/.test(sf.file))) return deny(`cannot tell which directory this runs in, so which ${sf.file} runs cannot be verified. Use an absolute path, or chain the cd with &&.`);
+  if (dir === null && sf.kind !== 'scan' && !path.isAbsolute(home) && !(sf.candidate && /^~(?:\/|$)/.test(sf.file))) return deny(`cannot tell which directory this runs in, so which ${sf.file} runs cannot be verified. Use an absolute path, or chain the cd with &&.${sourceDirHint(ctx)}`);
   const abs = path.resolve(dir ?? ctx.cwd, home);
   checkDeadline(ctx.budget);
   // a script the line itself wrote (or may have written) before this command is judged on every content it may hold, as well as on the file as it is now
@@ -1703,6 +1703,7 @@ function judgeScriptText(text, sf, abs, dir, ctx, level) {
   // (#352: the file being judged -- a cd the guard cannot follow in it, `cd "${0:A:h:h}"`, may have taken the commands after it somewhere near it: see selfDirs)
   const outerSelf = ctx.selfScript;
   if (!sf.sourced && path.isAbsolute(abs)) ctx.selfScript = abs;
+  if (sf.sourced && !sf.candidate) sf.walked = { abs, text }; // (#746 E: the very text that is walked is the text a plain-env proof is made on; see plainSourceNames)
   let v;
   try {
     v = judgeScoped(text, dir, ctx, level, sf, !sf.sourced && !sf.inline); // (#609 R1: an eval-fed text runs in the caller's shell, not a child's)
@@ -1932,7 +1933,7 @@ function checkJoinedScripts(sf, dir, ctx, level) {
     if (Object.hasOwn(pc, 'text')) { parts.push([pc.text]); continue; }
     const w = pc.file;
     const home = w === '~' || w.startsWith('~/') ? ctx.home + w.slice(1) : w;
-    if (dir === null && sf.kind !== 'scan' && !path.isAbsolute(home)) return deny(`cannot tell which directory this runs in, so which ${w} runs cannot be verified. Use an absolute path, or chain the cd with &&.`);
+    if (dir === null && sf.kind !== 'scan' && !path.isAbsolute(home)) return deny(`cannot tell which directory this runs in, so which ${w} runs cannot be verified. Use an absolute path, or chain the cd with &&.${sourceDirHint(ctx)}`);
     const abs = path.resolve(dir ?? ctx.cwd, home);
     checkDeadline(ctx.budget);
     const text = ctx.readText(abs);
@@ -2500,6 +2501,7 @@ function judgeScopedIn(text, dir, ctx, level, sf, child) {
   const savedTaint = new Set(ctx.tainted);
   const savedUnsure = new Set(ctx.unsureVars);
   const spec = markChildState(ctx);
+  ctx.cleanNext = sf.cleanChild === true; // (#746 E: evalString reads and clears it at once: only a fresh `zsh f` / `bash f` with no startup file to read starts a clean frame)
   try {
     return evalString(text, dir, ctx, level + 1, child);
   } finally {
@@ -2573,7 +2575,7 @@ function checkCandidateScripts(sf, dir, ctx, level) {
     }
   }
   // after a cd that may not have run, a relative word (or a glob over one) names a file in an unknown directory
-  if (dir === null && sf.kind !== 'scan' && sf.words.some((w) => !path.isAbsolute(expand(w)))) return deny('cannot tell which directory this runs in, so which script it runs cannot be verified. Use an absolute path, or chain the cd with &&.');
+  if (dir === null && sf.kind !== 'scan' && sf.words.some((w) => !path.isAbsolute(expand(w)))) return deny('cannot tell which directory this runs in, so which script it runs cannot be verified. Use an absolute path, or chain the cd with &&.' + sourceDirHint(ctx));
   const lines = execLinesOf(sf, expand, assignedOf(ctx));
   if (lines.over) return deny('too many readings of the program word (a default or assigned word) to judge, so what it runs cannot be verified. Write the command out.');
   for (const line of lines) {
@@ -3497,8 +3499,85 @@ function judgeReadings(str, startDir, ctx, level, names, saved) {
   }
 }
 
+// #746 E: a file `source` runs is PLAIN when every line of it is blank, a comment, or `NAME=value` / `export NAME[=value]` with a value from a short allow-list and a NAME no shell or tool reads for what it does. Such a file
+// changes no directory, defines nothing and can assign nothing the guard watches but the names it spells, so the walk goes on with what it knew. Proved on the TEXT (a control character other than a newline or tab
+// refuses it, whatever it would do), line by line, and checked against the parser's reading of the same text: the names and values the parser sees are exactly the ones the line spells.
+const SOURCE_PLAIN_HINT = ' (A sourced file the guard can follow holds only plain NAME=value / export NAME="value" lines.)';
+const sourceDirHint = (ctx) => (ctx.dirLostBySource === true ? ' The directory is unknown because a file was sourced; a sourced file of plain NAME=value / export lines keeps it.' : '');
+const ENV_VALUE = String.raw`(?:[A-Za-z0-9_@%+:,./-]*|"[^"$\x60\\]*"|'[^']*')`;
+const ENV_ITEM = new RegExp(`^([A-Z][A-Z0-9_]*)(?:=(${ENV_VALUE}))?(?=[ \t]|$)`);
+const ENV_OUT = /^(?:ARGV0|XDG_CONFIG_HOME|LANG|LC_\w*|TMPPREFIX|GLOBIGNORE|EXECIGNORE|OPTIND|REPLY|FUNCNEST|NULLCMD|READNULLCMD)$/;
+const envNameOk = (n) => !SPECIAL_NAMES.test(n) && !ENV_OUT.test(n);
+const envUnquote = (v) => (v.length >= 2 && (v[0] === '"' || v[0] === "'") ? v.slice(1, -1) : v);
+// one line: 'skip' (blank or comment), { exp, items: [{ name, value | null }] }, or null (anything else)
+function envLine(line) {
+  if (/^[ \t]*(?:#.*)?$/.test(line)) return 'skip';
+  let rest = line.replace(/^[ \t]+/, '');
+  const exp = /^export[ \t]+/.exec(rest);
+  if (exp) rest = rest.slice(exp[0].length);
+  const items = [];
+  for (;;) {
+    const m = ENV_ITEM.exec(rest);
+    if (!m || !envNameOk(m[1]) || (m[2] === undefined && !exp)) return null;
+    items.push({ name: m[1], value: m[2] === undefined ? null : envUnquote(m[2]) });
+    rest = rest.slice(m[0].length).replace(/^[ \t]+/, '');
+    if (rest === '' || rest[0] === '#') return { exp: Boolean(exp), items };
+  }
+}
+export function plainEnvFile(text, { env } = {}) {
+  if (typeof text !== 'string' || text.length > 1048576 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) return null;
+  const lines = text.split('\n').map(envLine);
+  if (lines.some((l) => l === null)) return null;
+  const real = lines.filter((l) => l !== 'skip');
+  const cmds = simpleCommands(text, { env });
+  if (cmds.truncated || cmds.undecidable || cmds.dynamic || cmds.dynamicOther || cmds.ctlBroken || (cmds.heredocSpans?.length ?? 0) > 0 || cmds.length !== real.length) return null;
+  const names = new Set();
+  for (const [k, c] of cmds.entries()) {
+    const l = real[k];
+    if ((c.depth ?? 0) > 0 || (c.up?.length ?? 0) > 0 || (c.loops?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean) || (c.redirects?.length ?? 0) > 0 || (c.subWords?.size ?? 0) > 0 || (c.sep !== ';' && c.sep !== '\n') || c.pipe === true || c.bg === true) return null;
+    const want = l.items.map((x) => (x.value === null ? x.name : `${x.name}=${x.value}`));
+    if (l.exp) {
+      if (Object.keys(c.env ?? {}).length > 0 || c.argv[0] !== 'export' || c.argv.length - 1 !== want.length || !want.every((w, j) => c.argv[j + 1] === w)) return null;
+    } else if (c.argv.length > 0 || Object.keys(c.env ?? {}).join() !== l.items.map((x) => x.name).join() || !l.items.every((x) => c.env[x.name] === x.value)) return null;
+    for (const x of l.items) names.add(x.name);
+  }
+  return names;
+}
+const SOURCE_CALLER_WORDS = new Set(['declare', 'typeset', 'local', 'readonly', 'export', 'integer', 'float', 'nameref', 'builtin', 'command', 'eval', 'exec', 'source', '.', 'coproc']);
+const SOURCE_OPERAND = /^(?:source|\.)[ \t]+([A-Za-z0-9_@%+=:,.\/-]+)[ \t]*$/;
+// The names a `source` of a PROVEN plain file assigns (a Set), or null: nothing proven, the walk forgets everything as before. Every condition is a way the retention could be wrong, see #746 (Rev 2 - 4).
+function plainSourceNames(c, cmds, i, sf, dir, ctx, str) {
+  const w = sf?.walked;
+  if (!w || sf.candidate || sf.ambiguous || sf.joined || sf.pathSearch || cmds.truncated || cmds.ctlBroken || !subshellsTrusted(cmds)) return null;
+  if ((c.argv[0] !== 'source' && c.argv[0] !== '.') || c.argv.length !== 2 || Object.keys(c.env ?? {}).length > 0 || (c.redirects ?? []).length > 0 || c.spawn === true || c.viaRunner || c.negated === true) return null;
+  if ((c.depth ?? 0) > 0 || (c.up?.length ?? 0) > 0 || c.sep === '&&' || c.sep === '||' || c.pipe === true || c.bg === true || c.maybeBg === true || mayNotRun(cmds, flowStart(cmds), i)) return null;
+  // the operand: one unquoted literal word with a slash, no tilde, no `..` (the filesystem may follow a link first), no `.` but a leading one
+  const word = SOURCE_OPERAND.exec(c.raw ?? '')?.[1];
+  if (word === undefined || word !== c.argv[1] || !word.includes('/') || word.split('/').slice(1).some((p) => p === '..' || p === '.') || word.startsWith('../') || (dir === null && !path.isAbsolute(word))) return null;
+  const abs = path.resolve(dir ?? ctx.cwd, word);
+  if (abs !== w.abs || unmodelledBefore(ctx.writeFrames)) return null;
+  const opts = { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: false };
+  if (writtenTo(ctx.writeFrames, abs, opts) !== null || ctx.pathExists(abs + '.zwc') || writtenTo(ctx.writeFrames, abs + '.zwc', opts) !== null) return null;
+  // what came before it in this frame: nothing that gives a name an attribute, reads the shell differently, defines a function or runs text of its own
+  if (definesFunction(str, cmds) || cmds.slice(0, i).some((x) => isStateHazard(x) || (x.argv.length > 0 && SOURCE_CALLER_WORDS.has(baseName(x.argv[0]))))) return null;
+  return plainEnvFile(w.text, { env: ctx.env });
+}
+// A fresh shell started as exactly `zsh FILE` / `bash FILE` whose startup files are all missing: the frame its script is walked in is clean.
+function cleanChildStart(c, sf, startupList, dir, ctx) {
+  if (sf.kind !== 'shell' || sf.sourced || sf.candidate || sf.ambiguous || sf.joined || sf.pathSearch || c.argv.length !== 2 || (c.argv[0] !== 'zsh' && c.argv[0] !== 'bash')) return false;
+  if (Object.keys(c.env ?? {}).length > 0 || (c.redirects ?? []).length > 0 || c.spawn === true || c.viaRunner || !/^(?:zsh|bash)[ \t]+[^\s;&|<>$`"'\\]+[ \t]*$/.test(c.raw ?? '')) return false;
+  return startupList.every((st) => {
+    if (!st.implicit || st.ambiguous || /[$`]/.test(st.file)) return false;
+    const p = path.resolve(dir ?? ctx.cwd, st.file === '~' || st.file.startsWith('~/') ? ctx.home + st.file.slice(1) : st.file);
+    return typeof ctx.readText(p) !== 'string' && !ctx.pathExists(p);
+  });
+}
+
 function evalString(str, startDir, ctx, level, child = false) {
   checkDeadline(ctx.budget);
+  const cleanFrame = level === 0 || ctx.cleanNext === true; // (#746 E: the top frame of the line, or of a script a fresh shell was started on)
+  ctx.cleanNext = false;
+  let lostBySource = false; // (#746 E': the directory was lost to a file the guard could not follow, and is not known again since)
   if (level > MAX_NESTING) return deny('pipeline job start / alias is nested too deeply to verify.');
   const cmds = simpleCommands(str, { env: ctx.env, bashState: ctx.bashState, expired: () => budgetExpired(ctx.budget) }); // a scan that outlasts the deadline gives up: truncated, so denied
   // #452: the group form `cd d || { echo "no d" >&2; exit 1; }; git push`, read by shell-parse's exitFollows, the files guard's rule (a group entered by ||, its last command a plain exit, no redirection on its closer)
@@ -3752,6 +3831,8 @@ function evalString(str, startDir, ctx, level, child = false) {
     if (i >= cmds.length) break;
     const c = cmds[i];
     if (chdirBase !== undefined) { dir = chdirBase; chdirBase = undefined; }
+    if (dir !== null) lostBySource = false;
+    ctx.dirLostBySource = lostBySource && dir === null;
     const argv = c.argv;
     // (#529: the spans that ended before this command are settled, the ones it is in opened. A variable a span assigned is unsure from here on: a command that reads it is refused, as for one a sourced file may have set)
     if (spans.length > 0 && settleSpans(i)) {
@@ -3828,6 +3909,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     const name = baseName(argv[0]);
     let verdict = null;
     const judged0 = ctx.judgedTexts ?? 0;
+    let sourceRec = null; // (#746 E: the record of the file a `source` names, which carries the text that was walked)
     let sourceGone = false; // (#555: the file a `source` names is plainly spelled and does not exist, not even as a dangling link: nothing runs; #630)
     // (#903 A: a setting that gives a package runner its shell text or its shell; before the command-name switch, so a runner that was unwrapped to `git` / `gh` / `cd` is read too. The command's own env is a source as well: its prefix and an `env` / `sudo` wrapper's)
     if (isRunnerCommand(c, argv.map((w) => expandVars(w, ctx)))) {
@@ -3905,6 +3987,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       const sf = verdict ? null : scriptFileOf(argv, c.raw, str);
       if (sf && (name === 'source' || name === '.')) {
         sf.sourced = true;
+        sourceRec = sf;
         const word = sf.candidate || sf.ambiguous || sf.joined ? '' : expandVars(sf.file, ctx);
         sourceGone = /^[\w./~@+-]+$/.test(word) && (!word.includes('~') || /^~(?:\/|$)/.test(word)) && !word.startsWith('/dev/') && (dir !== null || path.isAbsolute(word) || /^~(?:\/|$)/.test(word)) && (() => { const abs = path.resolve(dir ?? ctx.cwd, /^~(?:\/|$)/.test(word) ? ctx.home + word.slice(1) : word); return !ctx.pathExists(abs) && !ctx.lexists(abs); })();
       }
@@ -3915,6 +3998,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       // a shell runs its startup files (BASH_ENV, ENV, ZDOTDIR/.zshenv ...) BEFORE the script it was given, so they are judged first, in the
       // order the shell reads them, and what they change (a branch switch) is what the script and the feeds are then judged against
       const startupList = startupFilesOf(c, cmds, { env: ctx.env, inherited: (n) => knownValues(ctx, n), exec: sf?.kind === 'exec' });
+      if (sf && cleanChildStart(c, sf, startupList, dir, ctx)) sf.cleanChild = true;
       // Why: BASH_ENV / ENV are sourced by the shell that then runs the script, so the variables they set are in the script's environment (judged as sourced, inside
       // withStartupScope: the prefix first, then the file, then the script); the line itself keeps none of it
       const judgeRest = () => {
@@ -3979,11 +4063,18 @@ function evalString(str, startDir, ctx, level, child = false) {
     if (SOURCING.includes(name)) {
       // what the sourced file did is not modelled: every later command sees an unknown directory, branch and variables
       // (#505: a file that was read and walked (a git change in it, or a write below .git, was recorded or marked unknown by that walk) leaves the branches as they are; only one never walked -- missing, a name known at run time -- marks every branch unknown)
-      forgetState((ctx.judgedTexts ?? 0) <= judged0 && !sourceGone); // (#555: a missing file marks no branch; a name known at run time, or a file that exists but was not walked, still does)
-      for (const k of Object.keys(ctx.vars)) { delete ctx.vars[k]; ctx.unsureVars.add(k); }
+      // (#746 E: a file PROVEN plain keeps the directory, the branches and every name it does not assign; the names it assigns are unsure from here on)
+      const plain = cleanFrame ? plainSourceNames(c, cmds, i, sourceRec, dir, ctx, str) : null;
+      if (plain) {
+        for (const k of plain) { delete ctx.vars[k]; ctx.unsureVars.add(k); }
+      } else {
+        forgetState((ctx.judgedTexts ?? 0) <= judged0 && !sourceGone); // (#555: a missing file marks no branch; a name known at run time, or a file that exists but was not walked, still does)
+        lostBySource = true;
+        for (const k of Object.keys(ctx.vars)) { delete ctx.vars[k]; ctx.unsureVars.add(k); }
+      }
       // the check above ran before these became unsure: run it again for what follows (`F=run.sh; source env.sh; bash "$F"`)
       const unsure = unsureVarReachingCommand(cmds.slice(i + 1), ctx);
-      if (unsure !== null) return deny(`$${unsure} may be reassigned by the file ${name === '.' ? '.' : 'source'} runs, so its value at run time cannot be verified. Use it before sourcing, or write the value out.`);
+      if (unsure !== null) return deny(`$${unsure} may be reassigned by the file ${name === '.' ? '.' : 'source'} runs, so its value at run time cannot be verified. Use it before sourcing, or write the value out.${plain ? '' : SOURCE_PLAIN_HINT}`);
     }
   }
   // #482: a group whose exit ends the text is restored here too (ctx.branches is shared with the caller of a nested text: it must not keep every branch name forgotten)
