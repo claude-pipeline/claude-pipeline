@@ -10,7 +10,7 @@ import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
-import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { DRIFT, RESUMED_UNREADABLE, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
@@ -647,10 +647,11 @@ for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a st
 // ---- #276: a rate-limit retry re-runs the whole read -> build -> write, never re-sends a body built before the wait ---------------------------------------
 
 // The real github wrapper over a scripted gh that REMEMBERS the comments. The first PATCH answers a secondary rate limit; `duringWait` runs inside the
-// (faked) wait, the moment another writer gets in.
-function limitedGh(initial, duringWait) {
+// (faked) wait, the moment another writer gets in. `limitedVerb: 'POST'` rate-limits the first POST (the run-resumed event) instead of the first PATCH.
+function limitedGh(initial, duringWait, limitedVerb = 'PATCH') {
   const comments = initial.map((c) => ({ ...c }));
   let patches = 0;
+  let posts = 0;
   let next = 200;
   const reply = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: '' });
   const ghFn = (args, opts) => {
@@ -660,12 +661,14 @@ function limitedGh(initial, duringWait) {
     if (line.includes('comments --paginate')) return reply(comments);
     if (line.startsWith('api -X PATCH')) {
       patches += 1;
-      if (patches === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+      if (limitedVerb === 'PATCH' && patches === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       const target = comments.find((c) => `repos/${ID.repo}/issues/comments/${c.id}` === args[3]);
       target.body = JSON.parse(opts.input).body;
       return reply({ id: target.id, html_url: `https://x/${target.id}` });
     }
     if (line.startsWith('api -X POST')) {
+      posts += 1;
+      if (limitedVerb === 'POST' && posts === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       next += 1;
       comments.push({ id: next, user: { login: 'me' }, body: JSON.parse(opts.input).body });
       return reply({ id: next, html_url: `https://x/${next}` });
@@ -673,7 +676,7 @@ function limitedGh(initial, duringWait) {
     throw new Error(`unexpected ${line}`);
   };
   const gh = createGitHub({ cwd: process.cwd(), env: {}, ghFn, retry: { sleep: () => duringWait(comments), log: () => {}, now: () => 0 } });
-  return { gh, comments, patches: () => patches };
+  return { gh, comments, patches: () => patches, posts: () => posts };
 }
 const summaryComment = (comments) => comments.find((c) => c.body.startsWith(MARKERS.summary));
 
@@ -696,4 +699,16 @@ test('writeRunRecord { retry: true }: the run-resumed event is posted once even 
   const events = comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
   assert.equal(events.length, 1, 'a second event would be a duplicate: the event comment is append-only');
   assert.equal(readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record.resumed.host, 'pc-1');
+});
+
+test('writeRunRecord { retry: true }: an attempt that read an unreadable record keeps the resumed stamp and the event owed when the event post is rate limited and the retry reads an unmarked record', () => {
+  const seeded = { id: 7, user: { login: 'me' }, body: INVALID_BODY };
+  // during the wait another writer restores an ordinary, unmarked record
+  const { gh, comments } = limitedGh([seeded], (list) => { list[0].body = `${MARKERS.summary}\n\n${encodeRecord(plain())}`; }, 'POST');
+  const out = writeRunRecord(gh, PR, { record: plain(), retry: true, host: 'pc-1', now: NOW });
+  const written = readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record;
+  assert.equal(written.resumed?.host, 'pc-1', 'the retried write still carries the resumed stamp');
+  const events = comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
+  assert.equal(events.length, 1, 'and the run-resumed event the merge gate needs was posted');
+  assert.ok(out.warnings.includes(RESUMED_UNREADABLE), 'and the unreadable-record warning is still reported');
 });

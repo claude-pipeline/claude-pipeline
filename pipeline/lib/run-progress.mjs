@@ -70,15 +70,20 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // The retry re-runs the WHOLE attempt below (fresh read -> build -> resumed stamp -> event -> write) inside one gh.retrying(): a body built before a wait of up to a
-// minute would erase whatever another writer put on the comment meanwhile (#276). Nothing is carried from one attempt to the next except the fact that the
-// run-resumed event was posted (it is append-only: a re-run must not post it twice). A gh without `retrying` (a test fake) runs the attempt once.
+// minute would erase whatever another writer put on the comment meanwhile (#276). Only two facts are carried from one attempt to the next: that the
+// run-resumed event was posted (it is append-only: a re-run must not post it twice), and that an attempt read an unreadable record and so needed the resumed stamp
+// (when its event post is rate limited the next attempt may read an ordinary record, and must still stamp and post, as for an invalid `firstRead`). A gh without `retrying` (a test fake) runs the attempt once.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
   let eventPosted = false;
-  const attempt = () => writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, { eventAlreadyPosted: () => eventPosted, markEventPosted: () => { eventPosted = true; } });
+  let stampNeeded = false;
+  const attempt = () => writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, {
+    eventAlreadyPosted: () => eventPosted, markEventPosted: () => { eventPosted = true; },
+    stampWasNeeded: () => stampNeeded, markStampNeeded: () => { stampNeeded = true; },
+  });
   return retry && typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
 }
 
-// One read -> build -> write attempt of writeRunRecord. `event` is the only state that outlives an attempt. The write inside never retries on its own.
+// One read -> build -> write attempt of writeRunRecord. `event` is the only state that outlives an attempt (the event posted, the stamp needed). The write inside never retries on its own.
 function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, event) {
   const fresh = readSummaryComment(gh, pr, { prNode });
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
@@ -86,7 +91,8 @@ function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEv
   const warnings = [];
   if (!out.resumed) {
     if (fresh.status === 'ok' && fresh.record.resumed) out = { ...out, resumed: fresh.record.resumed };
-    else if (fresh.status === 'invalid' || firstRead?.status === 'invalid') {
+    else if (fresh.status === 'invalid' || firstRead?.status === 'invalid' || event.stampWasNeeded()) {
+      event.markStampNeeded();
       out = { ...out, resumed: stampResumed({ host, now, head: out.head }) };
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     } else if (firstRead?.status === 'ok' && firstRead.record?.resumed) {
