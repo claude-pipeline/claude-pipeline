@@ -2968,3 +2968,19 @@ test('#991 R3: `npm ci` judges the node_modules of every directory above the cwd
   r991(['npm ci'], 'allow', ws('{"workspaces":["packages/*"]}', { realpath: (p) => p }));
   r991(['npm ci', 'npm --prefix /tmp/p ci'], 'deny', { ...lnk('/tmp/p/node_modules', '/home/u/.claude/projects/-repo'), cwd: '/tmp/p' });
 });
+
+// Failure caught (R4-B1 / R4-B2): the workspace walker stopped silently at its limits (64 found, 256 entries ...) and judged the partial list, so the 65th package of `packages/*` with a node_modules linked into a protected
+// folder passed while `npm ci` still emptied it; a segment with `?`, `[..]` or `{..}` was matched as a literal name, so `packages/app-?` found no package at all.
+test('#991 R4: `npm ci` refuses when the workspace list is cut by a limit, and reads a `?` / `[..]` / `{..}` workspace segment as any name', () => {
+  const many = Array.from({ length: 65 }, (_, i) => `p${String(i).padStart(2, '0')}`);
+  const wsAt = (json, names, linked) => ({ existsSync: (p) => p === `/tmp/p/packages/${linked}/node_modules`, realpath: (p) => (p === `/tmp/p/packages/${linked}/node_modules` ? R_C : p), cwd: '/tmp/p',
+    readText: (p) => (p === '/tmp/p/package.json' ? json : null), readDir: (p) => (p === '/tmp/p/packages' ? names : p === '/tmp/p' ? ['packages'] : null) });
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', many, 'p64')); // the 65th package of a pattern
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', [...Array.from({ length: 256 }, (_, i) => `q${i}`), 'z'], 'z')); // past the 256 entries read
+  r991(['npm ci'], 'deny', wsAt(`{"workspaces":[${Array.from({ length: 32 }, (_, i) => `"x${i}"`).join(',')},"packages/a"]}`, ['a'], 'a')); // past the 32 patterns
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'app-a'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-[ab]"]}', ['app-a', 'app-b'], 'app-b'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/{app-a,lib}"]}', ['app-a', 'lib'], 'lib'));
+  r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/*"]}', many.slice(0, 64), 'none')); // a full list of 64, none linked: complete, allowed
+  r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'none'));
+});

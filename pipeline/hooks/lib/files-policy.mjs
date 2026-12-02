@@ -5926,7 +5926,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
     return landings(e, dirs);
   };
-  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found.
+  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 found, 32 patterns, 256 entries, 64 under a `**`, depth 6) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with `?`, `[..]` or `{..}` reads as `*` (over-reading is allowed, a missed workspace is not).
   // Read with the guard's own readText / readDir; a package.json that is missing, too big or not JSON declares none.
   const workspaceModules = (proj) => {
     let ws;
@@ -5934,21 +5934,24 @@ function evaluateBashForFilesFrame(command, opts) {
     if (ws && !Array.isArray(ws)) ws = ws.packages;
     if (!Array.isArray(ws)) return [];
     const found = [];
+    let cut = false;
     const walk = (base, segs, depth) => {
-      if (found.length >= 64 || depth > 6) return;
+      if (found.length >= 64 || depth > 6) { cut = true; return; }
       if (!segs.length) { found.push(pathsFor().join(base, 'node_modules')); return; }
       const [sg, ...rest] = segs;
       if (sg === '.' || sg === '') return walk(base, rest, depth + 1);
-      if (!/[*?[]/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
+      if (!/[*?[{]/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
       if (sg === '**') walk(base, rest, depth + 1); // (zero levels)
       const names = ctx.readDir(base);
       if (!Array.isArray(names)) return;
-      if (sg === '**') { for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
-      const re = new RegExp(`^${sg.split('*').map(escapeRe).join('.*')}$`);
+      if (sg === '**') { if (names.length > 64) cut = true; for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
+      const re = new RegExp(`^${/[?[{]/.test(sg) ? '.*' : sg.split('*').map(escapeRe).join('.*')}$`);
+      if (names.length > 256) cut = true;
       for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
     };
+    if (ws.length > 32) cut = true;
     for (const w of ws.slice(0, 32)) if (typeof w === 'string' && !w.startsWith('!') && !isAbs(w)) walk(proj, toPosix(w).split('/'), 0);
-    return found;
+    return cut ? null : found;
   };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
   // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
@@ -5998,11 +6001,13 @@ function evaluateBashForFilesFrame(command, opts) {
           }
           if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
             if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
+            let wsCut = false;
             let absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
             if (r.tree) {
               // (R3-B1: a plain `npm ci` finds its project by walking up from the directory: the node_modules of each directory above counts too. R3-B2: it also empties the node_modules of every declared workspace of that project)
               if (r.up && !isAbs(e) && !/[*?[`$]/.test(e)) absP = absP.flatMap((p) => { const up = [p]; for (let q = pathsFor().dirname(pathsFor().dirname(p)); up.length < 64; q = pathsFor().dirname(q)) { up.push(pathsFor().join(q, 'node_modules')); if (pathsFor().dirname(q) === q) break; } return up; });
-              absP = unique(absP.flatMap((p) => [p, ...workspaceModules(pathsFor().dirname(p))]));
+              absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; return [p, ...(wm ?? [])]; }));
+              if (wsCut) return deny(`${verbD} ${target}, in a project with more workspaces (or a deeper pattern) than the guard lists, so the node_modules \`npm ci\` empties cannot all be checked; name fewer workspaces or run it elsewhere (${PROTECTED_MSG})`); // (R4-B1: an incomplete list is no list)
             }
             if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || absP.some((p) => !/[*?[`$]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api))))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
             continue;
