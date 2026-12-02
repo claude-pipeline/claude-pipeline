@@ -257,7 +257,13 @@ const stateful = (s, comments = [], repos = {}) => {
 const ensureStateful = (s) => (typeof s.fake.comments === 'function' ? s : stateful(s));
 function existing(record, sections = '') {
   let body = '';
-  writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections });
+  try {
+    writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections });
+  } catch (err) {
+    // a fixture record whose comment is over the size limit (#1003's "too big to freeze" base): writeSummaryComment refuses it (#1035), the decoder needs only the marker and the record
+    if (err.code !== 'record-unwritable') throw err;
+    body = `${MARKERS.summary}\n\n${encodeRecord(record)}`;
+  }
   return { id: 77, user: { login: 'me' }, body, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' };
 }
 // The PR already holds this summary comment (and nothing else): a fresh stateful gh.
