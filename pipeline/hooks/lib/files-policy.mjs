@@ -3826,7 +3826,8 @@ function collectVars(cmds, ctx) {
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
       // (a copy assignReadings pinned to a value it worked out still depends on the names its assignment reads: `n=1; : $((n+=6)); S=s$n.sh`)
-      const srcs = [...[g.v, ...(aPins?.handled?.has(k) ? raws.get(k) ?? [] : [])].flatMap((x) => [...x.matchAll(/\$\{?(\w+)/g)])].map((m) => m[1]);
+      // (R2-F1: a name that appends to itself (`out="$out/x"`) is not a source of itself: base behaviour)
+      const srcs = [...[g.v, ...(aPins?.handled?.has(k) ? raws.get(k) ?? [] : [])].flatMap((x) => [...x.matchAll(/\$\{?(\w+)/g)])].map((m) => m[1]).filter((n) => n !== k);
       // #1076: a name copied from a name that holds more than one value on the line (assigned twice, a loop name with several loops, or one a loop also gives a plain value) holds a value the readings of
       // that name do not pair with this one (a copy G of F, then F changed: only the diagonal was judged): it is only known at run time, as one built from an unknown name is
       // (R1-B4: unless assignReadings judges the copy over every value of its source: aPins.handled)
@@ -3875,10 +3876,12 @@ function assignReadings(command, opts) {
   const assigns = []; // (every plain assignment, in order)
   const heads = new Map(); // (the plain `for NAME in WORDS` loops: how many headers a name has, and the words of all of them)
   const loopWords = new Map();
+  const attributed = new Set(); // (R2-B1: names a declare gives a case change or another attribute: the copy would get their raw values, not the ones bash holds)
   const add = (k, v) => { if (!SKIP_READING.has(k)) { assigns.push([k, String(v)]); values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); } };
   for (const c of cmds) {
     for (const [k, v] of Object.entries(c.env ?? {})) add(k, v);
     if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0] ?? ''))) for (const [k, v] of declAttrs(c.argv).assigns) add(k, v);
+    if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) { const d = declAttrs(c.argv); if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attributed.add(k); }
     if (c.argv[0] === 'for' && /^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') && c.argv[2] === 'in') {
       heads.set(c.argv[1], (heads.get(c.argv[1]) ?? 0) + 1);
       loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...c.argv.slice(3)])]);
@@ -3889,6 +3892,7 @@ function assignReadings(command, opts) {
   // as a name of its own. A copy the scan cannot put values into (a command substitution, a modifier, too many values) is only known at run time (collectVars: aPins.handled).
   const copied = new Set();
   const unsure = new Set();
+  const base = new Map(values); // (the values the text gives, before any copy is put in)
   const cur = new Map(values);
   const severalIn = (m, n) => (m.get(n)?.length ?? 0) > 1 || (heads.get(n) ?? 0) > 1 || ((heads.get(n) ?? 0) > 0 && m.has(n));
   let settled = false;
@@ -3897,8 +3901,8 @@ function assignReadings(command, opts) {
     copied.clear();
     unsure.clear();
     for (const [k, v] of assigns) {
-      const refs = [...new Set([...v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]))].filter((n) => severalIn(cur, n));
-      const outs = refs.length ? copyValues(v, refs, (n) => [...new Set([...(cur.get(n) ?? []), ...(loopWords.get(n) ?? [])])]) : [v];
+      const refs = [...new Set([...v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]))].filter((n) => n !== k && severalIn(cur, n)); // (R2-F1: not its own source)
+      const outs = !refs.length ? [v] : refs.some((n) => attributed.has(n)) ? null : copyValues(v, refs, (n) => [...new Set([...(cur.get(n) ?? []), ...(loopWords.get(n) ?? [])])]);
       if (refs.length) { if (outs === null) unsure.add(k); else copied.add(k); }
       next.set(k, [...new Set([...(next.get(k) ?? []), ...(outs ?? [v])])]);
     }
@@ -3907,11 +3911,22 @@ function assignReadings(command, opts) {
     for (const [k, vs] of next) cur.set(k, vs);
   }
   if (!settled) { copied.clear(); for (const [k] of assigns) unsure.add(k); }
+  const readingsOf = (m) => {
+    const ns = [...m.keys()].filter((k) => m.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
+    return { ns, total: ns.reduce((n, k) => n * m.get(k).length, 1) };
+  };
   values.clear();
   for (const [k, vs] of cur) values.set(k, vs);
-  const names = [...values.keys()].filter((k) => values.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
+  let { ns: names, total } = readingsOf(values);
+  // (R2-B2: the copies' values multiply the readings, and an unused copy must not use up the budget the write being judged needs: over it, the copies are left unhandled (run-time unknown where they are used) and the
+  // names keep only the values the text gives, as before R1-B4)
+  if (total > MAX_ASSIGN_READINGS && copied.size) {
+    copied.clear();
+    values.clear();
+    for (const [k, vs] of base) values.set(k, vs);
+    ({ ns: names, total } = readingsOf(values));
+  }
   if (!names.length) return null;
-  const total = names.reduce((n, k) => n * values.get(k).length, 1);
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {

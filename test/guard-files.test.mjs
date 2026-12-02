@@ -2896,6 +2896,11 @@ const COPY_ALLOW_1076 = [
   'dir=build; out=$dir/report.txt; dir=dist; printf ok > "$out"',
   'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in c d; do out=$f.x; cp /work/src "$out"; done',
   'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in a b; do out=$f.x; cp /work/src "$out"; done',
+  // R2-B2: copies nobody uses must not use up the reading budget (2^5 = 32 > 16 readings made `mode` unknown and refused the mkdir)
+  'mode=dev; bin=$mode/bin; lib=$mode/lib; docs=$mode/docs; logs=$mode/logs; mode=prod; mkdir -p "build/$mode"',
+  // R2-F1: a name that appends to itself is not a name with several values it was copied from
+  'out=build; out="$out/release"; mkdir -p "$out"',
+  'opts=""; opts="$opts -a"; rsync $opts /work/src /work/dst',
 ];
 test('#1076 (R1-B4): a copy of a name with several values is judged over each value: harmless values stay allowed, one protected value is refused; as a line and as a script', () => {
   const H = '/home/u/.claude';
@@ -2912,7 +2917,17 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     `if true; then D=settings.json; else D=b; fi; OUT=${H}/$D; cp /work/src "$OUT"`,
     `dir=${H}; out=$dir/settings.json; dir=build; printf ok > "$out"`,
     `for f in settings.json b; do out=$f; done; for f in c d; do cp /work/src ${H}/$out; done`,
+    // R2-F1: a self-appended name that reaches a protected path
+    `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
+    // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name
+    'declare -l task; task=BUILD; runner=$task; task=TEST; bash "$runner.sh"',
+    'declare -u task; task=up; runner=$task; task=down; bash "$runner.sh"',
+    'declare -l task=BUILD; runner=$task; task=TEST; bash "$runner.sh"',
   ];
+  Object.assign(files, {
+    '/work/BUILD.sh': 'echo harmless\n', '/work/TEST.sh': 'echo harmless\n', '/work/build.sh': `echo x > ${H}/settings.json\n`,
+    '/work/up.sh': 'echo harmless\n', '/work/down.sh': 'echo harmless\n', '/work/UP.sh': `echo x > ${H}/settings.json\n`, '/work/DOWN.sh': 'echo harmless\n',
+  });
   deny.forEach((line, i) => { files[`/work/d${i}.sh`] = `${line}\n`; });
   for (const [i, line] of deny.entries()) {
     for (const cmd of [line, `bash /work/d${i}.sh`]) {
