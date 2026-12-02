@@ -226,7 +226,7 @@ test('publishTriage: a retry after a rate-limit wait re-checks the PR and refuse
   };
   assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e.output?.error === 'stale-publication');
   assert.equal(gh.upserts, 0, 'nothing of ours was written over their publication');
-  assert.equal(published(gh.comments[0].body).rounds[0].items[0].final.reason, 'theirs');
+  assert.equal(reviewContentHash(published(gh.comments[0].body)), reviewContentHash(theirs), 'their publication is still what the PR holds');
   assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
 });
 

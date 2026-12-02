@@ -68,9 +68,18 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
-// `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
-// the run recorder never does, so merge, update-branch and cost never sleep).
+// `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
+// The retry re-runs the WHOLE attempt below (fresh read -> build -> resumed stamp -> event -> write) inside one gh.retrying(): a body built before a wait of up to a
+// minute would erase whatever another writer put on the comment meanwhile (#276). Nothing is carried from one attempt to the next except the fact that the
+// run-resumed event was posted (it is append-only: a re-run must not post it twice). A gh without `retrying` (a test fake) runs the attempt once.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
+  let eventPosted = false;
+  const attempt = () => writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, { eventAlreadyPosted: () => eventPosted, markEventPosted: () => { eventPosted = true; } });
+  return retry && typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
+}
+
+// One read -> build -> write attempt of writeRunRecord. `event` is the only state that outlives an attempt. The write inside never retries on its own.
+function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, event) {
   const fresh = readSummaryComment(gh, pr, { prNode });
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
   let out = typeof record === 'function' ? record(fresh) : record;
@@ -85,16 +94,15 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       out = { ...out, resumed: cleanStamp(firstRead.record.resumed) ?? stampResumed({ host, now, head: out.head }) };
     }
   }
-  let eventPosted = false;
   const postEventFor = (r) => {
-    if (r.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
+    if (r.resumed && !skipResumedEvent && !event.eventAlreadyPosted() && !(fresh.status === 'ok' && fresh.record.resumed)) {
       postResumedEvent(gh, pr, r.resumed);
-      eventPosted = true;
+      event.markEventPosted();
     }
   };
   postEventFor(out);
   try {
-    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
     // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
@@ -149,7 +157,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
-    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
   }
 }
 
