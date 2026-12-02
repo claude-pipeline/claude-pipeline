@@ -302,3 +302,19 @@ test('R1-B6: an earlier summary saved with CRLF line endings (a web-UI edit) sti
   assert.deepEqual(r.json.warnings, []);
   assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first once: b{12}/);
 });
+
+// a 200 reply that is not the list GitHub documents (a proxy page, a truncated body): no evidence, so no verdict, and the earlier line stays
+for (const [what, over] of [
+  ['a workflow-runs reply of {}', { runsReply: {} }],
+  ['a workflow-runs reply with runs but no total_count', { runsReply: { workflow_runs: pushedReady } }],
+  ['a timeline reply that is not a list', { runs: pushedReady, timelineReply: {} }],
+]) {
+  test(`R1-B5: ${what} reaches no verdict and keeps the line the earlier summary held`, () => {
+    // failure caught: the empty list read as "no runs" with the PR open, the clean result carried no noVerdict, and the re-rendered comment erased the earlier finding
+    const fake = gh({ ...over, comments: [earlierComment(EARLIER_LINE)] });
+    const r = summary(true, fake);
+    assertExit(r, 0, r.stderr + r.stdout);
+    assert.equal(r.json.pushedWhileReady, undefined);
+    assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
+  });
+}
