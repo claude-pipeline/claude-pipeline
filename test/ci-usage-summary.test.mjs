@@ -70,7 +70,7 @@ test('mixed-link same head: an unlinked run while draft and a linked run on the 
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
   const text = r.json.warnings.join('\n');
-  assert.match(text, /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked/);
+  assert.match(text, /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to this PR, so they could not be checked/);
   assert.doesNotMatch(text, /without `P redraft`/);
   assert.doesNotMatch(body(fake), /Pushed to the ready PR/);
 });
@@ -290,7 +290,7 @@ test('R8-B3: a head with a pull_request run linked only to other PRs is not judg
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
-  assert.match((r.json.warnings ?? []).join('\n'), /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked/);
+  assert.match((r.json.warnings ?? []).join('\n'), /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to this PR, so they could not be checked/);
 });
 
 test('R1-B6: an earlier summary saved with CRLF line endings (a web-UI edit) still has its line carried over', () => {

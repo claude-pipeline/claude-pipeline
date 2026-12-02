@@ -74,7 +74,7 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const unlinkedHeads = new Set(sinceCreated.filter((r) => !(r.pull_requests ?? []).some((p) => p?.number === pr) && r.head_sha).map((r) => r.head_sha));
     const found = pushedWhileReady({ pr: { createdAt: pull.created_at, draft: pull.draft === true, baseRef: pull.base?.ref, baseRepo: pull.base?.repo?.full_name }, timeline, commits, runs });
     const judgeable = found.heads.filter((h) => !unlinkedHeads.has(h.sha));
-    if (judgeable.length < found.heads.length) warnings.push(`pushed-while-ready check: ${found.heads.length - judgeable.length} head(s) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked and are left out`);
+    if (judgeable.length < found.heads.length) warnings.push(`pushed-while-ready check: ${found.heads.length - judgeable.length} head(s) pushed while the PR was ready also have a pull_request run GitHub did not link to this PR, so they could not be checked and are left out`);
     // a head with no commit record (past the cap, or dropped by a force push: an update-branch merge there would look like a push) is not named
     const checked = judgeable.filter((h) => headProvable(h.sha, commits));
     if (checked.length < judgeable.length && !capped) warnings.push(`pushed-while-ready check: ${judgeable.length - checked.length} head(s) pushed while the PR was ready are not in its commit list (a force push dropped them), so they could not be checked and are left out`);
