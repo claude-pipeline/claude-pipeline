@@ -517,3 +517,30 @@ test('#794 (unreadable creation time): a PR whose created_at does not parse is n
   assert.equal(repo.totals.workflowElapsedMin, 10);
   assert.match(r.json.warnings.join('\n'), /#9: its creation time could not be read: its runs are not given to it \(left unclassified\)/);
 });
+
+test('R5-B3: a run linked to two PRs [9, 5] that predates #9 but not #5 is charged to #5, not left unclassified, whatever the link order', () => {
+  // failure caught: the run was grouped by its first link only, so with [9, 5] it was dropped as predating #9 and never tried against #5 (and with [5, 9] it was charged to #5): the result depended on link order
+  const PR5 = { number: 5, created_at: T('08:00'), draft: false };
+  const PR9 = { number: 9, created_at: T('11:00'), draft: false };
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3001/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/5/commits', stdoutJson: [{ sha: sha('5'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } }] },
+    { match: '^api repos/acme/widgets/pulls/5$', stdoutJson: PR5 },
+    { match: '^api repos/acme/widgets/issues/5/timeline', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [] },
+  ];
+  const seen = [];
+  for (const links of [[9, 5], [5, 9]]) {
+    const both = run(3001, { head_sha: sha('5'), pull_requests: links.map((number) => ({ number })), created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+    const r = usage(world({ runs: [both], extra }), ['--json', '--since', '2026-11-05']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    const [repo] = r.json.repos;
+    assert.deepEqual(repo.prs.map((x) => [x.pr, x.heavyRuns]), [[5, 1]], `links ${links}: only #5 has the run`);
+    assert.equal(repo.totals.byClass.unclassified, undefined, `links ${links}: the run is not unclassified`);
+    assert.doesNotMatch(r.json.warnings.join('\n'), /opened after them/);
+    seen.push(JSON.stringify(repo.totals));
+  }
+  assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
+});
