@@ -237,10 +237,10 @@ test('round-request: while a round that ran under the old higher cap still needs
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
 const WIRE_NOT_FALLING = { review: '  trip_wire_not_falling: 1\n' };
 
-test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, nothing written (state or PR)', (t) => {
+test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, no ask file, nothing posted to the PR; the state gains ONLY the processReviewIssued record for this head/round (#855)', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
-  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const before = [JSON.parse(w.stateText()), JSON.stringify(w.fake.comments())];
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
   assert.deepEqual([r.json.ok, r.json.error], [false, 'trip-wire']);
@@ -253,17 +253,42 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   assert.match(r.json.processReview.summary, /a prompt, not a gate/);
   assert.match(r.json.processReview.summary, /New accepts per round: 1, 1/);
   assert.match(r.json.processReview.summary, /Rounds: 2 reviewed/);
-  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before);
+  assert.equal(r.json.ask, undefined, 'no ask file is issued');
+  const { processReviewIssued, ...after } = JSON.parse(w.stateText());
+  assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
+  assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   const { h2 } = w.atCap();
+  assertExit(ask(w), 1, 'the process review (the trip-wire refusal) runs first (#855)');
   const r = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
   assert.equal(r.json.tripWire.tripped, true);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
+});
+
+// Failure caught (#855): a controller that skips the process review passes --after-process-review on the first call and the dialog tells the owner "You chose one more round at the process review" for a choice they never made.
+test('round-request --after-process-review is honoured only after the trip-wire refusal ran at this head: a first call, and a record from an older head, are refused', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const first = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(first, 1, first.stderr + first.stdout);
+  assert.equal(first.json.error, 'no-process-review');
+  assert.equal(first.json.line, undefined);
+  assert.equal(first.json.ask, undefined, 'no ask is issued');
+  assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
+  assertExit(ask(w), 1, 'the process review');
+  w.repo.write('src/after-process-review.js', 'export const afterProcessReview = 1;\n');
+  w.repo.commit('fix after the process review');
+  const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(stale, 1, stale.stderr + stale.stdout);
+  assert.equal(stale.json.error, 'no-process-review', 'the record is for the older head');
+  assertExit(ask(w), 1, 'the process review at the new head');
+  const ok = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
 });
 
 test('round-request trip-wire: the hard limit (review.trip_wire_extra_rounds) trips on its own; the smaller of the working-tree and fork-point values applies', (t) => {
