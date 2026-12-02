@@ -691,6 +691,23 @@ test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for
   denies('next iteration starts on main', `for d in a b; do ${H}; git switch ${MAIN} || exit 1; done`, {}, DIRS);
 });
 
+// #1055: the exit that proves a failed cd left the shell must be an exit of THIS shell. `cd /work/repo || coproc { exit 1; }` / `|| ( exit 1 )` end only a child, so when the cd fails the loop stays in the directory
+// before it (/work/other, on main) and the NEXT iteration's push there must be judged. loopEndDirs read the bare `exit` and ignored the level it sits in, so the next iteration was taken to start in /work/repo.
+test('#1055: a coprocess / subshell exit after a cd at the end of a loop body does not drop the directory the failed cd leaves', () => {
+  const H = `${PB} origin HEAD`;
+  const files = { '/work/other/.keep': '' };
+  const body = (leave) => `for d in a b; do ${H}; cd /work/other; cd ${GIT_ROOT} || ${leave}; done`;
+  for (const [what, leave] of [['coproc { exit 1; }', 'coproc { exit 1; }'], ['( exit 1 )', '( exit 1 )'], ['{ coproc { exit 1; }; }', '{ coproc { exit 1; }; }'], ['{ ( exit 1 ); }', '{ ( exit 1 ); }']]) {
+    denies(`cd back || ${what}, the next iteration pushes from the old directory`, body(leave), files, DIRS);
+    denies(`cd back || ${what}, in a script`, RUN_SH, { ...script('echo', body(leave)), ...files }, DIRS);
+  }
+  // (control: an exit of this shell, bare or in a brace group, proves the cd, so the next iteration starts where it went)
+  for (const leave of ['exit 1', '{ exit 1; }']) {
+    allows(`cd back || ${leave}`, body(leave), files);
+    allows(`cd back || ${leave}, in a script`, RUN_SH, { ...script('echo', body(leave)), ...files });
+  }
+});
+
 // #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
 // not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
 // (The issue's `cd "$d"` form stays refused for another reason: the walk does not follow a loop variable into a cd, with `|| exit 1` too.)
