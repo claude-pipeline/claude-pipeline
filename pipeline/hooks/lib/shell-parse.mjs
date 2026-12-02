@@ -4551,7 +4551,7 @@ class Parser {
       if (text) { this.markProc(); this.runScript(seg, argv.slice(1), text, depth, true); }
     } else if (name === 'iex' || name === 'invoke-expression') {
       const words = argv.slice(1).filter((w) => !/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/i.test(w));
-      if (words.length) this.runScript(seg, words, words.join(' '), depth);
+      if (words.length) { const text = words.join(' '); this.runScript(seg, words, this.ps ? psLineEnds(text) : text, depth, this.ps); } // (R4-B2: in PowerShell text the iex text is PowerShell, like a pwsh payload)
     } else if (name === 'start-process' || name === 'saps' || name === 'start') {
       this.startLauncher(argv, seg, name);
     } else if (name === 'cmd') {

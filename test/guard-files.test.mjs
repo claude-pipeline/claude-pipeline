@@ -2842,4 +2842,15 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
     assert.equal(evaluateBashForFiles(`cp \`${end}/work/x ${CFG}/settings.json`, o).decision, 'deny', JSON.stringify(end));
   }
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell: benign CRLF allowed, a guarded cp on its second line denied (not as a CR refusal); a nested bash -c with a CR still refused
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(evaluateBashForFiles(`${iex} 'Get-Date${CR}\nGet-Location'`, W).decision, 'allow', iex);
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    const iexCp = evaluateBashForFiles(`${iex} 'Get-Date${CR}\ncp /work/x ${CFG}/settings.json'`, o);
+    assert.equal(iexCp.decision, 'deny', iex);
+    assert.doesNotMatch(iexCp.reason, /carriage return/, iex);
+    const iexBash = evaluateBashForFiles(`${iex} "bash -c 'echo hi${CR}# ; cp /work/x ${CFG}/settings.json'"`, o);
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
+  }
 });

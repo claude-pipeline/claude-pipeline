@@ -2736,4 +2736,14 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.deepEqual(ps(`git \`${end}${'push'} origin main`), ps(`git ${'push'} origin main`), JSON.stringify(end));
   }
   assert.equal(ps(`git \`${CR}\n${'push'} origin main`)[0], 'deny');
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell (CRLF is a line end): benign allowed, a push on its second line judged like the LF twin; a nested bash -c with a CR still denied
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(ps(`${iex} 'Get-Date${CR}\nGet-Location'`)[0], 'allow', iex);
+    const crPush = ps(`${iex} 'Get-Date${CR}\ngit ${'push'} origin main'`);
+    assert.deepEqual(crPush, ps(`${iex} 'Get-Date\ngit ${'push'} origin main'`), iex);
+    assert.equal(crPush[0], 'deny', iex);
+    const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
+  }
 });
