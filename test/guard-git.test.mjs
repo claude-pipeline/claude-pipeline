@@ -1641,7 +1641,11 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   // R3-B1: under -S a backslash inside single quotes is literal, in double quotes only before a quote / backslash / blank changes a boundary
   assert.equal(binInterpreter("#!/usr/bin/env -S SDK_PATH='C:\\sdk' ./runner\n", site), '/w/./runner');
   assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\sdk" ./runner\n', site), '/w/./runner');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), null, 'control: an escape that moves a boundary is not guessed');
+  assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\\\sdk" ./runner\n', site), '/w/./runner', 'two backslashes in double quotes are one escaped backslash');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\"y" ./runner\n', site), '/w/./runner', 'an escaped quote inside double quotes does not close it');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A='x\\\\y' ./runner\n", site), '/w/./runner', 'an escaped backslash inside single quotes');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), '/w/./runner', 'a backslash-blank inside double quotes is consumed as a pair (env -S), one setting');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=\\ ./runner\n', site), null, 'control: a backslash outside quotes is not guessed');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
