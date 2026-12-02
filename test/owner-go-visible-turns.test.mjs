@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
+  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, ROUND_UNRECORDED_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, link, linesOf, mergeRequest, pastRoundRequest, roundRequest, rulingRequest, runHook } from './helpers/owner-go.mjs';
 
@@ -910,4 +910,46 @@ test('#898 R3-B1: a turnOrigin-human stdout entry under a parentless plain-bound
       assert.equal(run(kind, [o, of(o, said('working')), input, out, of(out, said(KINDS[kind].ask)), prompt(KINDS[kind].answer)]), false, `${kind}: ${name}`);
     }
   }
+});
+
+// #402. Failure caught: the owner typed a typo ("extra rund") and the right words ("extra round") seconds apart; Claude Code never answered the typo, so its empty slot was "the reply right before the
+// prompt" and the round request one slot earlier was lost: the grant was silently not recorded and the next round was refused until the owner typed it a third time.
+test('#402: an owner-typed prompt nothing answered is skipped, so the ask before it still binds (merge, round, past round)', () => {
+  for (const kind of STRICT) {
+    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt('oops typo')])), true, `${kind}: one unanswered typo`);
+    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt('oops typo'), prompt('oops typo 2')])), true, `${kind}: two unanswered typos`);
+    // Failure caught: an unanswered prompt that was itself an answer (already recorded) must not let a second answer reach back to the same ask.
+    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(KINDS[kind].answer)])), false, `${kind}: an unanswered answer is a boundary`);
+  }
+  // the ruling reader keeps its rule: an owner turn between the ask and the answer is a boundary, answered or not
+  assert.equal(run('ruling', withOwner('ruling', [prompt('ship it'), said(RULING_ASK), prompt('oops typo')])), false, 'ruling: unchanged');
+});
+
+// Deny side: the skip never revives an older request. Failure caught if the skip were too wide: an ask the owner already moved past (they typed something and the agent answered it, even in plain text
+// or with tool calls only) would bind a later "extra round"; so would a harness notice that nothing answered.
+test('#402: a typed prompt that got any assistant output, or a prompt that is not the owner\'s, still hides the ask before it', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('what is this?'), said('Sure, here is the answer.')])), false, `${kind}: answered with text without a request line`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('check it'), toolOnly(), toolResult()])), false, `${kind}: answered with tool calls only`);
+  }
+  for (const kind of STRICT) { // (the ruling reader never counts a synthetic prompt as a turn at all, so a silent one never voided its ask)
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('task finished', NOTICE)])), false, `${kind}: an unanswered harness notice`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('queued note', FUTURE)])), false, `${kind}: an unanswered prompt of unknown source`);
+  }
+});
+
+// #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost.
+test('#402: the hook says nothing was recorded when "extra round" / past-round words find no request line; a recorded grant stays quiet', (t) => {
+  const none = [prompt('ship it'), said('nothing to ask')];
+  for (const answer of ['extra round', 'approve past round']) {
+    const r = runHook(t, { entries: none, prompt: answer });
+    assert.equal(r.record, null, answer);
+    assert.equal(r.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, `${answer}: one line naming that nothing was recorded`);
+  }
+  assert.equal(runHook(t, { entries: [...none, prompt('hm'), said('x')], prompt: 'extra round' }).stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'an ask the owner already moved past');
+  assert.doesNotMatch(runHook(t, { entries: [prompt('ship it'), said(ROUND_ASK), prompt('extra rund')], prompt: 'extra round' }).stdout, /nothing was recorded/, 'the #402 shape records and says so');
+  assert.doesNotMatch(runHook(t, { entries: none, prompt: 'thanks, looks good' }).stdout, /nothing was recorded/, 'ordinary words are not nudged');
+  assert.equal(runHook(t, { entries: none, prompt: 'extra round', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`, 'a queued answer keeps the queued nudge');
 });

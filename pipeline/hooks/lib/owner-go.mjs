@@ -657,8 +657,14 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   const newest = [...turns].reverse().find((t) => t.kind !== 'skip');
   // R2-B1: a flagged summary (plainBoundary) is never the current submission, whatever its text: a hidden one whose text equals the answer must not hide the request above it. (A legacy typed prompt of unknown source still is one.)
   const current = newest?.kind === 'slot' && !plainBoundary(newest.e) && newest.content.length === 0 && (prompt === undefined || plain(prompt) === promptTextOf(newest.e));
-  const candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
-  const last = candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
+  let candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
+  // #402: a prompt the owner TYPED that nothing ever answered (no entry chains to it: a typo resubmitted seconds later) showed the owner nothing, so the request before it is still the last thing they saw:
+  // trailing slots of that kind are skipped, but only by the strict readers (merge, round: the ruling reader keeps "an owner turn between the ask and the answer is a boundary") and never one that itself
+  // reads as an answer (it may be recorded already: a second answer must not revive the ask). Any assistant output (even text without a request line, a tool call or a result) makes the slot a real turn, and a harness / synthetic / unknown-source
+  // prompt is never skipped: an older request is still never revived by a later answer.
+  const unansweredTyped = (x) => !skipSynthetic && !x.promoted && x.turn.kind === 'slot' && !plainBoundary(x.turn.e) && x.turn.content.length === 0 && entrySource(x.turn.e) === 'owner' && !readsAsAnswer(promptTextOf(x.turn.e));
+  while (candidates.length > 0 && unansweredTyped(candidates[candidates.length - 1])) candidates = candidates.slice(0, -1);
+  const last =candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
   // R2-B1: assistant text of ANY other visible slot after the selected slot's last SHOWN entry was the last thing the owner was shown: the selected request is stale, exactly like a mute.
   // R3-B1: the selected slot's last shown entry is its last assistant text (textPos), not lastPos: a tool-only entry or a tool result of the selected slot shows nothing and must not hide
   // a later request of another slot. #241: a tool block of another visible slot that surfaces an ask (shownPos) counts as shown too, not the selected slot's own. R3-F1: so does a visibleSynthetic skip turn's.
@@ -950,18 +956,37 @@ export function parseGo(prompt) {
   const m = /^\s*go[ \t]+(migration|data)\s+([A-Za-z0-9_.-]{0,119}[A-Za-z0-9_-])[.!]?\s*$/i.exec(t);
   return m ? { op: m[1].toLowerCase(), arg: m[2] } : null;
 }
+// Does this prompt read as one of the owner's answers (a "merge", a go, an "extra round" / past-round approval, a ruling answer)? (#190.3b: the caps apply to the words after a pasted glyph)
+function readsAsAnswer(answer) {
+  const body = answerBody(answer);
+  return parseApproval(answer) !== null
+    || parseGo(answer) !== null
+    || (body.length <= ROUND_GRANT_PROMPT_MAX && (parseRoundGrant(answer) !== null || parsePastRoundGrant(answer) !== null))
+    || (body.length <= RULING_PROMPT_MAX && PAIRS_ONLY.test(body.replace(/\s+/g, ' ').trim()));
+}
 export function queuedNudge(input) {
   try {
     if (notOwnerPrompt(input)) return null;
     const answer = input?.prompt;
     if (typeof answer !== 'string') return null;
-    const body = answerBody(answer); // (#190.3b: the caps apply to the words after a pasted glyph)
-    const readsAsAnswer = parseApproval(answer) !== null
-      || parseGo(answer) !== null
-      || (body.length <= ROUND_GRANT_PROMPT_MAX && (parseRoundGrant(answer) !== null || parsePastRoundGrant(answer) !== null))
-      || (body.length <= RULING_PROMPT_MAX && PAIRS_ONLY.test(body.replace(/\s+/g, ' ').trim()));
-    if (!readsAsAnswer || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
+    if (!readsAsAnswer(answer) || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
     return queuedAnswer(input) ? QUEUED_NUDGE : null;
+  } catch {
+    return null;
+  }
+}
+
+// #402: the owner's prompt reads as an "extra round" / past-round approval but neither recorder wrote anything: the reply before it did not end with the matching request line (a typed message in
+// between that was answered, a notice, a tool-only turn, or the agent never asked). Said to the agent, never blocking, so the owner is not left typing the words again with no word back.
+// The `merge` case already says so ("binds nothing"); the ruling case has RULING_NUDGE. Not said for a prompt that is evidently not the owner's.
+export const ROUND_UNRECORDED_NUDGE = '[claude-pipeline owner-go] this reads as an extra-round or past-round approval, but nothing was recorded for it: the reply right before it did not end with the matching request line. Run `P triage round-request` (or `P triage round-request --past`) again, show its line as the reply\'s last line, and ask the owner once more.';
+export function roundUnrecordedNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const answer = input?.prompt;
+    if (typeof answer !== 'string' || answerBody(answer).length > ROUND_GRANT_PROMPT_MAX) return null;
+    if (parseRoundGrant(answer) === null && parsePastRoundGrant(answer) === null) return null;
+    return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : ROUND_UNRECORDED_NUDGE;
   } catch {
     return null;
   }
