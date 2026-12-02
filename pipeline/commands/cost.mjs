@@ -1,24 +1,26 @@
 // `pipeline cost --pr N --phase P --role R [--input N] [--output N] [--cache-read N] [--cache-write N] [--usd X]`: books
-// one spend (an agent dispatch, a review call) in the run record's cost section, so `P summary` can show tokens and USD
-// by phase and role. `--retry` counts a retry; `--session ID` names a Claude session of this run (its guard denies are
-// counted at `P summary`). Display only: like every run-record write, a failure is a warning, never a decision.
+// one spend (an agent dispatch, a review call) as its OWN PR comment (a `cost-booking` event, never edited), so `P summary` can show tokens and USD
+// by phase and role. The PR's cost is the replay of those comments on top of the run record's own cost section (run-cost.mjs#prCost): no
+// writer can overwrite another's booking, because nothing is ever edited. `--retry` counts a retry; `--session ID` names a Claude session of this run
+// (its guard denies are counted at `P summary`). Display only: a failure is a warning or an exit code, never a decision of the pipeline.
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
-import { createRunRecorder } from '../lib/run-progress.mjs';
-import { PRICE_TABLE_DATE, costReport, modelFamily, normalisePhase, normaliseRole, priceMessage, usageFromTranscript } from '../lib/run-cost.mjs';
+import { postCostBooking } from '../lib/cost-booking.mjs';
+import { PRICE_TABLE_DATE, modelFamily, normalisePhase, normaliseRole, priceMessage, usageFromTranscript } from '../lib/run-cost.mjs';
 
 export const meta = {
-  summary: 'book tokens / USD / retries of one agent call in the run record (shown by `P summary`)',
+  summary: 'book tokens / USD / retries of one agent call as its own PR comment (the PR cost shown by `P summary` is their sum)',
   usage: [
-    'pipeline cost --pr N --phase build|verify|pr|review|gate|merge|... --role implementer|judge|arbiter|substitute-opus|substitute-fable|verifier|controller|other',
+    'pipeline cost --pr N --phase plan|build|verify|pr|review|gate|merge|... --role implementer|judge|arbiter|arbiter-opus|substitute-opus|substitute-fable|plan-review|plan-codex|verifier|controller|other',
     '              [--input N] [--output N] [--cache-read N] [--cache-write N] [--usd X | --model M] [--from-transcript FILE] [--round R] [--retry] [--session ID]... [--repo DIR]',
-    '  -> {ok, recorded, cost, warnings}; exit 2 usage (a negative or non-numeric amount, a --round that is not a whole number >= 1 or comes without an amount), 3 GitHub unavailable',
-    '  An unknown --role is booked as `other`, an unknown --phase as `other`. --from-transcript FILE: sum the message.usage of a Claude transcript (JSONL, at most 50 MB; a file that is not there yet is looked for 5 times over ~2 s, and a half-written last line is skipped; a transcript with no usable messages gives a warning);',
+    '  -> {ok, recorded, skipped?, confirmed, id, call, cost, warnings}; `call` = what THIS call added to the PR total ({usd, input, output, cacheRead, cacheWrite, phase, role, round?}, after the transcript dedupe: a transcript booked before books only what it gained since, unless --usd is given: then every call books the full tokens and USD); null when nothing was booked (an empty-transcript skip, a retry/session-only call, an unconfirmed booking). `cost` = the PR total so far (every call booked for the PR), never one call: read a call\'s own figure from `call`. Each booking is its OWN PR comment (a `cost-booking` event bound to the PR\'s node id, never edited); the first one freezes the run record\'s legacy cost and the PR total is that base plus every booking, so two bookings at the same moment cannot overwrite each other and a copied or damaged summary cannot change the total. A total that cannot be trusted is `cost: null` with a "cost unavailable" warning, never a smaller number; the summary comment\'s cost line is the total as of its last render (every record write re-renders it). `confirmed: false` (with `call` and `cost` null) = the booking was posted (`id`) but the total could not be read back: do NOT book that call again. Exit 1 when nothing was booked (the PR is not a PR, the outbound scan refused, the amounts are malformed) or when posting failed and the booking may or may not exist (`outcome: "unknown"` and the `id`: the PR\'s comments were read again a few times and the booking is not there; a booking made only from a transcript is safe to run again (its ledger adds no tokens or USD twice), a booking with hand amounts (--usd / --input … / --retry) only after you look for that id on the PR a minute later), 2 usage (a negative or non-numeric amount, a --round that is not a whole number >= 1 or comes without an amount, an empty --from-transcript), 3 GitHub unavailable',
+    '  An unknown --role is booked as `other`, an unknown --phase as `other`. --from-transcript FILE: sum the message.usage of a Claude transcript (JSONL, at most 50 MB; a file that is not there yet is looked for 5 times over ~2 s, and a half-written last line is skipped; a transcript with no usable messages gives a warning, and when no --input/--output/--cache-*/--usd came with it NOTHING is booked for that call (no entry, no retry; `recorded` false, `skipped: "empty-transcript"`; `--session` is still recorded): run the same command again in a few seconds);',
     '  explicit --input/--output/--cache-* then add to it. --retry alone (no amounts) only counts a retry.',
+    '  --phase plan books a plan review (before the PR exists, like build calls): --role plan-review (a Fable/Opus/Sonnet plan reviewer, priced from its transcript) or plan-codex (a hand-run Codex plan review: tokens only, no USD unless --usd); `P summary` shows plan ahead of build.',
   '  --round R: the review round the call served (judge or arbiter of round R, and the implementer that fixes round R\'s accepts); the entry is also added to cost.byRound[R],',
   '  which the extra-round ask uses to name what the last round cost. Build-phase calls pass none.',
   '  USD: --usd X as given; otherwise the list price of each transcript message\'s own model version (--model M prices the messages that carry none)',
@@ -66,6 +68,7 @@ export const run = guarded(async (argv, ctx) => {
   const round = intOption(values, 'round', { min: 1 });
   const root = resolveRepo(values, ctx);
 
+  if (values['from-transcript'] !== undefined && values['from-transcript'].trim() === '') throw new UsageError('--from-transcript is empty (an unset shell variable?): pass the transcript path');
   const spent = ['input', 'output', 'cache-read', 'cache-write', 'usd', 'from-transcript'].some((k) => values[k] !== undefined);
   if (!spent && !values.retry && !values.session?.length) throw new UsageError('nothing to record: pass amounts (--input … --usd), --retry or --session');
 
@@ -74,6 +77,7 @@ export const run = guarded(async (argv, ctx) => {
   const fromFile = values['from-transcript'] ? transcriptUsage(values['from-transcript'], root, values.model) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpricedMessages: 0, byPrice: {} };
   const num = (flag) => {
     if (values[flag] === undefined) return 0;
+    if (values[flag].trim() === '') throw new UsageError(`--${flag} is empty (an unset shell variable?): pass a number`);
     const n = Number(values[flag]);
     if (!Number.isFinite(n) || n < 0) throw new UsageError(`--${flag} must be a non-negative number`);
     return n;
@@ -81,14 +85,21 @@ export const run = guarded(async (argv, ctx) => {
   const patch = { cost: {} };
   const notes = [];
   let bucketed = false;
-  if (spent) {
-    if (values['from-transcript'] && fromFile.messages === 0) notes.push(`--from-transcript ${values['from-transcript']}: no messages with usage found in it (empty, or not fully written yet): no tokens or USD were taken from it`);
+  // A transcript with no usable message and no hand amount books NOTHING for this call (no entry, no transcript key, no retry): the re-run the warning asks for must be the one booking, or the call counts twice (#820).
+  const handAmounts = ['input', 'output', 'cache-read', 'cache-write', 'usd'].some((k) => values[k] !== undefined);
+  const emptyTranscript = values['from-transcript'] !== undefined && fromFile.messages === 0 && !handAmounts;
+  if (values['from-transcript'] && fromFile.messages === 0) notes.push(`--from-transcript ${values['from-transcript']}: no messages with usage found in it (empty, or not fully written yet): no tokens or USD were taken from it${emptyTranscript ? '; nothing was booked; run this same command again in a few seconds' : ''}`);
+  if (spent && !emptyTranscript) {
     const own = { input: num('input'), output: num('output'), cacheRead: num('cache-read'), cacheWrite: num('cache-write') };
     const ownTokens = own.input + own.output + own.cacheRead + own.cacheWrite > 0;
     let usd = num('usd');
     let byPrice = {};
     let complete = false;
-    if (values.usd === undefined) {
+    // plan-codex is tokens only: its USD is never derived from --model or a transcript, only an explicit --usd sets it.
+    const tokensOnly = normaliseRole(role) === 'plan-codex';
+    if (values.usd === undefined && tokensOnly) {
+      usd = 0;
+    } else if (values.usd === undefined) {
       const ownPriced = ownTokens && values.model !== undefined ? priceMessage(values.model, own) : null;
       usd = fromFile.usd + (ownPriced?.usd ?? 0);
       // Buckets hold the tokens the table priced (a transcript's, and hand tokens given with --model); hand tokens without a model
@@ -120,17 +131,19 @@ export const run = guarded(async (argv, ctx) => {
       patch.cost.transcript = { key: `${basename(file).replace(/[^\w.-]/g, '_').slice(0, 100)}-${hash}`, usage: fromFile };
     }
   }
-  if (values.retry) patch.cost.retries = 1;
+  if (values.retry && !emptyTranscript) patch.cost.retries = 1;
   if (values.session?.length) patch.cost.sessions = values.session;
 
+  if (emptyTranscript && !values.session?.length) {
+    return { exitCode: EXIT.OK, output: { ok: true, recorded: false, skipped: 'empty-transcript', bucketed: false, call: null, cost: null, warnings: notes } };
+  }
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => {
-    const recorder = createRunRecorder({ gh, pr });
-    const record = recorder.update(patch);
-    const ok = record !== null;
+    const { exitCode, output } = postCostBooking(gh, pr, patch.cost);
+    const posted = output.recorded === true;
     return {
-      exitCode: ok ? EXIT.OK : EXIT.FAILED,
-      output: { ok, recorded: ok, bucketed: ok && bucketed, cost: ok ? costReport(record.cost) : null, warnings: [...notes, ...recorder.warnings] },
+      exitCode,
+      output: { ...output, recorded: posted && !emptyTranscript, ...(emptyTranscript ? { skipped: 'empty-transcript' } : {}), bucketed: output.ok === true && bucketed, warnings: [...notes, ...output.warnings] },
     };
   });
 });

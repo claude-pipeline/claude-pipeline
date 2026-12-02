@@ -5,7 +5,7 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { MARKERS, clip, line } from './render.mjs';
 import { MAX_PROOFS, MAX_PROOF_STEP } from './config.mjs';
-import { addCostEntry, deductBookedTranscript, addRetries, addSessions, costLines, costShapeProblem, setGuardBlocks } from './run-cost.mjs';
+import { applyCostPatch, costLines, costShapeProblem } from './run-cost.mjs';
 
 export const RECORD_VERSION = 1;
 
@@ -79,8 +79,12 @@ const MAX_DECODED_BYTES = 1024 * 1024;
 export const LIMITS = Object.freeze({ request: 2048, spec: 1024, title: 200, text: 500, history: 20, tasks: 50 });
 
 const MAX_TASK_ID = 64;
+// Decode refuses a record with any string (key or value) above this: 2x the longest text a writer clips to (#1024). One such field pushes the comment past GitHub's size limit and no write is accepted again.
+const MAX_FIELD_CHARS = 2 * Math.max(...Object.values(LIMITS));
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v) => typeof v === 'string';
+// An optional printed field: absent, null or text (the writers: text() / String() / null).
+const isStrOrNull = (v) => v == null || isStr(v);
 
 // base64 never contains "--", so the payload cannot terminate the HTML comment early.
 export const packJson = (value) => gzipSync(Buffer.from(JSON.stringify(value))).toString('base64');
@@ -117,18 +121,51 @@ export function emptyRecord({ repo, pr, branch, baseRef }) {
 
 export const encodeRecord = (record) => `<!-- claude-pipeline:record:${packJson(record)} -->`;
 
+// An explicit stack, not recursion: a hostile record can nest as deep as the 1 MB cap allows.
+function oversizedText(root) {
+  const stack = [root];
+  while (stack.length) {
+    const v = stack.pop();
+    if (isStr(v)) {
+      if (v.length > MAX_FIELD_CHARS) return true;
+    } else if (v !== null && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        if (k.length > MAX_FIELD_CHARS) return true;
+        stack.push(x);
+      }
+    }
+  }
+  return false;
+}
+
 function shapeProblem(r) {
   if (!isPlainObject(r)) return 'not an object';
   if (!Number.isInteger(r.v) || r.v < 1) return 'bad version';
   if (!Number.isInteger(r.pr) || r.pr <= 0) return 'bad pr';
+  // repo / branch are optional (an old record omits them), but a present one, an explicit null included, must be text: readers print them.
+  if (r.repo !== undefined && !isStr(r.repo)) return 'bad repo';
+  if (r.branch !== undefined && !isStr(r.branch)) return 'bad branch';
   if (!STEPS.includes(r.step)) return 'unknown step';
   if (r.outcome !== null && !OUTCOMES.includes(r.outcome)) return 'unknown outcome';
   if (!Array.isArray(r.tasks) || !Array.isArray(r.history)) return 'tasks/history are not lists';
+  if (r.tasks.length > LIMITS.tasks || r.history.length > LIMITS.history) return 'tasks/history are longer than the writers allow';
+  if (oversizedText(r)) return 'a text field is far longer than the writers allow';
   // Every reader (status block, checkpoint, resume plan) indexes these entries: one bad entry would throw in all of them.
   if (!r.tasks.every((t) => isPlainObject(t) && isStr(t.id) && t.id !== '' && t.id.length <= MAX_TASK_ID && (t.done === undefined || typeof t.done === 'boolean'))) return 'bad task';
   if (!r.history.every(isPlainObject)) return 'bad history entry';
-  if (r.inFlight != null && !isPlainObject(r.inFlight)) return 'bad inFlight';
-  if (r.heartbeat != null && !isPlainObject(r.heartbeat)) return 'bad heartbeat';
+  // The status block prints these: an object or array where text belongs would throw in renderStatusBlock (#1010). `round` is a number from every writer
+  // (0 by default, `--round R` through intOption); a string is tolerated input; maxMinutes a number or null (normaliseInFlight); the rest text or null.
+  if (!isStrOrNull(r.next) || !isStrOrNull(r.detail) || !isStrOrNull(r.head)) return 'bad next/detail/head';
+  if (!(r.round == null || isStr(r.round) || typeof r.round === 'number')) return 'bad round';
+  if (r.inFlight != null) {
+    const f = r.inFlight;
+    if (!isPlainObject(f)) return 'bad inFlight';
+    if (!isStrOrNull(f.kind) || !isStrOrNull(f.host) || !isStrOrNull(f.startedAt) || !(f.maxMinutes == null || typeof f.maxMinutes === 'number')) return 'bad inFlight field';
+  }
+  if (r.heartbeat != null) {
+    if (!isPlainObject(r.heartbeat)) return 'bad heartbeat';
+    if (!isStrOrNull(r.heartbeat.host) || !isStrOrNull(r.heartbeat.at)) return 'bad heartbeat field';
+  }
   // `proofs` is optional too (only a merge of a repo with verify.deferrable_steps writes it).
   if (r.proofs !== undefined) {
     const why = proofsProblem(r.proofs);
@@ -171,12 +208,27 @@ export function bindRecord(record, { repo, pr, branch }) {
 //  - { record: <it, repo set to the live slug>, warnings: [moved] }: the repo is the ONLY mismatch (same pr and branch), so the repo was renamed or
 //    transferred and this is still the PR's own summary comment: every field (booked cost, sessions, step, resumed ...) is carried over (#641);
 //  - { record: null, warnings: [does not belong] }: another PR / branch (or no recorded repo to compare): the caller starts a fresh record.
+// `live.repoName` (optional, a caller that has gh): slug -> the name GitHub answers for it (a renamed repository's old slug redirects). With it, a repo-only mismatch is a rename only when the answer is the
+// live slug (a record copied from another repository's PR with the same number and branch is not: it is replaced, #1043); a lookup that fails adopts as before, with a warning.
 export function adoptRecord(record, live) {
   const reasons = bindRecord(record, live);
   if (reasons.length === 0) return { record, warnings: [] };
   const repoOnly = reasons.length === 1 && reasons[0].startsWith('repo:') && typeof record.repo === 'string' && record.repo !== '';
   if (repoOnly) {
-    return { record: { ...record, repo: live.repo }, warnings: [`the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
+    const warnings = [];
+    if (typeof live.repoName === 'function' && record.repo.toLowerCase() !== String(live.repo).toLowerCase()) {
+      let name;
+      try {
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(record.repo)) throw new Error('not a slug');
+        name = String(live.repoName(record.repo)).trim();
+      } catch {
+        warnings.push(`could not confirm that ${JSON.stringify(record.repo)} is this repository renamed: carried the run record over unchecked`);
+      }
+      if (name !== undefined && name.toLowerCase() !== String(live.repo).toLowerCase()) {
+        return { record: null, warnings: [`the existing run record does not belong to this PR (repo: the record says ${JSON.stringify(record.repo)}, which GitHub does not say was renamed to ${JSON.stringify(live.repo)}); started a new one`] };
+      }
+    }
+    return { record: { ...record, repo: live.repo }, warnings: [...warnings, `the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
   }
   return { record: null, warnings: [`the existing run record does not belong to this PR (${reasons.join('; ')}); started a new one`] };
 }
@@ -286,21 +338,13 @@ export function applyCheckpoint(record, patch, { host, now }) {
   if (patch.round !== undefined) next.round = patch.round;
   if (patch.mergeSha !== undefined) next.mergeSha = patch.mergeSha;
   if (patch.inFlight !== undefined) next.inFlight = normaliseInFlight(patch.inFlight);
-  if (patch.agentLogLine !== undefined) next.agentLogLine = patch.agentLogLine;
+  // clipped like the other free text: `P summary --outcome` pipes are escaped to 6 characters each, and decode refuses a field over MAX_FIELD_CHARS (#1024)
+  if (patch.agentLogLine !== undefined) next.agentLogLine = patch.agentLogLine == null ? null : clip(String(patch.agentLogLine), LIMITS.request);
   if (patch.proofs !== undefined) next.proofs = normaliseProofs(patch.proofs);
   if (patch.cliVersion !== undefined) next.cliVersion = patch.cliVersion;
   if (patch.cost != null) {
     if (!isPlainObject(patch.cost)) throw new Error('cost must be an object');
-    let cost = next.cost;
-    if (patch.cost.entry !== undefined) {
-      let entry = patch.cost.entry;
-      if (patch.cost.transcript !== undefined) ({ cost, entry } = deductBookedTranscript(cost, entry, patch.cost.transcript));
-      cost = addCostEntry(cost, entry);
-    }
-    if (patch.cost.retries !== undefined) cost = addRetries(cost, patch.cost.retries);
-    if (patch.cost.sessions !== undefined) cost = addSessions(cost, patch.cost.sessions);
-    if (patch.cost.guardBlocks !== undefined) cost = setGuardBlocks(cost, patch.cost.guardBlocks, patch.cost.guardBySession);
-    next.cost = cost;
+    next.cost = applyCostPatch(next.cost, patch.cost);
   }
   // A resumed record stays resumed: `null` / absent never clears it (only a record made fresh can lack it).
   if (patch.resumed != null) {
@@ -318,12 +362,12 @@ export function applyCheckpoint(record, patch, { host, now }) {
 // when it belongs to this PR, or when only the repo differs (a rename / transfer: kept whole, bound to the live slug, adoptRecord);
 // otherwise a fresh one is made from what the caller knows. An outcome that is not in
 // OUTCOMES is still shown in the comment, but never enters the record: it only adds a warning.
-export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, sessions, guardBlocks, guardBySession }) {
+export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, repoName }) {
   const warnings = [];
   let base = existing;
   let carriedResumed = null;
   if (base) {
-    const adopted = adoptRecord(base, { repo, pr, branch });
+    const adopted = adoptRecord(base, { repo, pr, branch, repoName });
     warnings.push(...adopted.warnings);
     if (!adopted.record) carriedResumed = base.resumed ?? null; // (a branch rename must not clear the merge gate's resumed mark: it is still this PR's summary comment)
     base = adopted.record;
@@ -333,8 +377,7 @@ export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, ou
   if (carriedResumed) patch.resumed = carriedResumed;
   if (head) patch.head = head;
   if (agentLogLine !== undefined) patch.agentLogLine = agentLogLine;
-  // Sessions named now join the ones already recorded; `guardBlocks` / `guardBySession` (counted by the caller from the guard log) replace the old counts.
-  if (sessions?.length || guardBlocks !== undefined) patch.cost = { ...(sessions?.length ? { sessions } : {}), ...(guardBlocks !== undefined ? { guardBlocks, ...(guardBySession !== undefined ? { guardBySession } : {}) } : {}) };
+  // (the run's sessions and guard-deny counts are cost bookings, posted by `P summary`; the record's cost section is never written here)
   if (OUTCOMES.includes(outcome)) {
     patch.outcome = outcome;
     patch.step = OUTCOME_STEP[outcome];
@@ -349,7 +392,9 @@ export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, ou
 
 // ---- the status block (what a person sees at the top of the summary comment) ------------------
 
-export function renderStatusBlock(record) {
+// `cost` (a prCost result) is the cost to show: `bookings` shows the replay of the append-only bookings, `legacy` (or left out) the record's own cost section. An unavailable cost
+// shows as one line saying so, never an error: a display must not make a write fail.
+export function renderStatusBlock(record, { cost } = {}) {
   const r = record;
   const head = r.head ? `\`${line(String(r.head).slice(0, 7)).replace(/`/g, "'")}\`` : '—';
   const done = (r.tasks ?? []).filter((t) => t.done === true).length;
@@ -361,11 +406,12 @@ export function renderStatusBlock(record) {
     '',
     `- **Step:** ${line(r.step)} · **Outcome:** ${r.outcome ? line(r.outcome) : 'running'}`,
     `- **Next:** ${r.next ? line(r.next, LIMITS.text) : '—'}`,
-    `- **Head:** ${head} · **Round:** ${line(r.round ?? 0)}${total ? ` · **Tasks:** ${done}/${total} done` : ''}`,
+    `- **Head:** ${head} · **Round:** ${line(r.round ?? 0, LIMITS.text)}${total ? ` · **Tasks:** ${done}/${total} done` : ''}`,
   ];
-  if (f) out.push(`- **In flight:** ${line(f.kind)} on ${line(f.host)} since ${line(f.startedAt)}${f.maxMinutes ? ` (max ${line(f.maxMinutes)} min)` : ''}`);
+  if (f) out.push(`- **In flight:** ${line(f.kind, LIMITS.text)} on ${line(f.host, LIMITS.text)} since ${line(f.startedAt, LIMITS.text)}${f.maxMinutes ? ` (max ${line(f.maxMinutes, LIMITS.text)} min)` : ''}`);
   for (const p of Array.isArray(r.proofs) ? r.proofs : []) out.push(`- ${proofLine(p)}`);
-  out.push(...costLines(r.cost));
+  if (cost?.unavailable !== undefined) out.push(`- cost unavailable: ${line(cost.unavailable, 200)}`);
+  else out.push(...costLines(cost?.mode === 'bookings' ? cost.cost : r.cost));
   if (r.detail) out.push(`- **Detail:** ${line(r.detail, LIMITS.text)}`);
   out.push(
     `- **Host:** ${r.heartbeat?.host ? line(r.heartbeat.host) : '—'} · **Heartbeat:** ${r.heartbeat?.at ? line(r.heartbeat.at) : '—'}`,

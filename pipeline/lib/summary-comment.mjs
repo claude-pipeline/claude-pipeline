@@ -3,6 +3,7 @@
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { retrying } from './gh-retry.mjs';
 import { MARKERS } from './render.mjs';
+import { prCost } from './cost-booking.mjs';
 import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
@@ -18,27 +19,34 @@ export function sectionsOf(body) {
 }
 
 // The newest summary comment the viewer wrote that STARTS with the marker: the same one upsertComment edits.
-// -> {status: ok|absent|legacy|unsupported|invalid, record?, sections, url, id}
-// `summaryFromComments` works on a comment list the caller already holds.
-export function summaryFromComments(comments, viewerLogin) {
+// -> {status: ok|absent|legacy|unsupported|invalid, record?, sections, url, id, cost}
+// `summaryFromComments(comments, viewerLogin, pr, prNode)` works on a comment list the caller already holds.
+// `cost` is the PR's cost (cost-booking.mjs#prCost: { mode: 'bookings', cost, contributions, warnings } | { mode: 'legacy', warnings } (no booking: show the record's own cost section) | { unavailable, warnings }),
+// a SIBLING of `record`, computed LAZILY on first read (a getter) so a reader that never displays a cost never asks for the PR's node id (`prNode`: a string or a function returning it).
+export function summaryFromComments(comments, viewerLogin, pr, prNode) {
+  let memo;
+  const withCost = (out) => Object.defineProperty(out, 'cost', { enumerable: false, configurable: true, get: () => (memo ??= prCost({ comments, viewer: viewerLogin, pr, prNode })) });
   const mine = comments
     .filter((c) => typeof c.body === 'string' && c.body.startsWith(MARKERS.summary) && c.user?.login === viewerLogin)
     .sort((a, b) => Number(a.id) - Number(b.id));
   const found = mine.at(-1);
-  if (!found) return { status: 'absent', sections: '', url: null, id: null };
+  if (!found) return withCost({ status: 'absent', sections: '', url: null, id: null });
   const decoded = decodeRecord(found.body);
-  return { ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id };
+  return withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
 }
 
-export function readSummaryComment(gh, pr) {
+// `prNode`: the PR's node id when the caller holds it (a string), else read lazily (`gh pr view --json id`), only if a cost is displayed and the PR has a booking comment.
+export function readSummaryComment(gh, pr, { prNode } = {}) {
   const me = gh.viewer(); // asked first: without a viewer there is nothing to match, so the comments are not even read
-  return summaryFromComments(gh.listComments(pr), me);
+  return summaryFromComments(gh.listComments(pr), me, pr, prNode ?? (() => gh.prView(pr, ['id']).id));
 }
 
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)
 // to avoid reading it twice. `sections` may be a function of that comment (the read this write rests on): it returns the sections to write (the closed-PR summary carries a line from it). An existing record this CLI cannot read (`unsupported`, newer version) is never dropped
 // silently: omit `record` and the write is refused.
 // `retry`: wait out a rate limit (the run recorder leaves it off; the comment, summary and checkpoint commands opt in).
+// The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
+// Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
   const once = (current, retryWrite, attempt = 1) => {
     // a read made after a wait (attempt > 1) is refused whatever `record` is: a newer CLI may have written during it
@@ -48,7 +56,8 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
     const useSections = typeof sections === 'function' ? sections(current) : (sections !== undefined ? sections : current.sections);
     const parts = [MARKERS.summary, ''];
-    if (useRecord) parts.push(renderStatusBlock(useRecord), '');
+    const shownCost = useRecord ? current.cost : undefined;
+    if (useRecord) parts.push(renderStatusBlock(useRecord, { cost: shownCost }), '');
     if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
     if (useRecord) parts.push(encodeRecord(useRecord));
     const body = parts.join('\n').trimEnd();
@@ -58,7 +67,7 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     const posted = current.id != null && typeof gh.updateComment === 'function'
       ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
       : gh.upsertComment(pr, MARKERS.summary, body, ...opts);
-    return { ...posted, record: useRecord };
+    return { ...posted, record: useRecord, cost: shownCost };
   };
   if (!(retry && typeof sections === 'function')) return once(existing ?? readSummaryComment(gh, pr), retry);
   // Sections that are a function of the comment (the closed-PR summary) must be rendered from what is on the PR when they are SENT: a wait out of a rate limit

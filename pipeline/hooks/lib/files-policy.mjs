@@ -19,15 +19,15 @@
 import fs from 'node:fs';
 import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
-import { pmCall, pmMoverName, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
+import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
 import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
-import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, countScript, countReading, substitute, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
+import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME } from './git-policy.mjs';
 
 const posix = path.posix;
@@ -51,6 +51,8 @@ const PROTECTED_REL = [
   '.claude/agents/judge.md',
   '.claude/agents/arbiter.md',
   '.claude/agents/arbiter-fix.md',
+  '.claude/agents/arbiter-opus.md',
+  '.claude/agents/arbiter-opus-fix.md',
   '.claude/agents/substitute-opus.md',
   '.claude/agents/substitute-fable.md',
   '.claude/pipeline',
@@ -790,7 +792,8 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
   try {
     let total = 0;
     for (const [idx, c] of cmds.entries()) {
-      const redirects = (c.redirects ?? []).filter((r) => WRITE_OPS.has(r.op) && typeof r.target === 'string' && r.target !== '' && !FD_DUP.test(r.target) && r.target !== '/dev/null').map((r) => r.target);
+      // (#902: a wrapper's file lands in the directory its wrapper moved to first: both spellings are looked at)
+      const redirects = writeTargetsOf(c, cmds[idx + 1]).filter((r) => fileTarget(r) && !r.dir).flatMap((r) => (r.kind === 'wrapper' && typeof r.chdir === 'string' && !/^[/~]/.test(r.target) ? [r.target, `${r.chdir.replace(/\/+$/, '')}/${r.target}`] : [r.target]));
       const name = c.argv.length > 0 ? baseOf(c.argv[0]) : '';
       const writer = name !== '' && !NOT_WRITERS.has(name) && !isReadOnly(c, ctx);
       if (!writer && redirects.length === 0) continue;
@@ -809,6 +812,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       total += words.length;
       if (total > MAX_SURFACE_WORDS) return 'the command line has too many words to check for writes to a file that can declare hooks';
       for (const w of words) {
+        if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command)
         const e = frame.expand(w);
         if (e === null) {
           if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs() })) unpinned.push(w);
@@ -880,9 +884,9 @@ function physicalTargets(target, ctx) {
 
 // #58: the owner-go recorder (installed in ~/.claude/pipeline/hooks, or a source checkout's pipeline/hooks) and its library.
 // #472: and the click libraries (lib/owner-go-click.mjs, lib/owner-go-click-hook.mjs): run by hand with an injected check they would write a pending click with a made-up capture-time hook result.
-// #262: and the live-database go recorder (lib/live-db-go.mjs): run by hand it would write a "typed go" the owner never typed. ONE alternation feeds both expressions, so the path check and the word / stdin checks cannot drift apart.
+// #262: and the live-database go recorder (lib/live-db-go.mjs): run by hand it would write a "typed go" the owner never typed; and its attempt-history writer (lib/live-db-auto.mjs): run by hand it would write markers in the protected tree. ONE alternation feeds both expressions, so the path check and the word / stdin checks cannot drift apart.
 // #683: and the database registry writer (lib/db-refs.mjs, commands/db-refs.mjs): run by hand it would rewrite which databases count as live. A scratch file that imports it is stopped by the writer itself, not by this text scan.
-const OWNER_GO_LIBS = String.raw`owner-go(?:-click(?:-hook)?)?|live-db-go|db-refs`;
+const OWNER_GO_LIBS = String.raw`owner-go(?:-click(?:-hook)?)?|live-db-go|live-db-auto|db-refs`;
 const OWNER_GO_RECORDER = new RegExp(String.raw`(?:^|/)hooks/(?:lib/)?(?:${OWNER_GO_LIBS})\.mjs$`, 'i');
 const OWNER_GO_WORD = new RegExp(String.raw`(?:${OWNER_GO_LIBS})\.mjs`, 'i');
 
@@ -935,8 +939,10 @@ function evaluateMcp(tool, ti, input, opts) {
   const match = supabaseMatch(tool, readDbRefs(home), ti, { home, env });
   if (!match) return generic;
   if (env.PIPELINE_ADMIN === '1') return allow();
+  // the whole decision runs inside what is left of the hook's wall cap (the git reads and the GitHub question of the live-database guard are bounded by it)
+  const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0);
   const verdict = evaluateSupabaseMcp(tool, ti, {
-    home, sessionId: input?.session_id, transcriptPath: input?.transcript_path, now: opts.now, io: opts.liveDbIo,
+    home, sessionId: input?.session_id, transcriptPath: input?.transcript_path, now: opts.now, io: opts.liveDbIo, leftMs: () => wallLeftMs(budget), env,
   });
   return verdict.decision === 'deny' && SUPABASE_MATCH_HINT[match] ? { ...verdict, reason: `${verdict.reason} ${SUPABASE_MATCH_HINT[match](serverSegment(tool))}` } : verdict;
 }
@@ -1359,7 +1365,7 @@ function ancestorRegexes(ctx) {
 const SEP = "(?=[ \\t]*[/'\"`,+])[/'\"`,+ \\t]+"; // between pieces of a code-built path: '.claude', 'skills', 'ship'
 function suffixBody(sep, bareCodex = '') {
   const end = '(?![\\w.\\-])';
-  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|substitute-opus|substitute-fable)\\.md${end}))`;
+  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|arbiter-opus|arbiter-opus-fix|substitute-opus|substitute-fable)\\.md${end}))`;
 }
 // ...preceded by something only known at run time: a variable, a command substitution, a template `${...}`, a call
 // result `)`, a `+` or `,` joining pieces, `~user`, `.join(` / `.joinpath(`.
@@ -1996,7 +2002,7 @@ function resolveGlobDir(full, ctx, wide) {
 // Could a command before `upto` change which paths exist (create, remove, rename, link: anything not read-only, a write redirect, a sourced file, a startup file)?
 function mayChangeListing(cmds, upto, ctx) {
   checkDeadline(ctx.budget); // (called for every command, and each call judges every earlier one: the shared deadline bounds the n^2)
-  return cmds.slice(0, upto).some((c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op)) || Object.keys(c.env ?? {}).some((k) => /^(?:BASH_ENV|ENV|ZDOTDIR)$/.test(k))
+  return cmds.slice(0, upto).some((c, i) => writeTargetsOf(c, cmds[i + 1]).length > 0 || Object.keys(c.env ?? {}).some((k) => /^(?:BASH_ENV|ENV|ZDOTDIR)$/.test(k))
     || (c.argv.length > 0 && !CD_CMDS.has(baseOf(c.argv[0])) && !VAR_COMMANDS.has(baseOf(c.argv[0])) && (!isReadOnly(c, ctx) || ['source', '.', 'eval'].includes(baseOf(c.argv[0])))));
 }
 function resolveGlobCd(e, bases, ctx, cmds, idx) {
@@ -2393,7 +2399,7 @@ function modelledCd(t, cmds, idx, ctx) {
     if (ctx.env.TMPDIR && (ctx.hit(ctx.env.TMPDIR) || ctx.hitAncestor(ctx.env.TMPDIR))) return null;
     // (the directory is modelled as a leaf of an unknown place: a `..` write on the line may climb out of it to anywhere, so then the cd stays unknown)
     const UP = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
-    if (cmds.some((c) => (c.redirects ?? []).some((q) => UP.test(q.target ?? '')) || c.argv.slice(1).some((a) => UP.test(a)))) return null;
+    if (cmds.some((c) => (c.redirects ?? []).some((q) => UP.test(q.target ?? '')) || (c.wrapperOuts ?? []).some((q) => UP.test(q.target ?? '')) || c.argv.slice(1).some((a) => UP.test(a)))) return null;
     return pathsFor().join('/tmp/.mktemp', sub(m[3]));
   }
   m = /^\$\{?TMPDIR\}?(\/[\w./-]*)?$/.exec(t); // (no default: \`${TMPDIR:-x}\` and an unset or empty TMPDIR are unknown)
@@ -2481,6 +2487,7 @@ function modelZshSelfDirs(cmds, raw, ctx) {
     // (a name that something on the script may rebind keeps its text: HERE="${0:A:h}" is not believed after `read HERE`)
     if (c.env) c.env = Object.fromEntries(Object.entries(c.env).map(([k, v]) => { const f = fix(v); return [k, f !== String(v) && mayRebind(k, cmds, raw) ? v : f]; }));
     if (c.redirects) for (const r of c.redirects) if (typeof r.target === 'string') r.target = fix(r.target);
+    if (c.wrapperOuts) for (const r of c.wrapperOuts) if (typeof r.target === 'string') r.target = fix(r.target); // (#902: the wrapper files are words of the line too)
     const sure = !(inFlow(from, i) || c.depth > 0 || c.sep === '&&' || c.sep === '||' || c.sep === '|' || c.maybeBg === true || cmds[i + 1]?.sep === '|' || cmds[i + 1]?.sep === '&'); // (#529: maybeBg: dash may have run it in a child)
     if (!c.argv.length && sure) for (const [k, v] of Object.entries(c.env ?? {})) if (counts.get(k) === 1 && PLAIN_ABS.test(v) && !mayRebind(k, cmds, raw)) known.set(k, v);
   }
@@ -2548,8 +2555,22 @@ function arithView(raw) {
   });
 }
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
+// #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
+// shell-parse.mjs, kept apart from `redirects` so that the readers of every redirect keep their view). ONE view for every question of the form "where does this command write", so that no reader judges one set and forgets the other.
+// `next`: the command after it (a `nohup.out` is dropped when stdout is piped). Not a write question, so not asked of this: input redirects, descriptor names, process substitutions and here-strings (they stay on `redirects`).
+function writeTargetsOf(c, next) {
+  const out = [];
+  for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, dir: o.dir === true });
+  return out;
+}
+// does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
+const fileTarget = (r) => typeof r.target === 'string' && r.target !== '' && r.target !== '/dev/null' && (r.kind === 'wrapper' || !FD_DUP.test(r.target));
+// what a wrapper's own file is called in a refusal
+const WRAPPER_FILE = { time: 'output', nohup: 'output', flock: 'lock' };
 // xargs is unwrapped by the parser, so its name only survives in the raw text.
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
+const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
 const FAN_OUT_RE = /(?:^|[\s;&|(`'"])(?:xargs|parallel)(?=\s|$)/;
 
 // #610 #617 #624: the ONLY quoted operands removed from a command's text before FAN_OUT_RE looks at it: values of options that are data, named exactly (a closed list), never a general "data head".
@@ -4434,6 +4455,80 @@ function judgeSqlLines(sf, dirs, ctx, opts) {
 const inNodeModules = (abs, opts) => /\/node_modules\//.test(abs) && !(opts?._pkgDir && (abs === opts._pkgDir || abs.startsWith(`${opts._pkgDir}/`)));
 // R17: the directory part of the word a script was started with, as written (`./scripts/run.sh` -> `./scripts`), is a literal cd target (`.` / `..` / `/` `./` `../` prefixed)
 const selfDirLiteral = (w, cdpath) => { const i = w.lastIndexOf('/'); return i >= 0 && cdTargetLiteral(i === 0 ? '/' : w.slice(0, i), cdpath); };
+// (#904) see pathRunRefusal in git-policy.mjs: the same rule, the same reason. The word is looked up in every directory the command may start in (and each joined with the entry's own change of directory); the candidates are the
+// reading the files guard already has of a plain program run by path. Only a modelled write counts (ignoreUnmodelled), so an unrelated program earlier on the line refuses nothing new.
+function entryStarts(entry, dirs, ctx) {
+  if (typeof entry.chdir !== 'string') return dirs;
+  const P = pathsFor();
+  const cd = expandRefs(entry.chdir, ctx);
+  return /[$`]/.test(cd) ? dirs : unique([...dirs, ...dirs.map((d) => (isAbs(cd) ? P.normalize(cd) : P.join(d, cd)))]);
+}
+function pathRunRefusal(entry, dirs, ctx, opts) {
+  const rec = entry.rec;
+  const e = expandRefs(rec.file, ctx);
+  if (/[$`*?[]/.test(e)) return null; // still only known at run time: as a plain `$X/tool`
+  const name = baseOf(rec.file);
+  const P = pathsFor();
+  const starts = entryStarts(entry, dirs, ctx);
+  const refuse = () => deny(rec.lookup ? `the command \`${rec.lookup}\` finds the file \`${rec.file}\` on a PATH this line sets, but that file is named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${rec.file}\` so the guard can read it.` : `the program \`${rec.file}\` is run by its path but named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${rec.file}\` so the guard can read it.`);
+  const seen = new Set();
+  for (const d of isAbs(e) ? [''] : starts) {
+    checkDeadline(ctx.budget);
+    const abs = isAbs(e) ? P.normalize(e) : P.join(d, e);
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    if (ctx.trusted(abs) || inNodeModules(abs, opts)) continue;
+    if (writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true }) !== null) return refuse();
+    if (!ctx.api.existsSync(abs)) continue;
+    const real = realResolve(abs, ctx.api);
+    if (ctx.trusted(real) || /\/node_modules\//.test(real)) continue;
+    if (ctx.readDir(abs)) continue; // a directory cannot be run
+    let head = ctx.readHead(abs);
+    if (typeof head !== 'string') { const t = ctx.readText(abs); if (typeof t === 'string') head = t.slice(0, 512); }
+    if (typeof head !== 'string') continue; // exists but cannot be read: as a program run by path today
+    if (!head.startsWith('#!') && head.includes('\u0000')) continue; // a binary
+    return refuse();
+  }
+  return null;
+}
+// (#942) A bare command name on a line that sets PATH runs the first file of that name in the directories the line sets (see lineSetDirs; the hook's own PATH is not looked in). A file found there is judged like the same program run by its path:
+// a text file under a name the guard reads by name is refused (pathRunRefusal), any other program is read as a script (a system bin, as for a path, is not). A directory only known at run time on a line that refers to a protected file is refused,
+// as for `source`. Not found in the line's directories: the command is judged as before.
+function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
+  const entries = c.bareRuns ?? [];
+  if (!entries.length || !lineBindsPath(cmds)) return null;
+  const P = pathsFor();
+  const values = pathValuesOf(c, cmds, { keepEmpty: true });
+  let unknown = false;
+  const seen = new Set();
+  for (const e of entries) {
+    for (const d of entryStarts(e, dirs, ctx)) {
+      const lines = lineSetDirs(values, (w) => expandRefs(w.replace(/^\$\{?PWD\}?(?=\/|$)/, d || ctx.cwd), ctx)); // ($PWD is the directory the program is looked up from)
+      if (lines.dynamic) unknown = true;
+      for (const comps of lines.values) {
+        for (const comp of comps) {
+          checkDeadline(ctx.budget);
+          const file = P.join(isAbs(comp) ? P.normalize(comp) : P.join(d, comp), e.name);
+          if (writtenTo(ctx.frames, file, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true }) === null && (!ctx.api.existsSync(file) || ctx.readDir(file))) continue; // (a file an earlier command on the line writes is found too)
+          if (!seen.has(file) && pathRunRecord([file])) {
+            seen.add(file);
+            let v = null;
+            if (e.byName) v = pathRunRefusal({ rec: { file, lookup: e.name } }, [''], ctx, opts);
+            else if (e.final) {
+              const outer = ctx.execCmd;
+              ctx.execCmd = { c, cmds };
+              try { v = judgeScriptFile({ kind: 'exec', file, candidate: true }, dirs, ctx, opts, scanRaw); } finally { ctx.execCmd = outer; }
+            }
+            if (v) return v;
+          }
+          break; // (the first file of that name runs)
+        }
+      }
+    }
+  }
+  if (unknown && makeMatchers(ctx).rawHit(scanRaw, dirs)) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line refers to a protected pipeline file, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
+  return null;
+}
 // One existing script file (`abs`, found in directory `dir`).
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
@@ -4590,6 +4685,7 @@ function judgeWrittenScript(w, sf, abs, dir, ctx, opts, scanRaw) {
       if (r) return r;
     }
   }
+  if (w.pieces && w.wrappers.length) return deny(`the script ${sf.file} is written by ${w.wrappers.map((n) => `\`${n}\``).join('/')}'s own log or output option earlier on the line; the guard cannot follow its content, so what it runs cannot be checked; do not run a wrapper's log file as a script`);
   if (w.pieces) return deny(`the script ${sf.file} is built from pieces at run time (several writes on the line put its text together, and one of them cannot be read), so what it runs cannot be checked; write the file out in one piece`);
   if (w.authored) return deny(`the script ${sf.file} is written by this line with text that cannot be worked out exactly (a printf / echo conversion or escape), so what it runs cannot be checked; write the file out in plain text`);
   // an inline program that writes the script: judged by its own text (string concatenation joined)
@@ -4731,6 +4827,16 @@ function changesClaudeCode(cmds, scanRaw) {
 // would let a fake satisfy the merge gate. (The installed CLI also ignores them; this is the hook side.)
 const SEAM_VARS = /^PIPELINE_(?:GH|CODEX|VERCEL|TEST_MODE|UPDATE_REMOTE|INSTALL_RETIRED_SKILLS)$/i;
 const RUNTIMES = new Set(['node', 'nodejs', 'bun', 'deno', 'npx', 'tsx']);
+// #884: `node --check LIB` (or `-c`) only parses the file and never runs it. Exactly that: three words (node or nodejs, the flag, ONE literal file word), no assignment prefix (NODE_OPTIONS=--import=…), no redirect, not the receiving side of a pipe, on a flat line (no alias or function can stand in for node). Like readsInlineNode: not wrapped (the raw text starts with node: env, npx, xargs, sudo … can carry a preload), no NODE_OPTIONS in the text of this command or an earlier one on the line (an earlier export; a later command cannot change a process that has started), and the file word is a plain path: no leading `-` (`--import=LIB`), no brace or glob character.
+function isSyntaxCheckOnly(cmds, ci, ctx) {
+  const c = cmds[ci];
+  const a = c.argv;
+  if (a.length !== 3 || !['node', 'nodejs'].includes(baseOf(a[0])) || !['--check', '-c'].includes(a[1])) return false;
+  if (Object.keys(c.env ?? {}).length || (c.redirects ?? []).length || c.sep === '|' || !isFlatLine(cmds)) return false;
+  if (!/^node(?:js)?\s/.test(c.raw.trimStart()) || cmds.slice(0, ci + 1).some((x) => /NODE_OPTIONS/.test(x.raw ?? ''))) return false;
+  const file = toPosix(expandRefs(a[2], ctx));
+  return !/^-|[{}*?[\]]/.test(a[2]) && !/[$`]/.test(a[2]) && !/[$`]/.test(file);
+}
 // #472 (R2-B1 R2-F1 R2-F2) Whether the line is flat enough to trust a reading of one command's OWN stdin source: simple commands joined by && || ; | |& or a newline, every one at depth 0 (so no `$(…)`, backticks, `bash -c`,
 // process substitution or other nested text), none command-less (a redirect on a group or subshell stands alone), no `exec` carrying a redirect (it rebinds the stdin of every command after it), no group, subshell, compound
 // command or function, and no command that redefines a name (an alias, `eval`, `source`…: the parser's REDEF_CMDS; R5-F1) (the parser's flatSeq, which also fails on a cut-short parse or a heredoc it cannot place). Each of those hands a runtime stdin that the walk below does not follow, so such a line is read as a whole.
@@ -4983,10 +5089,42 @@ function sourcedEffects(text, ctx, depth = 0, seenFiles = new Set(), rep = false
 // Why: an agent writes a file it wants through code it controls (`node -e`, `python -c`, a script an interpreter runs, npx / npm / make recipes) or names the file: on such a
 // line the real home's startup file is taken to be rewritable by any program the guard does not model, as for every other file (see sourcedTexts)
 const STEERABLE = /^(?:node|nodejs|deno|bun|bunx|tsx|ts-node|python\d*(?:\.\d+)*|pypy\d*|ruby|perl|php|lua|Rscript|osascript|npx|npm|pnpm|pnpx|yarn|make|gmake|just|task|go|cargo|java|dotnet|swift|xargs|parallel|env|sudo|doas|nohup|timeout|nice|time|command|builtin|exec|eval|source|\.)$/;
+// #965: a program named `"$DIR/tool"` / `"$DIR"/tool` (the variable is only its directory, the file name is literal) or `"$PROG"` (a name the frame sets once, to a path whose file name is literal and no code
+// runner) is named as plainly as the literal path is: the `$` there does not make the command a code runner (the install script's `"$BIN/helper" version` after a `launchctl` line was refused). Quoted,
+// so it cannot split into words. Any other `$` or backtick in the command word may be the program itself.
+const QUOTED_VAR_PROGRAM = /^"\$(?:\{(\w+)\}|(\w+))(?:"(\/[^\s"'$`\\*?[{]+)?|(\/[^\s"'$`\\*?[{]+)")$/;
+// (by CLASS of name: a program that starts other programs -- a wrapper the parser unwraps, a shell, a name interpretWords dispatches on (find, tmux, a SQL client ...), an interpreter that is no inline runner (runsInlineCode judges those), a steerable runner -- is read by the parser only under its literal name, so a name held in a variable hides what it runs)
+const startsPrograms = (n) => STEERABLE.test(n) || WRAPPER_CMDS.has(n) || WRAPPER_NAMES.includes(n) || SHELL_NAMES.has(n) || SHELLS.has(n) || NAME_DISPATCHED.has(n) || (INTERPRETERS.test(n) && !INLINE_RUNNERS.test(n));
+function plainVarProgram(word, c, cmds, ctx) {
+  const m = QUOTED_VAR_PROGRAM.exec(word);
+  if (!m) return false;
+  if (m[3] !== undefined || m[4] !== undefined) return !startsPrograms(baseOf(m[3] ?? m[4])); // (a literal tail: its file name is judged as written, and is no program that starts others)
+  const n = m[1] ?? m[2];
+  // (the one assignment-only command of the frame that gives the name, and it surely ran before this use, at its level: not a prefix of another command, not after the use, not in a branch, loop, function or subshell)
+  const sites = cmds.filter((x) => Object.hasOwn(x.env ?? {}, n));
+  const at = cmds.indexOf(c);
+  const site = sites.length === 1 ? cmds.indexOf(sites[0]) : -1;
+  const x = cmds[site];
+  if (site < 0 || at < 0 || site >= at || x.argv.length || x.sep === '&&' || x.sep === '||' || x.sep === '|' || x.maybeBg === true || cmds[site + 1]?.sep === '|' || cmds[site + 1]?.sep === '&' || mayNotRun(cmds, flowStart(cmds), site)) return false;
+  // (a name the shell binds by itself or a special one, `$_` / REPLY / OPTARG / PATH ...; any other place that binds the name names it: read / for / export / declare ... bare in a command of the frame, `${N:=x}` / `${N::=x}` through the expansion)
+  if (SPECIAL_NAMES.has(n) || SPECIAL_FAMILIES.test(n) || cmds.some((y) => implicitBindsOf(y).includes(n))) return false;
+  const bare = new RegExp(`(?<![\\w$])(?<!\\$\\{)${n}(?!\\w)`, 'g');
+  const binds = cmds.reduce((k, y) => k + (String(y.raw ?? '').match(bare)?.length ?? 0), 0);
+  if (binds !== 1 || cmds.some((y) => new RegExp(`\\$\\{${n}[^}]*=`).test(String(y.raw ?? '')))) return false;
+  const v = String(x.env[n]);
+  // (the program the name stands for is judged as the command word written out: the file name of a code runner is no plain program, nor is a runner given an inline program)
+  return /\/[^/\s$`\\*?[\]{}()'"~]+$/.test(v) && !startsPrograms(baseOf(v)) && !runsInlineCode({ ...c, argv: [v, ...c.argv.slice(1)] }, ctx);
+}
 function steersWrites(ctx, abs) {
   const name = posix.basename(abs);
   // (the command as written too: npx / env / sudo ... are unwrapped to what they run)
-  return ctx.frames.some((f) => (f.cmds ?? []).some((c) => STEERABLE.test(baseOf(c.argv[0] ?? '')) || STEERABLE.test(baseOf(((c.raw ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*=/.test(w)) ?? '').replace(/^['"]|['"]$/g, ''))) || runsInlineCode(c, ctx) || (c.raw ?? '').includes(name) || /[$`]/.test(c.argv[0] ?? '')));
+  return ctx.frames.some((f) => (f.cmds ?? []).some((c) => {
+    // (the command word as written: the keywords a segment may start with (`then`, `do`, `if`, `!` ...) and the prefix assignments come before it, as in git-policy's headResolves)
+    const word = (c.raw ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:do|then|else|elif|if|while|until|\{|\(|!)$/.test(w)) ?? '';
+    // (a program named by the variable is plain only where the word is the parsed command word itself: a wrapper the parser unwrapped is not)
+    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && plainVarProgram(word, c, f.cmds, ctx);
+    return STEERABLE.test(baseOf(c.argv[0] ?? '')) || STEERABLE.test(baseOf(word.replace(/^['"]|['"]$/g, ''))) || runsInlineCode(c, ctx) || (c.raw ?? '').includes(name) || (/[$`]/.test(c.argv[0] ?? '') && !plain);
+  }));
 }
 
 // The texts of the files a sourced or startup record names (a candidate word is resolved like a script word). unknown: a file that cannot be read, is not
@@ -5090,8 +5228,24 @@ let evalNesting = 0;
 export const evaluateBashForFiles = (command, opts = {}) => {
   const nested = evalNesting > 0;
   evalNesting++;
-  try { return evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; }
+  let verdict;
+  try { verdict = evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; }
+  return nested ? verdict : withCwdHint(verdict, opts);
 };
+// #874 / #943: wording only. When the session's own working folder (the hook's cwd, not a `cd` target) is inside a protected pipeline folder, or in / directly above one (the config folder,
+// its skills folder, the codex folder, a repo's review folder, a project's transcript folder: the cwd cases insideRoot refuses, ctx.hitAncestor / hitTranscriptBelow), a refusal of a line may be caused by that (a relative or bare command resolves under it), and the reason alone ("<name> refers to a protected pipeline file ...")
+// does not say so. The one place that sees every verdict of the outermost call adds the possible cause and the fix; the decision and the original reason are untouched. The hint
+// cannot tell which refusals depend on the folder, so it says that a command naming a protected file itself stays refused from any folder. `logReason` keeps the unhinted text: the
+// guard log classifies on it, so a folder name holding "plugin" or "force" cannot recode the denial.
+function withCwdHint(verdict, opts) {
+  if (verdict?.decision !== 'deny') return verdict;
+  try {
+    const ctx = makeCtx(opts);
+    const inside = ctx.hit(ctx.cwd);
+    if (!inside && !ctx.hitAncestor(ctx.cwd) && !ctx.hitTranscriptBelow(ctx.cwd)) return verdict;
+    return { ...verdict, logReason: verdict.reason, reason: `${verdict.reason} (This session's working folder (${ctx.cwd}) is itself ${inside ? 'inside' : 'in or directly above'} the protected pipeline folder, so many commands there are refused: if this refusal comes from the folder, run a Bash call that is only \`cd <your worktree>\` first, then retry. A command that itself names a protected file stays refused from any folder.)` };
+  } catch { return verdict; }
+}
 // The same text judged again with other options (a cwd assumed, writes only): what the tool's shell reads is unchanged, so `opts.shell` stays as the caller has it (the outermost call's tool shell, or
 // 'bash' already inside a nested one). Every nested call this makes still goes through evaluateBashForFiles and is forced to Bash.
 function evaluateSameText(command, opts) {
@@ -5218,13 +5372,16 @@ function evaluateBashForFilesFrame(command, opts) {
   // Truncated means part of the line was never looked at, so nothing on it can be called harmless (500 `true;` then
   // `e''cho x > ~/.cl""aude/settings.json` must not slip through on a text match).
   if (cmds.undecidable) return deny(UNDECIDABLE_HEREDOC);
-  if (cmds.truncated) return deny(cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
+  if (cmds.truncated) return deny(cmds.refused === REFUSED_WRAPPER_OUTS ? cmds.refused : cmds.refused ? `the command line uses ${cmds.refused}, which the guard does not read; ${refusalAdvice(cmds.refused)}` : 'the command line is too complex to check (the parser gave up); split it into simpler commands');
   ctx.shadowed = shadowedCommands(cmds, ctx);
   ctx.heredocPlants = /<</.test(raw) && plantsInText(raw); // (R5-F3: a heredoc body is on no command; the line's text is judged for an assigning expansion, a quoted body included)
   if (closeBracketNotLast(cmds)) return deny('a command follows a closing ]] on the same piece (zsh\'s short `if [[ … ]] cmd` form), or ]] is an argument next to a [[: the guard cannot tell which ]] closes the test; write `[[ … ]] && cmd` or `if [[ … ]]; then cmd`');
   // (#269 R13-F1, R13-F2; owner decision 2026-11-12: text-level refusals, on top of the parser-based checks)
   if (closeBracketFollowedByWord(raw)) return deny('a word follows a closing ]] on a line with a [[ (zsh\'s short `if [[ … ]] cmd` form, `<->` number patterns, a redirect): the guard cannot tell which ]] closes the test; write `[[ … ]] && cmd` or `if [[ … ]]; then cmd`. The check reads quoted text and heredoc bodies too: put such text in a file written with the Write tool (`git commit -F FILE`, `gh … --body-file FILE`)');
-  if (loopNameRefused(cmds) || loopNameRefusedText(raw, cmds)) return deny('a loop variable that is a positional parameter, argv, or a subscripted name cannot be followed by the guard; use a plain name');
+  const LOOP_NAME_REASON = 'a loop variable that is a positional parameter, argv, or a subscripted name cannot be followed by the guard; use a plain name';
+  if (loopNameRefused(cmds)) return deny(LOOP_NAME_REASON);
+  // (#746 A': the text pass also reads quoted SQL whose line starts with `select`; the refusal stays, it says how to pass such text)
+  if (loopNameRefusedText(raw, cmds)) return deny(`${LOOP_NAME_REASON}. If this is SQL or other text inside quotes whose line starts with select / for / foreach, pass it from a file instead (e.g. -f query.sql).`);
   // prose flags: what a commit message, PR body or test name says is not a reference (the values come out of every scan)
   const prose = new Map(cmds.map((c) => [c, proseWords(c.argv)]));
   const proseValues = [...prose.values()].flatMap((p) => p.values);
@@ -5262,8 +5419,12 @@ function evaluateBashForFilesFrame(command, opts) {
         if (HOOK_SURFACE_TEXT.test(text)) return deny(`an inline program names a file that can declare hooks, and what it does to it cannot be checked (${HOOKS_MSG})`);
       }
       if (!hooksWord) continue;
-      const writes = (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op)) || (c.argv.length > 0 && !isReadOnly(c, ctx));
-      if (writes && [...c.argv, ...(c.redirects ?? []).map((r) => r.target ?? ''), rawOfCmd(c)].some((w) => HOOK_SURFACE_TEXT.test(String(w)))) {
+      // (#746 B: the system grep, with no wrapper in front, discarding into /dev/null writes nothing: that redirect is no write. Any other redirect, `2>&1`, a bare / relative / repo `grep` and a wrapped one keep the rule)
+      const discards = (r) => (c.argv[0] === '/usr/bin/grep' || c.argv[0] === '/bin/grep') && c.wrapped !== true && ['>', '>>', '>|', '&>', '&>>'].includes(r.op) && r.target === '/dev/null';
+      // (#902: the log of script / time / screen is a write as a redirect is; flock's lock file and a conditional nohup.out are left out: a line that only locks or backgrounds writes no hook file. The pty trick, `script -q /dev/null`, discards)
+      const logs = (c.wrapperOuts ?? []).filter((o) => LOG_WRAPPERS.has(o.wrapper) && o.target !== '/dev/null').map((o) => o.target);
+      const writes = (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && !discards(r)) || logs.length > 0 || (c.argv.length > 0 && !isReadOnly(c, ctx));
+      if (writes && [...c.argv, ...(c.redirects ?? []).map((r) => r.target ?? ''), ...logs, rawOfCmd(c)].some((w) => HOOK_SURFACE_TEXT.test(String(w)))) {
         return deny(`the command writes a file that can declare hooks and mentions hooks (${HOOKS_MSG})`);
       }
     }
@@ -5290,16 +5451,17 @@ function evaluateBashForFilesFrame(command, opts) {
   const startUnknownAll = ctx.unknownAll === true;
   const frame = newWriteFrame(cmds, {
     text: raw,
-    expand: (w) => {
+    expand: rememberExpansions(() => ctx.vars, (w) => {
       if (/^~[^/\\]/.test(w)) return null; // Why: ~+ / ~- / ~user are not the home directory (expandRefs would read `~+/n.sh` as /home/u+/n.sh): the place is only known at run time
       const e = expandRefs(w, ctx);
       return /[$`*?[{]/.test(e) || (e.startsWith('~') && !isAbs(e)) ? null : e;
-    },
+    }),
     locate: (e, idx) => (isAbs(e) ? [pathsFor().normalize(e)] : dirs.map((d) => pathsFor().join(d, e))),
     isAbs, p: pathsFor(), ci: ctx.ci, driveRel: drivePaths,
     real: (q) => realResolve(q, ctx.api),
     readText: (q) => ctx.readText(q), // (an awk program file is read to see what it writes)
     tick: () => checkDeadline(ctx.budget),
+    locateStart: () => dirs, // (#902: a wrapper's own file is judged in every directory the line may be in, as a redirect is)
   });
   ctx.frames.push(frame);
   {
@@ -5530,6 +5692,22 @@ function evaluateBashForFilesFrame(command, opts) {
         if (v) return v;
         if (sf.kind === 'shell' && sourcesHere(c)) absorbSourced(sf, dirs, ctx, repeats(cmds, idx)); // (a sourced file runs in this shell: what it sets is the line's from here)
       }
+      for (const pr of c.pathRuns ?? []) { // (#904: a program run by path whose name the guard reads by name: refused, not read)
+        const v = pathRunRefusal(pr, sdirsNow(), ctx, withLineVars(opts, c));
+        if (v) return v;
+      }
+      { const v = barePathLookup(c, cmds, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); if (v) return v; } // (#942: a bare name run after the line sets PATH to a folder)
+      // #903 A: a setting that gives a package runner its shell text or its shell (before the package-script judgment, so a runner line gets this reason, not the generic mover one)
+      if (isRunnerCommand(c, c.argv.map((w) => expandRefs(w, ctx)))) {
+        const set = runnerShellSetting([...Object.keys(ctx.vars), ...ctx.unknownVars, ...ctx.pickUnknown, ...Object.keys(c.env ?? {})]);
+        if (set) return deny(runnerSettingReason(set));
+      }
+      // #903 B: a bare runner's stdin text. With a workspace option npm runs it in each workspace's directory, which cannot be verified (git: the directory is unknown); on Windows it is run by cmd, whose spellings the sh reading
+      // does not cover (the parser has no platform: the feed is marked as run-time text here, like `ctx.dynamic` of any fed text the guard cannot read exactly)
+      if (c.runnerStdin) {
+        if (c.runnerStdin.workspace && c.runnerStdin.fed) return deny('package runner: `npx -w` runs its stdin text in each workspace\'s directory, which the guard cannot verify. Run the command in that directory without the workspace option.');
+        if (opts.platform === 'win32' && c.runnerStdin.fed) ctx.dynamic = true;
+      }
       // #81 t9: `npm run NAME` and its kin run the text package.json holds for NAME
       {
         const v = judgePackageScripts(c, cwdsNow(), ctx, withLineVars(opts, c), scanRaw);
@@ -5581,9 +5759,14 @@ function evaluateBashForFilesFrame(command, opts) {
   } else {
     // at the depth limit nothing is followed any further: a named script, a fed file or a startup file the line names is refused; the
     // implicit one (the real home's, which no word names) is judged here, once per evaluation like at the top level
-    for (const c of cmds) {
+    for (const [idx, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
+      frame.i = idx; // (#904: a program an earlier command on the line writes is seen by the path-run lookup below)
       if (scriptFileOf(c.argv) || scriptFeedsOf(c).length || pmCall(c.argv)) return deny('scripts run scripts too deeply to check');
+      for (const pr of c.pathRuns ?? []) { // (#904: no content is read, so the refusal test is exact here: a text ./env is refused, a node_modules program is not)
+        const v = pathRunRefusal(pr, dirs, ctx, opts);
+        if (v) return v;
+      }
       for (const st of startupFilesOf(c, cmds, { env: startupEnv, inherited: inheritedStartup })) {
         if (!st.implicit) return deny('scripts run scripts too deeply to check');
         const v = judgeStartupFile(st);
@@ -5643,6 +5826,7 @@ function evaluateBashForFilesFrame(command, opts) {
   for (const [ci, c] of cmds.entries()) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
     if (!c.argv.length) continue;
+    if (isSyntaxCheckOnly(cmds, ci, ctx)) continue; // #884: a parse-only check runs nothing, so none of the checks below apply to it
     const runs = RUNTIMES.has(baseOf(c.argv[0])) || OWNER_GO_RECORDER.test(toPosix(c.argv[0]));
     if (runs && c.argv.some((w) => OWNER_GO_WORD.test(toPosix(expandRefs(w, ctx))))) {
       return deny('the owner-go recorder records the owner\'s chat "merge" (and the database registry writer rewrites which databases count as live); only Claude Code runs them, on a prompt the owner types; to change its source, edit the source with the Edit tool (a program that runs or rewrites it is refused; PIPELINE_ADMIN=1 for the owner)');
@@ -5678,7 +5862,7 @@ function evaluateBashForFilesFrame(command, opts) {
     for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
-      if ((c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && refs(r.target ?? '')) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
+      if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
         return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out');
       }
     }
@@ -5707,7 +5891,7 @@ function evaluateBashForFilesFrame(command, opts) {
       // (only the script a shell / interpreter / source runs is exempt: every other word of it can be a write target, `node w.mjs $D/x`, `bash -c 'echo x > $D/x'`)
       const script = scriptFileOf(c.argv)?.file;
       const operands = script === undefined ? c.argv : c.argv.filter((w, i) => w !== script || c.argv.indexOf(w) !== i);
-      if ((c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && changed(r.target ?? '')) || (writes && (operands.some(changed) || Object.entries(c.env ?? {}).some(([k, v]) => !PATH_LISTS.has(k) && taintedEnv(v))))) {
+      if (writeTargetsOf(c, cmds[ci + 1]).some((r) => changed(r.target ?? '') || (typeof r.chdir === 'string' && changed(r.chdir))) || (writes && (operands.some(changed) || Object.entries(c.env ?? {}).some(([k, v]) => !PATH_LISTS.has(k) && taintedEnv(v))))) {
         return deny('the command writes through a variable that a sourced file (or a binder whose name is only known at run time) may have changed, so the file it reaches cannot be checked; write the path out');
       }
     }
@@ -5724,14 +5908,13 @@ function evaluateBashForFilesFrame(command, opts) {
     const ups = (w) => (typeof w === 'string' ? braceExpand(expandRefs(w, ctx), ctx).split(/\s+/).map((x) => (x && !isAbs(toPosix(x)) && !/^~(?:\/|$)/.test(x) ? toPosix(x).split('/').filter((s) => s === '..').length : 0)) : [0]);
     let cdUps = 0;
     let writeUps = 0;
-    for (const c of cmds) {
+    for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
-      for (const r of c.redirects ?? []) {
-        if (!WRITE_OPS.has(r.op)) continue;
+      for (const r of writeTargetsOf(c, cmds[ci + 1])) {
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
         const e = expandRefs(r.target ?? '', ctx);
-        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && !FD_DUP.test(e)) return deny('the command redirects output to a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out');
+        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && (r.kind === 'wrapper' || !FD_DUP.test(e))) return deny(r.kind === 'wrapper' ? `the command's wrapper (\`${r.wrapper}\`) writes a file at a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out` : 'the command redirects output to a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out');
       }
       if (!c.argv.length) continue;
       if (CD_CMDS.has(baseOf(c.argv[0]))) cdUps += Math.max(baseOf(c.argv[0]) === 'cd..' ? 1 : 0, ...c.argv.slice(1).flatMap(ups));
@@ -5768,18 +5951,63 @@ function evaluateBashForFilesFrame(command, opts) {
   // Output redirections write wherever they point, whatever the command: resolve every target (against the cwd and
   // every cd target, with ~ and variables expanded) and deny on a protected one. A symlink already pointing into
   // a protected root counts too.
-  for (const c of cmds) {
+  // (hoisted from below, where dirsOf uses it too: a wrapper's own `-C` leads somewhere the same way a cd target does)
+  const landings = (e, base) => { // (where the cd target leads from each directory of base; a '..' after a symlink also reads as the target's parent, see collectDirs)
+    const out = [];
+    for (const d of base) {
+      out.push(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
+      if (/(?:^|\/)\.\.(?:\/|$)/.test(e)) {
+        let cur = isAbs(e) ? '/' : d;
+        for (const seg of e.split('/')) {
+          if (seg === '' || seg === '.') continue;
+          cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
+        }
+        out.push(cur);
+      }
+    }
+    const u = unique(out);
+    return u.length > 32 ? null : u;
+  };
+  // The directories a wrapper's own file may land in: those of the whole line, as a redirect's are; a literal `-C` of a wrapper that comes BEFORE it narrows them (`cd <protected> && env -C /tmp script -q x.log ls` writes /tmp/x.log).
+  // null: it cannot be told (a `-C "$X"`, two of them, `sudo -D`): a relative name is then refused.
+  const wrapperDirs = (o) => {
+    if (o.chdir === undefined) return dirs;
+    if (o.chdir === null) return null;
+    const e = expandRefs(o.chdir, ctx).replace(/\([^()]*\)$/, '');
+    if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
+    return landings(e, dirs);
+  };
+  // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
+  // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
+  const judgeWrite = (verb, target, tdirs, dyn, dir = false) => {
+    const e = expandRefs(target, ctx);
+    // Why: a target built at run time (`echo settings.json`, an unset name) inside a protected directory can be any file there
+    if (((dyn || /[`$]/.test(e)) && tdirs.some((d) => ctx.hit(d) || ctx.hitAncestor(d) || ctx.hitTree(d))) || (protectedAnywhere && LAST_WORD_RE.test(e))) return deny(`${verb} ${target}, a name only known at run time, inside a protected pipeline directory, so the file it reaches cannot be checked; write the path out (${PROTECTED_MSG})`);
+    const abs = isAbs(e) ? [pathsFor().normalize(e)] : tdirs.map((d) => pathsFor().join(d, e));
+    const viaLink = abs.some((p) => !/[*?[]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)));
+    if (dir) return m.rawHit(target, tdirs) || m.pathHit(target, tdirs, false) || viaLink ? deny(`${verb} ${target}, which is a protected pipeline directory or a place inside one (${PROTECTED_MSG})`) : null;
+    if (m.rawHit(target, tdirs) || m.pathHit(target, tdirs, true) || viaLink) return deny(`${verb} ${target}, which is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
+    return null;
+  };
+  for (const [ci, c] of cmds.entries()) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
-    for (const r of c.redirects ?? []) {
-      if (!WRITE_OPS.has(r.op) || typeof r.target !== 'string' || !r.target || FD_DUP.test(r.target) || r.target === '/dev/null') continue;
+    for (const r of writeTargetsOf(c, cmds[ci + 1])) {
+      if (!fileTarget(r)) continue;
+      if (r.kind === 'wrapper') {
+        checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
+        const tdirs = wrapperDirs(r);
+        const verb = r.dir ? `\`${r.wrapper}\` writes below its cache, prefix, log or store directory` : `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
+        for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
+          if (tdirs === null && !isAbs(toPosix(expandRefs(target, ctx))) && !/^~(?:\/|$)/.test(expandRefs(target, ctx))) return deny(`\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file ${target} in a directory that cannot be told (a wrapper changed it), so the file it reaches cannot be checked; write the full path out`);
+          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn, r.dir);
+          if (hit) return hit;
+        }
+        continue;
+      }
       // (a brace list is several targets: `> settings.{json,x}`; only `&N` / `&-` duplicate a descriptor, any other `&NAME` is the file NAME as well)
       for (const target of [r.target, ...(r.target.startsWith('&') ? [r.target.slice(1)] : []), ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
-      const e = expandRefs(target, ctx);
-      // Why: a target built at run time (`echo settings.json`, an unset name) inside a protected directory can be any file there
-      if ((/[`$]/.test(e) && dirs.some((d) => ctx.hit(d) || ctx.hitAncestor(d) || ctx.hitTree(d))) || (protectedAnywhere && LAST_WORD_RE.test(e))) return deny(`the command redirects output to ${target}, a name only known at run time, inside a protected pipeline directory, so the file it reaches cannot be checked; write the path out (${PROTECTED_MSG})`);
-      const abs = isAbs(e) ? [pathsFor().normalize(e)] : dirs.map((d) => pathsFor().join(d, e));
-      const viaLink = abs.some((p) => !/[*?[]/.test(p) && (ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p)));
-      if (m.rawHit(target, dirs) || m.pathHit(target, dirs, true) || viaLink) return deny(`the command redirects output to ${target}, which is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
+        const hit = judgeWrite('the command redirects output to', target, dirs, false);
+        if (hit) return hit;
       }
     }
   }
@@ -5850,22 +6078,6 @@ function evaluateBashForFilesFrame(command, opts) {
   // at most (#373) a top-level subshell `( … )`, brace group `{ …; }` or `if CD; then …; [else …;] fi` of such a sequence, none inside another (`cmds.shape`, see simpleCommands: it is null for anything else). Any
   // `!`, coprocess, always block, function, loop, case, `elif`, nested construct, compound command, `[[`, command-less segment, cut-short parse or heredoc the parser and the shell may read differently turns the
   // narrowing off for the whole line: its commands are read against every directory of the line. (Rounds 5 to 8 listed what to refuse, and each found a construct not on the list.)
-  const landings = (e, base) => { // (where the cd target leads from each directory of base; a '..' after a symlink also reads as the target's parent, see collectDirs)
-    const out = [];
-    for (const d of base) {
-      out.push(isAbs(e) ? pathsFor().normalize(e) : pathsFor().join(d, e));
-      if (/(?:^|\/)\.\.(?:\/|$)/.test(e)) {
-        let cur = isAbs(e) ? '/' : d;
-        for (const seg of e.split('/')) {
-          if (seg === '' || seg === '.') continue;
-          cur = seg === '..' ? pathsFor().dirname(realResolve(cur, ctx.api)) : pathsFor().join(cur, seg);
-        }
-        out.push(cur);
-      }
-    }
-    const u = unique(out);
-    return u.length > 32 ? null : u;
-  };
   const cdTarget = (c) => { // the plain target of a `cd` whose destination is known now, else null
     // (#373: the segment of `if cd X` / `then cd X` / `{ cd X` starts with the keyword the parser read, `c.kwLead`; its text is no part of the command)
     const raw = c.kwLead === undefined ? c.raw : c.raw.startsWith(c.kwLead) ? c.raw.slice(c.kwLead.length) : null;
@@ -6213,7 +6425,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // (anc 'pipeline': a repo's .review folder does not count as a holder, see mentions)
   // T1.7 (b): `$_` is the last word of the previous command, a name only known at run time (`echo S; tee $_`, `cat TR; node x.mjs $_`): when the line names a protected file at all, a command that
   // uses it (as a word, a prefix value or a redirect target) may be using that file
-  const usesLast = (c) => protectedAnywhere && [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? '')].some((w) => LAST_WORD_RE.test(String(w)));
+  const usesLast = (c) => protectedAnywhere && [...c.argv, ...Object.values(c.env ?? {}), ...(c.redirects ?? []).map((r) => r.target ?? ''), ...(c.wrapperOuts ?? []).map((r) => r.target ?? '')].some((w) => LAST_WORD_RE.test(String(w)));
   const names = (c, anc = true) => insideRoot || usesLast(c)
     || m.rawHit(rawOfCmd(c), dirs) || winAncestor(c)
     || Object.values(c.env).some((v) => m.rawHit(v, dirs))
@@ -6277,7 +6489,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // Item 5 (guard false refusals): `node -e / -p PROGRAM` that can only read is not judged as a command that may write (an ALLOWLIST, inlineNodeReadOnly). The command is exactly `node -e|-p PROGRAM`: no other option, argument, `--`, env-prefix
   // assignment, wrapper (env, command, npx ...: the raw text starts with node) or write redirect, no NODE_OPTIONS anywhere on the line. Anything else is judged as before.
   const readsInlineNode = (c) => /^node$/.test(c.argv[0] ?? '') && /^(?:-e|-p)$/.test(c.argv[1] ?? '') && c.argv.length === 3 && /^node\s/.test(c.raw.trimStart())
-    && !(c.redirects ?? []).some((r) => WRITE_OPS.has(r.op)) && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
+    && writeTargetsOf(c).length === 0 && Object.keys(c.env ?? {}).length === 0 && !/NODE_OPTIONS/.test(raw)
     && !/\$['"]/.test(c.raw) // (an ANSI-C or locale word is decoded by the shell into text the raw word does not show)
     && !/\.claude|\.codex|CLAUDE_CONFIG_DIR/i.test(c.argv[2]) // (a program that names a config folder keeps the #128 rule: refused whatever it does)
     && inlineNodeReadOnly(c.argv[2]);

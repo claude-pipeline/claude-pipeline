@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findSubagentTranscript, proveModel, extractJsonBlock } from '../pipeline/lib/transcript.mjs';
+import { proofEfforts } from '../pipeline/lib/substitute-proof.mjs';
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'transcripts');
 const read = (name) => fs.readFileSync(path.join(FIX, name), 'utf8');
@@ -114,6 +115,37 @@ test('a per-call model override in meta fails unless it is the expected one', ()
   assert.equal(expected.ok, true);
   const other = prove('fable-ok', { metaText: meta, expectMetaModel: 'claude-something-else' });
   assert.deepEqual(other.errors, ['per-call model override present: claude-nonexistent-0']);
+});
+
+// Claude Code 2.1.330 records the resolved model in meta even for a call with no override; only
+// launchedWithDefaults === true plus a model inside the proven prefix is treated as that default launch.
+test('meta recording the pinned model on a default launch is not an override; anything else still is', () => {
+  const meta = (extra) => JSON.stringify({ agentType: 'arbiter', description: 'd', model: 'claude-fable-5-2', ...extra });
+  const allowed = prove('fable-ok', { metaText: meta({ launchedWithDefaults: true }) });
+  assert.deepEqual(allowed.errors, []);
+  assert.equal(allowed.ok, true);
+  const err = ['per-call model override present: claude-fable-5-2'];
+  assert.deepEqual(prove('fable-ok', { metaText: meta({}) }).errors, err);
+  assert.deepEqual(prove('fable-ok', { metaText: meta({ launchedWithDefaults: false }) }).errors, err);
+  assert.deepEqual(prove('fable-ok', { metaText: meta({ launchedWithDefaults: 'true' }) }).errors, err);
+  assert.deepEqual(
+    prove('fable-ok', { metaText: meta({ launchedWithDefaults: true, model: 'claude-sonnet-5-5' }) }).errors,
+    ['per-call model override present: claude-sonnet-5-5'],
+  );
+  assert.deepEqual(
+    prove('fable-ok', { metaText: meta({ launchedWithDefaults: true, model: null }) }).errors,
+    ['per-call model override present: null'],
+  );
+});
+
+// An explicit expectMetaModel means the caller asked for exactly that override; a default launch recording a
+// different in-family model must not slip through the default-launch exemption.
+test('an explicit expectMetaModel is compared exactly even on a default launch', () => {
+  const meta = (model) => JSON.stringify({ agentType: 'arbiter', description: 'd', launchedWithDefaults: true, model });
+  const refused = prove('fable-ok', { metaText: meta('claude-fable-5-2'), expectMetaModel: 'claude-fable-5-1' });
+  assert.equal(refused.ok, false);
+  assert.deepEqual(refused.errors, ['per-call model override present: claude-fable-5-2']);
+  assert.deepEqual(prove('fable-ok', { metaText: meta('claude-fable-5-2'), expectMetaModel: 'claude-fable-5-2' }).errors, []);
 });
 
 // ---------- proveModel: fail-closed edge shapes ----------
@@ -971,4 +1003,22 @@ test('hand-back rule 3: a literal backslash-u text in the input is matched even 
   const { r: bigOk, ms: bigOkMs } = cpuTimed(() => proveText(withWire('\\u005c'.repeat(n) + '\\u005cu005c'.repeat(n), '\\'.repeat(n) + '\\u005c'.repeat(n))));
   assert.ok(bigOkMs < 1000, `took ${Math.round(bigOkMs)} ms of CPU`);
   assert.deepEqual(bigOk.errors, []);
+});
+
+// A second review by substitute-opus: the effort proof accepts the real shape of a run launched with effort "high" and refuses the agent file's pinned default ("medium", a controller that forgot the parameter).
+// Shapes measured 2026-12-02 on Claude Code 2.1.332 (a real substitute-opus Agent call with effort "high"): every assistant line carries model, effort and perTurnEffort; the meta records the picked effort.
+test('substitute-opus second review: the real high-effort record shape passes the effort proof, the same shape at medium is refused', () => {
+  const META = (effort) => JSON.stringify({ agentType: 'substitute-opus', isBuiltIn: false, launchedWithDefaults: true, requestShape: 'background', requestNonInteractive: true, model: 'claude-opus-5-5', modelNotNamed: true, effort, pickedEffortModel: 'claude-opus-5-5', finished: true });
+  const lines = (effort) => [
+    userLine('Reply with exactly the word OK.'),
+    asstLine({ id: 'msg_a', model: 'claude-opus-5-5', effort, perTurnEffort: effort, stop: 'tool_use', content: [{ type: 'thinking', thinking: '', signature: 'sig' }] }),
+    asstLine({ id: 'msg_a', model: 'claude-opus-5-5', effort, perTurnEffort: effort, stop: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_1', name: 'SubagentHandback', input: { message: 'OK' } }] }),
+  ];
+  const run = (effort) => proveText(lines(effort), { metaText: META(effort), expectModelPrefix: 'claude-opus-', expectEffort: proofEfforts('substitute-opus', 'second'), expectAgentType: 'substitute-opus' });
+  const effortOrModel = (r) => r.errors.filter((e) => /effort|model|agentType|meta/i.test(e));
+  assert.deepEqual(effortOrModel(run('high')), []);
+  assert.deepEqual(run('high').efforts, { high: 2 });
+  const medium = effortOrModel(run('medium'));
+  assert.ok(medium.some((e) => /unexpected effort medium/.test(e)), medium.join('; '));
+  assert.ok(medium.some((e) => /unexpected perTurnEffort medium/.test(e)), medium.join('; '));
 });

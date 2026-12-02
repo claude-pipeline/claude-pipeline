@@ -43,6 +43,9 @@ import {
   rulingsDigest,
 } from '../pipeline/lib/triage.mjs';
 import { assignIds } from '../pipeline/lib/codex.mjs';
+import { lowerCapTo } from '../pipeline/lib/state.mjs';
+import { reviewEligibilityProblems as eligibilityProblems } from '../pipeline/lib/triage.mjs';
+import { checkCap } from '../pipeline/lib/review-round.mjs';
 
 // ---- fixtures -------------------------------------------------------------------------------
 
@@ -1624,6 +1627,41 @@ test('roundAdmission: normal, auto-extra, owner, uncounted - and why a round is 
   assert.match(beyond.problem, /and its one extra round, or an owner-granted round$/);
 });
 
+test('lowerCapTo: a state stored under a higher cap admits round 4 only as the auto-extra once review.max_rounds is lowered to 3, and the cap is never raised (#923)', () => {
+  const asked = (state) => roundAdmission(state, 4, { head: H40, grants: () => [] });
+  const old = stateOf(upTo(3, [fixed(3)]), { maxRounds: 4 });
+  assert.equal(asked(old).admission, 'normal', 'the stale stored cap would admit round 4 as normal');
+  const lowered = lowerCapTo(old, 3);
+  assert.equal(lowered.maxRounds, 3);
+  assert.equal(asked(lowered).admission, 'auto-extra');
+  assert.equal(old.maxRounds, 4, 'the input is not mutated');
+  assert.equal(roundOutcome(lowerCapTo(stateOf(upTo(3, [fixed(3)], 'h-old'), { maxRounds: 4 }), 3)).extraRound, true, 'outcome uses the new limit too');
+  assert.equal(lowerCapTo(stateOf([], { maxRounds: 2 }), 3).maxRounds, 2, 'never raised');
+  const same = stateOf([], { maxRounds: 3 });
+  assert.equal(lowerCapTo(same, 3), same, 'equal: unchanged');
+  assert.equal(lowerCapTo(stateOf([], { maxRounds: null }), 3).maxRounds, null, 'a missing cap is left for the verifier to refuse');
+  assert.equal(lowerCapTo(old, undefined).maxRounds, 4, 'no configured cap: unchanged');
+  // R2-B3: three legacy rounds (no admission) under cap 3: the third was the automatic extra under cap 2 only when the state never ran under 3
+  const legacy = (max) => stateOf([round(1, []), round(2, []), round(3, [])], { maxRounds: max });
+  assert.equal(autoExtraOrdinal(legacy(2)), 3, 'control: a state created under cap 2');
+  assert.equal(autoExtraOrdinal(lowerCapTo(legacy(3), 2)), null, 'ran under cap 3: round 3 was ordinary');
+});
+
+test('checkCap: a state that ran under cap 3 (now 2) with a counted round 3 and no past approval refuses a new round before any owner grant is used, and names round-request --past (#923)', () => {
+  // failure caught: codex-review admits and consumes an owner grant for round 4 while round 3 keeps failing the final gate with no remedy
+  const rounds = [1, 2, 3].map((n) => ({ n, fromHead: String(n - 1).repeat(40), toHead: String(n).repeat(40), contentHashAtToHead: `c${n}`, items: [], admission: 'normal' }));
+  const stored = { maxRounds: 3, rounds };
+  const c = (over = {}) => ({ config: { owner_approval: 'chat', review: { max_rounds: 2 } }, ghRepo: { host: 'example.com', slug: 'o/r' }, pr: 7, round: 4, head: H40, ...over });
+  assert.throws(() => checkCap(c(), stored, {}), (e) => e.output.error === 'round-cap' && /round 3 .*needs the owner's approval first.*round-request --pr 7 --past/.test(e.output.message));
+  // a state that never ran under a higher cap keeps the ordinary refusal; so does label mode (no past approval exists there)
+  assert.throws(() => checkCap(c(), { ...stored, maxRounds: 2 }, {}), (e) => /would pass review\.max_rounds \(2\)/.test(e.output.message));
+  assert.throws(() => checkCap(c({ config: { owner_approval: 'label', review: { max_rounds: 2 } } }), stored, {}), (e) => /would pass review\.max_rounds \(2\)/.test(e.output.message));
+  // R2-F1: a PR that never ran under a higher cap, with an old owner grant on round 4 whose record is gone here, is not blocked by this prerequisite (the gate re-approves it)
+  const gone = { grantId: 'a'.repeat(16), k: 4, quote: 'extra round', ownerTs: '2026-11-01T00:00:00.000Z' };
+  const never = { maxRounds: 2, rounds: [...rounds.map((r, i) => ({ ...r, admission: i === 2 ? 'auto-extra' : 'normal' })), { n: 4, fromHead: 'b'.repeat(40), toHead: 'c'.repeat(40), contentHashAtToHead: 'c4', items: [], admission: 'owner', ownerGrant: gone }, { n: 5, fromHead: 'c'.repeat(40), toHead: 'd'.repeat(40), contentHashAtToHead: 'c5', items: [], admission: 'owner', ownerGrant: { ...gone, k: 5 } }] };
+  assert.throws(() => checkCap(c({ round: 6 }), never, {}), (e) => !/higher limit/.test(e.output.message) && /would pass review\.max_rounds \(2\)/.test(e.output.message));
+});
+
 test('roundCapProblem owner grant: an open grant allows exactly the next counted round, never a baseOnly/resolutionOnly one', () => {
   const blocked = stateOf(upTo(3, [fixed(3), stuck()], 'h-old'));
   assert.equal(roundCapProblem(blocked, 4, { head: H40, grants: grantFor(4) }), null);
@@ -1884,4 +1922,165 @@ test('roundTripWire: a cached ACCEPT and a post-max FOLLOW-UP are not new accept
   const [coerced] = pm([lowAccept()]);
   const state = { maxRounds: 1, rounds: [round(1, [lowAccept()]), round(2, [cached, cached, coerced]), round(3, [cached])] };
   assert.deepEqual(wire(state).acceptsByRound, [1, 0, 0]);
+});
+
+// ---- who reviewed a Fable-lane round (reviewerProofProblems, run inside reviewEligibilityProblems at review-complete, the final gate and the owner-go path) ----------------
+
+const FABLE = { 'claude-fable-5-2': 3 };
+const OPUS_IDS = { 'claude-opus-5-5': 3 };
+// Full-length commit ids: the gate compares real ids, never any non-empty string.
+const H = (n) => String(n).padStart(40, '0');
+const proven = (n, models, arbiter = {}, rest = {}) => ({ n, fableRequired: true, items: [], toHead: H(n), arbiter: { proofOk: true, ...arbiter }, modelProof: { models }, ...rest });
+// A whole-PR Fable pass as `arbiter needed` stores it: reviewer and range together, the range fork point..its own head.
+const whole = (n, models = FABLE) => proven(n, models, { scope: 'whole-pr', reviewer: 'fable', range: { from: H(0), to: H(n) } }, { forkPoint: H(0) });
+// The facts `arbiter apply` stored for an ordinary Opus round: a plain previous-round slice, range h(n-1)..hn.
+const opusRound = (n, rest = {}) => proven(n, OPUS_IDS, { scope: 'round', reviewer: 'opus', range: { from: H(n - 1), to: H(n) } }, { fromHead: H(n - 1), reviewBase: H(n - 1), reviewBaseKind: 'previous', ...rest });
+
+// Failure caught: an Opus pass completes a review that no Fable whole-PR pass ever read, or a proof that records no model / mixed families passes the gate.
+test('reviewerProofProblems: Opus without an earlier whole-PR Fable round, empty or mixed models and Opus evidence without fableRequired are refused', () => {
+  const problems = (rounds) => eligibilityProblems({ rounds }).join(' | ');
+  assert.match(problems([opusRound(1)]), /Opus review before any Fable whole-PR review/);
+  assert.match(problems([proven(1, FABLE, { scope: 'round', reviewer: 'fable' }), opusRound(2)]), /no Fable whole-PR review round/);
+  assert.match(problems([whole(1), proven(2, {}, { scope: 'round', reviewer: 'fable' })]), /records no model/);
+  assert.match(problems([whole(1), proven(2, { ...FABLE, ...OPUS_IDS }, { scope: 'round', reviewer: 'opus' })]), /mixed or other families/);
+  assert.match(problems([whole(1), opusRound(2, { fableRequired: false })]), /did not need the Fable pass/);
+  assert.match(problems([whole(1), proven(2, OPUS_IDS, { scope: 'round' })]), /does not store reviewer opus/);
+  assert.match(problems([whole(1), opusRound(2, { substitute: { agent: 'substitute-opus' } })]), /Opus substitute/);
+});
+
+// Failure caught: a restored Opus proof on a model older than the shipped minimum, or on a round that was not a plain previous-round slice, completes a review `arbiter apply` would have refused. A later whole-PR
+// Fable pass (state fable-refresh, as for a stale Fable proof) re-reviews the PR and clears it; a round with no later pass is refused with that remedy, so no open PR is stranded.
+test('reviewerProofProblems: an Opus proof below MIN_OPUS or on a non-previous review base is refused until a later whole-PR Fable pass replaces it', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'a current Opus on a previous-round slice stands');
+  const stale = proven(2, { 'claude-opus-5-0': 3 }, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous' });
+  assert.match(problems([whole(1), stale]), /round 2: .*claude-opus-5-0.*older than claude-opus-5-5.*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), stale, whole(3)] }), [], 'a later whole-PR Fable pass replaces it');
+  assert.match(problems([whole(1), opusRound(2, { reviewBaseKind: 'conflict' })]), /round 2: .*"conflict".*state fable-refresh --pr 7/);
+  assert.match(problems([whole(1), opusRound(2, { reviewBaseKind: undefined })]), /round 2: .*null/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2, { reviewBaseKind: 'conflict' }), whole(3)] }), []);
+  assert.match(problems([whole(1), proven(2, { 'claude-opus-six': 3 }, { scope: 'round', reviewer: 'opus' }, { reviewBaseKind: 'previous' })]), /round 2: .*claude-opus-six/);
+});
+
+// Failure caught: completion checks only the base-kind label of a restored Opus proof, so one whose stored range is not previous-head..head, or that is really a refresh / resolution-only / whole-PR round, passes
+// although `arbiter apply` refuses it (R2-B3).
+test('R2-B3: a restored Opus proof whose range or round kind apply would refuse is refused until a later whole-PR Fable pass replaces it', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const moved = opusRound(2);
+  moved.arbiter = { ...moved.arbiter, range: { from: H(0), to: H(2) } };
+  const cases = [moved, opusRound(2, { fableRefresh: true }), opusRound(2, { resolutionOnly: true }), opusRound(2, { wholePr: true }), opusRound(2, { fromHead: H(0) })];
+  for (const r2 of cases) {
+    assert.match(problems([whole(1), r2]), /round 2: .*state fable-refresh --pr 7/, JSON.stringify(r2));
+    assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), r2, whole(3)] }), [], 'a later whole-PR Fable pass replaces it');
+  }
+});
+
+// Failure caught: a restored two-round state whose Fable anchor toHead and Opus round fromHead / reviewBase / range.from are all null compares equal, so the gate accepts a range `arbiter apply` cannot even list (R3-B1).
+test('R3-B1: an Opus proof whose range starts are null or missing on both rounds is a range problem, not a match', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  // The anchor stays genuine (range ends at its own head); the previous round's head is the one that is null / missing.
+  const mid = (toHead) => proven(2, FABLE, { scope: 'round', reviewer: 'fable', range: { from: H(1), to: toHead } }, { toHead, fromHead: H(1), reviewBase: H(1), reviewBaseKind: 'previous' });
+  const nulls = opusRound(3, { fromHead: null, reviewBase: null });
+  nulls.arbiter = { ...nulls.arbiter, range: { from: null, to: H(3) } };
+  assert.match(problems([whole(1), mid(null), nulls]), /round 3: .*state fable-refresh --pr 7/);
+  const missing = opusRound(3, { fromHead: undefined, reviewBase: undefined });
+  missing.arbiter = { ...missing.arbiter, range: { to: H(3) } };
+  assert.match(problems([whole(1), mid(undefined), missing]), /round 3: .*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real heads still match');
+});
+
+// Failure caught: a later current-Fable round labeled whole-pr whose stored range is only a slice (it starts at the previous head, not the PR's fork point) is credited as a whole-PR pass: it clears an invalid Opus proof
+// and counts as an anchor (R3-B2).
+test('R3-B2: a whole-pr label whose stored range is not fork point..head earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const replacement = (range) => proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range }, { forkPoint: H(0) });
+  assert.match(problems([whole(1), bad, replacement({ from: H(2), to: H(3) })]), /round 2: .*state fable-refresh --pr 7/, 'a slice labeled whole-pr');
+  assert.match(problems([whole(1), bad, replacement(null)]), /round 2: /, 'a stored range that is not a range');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, replacement({ from: H(0), to: H(3) })] }), [], 'the real whole-PR range replaces it');
+  assert.match(problems([proven(1, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: H(5), to: H(1) } }, { forkPoint: H(0) }), opusRound(2)]), /no Fable whole-PR review round/, 'a slice labeled whole-pr is no anchor');
+});
+
+// Failure caught: a later current-Fable round labeled whole-pr that reviewed only up to an earlier commit than its own head (or from a start other than the fork point the diff would use) clears an invalid Opus proof (R4-B1).
+test('R4-B1: a whole-pr round whose range does not end at its own head, or starts off the fork point / first base, does not replace an invalid Opus proof', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const replacement = (range, rest = { forkPoint: H(0) }) => proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range }, rest);
+  assert.match(problems([whole(1), bad, replacement({ from: H(0), to: H(2) })]), /round 2: .*state fable-refresh --pr 7/, 'the range stops before the round head');
+  const noFork = { ...whole(1), reviewBase: H(0) };
+  delete noFork.forkPoint;
+  assert.match(problems([noFork, bad, replacement({ from: H(9), to: H(3) }, {})]), /round 2: /, 'no fork point: the first round\'s base is the start, not any id');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [noFork, bad, replacement({ from: H(0), to: H(3) }, {})] }), [], 'the fallback start and the round head replace it');
+});
+
+// Failure caught: a modern round (it stored a reviewer) whose range was dropped from a restored record keeps the legacy whole-PR credit and clears an invalid Opus proof (R4-B2).
+test('R4-B2: a whole-pr round with a stored reviewer but no range earns no whole-PR credit; one with neither (an older install\'s) keeps it', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const dropped = proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable' }, { forkPoint: H(0) });
+  assert.match(problems([whole(1), bad, dropped]), /round 2: .*state fable-refresh --pr 7/);
+  const legacy = proven(3, FABLE, { scope: 'whole-pr' });
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, legacy] }), []);
+});
+
+// Failure caught: a Fable whole-PR range that stops before the round's own head (fork point..B, head C) is an anchor, so a later ordinary Opus round that touches no sensitive file is admitted with B..C never read by Fable (R5-B1).
+test('R5-B1: a whole-pr Fable round whose range does not end at its own head is no anchor', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const short = proven(1, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: H(0), to: H(9) } }, { forkPoint: H(0) });
+  assert.match(problems([short, opusRound(2)]), /no Fable whole-PR review round/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'the genuine range fork point..head still anchors');
+});
+
+// Failure caught: a whole-PR range whose fork point and start are both a blank string compares equal and clears an invalid Opus proof (R5-B3).
+test('R5-B3: a whole-pr range of blank (non commit id) endpoints earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const blank = proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: ' ', to: H(3) } }, { forkPoint: ' ' });
+  assert.match(problems([whole(1), bad, blank]), /round 2: .*state fable-refresh --pr 7/);
+  const word = proven(3, FABLE, { scope: 'whole-pr', reviewer: 'fable', range: { from: 'main', to: H(3) } }, { forkPoint: 'main' });
+  assert.match(problems([whole(1), bad, word]), /round 2: /, 'a ref name is not a commit id either');
+});
+
+// Failure caught: `reviewer: null` (a malformed modern record: reviewerReason / range intact or lost) is read as an older install's round and keeps the whole-PR credit with no endpoint comparison (R5-B4). The legacy
+// writer omitted the key entirely.
+test('R5-B4: a whole-pr round whose reviewer key is present but null, with no range, earns no whole-PR credit', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const bad = opusRound(2, { reviewBaseKind: 'conflict' });
+  const nulled = proven(3, FABLE, { scope: 'whole-pr', reviewer: null, reviewerReason: 'full review' }, { forkPoint: H(0) });
+  assert.match(problems([whole(1), bad, nulled]), /round 2: .*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), bad, proven(3, FABLE, { scope: 'whole-pr' })] }), [], 'no reviewer key at all stays the legacy record');
+});
+
+// Failure caught: identical blank strings on both rounds' starts compare equal and pass for a reviewed commit, so completion accepts an Opus range `arbiter apply` could not inventory (R4-B3).
+test('R4-B3: an Opus proof whose compared endpoints are not full commit ids is a range problem', () => {
+  const problems = (rounds) => eligibilityProblems({ pr: 7, rounds }).join(' | ');
+  const mid = proven(2, FABLE, { scope: 'round', reviewer: 'fable', range: { from: H(1), to: ' ' } }, { toHead: ' ', fromHead: H(1), reviewBase: H(1), reviewBaseKind: 'previous' });
+  const blank = opusRound(3, { fromHead: ' ', reviewBase: ' ' });
+  blank.arbiter = { ...blank.arbiter, range: { from: ' ', to: H(3) } };
+  assert.match(problems([whole(1), mid, blank]), /round 3: .*state fable-refresh --pr 7/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [whole(1), opusRound(2)] }), [], 'real ids still match');
+});
+
+// Failure caught: the supersession check uses the default gate, so under an owner hold below MIN_FABLE (or an owner-allowed id) the refresh pass is proven yet the gate keeps asking for `state fable-refresh` (R2-F1).
+test('R2-F1: a refresh pass proven under the owner\'s hold or allowance clears the Opus re-review problem when the registry gate is passed', () => {
+  const stale = [whole(1), opusRound(2, { reviewBaseKind: 'conflict' })];
+  const held = { threshold: 'claude-fable-5-1', allow: [] };
+  const oldFable = whole(3, { 'claude-fable-5-1': 3 });
+  assert.match(eligibilityProblems({ pr: 7, rounds: [...stale, oldFable] }).join(' | '), /round 2/, 'under the default gate the old Fable pass replaces nothing');
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [...stale, oldFable] }, held), [], 'under the hold it is current');
+  const allowed = whole(3, { 'claude-fable-x': 3 });
+  assert.match(eligibilityProblems({ pr: 7, rounds: [...stale, allowed] }).join(' | '), /round 2/);
+  assert.deepEqual(eligibilityProblems({ pr: 7, rounds: [...stale, allowed] }, { threshold: 'claude-fable-5-2', allow: ['claude-fable-x'] }), []);
+});
+
+// Failure caught: a proven Fable round stored before rounds recorded a model id (no `arbiter.reviewer`) is refused by every gate and no command clears it; only a round whose `needed` stored a reviewer must record a model.
+test('reviewerProofProblems: a legacy proven round with no model ids passes; one that stored a reviewer must record a model', () => {
+  assert.deepEqual(eligibilityProblems({ rounds: [whole(1), proven(2, {}, { scope: 'round' })] }), []);
+  assert.match(eligibilityProblems({ rounds: [whole(1), proven(2, {}, { scope: 'round', reviewer: 'fable' })] }).join(' | '), /records no model/);
+});
+
+// Failure caught: the validator refuses a valid history (Fable round 1, Opus round 2, a Fable refresh later) or a pre-upgrade Fable-only state.
+test('reviewerProofProblems: R1 Fable whole-PR, R2 Opus, R3 Fable refresh passes; a legacy Fable-only state with no stored scope passes', () => {
+  assert.deepEqual(eligibilityProblems({ rounds: [whole(1), opusRound(2), whole(3)] }), []);
+  assert.deepEqual(eligibilityProblems({ rounds: [proven(1, FABLE), proven(2, FABLE)] }), []);
 });

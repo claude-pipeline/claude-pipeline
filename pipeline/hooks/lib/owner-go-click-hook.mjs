@@ -1,8 +1,32 @@
 // Why (#261): the PostToolUse half of hooks/owner-go.mjs, kept here so a test can hand it a home and a recorder (the hook script itself always runs, takes the account's real home
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
 import { recordClick } from './owner-go-click.mjs';
+import { replyBeforeToolUse } from './owner-go.mjs';
+import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
 const HEAD = '[claude-pipeline owner-go]';
+
+// #741 (B1b): a live-database click is claimed only when the reply right before its dialog ends with the block (live-db-guard.mjs). The guard says why it refuses only when Claude calls the Supabase write; this says it
+// at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a hidden turn, another turn's block; a progress note only is accepted when the dialog's question is short enough, see below);
+// silent when the dialog's tool_use entry is not in the transcript yet (no false refusal before the write lands) and for every click that is not a live-database one. null | the line.
+function liveDbDialogRefusal(input, result) {
+  if (result?.pending?.kind !== 'live-db' && result?.recorded?.kind !== 'live-db-go') return null;
+  let shown;
+  try { shown = replyBeforeToolUse(String(input?.transcript_path ?? ''), input?.tool_use_id); } catch { return null; }
+  if (shown.reason === undefined || shown.missing === true) return null;
+  // #983: a progress note instead of text is not a refusal: the guard accepts the click on the block the dialog's own question carries (live-db-guard.mjs), unless that block is over PROGRESS_NOTE_BLOCK_MAX_ROWS screen rows (#989):
+  // then the guard will refuse it at the write, so it is said here, with the same recovery (the block as reply text). The question is title, blank line, block (the guard's own cut); the rows are counted, the block is not rebuilt.
+  if (shown.progressNote === true) {
+    const question = String(input?.tool_input?.questions?.[0]?.question ?? '');
+    const cut = question.indexOf('\n\n');
+    if (cut < 0 || renderedRows(question.slice(cut + 2)) <= PROGRESS_NOTE_BLOCK_MAX_ROWS) return null;
+    shown = { reason: `Claude Code recorded only a progress note before the dialog, and the block in the dialog is over ${PROGRESS_NOTE_BLOCK_MAX_ROWS} screen rows, too tall to count as shown without the reply text` };
+  }
+  // a pending click does not say which label the owner chose (the answer is not in the transcript yet), so the recovery is conditional on an approval; a recorded click is a Yes
+  const again = 'run live-db present again, end the reply with its block as text (the last thing before the dialog) and show the dialog again, or ask the owner to type the go';
+  if (result?.pending) return `${HEAD} the owner's click on the live-database dialog is received, and if it approves the guard will not accept it: ${shown.reason}. Nothing is applied. If the owner chose to apply, ${again}; if they chose not to, stop: nothing is applied`;
+  return `${HEAD} the owner's click on the live-database dialog will not be accepted: ${shown.reason}. Nothing is applied; ${again}`;
+}
 
 // Why (#472): on Claude Code 2.1.323 the answer's transcript entry is written after the PostToolUse hooks return, so the click is only kept PENDING here (recordClick `{ pending }`) and is verified by
 // the consumer that looks for it (`P merge --owner-go` and the others settle first, in the same turn). The line says exactly that: the click is RECEIVED, it is verified when used, and which command to
@@ -23,6 +47,7 @@ function pendingLine(p) {
     // Follow up grants nothing: the session first asks the CLI whether the click was verified, BEFORE it reverts anything (defer-fixes refuses "tree is not back" on that probe and prints followUpClick.state)
     return where ? `${said} (extra round or follow-up for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "Follow up (Recommended)", that is NOT a grant and approves no merge: FIRST run P triage defer-fixes once (before reverting anything) and continue only if its followUpClick.state is "instructed"; otherwise stop and ask the owner to type "follow up"; if they chose "No", stop: nothing is approved` : said;
   }
+  if (p?.kind === 'round' && p.variant === 'round-v2-chosen') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round (your choice)", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round' && p.variant === 'round-v2-park') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park (Recommended)", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round') return where ? `${said} (extra round for ${where}): if the owner chose to approve, run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'ruling') {
@@ -84,7 +109,8 @@ export async function dialogHookCheck({ home, input }, load = () => import('./di
 export async function clickHookLine(input, { record = recordClick, check = dialogHookCheck, ...opts } = {}) {
   try {
     if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'AskUserQuestion') return null;
-    return clickLine(await record(input, { ...opts, hookCheck: check }));
+    const result = await record(input, { ...opts, hookCheck: check });
+    return liveDbDialogRefusal(input, result) ?? clickLine(result);
   } catch {
     return null;
   }

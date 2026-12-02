@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
-  MAX_AGE_MS, accountHome, appendRecord, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantLookups, ownerGrantedRounds, ownerRuled, readApprovals, readGrantMarker, readRecords, recordRoundGrant, roundTicketKey,
+  MAX_AGE_MS, accountHome, appendRecord, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantLookups, ownerGrantedRounds, ownerRuled, queuedApprovalAt, readApprovals, readGrantMarker, readRecords, recordRoundGrant, roundTicketKey,
   settleEnabled, verifyOwnerGrant,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { CAPTURE_SKEW_MS, CLICK_BUILDS, MIN_ANSWER_MS, SETTLE_SCAN_BUDGET, WAIT_GRACE_MS, asksDir, clickNotes, clickProvenance, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingWhyRow, settlePendingClicks } from '../pipeline/hooks/lib/owner-go-click.mjs';
@@ -35,6 +35,7 @@ const PARTS = {
   round: () => roundAsk({ repo: REPO, pr: 58, line: roundRequest(58, 4, GHEAD, REPO) }),
   ruling: () => rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1', 'R2-S3'], line: rulingRequest(58, ['R1-B1', 'R2-S3'], REPO, 'c0ffee000000') }),
   'ruling-v2': () => rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1', 'R2-S3'], line: rulingRequestWithRow(rulingWhyRow('accept', 'real-problem'), 58, ['R1-B1', 'R2-S3'], REPO, 'c0ffee000000'), variant: 'ruling-v2-accept' }),
+  'ruling-v2-reject': () => rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1', 'R2-S3'], line: rulingRequestWithRow(rulingWhyRow('reject', 'not-a-bug'), 58, ['R1-B1', 'R2-S3'], REPO, 'c0ffee000000'), variant: 'ruling-v2-reject' }),
   many: () => mergeManyAsk({ repo: REPO, entries: [58, 59].map((n) => ({ pr: n, lines: [`#${n} head ${HEAD.slice(0, 12)} · items ${ITEMS} · repo ${REPO}`] })), ready: '🔀 Ready to merge #58, #59 — say "merge"' }),
 };
 
@@ -151,6 +152,19 @@ test('a pending click on a v2 ruling ask names the quote of each deciding label 
   const q = { repo: REPO, pr: 58, quote: 'R1-B1: accept, R2-S3: accept', decision: 'ACCEPT', contentOf: () => 'c0ffee000000', home: w.home, now: w.now };
   assert.equal(ownerRuled({ ...q, id: 'R1-B1' }), true);
   assert.equal(ownerRuled({ ...q, id: 'R2-S3' }), true);
+});
+
+test('a pending click on a ruling-v2-reject ask names the quote of each deciding label (Reject all (Recommended) too) and settles through ownerRuled as a typed reject would', async (t) => {
+  // failure caught (#944): the pending path not knowing the reject variant, so a click on "Reject all (Recommended)" captured while the answer entry was still being written never settles into a ruling
+  const w = pw(t, { kind: 'ruling-v2-reject', answer: 'Reject all (Recommended)' });
+  const r = await w.hook();
+  assert.deepEqual(r.pending, { ...w.expectedPending, variant: 'ruling-v2-reject', quotes: { 'Reject all (Recommended)': 'R1-B1: reject, R2-S3: reject', 'Accept all': 'R1-B1: accept, R2-S3: accept', 'Follow-up all': 'R1-B1: follow-up, R2-S3: follow-up' } });
+  w.flush();
+  assert.equal(w.settle().outcomes[0]?.outcome, 'recorded');
+  const q = { repo: REPO, pr: 58, quote: 'R1-B1: reject, R2-S3: reject', decision: 'REJECT', contentOf: () => 'c0ffee000000', home: w.home, now: w.now };
+  assert.equal(ownerRuled({ ...q, id: 'R1-B1' }), true);
+  assert.equal(ownerRuled({ ...q, id: 'R2-S3' }), true);
+  assert.equal(ownerRuled({ ...q, id: 'R1-B1', decision: 'ACCEPT', quote: 'R1-B1: accept, R2-S3: accept' }), false, 'only the clicked answer is a ruling');
 });
 
 test('the immediate path stays: an entry already there is recorded at once, no pending file, no extra wait', async (t) => {
@@ -462,6 +476,22 @@ test('answer order inside a unit: a later click is never admitted ahead of an ea
   ]);
   assert.deepEqual(w.records().map((r) => r.ask.clickId), [w.clickId], 'one ask, one use: the earlier click');
   assert.equal(allSettled(w.home).length, 2);
+});
+
+test('out of time inside a unit: the deadline is checked before EACH member, so a click behind a settled one stays pending (no .settled) and settles with time', async (t) => {
+  // Failure caught: the budget checked once per ask lets every later pointer of the same ask run settleOne and write a durable .settled after the hook's time is gone.
+  const w = pw(t);
+  assert.ok((await w.hook()).pending); // click A
+  w.t += 1000;
+  const b = w.extra('toolu_second');
+  assert.equal((await w.hook({}, { tool_use_id: b.id })).pending?.clickId, b.clickId);
+  b.flush();
+  w.flush();
+  const first = w.settle({ leftMs: () => (w.records().length === 0 ? 60_000 : 0) }); // time is up once A is recorded
+  assert.deepEqual(first.outcomes, [{ askId: w.askId, clickId: w.clickId, outcome: 'recorded' }]);
+  assert.deepEqual(first.problems, ['no-time']);
+  assert.equal(allSettled(w.home).length, 1, 'B has no .settled');
+  assert.deepEqual(w.settle().outcomes, [{ askId: w.askId, clickId: b.clickId, outcome: 'refused', reason: 'spent' }], 'with time, B settles as before');
 });
 
 test('supersession at the answer: before -> superseded; equal -> superseded; after -> recorded; a garbled marker or an unreadable superseding ask -> superseded', async (t) => {
@@ -801,6 +831,17 @@ test('settle: false and the environment switch leave the pending alone; settle: 
   assert.equal(allSettled(w.home).length, 1);
   const d = await flushedWorld(t);
   assert.equal(withSwitch(undefined, () => d.gap({ settle: undefined })), 'ok', 'by default a reader settles');
+});
+
+// #740 / R1-B2: queuedApprovalAt only EXPLAINS a refusal, so it must not spend a pending click (settle with the switch on would write the .settled marker and the record while the command refuses).
+test('queuedApprovalAt never settles a pending click, even with settling on by default (#740)', async (t) => {
+  const w = await flushedWorld(t);
+  const q = { repo: REPO, pr: 58, head: HEAD, items: ITEMS, areas: [], home: w.home, now: w.now };
+  assert.equal(withSwitch(undefined, () => queuedApprovalAt(q)), null);
+  assert.deepEqual(allSettled(w.home), []);
+  assert.equal(existsSync(w.spentFile), false);
+  assert.equal(w.records().length, 0);
+  assert.equal(withSwitch(undefined, () => w.gap({ settle: undefined })), 'ok', 'the click was still ready: an ordinary read settles it');
 });
 
 test('a settle that cannot run never breaks readRecords: the typed records still count and the fault is a problem', async (t) => {

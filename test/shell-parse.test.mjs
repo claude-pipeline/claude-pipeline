@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import { cpuTimed } from './helpers/timing.mjs';
 import assert from 'node:assert/strict';
 import { splitArgs, simpleCommands, commandName, allRedirects, scriptFileOf, implicitBindsOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import * as SP from '../pipeline/hooks/lib/shell-parse.mjs';
 
 const argvs = (s, o) => simpleCommands(s, o).map((c) => c.argv.join(' '));
 const sorted = (a) => [...a].sort();
@@ -1376,4 +1377,234 @@ test('#662: pipeRec names the stages, the operators and wrappers of a pipeline; 
   assert.equal(rec('echo "$(git checkout main)" | git switch b').from, 0); // the commands of a first-stage substitution come out BEFORE the stage: they are inside [from, last]
   assert.equal(simpleCommands('echo "$(git checkout main)" | git switch b')[0].argv.join(' '), 'git checkout main');
   for (const line of ['echo x | { git switch b; } && P', 'cat <<EOF | git switch b && P\nbody\nEOF', 'echo x', '(echo x) | git switch b']) assert.equal(rec(line), null, line);
+});
+
+// #746 C1. Failure caught: `npx playwright test -c /abs/x.config.ts` is read as `sh -c /abs/x.config.ts` (npx's own -c), so a real TypeScript config is parsed as shell and the harmless run is refused.
+test('#746 C1: `npx playwright test` with one config option runs playwright; every other npx shape keeps the -c / --call shell reading', () => {
+  for (const line of ['npx playwright test -c /abs/x.config.ts', 'npx playwright test --config /abs/x.config.ts', 'npx playwright test --config=/abs/x.config.ts', 'command npx playwright test -c /abs/x.config.ts', 'env npx playwright test -c /abs/x.config.ts']) {
+    const cmds = simpleCommands(line);
+    assert.equal(cmds.length, 1, `${line} -> ${JSON.stringify(argvs(line))}`);
+    assert.deepEqual(cmds[0].argv.slice(0, 2), ['playwright', 'test'], line);
+    assert.equal(cmds[0].viaRunner, true, line); // (still a package runner's tool: looked up in node_modules/.bin)
+  }
+  const G = ['gi' + 't', 'pu' + 'sh', '--for' + 'ce', 'orig' + 'in', 'ma' + 'in'].join(' ');
+  // [line, the shell text npx runs, as today]. Each of these must still read the -c text as a shell command line
+  const SHELL_READ = [
+    ['/dir/npx playwright test -c f.sh', 'f.sh'], // (a path, not the bare word npx: any program)
+    ['PATH=/dir:$PATH npx playwright test -c f.sh', 'f.sh'],
+    ['export PATH=/dir:$PATH; npx playwright test -c f.sh', 'f.sh'],
+    ['"export" "P""ATH=/dir:$PATH"; npx playwright test -c f.sh', 'f.sh'],
+    ['export $N=/dir; npx playwright test -c f.sh', 'f.sh'], // (a name built at run time may be PATH)
+    ['npx(){ echo x; }; npx playwright test -c f.sh', 'f.sh'],
+    ['function npx { echo x; }; npx playwright test -c f.sh', 'f.sh'],
+    ['alias npx=foo; npx playwright test -c f.sh', 'f.sh'],
+    ['hash -p /dir/npx npx; npx playwright test -c f.sh', 'f.sh'],
+    ['npx playwright test --config=ok.ts -c bad.ts', 'bad.ts'], // (playwright uses the LAST config: two config options fail the single-config test)
+    ['npx playwright test -c ok -c bad', 'ok'],
+    ['npx playwright test --grep -c ok --config=bad', 'ok'],
+    ['npx playwright test $X -c f.ts', 'f.ts'], // (an expanded word may be one more config option)
+    [`npx -c '${G}'`, G],
+    [`npx --call='${G}'`, G],
+    [`npx -y playwright test -c '${G}'`, G],
+    [`npx playwright@1 test -c '${G}'`, G],
+    [`npx $P test -c '${G}'`, G],
+    [`npm exec foo -c '${G}'`, G],
+    [`npx playwright show-report -c '${G}'`, G], // (only `playwright test`)
+  ];
+  for (const [line, text] of SHELL_READ) assert.ok(argvs(line).includes(text), `${line} -> ${JSON.stringify(argvs(line))}`);
+  // a cluster or attached form is not a config the guard can name: the line keeps today's reading (no shell text is run from it, the tool gets the words)
+  for (const line of ['npx playwright test -cbad.ts', 'npx playwright test -xc bad.ts']) assert.deepEqual(argvs(line), [line.replace('npx ', '')], line);
+});
+
+// #746 C2. Failure caught: the config file named by `playwright test -c F` / `--config F` / `--config=F` is run by node, but the guards never read it, so a config holding a forbidden command is allowed (guard-git allows `--config=F` and `-c F` today).
+// Review R1-B1..B4 (same failure, other spellings): a config DIRECTORY (Playwright loads the config file inside it), `--config=$CFG` (the value itself must be a candidate, not only the word `--config=ci.config.ts`),
+// a `'login.*'` filter or another expanding word, and several config options (the last one runs) must all leave every literal config a candidate.
+test('#746 C2: scriptFileOf names the config of a bare `playwright test` as a program node runs; other spellings and shapes keep today\'s record', () => {
+  const f = (s) => scriptFileOf(s.split(' '));
+  const dirsOf = (d) => ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs'].map((e) => `${d}/playwright.config.${e}`);
+  assert.deepEqual({ ...f('playwright test -c /abs/x.config.ts') }, { kind: 'interp', file: '/abs/x.config.ts', ambiguous: true, words: ['/abs/x.config.ts', ...dirsOf('/abs/x.config.ts')], needExt: false });
+  assert.equal(f('playwright test --config /abs/x.config.ts').file, '/abs/x.config.ts');
+  assert.equal(f('playwright test --config=/abs/x.config.ts --workers 2 a.spec.ts').file, '/abs/x.config.ts');
+  // R1-B1: a directory config: the file inside it (in Playwright's order) is a candidate, a trailing slash included
+  assert.deepEqual(f('playwright test --config=e2e').words, ['e2e', ...dirsOf('e2e')]);
+  assert.deepEqual(f('playwright test --config e2e/').words, ['e2e/', ...dirsOf('e2e')]);
+  // R1-B2: the extracted value is a word of its own
+  assert.ok(f('playwright test --config=$C').words.includes('$C'));
+  // R1-B3: a wildcard in another word keeps the literal config a candidate
+  assert.ok(f("playwright test --config=ci.config.ts --grep login.*").words.includes('ci.config.ts'));
+  assert.ok(f('playwright test $X -c ci.config.ts').words.includes('ci.config.ts'));
+  // R1-B4: several config options: every literal one is a candidate (the last one runs)
+  for (const s of ['playwright test --config=default.ts --config=ci.ts', 'playwright test -c default.ts -c ci.ts', 'playwright test --config=default.ts -c ci.ts']) {
+    const w = f(s).words;
+    assert.ok(w.includes('default.ts') && w.includes('ci.ts') && w.includes('ci.ts/playwright.config.ts'), s);
+    assert.equal(f(s).file, 'ci.ts', s);
+  }
+  // not the bare word: today's records stay (an exec of that path / of the PATH lookup)
+  assert.equal(f('/dir/playwright test -c ok.ts').kind, 'exec');
+  assert.equal(f('./node_modules/.bin/playwright test --config=ok.ts').kind, 'exec');
+  assert.equal(f('=playwright test -c ok.ts').kind, 'exec');
+  // a config that cannot be named exactly
+  for (const s of ['playwright test', 'playwright test -c', 'playwright test --config=', 'playwright test -cbad.ts', 'playwright test -xc bad.ts', 'playwright show-report -c a.ts', 'playwright -c a.ts test']) assert.equal(f(s), null, s);
+});
+
+// ---- #903 B: a bare package runner (no command word, no -c text) starts npm's script shell, which reads its stdin ---------------------------------------------------------
+// The mark `runnerStdin` ({ workspace, fed }, not enumerable) is on the runner command whose stdin is read as shell text. The failure it guards: `echo '<push to main>' | npx` was not read by either guard.
+test('#903 B: which package runner commands read their stdin as shell text', () => {
+  const mark = (line) => simpleCommands(line).find((c) => c.runnerStdin)?.runnerStdin ?? null;
+  for (const line of ['echo x | npx', 'echo x | npx -y', 'echo x | npx --', 'echo x | npx -p pkg', 'echo x | npm exec --package x', 'echo x | npm --silent exec', 'echo x | npm exec', 'echo x | npm x', 'echo x | npm exe',
+    'echo x | npx --foo bar', 'echo x | npx --foo', 'echo x | timeout 30 npx', 'echo x | env FOO=1 npx', 'echo x | sudo npx', "echo x | npx -c ''", 'echo x | npx --call=', 'echo x | npx --loglevel error', 'echo x | npx --prefix -v',
+    'echo x | npx --version=false', 'echo x | npx --no-version', 'echo x | npx --no-install', 'echo x | npx --yes --quiet', "npx <<< 'x'", 'npx < f', 'echo x | npx -w packages/a']) {
+    assert.ok(mark(line), `${line}: the runner's stdin is shell text`);
+  }
+  for (const line of ['echo x | npx --version', 'echo x | npx -v', 'echo x | npx --help', 'echo x | npx -h', 'echo x | npx -H', 'echo x | npx --usage', 'echo x | npx -?', 'echo x | npm exec --help', 'echo x | npm exec -H', 'echo x | npm help exec',
+    'echo x | npx prettier .', 'echo x | npx -y create-thing app', 'echo x | npx --no-install prettier --stdin-filepath x.js', 'echo x | npx --loglevel error tool', 'echo x | npx --foo hi there', "echo x | npx -c 'echo hi'",
+    'echo x | npm run lint', 'echo x | npm exec -- tool', 'echo x | npx --offline tool', 'echo x | xargs npx', 'echo x | npx playwright test -c /abs/x.ts', 'echo x | npm --version', 'echo x | npm ls', 'echo x | pnpm exec prettier .']) {
+    assert.equal(mark(line), null, `${line}: nothing is read as shell text`);
+  }
+  assert.deepEqual({ ...mark('echo x | npx -w packages/a') }, { workspace: true, fed: true });
+  for (const ws of ['npx --workspace=packages/a', 'npx -ws', 'npm exec --workspaces', 'npm exec -w a']) assert.equal(mark(`echo x | ${ws}`).workspace, true, ws);
+  assert.deepEqual({ ...mark('echo x | npx --prefix packages/a') }, { workspace: false, fed: true }, '--prefix keeps the current directory');
+  assert.deepEqual({ ...mark('npx -y') }, { workspace: false, fed: false }, 'nothing feeds it');
+  // the argv reading is kept as it is: `-w` is not in the unwrap's value-option list, so its value is still read as the command (more readings, never fewer)
+  assert.ok(argvs('echo x | npx -w packages/a').includes('packages/a'));
+});
+
+// ---- #904: a program run by path is marked with every path-run word the parser read BY NAME ----------------------------------------------------------------------------
+// The mark `pathRuns` ([{ rec, chdir }], not enumerable) is on the emitted command. The failure it guards: `./env foo` became `foo` before any record named `./env`, so neither guard ever read the file
+// (and `./bash`, `./node`, `./source` were taken by the shell / interpreter branch before the path branch).
+test('#904: pathRuns names each path-run program the parser read by name, with the directory it is looked up in', () => {
+  const runs = (line) => simpleCommands(line).find((c) => c.pathRuns)?.pathRuns ?? [];
+  const files = (line) => runs(line).map((e) => e.rec.file);
+  assert.deepEqual(files('./env FOO=1 ./bash -c x'), ['./env', './bash'], 'a wrapper and the shell behind it');
+  assert.deepEqual(files('nohup ./env x'), ['./env']);
+  assert.deepEqual(files('sudo ./time x'), ['./time']);
+  assert.deepEqual(files('./node x.mjs'), ['./node'], 'an interpreter');
+  assert.deepEqual(files('./sh x.sh'), ['./sh'], 'a shell');
+  assert.deepEqual(files('./source x.sh'), ['./source']);
+  assert.deepEqual(files('bin/npx foo'), ['bin/npx']);
+  assert.deepEqual(files('echo hi | ./sh'), ['./sh']);
+  // a Windows path word (the parser keeps its backslashes) is a path too: `.\node.cmd --version` has no script operand, so only the mark names it
+  assert.deepEqual(files('.\\node.cmd --version'), ['.\\node.cmd']);
+  assert.deepEqual(files('.\\env foo'), ['.\\env']);
+  // not marked: a system bin, a bare name, and a plain program run by path (its own record already names it)
+  for (const line of ['/usr/bin/env x', 'env ./tool', 'env FOO=1 ls', './tool x', 'npx prettier .', '/bin/bash -c x']) assert.deepEqual(files(line), [], line);
+  // chdir is where the word itself is looked up: before this wrapper's own -C applies, after an earlier wrapper's
+  assert.equal(runs('./env -C sub x')[0].chdir, undefined);
+  assert.deepEqual(runs('env -C sub ./env x').map((e) => [e.rec.file, e.chdir]), [['./env', 'sub']]);
+  // an expanding word is a candidate record, still marked (the policies decide what to do with it)
+  assert.equal(runs('$D/env x')[0]?.rec.ambiguous, true);
+});
+
+// ---- #902: a wrapper's own output file (script log, time -o, screen log, flock lock, nohup.out) is recorded as a write target, never as a redirect -------------------------------
+// The mark `wrapperOuts` ([{ target, wrapper, chdir }], not enumerable) is on the emitted command, kept OUT of `redirects` (git-policy reads `redirects` in ~28 places that must keep their verdicts).
+// The failure it guards: the parser unwrapped `script -q <protected file> ls` to `ls` and dropped the wrapper's own words, so no guard ever judged the file the wrapper writes.
+// Platform facts the rows rest on (macOS, checked 11-28): `script -q F -- cmd` fails but still creates F; stock macOS `screen` has no -Logfile; `/usr/bin/time` has no --output / -f; `nohup` writes nohup.out only under a pty.
+const outsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).map((o) => o.target));
+
+test('#902: script records its log file: the BSD file operand, the util-linux log options, the default name; a child\'s own -c or input file is no output', () => {
+  assert.deepEqual(outsOf('script -q /tmp/x.log ls'), ['/tmp/x.log']);
+  for (const opts of ['-a', '-qa', '-F', '-t 0', '-k -r -d -e -p']) assert.deepEqual(outsOf(`script ${opts} /tmp/x.log ls`), ['/tmp/x.log'], opts);
+  // `-T` is BSD's format and util-linux's timing file: the guard cannot tell which, so both words are candidates
+  for (const opts of ['-T fmt']) assert.deepEqual(outsOf(`script ${opts} /tmp/x.log ls`), ['/tmp/x.log', 'fmt'], opts);
+  assert.deepEqual(outsOf('script -q /dev/null grep -c x /tmp/in'), ['/dev/null'], 'a BSD child\'s own -c and input file are the child\'s');
+  assert.deepEqual(outsOf('script -q -- /tmp/x.log ls'), ['/tmp/x.log', 'typescript'], 'BSD: the file after the --; util-linux: the command after it, the default name for the log');
+  // util-linux: the log options are outputs wherever they stand, and whatever stands after `--` (R4-4: the words after `--` are the command, not operands)
+  for (const line of ['script -q --log-out=/tmp/l -- env ls', 'script -q -O/tmp/l -- env ls', 'script -q -O /tmp/l -- env ls', 'script --log-in=/tmp/l -- time ls', 'script -B /tmp/l -- nice ls', 'script --log-o /tmp/l -c ls', 'script -c ls --log-timing=/tmp/l']) {
+    assert.ok(outsOf(line).includes('/tmp/l'), line);
+  }
+  assert.ok(outsOf('script -t/tmp/l -c ls').includes('/tmp/l'), 'an attached timing file');
+  assert.ok(outsOf('script --timing=/tmp/l -c ls').includes('/tmp/l'));
+  assert.ok(outsOf('script -q -c ls').includes('typescript'), 'no file operand: the default name');
+  assert.ok(outsOf('script -c ls /tmp/x.log').includes('/tmp/x.log'), 'util-linux operand');
+  // a run-time word as the file: the word after it may be the file as well (it can expand to an option or to nothing)
+  assert.deepEqual(outsOf('script -q $X /tmp/x.log ls'), ['$X', '/tmp/x.log']);
+  // a wrapper that does not unwrap (no command) gets no record: the line itself is refused by name
+  assert.deepEqual(outsOf('script -O /tmp/l'), []);
+});
+
+test('#902: time records its -o file in each spelling; -fo is a format, not an output; a word after the program is the program\'s', () => {
+  for (const line of ['time -o /tmp/t ls', 'time -o/tmp/t ls', 'time --output=/tmp/t ls', 'time --output /tmp/t ls', 'time --out=/tmp/t ls', 'time --o /tmp/t ls', 'time -ao /tmp/t ls', 'time -a -o /tmp/t ls', 'time -lo /tmp/t ls', 'time -f %e -o /tmp/t ls', '/usr/bin/time -l -o /tmp/t ls', 'command time -o /tmp/t ls', 'env time -o /tmp/t ls', 'sudo time -o /tmp/t ls', 'nohup time -o /tmp/t ls', 'time -o /tmp/t -- ls']) {
+    assert.ok(outsOf(line).includes('/tmp/t'), line);
+  }
+  for (const line of ['time -fo /tmp/t ls', 'time --format /tmp/t ls', 'time --format=/tmp/t ls', 'time -p ls', 'time ls -o /tmp/t', 'time -- ls -o /tmp/t', 'time npm test', '\\time make']) assert.ok(!outsOf(line).includes('/tmp/t'), line);
+  assert.deepEqual(outsOf('time -p ls'), []);
+  assert.deepEqual(outsOf('time -o /tmp/t'), [], 'no command: nothing unwrapped, no record');
+  // a run-time word among the options: the next word may be an option's value (R4-6: `time VAR=$X cmd arg` records `cmd`; harmless outside a protected directory)
+  assert.ok(outsOf('time VAR=$X cmd arg').includes('cmd'));
+});
+
+test('#902: flock records its lock file in both forms; screen its -Logfile, or the default screenlog.* with -L; nohup its nohup.out', () => {
+  for (const line of ['flock /tmp/k ls', 'flock -n /tmp/k ls', 'flock -w 5 /tmp/k ls', 'flock /tmp/k -c ls', 'flock -c ls /tmp/k', 'flock -n -c ls /tmp/k']) assert.deepEqual(outsOf(line), ['/tmp/k'], line);
+  assert.deepEqual(outsOf('screen -dmS x -L -Logfile /tmp/s.log ls'), ['/tmp/s.log']);
+  assert.deepEqual(outsOf('screen -L -logfile /tmp/s.log ls'), ['/tmp/s.log']);
+  assert.deepEqual(outsOf('screen -dmS x -L npm run dev'), ['screenlog.*'], 'a name only known at run time, in the command\'s directory');
+  assert.deepEqual(outsOf('screen -dmS s ls'), []);
+  assert.deepEqual(outsOf('nohup ls'), ['nohup.out']);
+  assert.deepEqual(outsOf('env ls'), []);
+  assert.deepEqual(outsOf('ls'), []);
+});
+
+test('#902: a wrapper output is not a redirect (the redirect readers keep their input), it is not enumerable, and repeats are recorded once', () => {
+  const [c] = simpleCommands('script -q /tmp/x.log ls');
+  assert.deepEqual(c.redirects ?? [], []);
+  assert.ok(!Object.keys(c).includes('wrapperOuts'));
+  assert.deepEqual(c.wrapperOuts.map((o) => o.wrapper), ['script']);
+  assert.deepEqual(outsOf('time -o /tmp/t -o /tmp/t -o /tmp/t ls'), ['/tmp/t']);
+  // behind each wrapper in the chain, the record names the wrapper that owns the file
+  assert.deepEqual(simpleCommands('env time -o /tmp/t flock /tmp/k ls')[0].wrapperOuts.map((o) => [o.wrapper, o.target]), [['time', '/tmp/t'], ['flock', '/tmp/k']]);
+});
+
+test('#902: each wrapper output keeps the directory change that came BEFORE its wrapper (a log lands where its wrapper starts)', () => {
+  const at = (line) => simpleCommands(line)[0].wrapperOuts.map((o) => [o.target, o.chdir]);
+  assert.deepEqual(at('env -C sub script -q x.log ls'), [['x.log', 'sub']]);
+  assert.deepEqual(at('script -q x.log env -C sub ls'), [['x.log', undefined]]);
+  assert.deepEqual(at('env -C a env -C b time -o x.log ls'), [['x.log', null]], 'two changes of directory: unknown');
+  assert.deepEqual(at('time -o x.log env -C sub ls'), [['x.log', undefined]]);
+});
+
+test('#902: more than 16 distinct output words on one command is refused (truncated, with its own reason); 16 and any number of repeats are not', () => {
+  const many = (n) => `time ${Array.from({ length: n }, (_, i) => `-o /tmp/t${i}`).join(' ')} ls`;
+  const over = simpleCommands(many(17));
+  assert.equal(over.truncated, true);
+  assert.match(over.refused ?? '', /more than 16 possible output files/);
+  assert.equal(simpleCommands(many(16)).truncated, false);
+  assert.equal(simpleCommands(`time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`).truncated, false);
+});
+
+// Failure caught: a wrapper added to the parser's WRAPPERS table later that writes a file of its own would be unwrapped and its file never judged, with nothing to say so. Every name needs an answer.
+test('#902: every wrapper the parser unwraps has an output disposition (a reader, none, or its text is sh -c)', () => {
+  assert.ok(SP.WRAPPER_NAMES.length >= 36, `${SP.WRAPPER_NAMES.length} wrappers`);
+  assert.equal(typeof SP.WRAPPER_OUTPUTS, 'object');
+  const missing = SP.WRAPPER_NAMES.filter((n) => !(SP.WRAPPER_OUTPUTS && Object.hasOwn(SP.WRAPPER_OUTPUTS, n)));
+  assert.deepEqual(missing, [], 'wrappers with no disposition');
+  for (const n of SP.WRAPPER_NAMES) assert.ok(typeof SP.WRAPPER_OUTPUTS[n] === 'function' || ['none', 'shell'].includes(SP.WRAPPER_OUTPUTS[n]), n);
+  for (const n of ['script', 'time', 'flock', 'screen']) assert.equal(typeof SP.WRAPPER_OUTPUTS[n], 'function', n);
+});
+
+// ---- #990: `script -- CMD` (util-linux) runs CMD; the child split read only the BSD form (the first word after `--` was taken as the log file) ------------------------------------
+// The failure: `script -- git push origin main` was read as a command named `push`, so the guard never saw the push. Both readings are children now.
+test('#990: the words after `script ... --` are a command too, when util-linux would run them (at most one operand before the `--`); the BSD reading stays', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  for (const line of [`script -- ${G}`, `script -q -- ${G}`, `script -q --log-out=/tmp/x.log -- ${G}`, `script -q /tmp/x.log -- ${G}`, `script -q -O /tmp/x.log -- ${G}`]) {
+    assert.ok(argvs(line).includes(G), line);
+  }
+  // main parity: the BSD reading (the first word after `--` is the file) is still a child
+  assert.ok(argvs(`script -q /dev/null ${G}`).includes(G));
+  // two operands before the `--` is no util-linux command (it refuses), and a child's own `--` is the child's: no extra command
+  assert.ok(!argvs('script -q /dev/null grep -- hooks').includes('hooks'));
+  assert.ok(!argvs('script -q /dev/null cat -- /tmp/x').includes('/tmp/x'));
+});
+
+// #1004: on macOS `script [opts] file cmd...` a -c after the file is the child's (git -c k=v), not util-linux's `-c TEXT`; both readings are judged
+test('#1004: a -c after script\'s typescript file is the child\'s; the util-linux `sh -c` reading stays an extra child', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  const gc = `git -c k=v ${['pu' + 'sh', 'origin', 'ma' + 'in'].join(' ')}`;
+  for (const line of [`script -q /dev/null ${gc}`, `script /dev/null ${gc}`]) {
+    const a = argvs(line);
+    assert.ok(a.includes(gc), line);
+    assert.ok(a.includes('sh -c k=v'), line);
+  }
+  // a -c among script's own options (before the file) is util-linux's alone, as before
+  assert.ok(!argvs(`script -qc 'git status' /dev/null`).includes('git status /dev/null'));
+  assert.ok(argvs(`script -qc '${G}' /dev/null`).includes(G));
 });

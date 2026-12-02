@@ -17,7 +17,7 @@ Into `~/.claude` (or `$CLAUDE_CONFIG_DIR`):
 | Piece | What it does |
 |---|---|
 | skills `review`, `verify`, `pipeline-setup` | the process: review builds the change and runs the cross-model review, then asks you to merge; verify runs the quick check; pipeline-setup onboards a repo |
-| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
+| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter-opus` and `arbiter-opus-fix` (Opus: the arbiter on ordinary later rounds, `review.later_rounds_reviewer`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
 | `pipeline/bin/pipeline.mjs` | one zero-dependency Node CLI that makes every deterministic decision (hard-stops, final gate, merge) |
 | hook `guard-git` (matcher `Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks pushes/force-pushes to `main`, admin merges, protection edits, approval-label changes, whether typed in a shell, a `Monitor` command, a script file or an MCP tool call |
 | hook `guard-files` (matcher `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks agents editing the pipeline's own files and settings — **installed last**, after the proofs |
@@ -373,7 +373,7 @@ head you did not review (the receipt names the head the event carried).
   `extra round` alike; no guard names the `claude` CLI yet (see #132 / PR #133).
 - **Branch protection needs GitHub Pro** for private repos. Without it a repo runs in `gate`
   mode (skills and CLI only) and preflight says so.
-- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`); CI runs the full verify, the
+- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`; a changed test file too heavy for its own cap, `CP_QUICK_CHANGED_CAP_MS`, is deferred to CI and named in the quick log); CI runs the full verify, the
   repo's existing checks and the cheap guard jobs (E2E only for high-risk PRs). The owner merges, never the agent.
 - **Verify slots are per machine.** `verify.max_parallel_full` limits full verifies on one computer, not across your machines, and the
   `verify.max_load` check is skipped on Windows (with a warning).
@@ -568,9 +568,9 @@ node pipeline/bin/pipeline.mjs --help
 CI (`.github/workflows/ci.yml`) runs the suite on Ubuntu (Node 20 and 24) and Windows (Node 24),
 plus an installer round trip into a throwaway Claude home with a space in its path. Its job names
 `test (ubuntu)` and `test (windows)` are this repo's required checks, and both are aggregates. The Ubuntu suite runs once
-per Node version in parallel (`test (ubuntu node 20)` and `test (ubuntu node 24)`); `test (ubuntu)` is green only when both
-succeeded. The Windows suite runs as three parallel shards (`node scripts/test.mjs --shard I/3`, named `test (windows 1/3)`
-to `3/3`); `test (windows)` is the aggregate that is green only when all three succeeded.
+per Node version, each as two parallel shards (`node scripts/test.mjs --shard I/2`, named `test (ubuntu node 20 1/2)` to
+`test (ubuntu node 24 2/2)`); `test (ubuntu)` is green only when all four succeeded. The Windows suite runs as seven parallel
+shards (`--shard I/7`, named `test (windows 1/7)` to `7/7`); `test (windows)` is the aggregate that is green only when all seven succeeded.
 
 The repo is onboarded to itself (`.claude/pipeline.yml`) with **every path a hard-stop**, so a
 change to the pipeline never auto-merges: the review skill builds, checks and reviews it, then hands you a

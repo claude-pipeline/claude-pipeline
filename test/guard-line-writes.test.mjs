@@ -2126,3 +2126,206 @@ test('#529: a command with `&>` may run in the background: the writes after it m
   allowBoth('bash fg3.sh; cp f.sh n.sh', spec); // nested twin: BASE allow -> CANDIDATE allow
   allowBoth("echo '&>' ; bash fg3.sh; cp f.sh n.sh", spec); // quoted data: BASE allow -> CANDIDATE allow (no frame becomes opaque from text)
 });
+
+// #919: a lone `&` that is text (a comment, single or double quotes, a quoted heredoc body) is no background job. Failure caught: `# a & b` anywhere in a script made its whole
+// frame "opaque", so a LATER write counted for every earlier command (`bash n.sh; cp f.sh n.sh` read as if the copy ran first) and a harmless script was refused.
+test('#919: a `&` in a comment, quotes or a quoted heredoc body does not make the frame opaque; a `&` the shell reads still does', () => {
+  // text only: the script runs before the copy, as written
+  for (const t of ['# a & b\n', "echo 'a & b'\n", 'echo "a & b"\n', "cat <<'X'\na & b\nX\n"]) allowBoth(`${t}bash n.sh; cp f.sh n.sh`);
+  // the real thing keeps the order unknown
+  denyBoth('bash n.sh; cp f.sh n.sh &');
+  denyBoth('bash n.sh; cp f.sh n.sh; (sleep 1) &');
+  denyBoth('bash n.sh; cp f.sh n.sh; { sleep 1; } &');
+  // a comment is blanked whatever else the text holds; quoted text that a command may run (an argument, a pipe, a heredoc, a capture, a function) stays counted
+  allowBoth('# a & b\necho $(date)\nbash n.sh; cp f.sh n.sh');
+  denyBoth("bash -c 'sleep 1 &'\nbash n.sh; cp f.sh n.sh");
+  denyBoth("eval 'sleep 1 &'\nbash n.sh; cp f.sh n.sh");
+  denyBoth("for c in 'sleep 1 &'; do eval \"$c\"; done\nbash n.sh; cp f.sh n.sh");
+  denyBoth("echo 'sleep 1 &' | sh\nbash n.sh; cp f.sh n.sh");
+  denyBoth("sh <<'X'\nsleep 1 &\nX\nbash n.sh; cp f.sh n.sh");
+  denyBoth("x=$(echo 'sleep 1 &'); eval \"$x\"\nbash n.sh; cp f.sh n.sh");
+  denyBoth("f() { sh -c 'sleep 1 &'; }; f\nbash n.sh; cp f.sh n.sh");
+  // a `&` inside a substitution stays opaque, also inside double quotes, in backticks, and in an UNQUOTED heredoc
+  denyBoth('echo "$(sleep 1 &)"\nbash n.sh; cp f.sh n.sh');
+  denyBoth('echo "a & $(sleep 1 &)"\nbash n.sh; cp f.sh n.sh');
+  denyBoth('echo `sleep 1 &`\nbash n.sh; cp f.sh n.sh');
+  denyBoth('cat <<X\n$(sleep 1 &)\nX\nbash n.sh; cp f.sh n.sh');
+  // an apostrophe in an unquoted heredoc body must not pair with a later quote and blank the real `&` between them
+  denyBoth("cat <<X\ndon't\nX\nbash n.sh; cp f.sh n.sh; (sleep 1) & echo 'x' &");
+  // R1-F1: quoted text fed to a shell through an output process substitution (`>(sh)`, zsh `=(…)`) can run, like a pipe
+  denyBoth("echo 'sleep 1 &' > >(sh)\nbash n.sh; cp f.sh n.sh");
+  denyBoth("echo 'sleep 1 &' > =(sh)\nbash n.sh; cp f.sh n.sh");
+  allowBoth("files=(a b)\necho 'a & b'\nbash n.sh; cp f.sh n.sh"); // an array assignment is no process substitution
+  // R1-B1: a `#` inside a word (`Issue\\ #42`, a continued line, `${x/ #/}`) is no comment: the real trailing `&` after it still counts
+  denyBoth("echo 'x'\nbash n.sh; cp f.sh n.sh; bash r.sh Issue\\ #42 &");
+  denyBoth("echo 'x'\nbash n.sh; cp f.sh n.sh; bash r.sh a\\\n#b &");
+  denyBoth("echo 'x'\nbash n.sh; cp f.sh n.sh; bash r.sh \"${x/ #/}\" &");
+  allowBoth("echo 'x'\nbash n.sh; cp f.sh n.sh; bash r.sh Issue\\ #42");
+  // R1-B2: a comment between case arms is a comment: its `&` and apostrophe change nothing; a real `&` after it still counts
+  allowBoth("case \"$m\" in\n# read & don't report\ncheck) echo \"$(date)\" ;;\nesac\nbash n.sh; cp f.sh n.sh");
+  denyBoth("case \"$m\" in\n# read & don't report\ncheck) echo \"$(date)\" ;;\nesac\nbash n.sh; cp f.sh n.sh &");
+});
+
+// #950: a launchctl / setsid / tmux line starts a job that outlives the script. Failure caught: ONE such line anywhere made the whole script's order unknown, so a LATER write
+// (`cp f.sh n.sh`) counted for every EARLIER command (`bash n.sh` read as if the copy had run first) and the owner's harmless install script was refused. The order is unknown only
+// from the line that starts the job: a command before it cannot be reached by a job not yet started; the line itself and every command after it still see every later write.
+test('#950: a backgrounder (launchctl, setsid, tmux) leaves the commands BEFORE it in order; the line itself and the commands after it still see later writes', () => {
+  for (const bg of ['launchctl kickstart -k "gui/$(id -u)/x"', 'setsid sleep 1', "tmux new -d 'sleep 1'", 'screen -dm sleep 1']) {
+    allowBoth(`bash n.sh; ${bg}; cp f.sh n.sh`); // the script ran before the job was started and the copy came later
+    allowBoth(`bash n.sh\n${bg}\ncp f.sh n.sh\necho done`);
+    denyBoth(`${bg}; bash n.sh; cp f.sh n.sh`); // a job already running may be what runs it when the copy lands
+    denyBoth(`bash n.sh; ${bg}; bash n.sh; cp f.sh n.sh`);
+    denyBoth(`bash n.sh; ${bg}\nbash n.sh\necho x\ncp f.sh n.sh`);
+  }
+  denyBoth('bash n.sh; setsid -f bash n.sh; cp f.sh n.sh'); // the job's own command
+  denyBoth('bash bg3.sh; cp f.sh n.sh', { ...SPEC, 'bg3.sh': 'sleep 1; setsid -f bash n.sh' }); // a script that starts one: the outer later write is still seen
+  allowBoth('bash n.sh; cp f.sh n.sh'); // twin: no backgrounder
+});
+
+// R1-B1 / R1-B2 (#950): a command the shell itself runs in the background (a backgrounded and-or list or group, a process substitution) before a backgrounder line still sees every later write.
+// Failure caught: `bash n.sh && echo done & cp f.sh n.sh` + a launchctl line was allowed (the copy may land before bash opens n.sh), though main refused it.
+test('#950: a command run in the background by the shell, placed BEFORE a backgrounder line, still sees later writes', () => {
+  for (const bg of ['launchctl kickstart -k "gui/$(id -u)/x"', 'disown', 'setsid sleep 1']) {
+    denyBoth(`bash n.sh && echo done & cp f.sh n.sh\n${bg}`);
+    denyBoth(`( bash n.sh; echo ok ) &\ncp f.sh n.sh\n${bg}`);
+    denyBoth(`echo hi > >(bash n.sh)\ncp f.sh n.sh\n${bg}`);
+    denyBoth(`bash n.sh < <(echo x)\ncp f.sh n.sh\n${bg}`);
+  }
+});
+
+// R1-B3 / R1-B4 (#950): the same position rule across a call into a script. Failure caught: (B3) `setsid -f bash wrap.sh; cp f.sh n.sh` with wrap.sh running n.sh was allowed (the copy may land first);
+// (B4) `bash setup.sh; cp f.sh n.sh`, with setup.sh running n.sh and only THEN restarting a service, was refused: the caller waits for setup.sh, and the copy comes after n.sh ran.
+test('#950: a detached call site makes the later writes visible to the script it starts; a restart AFTER a foreground run inside a called script does not', () => {
+  const spec = { ...SPEC, 'wrap.sh': 'bash n.sh', 'wrap2.sh': 'echo hi\nbash n.sh', 'setup.sh': 'bash n.sh\nlaunchctl kickstart -k "gui/$(id -u)/x"', 'setup2.sh': 'echo hi\nsetsid -f bash n.sh', 'setup3.sh': 'bash n.sh\nsetsid sleep 1\nbash n.sh' };
+  for (const l of ['setsid -f bash wrap.sh; cp f.sh n.sh', 'echo a; tmux new -d "bash wrap2.sh"; cp f.sh n.sh', 'launchctl kickstart -k x; bash wrap.sh; cp f.sh n.sh', 'bash setup2.sh; cp f.sh n.sh', 'bash setup3.sh; cp f.sh n.sh']) denyBoth(l, spec);
+  for (const l of ['bash setup.sh; cp f.sh n.sh', 'bash wrap.sh; cp f.sh n.sh']) allowBoth(l, spec);
+});
+
+// R2-F1 (#950): a function body or a trap action runs when it is called, not where it is written. Failure caught: `bash co.sh; cp f.sh n.sh` with co.sh = `run() { bash n.sh; }` then `coproc run`
+// was allowed (the body was judged before the backgrounder, so the caller's later copy was not seen) though main refused it: the child outlives co.sh and may open n.sh after the copy.
+test('#950: a function or trap in a called script that a backgrounder runs still sees the caller\'s later writes', () => {
+  const spec = {
+    ...SPEC,
+    'co.sh': 'run() { bash n.sh; }\ncoproc run',
+    'co2.sh': 'run() { bash n.sh; }\nexport -f run; setsid -f bash -c run',
+    'co3.sh': "trap 'bash n.sh' EXIT\nlaunchctl kickstart -k x",
+  };
+  for (const s of ['co.sh', 'co2.sh', 'co3.sh']) denyBoth(`bash ${s}; cp f.sh n.sh`, spec);
+  allowBoth('bash setup.sh; cp f.sh n.sh', { ...SPEC, 'setup.sh': 'bash n.sh\nlaunchctl kickstart -k "gui/$(id -u)/x"' }); // twin: no function, a foreground run first
+});
+
+// R3-F1 (#950): the same hole one `source` away. Failure caught: `bash co4.sh; cp f.sh n.sh` with co4.sh = `. lib.sh\ncoproc run` and lib.sh = `run() { bash n.sh; }` was allowed (the function sits in the sourced
+// file's frame, the backgrounder in co4.sh's) though main refused it. R3-B1: a shell option schedules no work. Failure caught: `bash setup.sh; cp f.sh n.sh` was refused when setup.sh ran n.sh in the
+// foreground, then held a `shopt` line and a restart.
+test('#950: a function in a sourced file that a backgrounder runs still sees the caller\'s later writes', () => {
+  const spec = {
+    ...SPEC,
+    'co4.sh': '. lib.sh\ncoproc run',
+    'co5.sh': 'source lib2.sh\nexport -f run; setsid -f bash -c run',
+    'lib.sh': 'run() { bash n.sh; }',
+    'lib2.sh': 'run() { bash n.sh; }',
+  };
+  for (const s of ['co4.sh', 'co5.sh']) denyBoth(`bash ${s}; cp f.sh n.sh`, spec);
+});
+// (checked on the files policy only: the git policy refuses a shopt / setopt / hash / enable in a called script for another reason, it no longer knows the directory)
+test('#950: a shell option (shopt / setopt / hash / enable) in a called script schedules no work; a trap still does', () => {
+  const opt = { ...SPEC, 'n.sh': 'ok', 'setup.sh': 'shopt -s expand_aliases\nbash n.sh\nlaunchctl kickstart -k "gui/$(id -u)/x"', 'setup4.sh': 'setopt nullglob\nbash n.sh\nlaunchctl kickstart -k x', 'setup5.sh': 'hash -r\nenable -n kill\nbash n.sh\nlaunchctl kickstart -k x' };
+  for (const s of ['setup.sh', 'setup4.sh', 'setup5.sh']) assert.equal(run(`bash ${s}; cp f.sh n.sh`, opt).files.r.decision, 'allow', s);
+  assert.equal(run('bash tr.sh; cp f.sh n.sh', { ...SPEC, 'n.sh': 'ok', 'tr.sh': "shopt -s expand_aliases\ntrap 'bash n.sh' EXIT\nlaunchctl kickstart -k x" }).files.r.decision, 'deny'); // twin: a trap still defers
+});
+
+// ---- #902: a wrapper's own output file is a write the line makes: where it lands, and that it never replaces ------------------------------------------------------------------------------
+// The failure: `script -q n.sh …; bash n.sh` left n.sh "missing, runs nothing", and `env -C sub script -q n.sh …` was placed in the directory the CHILD ends up in. A wrapper's log lands in the directory its wrapper starts in
+// (the command's start directory, then any `-C` of an earlier wrapper), and it appends (the earlier content of the file stays a possibility).
+test('#902: writtenTo places a wrapper log from the directory the command starts in and then its own earlier -C; an unresolved -C may be any file; the earlier content is kept', () => {
+  const reaches = (line, target) => {
+    const cmds = simpleCommands(`${line}; bash x`);
+    const dirOf = (idx) => (typeof cmds[idx]?.chdir === 'string' ? posix.resolve('/w', cmds[idx].chdir) : '/w'); // (what the git guard's dirAt gives: the directory the command's CHILD runs in)
+    const frame = newWriteFrame(cmds, { expand: (w) => w, locate: (e, idx) => [posix.resolve(dirOf(idx), e)], isAbs: (q) => q.startsWith('/'), p: posix, locateStart: () => ['/w'] });
+    frame.i = cmds.length;
+    return writtenTo([frame], target, { exists: () => true, readText: () => 'old\n' });
+  };
+  assert.notEqual(reaches('env -C sub script -q x.log ls', '/w/sub/x.log'), null, 'the log lands in sub');
+  assert.equal(reaches('env -C sub script -q x.log ls', '/w/x.log'), null, 'and not in the start directory');
+  assert.notEqual(reaches('script -q x.log env -C sub ls', '/w/x.log'), null, 'the wrapper starts in the start directory');
+  assert.equal(reaches('script -q x.log env -C sub ls', '/w/sub/x.log'), null);
+  assert.notEqual(reaches('sudo -D \'\' time -o x.log ls', '/w/other.txt'), null, 'an unknown directory (no word names it): it may be any file');
+  assert.notEqual(reaches('sudo -D sub time -o x.log ls', '/w/sub/x.log'), null, '#963: sudo -D DIR is read like env -C: the log lands in sub');
+  assert.equal(reaches('sudo -D sub time -o x.log ls', '/w/other.txt'), null, 'and no other file');
+  assert.equal(reaches('script -q x.log ls', '/w/other.txt'), null, 'a log is no write to any other file');
+  // append: an earlier echo into the file is still a possible content (never a certain replacement)
+  const w = reaches('echo keep > x.log; script -q -a x.log true', '/w/x.log');
+  assert.notEqual(w, null);
+  assert.equal(w.unknown, true, 'the wrapper may have put anything there');
+  assert.ok(w.texts.includes('keep'), 'and the earlier text is still a possible content');
+});
+
+// #965: a program run through a variable DIRECTORY after any command the guard does not model (launchctl, disown, setsid, tmux, at, bg ...). Failure caught: the owner's install script
+// (`launchctl kickstart ...`, then `"$BIN/tool" version`) was refused, "tool refers to a protected pipeline file ...": the `$` in the command word made the home startup file (~/.zshenv of the
+// shell a script would start under) count as rewritable by the unmodelled command before it, so every name on the line became unknown. The literal path was allowed all along.
+// (files policy only: the git policy's refusals of the same script are another issue)
+test('#965: "$DIR/tool" after an unmodelled command is judged like the literal path; a protected DIR, a write to the startup file or to the program stay refused', () => {
+  // (HOME in the environment, as in the hook: the shell's startup file is then the real home's ~/.zshenv, the one an unmodelled command may be taken to rewrite)
+  const decide = (l) => files(typeof l === 'string' ? l : l(BAD_FILES), fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  for (const before of ['launchctl list', 'disown', 'bg', 'at now', 'tmux ls', 'setsid', 'foocmd x']) {
+    for (const prog of ['"$BIN/tool" version', '"$BIN"/tool version', '"${BIN}/tool" version']) {
+      assert.equal(decide(`BIN=/tmp/bin; ${before}; ${prog}`), 'allow', `${before}; ${prog}`);
+    }
+  }
+  assert.equal(decide('BIN=/tmp/bin; launchctl list; /tmp/bin/tool version'), 'allow'); // twin: the literal path
+  // a whole-variable program set once on the script to a path with a literal file name ("$NEW" version): the same
+  for (const set of ['NEW=/tmp/h/tool', 'P=/tmp/h; NEW="$P/x/tool"']) assert.equal(decide(`${set}; "$NEW" version; launchctl list; "$NEW" version`), 'allow', set);
+  // refused: the directory is a protected one
+  assert.equal(decide('BIN=/home/u/.claude/pipeline/bin; launchctl list; "$BIN/tool" version'), 'deny');
+  // refused: the line itself writes the shell startup file / the program before running it (a modelled write, judged on the text it puts there)
+  assert.equal(decide((bad) => `BIN=/tmp/bin; launchctl list; echo '${bad}' >> ~/.zshenv; "$BIN/tool" version`), 'deny');
+  assert.equal(decide((bad) => `BIN=/tmp/bin; launchctl list; echo '${bad}' > "$BIN/tool"; "$BIN/tool" version`), 'deny');
+  // refused: the program name itself is only known at run time (the variable is not just its directory)
+  assert.equal(decide('launchctl list; "$BIN/$TOOL" version'), 'deny');
+  assert.equal(decide('launchctl list; $PROG version'), 'deny');
+  assert.equal(decide('BIN=/tmp/bin; launchctl list; $BIN/tool version'), 'deny'); // (unquoted: the value may split into words)
+  // refused: a whole-variable program that may be a code runner, or that something else may rebind
+  for (const l of ['N=node; launchctl list; "$N" -e 1', 'N=/usr/bin/node; launchctl list; "$N" -e 1', 'N=/tmp/h/tool; launchctl list; read N; "$N" -e 1', 'launchctl list; N=/tmp/h/tool; for N in node; do "$N" -e 1; done', 'launchctl list; "$N" -e 1']) assert.equal(decide(l), 'deny', l);
+});
+
+// #965 review round 1 (R1-B1): the assignment that makes `"$N"` plain must be one that surely ran before the use. Failure caught: `RUN=/opt/helper launchctl list; "$RUN" --version` (the assignment is the
+// environment of launchctl alone; RUN may be node when the line runs) or an assignment after the use, in a branch or a subshell was believed, and the line was allowed to rewrite the startup file.
+test('#965: a whole-variable program is plain only when an assignment-only command surely ran before it, at its level', () => {
+  const decide = (l) => files(l, fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  assert.equal(decide('N=/tmp/h/tool; launchctl list; "$N" -e 1'), 'allow'); // (the allowed twin)
+  for (const l of ['RUN=/opt/helper launchctl list; "$RUN" --version', 'launchctl list; "$N" -e 1; N=/tmp/h/tool', 'launchctl list; if true; then N=/tmp/h/tool; fi; "$N" -e 1',
+    'launchctl list; (N=/tmp/h/tool); "$N" -e 1', 'N=/tmp/h/tool; launchctl list; echo ${N::=node}; "$N" -e 1']) assert.equal(decide(l), 'deny', l);
+});
+// R1-B2: the name the variable holds is judged as the command word written out. Failure caught: `AWK=/usr/bin/awk; launchctl list; "$AWK" 'BEGIN { print 1 > "report.txt" }'` (an inline program, which the literal awk is
+// refused for) was allowed because awk is no STEERABLE name, and so was a versioned runner (node22 -e).
+test('#965: a whole-variable program that names a code runner given an inline program stays refused', () => {
+  const decide = (l) => files(l, fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  for (const l of ['AWK=/usr/bin/awk; launchctl list; "$AWK" \'BEGIN { print 1 > "report.txt" }\'', 'N=/usr/bin/node22; launchctl list; "$N" -e 1']) assert.equal(decide(l), 'deny', l);
+  assert.equal(decide('AWK=/usr/bin/awk; launchctl list; "$AWK" -f prog.awk in.txt'), 'allow'); // twin: awk on a program file is no inline code
+});
+// R1-F1: the command word is found after the keywords a segment starts with, and the variable program is plain only where it is the parsed command word. Failure caught: the install script's call inside an if / loop
+// (`then "$BIN/tool" version`) stayed refused (the word taken was `then`); and a wrapper the parser unwraps (`"$D/setsid" $PROG x.js`) must not be certified by its first word.
+test('#965: "$DIR/tool" after then / do / if / ! is plain too; a wrapper in front of a run-time program is not', () => {
+  const decide = (l) => files(l, fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  for (const l of ['BIN=/tmp/bin; launchctl list; if [ -x "$BIN/tool" ]; then "$BIN/tool" version; fi', 'BIN=/tmp/bin; launchctl list; if "$BIN/tool" version; then :; fi',
+    'BIN=/tmp/bin; launchctl list; for i in 1 2; do "$BIN/tool" version; done', 'BIN=/tmp/bin; launchctl list; ! "$BIN/tool" version']) assert.equal(decide(l), 'allow', l);
+  assert.equal(decide('BIN=/tmp/bin; launchctl list; "$BIN/setsid" $PROG x.js'), 'deny');
+  assert.equal(decide('BIN=/tmp/bin; launchctl list; if true; then "$BIN/setsid" $PROG x.js; fi'), 'deny');
+});
+// R2-B1 / R2-F1 / R2-F2: the program a variable stands for is plain only by the CLASS of its name: not a wrapper, a shell, an interpreter or a steerable runner (the parser unwraps / reads those only by
+// the literal name), and not a name the shell binds by itself. Failure caught: `WRAP=/usr/bin/setsid; launchctl list; "$WRAP" node x.js`, `SH=/bin/bash; ...; "$SH" -c 'node x.js'` and
+// `_=/tmp/h/tool; ...; : node; "$_" -e 1` were certified as plain programs, so the unmodelled command before them was no longer taken to rewrite the startup file the program then runs.
+test('#965: a variable program that is a wrapper, a shell or an interpreter, or a name the shell binds by itself, is not plain', () => {
+  const decide = (l) => files(l, fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  for (const l of ['WRAP=/usr/bin/setsid; launchctl list; "$WRAP" node x.js', 'SH=/bin/bash; launchctl list; "$SH" -c \'node x.js\'', 'SH=/bin/bash; launchctl list; "$SH" setup.sh',
+    '_=/tmp/h/tool; launchctl list; : node; "$_" -e 1', 'REPLY=/tmp/h/tool; launchctl list; read <<< node; "$REPLY" -e 1']) assert.equal(decide(l), 'deny', l);
+  assert.equal(decide('N=/tmp/h/tool; launchctl list; "$N" version'), 'allow'); // twin: a plain program name
+});
+// R3-F1: a name the parser dispatches on (find -exec, tmux runners, a SQL client ...) is read only under its literal name too. Failure caught: `F=/usr/bin/find; launchctl list; "$F" . -exec node {} \;` and the
+// tmux / psql forms were certified as plain programs (no inner `node` / script is a command of the frame), so the line was allowed where the merge base refused the `$` command word.
+test('#965: a variable program that is find, tmux or a SQL client is not plain', () => {
+  const decide = (l) => files(l, fakeFs(PROJ, SPEC), { env: { HOME: '/home/u' } }).decision;
+  for (const l of ['F=/usr/bin/find; launchctl list; "$F" . -name \'*.js\' -exec node {} \\;', 'T=/opt/homebrew/bin/tmux; launchctl list; "$T" new-session -d \'node x.js\'',
+    'PSQL=/opt/homebrew/opt/libpq/bin/psql; launchctl list; "$PSQL" -c \'select 1\'']) assert.equal(decide(l), 'deny', l);
+  assert.equal(decide('N=/tmp/h/tool; launchctl list; "$N" version'), 'allow'); // twin
+});

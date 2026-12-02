@@ -11,7 +11,8 @@ import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { readSummaryComment, writeSummaryComment } from './summary-comment.mjs';
 
-export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName']);
+// (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
+export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
 
 // The record to build on: the one in the summary comment when it is readable and belongs to this PR, else a fresh one
 // (with a warning when a record existed but was not usable). `existing` is a readSummaryComment result.
@@ -19,12 +20,12 @@ export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefN
 // A record bound to another branch / PR is replaced, but keeps its `resumed` mark.
 // An INVALID record may have been a resumed one, so its replacement is stamped `resumed` {at, host, head} (head: the PR head the caller
 // knows, else ''): `P merge` keeps asking for the owner's word. An UNSUPPORTED record (a newer CLI wrote it) is not replaced: this throws.
-export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'build', host = hostname(), now = Date.now(), head = '' }) {
+export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'build', host = hostname(), now = Date.now(), head = '', repoName }) {
   const warnings = [];
   let resumed;
   if (existing.status === 'unsupported') throw new Error(UNSUPPORTED);
   if (existing.status === 'ok') {
-    const adopted = adoptRecord(existing.record, { repo, pr, branch });
+    const adopted = adoptRecord(existing.record, { repo, pr, branch, repoName });
     if (adopted.record) return adopted;
     warnings.push(...adopted.warnings);
     // (it is still THIS PR's summary comment, the one the merge gate reads: a branch rename must not clear a resumed mark)
@@ -55,12 +56,14 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //  - `firstRead`: the caller's OWN earlier read of the comment, for a caller that builds its record without baseRecordFor (`P summary`, `P comment --kind summary`):
 //    when it was invalid the record is stamped here exactly as baseRecordFor would have, so a stale writer that PATCHed an ordinary record in between does not
 //    leave the run unmarked and without an event.
-// The fresh read also supplies the kept sections (`sections` may be a function of it: see writeSummaryComment). `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
+// The fresh read also supplies the kept sections (`sections` may be a function of it: see writeSummaryComment). `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
+// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
+// `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
 // the run recorder never does, so merge, update-branch and cost never sleep).
-export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false }) {
-  const fresh = readSummaryComment(gh, pr);
+export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
+  const fresh = readSummaryComment(gh, pr, { prNode });
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
-  let out = record;
+  let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
   if (!out.resumed) {
     if (fresh.status === 'ok' && fresh.record.resumed) out = { ...out, resumed: fresh.record.resumed };
@@ -70,7 +73,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     }
   }
   if (out.resumed && !skipResumedEvent && !(fresh.status === 'ok' && fresh.record.resumed)) postResumedEvent(gh, pr, out.resumed);
-  return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings };
+  return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
 }
 
 // The append-only evidence that this run was resumed: one new comment, never edited. Throws when it cannot be posted. The event id is built from
@@ -99,23 +102,30 @@ export function resumedRunState(gh, pr) {
 }
 
 // One recorder per command run. update(patch) never throws: it returns the new record, or null with a warning.
+// The record is built and the patch applied on the writer's fresh re-read (writeRunRecord), not on an earlier read: a booking that landed in between stays in the
+// total, and `previous` (the record the patch was applied to) is exactly the base the new total grew from.
 export function createRunRecorder({ gh, pr, host = hostname(), now = () => Date.now() }) {
   const warnings = [];
   const warn = (w) => { if (!warnings.includes(w)) warnings.push(w); };
   let view = null;
+  let previous = null;
   return {
     warnings,
     host,
+    // The record the last update() applied its patch to (before the patch); null until one ran. `P cost` diffs it against the new record to say what ITS call added.
+    get previous() { return previous; },
     // `initialStep`: the step a brand-new record starts at (an existing record keeps its own unless the patch sets it).
     update(patch, { initialStep = 'build' } = {}) {
       try {
-        const existing = readSummaryComment(gh, pr);
         view ??= gh.prView(pr, [...VIEW_FIELDS]);
         const repo = gh.repo().slug;
-        const base = baseRecordFor(existing, { repo, pr, branch: view.headRefName, baseRef: view.baseRefName, step: initialStep, host, now: now(), head: view.headRefOid });
-        base.warnings.forEach(warn);
-        const record = applyCheckpoint(base.record, patch, { host, now: now() });
-        const posted = writeRunRecord(gh, pr, { record, host, now: now() });
+        const build = (fresh) => {
+          const base = baseRecordFor(fresh, { repo, pr, branch: view.headRefName, baseRef: view.baseRefName, step: initialStep, host, now: now(), head: view.headRefOid, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+          base.warnings.forEach(warn);
+          previous = base.record;
+          return applyCheckpoint(base.record, patch, { host, now: now() });
+        };
+        const posted = writeRunRecord(gh, pr, { record: build, host, now: now(), prNode: view.id });
         posted.warnings.forEach(warn);
         return posted.record;
       } catch (err) {

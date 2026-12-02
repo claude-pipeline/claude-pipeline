@@ -37,6 +37,25 @@ export const DATA_MAX_LINES = 60;
 export const DATA_MAX_CHARS = 4000;
 export const SUMMARY_MAX = 300;
 const GIT_TIMEOUT_MS = 5000;
+// The git reads of the block (checkedTopLevel, repoOf, blobAt) are the one choke point of every route to verifyBlock (the typed go, a click's block, click settling). A caller that has a time
+// budget sets it for the whole decision: each read then gets min(5 s, what is left) and is not started under 1 ms (it throws, which every reader here turns into "unverified": a deny).
+// Without a deadline the per-call 5 s is today's behaviour.
+let gitLeftMs = null;
+export function withGitDeadline(leftMs, fn) {
+  const prev = gitLeftMs;
+  gitLeftMs = typeof leftMs === 'function' ? leftMs : null;
+  try {
+    return fn();
+  } finally {
+    gitLeftMs = prev;
+  }
+}
+function gitTimeout() {
+  if (gitLeftMs === null) return GIT_TIMEOUT_MS;
+  const left = Math.floor(Math.min(GIT_TIMEOUT_MS, gitLeftMs()));
+  if (!(left > 0)) throw new Error('no time is left for a git read');
+  return left;
+}
 const READ_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MIGRATION_FILE = /^supabase\/migrations\/[^/\u0000\n]+\.sql$/;
 const MARK = '🗄️';
@@ -49,14 +68,21 @@ const right = (l) => l.replace(/\s+$/, '');
 // control characters (other than tab and newline) and bidirectional-text controls: they can hide or reorder what the owner is shown
 const HIDING_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 
-// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, has a line starting
-// with three backticks, indented or not (it would close the block's fence early), is empty or is longer than MIGRATION_MAX_LINES lines (the owner sees every line).
-export function migrationSqlProblem(sql) {
+// The character rules of a migration file's text, shared with the auto-apply check (live-db-auto.mjs): empty, not valid UTF-8, a carriage return or NUL, a hiding character. -> a reason | null
+export function sqlCharProblem(sql) {
   if (typeof sql !== 'string' || sql.trim() === '') return 'the file is empty';
   if (sql.includes('�')) return 'the file is not valid UTF-8';
   if (/[\r\u0000]/.test(sql)) return 'the file holds a carriage return or NUL (CRLF line ends): the owner applies it';
-  if (sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
   if (HIDING_CHARS.test(sql)) return 'the file holds a control or bidirectional-text character (it could hide lines on screen): the owner applies it';
+  return null;
+}
+
+// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, has a line starting
+// with three backticks, indented or not (it would close the block's fence early), is empty or is longer than MIGRATION_MAX_LINES lines (the owner sees every line).
+export function migrationSqlProblem(sql) {
+  const chars = sqlCharProblem(sql);
+  if (chars !== null) return chars;
+  if (sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
   if (displayLines(sql).length > MIGRATION_MAX_LINES) return `the file is over ${MIGRATION_MAX_LINES} lines: too long to show in full; the owner applies it`;
   return null;
 }
@@ -83,6 +109,27 @@ function displayLines(sql) {
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+
+// ---- #811: which migration names apply_migration may carry ------------------------------------------------------------------------------
+
+// The CLI's own filename rule (`MigrationList.local`: `^([0-9]+)_(.*)\.sql$`; an EMPTY suffix like `0261_.sql` is still version 0261) decides what `supabase db push` reads as a version. `stem`: the name of an
+// apply_migration call (no `.sql`). kind: `timestamp` = exactly 14 digits whose first 8 are a valid date YYYYMMDD (HHMMSS is not checked: EagleWatch uses it as a counter, `20260907240000_…`);
+// `numbered` = any other digit run (DRMed's `0261_x.sql`); `none` = no digit run then `_`. `version` keeps leading zeros as text. -> { kind, version, name }
+const DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const validDate = (d) => {
+  const y = Number(d.slice(0, 4));
+  const m = Number(d.slice(4, 6));
+  const day = Number(d.slice(6, 8));
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  return y >= 1 && m >= 1 && m <= 12 && day >= 1 && day <= (m === 2 && leap ? 29 : DAYS[m - 1]);
+};
+export function migrationVersionOf(basename, { stem = false } = {}) {
+  const m = (stem ? /^([0-9]+)_(.*)$/s : /^([0-9]+)_(.*)\.sql$/s).exec(String(basename ?? ''));
+  if (!m) return { kind: 'none', version: null, name: null };
+  return { kind: m[1].length === 14 && validDate(m[1]) ? 'timestamp' : 'numbered', version: m[1], name: m[2] };
+}
+// the refusal text for a numbered migration (present, verifyBlock, the guard): `what` names the file or the migration
+export const numberedMigrationReason = (what) => `${what} is a numbered migration: \`apply_migration\` would record a timestamp version and break \`supabase db push\`. The owner runs \`supabase db push\` by hand.`;
 
 // ---- the block --------------------------------------------------------------------------------------------------------------------
 
@@ -128,7 +175,7 @@ export function checkedTopLevel(dir, io = {}) {
   try {
     if (typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\u0000')) return null;
     if (!lstatSync(dir).isDirectory()) return null;
-    const top = (io.git ?? git)(['rev-parse', '--show-toplevel'], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS }).trim();
+    const top = (io.git ?? git)(['rev-parse', '--show-toplevel'], { cwd: dir, timeoutMs: gitTimeout() }).trim();
     if (top === dir) return dir;
     if ((io.platform ?? process.platform) !== 'win32') return null;
     const canon = (p) => (io.realpath ?? realpathSync.native)(path.resolve(p)).replaceAll('\\', '/').toLowerCase();
@@ -141,7 +188,7 @@ export function checkedTopLevel(dir, io = {}) {
 // owner/name of the checkout's origin remote, or null (the block then says `-`)
 export function repoOf(dir, io = {}) {
   try {
-    const url = (io.git ?? git)(['remote', 'get-url', 'origin'], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS }).trim();
+    const url = (io.git ?? git)(['remote', 'get-url', 'origin'], { cwd: dir, timeoutMs: gitTimeout() }).trim();
     return parseRemote(url)?.slug ?? null;
   } catch {
     return null;
@@ -152,8 +199,8 @@ export function repoOf(dir, io = {}) {
 export function blobAt(dir, head, file, io = {}) {
   try {
     const g = io.git ?? git;
-    g(['cat-file', '-e', `${head}:${file}`], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS });
-    return g(['cat-file', 'blob', `${head}:${file}`], { cwd: dir, timeoutMs: GIT_TIMEOUT_MS });
+    g(['cat-file', '-e', `${head}:${file}`], { cwd: dir, timeoutMs: gitTimeout() });
+    return g(['cat-file', 'blob', `${head}:${file}`], { cwd: dir, timeoutMs: gitTimeout() });
   } catch {
     return null;
   }
@@ -161,13 +208,17 @@ export function blobAt(dir, head, file, io = {}) {
 
 // ---- the shared rebuild ---------------------------------------------------------------------------------------------------------------
 
+const NO_BLOCK_REASON = 'the reply does not end with a live-database block';
+// What the typed go's reader says when it found no block (#916): the reply it reads is Claude's reply to the owner's OWN message; a block shown in a turn a background notice started is skipped.
+const NO_BLOCK_GO_REASON = `${NO_BLOCK_REASON}: only a block in Claude's reply to the owner's own message is read, and a block shown in a turn started by a background notice, a task notification or a subagent hand-back does not count, so present it again at the end of this reply (the reply to the owner's go)`;
+
 // Reads the block at the END of a reply and rebuilds it. { ok:true, fields } | { ok:false, reason }. `fields`: op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql.
 // `home` is where the registry lives. `io.git` is a test seam.
 export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const fail = (reason) => ({ ok: false, reason });
   const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  if (lines.length < 9) return fail('the reply does not end with a live-database block');
+  if (lines.length < 9) return fail(NO_BLOCK_REASON);
   const n = lines.length;
   const bind = BINDING.exec(right(lines[n - 2]));
   if (!bind) return fail('the line before the closing line is not a Live-DB binding line');
@@ -201,6 +252,7 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   if ((repoRaw === '-' ? null : repoRaw) !== repo) return fail('the repo in the binding line is not the checkout\'s origin');
   if (op === 'migration') {
     if (dir === null || headRaw === '-' || !MIGRATION_FILE.test(fileRaw)) return fail('a migration block needs a dir, a full head commit and a supabase/migrations/*.sql file');
+    if (migrationVersionOf(path.posix.basename(fileRaw)).kind === 'numbered') return fail(numberedMigrationReason(fileRaw));
     head = headRaw;
     file = fileRaw;
     name = path.posix.basename(file, '.sql');
@@ -224,7 +276,8 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   for (let i = 0; i < built.length; i++) {
     if (right(got[i]) !== right(built[i])) return fail(`block line ${i + 1} is not what the pipeline builds ("${right(got[i]).slice(0, 80)}")`);
   }
-  return { ok: true, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
+  // `leading`: the lines before the block (a reply may open with prose); `blockLines`: the block's own line count. A caller that needs the text to BE the block (a dialog's question body) requires leading 0.
+  return { ok: true, leading: open - 3, blockLines: got.length, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
 }
 
 // ---- the recorder -------------------------------------------------------------------------------------------------------------------
@@ -242,9 +295,9 @@ export function liveDbGoOutcome(input, { home = accountHome(), now = Date.now, i
     if (queuedAnswer(input)) return { reason: 'the owner typed it while the agent was still working' };
     const prompt = String(input.prompt);
     if (prompt.length > GO_PROMPT_MAX) return { reason: 'the prompt is too long for a go' };
-    const reply = lastReply(transcript, { prompt, skipSynthetic: true }).text;
+    const reply = lastReply(transcript, { prompt, skipSynthetic: true, liveDb: true }).text;
     const v = verifyBlock(reply, { home, io });
-    if (!v.ok) return { reason: v.reason };
+    if (!v.ok) return { reason: v.reason === NO_BLOCK_REASON ? NO_BLOCK_GO_REASON : v.reason };
     const f = v.fields;
     if (go.op !== f.op) return { reason: `the owner typed a ${go.op} go but the block asks for a ${f.op}` };
     const want = f.op === 'migration' ? f.name : f.sqlSha256.slice(0, 12);

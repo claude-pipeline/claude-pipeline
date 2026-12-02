@@ -17,9 +17,10 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { readyLine } from '../pipeline/hooks/lib/owner-go.mjs';
 import { renderEvent } from '../pipeline/lib/run-events.mjs';
 import { withHoldLifted } from '../pipeline/lib/hold.mjs';
+import { PER_PAGE } from '../pipeline/lib/ci-proof.mjs';
 import {
   beginAttempt, clearSessionHold, confirmAttempt, endRecord, holdOnSignal, liveRecords, noteRemoval, openRecord, readQueueRecord, recordOwnsHold, recordedHold, recoverQueuedLift,
-  settleGuardStatuses, settleRecord, setHold,
+  guardLinks, guardQueuedCapMs, settleGuardStatuses, settleRecord, setHold,
 } from '../pipeline/lib/merge-queue.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -896,6 +897,67 @@ test('settleGuardStatuses: waits out pending, then green with provenance => []; 
   assert.match(broken.out[0], /could not read the checks \(HTTP 502\) after 15 s/);
 });
 
+// #847: the guards' re-run after the lift may not have posted `pending` yet when the first read happens: the OLD green rows then looked settled.
+test('settleGuardStatuses with a before-snapshot: old green rows are not trusted until a guard shows pending or a new link; no sign of a re-run => today\'s verdict; a new-link red => a reason', async () => {
+  const OLD = { 'Test integrity': 'https://x/runs/1', 'Hard-stop scan': 'https://x/runs/1' };
+  const row = (name, bucket, run) => ({ name, bucket, link: `https://x/runs/${run}` });
+  const both = (bucket, run) => [row('Test integrity', bucket, run), row('Hard-stop scan', bucket, run), row('Cross-model review', 'pass', 1)];
+  const run = async (seq, over = {}) => {
+    const c = clock();
+    let i = 0;
+    const gh = { checks: () => { const x = seq[Math.min(i, seq.length - 1)]; i += 1; return x; } };
+    const out = await settleGuardStatuses({ gh, pr: 7, head: HEAD, waitMs: 60_000, pollMs: 10_000, graceMs: 30_000, before: OLD, now: c.now, sleep: c.sleep, provenance: () => [], ...over });
+    return { out, polls: () => i, waited: () => c.t - Date.parse('2026-11-09T09:00:00Z') };
+  };
+  const rerun = await run([both('pass', 1), both('pass', 1), both('pending', 2), both('pass', 2)]);
+  assert.deepEqual(rerun.out, []);
+  assert.equal(rerun.polls(), 4, 'two reads of the old rows, then the pending re-run, then green: it did not return on the old green rows');
+  const fast = await run([both('pass', 2)]);
+  assert.deepEqual(fast.out, [], 'a re-run that already finished (new link, green) is judged at once');
+  assert.equal(fast.polls(), 2, 'one read for the grace, one for the verdict');
+  const none = await run([both('pass', 1)]);
+  assert.deepEqual(none.out, [], 'no re-run seen: judged as today (green + provenance)');
+  assert.equal(none.waited(), 30_000, 'the grace is the most it waits');
+  const capped = await run([both('pass', 1)], { waitMs: 20_000 });
+  assert.deepEqual(capped.out, []);
+  assert.equal(capped.waited(), 20_000, 'the grace is part of the merge wait, not on top of it');
+  const forged = await run([both('pass', 1)], { provenance: ({ names }) => [`${names[0]} (posted by someone)`] });
+  assert.match(forged.out[0], /not posted by the pipeline-guards workflow/, 'the old rows are still held to provenance when no re-run shows');
+  const red = await run([both('pass', 1), both('pending', 2), [row('Test integrity', 'pass', 2), row('Hard-stop scan', 'fail', 2)]]);
+  assert.match(red.out[0], /not passing after the hold lift re-ran them: Hard-stop scan=fail/);
+  const review = await run([[...both('pass', 1).slice(0, 2), row('Cross-model review', 'pass', 9)]]);
+  assert.equal(review.waited(), 30_000, 'a new link on the review check is no sign of a guard re-run');
+  // #847 R1-B2: with the review status on, a re-run is settled only once its row carries a new link too (it is posted last and never pending).
+  const REVIEW_OLD = { ...OLD, 'Cross-model review': 'https://x/runs/1' };
+  const withReview = (reviewRun, bucket = 'pass') => [row('Test integrity', 'pass', 2), row('Hard-stop scan', 'pass', 2), row('Cross-model review', bucket, reviewRun)];
+  const reviewLate = await run([withReview(1), withReview(1), withReview(2)], { before: REVIEW_OLD, reviewCheck: true });
+  assert.deepEqual(reviewLate.out, []);
+  assert.equal(reviewLate.polls(), 3, 'one read for the grace, one still showing the old review row (not settled), then the new one: it did not return on two new rows beside the old review row');
+  // R2-B1: the grace ended on the old rows (graceMs 0), the settle loop itself then sees the re-run pending: the review row of the old run must still be waited out.
+  const lateSight = await run([both('pass', 1), both('pending', 2), withReview(1), withReview(2)], { before: REVIEW_OLD, reviewCheck: true, graceMs: 0 });
+  assert.deepEqual(lateSight.out, []);
+  assert.equal(lateSight.polls(), 4, 'old rows, pending re-run, guards of run 2 beside the old review row (not settled), then the review of run 2');
+  // R2-B2: a new link is not enough: the statuses must be one run's (guards of run 3 beside a review row of run 2 may still get a failing review from run 3).
+  const mixedRun = (guardRun, reviewRun) => [row('Test integrity', 'pass', guardRun), row('Hard-stop scan', 'pass', guardRun), row('Cross-model review', 'pass', reviewRun)];
+  const oneRun = await run([mixedRun(3, 2), mixedRun(3, 2), mixedRun(3, 3)], { before: REVIEW_OLD, reviewCheck: true });
+  assert.deepEqual(oneRun.out, []);
+  assert.equal(oneRun.polls(), 3, 'one read for the grace, one with run 3 guards beside the run 2 review row (not settled), then all of run 3');
+  const twoRuns = await run([[row('Test integrity', 'pass', 3), row('Hard-stop scan', 'pass', 2), row('Cross-model review', 'pass', 3)]], { before: REVIEW_OLD, reviewCheck: true, waitMs: 20_000 });
+  assert.match(twoRuns.out[0], /the re-run's statuses are not all from one run yet.*after 20 s/);
+  const reviewRed = await run([withReview(2, 'fail')], { before: REVIEW_OLD, reviewCheck: true });
+  assert.match(reviewRed.out[0], /not passing after the hold lift re-ran them: Cross-model review=fail/);
+  const reviewOff = await run([withReview(1)], { before: OLD });
+  assert.deepEqual(reviewOff.out, [], 'ci.review_check off: a review row left from an earlier run is not waited for');
+  const stuck = await run([withReview(1)], { before: REVIEW_OLD, reviewCheck: true, waitMs: 20_000 });
+  assert.match(stuck.out[0], /the re-run has not posted yet: Cross-model review after 20 s/);
+  const noSnap = await run([both('pass', 1)], { before: null });
+  assert.equal(noSnap.polls(), 1, 'an unreadable snapshot: today\'s single read');
+  assert.deepEqual(guardLinks(both('pass', 1)), OLD);
+  assert.deepEqual(guardLinks(both('pass', 1), { review: true }), { ...OLD, 'Cross-model review': 'https://x/runs/1' });
+  assert.equal(guardLinks(null), null);
+  assert.equal(guardLinks('nope'), null);
+});
+
 test('R1-B3 a resumed --owner-go watch: the first failed_checks removal is re-queued once under the RECORDED hold binding (no placeholder refusal, no ReferenceError)', (t) => {
   const first = [added(), removedEv('failed_checks')];
   const s = world({ after: [[Q()]] });
@@ -1041,4 +1103,123 @@ test('custom merge command + a held PR whose branch lacks the marker commit: ref
   assert.deepEqual(s.st().labels, ['needs-human'], 'the label was never lifted');
   assert.equal(s.mergeCalls().length, 0, 'the merge command never ran');
   assert.equal(s.rec(), null, 'no record was begun');
+});
+
+// ---- #866: a guards run still QUEUED (no runner yet) posts nothing, so the old green rows looked settled ------------------------------------
+// The fake `gh` serves the statuses (`checks`, a function of the poll and of how many runs lists were read) and the Actions runs list (`runs`, a function of the lookup number).
+const GUARDS_WF = '.github/workflows/pipeline-guards.yml';
+const runLink = (n) => `https://github.com/acme/widgets/actions/runs/${n}`;
+const gRow = (name, bucket, n) => ({ name, bucket, link: runLink(n) });
+const gRows = (bucket, n) => [gRow('Test integrity', bucket, n), gRow('Hard-stop scan', bucket, n), gRow('Cross-model review', 'pass', 1)];
+const redRows = (n) => [gRow('Test integrity', 'pass', n), gRow('Hard-stop scan', 'fail', n), gRow('Cross-model review', 'pass', 1)];
+const wfRun = (id, status) => ({ id, path: GUARDS_WF, status });
+const BEFORE_A = { 'Test integrity': runLink(1), 'Hard-stop scan': runLink(1) };
+async function guardWorld({ checks, runs, over = {} }) {
+  const c = clock();
+  const w = { polls: 0, lookups: 0, last: null, lastRun: null, paths: [] };
+  const gh = {
+    checks: () => { w.polls += 1; w.last = checks(w); return w.last; },
+    api: (method, path) => {
+      assert.equal(method, 'GET');
+      assert.match(path, /^repos\/acme\/widgets\/actions\/workflows\/pipeline-guards\.yml\/runs\?head_sha=a{40}&event=pull_request_target&per_page=\d+&page=\d+$/);
+      const page = Number(/page=(\d+)$/.exec(path)[1]);
+      if (page === 1) { w.lookups += 1; w.lastRun = runs(w.lookups); }
+      if (w.lastRun instanceof Error) throw w.lastRun;
+      if (!Array.isArray(w.lastRun)) return w.lastRun;
+      return { total_count: w.lastRun.length, workflow_runs: w.lastRun.slice((page - 1) * 100, page * 100) };
+    },
+  };
+  const out = await settleGuardStatuses({ gh, slug: 'acme/widgets', pr: 7, head: HEAD, waitMs: 60_000, pollMs: 10_000, graceMs: 30_000, before: BEFORE_A, now: c.now, sleep: c.sleep, provenance: () => [], ...over });
+  return { out, w, waited: c.t - Date.parse('2026-11-09T09:00:00Z') };
+}
+const linkOf = (w) => w.last.find((r) => r.name === 'Test integrity').link;
+
+test('#866 settleGuardStatuses: a guards run still queued after the grace is waited for; the verdict is never taken on the old run\'s rows', async () => {
+  // A (run 1) is green all through the grace and the first verdict read; B is queued, then completes and posts. Today's code returns [] on A.
+  const r = await guardWorld({ checks: (w) => gRows('pass', w.lookups >= 3 ? 2 : 1), runs: (n) => (n < 3 ? [wfRun(2, 'queued')] : []) });
+  assert.deepEqual(r.out, []);
+  assert.equal(linkOf(r.w), runLink(2), 'the verdict came from a sample showing B\'s rows, not A\'s');
+});
+
+test('#866 settleGuardStatuses: another run\'s rows (green or red) do not end the wait while the queued run has not finished', async () => {
+  // C posts (link 3) while B (link 2) is still queued; only B's rows settle it.
+  const green = await guardWorld({ checks: (w) => gRows('pass', w.lookups >= 3 ? 2 : 3), runs: (n) => (n < 3 ? [wfRun(2, 'queued')] : []) });
+  assert.deepEqual(green.out, []);
+  assert.equal(linkOf(green.w), runLink(2), 'C\'s green rows did not release the wait: judged on B');
+  // C's rows are RED while B is queued: no refusal on C; B turns out green.
+  const red = await guardWorld({ checks: (w) => (w.lookups >= 3 ? gRows('pass', 2) : redRows(3)), runs: (n) => (n < 3 ? [wfRun(2, 'queued')] : []) });
+  assert.deepEqual(red.out, [], 'a red row of another run is no verdict while B is in flight');
+  assert.equal(linkOf(red.w), runLink(2));
+});
+
+test('#866 settleGuardStatuses: a run that finishes between the sample and the runs read is judged from a fresh sample (red B is refused, not A\'s green)', async () => {
+  const r = await guardWorld({ checks: (w) => (w.lookups >= 2 ? redRows(2) : gRows('pass', 1)), runs: (n) => (n < 2 ? [wfRun(2, 'in_progress')] : []) });
+  assert.match(r.out[0], /not passing after the hold lift re-ran them: Hard-stop scan=fail/);
+  // No earlier report at all: B ran and posted red between the sample (A green) and the first lookup.
+  const first = await guardWorld({ checks: (w) => (w.lookups >= 1 ? redRows(2) : gRows('pass', 1)), runs: () => [] });
+  assert.match(first.out[0], /Hard-stop scan=fail/);
+  assert.equal(first.w.lookups, 2, 'a lookup, one fresh sample, a second lookup: no unbounded no-sleep loop');
+  assert.equal(first.waited, 30_000, 'only the grace was slept');
+});
+
+test('#866 settleGuardStatuses: a run that re-posts nothing does not hold the verdict to the deadline', async () => {
+  const r = await guardWorld({ checks: () => gRows('pass', 1), runs: (n) => (n < 2 ? [wfRun(2, 'queued')] : []) });
+  assert.deepEqual(r.out, []);
+  assert.ok(r.waited < 60_000, `ended before the deadline (waited ${r.waited} ms)`);
+});
+
+test('#866 settleGuardStatuses: an unreadable or malformed runs list judges the statuses as before (no refusal, no hang)', async () => {
+  const first = await guardWorld({ checks: () => gRows('pass', 1), runs: () => new Error('HTTP 502') });
+  assert.deepEqual(first.out, []);
+  assert.equal(first.waited, 30_000, 'no wait beyond the grace');
+  const later = await guardWorld({ checks: () => gRows('pass', 1), runs: (n) => (n < 2 ? [wfRun(2, 'in_progress')] : new Error('HTTP 502')) });
+  assert.deepEqual(later.out, [], 'a failure after an in-flight report: the current rows, not a timeout');
+  const noStatus = await guardWorld({ checks: () => gRows('pass', 1), runs: () => [{ id: 2, path: GUARDS_WF }] });
+  assert.deepEqual(noStatus.out, []);
+  assert.equal(noStatus.waited, 30_000, 'a row without a status is no in-flight run');
+  const noApi = await settleGuardStatuses({ gh: { checks: () => gRows('pass', 1) }, slug: 'acme/widgets', pr: 7, head: HEAD, waitMs: 60_000, pollMs: 10_000, graceMs: 0, before: BEFORE_A, provenance: () => [] });
+  assert.deepEqual(noApi, [], 'a gh without api is a failed lookup, not a crash');
+});
+
+test('#866 settleGuardStatuses: the runs list is read on every page (a guards run on page 2 is still waited for)', async () => {
+  const done = Array.from({ length: PER_PAGE }, (_, i) => wfRun(1000 + i, 'completed'));
+  const r = await guardWorld({ checks: (w) => gRows('pass', w.lookups >= 3 ? 2 : 1), runs: (n) => (n < 3 ? [...done, wfRun(2, 'in_progress')] : done) });
+  assert.deepEqual(r.out, []);
+  assert.equal(linkOf(r.w), runLink(2), 'absence was not decided from the first page');
+});
+
+test('#866 settleGuardStatuses: a run still in flight at the deadline is a timeout refusal naming it', async () => {
+  const r = await guardWorld({ checks: () => gRows('pass', 1), runs: () => [wfRun(2, 'in_progress')] });
+  assert.match(r.out[0], /the guards' re-run has not finished: run 2 is in_progress after 60 s/);
+});
+
+test('#866 settleGuardStatuses: a run only ever seen queued extends the wait by the queued cap; one seen started is waited for to the deadline', async () => {
+  const r = await guardWorld({ checks: () => gRows('pass', 1), runs: () => [wfRun(2, 'queued')], over: { queuedCapMs: 20_000 } });
+  assert.deepEqual(r.out, [], 'a runner backlog: the old rows are judged once the cap has passed');
+  assert.ok(r.waited < 60_000, `before the deadline (waited ${r.waited} ms)`);
+  const started = await guardWorld({ checks: () => gRows('pass', 1), runs: (n) => [wfRun(2, n === 2 ? 'in_progress' : 'queued')], over: { queuedCapMs: 20_000 } });
+  assert.match(started.out[0], /the guards' re-run has not finished: run 2 is queued after 60 s/, 'a run seen in progress is no longer capped');
+  assert.equal(guardQueuedCapMs({}), 300_000);
+  assert.equal(guardQueuedCapMs({ PIPELINE_GUARD_QUEUED_CAP_MS: '5000' }), 5000);
+  assert.equal(guardQueuedCapMs({ PIPELINE_GUARD_QUEUED_CAP_MS: '9999999' }), 300_000, 'the env seam may only shorten it');
+});
+
+test('#866 settleGuardStatuses: the run whose rows already settled is not waited for while its later steps still run', async () => {
+  const r = await guardWorld({ checks: () => gRows('pass', 2), runs: () => [wfRun(2, 'in_progress')] });
+  assert.deepEqual(r.out, []);
+  assert.equal(r.waited, 0, 'no wait at all: B\'s one link is on every settled row');
+});
+
+test('#866 R1-B1 settleGuardStatuses: a queued-only run still inside its allowance at a short deadline is not waited past it; the old rows are judged from a fresh sample', async () => {
+  // waitMs (40 s) is below grace (30 s) + the 5-min queued cap: B stays queued, A stays green. Without the fix this is the timeout refusal and the hold goes back.
+  const r = await guardWorld({ checks: () => gRows('pass', 1), runs: () => [wfRun(2, 'queued')], over: { waitMs: 40_000 } });
+  assert.deepEqual(r.out, [], 'judged on A\'s rows, not the "has not finished" refusal');
+});
+
+test('#866 R1-B3 settleGuardStatuses: a clear lookup does not survive a pending poll: the verdict comes from a sample read after a NEW clear lookup', async () => {
+  // polls: 1 grace (A green), 2 sample (A green; lookup 1 clear), 3 pending (sleeps), 4 red rows of another run (lookup 2 clear), 5 green. Without the fix poll 4 is judged on lookup 1's clear.
+  const rowsAt = [null, gRows('pass', 1), gRows('pass', 1), gRows('pending', 3), redRows(3), gRows('pass', 3)];
+  const r = await guardWorld({ checks: (w) => rowsAt[w.polls], runs: () => [], over: { graceMs: 0 } });
+  assert.deepEqual(r.out, [], 'the red rows read before the new clear lookup were not judged');
+  assert.equal(r.w.polls, 5);
 });

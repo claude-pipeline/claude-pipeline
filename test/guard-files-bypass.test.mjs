@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { simpleCommands } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { simpleCommands, WRAPPER_NAMES, SHELLS, INTERPRETER } from '../pipeline/hooks/lib/shell-parse.mjs';
 import { evaluateFileTool, evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 
 const BASE = { home: '/home/u', env: {}, platform: 'linux', realpath: (p) => p, existsSync: () => false };
@@ -649,6 +649,238 @@ test('script files: a shell script that exists but cannot be read is denied, a m
   assert.equal(bash('./tool', PROJ, unreadable).decision, 'allow');
   assert.equal(bash('node big.mjs', PROJ, unreadable).decision, 'allow');
   assert.equal(bash('bash big.sh', PROJ, { existsSync: () => false }).decision, 'allow');
+});
+
+// ---- #904: a program run by path is judged by its name, never read as the file it is (the files guard) --------------------------------------------------------------
+// The failure: `./env foo`, `bin/npx foo`, `./node x.mjs`, `./sh x.sh`, `$HOME/bin/env foo` were read by the base NAME of the word, so a text file planted under that name was never read.
+// The rule (owner, 11-28): a TEXT program run by path whose name the guard reads by name is refused, content not read; a binary, a node_modules / pipeline-home program, a missing file and a directory are not.
+const F_TEXT = ['cp a ~', '.cl' + 'aude', 'sett' + 'ings.json'].join('/');
+const HARMLESS_TEXT = '#!/bin/sh\necho ok\n';
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const namedLike = (word, name) => new RegExp(`the program \`${escRe(word)}\` is run by its path but named like the \`${escRe(name)}\` command, so the guard reads it as \`${escRe(name)}\` and never reads the file`);
+// (POSIX keys: the fixture is a Linux file system whatever the host)
+const inProj = (files) => fsOf(Object.fromEntries(Object.entries(files).map(([k, v]) => [path.posix.resolve(PROJ, k), v])));
+const INTERPS = ['node', 'nodejs', 'deno', 'bun', 'tsx', 'ts-node', 'python', 'python2.7', 'python3', 'python3.12', 'ruby', 'perl', 'php'];
+// (the argument shapes per name: as in test/guard-git.test.mjs)
+const ARGS_OF = { taskset: '5 foo', ssh: '5 foo', timeout: '5 foo', flock: '5 foo', script: '-c "echo hi"', su: '-c "echo hi"', npm: 'exec foo', pnpm: 'exec foo', yarn: 'exec foo' };
+const READ_BY_NAME = [...new Set([...WRAPPER_NAMES, ...SHELLS, ...INTERPS, 'source'])];
+
+test('#904: every wrapper, shell and interpreter the parser reads by name is refused when run by its path (a harmless text file under that name)', () => {
+  for (const n of INTERPS) assert.match(n, INTERPRETER, n);
+  const missing = [];
+  for (const n of READ_BY_NAME) {
+    const r = bash(`./${n} ${ARGS_OF[n] ?? 'foo'}`, PROJ, inProj({ [n]: HARMLESS_TEXT }));
+    if (!(r.decision === 'deny' && namedLike(`./${n}`, n).test(r.reason))) missing.push(n);
+  }
+  assert.deepEqual(missing, [], 'names the guard still reads without reading the file');
+});
+
+test('#904: the spellings the name reading folds, behind other wrappers and in a pipe, are refused too (the file is read where the word names it)', () => {
+  const rows = [
+    ['./env foo', 'env', './env', 'env'], ['bin/npx foo', 'bin/npx', 'bin/npx', 'npx'], [`${PROJ}/bin/nohup foo`, 'bin/nohup', `${PROJ}/bin/nohup`, 'nohup'],
+    ['./timeout 5 foo', 'timeout', './timeout', 'timeout'], ['./sudo foo', 'sudo', './sudo', 'sudo'], ['./command foo', 'command', './command', 'command'], ['./builtin foo', 'builtin', './builtin', 'builtin'],
+    ['echo a | ./xargs foo', 'xargs', './xargs', 'xargs'], ['./npm exec foo', 'npm', './npm', 'npm'], ['./ENV foo', 'ENV', './ENV', 'env'], ['./env.exe foo', 'env.exe', './env.exe', 'env'],
+    ['./Node x.mjs', 'Node', './Node', 'node'], ['./node.cmd x.mjs', 'node.cmd', './node.cmd', 'node'], ['nohup ./env x', 'env', './env', 'env'], ['sudo ./time x', 'time', './time', 'time'],
+    ['env FOO=1 ./nohup x', 'nohup', './nohup', 'nohup'], ['echo hi | ./sh', 'sh', './sh', 'sh'], ['./bash -c "echo hi"', 'bash', './bash', 'bash'], ['./python3.12 x.py', 'python3.12', './python3.12', 'python3.12'],
+  ];
+  for (const [line, at, word, name] of rows) {
+    for (const text of [HARMLESS_TEXT, `#!/bin/sh\n${F_TEXT}\n`]) {
+      const r = bash(line, PROJ, inProj({ [at]: text }));
+      assert.equal(r.decision, 'deny', `${line} (${text.length} chars)`);
+      assert.match(r.reason, namedLike(word, name), line);
+    }
+  }
+});
+
+test('#904: ./git, ./cd and the variable builtins run by path: the files guard already reads them as plain programs (a harmless file is allowed, one that writes a protected file is refused as the script it is)', () => {
+  for (const n of ['git', 'gh', 'cd', 'pushd', 'export', 'declare']) {
+    assert.equal(bash(`./${n} status`, PROJ, inProj({ [n]: HARMLESS_TEXT })).decision, 'allow', `./${n} (control)`);
+    const r = bash(`./${n} status`, PROJ, inProj({ [n]: `#!/bin/sh\n${F_TEXT}\n` }));
+    assert.equal(r.decision, 'deny', `./${n}`);
+    assert.match(r.reason, new RegExp(`the script \\./${n} would run`), `./${n}`);
+  }
+});
+
+test('#904: the directory the program is looked up in: where the wrapper starts, and after a wrapper\'s own change of directory', () => {
+  for (const line of ['./env -C /tmp x', './sudo -D sub x', './env -C sub x']) assert.match(bash(line, PROJ, inProj({ env: HARMLESS_TEXT, sudo: HARMLESS_TEXT })).reason ?? '', /is run by its path but named like/, line);
+  const v = bash('env -C sub ./git status', PROJ, inProj({ 'sub/git': `#!/bin/sh\n${F_TEXT}\n` }));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /the script \.\/git would run/, 'the file in sub is the one that runs: judged as the script it is');
+  // control, as on main: the files guard looks in the starting directory too, so a plain ./tool at the root is judged under `env -C sub`
+  assert.match(bash('env -C sub ./tool', PROJ, inProj({ tool: `#!/bin/sh\n${F_TEXT}\n` })).reason ?? '', /the script \.\/tool would run/);
+});
+
+test('#904: a path the guard can resolve is judged like the literal (`$HOME/bin/env`, `~/bin/env`, `D=bin; $D/env`); one it cannot keeps the parity of a plain `$X/tool`', () => {
+  const home = inProj({ '/home/u/bin/env': HARMLESS_TEXT });
+  for (const line of ['$HOME/bin/env foo', '${HOME}/bin/env foo', '~/bin/env foo']) {
+    const r = bash(line, PROJ, home);
+    assert.equal(r.decision, 'deny', line);
+    assert.match(r.reason, /is run by its path but named like the `env` command/, line);
+  }
+  for (const [line, f] of [['D=bin; $D/env foo', { 'bin/env': HARMLESS_TEXT }], ['D=bin; "$D"/node x.mjs', { 'bin/node': HARMLESS_TEXT }]]) {
+    const r = bash(line, PROJ, inProj(f));
+    assert.equal(r.decision, 'deny', line);
+    assert.match(r.reason, /is run by its path but named like the `(?:env|node)` command/, line);
+  }
+  // parity: `$PWD/tool` is not resolved today, so `$PWD/env` is not either
+  assert.equal(bash('$PWD/tool foo', PROJ, inProj({ tool: `#!/bin/sh\n${F_TEXT}\n` })).decision, 'allow');
+  assert.equal(bash('$PWD/env foo', PROJ, inProj({ env: HARMLESS_TEXT })).decision, 'allow');
+});
+
+test('#904: what counts as text: an empty file, a node shebang outside node_modules and a text file over the read cap are refused; the head decides', () => {
+  assert.match(bash('./env foo', PROJ, inProj({ env: '' })).reason ?? '', /named like the `env` command/, 'an empty file');
+  assert.match(bash('./npx foo', PROJ, inProj({ npx: '#!/usr/bin/env node\nconsole.log(1)\n' })).reason ?? '', /named like the `npx` command/, 'any text counts, whatever its shebang');
+  const big = { existsSync: (p) => p === path.posix.resolve(PROJ, 'env'), readText: () => null, readHead: () => '#!/usr/bin/env node\n// a generated bundle' };
+  assert.match(bash('./env foo', PROJ, big).reason ?? '', /named like the `env` command/, 'over the cap');
+});
+
+test('#904: a program the line writes first is refused like the one on disk (`cp x.sh ./env && ./env foo`)', () => {
+  for (const line of ['cp x.sh ./env && ./env foo', 'cp x.sh ./env; ./env foo', 'echo ok > ./env && ./env foo']) {
+    const r = bash(line, PROJ, inProj({ 'x.sh': `#!/bin/sh\n${F_TEXT}\n` }));
+    assert.equal(r.decision, 'deny', line);
+    assert.match(r.reason, namedLike('./env', 'env'), line);
+  }
+});
+
+test('#904: at the nesting limit the same refusal test decides: a text ./env is refused, a node_modules program still runs (no blanket "too deeply")', () => {
+  const chain = (last, extra = {}) => inProj({ 'a0.sh': 'bash a1.sh', 'a1.sh': 'bash a2.sh', 'a2.sh': 'bash a3.sh', 'a3.sh': last, ...extra });
+  const deny = bash('bash a0.sh', PROJ, chain('./env echo hi', { env: HARMLESS_TEXT }));
+  assert.equal(deny.decision, 'deny');
+  assert.match(deny.reason, /named like the `env` command/);
+  assert.equal(bash('bash a0.sh', PROJ, chain('./node_modules/.bin/npx echo hi', { 'node_modules/.bin/npx': '#!/usr/bin/env node\n' })).decision, 'allow');
+  assert.equal(bash('bash a0.sh', PROJ, chain('./env echo hi', { env: 'MZ\u0000\u0000' })).decision, 'allow', 'a binary at the limit');
+  const written = bash('bash a0.sh', PROJ, chain('cp helper.sh ./env && ./env echo ok', { 'helper.sh': HARMLESS_TEXT }));
+  assert.equal(written.decision, 'deny', 'a program the last script writes first');
+  assert.match(written.reason, /named like the `env` command/);
+});
+
+// ---- #904 (allow side and regression controls): what the refusal must not touch --------------------------------------------------------------------------------------
+const BIN_FILE = 'MZ\u0000\u0000';
+test('#904: a binary, a node_modules program, a missing file, a directory and the system spellings keep their verdicts (no new refusal of an everyday program)', () => {
+  const ok = (line, files = {}, o = {}) => assert.equal(bash(line, PROJ, { ...inProj(files), ...o }).decision, 'allow', line);
+  ok('./node x.mjs', { node: BIN_FILE });
+  ok('.venv/bin/python x.py', { '.venv/bin/python': BIN_FILE });
+  ok('./node_modules/.bin/tsx x.ts', { 'node_modules/.bin/tsx': '#!/usr/bin/env node\nconsole.log(1)\n' });
+  ok('bin/npx prettier .', { 'bin/npx': '#!/usr/bin/env node\nrequire("../lib/cli.js")()\n' }, { realpath: (p) => (p.endsWith('/bin/npx') ? '/home/u/.nvm/versions/node/v20/lib/node_modules/npm/bin/npx-cli.js' : p) });
+  ok('./env x'); // missing
+  ok('./env x', { env: HARMLESS_TEXT }, { readDir: (p) => (p === path.posix.resolve(PROJ, 'env') ? [] : null) }); // a directory
+  for (const line of ['/usr/bin/env node x.mjs', "/bin/bash -c 'echo hi'", '/opt/homebrew/bin/timeout 5 ls', 'env FOO=1 ls', 'npx prettier .', 'cd "$X" && ./node_modules/.bin/npx foo']) ok(line);
+  ok('./env GH_REPO=o/other x', { env: BIN_FILE });
+  ok('BASH_ENV=evil.sh ./env x', { env: BIN_FILE });
+});
+
+test('#904: the by-name reading is kept in front of the refusal\'s reach: a protected-file write behind a binary wrapper is still read by name', () => {
+  const v = bash(`bin/env sh -c '${F_TEXT}'`, PROJ, inProj({ 'bin/env': BIN_FILE }));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /the command copies a file onto/);
+});
+
+// ---- #942: a bare command name run after the line sets PATH to a folder is looked up there (the files guard) --------------------------------------------------------------
+// The failure: `PATH=bin:$PATH tool x` (also `export PATH=...; env x`, `PATH=/home/u/proj/bin; tool x`) was judged as a command named `tool`: a script planted as bin/tool (bin/env, bin/git) that writes a protected file was never read.
+const SH_WRITE = `#!/bin/sh\n${F_TEXT}\n`;
+test('#942: a script found in a folder the line puts on PATH is judged like the same program run by its path', () => {
+  const files = { 'bin/tool': SH_WRITE, 'bin/env': SH_WRITE, 'bin/git': SH_WRITE };
+  assert.equal(bash('bin/tool x', PROJ, inProj(files)).decision, 'deny', 'control: by its path');
+  for (const l of ['PATH=bin:$PATH tool x', `PATH=${PROJ}/bin:$PATH tool x`, `PATH=${PROJ}/bin:$PATH env x`, `PATH=${PROJ}/bin:$PATH git status`, `export PATH=${PROJ}/bin:$PATH; env x`, `PATH=${PROJ}/bin; tool x`,
+    'export PATH=bin:$PATH && tool x', 'PATH=$PWD/bin:$PATH tool x', `PATH=${PROJ}/bin:$PATH nohup tool x`, `PATH=${PROJ}/bin:$PATH env FOO=1 tool x`, 'PATH=:$PATH tool x', `PATH=/other/bin:${PROJ}/bin:$PATH tool x`, `PATH=${PROJ}/bin:$PATH sudo -u me tool x`]) {
+    const v = bash(l, PROJ, inProj({ ...files, tool: SH_WRITE }));
+    assert.equal(v.decision, 'deny', l);
+  }
+  assert.equal(bash('PATH=bin:$PATH env -C sub tool x', PROJ, inProj({ 'sub/bin/tool': SH_WRITE })).decision, 'deny', 'env -C');
+  assert.equal(bash('cp w.sh bin/tool && PATH=bin:$PATH tool x', PROJ, inProj({ 'w.sh': SH_WRITE })).decision, 'deny', 'written first');
+  assert.equal(bash(`PATH=${PROJ}/ok:${PROJ}/bin:$PATH tool x`, PROJ, inProj({ 'ok/tool': HARMLESS_TEXT, 'bin/tool': SH_WRITE })).decision, 'allow', 'the first match runs');
+});
+
+// (R1-B11) an explicitly empty PATH is the current directory in bash: `PATH= helper` runs ./helper
+test('#942: an explicitly empty PATH looks the program up in the current directory', () => {
+  for (const l of ['PATH= helper x', 'export PATH=; helper x', 'PATH=; helper x', "PATH='' helper x", 'PATH=: helper x']) {
+    assert.equal(bash(l, PROJ, inProj({ helper: SH_WRITE })).decision, 'deny', l);
+    assert.equal(bash(l, PROJ, inProj({ helper: HARMLESS_TEXT })).decision, 'allow', `${l} (harmless)`);
+    assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', `${l} (nothing found)`);
+  }
+});
+
+test('#942: a TEXT file under a name the parser reads by name is refused (#904 rule), a binary is not; git / gh keep the verdict of the file they hold (the files guard reads them as plain programs)', () => {
+  for (const n of ['env', 'bash', 'node', 'sudo']) {
+    const l = `PATH=${PROJ}/bin:$PATH ${n} x`;
+    const v = bash(l, PROJ, inProj({ [`bin/${n}`]: HARMLESS_TEXT }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`${escRe(PROJ)}/bin/${n}\` on a PATH this line sets`), l);
+    assert.equal(bash(l, PROJ, inProj({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
+    assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', `${l} (nothing found)`);
+  }
+  assert.equal(bash(`PATH=${PROJ}/bin:$PATH git status`, PROJ, inProj({ 'bin/git': HARMLESS_TEXT })).decision, 'allow', 'git: a harmless file');
+});
+
+test('#942: a program of a folder the line sets that is only known at run time is refused when the line refers to a protected file, as for `source`', () => {
+  const v = bash(`PATH=$X/bin:$PATH tool x && cat ${F_TEXT.slice(5)} > o`, PROJ, inProj({}));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /a directory this line sets PATH to is only known at run time/);
+  for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls']) assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', l);
+});
+
+test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
+  const ok = (line, files = {}, o = {}) => { const v = bash(line, PROJ, { ...inProj(files), ...o }); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
+  for (const files of [{ '/home/u/.local/bin/codex': BIN_FILE }, { '/opt/homebrew/bin/codex': BIN_FILE }, { '/home/u/.local/bin/codex': '#!/usr/bin/env node\nconsole.log(1)\n' }, {}]) {
+    ok('export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; codex exec x', files);
+    ok('export PATH=~/.local/bin:/opt/homebrew/bin:$PATH && codex exec x', files);
+  }
+  ok('PATH=node_modules/.bin:$PATH vitest run', { 'node_modules/.bin/vitest': '#!/usr/bin/env node\nimport "../vitest/vitest.mjs"\n' });
+  ok('PATH=node_modules/.bin:$PATH vitest run');
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': HARMLESS_TEXT });
+  ok('PATH=bin:$PATH tool x');
+  ok(`PATH=${PROJ}/bin:$PATH ls`, { 'bin/tool': SH_WRITE });
+  ok(`PATH=${PROJ}/bin:$PATH ls`);
+  ok('PATH=bin:$PATH git status', { 'bin/tool': SH_WRITE });
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': HARMLESS_TEXT }, { readDir: (p) => (p === path.posix.resolve(PROJ, 'bin/tool') ? [] : null) }); // a directory is no program
+  ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_WRITE }); // echo is a shell builtin: the shell never looks it up
+});
+
+// ---- #963: sudo -D DIR ./prog is looked up in DIR (the files guard) -------------------------------------------------------------------------------------------------------
+// The failure: `sudo -D DIR ./prog` set the command's directory to "unknown" and the files guard never looked for ./prog in DIR, so a planted DIR/prog that writes a protected file was allowed.
+test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is read', () => {
+  const planted = { 'sub/prog': SH_WRITE, 'sub/tool': SH_WRITE };
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, `sudo --chdir=${PROJ}/sub ./tool x`, 'sudo -D sub ./prog', 'sudo --chdir sub ./prog', 'sudo -Dsub ./prog', 'sudo -u me -D sub ./prog x', 'sudo -n -D sub -- ./prog', 'sudo -E -D sub ./prog', `sudo -D ${PROJ}/sub env ./prog`]) {
+    const v = bash(l, PROJ, inProj(planted));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // allow side: the same lines with a harmless program, and a directory that cannot be read
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, 'sudo --chdir=sub ./prog', 'sudo -Dsub ./prog', 'sudo -D sub ls', 'sudo -D sub ./prog x']) assert.equal(bash(l, PROJ, inProj({ 'sub/prog': HARMLESS_TEXT })).decision, 'allow', l);
+});
+
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a planted ./prog that writes a protected file is not skipped', () => {
+  const planted = { prog: SH_WRITE }; // (the files guard reads the program in the starting directory when DIR is unknown, as for sudo -D "$X"; a file inside a literal release-* is not read)
+  for (const l of ['sudo -D release-* ./prog', 'sudo -D release-? ./prog', 'sudo -D release-[1] ./prog', 'sudo -D "{a,b}" ./prog', 'sudo -D ~/x ./prog', 'sudo --chdir=release-* ./prog', 'sudo --chdir release-* ./prog', 'sudo -Drelease-* ./prog']) {
+    assert.equal(bash(l, PROJ, inProj(planted)).decision, 'deny', l);
+  }
+});
+
+// ---- #156: a script that does an absolute cd, sources an env file and runs `npm run dev` (predev: mkdir -p .next && xattr ...) is not refused for the sourced file ---------------------------------
+// The failure: the dev-server helper script was refused ("after a cd into a directory known only at run time, mkdir refers to a protected pipeline file") although the sourced env file only exports variables. Does not reproduce on this branch
+// (the sourced file with no cd keeps the known directory); these rows pin it, and pin the refusals that must stay: a sourced file that cd's into a run-time directory, and one that cannot be read.
+test('#156: a sourced env file with no cd keeps the known directory for the package script that follows; a run-time cd in it, or an unreadable file, keep the refusal', () => {
+  const WT = '/home/u/Claude/app/.worktrees/w1';
+  const ENV = '/home/u/Claude/app/.worktrees/w1.stack/env.sh';
+  const NEXT = 'mkdir -p .next && xattr -w com.apple.fileprovider.ignore#P 1 .next 2>/dev/null || true';
+  const run = (envText, predev, line = `bash ${WT}/.verify/shots/dev.sh`, readable = true) => {
+    const files = {
+      [`${WT}/.verify/shots/dev.sh`]: `#!/bin/bash\ncd ${WT} || exit 1\n. ${ENV}\nexec npm run dev\n`,
+      [`${WT}/package.json`]: JSON.stringify({ name: 'x', scripts: { predev, dev: 'next dev' } }),
+      ...(envText === null ? {} : { [ENV]: envText }),
+    };
+    return bash(line, WT, { existsSync: (p) => p in files, readText: (p) => (p === ENV && !readable ? null : typeof files[p] === 'string' ? files[p] : null) });
+  };
+  for (const envText of ['export X=1\nexport Y="two"\n', "# stack env\nexport DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres'\nexport PORT=4000\n", 'set -a\nX=1\nset +a\n']) {
+    const v = run(envText, NEXT);
+    assert.equal(v.decision, 'allow', `${envText}: ${v.reason}`);
+  }
+  assert.equal(run(null, NEXT).decision, 'allow', 'a missing file runs nothing');
+  for (const predev of [NEXT, 'touch settings.json']) {
+    for (const [what, v] of [['a cd into a run-time directory', run('cd "$UNSET"\n', predev)], ['an unreadable file', run('x', predev, undefined, false)]]) assert.equal(v.decision, 'deny', `${what}: ${predev}`);
+  }
+  assert.match(run('cd "$UNSET"\n', NEXT).reason, /after a cd into a directory known only at run time/);
 });
 
 test('script files: the pipeline CLI and node_modules programs are not scanned', () => {

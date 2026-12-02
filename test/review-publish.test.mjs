@@ -1136,3 +1136,45 @@ test('state show (R1-B1): an owner deferral plus the follow-up issue filed befor
   assert.equal(kept.kept.rounds[0].items[0].followupIssue, 'https://github.com/acme/widgets/issues/9', 'the issue link is kept');
   assert.equal(show({ ...deferral, decision: 'REJECT' }).source, 'quarantined', 'no other combination');
 });
+
+// #998: two fake-gh processes share the state file, and a reader that starts while the other is rewriting it saw an empty or partial file (Windows CI:
+// "Unexpected end of JSON input" at the fixture's first read). The fixture must wait the write out, not crash.
+test('fake-gh-comments: started while the state file is empty (another process mid-write), it waits for the state instead of crashing', async () => {
+  const fake = createCommentsGh([]);
+  const stateFile = fake.env.PIPELINE_FAKE_GH_STATE;
+  const full = readFileSync(stateFile, 'utf8');
+  writeFileSync(stateFile, '');
+  const child = spawn(process.execPath, [join(here, 'fixtures', 'fake-gh-comments.mjs'), 'api', 'user'], { env: { ...process.env, ...fake.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  const exit = new Promise((resolve) => child.on('close', resolve));
+  // The fixture logs its call before its first state read: once it has, the child is running and about to see the empty file.
+  const deadline = Date.now() + 10000;
+  while (fake.calls().length < 1) {
+    assert.ok(Date.now() < deadline, 'the fake gh child never logged its call');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  writeFileSync(stateFile, full);
+  assert.equal(await exit, 0, stderr);
+  assert.equal(stdout.trim(), 'me');
+});
+
+// Two gh processes of one PR posting at once (two worktrees, or a retried publish): each used to replace the file with its own snapshot, so both got id 1001 and one comment vanished.
+test('fake-gh-comments: two concurrent POSTs both land, with distinct ids', async () => {
+  const fake = createCommentsGh([]);
+  const post = (body) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(here, 'fixtures', 'fake-gh-comments.mjs'), 'api', '-X', 'POST', 'repos/x/y/issues/1/comments', '--input', '-'], { env: { ...process.env, ...fake.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stderr }));
+    child.stdin.end(JSON.stringify({ body }));
+  });
+  const results = await Promise.all([post('first'), post('second'), post('third')]);
+  for (const r of results) assert.equal(r.code, 0, r.stderr);
+  const { comments } = JSON.parse(readFileSync(fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  assert.deepEqual(comments.map((c) => c.body).sort(), ['first', 'second', 'third']);
+  assert.equal(new Set(comments.map((c) => c.id)).size, 3);
+});

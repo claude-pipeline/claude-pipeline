@@ -469,6 +469,10 @@ test('job: start returns runId and a tag (default: the repo HEAD sha, or --tag)'
   assert.equal(b.json.tag, 'tree-abc');
   assert.notEqual(b.json.runId, a.json.runId);
   assert.equal(cli(repo.dir, ['job', 'read', 'tagged', '--run-id', b.json.runId]).json.tag, 'tree-abc');
+  // Let the second job exit before cleanup: on Windows its still-running process holds the temp repo open and rmSync fails with EPERM (#739).
+  const wb = cli(repo.dir, ['job', 'wait', 'tagged', '--timeout', '30', '--run-id', b.json.runId]);
+  assertExit(wb, 0, wb.stdout);
+  assert.equal(wb.json.state, 'done'); // a wait that times out also exits 0, with state running
 });
 
 test('job: wait/read with the runId of a replaced run exit 1 with state replaced', (t) => {
@@ -571,6 +575,10 @@ test('job: GH_REPO in the runner\'s environment names the target of a merge star
   // GH_REPO does not stop a command that is no merge
   const started = cli(repo.dir, ['job', 'start', 'ok', '--', 'node', '-e', '0'], { ...ENV, GH_REPO: 'o/chat' });
   assertExit(started, 0, started.stdout);
+  // wait for the detached runner, or it is still writing .review/jobs/ok when cleanup removes the repo (ENOTEMPTY / EPERM)
+  const waited = cli(repo.dir, ['job', 'wait', 'ok', '--timeout', '30']);
+  assertExit(waited, 0, waited.stdout);
+  assert.equal(waited.json.state, 'done');
 });
 
 test('job: a command the git guard denies is refused and no job directory is created', (t) => {

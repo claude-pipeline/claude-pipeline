@@ -12,6 +12,7 @@ import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { REPO_VIEW } from './helpers/fakegh-env.mjs';
+import { addOrigin } from './helpers/origin.mjs';
 
 const usdTotals = (usd, calls = 1) => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd, calls });
 const summaryComment = (cost) => ({ id: 77, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRecord({ repo: 'acme/widgets', pr: 7, branch: 'feat/x', baseRef: 'main' }), ...(cost ? { cost } : {}) })}` });
@@ -198,6 +199,39 @@ test('round-request: all the existing refusals stay (label mode, wrong PR, a rou
   assert.equal(allowed.json.summary, undefined);
 });
 
+test('round-request: a state stored under cap 4 after review.max_rounds was lowered to 3 asks for round 4 (the same cap codex-review admits with); state outcome reports the lowered cap (#923)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const clean = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(clean, 0, clean.stderr + clean.stdout);
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  const h3 = w.repo.commit('after the clean round');
+  w.edit((s) => { s.maxRounds = 4; }); // the state was created when review.max_rounds was 4; the config has since been lowered to 3
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.line, `🔁 Extra review round needed #7: round 4 · head ${h3.slice(0, 12)} · repo ${w.slug}`);
+  const o = w.cli(['state', 'outcome']);
+  assert.equal(o.json.maxRounds, 3, 'the reported cap is the one the decision used');
+  assert.equal(o.json.effectiveMaxRounds, 3);
+});
+
+test('round-request: while a round that ran under the old higher cap still needs the owner\'s approval it prints no extra-round line and points to --past (#923)', (t) => {
+  // failure caught: the owner is asked for round 4 first, then codex-review refuses it until round 3 is approved
+  const w = roundWorld(t, { max: 2 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const third = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(third, 0, third.stderr + third.stdout);
+  w.edit((s) => { s.maxRounds = 3; s.rounds[2].admission = 'normal'; }); // round 3 ran as an ordinary round under cap 3; the config has since been lowered to 2
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  w.repo.commit('after round 3');
+  const r = ask(w);
+  assertExit(r, 1);
+  assert.match(r.json.reason, /round 3 ran past review\.max_rounds \(2\) under a higher limit.*round-request --pr 7 --past/);
+  assert.equal(r.json.line, undefined);
+});
+
 // ---- the round trip-wire (#374 PR B): a prompt, not a gate ----------------------------------------------------------------------------------------------------------
 
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
@@ -282,7 +316,7 @@ test('round-request trip-wire #549: a base branch GitHub cannot name is shown as
   assert.match(scopeLine(r), /it may over-count.*retry when GitHub answers/);
 });
 
-test('round-request trip-wire #549: a merge of the default branch that conflicted is shown as a round-head measure that may over-count', (t) => {
+test('round-request trip-wire #549/#742: a merge of the default branch that conflicted is shown as measured from the PR\'s own change', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
   w.repo.git(['checkout', '-q', 'main']);
@@ -295,7 +329,28 @@ test('round-request trip-wire #549: a merge of the default branch that conflicte
   w.prHead(merged);
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
-  assert.match(scopeLine(r), /conflict.*round's reviewed head, it may over-count/);
+  assert.match(scopeLine(r), /conflict.*PR's own change/);
+});
+
+// #742: after a GitHub-side update-branch the local origin/main is behind; the process review's fix-scope line must still leave out what main brought in (the cached ref is refreshed first).
+test('round-request trip-wire #742: main merged in cleanly while the local origin/main is stale: main\'s lines are not counted as fix lines', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const bare = addOrigin(t, w.repo);
+  const stale = w.repo.git(['rev-parse', 'main']).trim();
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/from-main.js', Array.from({ length: 300 }, (_, i) => `export const m${i} = ${i};`).join('\n') + '\n');
+  w.repo.commit('main gains a big new file');
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  w.repo.git(['update-ref', 'refs/remotes/origin/main', stale]); // the clone has not fetched since: what `git pull` of the PR branch alone leaves behind
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.prHead(w.repo.git(['rev-parse', 'HEAD']).trim());
+  assert.ok(bare);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.doesNotMatch(scopeLine(r), /from-main|added lines >/, scopeLine(r)); // only the round-2 fix (src/fix2.js, one line) is the fix
+  assert.match(scopeLine(r), /new non-test file: src\/fix2\.js\)/, scopeLine(r));
 });
 
 test('round-request trip-wire #549: a clean measure adds no note to the fix-scope line', (t) => {
@@ -838,4 +893,26 @@ test('round-request longReview: the trip-wire\'s process review shows the same l
   assert.match(r.json.processReview.summary, /^Recommended: stop and park or split\. Options: /m);
   assert.equal(r.json.longReview.blockingLoop, true);
   assert.equal(r.json.longReview.recommended, 'stop and park or split', 'the trip-wire refusal carries the word the normal answer carries');
+});
+
+// Failure caught (#848): after the owner chose "one more round" at the process review, the blocking-loop dialog's FIRST option was "No, stop and park (Recommended)", so the owner's first click parked the PR they had just chosen to continue.
+test('round-request --after-process-review in a blocking loop issues round-v2-chosen (Yes first, no recommendation); the flag without a trip, and a plain run, change nothing', (t) => {
+  const tripped = roundWorld(t, { review: '  trip_wire_extra_rounds: 1\n' });
+  tripped.atCap();
+  withRounds(tripped, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const refused = ask(tripped);
+  assertExit(refused, 1, refused.stderr + refused.stdout);
+  const after = tripped.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(after, 0, after.stderr + after.stdout);
+  assert.equal(after.json.longReview.blockingLoop, true);
+  assert.equal(after.json.dialogVariant, 'round-v2-chosen', 'the owner already chose another round: the dialog must not put Park first');
+  assert.match(after.json.longReview.recommended, /stop and park/, 'the summary still recommends stopping; only the dialog stops contradicting the owner\'s choice');
+
+  const untripped = roundWorld(t, NO_WIRE);
+  untripped.atCap();
+  withRounds(untripped, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const flagOnly = untripped.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(flagOnly, 0, flagOnly.stderr + flagOnly.stdout);
+  assert.equal(flagOnly.json.tripWire, undefined);
+  assert.equal(flagOnly.json.dialogVariant, 'round-v2-park', 'no trip, no process review: the flag alone changes nothing');
 });

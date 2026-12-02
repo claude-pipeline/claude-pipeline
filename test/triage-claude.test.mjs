@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { issueBody } from '../pipeline/commands/followups.mjs';
+import { summarySections } from '../pipeline/lib/render.mjs';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -346,20 +347,20 @@ test('withStateVersion raises the version and never lowers it', () => {
   assert.equal(base.version, 1, 'the argument is not changed');
 });
 
-test('SUPPORTED_STATE_VERSION 11: a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) load', () => {
-  assert.equal(SUPPORTED_STATE_VERSION, 11);
+test('SUPPORTED_STATE_VERSION 13 (13, an Opus arbiter round, is the newest): a newer state is refused by loadState and decodeFromComment; 1, 2 (Claude ruling), 3 (deferral), 4 (substitute) 5 (out-of-model final), 6 (post-max final), 7 (owner deferral), 8 (click dialog) and 9 (same-on-base) and 10 (cap-low deferral) and 11 (conflict round) and 12 (lowered cap) load', () => {
+  assert.equal(SUPPORTED_STATE_VERSION, 13);
   const dir = mkdtempSync(join(tmpdir(), 'cp-state-version-'));
   try {
     const base = emptyState({ repo: 'a/b', pr: 7, branch: 'x' });
     assert.equal(base.version, 1, 'ordinary states stay at 1');
-    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+    for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
       saveState(dir, { ...base, version });
       assert.equal(loadState(dir).version, version);
       assert.equal(decodeFromComment(encodeForComment({ ...base, version })).version, version);
     }
-    saveState(dir, { ...base, version: 12 });
-    assert.throws(() => loadState(dir), /version 12.*supports.*11/);
-    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 12 })), null);
+    saveState(dir, { ...base, version: 14 });
+    assert.throws(() => loadState(dir), /version 14.*supports.*13/);
+    assert.equal(decodeFromComment(encodeForComment({ ...base, version: 14 })), null);
     mkdirSync(join(dir, '.review'), { recursive: true });
     writeFileSync(join(dir, '.review', 'state.json'), JSON.stringify({ ...base, version: 99 }));
     assert.throws(() => loadState(dir), /newer/);
@@ -486,4 +487,22 @@ test('F7: the follow-up issue of an owner deferral says a fix was ACCEPTED and d
   assert.match(issueBody(copy, 7), /ACCEPTED a fix/);
   const ordinary = applyOwnerRuling(waiting('low-confidence', { bucket: 'SUGGESTION' }), DEFER);
   assert.doesNotMatch(issueBody(ordinary, 7), /ACCEPTED a fix/);
+});
+
+// Failure caught: a follow-up filed from an Opus pass's finding says "the Fable review" raised it (the owner reads the wrong reviewer).
+test('issueBody: a follow-up an Opus pass raised says "Opus review", an older Fable one "Fable review"', () => {
+  const item = (reviewer) => ({ id: 'R2-F1', source: 'fable', file: 'src/a.js', line: 3, detail: 'd', arbiter: { reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final: { decision: 'FOLLOW-UP', by: 'arbiter', reason: 'why', ...(reviewer ? { reviewer } : {}) } });
+  assert.match(issueBody(item('opus'), 7), /Raised by the Opus review/);
+  assert.match(issueBody(item(), 7), /Raised by the Fable review/);
+});
+
+// Failure caught: an Opus finding the owner deferred (the owner ruling replaces `final`, which is where the label was read) is published as raised by the Fable review.
+test('issueBody and the summary: an Opus finding keeps its label after an owner or Claude ruling replaced its final, and a cached Opus final does not make a Fable finding Opus', () => {
+  const raised = (reviewer, final) => ({ id: 'R2-F1', source: 'fable', bucket: 'SUGGESTION', category: 'maintainability', title: 't', file: 'src/a.js', line: 3, detail: 'd', arbiter: { ruling: 'ACCEPT', confidence: 'high', reasoning: 'r', ...(reviewer ? { reviewer } : {}) }, final });
+  const ownerRuled = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'later', overruled: { decision: 'ACCEPT', by: 'arbiter', reviewer: 'opus' } };
+  assert.match(issueBody(raised('opus', ownerRuled), 7), /Raised by the Opus review/);
+  const out = JSON.stringify(summarySections({ pr: 7, risk: 'high', maxRounds: 3, rounds: [{ n: 2, items: [raised('opus', ownerRuled)] }] }, { outcome: 'merged', modelProofs: [] }));
+  assert.match(out, /Opus finding/);
+  assert.doesNotMatch(out, /Fable finding/);
+  assert.match(issueBody(raised(undefined, { decision: 'FOLLOW-UP', by: 'cache', reviewer: 'opus', needsHuman: false, reason: 'x' }), 7), /Raised by the Fable review/);
 });
