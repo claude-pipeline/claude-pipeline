@@ -51,7 +51,7 @@ export function readSummaryComment(gh, pr, { prNode } = {}) {
 // silently: omit `record` and the write is refused.
 // A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
 // (writeRunRecord answers it with a fresh record, #1035).
-// `retry`: wait out a rate limit (the run recorder leaves it off; the comment, summary and checkpoint commands opt in).
+// `retry`: wait out a rate limit and re-send THIS body. writeRunRecord never passes it: its retry re-runs the read and the build, and a rate-limited write is not retried (it may have landed: the command fails and is re-run, re-reading first, #276).
 // The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
 // Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
