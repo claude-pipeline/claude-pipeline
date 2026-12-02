@@ -983,7 +983,7 @@ export function roundUnrecordedNudge(input) {
   }
 }
 
-// #497, the hook's third nudge: the owner's prompt CONTAINS a merge request block (a `🔀 Ready to merge` line or a `Head <sha12> · items … · repo …` line) AND an approval ("merge", no copied prompt glyph) as its last line or as its first line above nothing but request lines,
+// #497, the hook's third nudge: the owner's prompt CONTAINS a merge request block (a `🔀 Ready to merge` line or a `Head <sha12> · items … · repo …` line) AND an approval ("merge", no copied prompt glyph) as its last line or as its first line above nothing but the request block's lines (Rulings, Areas, Hold, Head, Ready),
 // typed together. That records nothing, whoever printed the block (recordApproval binds only a bare "merge" typed right after a reply that ENDS with the request lines: that binding is the safety property and is
 // untouched); the agent is told at once, instead of the owner finding out when `P merge` refuses. The wording does not say where the text came from. A block quoted with no approval word (a question, a hand-off) is no answer: no line.
 // The caller prints it only when no usable record was written. Never for a prompt that is not the owner's. Never throws.
@@ -996,8 +996,10 @@ export function pastedRequestNudge(input) {
     const lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
     const isRequest = (l) => READY_FULL_LINE.test(l) || HEAD_LINE.test(l);
     // (the approval is typed without a copied prompt glyph and is either the prompt's LAST line, or its FIRST line with only request lines after it: a pasted transcript line `❯ merge` followed by more text is no answer, R2-B2, R3-B1)
-    const approves = (l) => !isRequest(l) && answerBody(l) === l && parseApproval(l) !== null;
-    if (!lines.some(isRequest) || !(approves(lines[lines.length - 1]) || (approves(lines[0]) && lines.slice(1).every(isRequest)))) return null;
+    // (R4-B1: the closing block P merge --dry-run --owner-go prints is [rulings, areas, hold, line, ready]: those lines belong to the block, but the block must still hold a Head or Ready line)
+    const inBlock = (l) => isRequest(l) || AREAS_LINE.test(l) || HOLD_LINE.test(l) || RULINGS_HEADER.test(l) || RULINGS_ROW.test(l);
+    const approves = (l) => !inBlock(l) && answerBody(l) === l && parseApproval(l) !== null;
+    if (!lines.some(isRequest) || !(approves(lines[lines.length - 1]) || (approves(lines[0]) && lines.slice(1).every(inBlock)))) return null;
     return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : PASTED_NUDGE;
   } catch {
     return null;

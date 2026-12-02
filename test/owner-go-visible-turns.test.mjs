@@ -255,6 +255,11 @@ test('#497: a request block plus an approval word in the prompt gets the pasted 
   assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then the block');
   assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}\nWhy did that fail?` }).stdout, '', 'a line that is no request line after the block');
   assert.equal(runHook(t, { entries: idle, prompt: `❯ merge\n${block}` }).stdout, '', 'a glyph-prefixed first line is a copied transcript line');
+  // R4-B1: the closing block `P merge --dry-run --owner-go` prints can also carry Rulings, Areas and Hold lines above its Head and Ready lines; those are part of the block too, but an Areas line alone is no request
+  const [, headLine, readyLine] = OTHER.split('\n');
+  const held = ['Areas substitute', 'Hold ev-1 by octocat at 2026-12-01T10:00:00Z', headLine.replace(' · repo', ' · hold ev-1 · repo'), readyLine].join('\n');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${held}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then a block with Areas and Hold lines');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\nAreas substitute` }).stdout, '', 'an Areas line alone is no merge request');
   // an approval word that is only part of a question is no approval either
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
   // the pasted block does not take over a block this session did show: both present, only the unseen one counts
