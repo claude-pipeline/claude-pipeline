@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, attemptAfterLastRemoval, beginAttempt, confirmAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -385,6 +385,10 @@ export function createQueueRoute({
       if (!mayRequeue(readQueueRecord(root, pr), head, r.removal.reason)) return { done: await removedRefusal(r.removal) };
       return { enqueue: true, requeue: true };
     }
+    // The re-queue is confirmed, GitHub shows no entry and the timeline no removal for it yet: the older removal is not a new one (no third enqueue). Nothing changes; run again. (#487)
+    if (rec !== null && rec.head === head && attemptAfterLastRemoval(readQueueRecord(root, pr))) {
+      return { done: refusal('queue-unreadable', [`the re-queue of PR #${pr} at ${head.slice(0, 12)} is confirmed but GitHub shows no queue entry and no removal for it yet (nothing was enqueued, the queue record and its hold are kept): run \`P merge\` again`], { queued: null }) };
+    }
     return { enqueue: true, requeue: rec !== null && rec.head === head && rec.removals.length > 0 };
   }
 
@@ -475,6 +479,8 @@ export function createQueueRoute({
       firstRemoval = rec?.removals?.[rec.removals.length - 1] ?? null;
     }
     let enqueueNow = !watchOnly;
+    let first = null; // the one-pass watch that follows a confirmed re-queue, when it did not answer still-queued
+    const watch = (ms) => watchQueue({ gh, root, pr, head, budgetMs: ms, pollMs: timing.pollMs, heartbeatMs: timing.heartbeatMs, stallMs: timing.stallMs, blockers: waitBlockers(gh, { base: null }), now, sleep, log });
     try {
       for (;;) {
         if (enqueueNow) {
@@ -490,10 +496,15 @@ export function createQueueRoute({
           beginAttempt(root, pr, head, approval, opts);
           const confirmed = await confirm(await sendEnqueue());
           if (confirmed.done) return confirmed.done;
-          if (firstRemoval !== null && confirmed.gone !== true) return requeuedOut(firstRemoval);
+          // The stop conditions are looked at once before reporting (a pause / needs-human that appeared while the re-queue was sent dequeues it, as the watch's first poll did): budget 0 = one pass.
+          if (firstRemoval !== null && confirmed.gone !== true) {
+            first = await watch(0);
+            if (first.state === 'still-queued') return requeuedOut(firstRemoval);
+          }
         }
         enqueueNow = true;
-        const w = await watchQueue({ gh, root, pr, head, budgetMs, pollMs: timing.pollMs, heartbeatMs: timing.heartbeatMs, stallMs: timing.stallMs, blockers: waitBlockers(gh, { base: null }), now, sleep, log });
+        const w = first ?? await watch(budgetMs);
+        first = null;
         switch (w.state) {
           case 'merged': return mergedOut(w.mergeSha, w.warning ? { warning: w.warning } : {});
           case 'still-queued':

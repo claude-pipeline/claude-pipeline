@@ -409,6 +409,13 @@ export function mayRequeue(rec, head, reason) {
   return rec != null && !rec.adopted && rec.head === head && REQUEUE_REASONS.has(reason) && rec.removals.filter((r) => r.reason === REASON_GROUP_CHECKS).length === 1;
 }
 
+// A confirmed attempt NEWER than the last removal on a live record (the one automatic re-queue went in): GitHub shows no entry for it, but the queue state and the timeline are separate
+// reads, so its removed / merged event may not be visible yet. The older removal must not be read again as a fresh one (a third enqueue under the same approval): both callers
+// that see "not queued" for such a record (precheck, settleRecord) fail closed instead, the record and its hold kept. (#487)
+export function attemptAfterLastRemoval(rec) {
+  return rec != null && rec.terminal === null && rec.pending === null && rec.removals.length > 0 && rec.attempts > rec.removals.length;
+}
+
 // ---- reconcile ---------------------------------------------------------------------------------------------------------------------
 
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -767,6 +774,7 @@ export async function settleRecord({ gh, root, pr, now = Date.now, sleep = defau
 
   const gone = async (removal) => {
     rec = readQueueRecord(root, pr);
+    if (removal === null && attemptAfterLastRemoval(rec)) return { outcome: 'unsettled', rec, why: 'GitHub shows no queue entry and no removal yet for the attempt made after the last removal on record' };
     const last = removal ?? rec.removals[rec.removals.length - 1] ?? null;
     if (last !== null) {
       const failing = failingChecksOn(gh, last.beforeCommit);
@@ -925,7 +933,7 @@ export async function recoverQueuedLift({ gh, root, pr, orphan, lift, now = Date
     switch (out.outcome) {
       case 'merged': case 'queued': case 'requeue-due': case 'requeued': return { action: 'proceed' };
       case 'ended':
-        return { action: 'refuse', error: 'hold-recovery', reasons: [`#${pr}: an earlier \`P merge --owner-go\` lifted needs-human hold ${orphan.hold} and queued the PR; ${out.message}. Nothing was merged`], extra: { queue: true, queued: false, holdRestored: out.hold === 'restored', ...(out.hold === 'restored' ? { holdRestoredNote: RESTORE_NOTE } : {}) } };
+        return { action: 'refuse', error: 'hold-recovery', reasons: [`#${pr}: an earlier \`P merge --owner-go\` lifted needs-human hold ${orphan.hold} and queued the PR; ${out.message}. Nothing was merged`], extra: { queue: true, queued: false, holdRestored: out.hold === 'restored', ...(out.hold === 'restored' ? { holdRestoredNote: RESTORE_NOTE } : {}), ...(out.removal ? { requeued: out.rec?.attempts >= 2 ? 1 : 0, removal: { reason: out.removal.reason ?? null, beforeCommit: out.removal.beforeCommit ?? null, actor: out.removal.actor ?? null, at: out.removal.at ?? null, failing: out.failing ?? [] } } : {}) } };
       case 'restore-failed':
         return { action: 'refuse', error: 'hold-restore', reasons: [`COULD NOT put needs-human back on PR #${pr} (${out.why}): an earlier --owner-go run lifted hold ${orphan.hold} and the PR left the merge queue unmerged. Add the label by hand; nothing was merged`], extra: { queue: true, holdRestored: false, holdRestoreFailed: true } };
       default: return unreadable('the merge queue state could not be settled', out.why ?? out.outcome);

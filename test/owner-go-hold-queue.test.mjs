@@ -158,7 +158,7 @@ test('hold lift + final removal: the label is restored once and the record ends'
 test('hold lift + the first failed_checks removal: the hold stays lifted and the SAME head is re-queued once; the label is restored only after the second removal', (t) => {
   const first = [added(), removedEv('failed_checks')];
   const second = [...first, added(), removedEv('failed_checks', QC2)];
-  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), OUT(second)]] });
+  const s = world({ after: [[Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), OUT(second)]] });
   approve(t, s);
   const run1 = s.go(); // (#487: the first removal is reported at once, the re-queue is running; the label stays off)
   assertExit(run1, 0, `${run1.stderr}${run1.stdout}`);
@@ -172,6 +172,11 @@ test('hold lift + the first failed_checks removal: the hold stays lifted and the
   assert.match(r.json.reasons[0], /removed from the merge queue \(reason failed_checks\); failing: e2e: timed_out after one automatic re-queue; needs-human is back on it/);
   assert.equal(s.enqueues().length, 2);
   assert.equal(r.json.holdRestored, true);
+  // R1-B3: the second removal keeps what the queue-removed branch of the skill reads (red CI), whichever run found it
+  assert.equal(r.json.requeued, 1);
+  assert.equal(r.json.removal.reason, 'failed_checks');
+  assert.equal(r.json.removal.beforeCommit, QC2);
+  assert.deepEqual(r.json.removal.failing, ['e2e: timed_out']);
   assert.equal(s.readds().length, 1, 'restored once, after the final removal only');
   const lines = s.lines();
   assert.ok(lines.findIndex((l) => /mutation Enqueue/.test(l)) < lines.findIndex((l) => /--add-label needs-human/.test(l)));
@@ -971,7 +976,7 @@ test('R1-B3 a resumed --owner-go watch: the first failed_checks removal is re-qu
   const s = world({ after: [[Q()]] });
   approve(t, s);
   assertExit(s.go(), 0); // run 1: queued, stillQueued; the record owns the lift
-  s.q.show([Q(), Q(), Q(), OUT(first)], [Q(1, [...first, added()]), M()]); // (reads: queue mode, orphan recovery, precheck, then the watch) run 2 finds the entry queued, then sees it fail its group; the re-queue merges
+  s.q.show([Q(), Q(), Q(), OUT(first)], [Q(1, [...first, added()]), Q(1, [...first, added()]), M()]); // (reads: queue mode, orphan recovery, precheck, then the watch) run 2 finds the entry queued, then sees it fail its group; the re-queue merges
   const run2 = s.go();
   assertExit(run2, 0, `${run2.stderr}${run2.stdout}`);
   assert.equal(run2.json.stillQueued, true, '#487: the re-queue is reported at once, not watched');

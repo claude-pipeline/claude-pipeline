@@ -1,6 +1,6 @@
 // A stateful stand-in for `gh` for the merge-queue route tests (test/merge-queue-route.test.mjs). Same script format and call log as
 // fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG); the GraphQL queue calls are answered from a state file (PIPELINE_FAKE_GH_QUEUE):
-//   { phase, idx, last, enqueues, phases: [[{ pr, events }, ...], ...], enqueueFail?: { "<nth enqueue>": "stderr text" }, failQueueState?: true, failQueueStateFrom?: <nth read on>, failQueueEvents?: true }
+//   { phase, idx, last, enqueues, phases: [[{ pr, events }, ...], ...], enqueueFail?: { "<nth enqueue>": "stderr text" }, failQueueState?: true, failQueueStateFrom?: <nth read on>, failQueueEvents?: true, pauseFromEnqueue?: <nth enqueue from which `issue list --label pipeline-pause` shows an open issue> }
 // A `phase` is what GitHub shows between two enqueues: each `QueueState` read returns the next reply of the current phase (the last one repeats),
 // `QueueEvents` returns the events of the reply the last state read returned, and a successful `mutation Enqueue` moves to the next phase.
 // `pr` is the GraphQL pullRequest node (id, state, headRefOid, isMergeQueueEnabled, mergeCommit, mergeQueueEntry). Anything else is answered by the script.
@@ -81,6 +81,8 @@ if (liftedChecks) {
   state.dequeues = (state.dequeues ?? 0) + 1;
   save();
   out({ dequeuePullRequest: { mergeQueueEntry: { id: 'MQE_1' } } });
+} else if (state.pauseFromEnqueue && state.enqueues >= state.pauseFromEnqueue && /^issue list --label pipeline-pause/.test(joined)) {
+  process.stdout.write(JSON.stringify([{ number: 9 }])); // a pipeline-pause issue that opens once the nth enqueue went out
 } else {
   const entries = JSON.parse(readFileSync(process.env.PIPELINE_FAKE_GH_SCRIPT, 'utf8'));
   const hit = entries.find((e) => new RegExp(e.match).test(joined));
