@@ -139,10 +139,13 @@ export const run = guarded(async (argv, ctx) => {
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
     const known = knownSessions(existing);
     const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
-    const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
+    const outcomeOpts = {
       repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
       outcome, detail, agentLogLine, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
-    });
+    };
+    const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
+    // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
+    const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
     warnings.push(...guard.warnings, ...ciUsage.warnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
     // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
