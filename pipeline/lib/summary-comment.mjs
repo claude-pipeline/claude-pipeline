@@ -48,10 +48,19 @@ export function readSummaryComment(gh, pr, { prNode } = {}) {
 // The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
 // Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
-  const once = (current, retryWrite, attempt = 1) => {
+  const once = (current, retryWrite, attempt = 1, relisted = false) => {
     // a read made after a wait (attempt > 1) is refused whatever `record` is: a newer CLI may have written during it
     if (current.status === 'unsupported' && (record === undefined || attempt > 1)) {
       throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
+    }
+    // The create path with sections rendered from the comment: upsertComment lists again and PATCHes a comment another summary made since this read, with a body rendered from `absent`
+    // (its finding erased). So the comments are read once more first, and a comment found restarts the render from it; a run record on it that this write would replace is refused, as after a wait.
+    if (current.id == null && typeof sections === 'function' && !relisted) {
+      const newer = readSummaryComment(gh, pr);
+      if (newer.id != null) {
+        if (record !== undefined && newer.status === 'ok') throw new Error("the summary comment's run record changed while it was being written: run the command again");
+        return once(newer, retryWrite, 2, true);
+      }
     }
     const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
     const useSections = typeof sections === 'function' ? sections(current) : (sections !== undefined ? sections : current.sections);

@@ -434,6 +434,32 @@ test('writeRunRecord: a run record another command changed during a rate-limit w
   assert.ok(mineBody(gh).includes(encodeRecord(withCost)), 'the cost entry is still on the comment');
 });
 
+// R1-B1: no summary comment exists at the writer's read, so its sections are rendered from nothing; another summary posts one before the write, and upsertComment (which lists again) would PATCH that comment with the stale body
+const NOTE_B1 = 'Pushed to the ready PR without `pipeline redraft` first once: bbbbbbbbbbbb (a push to a ready PR starts the full CI suite).';
+const carryNote = (fresh) => `### Outcome\n\n**merged**\n\n${fresh.sections.split('\n').find((l) => l.startsWith('Pushed to the ready PR')) ?? ''}`;
+const landsAfterFirstRead = (gh, concurrent) => {
+  const listed = gh.listComments;
+  let n = 0;
+  gh.listComments = () => { n += 1; const out = listed(); if (n === 1) concurrent(); return out; };
+};
+
+test('writeRunRecord: a summary with a finding that lands between the read (no comment yet) and the create is carried, not PATCHed over by a body rendered without it', () => {
+  // failure caught: the closed-PR summary rendered from "no comment", upsertComment listed again, found the open-PR summary's comment and PATCHed it with the body that lacks the pushed-while-ready line
+  const gh = memoryGh();
+  landsAfterFirstRead(gh, () => writeSummaryComment(gh, PR, { sections: `### Outcome\n\n**awaiting-owner-merge**\n\n${NOTE_B1}` }));
+  writeRunRecord(gh, PR, { record: plain(), sections: carryNote });
+  assert.match(mineBody(gh), /\*\*merged\*\*\n\nPushed to the ready PR without `pipeline redraft` first once/);
+});
+
+test('writeRunRecord: a run record that lands between the read (no comment yet) and the create is refused, not overwritten by the record built from nothing', () => {
+  // failure caught: the create path found the other writer's comment with its record and PATCHed it with a record built before it existed (its step and cost entries lost)
+  const gh = memoryGh();
+  landsAfterFirstRead(gh, () => writeSummaryComment(gh, PR, { record: plain(), sections: `### Outcome\n\n**awaiting-owner-merge**\n\n${NOTE_B1}` }));
+  assert.throws(() => writeRunRecord(gh, PR, { record: plain(), sections: carryNote }), /run record changed/);
+  assert.match(mineBody(gh), /Pushed to the ready PR/);
+  assert.match(mineBody(gh), /\*\*awaiting-owner-merge\*\*/);
+});
+
 // merge.mjs refuses when recorder.update returns null: a cost booking nobody can read must show as a note in the block, never make the record write fail.
 test('createRunRecorder.update: a corrupt cost booking on the PR leaves the write succeeding (the record is returned, the block says the cost is unavailable)', () => {
   const gh = memoryGh([{ id: 50, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->', html_url: 'https://x/50' }]);
