@@ -7,6 +7,7 @@
 // read-then-write here is NOT atomic: re-reading right before the write (writeRunRecord) only narrows the window in which a concurrent writer's
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
+import { emptyCost, emptyTotals, costShapeProblem } from './run-cost.mjs';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
@@ -38,10 +39,22 @@ export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'bui
 }
 
 export const RESUMED_UNREADABLE = "the existing run record could not be read; started a new one, marked resumed (the merge then needs the owner's word)";
+export const COST_COMPACTED = 'the stored cost section was too big for the replacement run record: only its spend totals were carried (the per-session and per-round detail is gone)';
 export const COST_NOT_CARRIED = 'the stored cost section could not be carried into the replacement run record: the PR cost may read lower until bookings are made';
 const UNSUPPORTED = 'the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first';
 // A stored stamp reduced to {at, host, head} strings (as applyCheckpoint does), or null when it is not a plain object.
-const cleanStamp = (r) => (r !== null && typeof r === 'object' && !Array.isArray(r) ? { at: String(r.at ?? '').slice(0, 64), host: String(r.host ?? '').slice(0, 200), head: String(r.head ?? '').slice(0, 200) } : null);
+// Only string fields are copied (decode does not check the shape: an object with a null toString would throw in String()); anything else becomes ''.
+const cleanStamp = (r) => {
+  if (r === null || typeof r !== 'object' || Array.isArray(r)) return null;
+  const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  return { at: text(r.at, 64), host: text(r.host, 200), head: text(r.head, 200) };
+};
+// The spend totals of a stored cost section in the shape a booking's opening balance reads (total + retries), or null when it has none that can be trusted.
+const compactCost = (c) => {
+  if (c === null || costShapeProblem(c)) return null;
+  const total = Object.fromEntries(Object.keys(emptyTotals()).map((k) => [k, Number(c.total[k]) || 0]));
+  return { ...emptyCost(), total, retries: Number(c.retries) || 0 };
+};
 const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString(), host: String(host ?? ''), head: String(head ?? '') });
 
 // The ONE guarded writer of a run record (the recorder, `P checkpoint`, `P summary` and `P comment --kind summary` all use it). It
@@ -56,8 +69,8 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //    posted FIRST and REQUIRED: a failed post throws, nothing is written, the comment stays as it was (an invalid one stays invalid, which the gate reads as
 //    unchecked) and the next write retries. `skipResumedEvent`: the caller posted it already. Residual, not closable here: a writer whose read PREDATES
 //    the corruption can still PATCH an unmarked record over an invalid one (GitHub has no conditional edit).
-//  - `firstRead`: the caller's OWN earlier read of the comment, for a caller that builds its record without baseRecordFor (`P summary`, `P comment --kind summary`):
-//    when it was invalid the record is stamped here exactly as baseRecordFor would have, so a stale writer that PATCHed an ordinary record in between does not
+//  - `firstRead`: the caller's OWN earlier read of the comment (`P summary`, `P comment --kind summary`, `P checkpoint`): when it was invalid the record is stamped here exactly as
+//    baseRecordFor would have, and a `resumed` mark it carried is restored when the re-read lost it, so a stale writer that PATCHed an ordinary record in between does not
 //    leave the run unmarked and without an event.
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
@@ -74,6 +87,9 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     else if (fresh.status === 'invalid' || firstRead?.status === 'invalid') {
       out = { ...out, resumed: stampResumed({ host, now, head: out.head }) };
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
+    } else if (firstRead?.status === 'ok' && firstRead.record?.resumed) {
+      // the caller's first read carried the mark and a stale writer replaced it with an unmarked record before this re-read: restore it (the event below is posted for it)
+      out = { ...out, resumed: cleanStamp(firstRead.record.resumed) ?? stampResumed({ host, now, head: out.head }) };
     }
   }
   let eventPosted = false;
@@ -102,13 +118,17 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     if (fresh.status !== 'ok') throw err;
     // `out` includes the caller's own patch (and every write also adds a heartbeat and a history entry): a stored record whose own body, as stored, still fits is healthy and
     // only tips over with that growth (a large --detail, --request-file, tasks), so it stays and the error goes up: a loud failure, not the loss of its tasks, cost and history.
-    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced. It is probed without the live booking cost (a non-enumerable getter the spread
-    // leaves out): bookings are not part of the stored record, so they must not make a healthy one look unwritable.
+    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced. It is probed twice, with the live booking cost as the writer shows it and without it
+    // (the spread leaves out that non-enumerable getter, so the record's own cost section is shown): the record is the cause only when it is over the limit BOTH ways, so neither a
+    // booking list that grew nor a cost display that shrank can make a healthy one look unwritable.
     let storedIsCause = true; // a record that cannot even be cloned or serialised counts as the cause
-    try {
-      summaryBody({ ...fresh }, { record: fresh.record, sections: '', limit: GITHUB_MAX_BODY });
-      storedIsCause = false;
-    } catch { /* the stored record cannot take a write of its own */ }
+    for (const shown of [fresh, { ...fresh }]) {
+      try {
+        summaryBody(shown, { record: fresh.record, sections: '', limit: GITHUB_MAX_BODY });
+        storedIsCause = false;
+        break;
+      } catch { /* the stored record cannot take a write of its own this way */ }
+    }
     if (!storedIsCause) throw err;
     // A record that decodes but cannot be written back would fail every later write too (#1035): replace it exactly as an invalid one, a fresh record stamped resumed
     // (fail closed), the event posted first. A function `record` is built again on an invalid read, so the caller's own patch is kept; a ready-made record keeps only
@@ -120,14 +140,21 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       : { ...emptyRecord(out), ...Object.fromEntries(['step', 'outcome', 'next', 'detail', 'head'].filter((k) => k in out).map((k) => [k, out[k]])) };
     const stamp = cleanStamp(out.resumed) ?? cleanStamp(base.resumed) ?? stampResumed({ host, now, head: base.head }); // a stored `resumed: false` must not defeat the stamp
     let replacement = { ...base, resumed: stamp };
+    // When the full cost section does not fit, its spend totals are carried instead (the first booking freezes its opening balance from the stored cost, so an empty one would lose the legacy spend for good).
     if (base.cost === undefined && fresh.record.cost !== undefined) {
-      try {
-        summaryBody(fresh, { record: { ...replacement, cost: fresh.record.cost }, sections });
-        replacement = { ...replacement, cost: fresh.record.cost };
-      } catch (probe) {
-        if (probe?.code !== 'record-unwritable') throw probe;
-        warnings.push(COST_NOT_CARRIED);
+      const compact = compactCost(fresh.record.cost);
+      let carried = null;
+      for (const cost of [fresh.record.cost, compact]) {
+        if (cost === null || carried !== null) continue;
+        try {
+          summaryBody(fresh, { record: { ...replacement, cost }, sections });
+          carried = cost;
+        } catch (probe) {
+          if (probe?.code !== 'record-unwritable') throw probe;
+        }
       }
+      if (carried !== null) replacement = { ...replacement, cost: carried };
+      if (carried !== fresh.record.cost) warnings.push(carried === null ? COST_NOT_CARRIED : COST_COMPACTED);
     }
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);

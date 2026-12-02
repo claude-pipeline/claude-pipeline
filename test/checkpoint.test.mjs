@@ -555,6 +555,20 @@ test('P checkpoint: a record that turns unreadable after the command\'s read and
   assert.ok(recordWrites(s.fake).at(-1).record.resumed, 'the record written carries the resumed mark');
 });
 
+// R2-B1 / R2-F1: `P checkpoint` read the record as INVALID (baseRecordFor stamps its replacement resumed) and a stale writer PATCHed an ordinary record before the writer's
+// re-read. The builder builds on that ordinary record, so the mark must come from the first read: written back, with the run-resumed event posted.
+test('P checkpoint: a first read that saw an invalid record still ends marked resumed with the run-resumed event posted, when a stale writer PATCHed an ordinary record in between', () => {
+  const s = scenario();
+  const comments = { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[invalidSummary()], [existingSummary({ record: baseRecord() })]] };
+  s.fake.setScript(ghEntries({ prHead: s.head, extra: [comments, PATCH_77] }));
+  const r = checkpoint(s, ['--step', 'review']);
+  assertExit(r, 0);
+  assert.equal(eventWrites(s.fake).length, 1, 'the run-resumed event was posted');
+  const written = recordWrites(s.fake);
+  assert.equal(written.length, 1);
+  assert.deepEqual(written[0].record.resumed, eventWrites(s.fake)[0].event.data, 'the record written carries the mark the event records');
+});
+
 const RESUMED_EVENT = () => ({ id: 78, user: { login: 'me' }, body: renderEvent('run-resumed', `pr${PR}-aaaaaaaaaaaa`, 'This run was taken over from an earlier session.', RESUMED) });
 // the interleaving of R9-B1: the event is there, the record was then overwritten by a writer that had not seen the mark
 const withEventOnly = () => {

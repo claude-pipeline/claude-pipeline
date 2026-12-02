@@ -161,7 +161,7 @@ export const run = guarded(async (argv, ctx) => {
         throw new UsageError(err.message);
       }
     };
-    const posted = writeRunRecord(gh, pr, { record: build, skipResumedEvent: Boolean(values.resumed), retry: true, prNode: view.id });
+    const posted = writeRunRecord(gh, pr, { record: build, firstRead: existing, skipResumedEvent: Boolean(values.resumed), retry: true, prNode: view.id });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };
