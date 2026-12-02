@@ -714,6 +714,46 @@ test('#552 R1-B2: a command note whose chain resolves to no turn stays a boundar
   }
 });
 
+// #552 review round 2.
+// R2-B1. Failure caught: a command note with a NULL or MISSING parentUuid that resolves to no turn was promoted to a prompt in pass 2 and read as a visible parentless note, so a request chained under it bound to the owner's typed answer.
+// (link() fills a missing parentUuid from the entry before, so the missing shape is written without it after linking.)
+test('#552 R2-B1: an unresolved command note with a null or missing parentUuid stays hidden: a request chained under it binds nothing, in every reader', () => {
+  const runRaw = (kind, entries) => {
+    const home = tmp();
+    mkdirSync(join(home, 'p'), { recursive: true });
+    const file = join(home, 'p', 't.jsonl');
+    const linked = link(entries).map((e) => { if (e.uuid !== 'u-r2b1-note' || e.parentUuid !== undefined) return e; const { parentUuid, ...rest } = e; return rest; });
+    writeFileSync(file, `${linked.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    return KINDS[kind].bound(KINDS[kind].rec({ hook_event_name: 'UserPromptSubmit', session_id: 'sess-1', cwd: home, prompt: KINDS[kind].answer, transcript_path: file }, { home }));
+  };
+  for (const kind of Object.keys(KINDS)) {
+    for (const [name, parentUuid] of [['null parent', null], ['missing parent', undefined]]) {
+      const note = { type: 'user', uuid: 'u-r2b1-note', parentUuid, isSidechain: false, isMeta: true, message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>' }, entrypoint: 'cli', userType: 'external' };
+      const request = { ...said(KINDS[kind].ask), uuid: 'u-r2b1-req', parentUuid: note.uuid };
+      assert.equal(runRaw(kind, [note, request, { ...prompt(KINDS[kind].answer), parentUuid: request.uuid }]), false, `${kind}: ${name}, note alone`);
+      const owner = prompt('ship it');
+      const ask = { ...said(KINDS[kind].ask), uuid: 'u-r2b1-ask', parentUuid: owner.uuid };
+      const newer = { ...said(ASK59[kind]), uuid: 'u-r2b1-newer', parentUuid: note.uuid };
+      assert.equal(runRaw(kind, [owner, ask, note, newer, prompt(KINDS[kind].answer)]), false, `${kind}: ${name}, after an older ask`);
+    }
+  }
+});
+
+// R2-B2. Failure caught: command output that shows a live-database data block for another project stayed transparent, so the earlier block (project A) still bound to the owner's typed "go data <sha12>".
+test('#552 R2-B2: command output that shows a live-database block for another project makes the earlier block stale', () => {
+  const block = (project) => `Data fix\nLive-DB data · project ${project} · sql ${'a'.repeat(64)} · head - · file - · repo - · dir /w\n🗄️ Apply to LIVE ${project} — say "go data aaaaaaaaaaaa"`;
+  const owner = prompt('fix the data');
+  const shown = { ...said(block('a'.repeat(20))), uuid: 'u-r2b2-shown', parentUuid: owner.uuid };
+  const out = { type: 'user', uuid: 'u-r2b2-out', parentUuid: shown.uuid, isSidechain: false, message: { role: 'user', content: `<local-command-stdout>${block('b'.repeat(20))}</local-command-stdout>` }, entrypoint: 'cli', userType: 'external' };
+  const file = join(tmp(), 't.jsonl');
+  writeFileSync(file, linesOf([owner, shown, out, { ...prompt('go data aaaaaaaaaaaa'), parentUuid: out.uuid }]));
+  assert.equal(lastReply(file, { prompt: 'go data aaaaaaaaaaaa', skipSynthetic: true, liveDb: true }).text, '');
+  // control: the same output without a block (a /model line) stays transparent and the block still binds
+  const quiet = { ...out, content: undefined, message: { role: 'user', content: '<local-command-stdout>Set model to claude-opus</local-command-stdout>' } };
+  writeFileSync(file, linesOf([owner, shown, quiet, { ...prompt('go data aaaaaaaaaaaa'), parentUuid: quiet.uuid }]));
+  assert.match(lastReply(file, { prompt: 'go data aaaaaaaaaaaa', skipSynthetic: true, liveDb: true }).text, /project a{20}/);
+});
+
 test('#552 R1-B3: a command note in block-array form does not revive an ask across an invisible turn that opened after it', () => {
   for (const kind of STRICT) {
     const owner = prompt('ship it');

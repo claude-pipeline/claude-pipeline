@@ -332,11 +332,11 @@ const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && 
 // #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
 // provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
 // #552: the lines Claude Code writes for a slash command the owner ran between an ask and the answer (/model: an isMeta caveat, the command note, its stdout): an unplaced note whose whole text is
-// local-command blocks that show no request (surfacesAsk: output that shows an ask is a boundary like any other note). Typed words are never one (entrySource 'owner'), nor is anything with provenance
+// local-command blocks that show no request or live-database block (surfacesAsk / liveDbSurfaced: output that shows one is a boundary like any other note). Typed words are never one (entrySource 'owner'), nor is anything with provenance
 // (unplacedNote). It is no turn (the owner did not answer or reply, so the ask above stands) ONLY when its parentUuid chain resolves to a prompt (originsOf: `transparent`); a note that resolves to no
 // turn (the /clear preamble, a parent outside the window) stays the boundary it was: invisible, so a mute in the strict readers and a void in the ruling reader.
 const LOCAL_COMMAND_OPEN = /^<(local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
-const localCommandNote = (e) => unplacedNote(e) && onlyShellBlocks(promptTextOf(e), LOCAL_COMMAND_OPEN) && !surfacesAsk(promptTextOf(e));
+const localCommandNote = (e) => unplacedNote(e) && onlyShellBlocks(promptTextOf(e), LOCAL_COMMAND_OPEN) && !surfacesAsk(promptTextOf(e)) && !liveDbSurfaced(promptTextOf(e));
 const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
@@ -376,7 +376,7 @@ function invisibleNote(entries, parent, first, memo = new Map()) {
     seen.add(i);
     if (invisibleTurn(e)) verdict = true;
     else if (entrySource(e) === 'owner') verdict = false; // the owner's own prompt: the one known turn (R3-B1)
-    else if (typeof e.parentUuid !== 'string') { if (unplacedNote(e) || visibleSynthetic(e)) { verdict = false; bare = true; } else verdict = true; } // no chain: only an unplaced note / visibleSynthetic turn keeps the legacy parentless rule; a plain boundary fails closed (#905)
+    else if (typeof e.parentUuid !== 'string') { if ((unplacedNote(e) && !localCommandNote(e)) || visibleSynthetic(e)) { verdict = false; bare = true; } else verdict = true; } // no chain: only an unplaced note / visibleSynthetic turn keeps the legacy parentless rule; a plain boundary fails closed (#905), and so does an unresolved command note (#552: it reaches this walk only as an opaque prompt)
     else if (parent[i] < 0 || parent[i] >= i || seen.has(parent[i])) verdict = true; // a parent outside the window / unresolved, one that does not PRECEDE the entry (R1-B3: the owner's later answer is no ancestor), or a cycle
     else i = parent[i];
   }
