@@ -3567,7 +3567,7 @@ function cleanChildStart(c, sf, startupList, dir, ctx) {
   if (sf.kind !== 'shell' || sf.sourced || sf.candidate || sf.ambiguous || sf.joined || sf.pathSearch || c.argv.length !== 2 || (c.argv[0] !== 'zsh' && c.argv[0] !== 'bash')) return false;
   if (Object.keys(c.env ?? {}).length > 0 || (c.redirects ?? []).length > 0 || c.spawn === true || c.viaRunner || !/^(?:zsh|bash)[ \t]+[^\s;&|<>$`"'\\]+[ \t]*$/.test(c.raw ?? '')) return false;
   return startupList.every((st) => {
-    if (!st.implicit || st.ambiguous || /[$`]/.test(st.file)) return false;
+    if (!(st.implicit || st.home) || st.ambiguous || /[$`]/.test(st.file)) return false;
     const p = path.resolve(dir ?? ctx.cwd, st.file === '~' || st.file.startsWith('~/') ? ctx.home + st.file.slice(1) : st.file);
     return typeof ctx.readText(p) !== 'string' && !ctx.pathExists(p);
   });

@@ -43,6 +43,7 @@ function evaluate(command, o = {}) {
     },
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
+    ...(o.env && { env: o.env }),
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -2663,6 +2664,16 @@ test('#746 E: a plain env file keeps the directory and the names it does not ass
   const bad2 = judgedE('set -a; cd /abs; source e2e/fixtures/test-env.sh; SEED=/abs/bad.mjs; node $SEED');
   assert.equal(bad2.v.decision, 'deny');
   assert.match(bad2.v.reason, /contains a guarded command/);
+});
+
+test('#746 E: zsh on a script is a clean frame also when the hook runs under a HOME (its .zshenv is spelled with that HOME): missing allows, present refuses', () => {
+  const env = { HOME: '/home/u' };
+  const ok = judgedE('zsh /work/e.sh', E_FILES, { env });
+  assert.equal(ok.v.decision, 'allow', ok.v.reason);
+  assert.deepEqual(ok.reads, readsE('/work/e.sh', ENV_P, '/abs/seed-db.mjs'));
+  const no = judgedE('zsh /work/e.sh', { ...E_FILES, '/home/u/.zshenv': '' }, { env });
+  assert.equal(no.v.decision, 'deny');
+  assert.match(no.v.reason, MAY_BE);
 });
 
 test('#746 E: the source is read exactly once, and what decides is the text that was walked (a stub whose second read differs changes nothing)', () => {
