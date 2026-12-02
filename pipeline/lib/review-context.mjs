@@ -302,6 +302,21 @@ export function historyDiff(local, published) {
 }
 
 /**
+ * Do the item decisions of `local` match the PUBLISHED ones? The history comparison above ignores them on purpose (a publication is for changing them); a waiver that rests on the local decisions
+ * (review-round.mjs#isCatchUp: no item waits for a ruling or a fix) must not rest on ones the PR's triage comment does not hold. Compared per (round, item id) over both sides: the final decision, who
+ * must still look at it, whether it was implemented and whether it came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
+ */
+export function decisionsDiff(local, published) {
+  const key = (r, i) => `${r.n}:${i.id}`;
+  const view = (i) => canonicalJson({ decision: i.final?.decision ?? null, needsHuman: i.final?.needsHuman === true, implemented: i.implemented === true, cached: i.final?.by === 'cache' });
+  const index = (st) => new Map((st?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => [key(r, i), { id: i.id, view: view(i) }])));
+  const mine = index(local);
+  const theirs = index(published);
+  const differing = [...new Set([...mine.keys(), ...theirs.keys()])].filter((k) => mine.get(k)?.view !== theirs.get(k)?.view).map((k) => (mine.get(k) ?? theirs.get(k)).id);
+  return { same: differing.length === 0, differing };
+}
+
+/**
  * Would replacing the published state with `local` lose published history? -> { ok, lostRounds:[n], lostGrants:[n] } (always an object: test `.ok`).
  * ok when every published round is present locally with the same (n, toHead, contentHashAtToHead) and every published `ownerGrant` is equal
  * on the local round. Item decisions may differ (that is what a publication is for); extra local rounds and grants are fine.
