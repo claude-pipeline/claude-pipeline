@@ -916,8 +916,9 @@ test('#898 R3-B1: a turnOrigin-human stdout entry under a parentless plain-bound
 // prompt" and the round request one slot earlier was lost: the grant was silently not recorded and the next round was refused until the owner typed it a third time.
 test('#402: an owner-typed prompt nothing answered is skipped, so the ask before it still binds (merge, round, past round)', () => {
   for (const kind of STRICT) {
-    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt('oops typo')])), true, `${kind}: one unanswered typo`);
-    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt('oops typo'), prompt('oops typo 2')])), true, `${kind}: two unanswered typos`);
+    const typo = KINDS[kind].answer.slice(0, -1); // ("extra roun", "merg": a near-miss of the answer being recorded)
+    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(typo)])), true, `${kind}: one unanswered typo`);
+    assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(typo), prompt(KINDS[kind].answer.slice(0, -2))])), true, `${kind}: two unanswered typos`);
     // Failure caught: an unanswered prompt that was itself an answer (already recorded) must not let a second answer reach back to the same ask.
     assert.equal(run(kind, withOwner(kind, [prompt('ship it'), said(KINDS[kind].ask), prompt(KINDS[kind].answer)])), false, `${kind}: an unanswered answer is a boundary`);
   }
@@ -937,6 +938,21 @@ test('#402: a typed prompt that got any assistant output, or a prompt that is no
     const ask = [prompt('ship it'), said(KINDS[kind].ask)];
     assert.equal(run(kind, withOwner(kind, [...ask, prompt('task finished', NOTICE)])), false, `${kind}: an unanswered harness notice`);
     assert.equal(run(kind, withOwner(kind, [...ask, prompt('queued note', FUTURE)])), false, `${kind}: an unanswered prompt of unknown source`);
+  }
+});
+
+// R1-B1. Failure caught: any unanswered owner text was skipped, so an orphaned "Leave #58 open. Switch to #59." (a withdrawn or crash-orphaned prompt) or "do not merge" no longer voided the request for #58 and
+// a later bare answer bound it: a wrong-PR approval instead of one re-ask. Only a near-miss of the answer being recorded is a typo; a different number is a different instruction.
+// R1-F1. Failure caught: "unanswered" meant "no entry chained to the prompt", so a reply whose parentUuid chain does not resolve (dropped from every slot, yet possibly shown) still let the older request bind.
+test('#402: an unanswered prompt that is not a near-miss of the answer, or whose reply entry does not chain, still hides the ask before it', () => {
+  for (const kind of STRICT) {
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    for (const words of ['Leave #58 open. Switch to #59.', 'do not merge', 'oops typo', `${KINDS[kind].answer} 59`]) {
+      assert.equal(run(kind, withOwner(kind, [...ask, prompt(words)])), false, `${kind}: an unanswered "${words}" is a boundary`);
+    }
+    const typo = prompt(KINDS[kind].answer.slice(0, -1));
+    assert.equal(run(kind, withOwner(kind, [...ask, typo, said('Here you go.')])), false, `${kind}: a reply that does not chain still answered the typo`);
+    assert.equal(run(kind, withOwner(kind, [...ask, typo, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: a reply whose parent is outside the window`);
   }
 });
 

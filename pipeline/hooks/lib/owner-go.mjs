@@ -584,6 +584,21 @@ function originsOf(entries) {
 export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, prompt, skipSynthetic = false, liveDb = false } = {}) {
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
+// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? Same digits (a different PR or round number is a different instruction) and a case-insensitive edit distance of at most 2,
+// under half the answer's length, so "merg" / "extra rund" are, and "do not merge" / "Leave #58 open. Switch to #59." are not.
+function nearMiss(typed, answer) {
+  const norm = (t) => plain(t).toLowerCase().replace(/\s+/g, ' ');
+  const a = norm(typed);
+  const b = norm(answer);
+  if (a.length === 0 || a.replace(/\D/g, '') !== b.replace(/\D/g, '') || Math.abs(a.length - b.length) > 2) return false;
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length] <= 2 && row[b.length] * 2 < b.length;
+}
 function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}) {
   const { origin, parent, forward } = originsOf(entries);
   const verdicts = new Map(); // memoised hidden(i), shared by every chain walk (#246)
@@ -658,11 +673,14 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   // R2-B1: a flagged summary (plainBoundary) is never the current submission, whatever its text: a hidden one whose text equals the answer must not hide the request above it. (A legacy typed prompt of unknown source still is one.)
   const current = newest?.kind === 'slot' && !plainBoundary(newest.e) && newest.content.length === 0 && (prompt === undefined || plain(prompt) === promptTextOf(newest.e));
   let candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
-  // #402: a prompt the owner TYPED that nothing ever answered (no entry chains to it: a typo resubmitted seconds later) showed the owner nothing, so the request before it is still the last thing they saw:
-  // trailing slots of that kind are skipped, but only by the strict readers (merge, round: the ruling reader keeps "an owner turn between the ask and the answer is a boundary") and never one that itself
-  // reads as an answer (it may be recorded already: a second answer must not revive the ask). Any assistant output (even text without a request line, a tool call or a result) makes the slot a real turn, and a harness / synthetic / unknown-source
-  // prompt is never skipped: an older request is still never revived by a later answer.
-  const unansweredTyped = (x) => !skipSynthetic && !x.promoted && x.turn.kind === 'slot' && !plainBoundary(x.turn.e) && x.turn.content.length === 0 && entrySource(x.turn.e) === 'owner' && !readsAsAnswer(promptTextOf(x.turn.e));
+  // #402: a prompt the owner TYPED that nothing ever answered (no entry sits between it and the next prompt entry: a typo resubmitted seconds later) showed the owner nothing, so the request before it is
+  // still the last thing they saw: trailing slots of that kind are skipped, but only by the strict readers (merge, round: the ruling reader keeps "an owner turn between the ask and the answer is a boundary")
+  // and only when the typed text is a NEAR-MISS of the answer being recorded (nearMiss: "extra rund" then "extra round"). Any other unanswered owner text ("Leave #58 open. Switch to #59.", "do not merge")
+  // stays a boundary: the assistant's silence is no evidence it was a typo. Never one that itself reads as an answer (it may be recorded already: a second answer must not revive the ask). Unanswered is
+  // POSITIONAL (R1-F1): any user / assistant entry before the next prompt entry makes the slot a real turn, even one whose parent chain does not resolve (dropped from the slot, but possibly shown to the
+  // owner); a harness / synthetic / unknown-source prompt is never skipped: an older request is still never revived by a later answer.
+  const unanswered = (x) => { for (let j = x.turn.pos + 1; j < entries.length && !isPromptEntry(entries[j]); j++) if (entries[j]?.type === 'user' || entries[j]?.type === 'assistant') return false; return true; };
+  const unansweredTyped = (x) => !skipSynthetic && prompt !== undefined && !x.promoted && x.turn.kind === 'slot' && !plainBoundary(x.turn.e) && x.turn.content.length === 0 && entrySource(x.turn.e) === 'owner' && !readsAsAnswer(promptTextOf(x.turn.e)) && nearMiss(promptTextOf(x.turn.e), prompt) && unanswered(x);
   while (candidates.length > 0 && unansweredTyped(candidates[candidates.length - 1])) candidates = candidates.slice(0, -1);
   const last =candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
   // R2-B1: assistant text of ANY other visible slot after the selected slot's last SHOWN entry was the last thing the owner was shown: the selected request is stale, exactly like a mute.
@@ -979,7 +997,7 @@ export function queuedNudge(input) {
 // #402: the owner's prompt reads as an "extra round" / past-round approval but neither recorder wrote anything: the reply before it did not end with the matching request line (a typed message in
 // between that was answered, a notice, a tool-only turn, or the agent never asked). Said to the agent, never blocking, so the owner is not left typing the words again with no word back.
 // The `merge` case already says so ("binds nothing"); the ruling case has RULING_NUDGE. Not said for a prompt that is evidently not the owner's.
-export const ROUND_UNRECORDED_NUDGE = '[claude-pipeline owner-go] this reads as an extra-round or past-round approval, but nothing was recorded for it: the reply right before it did not end with the matching request line. Run `P triage round-request` (or `P triage round-request --past`) again, show its line as the reply\'s last line, and ask the owner once more.';
+export const ROUND_UNRECORDED_NUDGE = '[claude-pipeline owner-go] this reads as an extra-round or past-round approval, but nothing was recorded for it. A round approval is recorded only when the reply right before it ENDS with the matching request line: "extra round" (or "grant round") goes with the 🔁 "Extra review round needed" line, "approve past round" with the 🔂 "Approve past review round" line, and any PR or round number the owner names must be that line\'s own. Run `P triage round-request` (or `P triage round-request --past`) again, show its line as the reply\'s last line, and ask the owner once more with the words that go with it.';
 export function roundUnrecordedNudge(input) {
   try {
     if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
