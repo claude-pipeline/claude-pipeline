@@ -246,3 +246,13 @@ test('R5-B2: a PR merged between the PR read and the run listing (every run unli
   assert.equal(r.json.pushedWhileReady, undefined);
   assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
 });
+
+test('R6-B3: a PR merged after the PR read, so every run now links only to another PR, keeps the line the earlier summary held', () => {
+  // failure caught: runs linked [this PR, another] come back linked to the other PR only, none counts as this PR's, the clean result carried no noVerdict, and the earlier finding was erased
+  const other = pushedReady.map((x) => ({ ...x, pull_requests: [{ number: PR + 1 }] }));
+  const fake = gh({ runs: other, comments: [earlierComment(EARLIER_LINE)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
+});
