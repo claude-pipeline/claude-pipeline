@@ -9,7 +9,7 @@ import { MARKERS } from './render.mjs';
 import { applyCostPatch, costMoneyProblem, costReport, emptyCost, costShapeProblem } from './run-cost.mjs';
 import { classifyBookings, costBookingProblem, isBookingComment, parseEvent, renderEvent } from './run-events.mjs';
 import { decodeRecord } from './run-record.mjs';
-import { VIEW_FIELDS } from './run-progress.mjs';
+import { DRIFT, VIEW_FIELDS } from './run-progress.mjs';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // Key-sorted JSON: two cost sections are "the same" when this text is.
@@ -88,7 +88,6 @@ export function legacyBase(comments, viewer, pr, live = {}) {
   return { baseDecision: { kind: 'base', cost: structuredClone(sections[0]) }, warnings };
 }
 
-const DRIFT = 'the run record\'s cost changed after the first booking (an older CLI booked here?): that spend is not in this total';
 
 // The cost of a PR, the ONE reader every display uses. `prNode`: the PR's live node id, or a function returning it (called at most once, only when the viewer wrote at least one booking comment: a PR
 // without one costs no read). -> { mode: 'legacy', warnings } (no booking: the caller shows the run record's own cost section, as main does) | { mode: 'bookings', cost, contributions: Map<id, totals>, warnings }

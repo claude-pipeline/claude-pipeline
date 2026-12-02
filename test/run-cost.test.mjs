@@ -160,6 +160,34 @@ test('readGuardLog: counts only the named sessions, per session', () => {
   assert.equal(readGuardLog(file, []).blocks, 0);
 });
 
+// Failure caught (#1037): a session id that is also an Object.prototype name (SESSION_RE allows them) read the inherited function, the count became a string, setGuardBlocks threw and every later summary write failed.
+test('readGuardLog: a session named like an Object.prototype member counts as a number and setGuardBlocks takes it', () => {
+  const file = join(tmp(), 'guard-log.jsonl');
+  const ids = ['toString', 'constructor', '__proto__', 'hasOwnProperty'];
+  writeFileSync(file, [...ids.map((id) => logLine(id)), logLine('toString')].join('\n') + '\n');
+  const r = readGuardLog(file, [...ids, 'quiet']);
+  assert.equal(r.blocks, 5);
+  for (const [id, n] of [['toString', 2], ['constructor', 1], ['__proto__', 1], ['hasOwnProperty', 1], ['quiet', 0]]) {
+    assert.equal(Object.getOwnPropertyDescriptor(r.bySession, id)?.value, n, id);
+  }
+  const cost = setGuardBlocks(emptyCost(), r.blocks, r.bySession);
+  assert.equal(Object.getOwnPropertyDescriptor(cost.guardBySession, 'toString').value, 2);
+  assert.equal(costShapeProblem(cost), null);
+});
+
+// Failure caught (#1037): the replay merge read `merged[id]` on a plain object, so a session named `__proto__` was never stored (the assignment set the prototype) and its denies fell out of the total.
+test('setGuardBlocks merge: a session named like an Object.prototype member keeps its count and joins the total', () => {
+  const base = setGuardBlocks(emptyCost(), 2, { toString: 2 });
+  // (an object literal's `__proto__:` sets the prototype, so build the replayed map with own properties)
+  const replay = Object.fromEntries([['toString', 1], ['__proto__', 4], ['constructor', 3]]);
+  const merged = setGuardBlocks(base, 0, replay, { merge: true, full: {} });
+  for (const [id, n] of [['toString', 2], ['__proto__', 4], ['constructor', 3]]) {
+    assert.equal(Object.getOwnPropertyDescriptor(merged.guardBySession, id)?.value, n, id);
+  }
+  assert.equal(merged.guardBlocks, 9);
+  assert.equal(costShapeProblem(merged), null);
+});
+
 test('readGuardLog: malformed lines are skipped and counted, never trusted or thrown', () => {
   const file = join(tmp(), 'guard-log.jsonl');
   writeFileSync(file, [logLine('s1'), '{not json', '', JSON.stringify({ session: 42 }), '[]', 'null', logLine('s1')].join('\n'));
@@ -229,7 +257,13 @@ const stateful = (s, comments = [], repos = {}) => {
 const ensureStateful = (s) => (typeof s.fake.comments === 'function' ? s : stateful(s));
 function existing(record, sections = '') {
   let body = '';
-  writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections });
+  try {
+    writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections });
+  } catch (err) {
+    // a fixture record whose comment is over the size limit (#1003's "too big to freeze" base): writeSummaryComment refuses it (#1035), the decoder needs only the marker and the record
+    if (err.code !== 'record-unwritable') throw err;
+    body = `${MARKERS.summary}\n\n${encodeRecord(record)}`;
+  }
   return { id: 77, user: { login: 'me' }, body, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' };
 }
 // The PR already holds this summary comment (and nothing else): a fresh stateful gh.
