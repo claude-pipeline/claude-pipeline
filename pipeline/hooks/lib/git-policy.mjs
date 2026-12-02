@@ -3559,6 +3559,8 @@ function plainSourceNames(c, cmds, i, sf, dir, ctx, str) {
   const opts = { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: false };
   if (writtenTo(ctx.writeFrames, abs, opts) !== null || ctx.pathExists(abs + '.zwc') || writtenTo(ctx.writeFrames, abs + '.zwc', opts) !== null) return null;
   // what came before it in this frame: nothing that gives a name an attribute, reads the shell differently, defines a function or runs text of its own
+  // (a directory the line itself chose with a `cd`: a bare `. ./env.sh; git push` keeps the refusal of today, test/guard-followups-492.test.mjs)
+  if (!cmds.slice(0, i).some((x) => x.argv.length > 0 && baseName(x.argv[0]) === 'cd')) return null;
   if (definesFunction(str, cmds) || cmds.slice(0, i).some((x) => isStateHazard(x) || (x.argv.length > 0 && SOURCE_CALLER_WORDS.has(baseName(x.argv[0]))))) return null;
   return plainEnvFile(w.text, { env: ctx.env });
 }
