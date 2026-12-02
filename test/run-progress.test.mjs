@@ -648,7 +648,8 @@ for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a st
 
 // The real github wrapper over a scripted gh that REMEMBERS the comments. The first PATCH answers a secondary rate limit; `duringWait` runs inside the
 // (faked) wait, the moment another writer gets in. `limitedVerb: 'POST'` rate-limits the first POST (the run-resumed event) instead of the first PATCH.
-function limitedGh(initial, duringWait, limitedVerb = 'PATCH') {
+// `stored`: GitHub STORED that first write and still answered it with the rate limit (the retry then meets its own write).
+function limitedGh(initial, duringWait, limitedVerb = 'PATCH', stored = false) {
   const comments = initial.map((c) => ({ ...c }));
   let patches = 0;
   let posts = 0;
@@ -661,16 +662,20 @@ function limitedGh(initial, duringWait, limitedVerb = 'PATCH') {
     if (line.includes('comments --paginate')) return reply(comments);
     if (line.startsWith('api -X PATCH')) {
       patches += 1;
-      if (limitedVerb === 'PATCH' && patches === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+      const limited = limitedVerb === 'PATCH' && patches === 1;
+      if (limited && !stored) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       const target = comments.find((c) => `repos/${ID.repo}/issues/comments/${c.id}` === args[3]);
       target.body = JSON.parse(opts.input).body;
+      if (limited) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       return reply({ id: target.id, html_url: `https://x/${target.id}` });
     }
     if (line.startsWith('api -X POST')) {
       posts += 1;
-      if (limitedVerb === 'POST' && posts === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+      const limited = limitedVerb === 'POST' && posts === 1;
+      if (limited && !stored) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       next += 1;
       comments.push({ id: next, user: { login: 'me' }, body: JSON.parse(opts.input).body });
+      if (limited) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
       return reply({ id: next, html_url: `https://x/${next}` });
     }
     throw new Error(`unexpected ${line}`);
@@ -711,4 +716,26 @@ test('writeRunRecord { retry: true }: an attempt that read an unreadable record 
   const events = comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
   assert.equal(events.length, 1, 'and the run-resumed event the merge gate needs was posted');
   assert.ok(out.warnings.includes(RESUMED_UNREADABLE), 'and the unreadable-record warning is still reported');
+});
+
+test('writeRunRecord { retry: true }: a summary write GitHub stored but answered with a rate limit is not applied again (one history entry, no second PATCH)', () => {
+  const seeded = { id: 7, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord(plain())}` };
+  const { gh, comments, patches } = limitedGh([seeded], () => {}, 'PATCH', true);
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  const before = readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record.history.length;
+  const out = writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  const written = readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record;
+  assert.equal(written.history.length, before + 1, 'the checkpoint is on the history once: a second one would evict a genuine entry from a full history');
+  assert.equal(patches(), 1, 'the retry saw its own write and sent nothing');
+  assert.equal(out.action, 'updated');
+  assert.equal(out.record.step, 'review');
+});
+
+test('writeRunRecord { retry: true }: a run-resumed event GitHub stored but answered with a rate limit is not posted again', () => {
+  const { gh, comments, posts } = limitedGh([{ id: 7, user: { login: 'me' }, body: INVALID_BODY }], () => {}, 'POST', true);
+  writeRunRecord(gh, PR, { record: plain(), retry: true, host: 'pc-1', now: NOW });
+  const events = comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
+  assert.equal(events.length, 1, 'the event comment is append-only: a second one is a duplicate');
+  assert.equal(posts(), 1, 'the retry found its stored event and did not post');
+  assert.equal(readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record.resumed.host, 'pc-1');
 });

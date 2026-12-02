@@ -7,8 +7,8 @@
 // read-then-write here is NOT atomic: re-reading right before the write (writeRunRecord) only narrows the window in which a concurrent writer's
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
-import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
-import { postEvent, readResumedEvidence } from './run-events.mjs';
+import { adoptRecord, applyCheckpoint, emptyRecord, encodeRecord } from './run-record.mjs';
+import { parseEvent, postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
@@ -70,23 +70,34 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // The retry re-runs the WHOLE attempt below (fresh read -> build -> resumed stamp -> event -> write) inside one gh.retrying(): a body built before a wait of up to a
-// minute would erase whatever another writer put on the comment meanwhile (#276). Only two facts are carried from one attempt to the next: that the
-// run-resumed event was posted (it is append-only: a re-run must not post it twice), and that an attempt read an unreadable record and so needed the resumed stamp
-// (when its event post is rate limited the next attempt may read an ordinary record, and must still stamp and post, as for an invalid `firstRead`). A gh without `retrying` (a test fake) runs the attempt once.
+// minute would erase whatever another writer put on the comment meanwhile (#276). Only three facts are carried from one attempt to the next: (1) the run-resumed event
+// (posted, or its POST attempted and threw: it is append-only, so a re-run must not post it twice; after a thrown POST the next attempt looks for the viewer's event with that id
+// first, as GitHub may have stored it and still answered with the rate limit); (2) that an attempt read an unreadable record and so needed the resumed stamp (when its event post is
+// rate limited the next attempt may read an ordinary record, and must still stamp and post, as for an invalid `firstRead`); (3) the record the last attempt SENT when its write threw
+// (the same ambiguity: when the fresh read already holds exactly that record the write landed, and the retry returns it instead of building it again, which would add a second
+// heartbeat and history entry). A gh without `retrying` (a test fake) runs the attempt once.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
   let eventPosted = false;
   let stampNeeded = false;
+  let eventTried = false;
+  let sent = null;
   const attempt = () => writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, {
     eventAlreadyPosted: () => eventPosted, markEventPosted: () => { eventPosted = true; },
     stampWasNeeded: () => stampNeeded, markStampNeeded: () => { stampNeeded = true; },
+    eventWasTried: () => eventTried, markEventTried: () => { eventTried = true; },
+    sentRecord: () => sent, markSent: (r) => { sent = r; },
   });
   return retry && typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
 }
 
-// One read -> build -> write attempt of writeRunRecord. `event` is the only state that outlives an attempt (the event posted, the stamp needed). The write inside never retries on its own.
+// One read -> build -> write attempt of writeRunRecord. `event` is the only state that outlives an attempt (see the three facts above). The write inside never retries on its own.
 function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, prNode }, event) {
   const fresh = readSummaryComment(gh, pr, { prNode });
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
+  // an earlier attempt's write threw but may have landed: the fresh record is exactly what it sent, so the write is done
+  if (event.sentRecord() && fresh.status === 'ok' && encodeRecord(fresh.record) === encodeRecord(event.sentRecord())) {
+    return { id: fresh.id, url: fresh.url, action: 'updated', record: event.sentRecord(), cost: fresh.cost, warnings: [], fresh };
+  }
   let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
   if (!out.resumed) {
@@ -102,12 +113,19 @@ function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEv
   }
   const postEventFor = (r) => {
     if (r.resumed && !skipResumedEvent && !event.eventAlreadyPosted() && !(fresh.status === 'ok' && fresh.record.resumed)) {
-      postResumedEvent(gh, pr, r.resumed);
+      const id = resumedEventId(pr, r.resumed);
+      const me = event.eventWasTried() ? gh.viewer() : null;
+      const stored = me !== null && gh.listComments(pr).some((c) => c.user?.login === me && parseEvent(c.body)?.kind === 'run-resumed' && parseEvent(c.body).id === id);
+      if (!stored) {
+        event.markEventTried();
+        postResumedEvent(gh, pr, r.resumed);
+      }
       event.markEventPosted();
     }
   };
   postEventFor(out);
   try {
+    event.markSent(out);
     return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
@@ -163,14 +181,16 @@ function writeRunRecordOnce(gh, pr, { record, sections, host, now, skipResumedEv
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
+    event.markSent(replacement);
     return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
   }
 }
 
 // The append-only evidence that this run was resumed: one new comment, never edited. Throws when it cannot be posted. The event id is built from
 // the head text, which is not shape-checked on decode, so it is reduced to the id alphabet: a malformed head can never block the post.
+const resumedEventId = (pr, { at, head }) => `pr${pr}-${String(head ?? '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12) || 'unknown'}-${Date.parse(at) || 0}`;
 export const postResumedEvent = (gh, pr, { at, host, head }) => postEvent(
-  gh, pr, 'run-resumed', `pr${pr}-${String(head ?? '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12) || 'unknown'}-${Date.parse(at) || 0}`,
+  gh, pr, 'run-resumed', resumedEventId(pr, { at, head }),
   'This run was taken over from an earlier session: the owner must say "merge" for it.', { at, host, head },
 );
 
