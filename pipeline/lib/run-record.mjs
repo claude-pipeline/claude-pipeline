@@ -5,7 +5,7 @@
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { MARKERS, clip, line } from './render.mjs';
 import { MAX_PROOFS, MAX_PROOF_STEP } from './config.mjs';
-import { addCostEntry, deductBookedTranscript, addRetries, addSessions, costLines, costShapeProblem, setGuardBlocks } from './run-cost.mjs';
+import { applyCostPatch, costLines, costShapeProblem } from './run-cost.mjs';
 
 export const RECORD_VERSION = 1;
 
@@ -208,12 +208,27 @@ export function bindRecord(record, { repo, pr, branch }) {
 //  - { record: <it, repo set to the live slug>, warnings: [moved] }: the repo is the ONLY mismatch (same pr and branch), so the repo was renamed or
 //    transferred and this is still the PR's own summary comment: every field (booked cost, sessions, step, resumed ...) is carried over (#641);
 //  - { record: null, warnings: [does not belong] }: another PR / branch (or no recorded repo to compare): the caller starts a fresh record.
+// `live.repoName` (optional, a caller that has gh): slug -> the name GitHub answers for it (a renamed repository's old slug redirects). With it, a repo-only mismatch is a rename only when the answer is the
+// live slug (a record copied from another repository's PR with the same number and branch is not: it is replaced, #1043); a lookup that fails adopts as before, with a warning.
 export function adoptRecord(record, live) {
   const reasons = bindRecord(record, live);
   if (reasons.length === 0) return { record, warnings: [] };
   const repoOnly = reasons.length === 1 && reasons[0].startsWith('repo:') && typeof record.repo === 'string' && record.repo !== '';
   if (repoOnly) {
-    return { record: { ...record, repo: live.repo }, warnings: [`the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
+    const warnings = [];
+    if (typeof live.repoName === 'function' && record.repo.toLowerCase() !== String(live.repo).toLowerCase()) {
+      let name;
+      try {
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(record.repo)) throw new Error('not a slug');
+        name = String(live.repoName(record.repo)).trim();
+      } catch {
+        warnings.push(`could not confirm that ${JSON.stringify(record.repo)} is this repository renamed: carried the run record over unchecked`);
+      }
+      if (name !== undefined && name.toLowerCase() !== String(live.repo).toLowerCase()) {
+        return { record: null, warnings: [`the existing run record does not belong to this PR (repo: the record says ${JSON.stringify(record.repo)}, which GitHub does not say was renamed to ${JSON.stringify(live.repo)}); started a new one`] };
+      }
+    }
+    return { record: { ...record, repo: live.repo }, warnings: [...warnings, `the repo moved (the run record said ${JSON.stringify(record.repo)}, the PR is in ${JSON.stringify(live.repo)}): carried the run record over`] };
   }
   return { record: null, warnings: [`the existing run record does not belong to this PR (${reasons.join('; ')}); started a new one`] };
 }
@@ -329,16 +344,7 @@ export function applyCheckpoint(record, patch, { host, now }) {
   if (patch.cliVersion !== undefined) next.cliVersion = patch.cliVersion;
   if (patch.cost != null) {
     if (!isPlainObject(patch.cost)) throw new Error('cost must be an object');
-    let cost = next.cost;
-    if (patch.cost.entry !== undefined) {
-      let entry = patch.cost.entry;
-      if (patch.cost.transcript !== undefined) ({ cost, entry } = deductBookedTranscript(cost, entry, patch.cost.transcript));
-      cost = addCostEntry(cost, entry);
-    }
-    if (patch.cost.retries !== undefined) cost = addRetries(cost, patch.cost.retries);
-    if (patch.cost.sessions !== undefined) cost = addSessions(cost, patch.cost.sessions);
-    if (patch.cost.guardBlocks !== undefined) cost = setGuardBlocks(cost, patch.cost.guardBlocks, patch.cost.guardBySession);
-    next.cost = cost;
+    next.cost = applyCostPatch(next.cost, patch.cost);
   }
   // A resumed record stays resumed: `null` / absent never clears it (only a record made fresh can lack it).
   if (patch.resumed != null) {
@@ -356,12 +362,12 @@ export function applyCheckpoint(record, patch, { host, now }) {
 // when it belongs to this PR, or when only the repo differs (a rename / transfer: kept whole, bound to the live slug, adoptRecord);
 // otherwise a fresh one is made from what the caller knows. An outcome that is not in
 // OUTCOMES is still shown in the comment, but never enters the record: it only adds a warning.
-export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, sessions, guardBlocks, guardBySession }) {
+export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, outcome, detail, agentLogLine, host, now, repoName }) {
   const warnings = [];
   let base = existing;
   let carriedResumed = null;
   if (base) {
-    const adopted = adoptRecord(base, { repo, pr, branch });
+    const adopted = adoptRecord(base, { repo, pr, branch, repoName });
     warnings.push(...adopted.warnings);
     if (!adopted.record) carriedResumed = base.resumed ?? null; // (a branch rename must not clear the merge gate's resumed mark: it is still this PR's summary comment)
     base = adopted.record;
@@ -371,8 +377,7 @@ export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, ou
   if (carriedResumed) patch.resumed = carriedResumed;
   if (head) patch.head = head;
   if (agentLogLine !== undefined) patch.agentLogLine = agentLogLine;
-  // Sessions named now join the ones already recorded; `guardBlocks` / `guardBySession` (counted by the caller from the guard log) replace the old counts.
-  if (sessions?.length || guardBlocks !== undefined) patch.cost = { ...(sessions?.length ? { sessions } : {}), ...(guardBlocks !== undefined ? { guardBlocks, ...(guardBySession !== undefined ? { guardBySession } : {}) } : {}) };
+  // (the run's sessions and guard-deny counts are cost bookings, posted by `P summary`; the record's cost section is never written here)
   if (OUTCOMES.includes(outcome)) {
     patch.outcome = outcome;
     patch.step = OUTCOME_STEP[outcome];
@@ -387,7 +392,9 @@ export function recordForOutcome(existing, { repo, pr, branch, baseRef, head, ou
 
 // ---- the status block (what a person sees at the top of the summary comment) ------------------
 
-export function renderStatusBlock(record) {
+// `cost` (a prCost result) is the cost to show: `bookings` shows the replay of the append-only bookings, `legacy` (or left out) the record's own cost section. An unavailable cost
+// shows as one line saying so, never an error: a display must not make a write fail.
+export function renderStatusBlock(record, { cost } = {}) {
   const r = record;
   const head = r.head ? `\`${line(String(r.head).slice(0, 7)).replace(/`/g, "'")}\`` : '—';
   const done = (r.tasks ?? []).filter((t) => t.done === true).length;
@@ -403,7 +410,8 @@ export function renderStatusBlock(record) {
   ];
   if (f) out.push(`- **In flight:** ${line(f.kind, LIMITS.text)} on ${line(f.host, LIMITS.text)} since ${line(f.startedAt, LIMITS.text)}${f.maxMinutes ? ` (max ${line(f.maxMinutes, LIMITS.text)} min)` : ''}`);
   for (const p of Array.isArray(r.proofs) ? r.proofs : []) out.push(`- ${proofLine(p)}`);
-  out.push(...costLines(r.cost));
+  if (cost?.unavailable !== undefined) out.push(`- cost unavailable: ${line(cost.unavailable, 200)}`);
+  else out.push(...costLines(cost?.mode === 'bookings' ? cost.cost : r.cost));
   if (r.detail) out.push(`- **Detail:** ${line(r.detail, LIMITS.text)}`);
   out.push(
     `- **Host:** ${r.heartbeat?.host ? line(r.heartbeat.host) : '—'} · **Heartbeat:** ${r.heartbeat?.at ? line(r.heartbeat.at) : '—'}`,
