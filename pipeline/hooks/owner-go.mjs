@@ -8,7 +8,7 @@
 // agent can run `P merge` with the matching flags; nothing is printed otherwise, except (#128) one line when the owner's prompt reads as a ruling
 // answer that nothing was recorded for (the agent must ask again), and (#191) one line when the owner's "merge", "extra round" or ruling answer was typed
 // while the agent was still working (a queued prompt records nothing), and (#402) one line when an "extra round" / past-round approval recorded nothing because no matching request line was shown,
-// and (#497) one line when the owner's prompt carries a merge request this session's last reply did not show (pasted from another session: nothing is recorded from it).
+// and (#497) one line when the owner's prompt carries a merge request block together with an approval word (a "merge" typed with a pasted block records nothing, whoever printed the block).
 // (#261) The SAME script is also registered on PostToolUse for AskUserQuestion (click-to-approve, lib/owner-go-click.mjs): the owner's click on a dialog the pipeline
 // issued is verified against the transcript and recorded like the typed words (lib/owner-go-click-hook.mjs). PostToolUse plain stdout does NOT reach the model, so the line goes out as JSON hookSpecificOutput.additionalContext (R1-F1): one line says the
 // click is recorded, declined (nothing approved), received and verified when used (#472: Claude Code 2.1.323 writes the answer to the transcript only after this hook returns, so the
@@ -24,10 +24,10 @@ async function onPrompt(input) {
   const round = recordRoundGrant(input);
   const past = recordPastRoundGrant(input); // (the 🔂 line and the 🔁 line are exclusive: at most one of round / past records)
   // (#191 F3) a queued answer records nothing; its nudge takes precedence over the ruling nudge
-  // (#497) a merge request pasted from another session records nothing; said once when no usable record was written (a record with a repo means the request was this session's)
+  // (#497) a "merge" typed together with a pasted request block records nothing; said once when no usable record was written
   const nudge = ruling || round || past ? null : (queuedNudge(input) ?? (record?.requests?.some((q) => q.repo) ? null : pastedRequestNudge(input)) ?? rulingNudge(input) ?? roundUnrecordedNudge(input));
   if (ruling) process.stdout.write(`[claude-pipeline owner-go] the owner's ruling is recorded for ${ruling.repo} #${ruling.pr}: ${ruling.ids.join(', ')} (pass words from it as --owner-quote).\n`);
-  // (a ruling is recorded for ANY short answer after a ruling request, so a merge block pasted from another session can read as one: the pasted line is still said)
+  // (a ruling is recorded for ANY short answer after a ruling request, so a pasted merge block can read as one: the pasted line is still said)
   if (ruling && !record?.requests?.some((q) => q.repo)) {
     const pasted = pastedRequestNudge(input);
     if (pasted) process.stdout.write(`${pasted}\n`);

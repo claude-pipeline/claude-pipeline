@@ -226,8 +226,8 @@ test('#191 B1: the hook prints the queued nudge and records nothing for a queued
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept' }).stdout, `${RULING_NUDGE}\n`);
 });
 
-// #497: a merge request pasted from another session binds nothing (the binding is to THIS session's last reply). Without the line the owner's "merge" looked like it worked until `P merge` refused it.
-test('#497: a merge request block in the prompt that this session did not show gets the pasted nudge and no record; typed "merge" after this session\'s own lines, or its own block pasted back, does not', (t) => {
+// #497: a "merge" typed together with a pasted merge request block binds nothing (the binding is to a bare "merge" right after THIS session's reply that ENDS with the lines). Without the line the owner's "merge" looked like it worked until `P merge` refused it.
+test('#497: a request block plus an approval word in the prompt gets the pasted nudge and no record, whoever showed the block; a bare typed "merge", or a quoted block with no approval word, does not', (t) => {
   const OTHER = mergeRequest(77, 'f'.repeat(40), ITEMS);
   const pasted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge` });
   assert.equal(pasted.status, 0);
@@ -235,9 +235,17 @@ test('#497: a merge request block in the prompt that this session did not show g
   assert.equal(pasted.stdout, `${PASTED_NUDGE}\n`);
   const typed = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: 'merge' });
   assert.notEqual(typed.record, null, 'the typed word still records');
-  assert.doesNotMatch(typed.stdout, /pasted from another session/);
+  assert.doesNotMatch(typed.stdout, /typed together with a pasted request block/);
   const own = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${MERGE_ASK}\nmerge` });
-  assert.doesNotMatch(own.stdout, /pasted from another session/, 'this session\'s own block is no news');
+  // R1-F2: the multi-line prompt records nothing even when this session showed the lines, so the owner is told (the same line, whoever showed the block)
+  assert.equal(own.record, null, 'a block pasted back with "merge" records nothing');
+  assert.equal(own.stdout, `${PASTED_NUDGE}\n`, 'this session\'s own block pasted back with "merge" is said too');
+  // R1-F1: a block quoted as context with a question and no approval word is not an answer: no line
+  const quoted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `The other session ended with:\n${OTHER}\nWhat is still blocking it?` });
+  assert.equal(quoted.record, null);
+  assert.equal(quoted.stdout, '', 'no approval word outside the request lines: nothing said');
+  // an approval word that is only part of a question is no approval either
+  assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
   // the pasted block does not take over a block this session did show: both present, only the unseen one counts
   const both = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${OTHER}\nmerge` });
   assert.equal(both.stdout, `${PASTED_NUDGE}\n`);
