@@ -882,6 +882,7 @@ export function binIsProgram(text, site = null) {
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
         else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+        else if (!t.startsWith('-') && /["'\\]/.test(t)) return false; // (R1-B2: a quoted setting value: the word boundaries are unknown, so the file is opened)
       }
     }
     const prog = nm(tokens[i]);
@@ -962,6 +963,7 @@ export function binInterpreter(text, site = null) {
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
     else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+    else if (!t.startsWith('-') && /["'\\]/.test(t)) return null; // (R1-B2: a quoted setting value: the word boundaries are unknown, no interpreter is named)
   }
   const w = tokens[i];
   if (w === undefined || nm(w) === '') return null;
