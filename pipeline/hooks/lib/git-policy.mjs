@@ -3323,6 +3323,8 @@ export function loopEpochName(cmds, k, str, { tainted = false } = {}) {
     if (epoch < 0 || !isLoopHeaderOf(cmds[epoch], k) || !c.loops?.includes(idOf(epoch))) return null; // (work before the first site, in a plain assignment's stretch, or after the loop's `done`)
   }
   if (working === null || working < 0) return null;
+  // (a plain assignment between an earlier loop header and the working loop is the "second binder" shape that stays refused: t6 twins in guard-readings-scopes.test.mjs)
+  if (plains.some((p) => p < working && heads.some((h) => h < p))) return null;
   const words = cmds[working].argv.slice(3);
   // the text must show exactly the sites found (a name bound where the parser did not see it keeps the refusal)
   const blank = withoutHeredocBodies(str, cmds);
