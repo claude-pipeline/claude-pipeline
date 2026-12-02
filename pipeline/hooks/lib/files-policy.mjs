@@ -5926,7 +5926,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
     return landings(e, dirs);
   };
-  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 found, 32 patterns, 256 entries, 64 under a `**`, depth 6) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with any character beyond [A-Za-z0-9._-] (a leading `@` and `*` aside) reads as `*`; a directory that cannot be read cuts the walk too (over-reading is allowed, a missed workspace is not).
+  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 workspaces found, 32 patterns, 256 entries of a `*` listing, 2000 directories listed, depth 12) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with any character beyond [A-Za-z0-9._-] (a leading `@` and `*` aside) reads as `*`; a directory that cannot be read cuts the walk too (over-reading is allowed, a missed workspace is not).
   // Read with the guard's own readText / readDir; a package.json that is missing, too big or not JSON declares none.
   const workspaceModules = (proj) => {
     let ws;
@@ -5935,23 +5935,41 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!Array.isArray(ws)) return [];
     const found = [];
     let cut = false;
+    let dirsRead = 0;
+    // (R5-B2) npm's map-workspaces takes a match only when it is a directory holding a package.json: a file, or a directory without one, is no target and costs nothing of the 64
+    const isPkg = (d) => { const pj = pathsFor().join(d, 'package.json'); return ctx.readText(pj) !== null || ctx.api.existsSync(pj); };
     const walk = (base, segs, depth) => {
-      if (found.length >= 64 || depth > 6) { cut = true; return; }
-      if (!segs.length) { found.push(pathsFor().join(base, 'node_modules')); return; }
+      if (!segs.length) { if (!isPkg(base)) return; if (found.length >= 64) { cut = true; return; } found.push(pathsFor().join(base, 'node_modules')); return; }
       const [sg, ...rest] = segs;
       if (sg === '.' || sg === '') return walk(base, rest, depth + 1);
       if (/^@?[A-Za-z0-9._-]+$/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
       if (sg === '**') walk(base, rest, depth + 1); // (zero levels)
+      checkDeadline(ctx.budget);
       const names = ctx.readDir(base);
       if (names === false) cut = true; // (R4-B1: a read error is an unknown list)
       if (!Array.isArray(names)) return;
-      if (sg === '**') { if (names.length > 64) cut = true; for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
+      if (depth > 12 || ++dirsRead > 2000) { cut = true; return; } // (R5-F1: a `**` walk over a source tree is bounded by the directories it lists and their depth, not by the 64 workspaces)
+      if (sg === '**') { for (const n of names) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
       const re = new RegExp(`^${/^@?[A-Za-z0-9._*-]+$/.test(sg) ? sg.split('*').map(escapeRe).join('.*') : '.*'}$`, 'i'); // (npm's glob ignores case on darwin / win32: over-reading is allowed)
       if (names.length > 256) cut = true;
       for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
     };
+    // (R5-B1) brace groups are expanded into separate patterns BEFORE the split on '/' (`packages/{api,clients/web}` is two paths); more than 32 patterns, a nested or unbalanced group: the list is incomplete
+    const pats = [];
+    const expand = (q, from) => {
+      if (pats.length > 32) { cut = true; return; }
+      const i = q.indexOf('{', from);
+      if (i < 0) { pats.push(q); return; }
+      const j = q.indexOf('}', i);
+      const inner = j < 0 ? '' : q.slice(i + 1, j);
+      if (j < 0 || inner.includes('{')) { cut = true; pats.push(q); return; }
+      if (!inner.includes(',')) { if (inner.includes('/')) cut = true; expand(q, j + 1); return; } // ({x} alone is no alternation: the segment reads as `*` below)
+      for (const alt of inner.split(',')) expand(q.slice(0, i) + alt + q.slice(j + 1), i);
+    };
     if (ws.length > 32) cut = true;
-    for (const w of ws.slice(0, 32)) if (typeof w === 'string' && !w.startsWith('!') && !isAbs(w)) walk(proj, toPosix(w).split('/'), 0);
+    for (const w of ws.slice(0, 32)) if (typeof w === 'string' && !w.startsWith('!') && !isAbs(w)) expand(toPosix(w), 0);
+    for (const q of pats.slice(0, 32)) walk(proj, q.split('/'), 0);
+    if (pats.length > 32) cut = true;
     return cut ? null : found;
   };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)

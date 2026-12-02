@@ -2959,7 +2959,7 @@ test('#991 R3: `npm ci` judges the node_modules of every directory above the cwd
   r991(['npm ci --prefix /tmp/q', 'npm -C /tmp/q ci', 'npm ls'], 'allow', above);
   r991(['npm ci'], 'allow', { ...lnk('/tmp/p/node_modules', '/tmp/other'), cwd: '/tmp/p/src' });
   const ws = (json, over = {}) => ({ existsSync: (p) => p === '/tmp/p/packages/a/node_modules', realpath: (p) => (p === '/tmp/p/packages/a/node_modules' ? R_C : p), cwd: '/tmp/p',
-    readText: (p) => (p === '/tmp/p/package.json' ? json : null), readDir: (p) => (p === '/tmp/p/packages' ? ['a', 'b'] : p === '/tmp/p' ? ['packages'] : null), ...over });
+    readText: (p) => (p === '/tmp/p/package.json' ? json : p.endsWith('/package.json') ? '{}' : null), readDir: (p) => (p === '/tmp/p/packages' ? ['a', 'b'] : p === '/tmp/p' ? ['packages'] : null), ...over });
   r991(['npm ci', 'npm ci --prefix /tmp/p'], 'deny', ws('{"workspaces":["packages/*"]}'));
   r991(['npm ci'], 'deny', ws('{"workspaces":{"packages":["packages/a"]}}'));
   r991(['npm ci'], 'deny', ws('{"workspaces":["**"]}'));
@@ -2969,12 +2969,40 @@ test('#991 R3: `npm ci` judges the node_modules of every directory above the cwd
   r991(['npm ci', 'npm --prefix /tmp/p ci'], 'deny', { ...lnk('/tmp/p/node_modules', '/home/u/.claude/projects/-repo'), cwd: '/tmp/p' });
 });
 
+// Failure caught (R5-B1 / R5-B2 / R5-F1): a brace group holding a '/' was split at it (`packages/{api,clients/web}` never looked at packages/api); plain files and source folders counted as workspace targets, so a `packages/*` with 65 files, or a
+// `packages/**` monorepo with 70 source folders or one 8 levels deep, was refused although no node_modules is linked anywhere. npm takes only a directory holding a package.json.
+test('#991 R5: `npm ci` expands brace groups before splitting at "/", counts only directories with a package.json, and walks a `**` source tree without refusing it', () => {
+  const tree = (json, dirs, pkgs, files = [], linked = 'none') => {
+    const kids = (p) => (dirs.includes(p) ? [...dirs, ...files].filter((q) => q.startsWith(`${p}/`) && !q.slice(p.length + 1).includes('/')).map((q) => q.slice(p.length + 1)) : null);
+    return { cwd: '/tmp/p', existsSync: (p) => p === `${linked}/node_modules`, realpath: (p) => (p === `${linked}/node_modules` ? R_C : p),
+      readText: (p) => (p === '/tmp/p/package.json' ? json : pkgs.some((d) => p === `${d}/package.json`) ? '{}' : null), readDir: kids };
+  };
+  const P = '/tmp/p/packages';
+  const brace = (linked) => tree('{"workspaces":["packages/{api,clients/web}"]}', ['/tmp/p', P, `${P}/api`, `${P}/clients`, `${P}/clients/web`], [`${P}/api`, `${P}/clients/web`], [], linked);
+  r991(['npm ci'], 'deny', brace(`${P}/api`));
+  r991(['npm ci'], 'deny', brace(`${P}/clients/web`));
+  r991(['npm ci'], 'allow', brace('none'));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/{a,{b,c}}"]}', ['/tmp/p', P], [])); // a nested group: the list is not known
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/{a,b"]}', ['/tmp/p', P], [])); // an unbalanced one
+  // one workspace among 100 plain files: no fictitious target, no refusal
+  const files = Array.from({ length: 100 }, (_, i) => `${P}/f${i}.txt`);
+  r991(['npm ci'], 'allow', tree('{"workspaces":["packages/*"]}', ['/tmp/p', P, `${P}/a`], [`${P}/a`], files));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/*"]}', ['/tmp/p', P, `${P}/a`], [`${P}/a`], files, `${P}/a`));
+  // a `**` monorepo: 75 source folders and one 8 levels deep under three real workspaces
+  const deep = `${P}/app1/src/l1/l2/l3/l4/l5/l6/l7`;
+  const srcs = [`${P}/app1`, `${P}/app1/src`, ...Array.from({ length: 75 }, (_, i) => `${P}/app1/src/s${i}`), `${P}/app1/src/l1`, `${P}/app1/src/l1/l2`, `${P}/app1/src/l1/l2/l3`, `${P}/app1/src/l1/l2/l3/l4`, `${P}/app1/src/l1/l2/l3/l4/l5`, `${P}/app1/src/l1/l2/l3/l4/l5/l6`, deep];
+  const mono = (linked) => tree('{"workspaces":["packages/**"]}', ['/tmp/p', P, ...srcs, `${P}/app2`, `${P}/lib`], [`${P}/app1`, `${P}/app2`, `${P}/lib`], [], linked);
+  r991(['npm ci'], 'allow', mono('none'));
+  r991(['npm ci'], 'deny', mono(`${P}/lib`));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["**"]}', ['/tmp/p', P, `${P}/a`, `${P}/a/b`, `${P}/a/b/c`, `${P}/a/b/c/d`], [`${P}/a/b/c/d`], [], `${P}/a/b/c/d`)); // a deep workspace is still found
+});
+
 // Failure caught (R4-B1 / R4-B2): the workspace walker stopped silently at its limits (64 found, 256 entries ...) and judged the partial list, so the 65th package of `packages/*` with a node_modules linked into a protected
 // folder passed while `npm ci` still emptied it; a segment with `?`, `[..]` or `{..}` was matched as a literal name, so `packages/app-?` found no package at all.
 test('#991 R4: `npm ci` refuses when the workspace list is cut by a limit, and reads a `?` / `[..]` / `{..}` workspace segment as any name', () => {
   const many = Array.from({ length: 65 }, (_, i) => `p${String(i).padStart(2, '0')}`);
   const wsAt = (json, names, linked) => ({ existsSync: (p) => p === `/tmp/p/packages/${linked}/node_modules`, realpath: (p) => (p === `/tmp/p/packages/${linked}/node_modules` ? R_C : p), cwd: '/tmp/p',
-    readText: (p) => (p === '/tmp/p/package.json' ? json : null), readDir: (p) => (p === '/tmp/p/packages' ? names : p === '/tmp/p' ? ['packages'] : null) });
+    readText: (p) => (p === '/tmp/p/package.json' ? json : p.endsWith('/package.json') ? '{}' : null), readDir: (p) => (p === '/tmp/p/packages' ? names : p === '/tmp/p' ? ['packages'] : null) });
   r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', many, 'p64')); // the 65th package of a pattern
   r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', [...Array.from({ length: 256 }, (_, i) => `q${i}`), 'z'], 'z')); // past the 256 entries read
   r991(['npm ci'], 'deny', wsAt(`{"workspaces":[${Array.from({ length: 32 }, (_, i) => `"x${i}"`).join(',')},"packages/a"]}`, ['a'], 'a')); // past the 32 patterns
