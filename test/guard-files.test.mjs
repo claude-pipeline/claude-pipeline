@@ -2837,6 +2837,23 @@ test('#746 D (files): the working loop is still judged word by word, a write out
   }
 });
 
+test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns plainly says how to rewrite it, on the script pick and on the writer; a refusal of another name carries none', () => {
+  const HINT = /If it is a loop name, give the plain assignment \(or the other loop\) a name of its own\./;
+  const pick = judgedF746('for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh');
+  assert.equal(pick.v.decision, 'deny');
+  assert.match(pick.v.reason, PICK_F);
+  assert.match(pick.v.reason, HINT);
+  const writer = judgedF746('for v in a b; do cp /work/src ./$v.txt; done; v=settings.json; cp /work/src ~/.claude/$v');
+  assert.equal(writer.v.decision, 'deny');
+  assert.match(writer.v.reason, WRITER_UNKNOWN_F);
+  assert.match(writer.v.reason, HINT);
+  // a name that is not a loop name (copied from a name with several values, #1076) is refused with no hint
+  const copy = judgedF746('F=settings; G=$F; F=.json; cp /work/src ~/.claude/$G$F');
+  assert.equal(copy.v.decision, 'deny');
+  assert.match(copy.v.reason, WRITER_UNKNOWN_F);
+  assert.doesNotMatch(copy.v.reason, HINT);
+});
+
 // ---- #1076: a name copied from a name with several values is unknown for write targets ---------------------------------------------------------------------------------------
 // Failure caught: `F=settings; G=$F; F=.json; cp /work/x ~/.claude/$G$F` was ALLOWED although it writes the protected settings file: the readings of F and G were paired, so only the diagonal (settingssettings, .json.json) was judged.
 test('#1076: a write whose name is built from a copy of a name with several values is refused (cp, redirects, tee, rm, the two-loop form); the plain forms stay allowed', () => {

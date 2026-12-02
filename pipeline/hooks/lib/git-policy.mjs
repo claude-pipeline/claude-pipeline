@@ -3105,8 +3105,8 @@ function splitCountOf(w, cmds) {
 // The commands that bind `k` as the scan of onceAssignedNames reads them: a prefix or bare assignment, a binder word that names it, an implicit binder (indexes into cmds).
 // (a binder's word binds k when it names k itself: `$k` / `${k…}` there is a value it reads, `printf '%s' $p` without -v binds nothing; #56 replay)
 // #746 D′: the refusal of a name that is a loop name AND assigned plainly says how to rewrite it
-const LOOP_NAME_HINT = ' If it is a loop name, give the plain assignment (or the other loop) a name of its own.';
-const loopAndPlain = (cmds, k) => cmds.some((c) => isLoopHeaderOf(c, k)) && cmds.some((c) => !c.argv.length && Object.hasOwn(c.env ?? {}, k));
+export const LOOP_NAME_HINT = ' If it is a loop name, give the plain assignment (or the other loop) a name of its own.';
+export const loopAndPlain = (cmds, k) => cmds.some((c) => isLoopHeaderOf(c, k)) && cmds.some((c) => !c.argv.length && Object.hasOwn(c.env ?? {}, k));
 function bindSitesOf(cmds, k) {
   const sites = [];
   for (const [i, c] of cmds.entries()) {
