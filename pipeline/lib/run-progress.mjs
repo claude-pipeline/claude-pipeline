@@ -132,7 +132,17 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     const stamp = cleanStamp(out.resumed) ?? cleanStamp(base.resumed) ?? stampResumed({ host, now, head: base.head }); // a stored `resumed: false` must not defeat the stamp
     let replacement = { ...base, resumed: stamp };
     // The stored cost section is carried whole: it is the only copy of a legacy spend the first booking has not frozen yet. When it does not fit, the replacement is refused below (nothing written, no event), never shrunk.
-    if (base.cost === undefined && fresh.record.cost !== undefined) replacement = { ...replacement, cost: fresh.record.cost };
+    // Once a first booking exists (bookings mode) prCost rebuilds the total from that booking's frozen base plus the later bookings and the record's own section only feeds the old-CLI drift warning,
+    // so there the replacement is checked again without the section and written that way (R4-B1). A legacy or unavailable spend keeps the strict rule.
+    const carried = base.cost === undefined && fresh.record.cost !== undefined ? { ...replacement, cost: fresh.record.cost } : null;
+    if (carried) {
+      try {
+        summaryBody(fresh, { record: carried, sections });
+        replacement = carried;
+      } catch (tooBig) {
+        if (tooBig?.code !== 'record-unwritable' || fresh.cost?.mode !== 'bookings') throw tooBig;
+      }
+    }
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);

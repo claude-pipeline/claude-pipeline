@@ -605,3 +605,30 @@ test('writeRunRecord: a stored cost section too big for the replacement refuses 
   assert.equal(mineBody(gh), before, 'the stored comment is unchanged');
   assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
 });
+
+// Failure caught (R4-B1): once a first booking existed, the stored cost section was still carried whole, so a section too big for the replacement refused the write for good (#1035) although
+// prCost rebuilds the total from the booking's frozen base plus later bookings and never reads that section. The replacement is written without it and the total does not move.
+test('writeRunRecord: in bookings mode a stored cost section too big for the replacement is left out, and the PR total is unchanged', () => {
+  const sessions = Array.from({ length: 20 }, () => randomBytes(40).toString('hex')); // random ids: the encoded record compresses, so repeated text would make the section small
+  const legacy = { ...legacyCost(), sessions, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])) };
+  const gh = withId(memoryGh([{ id: 7, body: storedBody({ cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
+  const booked = postCostBooking(gh, PR, { retries: 1 }).output;
+  assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
+  gh.comments.find((c) => c.id === 7).body = storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(1300).toString('base64'), cost: legacy }); // the record grew after the booking
+  assert.ok(mineBody(gh).length < 65536, `the stored comment fits GitHub (${mineBody(gh).length})`);
+  const readFresh = () => readSummaryComment(gh, PR, { prNode: 'PR_node_4' });
+  const before = readFresh();
+  assert.equal(before.cost.mode, 'bookings', JSON.stringify(before.cost));
+  const sized = (cost) => summaryBody(before, { record: { ...buildOn({ status: 'none' }), resumed: RESUMED, ...(cost ? { cost } : {}) }, sections: '', limit: 1e9 }).body.length;
+  const sections = 'x'.repeat(64400 - sized(null));
+  assert.ok(sized(null) + sections.length < 64500 && sized(legacy) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
+  const total = JSON.stringify(before.cost.cost.total);
+  const written = writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' });
+  assert.ok(written.record.resumed && written.record.cost === undefined, 'the replacement was written without the cost section');
+  assert.equal(eventsOf(gh).length, 1, 'the run-resumed event was posted once');
+  const after = readFresh();
+  assert.equal(after.status, 'ok');
+  assert.equal(after.record.cost, undefined);
+  assert.equal(after.cost.mode, 'bookings');
+  assert.equal(JSON.stringify(after.cost.cost.total), total, 'the PR total is the frozen base plus the bookings, as before');
+});
