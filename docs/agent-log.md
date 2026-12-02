@@ -440,3 +440,4 @@ full record.
 - 2026-12-02 · #1057 · Guard: a package runner's cache / logs / prefix folder by its other spellings counts as a write (#991 #1054) · risk high · rounds 8 · arbiter 8 (opus 3) · substitute 1 · awaiting-owner-merge · Codex 7d: 921 runs (368 high)
 - 2026-12-02 · #1126 · PR summary keeps an earlier pushed-while-ready line when the check reaches no verdict (#832 #863) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 4) · blocked · Codex 7d: 935 runs (373 high)
 - 2026-12-02 · #1133 · fix: a rate-limited comment write re-reads before it re-sends (#276) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 940 runs (374 high)
+- 2026-12-02 · #1132 · Owner-go: tell the agent at once when a merge request was pasted from another session (#497) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 940 runs (374 high)
