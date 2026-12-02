@@ -242,6 +242,11 @@ test('#497: a merge request block in the prompt that this session did not show g
   const both = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${OTHER}\nmerge` });
   assert.equal(both.stdout, `${PASTED_NUDGE}\n`);
   assert.equal(both.record, null);
+  // R1-B4: the last reply ended with a ruling request, so the pasted block is also "recorded" as a ruling answer: the pasted line must still be said
+  const afterRuling = runHook(t, { entries: [prompt('ship it'), said(RULING_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.doesNotMatch(afterRuling.stdout, /"merge" is recorded/, 'nothing is approved from pasted text');
+  assert.match(afterRuling.stdout, /the owner's ruling is recorded/);
+  assert.ok(afterRuling.stdout.includes(PASTED_NUDGE), afterRuling.stdout);
 });
 
 test('#191 F3/F6: the nudge text tells the agent what happened and what to do', () => {

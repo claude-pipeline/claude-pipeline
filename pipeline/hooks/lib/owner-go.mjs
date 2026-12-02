@@ -992,9 +992,9 @@ export function pastedRequestNudge(input) {
   try {
     if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
     const prompt = input?.prompt;
-    if (typeof prompt !== 'string' || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
+    if (typeof prompt !== 'string') return null;
     const marks = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '' && (READY_FULL_LINE.test(l) || HEAD_LINE.test(l)));
-    if (marks.length === 0) return null;
+    if (marks.length === 0 || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null; // (the prompt first: the provenance check reads and parses the transcript)
     const shown = lastReplyText(String(input?.transcript_path ?? ''), { prompt }).split(/\r?\n/).map((l) => l.trim());
     return marks.every((l) => shown.includes(l)) ? null : PASTED_NUDGE;
   } catch {
