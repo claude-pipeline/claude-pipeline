@@ -2850,9 +2850,10 @@ test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns
   assert.match(writer.v.reason, WRITER_UNKNOWN_F);
   assert.match(writer.v.reason, HINT);
   // a name that is not a loop name (copied from a name with several values, #1076) is refused with no hint
+  // (R1-B4: the copy is judged over each value of its source now, so the refusal is the protected file one value spells, not an unknown name)
   const copy = judgedF746('F=settings; G=$F; F=.json; cp /work/src ~/.claude/$G$F');
   assert.equal(copy.v.decision, 'deny');
-  assert.match(copy.v.reason, WRITER_UNKNOWN_F);
+  assert.match(copy.v.reason, /^cp refers to a protected pipeline file/);
   assert.doesNotMatch(copy.v.reason, HINT);
 });
 
@@ -2870,15 +2871,52 @@ test('#1076: a write whose name is built from a copy of a name with several valu
     `F=pipe; G=$F; F=line; H2=$G; rm -rf ${H}/$H2$F`,
     `for v in a pipe; do X=$v; done; for v in line d; do rm -rf ${H}/$X$v; done`,
   ];
+  // (R1-B4: refused for the protected file one value of the copy spells; the unknown-name reason stays for a copy the scan cannot work out)
   for (const line of deny) {
     const r = judgedF746(line);
     assert.equal(r.v.decision, 'deny', line);
-    assert.match(r.v.reason, WRITER_UNKNOWN_F, `${line} -> ${r.v.reason}`);
+    assert.match(r.v.reason, /^(?:the command writes through a variable whose value is only known at run time|\w+ refers to a protected pipeline file|the command redirects output to \S+, which is a protected pipeline file)/, `${line} -> ${r.v.reason}`);
   }
+  // a copy the scan cannot put values into (a command substitution of a name with several values) keeps the unknown-name refusal
+  const opaque = judgedF746(`F=settings; G=$(echo $F); F=.json; cp /work/src ${H}/$G$F`);
+  assert.equal(opaque.v.decision, 'deny');
+  assert.match(opaque.v.reason, /only known at run time/);
   for (const line of ['F=a; G=$F; cp /work/src /work/out/$G', 'F=settings; G=.json; cp /work/src /work/$F$G', 'for f in a b; do t=$f; cp /work/src /work/out/$t; done']) {
     const r = judgedF746(line);
     assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
   }
   // (the control: the literal protected destination is refused for its own reason, so the rows above are not refused for a reason the copy never reaches)
   assert.match(judgedF746(`cp /work/src ${H}/settings.json`).v.reason, /^cp refers to a protected pipeline file/);
+});
+
+// Failure caught (#1072 R1-B4): the rule above marked EVERY name copied from a name with several values unknown, so everyday shapes were refused as writes through an unknown variable: `if …; then D=a; else D=b; fi; OUT=build/$D;
+// mkdir -p "$OUT"`, a copy used after its source changed (`dir=build; out=$dir/r.txt; dir=dist; … > "$out"`), two loops that each copy their own name. The copy is judged over every value of its source: refused only when one reaches a protected path.
+const COPY_ALLOW_1076 = [
+  'if true; then D=a; else D=b; fi; OUT=build/$D; mkdir -p "$OUT"',
+  'dir=build; out=$dir/report.txt; dir=dist; printf ok > "$out"',
+  'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in c d; do out=$f.x; cp /work/src "$out"; done',
+  'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in a b; do out=$f.x; cp /work/src "$out"; done',
+];
+test('#1076 (R1-B4): a copy of a name with several values is judged over each value: harmless values stay allowed, one protected value is refused; as a line and as a script', () => {
+  const H = '/home/u/.claude';
+  const files = { ...D_FILES_F };
+  COPY_ALLOW_1076.forEach((line, i) => { files[`/work/c${i}.sh`] = `${line}\n`; });
+  for (const [i, line] of COPY_ALLOW_1076.entries()) {
+    for (const cmd of [line, `bash /work/c${i}.sh`]) {
+      const r = judgedF746(cmd, files);
+      assert.equal(r.v.decision, 'allow', `${cmd} -> ${r.v.reason ?? ''}`);
+    }
+  }
+  // twins: one of the two values of the source is a protected path, and the copy is used after the source changed (and, as above, inside a script)
+  const deny = [
+    `if true; then D=settings.json; else D=b; fi; OUT=${H}/$D; cp /work/src "$OUT"`,
+    `dir=${H}; out=$dir/settings.json; dir=build; printf ok > "$out"`,
+    `for f in settings.json b; do out=$f; done; for f in c d; do cp /work/src ${H}/$out; done`,
+  ];
+  deny.forEach((line, i) => { files[`/work/d${i}.sh`] = `${line}\n`; });
+  for (const [i, line] of deny.entries()) {
+    for (const cmd of [line, `bash /work/d${i}.sh`]) {
+      assert.equal(judgedF746(cmd, files).v.decision, 'deny', cmd);
+    }
+  }
 });
