@@ -166,6 +166,7 @@ test('#487 removed once (group checks): the same head is re-queued once and repo
   const relaunch = s.run();
   assertExit(relaunch, 0);
   assert.equal(relaunch.json.merged, true);
+  assert.equal(relaunch.json.requeued, 1, 'a relaunch reports the re-queue the record remembers');
   assert.equal(s.enqueueCalls().length, 2, 'the relaunch only watches: no third enqueue');
   assert.deepEqual(s.enqueueCalls().map((c) => c.argv.find((a) => a.startsWith('expectedHeadOid='))), [`expectedHeadOid=${s.head}`, `expectedHeadOid=${s.head}`], 'the SAME head both times');
   const rec = s.record();
@@ -278,10 +279,11 @@ test('removed twice: queue-removed naming the failing check; no third enqueue', 
   assertExit(r, 1);
   assert.equal(r.json.error, 'queue-removed');
   assert.equal(r.json.merged, false);
+  assert.equal(r.json.requeued, 1, 'the relaunch reads the spent re-queue from the record');
   assert.equal(r.json.removal.reason, 'failed_checks');
   assert.equal(r.json.removal.beforeCommit, QUEUE_COMMIT_2);
   assert.deepEqual(r.json.removal.failing, ['e2e: timed_out']);
-  assert.match(r.json.reasons[0], /e2e: timed_out/);
+  assert.match(r.json.reasons[0], /removed from the merge queue \(reason failed_checks\) after one automatic re-queue; failing: e2e: timed_out/);
   assert.equal(s.enqueueCalls().length, 2);
   assert.equal(s.record().terminal, 'removed');
 });

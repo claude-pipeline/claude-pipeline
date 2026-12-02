@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -192,7 +192,19 @@ export function createQueueRoute({
   } catch { /* unreadable: queueWaitMs falls back to its default */ }
   const budgetMs = Math.min(queueWaitMs(rules), timing.waitCapMs ?? Infinity);
 
-  const fields = (over = {}) => ({ queue: true, ...extra, requeued, ...over });
+  // The one automatic re-queue is spent in THIS run (`requeued`) or in an earlier one that the live record remembers for this head: a group-check removal followed by a later
+  // attempt (the re-queue, which now ends its run at once, #487), or a second group-check removal. A relaunched `P merge` reports it like the run that sent it did.
+  const requeueSpent = () => {
+    if (requeued > 0) return 1;
+    try {
+      const rec = readQueueRecord(root, pr);
+      const group = rec?.removals?.filter((r) => r.reason === REASON_GROUP_CHECKS).length ?? 0;
+      return rec != null && !rec.adopted && rec.head === head && (group >= 2 || (group === 1 && rec.entryIds.length >= 2)) ? 1 : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const fields = (over = {}) => ({ queue: true, ...extra, requeued: requeueSpent(), ...over });
   const refusal = (error, reasons, over = {}) => refuse(error, reasons, fields({ queued: false, ...over }));
   const unreadable = (what, err) => refusal('queue-unreadable', [`${what}: ${firstLine(err)}`], { queued: null });
   const mergedOut = (mergeSha, over = {}) => ({
@@ -219,10 +231,10 @@ export function createQueueRoute({
 
   const removedRefusal = async (removal, why) => {
     const failing = failingChecksOn(gh, removal?.beforeCommit);
-    log(`PR #${pr}: not re-queued${why ? ` (${why.replace(/^not re-queued: /, '')})` : requeued > 0 ? ' (the one automatic re-queue was already used)' : ''}`);
+    log(`PR #${pr}: not re-queued${why ? ` (${why.replace(/^not re-queued: /, '')})` : requeueSpent() > 0 ? ' (the one automatic re-queue was already used)' : ''}`);
     const holdFields = await terminal('removed');
     const reason = removal?.reason ?? 'unknown';
-    return refusal('queue-removed', [`PR #${pr} was removed from the merge queue (reason ${reason})${requeued > 0 ? ' after one automatic re-queue' : ''}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}${why ? `; ${why}` : ''}`], {
+    return refusal('queue-removed', [`PR #${pr} was removed from the merge queue (reason ${reason})${requeueSpent() > 0 ? ' after one automatic re-queue' : ''}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}${why ? `; ${why}` : ''}`], {
       removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...holdFields,
     });
   };
