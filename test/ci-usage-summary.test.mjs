@@ -342,3 +342,14 @@ test('R2-B3: two distinct commits whose full SHAs share the first 12 characters 
   assert.equal(r.json.pushedWhileReady.count, 2);
   assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: d{12}, d{12} \(/);
 });
+
+test('R3-B1: an earlier line naming one sha12 twice (two commits sharing a prefix) keeps both when the next check confirms only one of them', () => {
+  // failure caught: the earlier entries were de-duplicated and every entry a new head matched was dropped, so "2 times: d, d" plus one confirmed d was rewritten "once"
+  const x = `${'d'.repeat(12)}${'1'.repeat(28)}`;
+  const c = (s) => ({ sha: s, parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } });
+  const earlier = 'Pushed to the ready PR without `pipeline redraft` first 2 times: dddddddddddd, dddddddddddd (a push to a ready PR starts the full CI suite).';
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, x, T('10:30'))], commits: [commitOf('a'), c(x)], comments: [earlierComment(earlier)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: d{12}, d{12} \(/);
+});

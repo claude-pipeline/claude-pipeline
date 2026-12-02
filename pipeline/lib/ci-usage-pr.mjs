@@ -16,11 +16,12 @@ export function pushedNote(heads) {
 }
 // The line for the heads this check names, with the heads an earlier line named kept: a head the check could not reassess (a force push dropped it) is still a push that was found, so naming only the new ones would lower the count.
 // An earlier line this module did not write (it cannot be parsed back) is not kept.
-// `heads` is one sha12 per distinct commit (two commits sharing a prefix are two entries); only an earlier line's entry that a new head also names (by its first 12 characters) is dropped.
+// `heads` is one sha12 per distinct commit (two commits sharing a prefix are two entries); each new head takes over at most ONE earlier entry with the same first 12 characters (the earlier entries keep their multiplicity).
 export function carriedPushedNote(earlierNote, heads) {
   const parsed = typeof earlierNote === 'string' ? earlierNote.startsWith(`${PUSHED_READY_NOTE} `) && /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(earlierNote) : null;
-  const kept = new Set(heads);
-  return pushedNote([...new Set(parsed ? parsed[1].split(', ') : [])].filter((h) => !kept.has(h)).concat(heads));
+  const rest = parsed ? parsed[1].split(', ') : [];
+  for (const h of heads) { const at = rest.indexOf(h); if (at >= 0) rest.splice(at, 1); }
+  return pushedNote(rest.concat(heads));
 }
 // -> { rendered, note }: whether an earlier summary comment's sections hold a rendered summary (an Outcome section; a comment a checkpoint wrote holds only the run record), and the line of it that this module wrote (undefined if none).
 // The line is always the last of the Outcome section, so only the text under the LAST `### Outcome` heading is searched (the build text above it is free prose and may quote the line).
