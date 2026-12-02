@@ -436,3 +436,4 @@ full record.
 - 2026-12-02 · #1109 · Guards: refuse a command holding a carriage return (#1073) · risk high · rounds 5 · arbiter 5 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 877 runs (350 high)
 - 2026-12-02 · #1127 · ci-usage charges a run only to the one PR that existed when it started (#794 #793) · risk medium · rounds 3 · arbiter 3 (fix-verify 2, opus 2) · merged · Codex 7d: 877 runs (350 high)
 - 2026-12-02 · #1057 · Guard: a package runner's cache / logs / prefix folder by its other spellings counts as a write (#991 #1054) · risk high · rounds 6 · arbiter 6 (opus 2) · blocked · Codex 7d: 885 runs (353 high)
+- 2026-12-02 · #1131 · Round asks: identical dismissals don't cost a free round; process-review docs stop asking twice (#1041, #857) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 912 runs (366 high)
