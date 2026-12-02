@@ -418,3 +418,4 @@ full record.
 - 2026-12-01 · #1067 · Guard: a plain node --check of an owner-go library is no longer refused (#884) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 724 runs (300 high)
 - 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 6 · arbiter 6 (fix-verify 3) · blocked · Codex 7d: 736 runs (305 high)
 2026-12-01 · #1066 · Busy-Mac guard tests on a still clock; Opus stand-in second review back at high (#1039 #1040) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 713 runs (297 high)
+- 2026-12-02 · #1061 · Summary writer: odd session names, unwritable records, and retries that re-read first (#1037 #1035 #276) · risk high · rounds 5 · arbiter 5 (fix-verify 2) · needs-human · Codex 7d: 750 runs (309 high)
