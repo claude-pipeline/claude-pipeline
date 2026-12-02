@@ -332,9 +332,11 @@ const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && 
 // #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
 // provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
 // #552: the lines Claude Code writes for a slash command the owner ran between an ask and the answer (/model: an isMeta caveat, the command note, its stdout): an unplaced note whose whole text is
-// local-command blocks. Typed words are never one (entrySource 'owner'), nor is anything with provenance (unplacedNote). They are no turn: the owner did not answer or reply, so the ask above stands.
+// local-command blocks that show no request (surfacesAsk: output that shows an ask is a boundary like any other note). Typed words are never one (entrySource 'owner'), nor is anything with provenance
+// (unplacedNote). It is no turn (the owner did not answer or reply, so the ask above stands) ONLY when its parentUuid chain resolves to a prompt (originsOf: `transparent`); a note that resolves to no
+// turn (the /clear preamble, a parent outside the window) stays the boundary it was: invisible, so a mute in the strict readers and a void in the ruling reader.
 const LOCAL_COMMAND_OPEN = /^<(local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
-const localCommandNote = (e) => unplacedNote(e) && onlyShellBlocks(promptTextOf(e), LOCAL_COMMAND_OPEN);
+const localCommandNote = (e) => unplacedNote(e) && onlyShellBlocks(promptTextOf(e), LOCAL_COMMAND_OPEN) && !surfacesAsk(promptTextOf(e));
 const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
@@ -536,13 +538,20 @@ function currentPromptEntry(transcriptPath, prompt) {
 //    anything the agent can print: one entry with a uuid anywhere in the window makes it modern.
 // Residual: a process that chains its entries to the owner's prompt on purpose would still be attributed to it; that takes writing the transcript file itself (guard-files refuses a tool write).
 function originsOf(entries) {
+  let r = originsPass(entries, new Set());
+  const opaque = new Set(); // a command note whose chain resolved to no prompt: it stays a prompt entry (boundary) in a second pass, as before #552
+  entries.forEach((e, i) => { if (localCommandNote(e) && (r.origin[i] < 0 || r.forward[i])) opaque.add(i); });
+  if (opaque.size > 0) r = originsPass(entries, opaque);
+  return { ...r, transparent: entries.map((e, i) => localCommandNote(e) && !opaque.has(i)) }; // transparent[i]: entry i is a command note that is no turn and adds nothing to one
+}
+function originsPass(entries, opaque) {
   const origin = new Array(entries.length).fill(-1); // entry index -> index of its originating prompt entry (-1: none)
   const forward = new Array(entries.length).fill(false); // R3-B1: entry index -> its chain was rejected by the order rule (a forward link): unbindable, but what it shows still counts as shown
   const parent = new Array(entries.length).fill(-1); // prompt entry index -> index of the prompt its parentUuid chain resolves to (-1: none; R5-F1)
-  const isPrompt = (e) => isPromptEntry(e) && !isHiddenSummary(e) && !localCommandNote(e);
+  const isPrompt = (e, i) => isPromptEntry(e) && !isHiddenSummary(e) && (opaque.has(i) || !localCommandNote(e));
   if (!entries.some((e) => typeof e?.uuid === 'string')) {
     let latest = -1;
-    entries.forEach((e, i) => { if (isPrompt(e)) latest = i; origin[i] = latest; });
+    entries.forEach((e, i) => { if (isPrompt(e, i)) latest = i; origin[i] = latest; });
     return { origin, parent, forward };
   }
   const at = new Map(); // uuid -> entry index
@@ -568,7 +577,7 @@ function originsOf(entries) {
       const j = at.get(id);
       const n = entries[j];
       from = j;
-      if (isPrompt(n)) { found = j; break; }
+      if (isPrompt(n, j)) { found = j; break; }
       const compaction = isHiddenSummary(n) || (n?.type === 'system' && n.subtype === 'compact_boundary');
       id = typeof n?.parentUuid === 'string' ? n.parentUuid : compaction && typeof n?.logicalParentUuid === 'string' ? n.logicalParentUuid : null;
     }
@@ -578,7 +587,7 @@ function originsOf(entries) {
   entries.forEach((e, i) => {
     const found = resolve(e?.parentUuid, i);
     const placed = found === FORWARD ? -1 : found;
-    if (isPrompt(e)) { origin[i] = i; parent[i] = placed; } else { origin[i] = placed; forward[i] = found === FORWARD; }
+    if (isPrompt(e, i)) { origin[i] = i; parent[i] = placed; } else { origin[i] = placed; forward[i] = found === FORWARD; }
   });
   return { origin, parent, forward };
 }
@@ -589,7 +598,7 @@ export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, p
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
 function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}) {
-  const { origin, parent, forward } = originsOf(entries);
+  const { origin, parent, forward, transparent } = originsOf(entries);
   const verdicts = new Map(); // memoised hidden(i), shared by every chain walk (#246)
   const hidden = (i) => invisibleNote(entries, parent, i, verdicts);
   // The turns, one per prompt entry (a hidden compaction summary is none), each with the entries attributed to it, in transcript order. pos / lastPos: the entry index of its prompt / of its last entry.
@@ -599,7 +608,8 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   entries.forEach((e, i) => {
     const content = e?.message?.content;
     if (e?.type === 'user' && isHiddenSummary(e)) return;
-    if (e?.type === 'user' && isPromptEntry(e) && !localCommandNote(e)) {
+    if (transparent[i]) return; // #552: a command note (string or block-array form) is no turn and no activity of the turn it sits in
+    if (e?.type === 'user' && isPromptEntry(e)) {
       // skip (ruling reader): a turn whose prompt the owner did not type; mute (every other reader): an invisible turn, a boundary whose text is never added (#191 A2); slot: everything else
       // #905: a hidden plain boundary stays a slot (it ends the slot before it, as on the base) but a blank one: nothing printed under it is a request
       const blank = plainBoundary(e) && hidden(i);

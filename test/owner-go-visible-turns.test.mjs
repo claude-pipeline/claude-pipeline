@@ -694,6 +694,36 @@ test('#552: the harness lines of a /model switch between the ask and the owner\'
   }
 });
 
+// #552 review round 1: the transparency of a command note is narrow and fail-closed.
+test('#552 R1-B1: a command note whose output shows another request stays a boundary: the older ask does not bind across it', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const owner = prompt('ship it');
+    const ask = { ...said(KINDS[kind].ask), uuid: 'u-b1-ask', parentUuid: owner.uuid };
+    const out = { type: 'user', uuid: 'u-b1-out', parentUuid: ask.uuid, isSidechain: false, message: { role: 'user', content: `<local-command-stdout>${ASK59[kind]}</local-command-stdout>` }, entrypoint: 'cli', userType: 'external' };
+    assert.equal(run(kind, [owner, ask, out, { ...prompt(KINDS[kind].answer), parentUuid: out.uuid }]), false, `${kind}: command output that shows another ask`);
+  }
+});
+
+test('#552 R1-B2: a command note whose chain resolves to no turn stays a boundary: an ask printed under it binds nothing and the older ask is not revived', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const owner = prompt('ship it');
+    const ask = { ...said(KINDS[kind].ask), uuid: 'u-b2-ask', parentUuid: owner.uuid };
+    const orphan = { type: 'user', uuid: 'u-b2-note', parentUuid: 'u-outside-the-window', isSidechain: false, isMeta: true, message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>' }, entrypoint: 'cli', userType: 'external' };
+    const newer = { ...said(ASK59[kind]), uuid: 'u-b2-newer', parentUuid: orphan.uuid };
+    assert.equal(run(kind, [owner, ask, orphan, newer, prompt(KINDS[kind].answer)]), false, `${kind}: unresolved command note`);
+  }
+});
+
+test('#552 R1-B3: a command note in block-array form does not revive an ask across an invisible turn that opened after it', () => {
+  for (const kind of STRICT) {
+    const owner = prompt('ship it');
+    const ask = { ...said(KINDS[kind].ask), uuid: 'u-b3-ask', parentUuid: owner.uuid };
+    const sdk = prompt('poll', SDK);
+    const arrayNote = { type: 'user', uuid: 'u-b3-note', parentUuid: ask.uuid, isSidechain: false, isMeta: true, message: { role: 'user', content: [{ type: 'text', text: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>' }] }, entrypoint: 'cli', userType: 'external' };
+    assert.equal(run(kind, [owner, ask, sdk, arrayNote, prompt(KINDS[kind].answer)]), false, `${kind}: array-form note after an sdk turn`);
+  }
+});
+
 // ---- #246: a system turn (task notice, peer, plugin) inherits invisibility from the chain it is written under ----------------------------------
 // visibleSynthetic says what the entry is; whether the owner SAW it depends on the turn it chains to: a notice under a typed owner turn is on screen, a notice a headless (sdk) process wrote
 // under its own prompt is not, and an ancestry that does not resolve (outside the window, a duplicate uuid, a cycle) fails closed. A compaction boundary and a --resume link are transparent.
