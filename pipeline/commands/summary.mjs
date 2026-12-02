@@ -132,12 +132,12 @@ export const run = guarded(async (argv, ctx) => {
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
     const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    // A PR that is no longer open cannot be judged again (GitHub unlinks its runs): the line an earlier summary held is carried over; with no earlier rendered summary the check says it could not be made.
+    // A check that reached no verdict (a PR that is no longer open: GitHub unlinks its runs; a GitHub read error; a cut list) must not erase what an earlier summary held: that line is carried over. A closed PR with no earlier rendered summary says the check could not be made (the other cases already carry their own warning).
     // The earlier summary is the comment the writer re-reads just before it writes (a summary posted since our first read is not erased), so the sections are rendered from that read.
     const ciWarnings = [...ciUsage.warnings];
     let closedUnchecked = false;
     const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
-    const sections = ciUsage.closed
+    const sections = ciUsage.noVerdict
       ? (fresh) => { const earlier = earlierPushedNote(fresh.sections); closedUnchecked = !earlier.rendered; return render(earlier.note); } // no comment yet, or only a run record (a checkpoint wrote it): no earlier summary to carry from
       : render(ciUsage.note);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
@@ -161,7 +161,7 @@ export const run = guarded(async (argv, ctx) => {
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
-    if (closedUnchecked) warnings.push(CLOSED_PR_WARNING);
+    if (closedUnchecked && ciUsage.closed) warnings.push(CLOSED_PR_WARNING);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);

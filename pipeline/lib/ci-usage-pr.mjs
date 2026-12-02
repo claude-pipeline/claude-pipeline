@@ -19,8 +19,9 @@ export function earlierPushedNote(sections) {
   return { rendered: true, note: lines.slice(at + 1).find((l) => l.startsWith(PUSHED_READY_NOTE)) };
 }
 
-// -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string, closed?: true }. Nothing is read from GitHub unless the config says true.
-// `closed: true`: the PR is no longer open, so nothing can be judged (GitHub unlinks its runs): no warning here, the caller carries the earlier line over from the summary comment or warns when there is none.
+// -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string, closed?: true, noVerdict?: true }. Nothing is read from GitHub unless the config says true.
+// `noVerdict: true`: the check reached no verdict (the PR is closed, GitHub could not be read, or a list was cut): an earlier line is still true (a push while ready, once found, stays true), so the caller carries it over from the summary comment.
+// `closed: true` (with noVerdict): the PR is no longer open (GitHub unlinks its runs): no warning here, the caller warns when there is no earlier line to carry.
 export async function pushedWhileReadyOf({ root, gh, pr }) {
   const none = { warnings: [] };
   try {
@@ -37,7 +38,7 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const cut = (what) => () => { incomplete = true; warnings.push(`pushed-while-ready check: the ${what} were cut after ${MAX_PAGES} pages (${MAX_PAGES * PAGE}): the PR could not be checked, so no head is named`); };
     const pull = gh.api('GET', `repos/${slug}/pulls/${pr}`);
     // GitHub fills a run's pull_requests only from the OPEN PRs when it is read: after a merge or a close every run of this PR is unlinked, so nothing can be judged again; the re-rendered comment would drop an earlier line, so the caller carries it over (`closed`)
-    if (pull?.state === 'closed') return { warnings: [], closed: true };
+    if (pull?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
     const branch = pull?.head?.ref;
     if (typeof branch !== 'string' || branch === '' || typeof pull?.created_at !== 'string') throw new Error('the PR has no branch or creation time');
     const created = Date.parse(pull.created_at);
@@ -47,7 +48,7 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     if (totalRuns !== null && totalRuns > listing.length && listing.length < MAX_PAGES * PAGE) { incomplete = true; warnings.push(`pushed-while-ready check: GitHub lists ${totalRuns} workflow runs for this branch but returned ${listing.length} (it caps a search at 1000 results): the PR could not be checked, so no head is named`); }
     const timeline = pages(gh, `repos/${slug}/issues/${pr}/timeline`, undefined, cut('timeline events'));
     const commits = pages(gh, `repos/${slug}/pulls/${pr}/commits`, undefined, cut('commits'));
-    if (incomplete) return { warnings };
+    if (incomplete) return { warnings, noVerdict: true };
     // GitHub returns the OLDEST 250 commits, so the heads it left out are the newest; with no commit record the classifier would call an update-branch merge there a push
     const capped = Number.isInteger(pull?.commits) && pull.commits > commits.length;
     if (capped) warnings.push(`pushed-while-ready check: GitHub lists ${pull.commits} commits for this PR but returned ${commits.length} (it caps the commits of a PR at 250): the heads of the commits it left out could not be checked`);
@@ -70,6 +71,6 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     return { warnings, field: { count, heads }, note: `${PUSHED_READY_NOTE} ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
   } catch (err) {
     warnings.push(`pushed-while-ready check skipped: GitHub could not be read (${asciiLine(err?.message, 120)})`);
-    return { warnings };
+    return { warnings, noVerdict: true };
   }
 }

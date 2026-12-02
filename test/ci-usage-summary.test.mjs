@@ -204,3 +204,24 @@ test('#832 (c): a merged PR whose earlier summary had no such line gets no line 
   assert.deepEqual(r.json.warnings, []);
   assert.doesNotMatch(body(fake), /Pushed to the ready PR/);
 });
+
+test('#863: a check that reached no verdict on an open PR (GitHub read error) keeps the line the earlier summary held, not erases it', () => {
+  // failure caught: the second summary on a still-open PR hit a read error, re-rendered the comment without the line, and the final summary of the merged PR then found nothing to carry and stayed silent
+  const fake = gh({ runs: pushedReady, timelineFail: true, comments: [earlierComment(EARLIER_LINE)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.match(r.json.warnings.join('\n'), /pushed-while-ready check skipped: GitHub could not be read/);
+  const text = body(fake);
+  assert.match(text, /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12} \(a push to a ready PR starts the full CI suite\)\./);
+  assert.equal(text.split('Pushed to the ready PR').length, 2, 'the line is there once');
+});
+
+test('#863: a cut run list on an open PR (no head named) keeps the line the earlier summary held', () => {
+  // failure caught: the `incomplete` early return named no head and no note, so the cut check erased the line from the comment
+  const fake = gh({ runs: pushedReady, totalRuns: 1500, comments: [earlierComment(EARLIER_LINE)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.warnings.join('\n'), /could not be checked, so no head is named/);
+  assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
+});
