@@ -3879,10 +3879,13 @@ function assignReadings(command, opts) {
   const heads = new Map(); // (the plain `for NAME in WORDS` loops: how many headers a name has, and the words of all of them)
   const loopWords = new Map();
   const attributed = new Set(); // (R2-B1: names a declare gives a case change or another attribute: the copy would get their raw values, not the ones bash holds)
-  const add = (k, v) => { if (!SKIP_READING.has(k)) { assigns.push([k, String(v)]); values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); } };
+  // (R5-B1: `bare`: a standalone assignment, `D=x` or a declaration; an env-prefix assignment on a command (`D=$d bash x.sh`) hands its value to what runs, so it is a use)
+  let runsScript = false; // (a sourced or run script reads names the text never spells)
+  const add = (k, v, bare = true) => { if (!SKIP_READING.has(k)) { assigns.push([k, String(v), bare]); values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); } };
   for (const c of cmds) {
-    for (const [k, v] of Object.entries(c.env ?? {})) add(k, v);
+    for (const [k, v] of Object.entries(c.env ?? {})) add(k, v, c.argv.length === 0);
     if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0] ?? ''))) for (const [k, v] of declAttrs(c.argv).assigns) add(k, v);
+    if (c.argv.length && (['.', 'source'].includes(c.argv[0]) || (['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'].includes(baseOf(c.argv[0])) && c.argv.length > 1) || c.argv[0].includes('/'))) runsScript = true;
     if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) { const d = declAttrs(c.argv); if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attributed.add(k); }
     if (c.argv[0] === 'for' && /^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') && c.argv[2] === 'in') {
       heads.set(c.argv[1], (heads.get(c.argv[1]) ?? 0) + 1);
@@ -3925,18 +3928,43 @@ function assignReadings(command, opts) {
   // are judged together, and a name nobody uses (a source whose copies carry its values, copies nothing reads) does not multiply. Still over it: the copies are left unhandled (run-time unknown where used) and the names kept
   // to the values the text gives, as before R1-B4)
   let idle = [];
+  let groups = [];
   if (total > MAX_ASSIGN_READINGS && copied.size) {
-    const allUsed = /\(\(|\beval\b|\$\{[!(]/.test(command); // (an arithmetic, eval or indirect expansion can name any of them)
+    const allUsed = runsScript || /\(\(|\beval\b|\$\{[!(]/.test(command); // (an arithmetic, eval or indirect expansion can name any of them; so can a script the line sources or runs: R5-B1)
+    // (R5-B1 / R5-F1: only the value of a bare standalone assignment with no substitution is a copy, not a use: an env-prefix assignment on a command and a `$(`, backtick or `<(` value run something with the name)
     const usedIn = (n) => {
       const re = new RegExp(`\\$(?:\\{${n}\\}|${n}(?![A-Za-z0-9_]))|\\$\\{[^}]*\\b${n}\\b`, 'g');
-      return (command.match(re)?.length ?? 0) !== assigns.reduce((c, [, v]) => c + (v.match(re)?.length ?? 0), 0);
+      return (command.match(re)?.length ?? 0) !== assigns.reduce((c, [, v, bare]) => c + (bare && !/\$\(|`|<\(/.test(v) ? v.match(re)?.length ?? 0 : 0), 0);
     };
     const used = names.filter((k) => allUsed || usedIn(k));
     const usedTotal = used.reduce((n, k) => n * values.get(k).length, 1);
-    if (usedTotal <= MAX_ASSIGN_READINGS) {
+    // (R5-B2: used copies of one source that were all taken while the source held one value (no assignment of it between them) follow its values together: they are its readings, not independent names.
+    // Only for a text with no loop or function, where the order of the text is the order the shell runs: a loop or a call can run a copy after the source changed)
+    const grouped = [];
+    let groupNames = [...used];
+    if (usedTotal > MAX_ASSIGN_READINGS && !/(?:^|[\s;&|(){])(?:for|while|until|select|foreach|function)\s|\(\s*\)/.test(command)) {
+      const byKey = new Map();
+      for (const k of used) {
+        const mine = assigns.map((a, i) => [a, i]).filter(([a]) => a[0] === k);
+        if (!copied.has(k) || unsure.has(k) || mine.length !== 1 || !mine[0][0][2]) continue;
+        const [[, v], at] = mine[0];
+        const refs = [...new Set([...v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]))].filter((n) => n !== k);
+        if (refs.length !== 1 || attributed.has(refs[0]) || !severalIn(values, refs[0])) continue;
+        const [s] = refs;
+        const vals = [...new Set([...(values.get(s) ?? []), ...(loopWords.get(s) ?? [])])].map((x) => copyValues(v, [s], () => [x])?.[0]);
+        if (vals.some((x) => typeof x !== 'string')) continue;
+        const key = `${s}#${assigns.slice(0, at).filter((a) => a[0] === s).length}`;
+        byKey.set(key, [...(byKey.get(key) ?? []), [k, vals]]);
+      }
+      for (const ms of byKey.values()) if (ms.length > 1) { grouped.push({ members: ms, len: ms[0][1].length }); groupNames = groupNames.filter((k) => !ms.some(([m]) => m === k)); }
+    }
+    const groupedTotal = groupNames.reduce((n, k) => n * values.get(k).length, 1) * grouped.reduce((n, g) => n * g.len, 1);
+    if (usedTotal <= MAX_ASSIGN_READINGS || groupedTotal <= MAX_ASSIGN_READINGS) {
+      const useGroups = usedTotal > MAX_ASSIGN_READINGS;
       idle = names.filter((k) => !used.includes(k));
-      names = used;
-      total = usedTotal;
+      names = useGroups ? groupNames : used;
+      groups = useGroups ? grouped : [];
+      total = useGroups ? groupedTotal : usedTotal;
     } else {
       copied.clear();
       values.clear();
@@ -3944,13 +3972,14 @@ function assignReadings(command, opts) {
       ({ ns: names, total } = readingsOf(values));
     }
   }
-  if (!names.length && !idle.length) return null;
+  if (!names.length && !idle.length && !groups.length) return null;
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
     let left = r;
     for (const k of names) { const ws = values.get(k); pins.set(k, ws[left % ws.length]); left = Math.floor(left / ws.length); }
+    for (const g of groups) { const j = left % g.len; left = Math.floor(left / g.len); for (const [k, vs] of g.members) pins.set(k, vs[j]); }
     for (const k of idle) pins.set(k, values.get(k)[0]);
     pins.handled = new Set([...copied].filter((k) => !unsure.has(k)));
     out.push(pins);
@@ -4235,7 +4264,7 @@ const JS_TEXT = /\b(?:require|console|JSON|const|let)\b|=>/;
 const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subprocess|eval|qx|sh|bash|zsh)\b/i;
 // R4-B1 / R4-F1 (#1072): with the arrow blanked, a call that writes without a write word is no longer seen: a `flag` / `flags` option (`readFileSync(p, { flag: 'w+' })`, `createReadStream(p, { flags: 'w' })` truncate the file
 // they open) and a hard or symbolic link (`linkSync(a, b)`). JavaScript text that holds either is a write.
-const JS_WRITE_OPTION = /\bflags?\b|\b(?:sym)?link(?:Sync)?\s*\(/i;
+const JS_WRITE_OPTION = /\bflags?\s*(?::|=(?![=>]))|['"`]flags?['"`]|[{,]\s*flags?\s*[,}]|\b(?:sym)?link(?:Sync)?\s*\(/i;
 function programWriteHint(text, runner) {
   const jsOnly = JS_RUNTIME.test(runner ?? '') && JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !text.includes('\\');
   return WRITE_HINT.test(jsOnly ? text.replace(/=>|>=?(?=\s*\d)/g, ' ') : text) || (jsOnly && JS_WRITE_OPTION.test(text));
