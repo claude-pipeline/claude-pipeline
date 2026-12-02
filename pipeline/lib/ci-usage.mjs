@@ -299,7 +299,8 @@ export function pushedWhileReady({ pr, timeline, commits = [], runs }) {
 // `sharedRuns`: runs no PR owns (linked to several PRs): extra first-run evidence only, so a head whose only run is one of them still counts as a new head.
 export function wastedRedrafts({ pr, timeline, commits = [], runs, sharedRuns = [], viewer = null, sinceMs = null }) {
   const events = toggles(timeline);
-  const pushes = headPushes({ pr, timeline, commits, runs: [...runs, ...sharedRuns] }).filter((h) => h.kind !== 'opening').map((h) => h.t);
+  // the pushes of the PR's own runs, and of those plus the shared ones: a shared run only ADDS evidence (it may be earlier on a head than the PR's own first run, which must still count)
+  const pushes = [...headPushes({ pr, timeline, commits, runs: runs ?? [] }), ...headPushes({ pr, timeline, commits, runs: [...(runs ?? []), ...sharedRuns] })].filter((h) => h.kind !== 'opening').map((h) => h.t);
   for (const e of Array.isArray(timeline) ? timeline : []) {
     if (e?.event === 'head_ref_force_pushed' && ms(e.created_at) !== null) pushes.push(ms(e.created_at));
     if (e?.event === 'committed') {

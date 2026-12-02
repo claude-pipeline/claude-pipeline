@@ -434,3 +434,11 @@ test('PR #823 round 2 B2: with a workflow filter, a head none of the kept runs b
   const p = analysePrUsage({ number: 7, pr: PR_DRAFT, timeline: TIMELINE, commits: [commit('3'), commit('4')], runs: [kept], evidenceRuns: [kept, other] });
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads, p.pushesWhileDraft], [1, [sha('3').slice(0, 12)], 0, 0]);
 });
+
+test('R2-B1: a shared run on a head earlier than the draft interval does not erase #7\'s own first run of that head inside it', () => {
+  // failure caught: sharedRuns were merged into the run list before the earliest run per head was kept, so an earlier shared run on the head replaced #7's own later run, moved the head's only evidence out of the 11:00-12:00 draft interval, and the productive redraft was counted as wasted
+  const shared = run(sha('5'), T('10:30'), { pull_requests: [{ number: 7 }, { number: 8 }] });
+  const own = run(sha('5'), T('11:30'));
+  assert.equal(wastedRedrafts({ pr: PR_DRAFT, timeline: TIMELINE, commits: [], runs: [own], sharedRuns: [shared], viewer: 'me' }), 0);
+  assert.equal(wastedRedrafts({ pr: PR_DRAFT, timeline: TIMELINE, commits: [], runs: [], sharedRuns: [], viewer: 'me' }), 1, 'control: with no run at all the cycle is wasted');
+});
