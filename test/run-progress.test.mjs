@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
@@ -641,4 +642,58 @@ for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a st
   assert.equal(after.record.cost, undefined);
   assert.equal(after.cost.mode, 'bookings');
   assert.equal(JSON.stringify(after.cost.cost.total), total, 'the PR total is the frozen base plus the bookings, as before');
+});
+
+// ---- #276: a rate-limit retry re-runs the whole read -> build -> write, never re-sends a body built before the wait ---------------------------------------
+
+// The real github wrapper over a scripted gh that REMEMBERS the comments. The first PATCH answers a secondary rate limit; `duringWait` runs inside the
+// (faked) wait, the moment another writer gets in.
+function limitedGh(initial, duringWait) {
+  const comments = initial.map((c) => ({ ...c }));
+  let patches = 0;
+  let next = 200;
+  const reply = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: '' });
+  const ghFn = (args, opts) => {
+    const line = args.join(' ');
+    if (args[0] === 'repo') return reply({ nameWithOwner: ID.repo, defaultBranchRef: { name: 'main' }, url: 'https://github.com/acme/widgets' });
+    if (line === 'api user -q .login') return { code: 0, stdout: 'me\n', stderr: '' };
+    if (line.includes('comments --paginate')) return reply(comments);
+    if (line.startsWith('api -X PATCH')) {
+      patches += 1;
+      if (patches === 1) return { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+      const target = comments.find((c) => `repos/${ID.repo}/issues/comments/${c.id}` === args[3]);
+      target.body = JSON.parse(opts.input).body;
+      return reply({ id: target.id, html_url: `https://x/${target.id}` });
+    }
+    if (line.startsWith('api -X POST')) {
+      next += 1;
+      comments.push({ id: next, user: { login: 'me' }, body: JSON.parse(opts.input).body });
+      return reply({ id: next, html_url: `https://x/${next}` });
+    }
+    throw new Error(`unexpected ${line}`);
+  };
+  const gh = createGitHub({ cwd: process.cwd(), env: {}, ghFn, retry: { sleep: () => duringWait(comments), log: () => {}, now: () => 0 } });
+  return { gh, comments, patches: () => patches };
+}
+const summaryComment = (comments) => comments.find((c) => c.body.startsWith(MARKERS.summary));
+
+test('writeRunRecord { retry: true }: what another writer put on the record during the rate-limit wait is kept (the pre-wait body is not re-sent)', () => {
+  const seeded = { id: 7, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord(plain())}` };
+  const other = applyCheckpoint(plain(), { detail: 'from the other writer' }, { host: 'pc-2', now: NOW });
+  const { gh, comments, patches } = limitedGh([seeded], (list) => { list[0].body = `${MARKERS.summary}\n\n${encodeRecord(other)}`; });
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(patches(), 2, 'one rate-limited write, one retry');
+  const written = readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record;
+  assert.equal(written.detail, 'from the other writer', 'the retry was built from a fresh read, so the other writer\'s change survives');
+  assert.equal(written.step, 'review', 'and this writer\'s own change is on it');
+});
+
+test('writeRunRecord { retry: true }: the run-resumed event is posted once even when the record write is rate limited and retried', () => {
+  const { gh, comments, patches } = limitedGh([{ id: 7, user: { login: 'me' }, body: INVALID_BODY }], () => {});
+  writeRunRecord(gh, PR, { record: plain(), retry: true, host: 'pc-1', now: NOW });
+  assert.equal(patches(), 2);
+  const events = comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
+  assert.equal(events.length, 1, 'a second event would be a duplicate: the event comment is append-only');
+  assert.equal(readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record.resumed.host, 'pc-1');
 });

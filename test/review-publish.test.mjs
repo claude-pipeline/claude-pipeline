@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createCommentsGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { retrying } from '../pipeline/lib/gh-retry.mjs';
+import { GhError } from '../pipeline/lib/proc.mjs';
 import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
@@ -200,6 +202,32 @@ test('publishTriage: a failed upsert leaves the baseline alone', (t) => {
   gh.fail = true;
   assert.throws(() => publishTriage({ gh, root, pr: 7, state: mk([it('R1-B1')]) }), /boom/);
   assert.equal(readBaseline(root, 7), null);
+});
+
+// #276: a rate-limited publication waits and retries; the retry must re-read the PR and re-check before it writes, not re-send the state checked before the wait.
+test('publishTriage: a retry after a rate-limit wait re-checks the PR and refuses when another checkout published meanwhile (stale-publication), without writing', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const theirs = change(s0, 'R1-B1', { reason: 'theirs' });
+  gh.retrying = (fn) => retrying(fn, { sleep: () => { gh.comments[0].body = triageBody(theirs); }, log: () => {}, now: () => 0 });
+  let limited = false;
+  const write = gh.upsertComment;
+  gh.upsertComment = (pr, marker, body, opts) => {
+    const run = () => {
+      if (!limited) {
+        limited = true;
+        throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)', args: ['api'] });
+      }
+      return write(pr, marker, body);
+    };
+    return opts?.retry ? gh.retrying(run) : run();
+  };
+  assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e.output?.error === 'stale-publication');
+  assert.equal(gh.upserts, 0, 'nothing of ours was written over their publication');
+  assert.equal(published(gh.comments[0].body).rounds[0].items[0].final.reason, 'theirs');
+  assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
 });
 
 // ---- published history: rounds and owner grants are add-only (plan 2026-11-12-legacy-round-grants.md, A) ---------------------------------
