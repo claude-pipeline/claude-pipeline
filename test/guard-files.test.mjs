@@ -2810,8 +2810,8 @@ test('#991: Rule B reads the directory\'s own landing: a glob that reaches a pro
     `pnpm dlx --store-dir "${R_H}/$X" ls`, `pnpm dlx --store-dir ${R_H}/$X ls`, `pnpm dlx --store-dir ${R_C}/pl$X ls`], 'deny');
   r991([`pnpm dlx --store-dir ~ ls`, `pnpm dlx --store-dir /home/u/proj* ls`, `pnpm dlx --store-dir "$X" ls`], 'allow');
   // a run-time piece with a relative word after a cd nobody can read: the null base is refused for a relative word, an absolute word is judged on its own
-  r991([`cd "$Z" && pnpm dlx --store-dir s ls`, `sudo -D /x pnpm dlx --store-dir s ls`], 'deny');
-  r991([`cd "$Z" && pnpm dlx --store-dir /tmp/s ls`, `sudo -D /x pnpm dlx --store-dir /tmp/s ls`], 'allow');
+  r991([`cd "$Z" && pnpm dlx --store-dir s ls`, `sudo -D "$Z" pnpm dlx --store-dir s ls`, `sudo -D ${R_H} pnpm dlx --store-dir s ls`], 'deny');
+  r991([`cd "$Z" && pnpm dlx --store-dir /tmp/s ls`, `sudo -D "$Z" pnpm dlx --store-dir /tmp/s ls`], 'allow');
 });
 
 // Failure caught (R1-4 / R2-2): npm's cache children are judged as paths of their own, so a LINKED child that resolves into a protected directory is caught; `_logs` is never dropped from the judgement
@@ -2839,7 +2839,7 @@ test('#991: hard cases of the word: a run-time part, a brace list, a relative wo
 
 // Failure caught (edit 11): the refusals the change adds on purpose, pinned so they are named, not accidental (a relative cache after a cd nobody can read may land in a protected directory; another tool's key read as a union).
 test('#991: accepted new refusals: a relative cache after an unreadable cd or sudo -D, another tool\'s key with a protected value', () => {
-  r991([`cd "$Z" && npx --cache c ls`, `sudo -D /x npx --cache c ls`, `YARN_CACHE_FOLDER=${R_H} npx ls`, `BUN_INSTALL_CACHE_DIR=${R_H} npx ls`, `YARN_CACHE_FOLDER=${R_H} npm run build`], 'deny');
+  r991([`cd "$Z" && npx --cache c ls`, `sudo -D "$Z" npx --cache c ls`, `sudo -D ${R_H} npx --cache c ls`, `YARN_CACHE_FOLDER=${R_H} npx ls`, `BUN_INSTALL_CACHE_DIR=${R_H} npx ls`, `YARN_CACHE_FOLDER=${R_H} npm run build`], 'deny');
 });
 
 // Failure caught: the old accidental denies (the value became the child word of a writer) and the writer-child denies are still refused, now for the runner's own reason where the runner is the writer.
