@@ -225,3 +225,24 @@ test('#863: a cut run list on an open PR (no head named) keeps the line the earl
   assert.match(r.json.warnings.join('\n'), /could not be checked, so no head is named/);
   assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
 });
+
+test('R5-B1: a head left out of the check (a force push dropped it from the commit list) keeps the line the earlier summary held', () => {
+  // failure caught: the only head was left out, nothing was named, the check returned no noVerdict, and the re-rendered comment erased the earlier finding for good
+  const fake = gh({ runs: pushedReady, commits: [commitOf('a')], comments: [earlierComment(EARLIER_LINE)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.match(r.json.warnings.join('\n'), /are not in its commit list .*could not be checked/);
+  const text = body(fake);
+  assert.match(text, /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
+  assert.equal(text.split('Pushed to the ready PR').length, 2, 'the line is there once');
+});
+
+test('R5-B2: a PR merged between the PR read and the run listing (every run unlinked, PR read as open) keeps the line the earlier summary held', () => {
+  // failure caught: the unlinked runs left no head to judge, the clean result carried no noVerdict, and the earlier finding was erased
+  const fake = gh({ runs: closedRuns, comments: [earlierComment(EARLIER_LINE)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
+});
