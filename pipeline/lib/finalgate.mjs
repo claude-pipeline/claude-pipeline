@@ -695,10 +695,10 @@ export function reviewCheck({ root, config, pr, repo, diff, hash, hashError, own
     exempt = ex;
   }
   // What keeps a review from completing although its items read as resolved (a Claude-ruled follow-up with no issue, a fix made outside the named file nobody confirmed).
-  const eligibility = reviewEligibilityProblems(state);
+  const fableGate = readReviewGate(floorOpts);
+  const eligibility = reviewEligibilityProblems(state, fableGate);
   if (eligibility.length > 0) return check('review', false, eligibility.join('; '));
   // A Fable pass proven below MIN_FABLE is re-reviewed, not grandfathered: the same refusal as review-complete (plan 2026-11-10 A4b).
-  const fableGate = readReviewGate(floorOpts);
   const staleFable = staleFableRounds(state, fableGate);
   if (staleFable.length > 0) return check('review', false, staleFableReason(staleFable, pr, fableGate.threshold));
   const bypassText = fableBypassNote(fableBypassRounds(state, fableGate), fableGate);
@@ -1122,7 +1122,7 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     problem = problemWith(published);
   }
   if (problem !== null) return fail(problem, rulings);
-  const eligibility = reviewEligibilityProblems(local);
+  const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }));
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
   return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings, substitute: sub };

@@ -967,6 +967,22 @@ export function queuedNudge(input) {
   }
 }
 
+// #402: the owner's prompt reads as an "extra round" / past-round approval but neither recorder wrote anything: the reply before it did not end with the matching request line (a typed message in
+// between that was answered, a notice, a tool-only turn, or the agent never asked). Said to the agent, never blocking, so the owner is not left typing the words again with no word back.
+// The `merge` case already says so ("binds nothing"); the ruling case has RULING_NUDGE. Not said for a prompt that is evidently not the owner's.
+export const ROUND_UNRECORDED_NUDGE = '[claude-pipeline owner-go] this reads as an extra-round or past-round approval, but nothing was recorded for it. A round approval is recorded only when the reply right before it ENDS with the matching request line: "extra round" (or "grant round") goes with the 🔁 "Extra review round needed" line, "approve past round" with the 🔂 "Approve past review round" line, and any PR or round number the owner names must be that line\'s own. Run `P triage round-request` (or `P triage round-request --past`) again, show its line as the reply\'s last line, and ask the owner once more with the words that go with it.';
+export function roundUnrecordedNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const answer = input?.prompt;
+    if (typeof answer !== 'string' || answerBody(answer).length > ROUND_GRANT_PROMPT_MAX) return null;
+    if (parseRoundGrant(answer) === null && parsePastRoundGrant(answer) === null) return null;
+    return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : ROUND_UNRECORDED_NUDGE;
+  } catch {
+    return null;
+  }
+}
+
 // Every valid "merge" record younger than maxAgeMs, from one session's file or (session null) from all of them. Never throws.
 export function readApprovals(opts = {}) {
   return readRecords(opts).filter((r) => r.kind === undefined).map((r) => ({

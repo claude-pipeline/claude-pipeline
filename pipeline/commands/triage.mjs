@@ -23,6 +23,7 @@ import { STATE_VERSION_CAP_LOW, STATE_VERSION_CLAUDE, STATE_VERSION_DEFERRAL, ST
 import { askSummary, issuedRoundVariant, longReviewOf, processReviewSummary, recommendedWords, roundsFrom } from '../lib/round-ask.mjs';
 import { postMaxApply, fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
+import { readReviewGate } from '../lib/model-floor.mjs';
 import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } from '../lib/round-status.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { askFields, clickGate } from '../lib/click-ask.mjs';
@@ -30,16 +31,16 @@ import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, clickNotes, followUp
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
   applyClaudeRuling, applyJudge, BUCKETS, CONFIDENCES, capDeferItemsInState, capLowDeferral, capLowItems, capLowPolicy, applyOwnerRuling, applyTestResult, asciiLine, claudeRulingRefusal, DECISIONS, deferEligibility, deferItemsInState, finalizeWithoutArbiter, isOwnerRuled,
-  countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewRefusal, settleSecondReview, substituteAgentFor, validateSecondReview, validateTriage,
+  countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
 } from '../lib/triage.mjs';
 import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, startAttempt, substituteEligibility, superseded, writeFinalRoute } from '../lib/route-record.mjs';
-import { headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
+import { catchUpIsCertain, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
-import { effortRan, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
+import { effortRan, proofEfforts, proveSubstituteRun,refuseTestOnlyFlags } from '../lib/substitute-proof.mjs';
 import {
   MAX_INVALID_SECOND_ATTEMPTS, SECOND_EVIDENCE_KINDS, TAG_RE, checkSecondInputOnDisk, countedSecondInvalid, firstPromptFor, inputPathOf, packetIdOf, prepareSecondAttempt, readSecondAttempts,
   routeFileFor, saveSecondAttempts,
@@ -64,7 +65,7 @@ export const meta = {
     'pipeline triage round-request --pr N [--ask] [--past] [--after-process-review] [--repo DIR]',
     '  -> the TRIP-WIRE (a prompt, not a gate; ON by default, review.trip_wire_extra_rounds / review.trip_wire_not_falling, the smaller of the working-tree and fork-point values): when the PR has reviewed max_rounds + extra counted rounds, or at least not_falling past-limit rounds',
     '     accepted (more than 0 and) at least as many new items as the round before, the ask does not print a line: exit 1 {ok:false, error:"trip-wire", tripWire: {tripped, reviewed, max, acceptsByRound, reasons}, processReview: {headline, summary}[, longReview][, nextRound], warnings}. Park the PR with the headline',
-    '     (`pipeline comment --kind blocked --reason <headline>`, run-record outcome blocked, detail process-review), paste the summary and ask the owner. Only after the owner chooses one more round, run it again with --after-process-review: the usual answer and line, plus tripWire and processReview (with --ask, the dialog is round-v2-chosen: Yes first, no recommendation).',
+    '     (`pipeline comment --kind blocked --reason <headline>`, run-record outcome blocked, detail process-review), paste the summary and ask the owner. Only after the owner chooses one more round, run it again with --after-process-review: the usual answer and line, plus tripWire and processReview (with --ask, the dialog is round-v2-chosen: Yes first, no recommendation). The refusal records that the process review was issued for this head and round; the flag is refused (exit 1 error no-process-review, no line, no ask) unless that record exists for the CURRENT head and round, so run the refusal first and show it to the owner.',
     '     Not tripped: no tripWire field, the answer is unchanged.',
     '  -> {ok, line, k, n, head, rounds, cost, open, notClean, recommend, why, discard, summary, warnings[, nextRound][, longReview]}: the LAST line of the reply that asks the owner for ONE more review round past review.max_rounds, `🔁 Extra review round needed #N: round K · head <head12> · repo owner/name`',
     '     (k = the counted round it would be: reviewed rounds + 1, base-only and resolution-only rounds not counted; n = the round number to pass to codex-review --round; head = the checked-out HEAD)',
@@ -119,17 +120,17 @@ export const meta = {
     '  -> the check runs under the review lock, Codex runs outside it, then the state is read again under the lock: nothing is recorded (exit 1) when HEAD moved, an item\'s final or finding text changed, or a verdict appeared meanwhile',
     '  -> exit 1 {ok:false, reason} for an answer that is not exactly one valid verdict per requested id (or no usable answer after Codex exited 0): nothing is stored, so run it again. exit 3 {ok:false, unavailable:true, reason: quota|auth|unavailable|error|github} when Codex or GitHub could not deliver: state untouched, the PR waits (review-loop.md rule 2)',
     '  -> the prompt and the raw answer are kept as .review/round-R/second-review-<first id>.md and .json; the result is published like a Claude ruling (published / publishError / next as for claude-ruling); it writes review state format version 2 (a state already at a higher version keeps it); env PIPELINE_CODEX_TIMEOUT_MS as for codex-review',
-    '  -> a Codex failure other than a quota stop is exit 3 {unavailable, reason, substitute: {eligible: false, why}}; Codex\'s own usage-limit stop (the quota proof of codex-review) with review.substitute.mode not off is exit 3 with substitute {eligible: true, agent, packetId, attempt, tag, promptHeader, inputPath, digest}:',
-    '     agent = substitute-opus (the PR\'s highest risk, ever, is low or medium) or substitute-fable (it was ever high); tag `pipeline-substitute-2nd R<R> <packetId8>` (`... a<k>` for attempt k > 1; two counted invalid attempts: substitute {eligible: false, why: attempts-exhausted}, park);',
+    '  -> a Codex failure other than a quota stop is exit 3 {unavailable, reason, substitute: {eligible: false, why}}; Codex\'s own usage-limit stop (the quota proof of codex-review) with review.substitute.mode not off is exit 3 with substitute {eligible: true, agent, packetId, attempt, tag, promptHeader, inputPath, digest, reused, effort}:',
+    '     agent = substitute-opus (the PR\'s highest risk, ever, is low or medium) or substitute-fable (it was ever high, or the Opus arbiter proved this round); tag `pipeline-substitute-2nd R<R> <packetId8>` (`... a<k>` for attempt k > 1; two counted invalid attempts: substitute {eligible: false, why: attempts-exhausted}, park);',
     '     packetId = sha256 of the sorted ids, the head, the digest of the asked findings\' text and their finals. Every run first writes .review/round-R/route-2nd-<packetId8>.json (the lifecycle of route.json: pending before Codex runs, final evidence by compare-and-swap under the lock,',
     '     a newer run for the same packet supersedes the older: exit 2), and a quota stop or a proven refused model (evidence model, the codex-review proof: session log plus a confirmation run; no reset time; the trusted model must still be the refused one, else route-mismatch; the output carries modelStop and the fix-review.codex_model message; the item records codexModelRefused) also writes the blind packet as .review/round-R/second-review-<packetId8>.md (header MODE: SECOND-REVIEW / ROUND: R / INPUT-DIGEST, then the exact Codex prompt and an evidence map; no earlier ruling)',
-    '  -> start the substitute agent with promptHeader + "\\nRead <inputPath> and verify the findings it lists.\\n", pasted exactly, description = tag, no model argument; its answer is {"items":[{id, decision, confidence, reasoning}]} (second-review.schema.json), not the findings format',
+    '  -> start the substitute agent with promptHeader + "\\nRead <inputPath> and verify the findings it lists.\\n", pasted exactly, description = tag, the Agent tool\'s `effort` parameter = substitute.effort ("high": a second review is proven at high), no model argument; its answer is {"items":[{id, decision, confidence, reasoning}]} (second-review.schema.json), not the findings format',
     '     substitute also carries reused (as `substitute prepare`): true = the open attempt was handed back, or a transcript anywhere under the account\'s projects folder already carries the tag (a lost session), so an agent may already have run: run `--apply` FIRST (exit 2 not-found = none did: only then start the agent). Only `substitute.eligible: true` is a packet to run; a `substitute` without it is a refusal (`why`).',
     '     One unsettled packet per item (cp #256 R5-F1): `--ids` is the caller\'s, so a packet that shares an item with another packet of the round at the same head that is open (prepared), recorded invalid or exhausted gets no attempt: substitute {eligible: false, why: overlapping-packet, packet: <packetId8 of that one>}. Apply or park that packet first; the same ids again are the same packet and retry normally. Disjoint packets are independent.',
     '  -> review.substitute.mode and min_wait_minutes are read as the stricter of the working-tree config and the config committed at the fork point of the default branch (mode off when either says off or the base cannot be read); a mode-off refusal or verdict carries modeOffFrom, which config said off and why',
     '  -> review.substitute.min_wait_minutes and the readability limit apply to a second review as to a first: a quota reset within the wait is substitute {eligible: false, why: reset-near, waitUntil}; an input the agent cannot read in full (more than 15 Read calls, counted from its lines and its estimated tokens, or one line alone of more than 20000 estimated tokens, or a NUL byte) is substitute {eligible: false, why: packet-unreadable, pages, maxPages, files} (or longLine {rel, line, tokens} / unreadableFile {rel, reason}) (nothing written, no attempt opened). It also may carry `warnings` (output beside `substitute`): the machine-wide Codex record that the PR now waits for Codex could not be written (best effort: it never changes the exit code or the substitute verdict)',
     'pipeline triage second-review --apply --pr N --tag TAG [--repo DIR]   (--projects-dir DIR and --max-age-ms N: test suite only, exit 2 test-only-flag without PIPELINE_TEST_MODE)',
-    '  -> proves the transcript tagged TAG exactly as `substitute apply` does (lib/substitute-proof.mjs: exactly ONE transcript, agent type, pinned model per turn, Fable floor, effort medium for substitute-opus and high for substitute-fable, only Read/Grep/Glob, the first prompt EXACTLY the prepared one, successful Reads that cover EVERY line of the input (coverage is credited from the line numbers and the text each Read RETURNED, not from its offset / limit: a returned row counts only when its text equals the file\'s line, a row cut short ends the credit, and the pages together must leave no gap),',
+    '  -> proves the transcript tagged TAG exactly as `substitute apply` does (lib/substitute-proof.mjs: exactly ONE transcript, agent type, pinned model per turn, Fable floor, effort high for a second review by either agent (an Opus FIRST review: medium or higher), only Read/Grep/Glob, the first prompt EXACTLY the prepared one, successful Reads that cover EVERY line of the input (coverage is credited from the line numbers and the text each Read RETURNED, not from its offset / limit: a returned row counts only when its text equals the file\'s line, a row cut short ends the credit, and the pages together must leave no gap),',
     '     the input on disk is still what was written, route-2nd-<packetId8>.json holds evidence quota (model, budget and governor are accepted kinds; no record or none / pending: refused no-route / no-evidence), and the review state is still the one asked about (HEAD, each finding\'s text, each final, no second review yet on any id:',
     '     head-moved, finding-changed, final-changed, item-changed), then stores each verdict like a Codex one with secondReview.by substitute-opus|substitute-fable (+ evidence, models, proof), version 4; the stricter-of-two rule is unchanged. A first-review transcript proves nothing (tag, mode header, fixed prompt and input digest differ)',
     '  -> unproven or a wrong-schema answer: exit 1 {ok: false, errors, attempt, retry: second-review|park}, the attempt recorded invalid, nothing stored; no transcript with the tag: exit 2 not-found; --round / --ids are not accepted (the tag names them). The Rulings row says claude+codex, claude+substitute-opus or claude+substitute-fable',
@@ -594,7 +595,7 @@ const askedSnapshot = (items) => ({ digest: rulingContentDigest(items), finals: 
 // the proof (--apply) comes FIRST and a new agent only on exit 2 not-found; a fresh one is one agent call and then --apply. Both name the call protocol (see the help text above).
 function substituteNextStep({ substitute, pr }) {
   const apply = `\`pipeline triage second-review --apply --pr ${pr} --tag "${substitute.tag}"\``;
-  const call = `The call: description = \`${substitute.tag}\`, no model argument; prompt = the \`substitute.promptHeader\` text verbatim, then a new line \`Read ${substitute.inputPath} and verify the findings it lists.\``;
+  const call = `The call: description = \`${substitute.tag}\`, effort = \`${substitute.effort}\` (the Agent tool's effort parameter), no model argument; prompt = the \`substitute.promptHeader\` text verbatim, then a new line \`Read ${substitute.inputPath} and verify the findings it lists.\``;
   return substitute.reused === true
     ? `run ${apply} FIRST (an agent may already have run under this tag; exit 2 not-found = none did), and only then call ${substitute.agent} once on the prepared packet (${substitute.inputPath}) and run ${apply} again. ${call}`
     : `call ${substitute.agent} once on the prepared packet (${substitute.inputPath}), then ${apply}. ${call}`;
@@ -669,7 +670,7 @@ async function secondReview(rest, ctx) {
     }
     const maxRisk = maxRiskOf(state);
     return {
-      head: headSha(o), repo: state.repo, risk: state.risk, maxRisk, agent: substituteAgentFor(maxRisk), items: items.map(packetItem), snapshot: askedSnapshot(items),
+      head: headSha(o), repo: state.repo, risk: state.risk, maxRisk, agent: secondReviewAgentFor(state, round), items: items.map(packetItem), snapshot: askedSnapshot(items),
       fableRound: round.fableRequired === true && round.baseOnly !== true, trustedConfigSha: round.trustedConfigSha, forkPoint: round.forkPoint,
     };
   }, pr);
@@ -761,7 +762,7 @@ async function secondReview(rest, ctx) {
         ...(modelStopProven ? { evidence: 'model', model } : { evidence: 'quota', resetText: ran.quota.resetText, resetAt: ran.quota.resetAt }),
       }), pr);
       substitute = prepared.ok
-        ? { ...verdict, packetId, attempt: prepared.k, tag: prepared.tag, promptHeader: prepared.header, inputPath: prepared.inputPath, digest: prepared.digest, reused: prepared.reused }
+        ? { ...verdict, packetId, attempt: prepared.k, tag: prepared.tag, promptHeader: prepared.header, inputPath: prepared.inputPath, digest: prepared.digest, reused: prepared.reused, effort: proofEfforts(asked.agent, 'second')[0] }
         : { ...verdict, eligible: false, why: prepared.why, ...(prepared.packet === undefined ? {} : { packet: prepared.packet }), ...(prepared.waitUntil === undefined ? {} : { waitUntil: prepared.waitUntil }), ...(prepared.detail ?? {}) };
     }
     // The facts of the run are forwarded as codex-review does (a timeout was retried once; a quota stop carries its proof and reset time).
@@ -887,7 +888,7 @@ async function secondReviewApply(values, ctx) {
     if (now.digest !== route.findingsDigest) throw fail(EXIT.FAILED, 'finding-changed', 'a finding changed since the second review was asked; nothing was recorded, run second-review again');
     if (sha256(now.finals) !== route.finalsSha256) throw fail(EXIT.FAILED, 'final-changed', 'an item\'s final changed since the second review was asked; nothing was recorded, run second-review again');
     if (packetIdOf({ ids: route.ids, head: route.head, findings: now.digest, finals: now.finals }) !== route.packetId) throw fail(EXIT.FAILED, 'route-mismatch', `${file} does not match the review state`);
-    const agent = substituteAgentFor(maxRiskOf(state));
+    const agent = secondReviewAgentFor(state, round);
     if (route.agent !== agent) throw fail(EXIT.FAILED, 'agent-changed', `${file} names ${route.agent} but the PR's highest risk needs ${agent}: run \`pipeline triage second-review\` again`);
 
     const errors = [];
@@ -895,7 +896,7 @@ async function secondReviewApply(values, ctx) {
     const inputPath = inputPathOf(root, n, route.packetId);
     errors.push(...checkSecondInputOnDisk(inputPath, open));
     const proven = proveSubstituteRun({
-      tag, projectsDir: values['projects-dir'], maxAgeMs, agent: open.agent, errors, env, expectedPrompt: firstPromptFor(n, open.digest, inputPath), requiredReads: [inputPath],
+      tag, projectsDir: values['projects-dir'], maxAgeMs, agent: open.agent, use: 'second', errors, env, expectedPrompt: firstPromptFor(n, open.digest, inputPath), requiredReads: [inputPath],
     });
     if (proven === null) throw fail(EXIT.USAGE, 'not-found', `no recent subagent transcript tagged ${JSON.stringify(tag)}`);
     const { found, proof, claudeCodeVersions } = proven;
@@ -1128,8 +1129,9 @@ async function roundRequest(rest, ctx) {
   const refuse = (reason) => ({ exitCode: EXIT.FAILED, output: { ok: false, reason } });
   if (config.owner_approval !== 'chat') return refuse('an extra review round is granted only with owner_approval: chat in pipeline.yml; in label mode the agent parks');
   const gh = createGitHub({ cwd: root, env: ctx.env });
-  return guardGh(() => withStateLock(root, ctx, () => {
-    const state = lowerCapTo(requireState(root), config.review?.max_rounds);
+  return guardGh(() => withStateLock(root, ctx, async () => {
+    const stored = requireState(root); // (saved back unlowered: the process-review record below must not persist the cap lowering)
+    const state = lowerCapTo(stored, config.review?.max_rounds);
     if (state.pr !== pr) return refuse(`the review state is for PR #${state.pr}, not #${pr}`);
     const { slug, host } = gh.repo();
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded grant names a repository on github.com`);
@@ -1148,9 +1150,19 @@ async function roundRequest(rest, ctx) {
         ? `round ${k} is already granted for this head: run codex-review --round ${n}`
         : `round ${k} is already allowed (${admission === 'auto-extra' ? 'the automatic extra round' : 'within review.max_rounds'}): run codex-review --round ${n}`);
     }
-    const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
-    // Everything below is display only: a failure in it is a warning, never a refusal and never a missing line (Codex R2 P2-4).
+    // Display only: a failure here is a warning, never a refusal and never a missing line (Codex R2 P2-4). Predicted first (#716): a catch-up round is not counted and needs no owner grant, so no extra round is asked for it.
     const warnings = [];
+    // Its lines go in the summary the reply pastes, on every path below, the trip-wire's too.
+    let nextRound;
+    let prediction = [];
+    try {
+      ({ nextRound, lines: prediction } = predictNextRound({ root, config, state, head }));
+    } catch (err) {
+      warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
+    }
+    // Only when admission would see it the same way (the real base branch, no escalation, the published decisions): otherwise the round may be a counted one, and the ask stays (its prediction line is worded as conditional).
+    if (nextRound?.catchUp === true && await catchUpIsCertain({ root, config, gh, pr, state, head })) return refuse(`round ${n} is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round ${n} (no extra round to ask for)`);
+    const line = `🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${slug}`;
     let shown = {};
     let longReview = null; // counted round 6 or later: the last rounds' findings and the blocking-loop flag (round-ask.mjs#longReviewOf)
     try {
@@ -1161,17 +1173,9 @@ async function roundRequest(rest, ctx) {
     try {
       // The follow-up recommendation uses the STRICT lookups (an unreadable record refuses it, as defer-fixes does); the admission check above stays tolerant.
       const strict = ownerGrantLookups({ repo: slug, pr });
-      shown = roundAskFields({ root, config, state, pr, gh, head, grants: asGrants(strict.grants), grantGap: strict.grantGap, warnings, longReview });
+      shown = roundAskFields({ root, config, state, pr, gh, head, grants: asGrants(strict.grants), grantGap: strict.grantGap, warnings, longReview, gate: readReviewGate({ env: ctx.env ?? process.env }) });
     } catch (err) {
       warnings.push(`the ask could not be summarised (${asciiLine(err?.message, 160)}): the line above still stands`);
-    }
-    // What the next round would be (display only; a failure is a warning). Its lines go in the summary the reply pastes, on every path below, the trip-wire's too.
-    let nextRound;
-    let prediction = [];
-    try {
-      ({ nextRound, lines: prediction } = predictNextRound({ root, config, state, head }));
-    } catch (err) {
-      warnings.push(`the next-round prediction could not be computed (${asciiLine(err?.message, 160)})`);
     }
     if (prediction.length > 0) shown = { ...shown, summary: [shown.summary, ...prediction].filter(Boolean).join('\n') };
     // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file.
@@ -1179,7 +1183,18 @@ async function roundRequest(rest, ctx) {
     const { wire } = tripped;
     const processReview = tripped.processReview === null || prediction.length === 0 ? tripped.processReview : { ...tripped.processReview, summary: [tripped.processReview.summary, ...prediction].join('\n') };
     if (wire.tripped && values['after-process-review'] !== true) {
+      // #855: the refusal IS the process review: record that it was issued for this head and round, so --after-process-review is honoured only after it (the dialog then says the owner chose).
+      try {
+        saveState(root, { ...stored, processReviewIssued: { head, k, n } });
+      } catch (err) {
+        warnings.push(`the process-review record could not be saved (${asciiLine(err?.message, 160)}): --after-process-review will be refused until it is`);
+      }
       return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
+    }
+    // #855: the flag claims the owner chose one more round at the process review; it is honoured only when the trip-wire refusal above ran first at this head for this round.
+    const issued = stored.processReviewIssued;
+    if (wire.tripped && values['after-process-review'] === true && !(issued?.head === head && issued?.k === k && issued?.n === n)) {
+      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'no-process-review', k, n, head, reason: 'no process review was shown for this head and round: run `triage round-request --pr N` WITHOUT --after-process-review first, show its process review to the owner, and use the flag only after the owner chooses one more round', warnings } };
     }
     // (#261) click-to-approve: --ask also writes the dialog's ask file (the question text is exactly the line); it never changes the display fields above.
     const dialogVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: values['after-process-review'] === true && wire.tripped }); // the dialog whose first option is the summary's recommendation (after a real process review: round-v2-chosen, Yes first); the lever PIPELINE_ROUND_DIALOG=legacy narrows it to round-v1; the id issued is named in the output
@@ -1217,7 +1232,7 @@ function tripWireOf({ state, config, root, head, k, shown, gh, longReview }) {
 
 // The display fields of the ask. `grants` is the same lookup the admission check used (any head); `grantGap` says why it found nothing ('provenance' = a record exists that cannot be
 // confirmed as the owner's). A lookup that fails here degrades to a warning and the extra-round recommendation: it never loses the ask (`defer-fixes` itself refuses on it).
-function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, warnings, longReview = null }) {
+function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, warnings, longReview = null, gate }) {
   const { rounds, cost, diff, since, open, notClean, trusted } = gatherRoundStatus({ root, config, state, pr, gh, warnings });
   let follow;
   try {
@@ -1236,7 +1251,7 @@ function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, w
       if (!warnings.some((w) => w.startsWith(refusal))) warnings.push(refusal); // (gatherRoundStatus already said it when it showed the open items as high)
       follow = { eligible: false, refusals: [refusal], ids: [], severities: [] };
     } else {
-      follow = deferEligibility(state, config, diff.files, { grants: readable(grants), grantGap: readable(grantGap), baseConfig: trusted.config });
+      follow = deferEligibility(state, config, diff.files, { grants: readable(grants), grantGap: readable(grantGap), baseConfig: trusted.config, gate });
     }
   } catch (err) {
     follow = { eligible: false, refusals: [`severity could not be judged (${asciiLine(err?.message, 120)})`], ids: [], severities: [] };
@@ -1293,7 +1308,7 @@ async function deferFixes(rest, ctx) {
     let eligible;
     let eligibleError = null;
     try {
-      eligible = deferEligibility(state, config, diff.files, { grants, grantGap, baseConfig: trusted.config });
+      eligible = deferEligibility(state, config, diff.files, { grants, grantGap, baseConfig: trusted.config, gate: readReviewGate({ env: ctx.env ?? process.env }) });
     } catch (err) {
       eligibleError = err;
     }
@@ -1424,7 +1439,7 @@ async function capDefer(rest, ctx) {
       if (diff.files === null) return no(`the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity`);
       const trusted = trustedBaseConfig(root, config);
       if (trusted.problem) return no(`severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})`);
-      const verdict = capLowDeferral(state, { config, baseConfig: trusted.config, files: diff.files, grants: asGrants(strict.grants), grantGap: strict.grantGap, policy: capLowPolicy([config, trusted.config]) });
+      const verdict = capLowDeferral(state, { config, baseConfig: trusted.config, files: diff.files, grants: asGrants(strict.grants), grantGap: strict.grantGap, policy: capLowPolicy([config, trusted.config]), gate: readReviewGate({ env: ctx.env ?? process.env }) });
       if (!verdict.apply) return no(...verdict.refusals);
       // The deferral rewrites every proposed accept, in whichever round it sits: one a published round already shows is not deferred after the fact (an unpublished later round does not change that).
       const shown = (published.state?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => i?.id)).filter((id) => verdict.ids.includes(id));

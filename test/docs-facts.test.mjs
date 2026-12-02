@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GUARD_FILES_MATCHER, GUARD_GIT_MATCHER } from '../pipeline/lib/installer.mjs';
 import { parseYaml } from '../pipeline/lib/yaml.mjs';
-import { BRIEFS } from '../pipeline/lib/fix-verify.mjs';
+import { BRIEFS, OPUS_AGENTS } from '../pipeline/lib/fix-verify.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(join(root, rel), 'utf8');
@@ -141,7 +141,7 @@ test('agents: the two substitute reviewers share one body and differ in the mode
 });
 
 test('agents: the arbiter defers to the input\'s Threat model section (no bare "prefer ACCEPT" or "Review as an attacker"), the skill never pastes one, and the output example shows scope', () => {
-  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     const text = read(doc).replace(/\s+/g, ' ');
     assert.match(text, /prefer ACCEPT unless the evidence clearly shows the issue is not real\. When the input has a "Threat model" section/, doc);
     assert.match(text, /Review as an attacker \(within the input's "Threat model" section when it has one for the file; that section overrides this paragraph\)/, doc);
@@ -181,7 +181,7 @@ test('R2-F2 review.threat_models: the template and the config defaults say the C
 
 // Failure caught: the arbiter agent files never learn the same-on-base scope (the model never emits it, so the bar is dead text), or the skill / template / README forget the key and an owner cannot find it.
 test('A2 review.regression_only_paths: both arbiter agents, the skill, its arbiter reference, the README and the template name the bar and its scope; SKILL.md still fits', () => {
-  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     const text = read(doc);
     assert.match(text, /A "Regression-only bar" section works the same way for the files it\s+lists: a finding the same on the merge base is FOLLOW-UP with `scope`/, doc);
     assert.match(text, /"same-on-base"/, doc);
@@ -297,7 +297,22 @@ test('#475: every agent that writes findings names the category list exactly as 
   for (const rel of ['agents/substitute-fable.md', 'agents/substitute-opus.md']) {
     assert.ok(flat(rel).includes(`\`category\` must be exactly one of: ${list}.`), `${rel} names the category list`);
   }
-  for (const rel of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const rel of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     assert.ok(flat(rel).includes(`\`category\` (one of ${list})`), `${rel} names the category list`);
   }
+});
+
+// Failure caught: the Opus arbiter agents drift from the arbiter (a different instruction text, or a Fable pin that makes the Opus pass fail its own proof), or lose their effort.
+test('agents: arbiter-opus / arbiter-opus-fix are the arbiter body on Opus at the efforts the briefs expect, and fix-verify.mjs names them', () => {
+  const front = (doc) => read(doc).split('---')[1];
+  const body = (doc) => read(doc).split('---').slice(2).join('---');
+  for (const [name, effort] of [['arbiter-opus', 'high'], ['arbiter-opus-fix', 'medium']]) {
+    const doc = `agents/${name}.md`;
+    assert.match(front(doc), new RegExp(`^name: ${name}$`, 'm'));
+    assert.match(front(doc), /^model: opus$/m);
+    assert.match(front(doc), new RegExp(`^effort: ${effort}$`, 'm'));
+    assert.match(front(doc), /^tools: Read, Grep, Glob$/m);
+    assert.equal(body(doc), body('agents/arbiter.md'), 'one instruction text for every arbiter agent');
+  }
+  assert.deepEqual({ ...OPUS_AGENTS }, { full: 'arbiter-opus', 'fix-verify': 'arbiter-opus-fix' });
 });

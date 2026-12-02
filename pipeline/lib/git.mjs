@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { planSpawn, run } from './proc.mjs';
 import { parseUnifiedDiff } from './diff.mjs';
-import { MAX_BLOCKS, SearchCap, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
+import { MAX_BLOCKS, SearchCap, blockSpans, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
 
 // Upper bound for a git call that talks to a remote (fetch, push, ls-remote): a hung one inside a lock cannot be reclaimed.
 export const NETWORK_TIMEOUT_MS = 120_000;
@@ -496,8 +496,9 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
   assertRef(baseRef, ['rev-list', baseRef]);
   const [fromSha, forkSha, headFull] = [from, forkPoint, head].map((x) => revParse(`${assertRef(x, ['rev-parse', x])}^{commit}`, o));
 
-  const { merges } = walkOwnHistory({ from: fromSha, head: headFull, baseRef }, o);
+  const { commits, merges } = walkOwnHistory({ from: fromSha, head: headFull, baseRef }, o);
   if (merges.length === 0) throw fail('history', 'no merge of the base branch since the last reviewed head');
+  const ownCommits = commits - merges.length; // one-parent commits of the PR's own since the last reviewed head (0: only merges of the base branch)
 
   const merged = mergeTreeDetailed(fromSha, forkSha, o);
   if (merged.clean || merged.conflicts.length === 0) throw fail('no-conflict', merged.clean ? 'the trial merge is clean' : 'merge-tree reported a conflict but listed no conflicted file');
@@ -571,6 +572,7 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
   const tick = makeBudget(o?.resolutionSearchBudget);
   const labels = { ours: fromSha, theirs: forkSha };
   const records = [];
+  const spans = new Map(); // path -> the [first, last] marker-blob line spans of its parsed conflict blocks (#716: what a catch-up merge may remove for free)
   for (const c of merged.conflicts) {
     const types = c.types.filter((t) => t !== 'Auto-merging');
     if (types.length === 0) throw fail('evidence', `no message names the conflict at ${c.path}`);
@@ -596,7 +598,11 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
         if (![marker, t2, t3].some((t) => t.includes('\0') || t.includes('\uFFFD'))) {
           const parsed = parseConflictBlocks(splitLines(marker), splitLines(t2), splitLines(t3), tick, labels);
           if (parsed.reason === 'too-many-blocks') throw fail('evidence', `${c.path} has more than ${MAX_BLOCKS} conflict blocks`);
-          if (!parsed.reason) blocks = parsed.blocks;
+          if (!parsed.reason) {
+            blocks = parsed.blocks;
+            const found = blockSpans(parsed, splitLines(marker).length);
+            if (found !== null) spans.set(c.path, found);
+          }
         }
       }
     }
@@ -649,14 +655,14 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
     records.push({ path: c.path, types, messages, stages, head: entryOf(headEntry), headEquals, heads });
   }
   if (revParse(`${headFull}^{tree}`, o) === merged.tree) throw fail('evidence', 'records-only: head equals the marker tree, so there is no patch to review');
-  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records };
+  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records, ownCommits, spans };
 }
 
 // The base for a counted 'conflict' round (the free resolution proof refused): the marker tree of a trial merge of the last reviewed
 // head `from` with the base branch `forkPoint`, which `head` differs from by the PR's own changes plus how each text conflict was
 // resolved. Admitted only where the evidence is complete (rules H, A, E, X in docs/plans/2026-11-20-round-diff-after-conflicting-merge.md):
 // every conflicted text file's resolution is in the patch, every other conflict has a record of what git staged and what head kept.
-// -> { base: <marker tree id>, conflicted: [<= 50 paths], conflictedCount, records: [{ path, types, messages, stages, head, headEquals, heads }] }
+// -> { base: <marker tree id>, conflicted: [<= 50 paths], conflictedCount, records: [{ path, types, messages, stages, head, headEquals, heads }], ownCommits }
 //  | { unavailable: 'git-too-old' | 'no-conflict' | 'too-many-conflicts: …' | 'history: …' | 'attribute: …' | 'evidence: …' | 'export: …' | 'git-error: …' }
 // The caller falls back to the whole-PR range on `unavailable`.
 export function conflictReviewBase({ from, forkPoint, head, baseRef }, o) {

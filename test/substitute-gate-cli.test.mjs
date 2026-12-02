@@ -37,7 +37,7 @@ function stateOf(hash, rounds, { risk = 'low' } = {}) {
 const subRound = (agent = 'substitute-opus', risk = 'low', over = {}) => ({ firstReviewer: 'substitute', substitute: sub(agent), risk, ...over });
 const FABLE = { fableRequired: true, fableReasons: ['test'], modelProof: { transcript: '/t/f.jsonl', models: { 'claude-fable-5-2': 2 }, effort: 'high' } };
 const proven = (over = {}) => ({ ...FABLE, arbiter: { proofOk: true, scope: 'whole-pr' }, ...over });
-const secondReview = () => ({ id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', secondReview: { by: 'substitute-opus', decision: 'REJECT', evidence: 'quota', models: ['claude-opus-4-8'], proof: { transcript: '/t/2nd.jsonl', models: { 'claude-opus-4-8': 3 }, effort: 'medium' } }, judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false } });
+const secondReview = () => ({ id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', secondReview: { by: 'substitute-opus', decision: 'REJECT', evidence: 'quota', models: ['claude-opus-4-8'], proof: { transcript: '/t/2nd.jsonl', models: { 'claude-opus-4-8': 3 }, effort: 'high' } }, judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false } });
 
 // ---- P review-complete ------------------------------------------------------------------------------------------------------------------
 
@@ -92,7 +92,7 @@ test('review-complete: an unproven substitute round (no transcript / a transcrip
 // A Codex first review whose finding a substitute (not Codex) gave the second review of: the second review carries the same proof a round does.
 const secondReviewed = (proofOver = {}, by = 'substitute-opus') => ({
   id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false },
-  secondReview: { by, decision: 'REJECT', evidence: 'quota', models: { [MODELS[by]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[by]]: 3 }, effort: by === 'substitute-fable' ? 'high' : 'medium', ...proofOver } },
+  secondReview: { by, decision: 'REJECT', evidence: 'quota', models: { [MODELS[by]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[by]]: 3 }, effort: 'high', ...proofOver } }, // #1040: a second review stands only at high
 });
 
 test('review-complete: an unproven substitute SECOND review is refused substitute-unproven (nothing is posted); a proven one posts the marker', () => {

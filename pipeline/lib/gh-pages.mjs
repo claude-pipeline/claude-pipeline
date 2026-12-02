@@ -6,15 +6,18 @@ export const MAX_PAGES = 30;
 // -> the items. `stop(list)` ends the loop early (e.g. a whole page older than the date). `onCut()` is called when the loop ended on MAX_PAGES with more to read.
 // `key` reads the items from an object reply ({ workflow_runs: [...] }, { jobs: [...] }) instead of a bare array. `onPage(reply)` sees every raw reply
 // (total_count lives there); `onCall()` is called before each request, and may throw to end the read (a call budget): what was read so far is lost to the caller then,
-// so it is the caller's job to catch it. A reply that is not a list ends the read.
-export function pages(gh, path, stop, onCut, { key, onPage, onCall } = {}) {
+// so it is the caller's job to catch it. A reply that is not a list ends the read; `onBadPage(reply)` (optional, default nothing) is told when it does, so a caller that needs the whole list can tell a cut one.
+export function pages(gh, path, stop, onCut, { key, onPage, onCall, onBadPage } = {}) {
   const out = [];
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     onCall?.();
     const reply = gh.api('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`);
     onPage?.(reply);
     const list = key === undefined ? reply : reply?.[key];
-    if (!Array.isArray(list)) break;
+    if (!Array.isArray(list)) {
+      onBadPage?.(reply);
+      break;
+    }
     out.push(...list);
     if (list.length < PAGE || stop?.(list)) break;
     if (page === MAX_PAGES) onCut?.();

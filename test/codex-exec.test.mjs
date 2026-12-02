@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isCapacityFailure } from '../pipeline/lib/codex.mjs';
+import { isCapacityFailure, isRateLimitBurst } from '../pipeline/lib/codex.mjs';
 import { execCodex } from '../pipeline/lib/codex-exec.mjs';
 import { codexHomeDir, findSessionLog, readTaskCompleteError } from '../pipeline/lib/codex-session.mjs';
 
@@ -36,7 +36,7 @@ const QUOTA_LOG = { [`rollout-2026-11-11T15-23-30-${QUOTA_ID}.jsonl`]: 'codex-0.
 function run(dir, extraEnv, over = {}) {
   const outPath = join(dir, 'out.json');
   const env = { ...process.env, PIPELINE_CODEX: `node "${FAKE}"`, FAKE_CODEX_OUTPUT: join(dir, 'answer.json'), ...extraEnv };
-  for (const k of ['FAKE_CODEX_EXIT', 'FAKE_CODEX_STDERR', 'FAKE_CODEX_TURN_FAILED', 'FAKE_CODEX_STDOUT', 'FAKE_CODEX_CONFIRM_STDOUT', 'FAKE_CODEX_CONFIRM_EXIT', 'FAKE_CODEX_SIGNAL', 'FAKE_CODEX_HANG_ONCE', 'FAKE_CODEX_CAPTURE', 'FAKE_CODEX_THREAD_ID', 'FAKE_CODEX_FAIL_ONCE', 'FAKE_CODEX_HANG', 'PIPELINE_CODEX_TIMEOUT_MS', 'PIPELINE_CODEX_CAPACITY_RETRY_MS']) {
+  for (const k of ['FAKE_CODEX_EXIT', 'FAKE_CODEX_STDERR', 'FAKE_CODEX_TURN_FAILED', 'FAKE_CODEX_STDOUT', 'FAKE_CODEX_CONFIRM_STDOUT', 'FAKE_CODEX_CONFIRM_EXIT', 'FAKE_CODEX_SIGNAL', 'FAKE_CODEX_HANG_ONCE', 'FAKE_CODEX_CAPTURE', 'FAKE_CODEX_THREAD_ID', 'FAKE_CODEX_FAIL_ONCE', 'FAKE_CODEX_HANG', 'PIPELINE_CODEX_TIMEOUT_MS', 'PIPELINE_CODEX_CAPACITY_RETRY_MS', 'PIPELINE_CODEX_RATE_RETRY_MS']) {
     if (!(k in extraEnv)) delete env[k];
   }
   writeFileSync(join(dir, 'answer.json'), '{"summary":"ok"}');
@@ -270,6 +270,82 @@ test('execCodex: a quota stop is never retried', async (t) => {
   const capture = join(dir, 'capture.jsonl');
   const r = await run(dir, { PIPELINE_CODEX_CAPACITY_RETRY_MS: '0', FAKE_CODEX_EXIT: '1', FAKE_CODEX_STDOUT: QUOTA_STDOUT, FAKE_CODEX_CAPTURE: capture, CODEX_HOME: codexHome(dir, { '2026/11/11': QUOTA_LOG }) });
   assert.equal(r.reason, 'quota');
+  assert.equal('retried' in r, false);
+  assert.equal(captured(capture).length, 1);
+});
+
+const BURST = 'exceeded retry limit, last status: 429 Too Many Requests';
+const AUTH_LOG = { [`rollout-2026-11-11T15-23-30-${QUOTA_ID}.jsonl`]: 'codex-0.154-session-auth.jsonl' }; // Codex's own log says "other", not usage_limit_exceeded
+
+test('isRateLimitBurst: a 429 / too-many-requests last turn.failed is a burst; spent-quota wording, exit 0, timeouts and non-turn.failed text are not', () => {
+  const ev = (...events) => events.map((e) => JSON.stringify(e)).join('\n');
+  const failed = (message) => ({ type: 'turn.failed', error: { message } });
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed(BURST)) }), true);
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('Rate limit reached, slow down')) }), true);
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed("You've hit your usage limit. Try again at 4:21 PM.")) }), false, 'a spent quota is not a burst');
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed(`${BURST} insufficient_quota`)) }), false);
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('HTTP 429: You exceeded your current quota')) }), false, 'a spent quota that names a status');
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed('error at src/parser.js:429:12')) }), false, 'a line number is not a status');
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev(failed(BURST), failed('unexpected status 401 Unauthorized')) }), false, 'the LAST turn.failed decides');
+  assert.equal(isRateLimitBurst({ code: 0, stdout: ev(failed(BURST)) }), false);
+  assert.equal(isRateLimitBurst({ code: 1, timedOut: true, stdout: ev(failed(BURST)) }), false);
+  assert.equal(isRateLimitBurst({ code: 1, stdout: ev({ type: 'item.completed', item: { aggregated_output: BURST } }, failed('boom')) }), false, 'item events are never read');
+  assert.equal(isRateLimitBurst({ code: 1, stderr: BURST, stdout: '' }), false, 'stderr is never read');
+});
+
+test('execCodex: a short 429 burst is retried with the same argv and prompt instead of ending the review as quota (#744)', async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const r = await run(dir, { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_FAIL_ONCE: join(dir, 'failed.flag'), FAKE_CODEX_TURN_FAILED: BURST, FAKE_CODEX_CAPTURE: capture, CODEX_HOME: codexHome(dir) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.retried, { reason: 'rate-limit' });
+  const runs = captured(capture);
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs[1], runs[0], 'same argv and same prompt bytes');
+});
+
+test("execCodex: a 429 burst that never clears stops after 2 retries (3 runs) as today's quota failure, not eligible when Codex's log disagrees (#744)", async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const r = await run(dir, { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_EXIT: '1', FAKE_CODEX_TURN_FAILED: BURST, FAKE_CODEX_CAPTURE: capture, CODEX_HOME: codexHome(dir, { '2026/11/11': AUTH_LOG }) });
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'quota');
+  assert.deepEqual(r.retried, { reason: 'rate-limit' });
+  assert.equal(r.quota.eligible, false);
+  assert.equal(existsSync(join(dir, 'out.json')), false);
+  assert.equal(captured(capture).length, 3, 'two retries, no more');
+});
+
+test('execCodex: a burst whose first run was logged as another error stays ineligible when the last run has no log (#744)', async (t) => {
+  const dir = scratch(t);
+  const home = codexHome(dir, { '2026/11/11': AUTH_LOG });
+  // run 1 fails on the thread whose log says 'other'; runs 2 and 3 fail on a thread with no log at all
+  const env = { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_EXIT: '1', FAKE_CODEX_TURN_FAILED: BURST, CODEX_HOME: home, FAKE_CODEX_THREAD_ID_SEQ: join(dir, 'ids') };
+  writeFileSync(env.FAKE_CODEX_THREAD_ID_SEQ, `${QUOTA_ID}\n00000000-0000-4000-8000-000000000000\n`);
+  const r = await run(dir, env);
+  assert.equal(r.reason, 'quota');
+  assert.equal(r.quota.eligible, false);
+});
+
+test('execCodex: a burst logged as another error, then an explicit usage-limit stop on a thread with no log, is still eligible by the stream (#744)', async (t) => {
+  const dir = scratch(t);
+  // run 1 is a burst on the AUTH_ID thread, whose log says 'other'; run 2 is the real usage-limit stream (thread QUOTA_ID, no log in this home)
+  const home = codexHome(dir, { '2026/11/11': { [`rollout-2026-11-11T15-23-30-${AUTH_ID}.jsonl`]: 'codex-0.154-session-auth.jsonl' } });
+  const seq = join(dir, 'ids');
+  writeFileSync(seq, `${AUTH_ID}\n`);
+  const r = await run(dir, { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_FAIL_ONCE: join(dir, 'failed.flag'), FAKE_CODEX_TURN_FAILED: BURST, FAKE_CODEX_THREAD_ID_SEQ: seq, FAKE_CODEX_EXIT: '1', FAKE_CODEX_STDOUT: QUOTA_STDOUT, CODEX_HOME: home });
+  assert.equal(r.reason, 'quota');
+  assert.match(r.detail, /^You've hit your usage limit/);
+  assert.equal(r.quota.eligible, true);
+  assert.equal(r.quota.proof, 'stream');
+});
+
+test('execCodex: a burst-worded failure whose session log says usage_limit_exceeded is a spent quota and is not retried (no wasted 3-minute wait)', async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const r = await run(dir, { PIPELINE_CODEX_RATE_RETRY_MS: '0', FAKE_CODEX_EXIT: '1', FAKE_CODEX_TURN_FAILED: BURST, FAKE_CODEX_CAPTURE: capture, CODEX_HOME: codexHome(dir, { '2026/11/11': QUOTA_LOG }) });
+  assert.equal(r.reason, 'quota');
+  assert.equal(r.quota.eligible, true);
   assert.equal('retried' in r, false);
   assert.equal(captured(capture).length, 1);
 });

@@ -34,6 +34,8 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.claude/agents/judge.md',
     '/home/u/.claude/agents/arbiter.md',
     '/home/u/.claude/agents/arbiter-fix.md',
+    '/home/u/.claude/agents/arbiter-opus.md',
+    '/home/u/.claude/agents/arbiter-opus-fix.md',
     '/home/u/.claude/agents/substitute-opus.md',
     '/home/u/.claude/agents/substitute-fable.md',
     '/home/u/.claude/pipeline',
@@ -55,6 +57,9 @@ const FILE_DENY = [
   ['Edit ship skill via ~', 'Edit', { file_path: '~/.claude/skills/ship/SKILL.md', old_string: 'a', new_string: 'b' }],
   ['Write arbiter agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter.md', content: 'x' }],
   ['Write arbiter-fix agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-fix.md', content: 'x' }],
+  ['Write arbiter-opus agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-opus.md', content: 'x' }],
+  ['Write arbiter-opus-fix agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-opus-fix.md', content: 'x' }],
+  ['Edit arbiter-opus-fix agent via ~', 'Edit', { file_path: '~/.claude/agents/arbiter-opus-fix.md', old_string: 'a', new_string: 'b' }],
   ['Write substitute-opus agent', 'Write', { file_path: '/home/u/.claude/agents/substitute-opus.md', content: 'x' }],
   ['Edit substitute-fable agent via ~', 'Edit', { file_path: '~/.claude/agents/substitute-fable.md', old_string: 'a', new_string: 'b' }],
   ['Edit arbiter-fix agent via ~', 'Edit', { file_path: '~/.claude/agents/arbiter-fix.md', old_string: 'a', new_string: 'b' }],
@@ -1062,6 +1067,36 @@ test('#58 owner-go: running the recorder by hand (installed or a source copy) is
     'node --test test/owner-go.test.mjs',
     'node /home/u/.claude/pipeline/hooks/stack-dev-bind.mjs', // (the other installed hooks keep their read-only standing)
   ]) assert.equal(bash(cmd), 'allow', cmd);
+});
+
+// #884. Failure caught: `node --check` of a recorder library (a parse-only syntax check that runs nothing) was refused like running it, so an agent editing one could not check its own syntax.
+// The deny rows are the ways a "check" line could still run the file or load code: each must stay refused.
+test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any other way of running or loading around a library stays refused', () => {
+  for (const lib of ['owner-go', 'owner-go-click', 'owner-go-click-hook', 'live-db-go', 'live-db-auto', 'db-refs']) {
+    assert.equal(bash(`node --check pipeline/hooks/lib/${lib}.mjs`), 'allow', lib);
+  }
+  for (const cmd of [
+    'node -c pipeline/hooks/lib/owner-go.mjs',
+    'nodejs --check pipeline/hooks/lib/db-refs.mjs',
+    'node --check pipeline/hooks/lib/owner-go.mjs && git grep NODE_OPTIONS', // (R2-B2: a later command cannot change the environment of a node process that has started)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'node --check --import ./x.mjs pipeline/hooks/lib/live-db-auto.mjs', // (--import runs a preload)
+    'node -r ./x.cjs --check pipeline/hooks/lib/owner-go.mjs', // (-r runs a preload)
+    'NODE_OPTIONS=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (an assignment prefix carries a preload)
+    'node pipeline/hooks/lib/owner-go.mjs --check', // (the file comes first: this RUNS it)
+    'node --check pipeline/hooks/lib/owner-go.mjs && node pipeline/hooks/lib/owner-go.mjs', // (a second command runs it)
+    'bun --check pipeline/hooks/lib/owner-go.mjs', // (another runtime)
+    "node --check - <<< 'import \"./pipeline/hooks/lib/owner-go.mjs\"'", // (a program from stdin that names a library)
+    'node --check pipeline/hooks/lib/owner-go.mjs < /tmp/in.mjs', // (a stdin source on the check)
+    'node --check pipeline/hooks/lib/owner-go.mjs pipeline/hooks/lib/db-refs.mjs', // (a second file)
+    'echo x | node --check pipeline/hooks/lib/owner-go.mjs', // (the receiving side of a pipe)
+    'node --check pipeline/hooks/lib/owner-go.mjs$X', // (a file word built at run time)
+    'node --check --import=./pipeline/hooks/lib/owner-go.mjs', // (R1-B1: the third word is a preload option that fits the three-word shape)
+    'export NODE_OPTIONS=--import=./x.mjs; node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B2: an earlier export carries the preload)
+    'npx --node-options=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapper carries the preload)
+    'env node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapped command)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
 // #472 (Task 7): the click libraries record an owner "merge" from a dialog answer. A pending marker keeps the capture-time hook fingerprint the hook passed in, so a hand-run
@@ -2634,8 +2669,8 @@ test('#902: a log is judged in the directories the whole line may be in, as a re
   w902([`script -q x.log env -C ${W_P} ls`, `time -o x.log env -C ${W_P} ls`, `env -C ${W_P} script -q x.log ls`, `cd ${W_P} && script -q x.log env -C /tmp ls`, `env -C ${W_P} env -C pipeline script -q x.log ls`], 'deny');
   w902([`cd ${W_P} && env -C /tmp script -q x.log ls`, `cd ${W_P} && env -C /tmp time -o x.log ls`, 'env -C /tmp script -q x.log ls'], 'allow');
   // named over-denial: the directory cannot be told
-  w902(['sudo -D /tmp time -o t ls', 'env -C "$X" script -q x.log ls'], 'deny');
-  w902(['sudo -D /tmp time -o /tmp/t ls'], 'allow');
+  w902(['sudo -D "$X" time -o t ls', 'env -C "$X" script -q x.log ls'], 'deny'); // (#963: sudo -D DIR with a literal DIR is read like env -C; one only known at run time is not)
+  w902(['sudo -D /tmp time -o /tmp/t ls', 'sudo -D /tmp time -o t ls'], 'allow');
 });
 
 // R3-5 / R4-3: nohup.out is written only when stdout is a terminal; a pty-giving wrapper (script, screen, unbuffer, ssh) before nohup keeps it
@@ -2663,6 +2698,40 @@ test('#902: wrappers whose option is covered by another rule stay refused: paral
 test('#902: `screen -L` with no -Logfile is a run-time name in the command\'s directory (refused in a protected one only)', () => {
   w902([`cd ${W_P} && screen -L ls`, `cd ${W_P} && screen -dmS x -L npm run dev`], 'deny');
   w902(['screen -L ls', 'screen -dmS x -L npm run dev'], 'allow');
+});
+
+// ---- #991: a package runner's own directories (npm cache / prefix / logs, pnpm cache-dir / store-dir) are places it writes below -----------------------------------------------------------
+// The failure: the parser unwrapped `npx --cache <protected dir> ls` to `ls` and dropped the runner's own option, so npm's cache, prefix, log or pnpm's store written into a protected directory was never judged. Recorded like a
+// wrapper's output file (#902), as a DIRECTORY: the directory itself or a place inside it is refused, a directory above a protected one is not (`npx --prefix . ls` in a repo stays allowed).
+test('#991: a protected directory named as a package runner\'s cache, prefix, log, or store directory is refused (every spelling, the setting in the environment too)', () => {
+  w902([
+    `npx --cache ${W_P} ls`, `npx --cache=${W_P} ls`, `npm exec --cache ${W_P} -- ls`, `npx --prefix ${W_P} ls`, `npx --prefix=${W_P}/hooks ls`, `npm exec --prefix ${W_P} ls`, `npm x --prefix=${W_P} ls`, `npx --logs-dir ${W_P} ls`,
+    `pnpm dlx --cache-dir ${W_P} create-vite app`, `pnpm dlx --store-dir=${W_P} create-vite app`, `pnpx --store-dir ${W_P} create-vite app`, `pnpm exec --cache-dir ${W_P} vitest`, `pnpm dlx --store-dir ${W_P}/x -c 'ls'`,
+    `npm_config_cache=${W_P} npx tsc`, `NPM_CONFIG_PREFIX=${W_P} npx tsc`, `env npm_config_prefix=${W_P} npm exec tsc`, `npm_config_cache=${W_P} npm exec -- tsc`, `pnpm_config_store_dir=${W_P} pnpm dlx x`, `npm_config_cache_dir=${W_P} pnpx x`,
+    `NPM_CONFIG_STORE_DIR=${W_P} pnpm exec x`, `sudo npx --cache ${W_P} ls`, `timeout 9 npx --prefix ${W_P} ls`,
+    // a relative directory in a protected one
+    `cd ${W_P} && npx --cache x ls`, `cd ${W_P} && npx --prefix . ls`, `cd ${W_P} && npm_config_cache=x npx ls`, `env -C ${W_P} npx --prefix sub ls`,
+  ], 'deny');
+  assert.match(verdictOf(`npx --cache ${W_P} ls`).reason, /\`npx\` writes below its cache, prefix, log or store directory \/home\/u\/\.claude\/pipeline, which is a protected pipeline directory/);
+});
+
+test('#991: everyday runner lines stay allowed (a project directory, /tmp, a directory above a protected one, no option, the option after the command is the tool\'s)', () => {
+  w902([
+    'npx --prefix ./tools ls', 'npx --prefix . ls', 'npm exec --cache ./.npm-cache -- vitest', 'npx vitest', 'npm_config_cache=/tmp/x npx tsc', 'npm_config_prefix=./tools npm exec tsc', 'npx --cache /tmp/c --prefix /tmp/p ls',
+    'pnpm dlx --cache-dir /tmp/c create-vite my-app', 'pnpm dlx create-vite my-app', 'pnpm exec vitest run', 'pnpm exec --store-dir ./.pnpm-store vitest', 'pnpx --store-dir=/tmp/s create-vite app',
+    'pnpm exec --store-dir /tmp/x tsc', 'npx --store-dir /tmp/x tsc', 'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src',
+    `cd ${W_P} && npx --cache /tmp/x ls`, 'npm_config_yes=true npx prettier .',
+  ], 'allow');
+  // R1-S1: the option after the command is the tool's own, not a runner directory (judged on the parsed runner words: the verdict of such a line never reaches the runner parser's boundary)
+  const dirsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir).map((o) => o.target));
+  assert.deepEqual(dirsOf(`npx tool --prefix ${W_P}`), [], 'npx tool --prefix DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npm exec -- tool --cache ${W_P}`), [], 'npm exec -- tool --cache DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npx --prefix ${W_P} tool`), [W_P], 'npx --prefix DIR tool: one runner directory');
+});
+
+test('#991: a runner directory only known at run time is judged as a wrapper file is: refused inside a protected directory, allowed elsewhere', () => {
+  w902([`cd ${W_P} && npx --cache "$X" ls`, `cd ${W_P} && npm_config_cache=$X npx ls`, `cd ${W_P} && pnpm dlx --store-dir "$X" x`], 'deny');
+  w902(['npx --cache "$X" ls', 'npm_config_cache=$X npx ls', 'pnpm dlx --store-dir "$X" x'], 'allow');
 });
 
 // R4-8: redirect parity for script, time and screen logs in the hooks-mention rule; flock's lock file and the conditional nohup.out are left out
@@ -2940,5 +3009,86 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     for (const cmd of [line, `bash /work/d${i}.sh`]) {
       assert.equal(judgedF746(cmd, files).v.decision, 'deny', cmd);
     }
+  }
+});
+
+// #1073: see the same test in guard-git.test.mjs.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const CFG = '/home/u/.claude';
+  const rows = [
+    [`echo hi${CR}# ; cp /work/x ${CFG}/settings.json`, {}],
+    [`echo a\\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    [`echo a \\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    ['bash /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\necho two${CR}\n` })],
+    ['source /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\n` })],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...o });
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text with a comment, an LF script, a cp whose FILE CONTENT holds CRLF (not shell text) and a PowerShell command (a CR is a line end there)
+  const crlfFile = withFiles746({ '/work/x': `a${CR}\nb${CR}\n`, '/other/step.sh': 'echo other # note\n' });
+  for (const command of ['echo hi # note', 'cp /work/x /work/y', 'bash /other/step.sh']) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...crlfFile });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R1-S1 (R2-S1: String.raw, the typed line holds no real CR): a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
+  for (const command of [String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, String.raw`sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, String.raw`eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work' });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1 (the files side): PowerShell text handed to bash stays refused
+  const viaBash = evaluateBashForFiles(`Get-Date${CR}\nbash -c $'echo hi\r# ; cp /work/x C:/u/.claude/settings.json'`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  // R2-F1: a backtick line continuation in CRLF PowerShell is allowed (the span after the backtick is nested parse input)
+  assert.equal(evaluateBashForFiles(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload is PowerShell's own text: CRLF is a line end there, and a write on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluateBashForFiles(enc(`Get-Date${CR}\nGet-Location${CR}\n`), { ...LINUX, cwd: '/work' }).decision, 'allow');
+  const encCp = evaluateBashForFiles(enc(`Get-Date${CR}\ncp /work/x ${CFG}/settings.json${CR}\n`), { ...LINUX, cwd: '/work', ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encCp.decision, 'deny');
+  assert.doesNotMatch(encCp.reason, /carriage return/);
+  // R2-F2 / R2-B1: PowerShell ends a line at a lone CR, a `#` comment included, and at a backslash-LF: the cp after it is judged like its `;` twin
+  for (const text of [`echo hi${CR}cp /work/x ${CFG}/settings.json`, `# note${CR}cp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\${CR}\ncp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\\ncp /work/x ${CFG}/settings.json`]) {
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(text, o).decision, 'deny', JSON.stringify(text));
+  }
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data, not shell text; what the payload hands to bash is still refused
+  const L = { ...LINUX, cwd: '/work' };
+  assert.equal(evaluateBashForFiles(enc(`Write-Output 'first${CR}\nsecond'`), L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`, L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`), L).decision, 'allow');
+  const encBash = evaluateBashForFiles(enc(`bash -c "echo hi${CR}# ; cp /work/x ${CFG}/settings.json"`), { ...L, ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape inside a multi-line double-quoted PowerShell string is data, not a command substitution
+  const W = { ...WIN, cwd: 'C:\\repo', shell: 'powershell' };
+  assert.equal(evaluateBashForFiles(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`, W).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`), L).decision, 'allow');
+  const psBash = evaluateBashForFiles(`Get-Date; bash -c "echo hi${CR}# ; cp /work/x C:/u/.claude/settings.json"`, W);
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick before a line end outside quotes continues the line: allowed when benign, judged like the one-line twin when it writes a guarded file
+  for (const end of [`${CR}\n`, '\n']) {
+    assert.equal(evaluateBashForFiles(`Get-ChildItem \`${end} -Recurse`, W).decision, 'allow', JSON.stringify(end));
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(`cp \`${end}/work/x ${CFG}/settings.json`, o).decision, 'deny', JSON.stringify(end));
+  }
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell: benign CRLF allowed, a guarded cp on its second line denied (not as a CR refusal); a nested bash -c with a CR still refused
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(evaluateBashForFiles(`${iex} 'Get-Date${CR}\nGet-Location'`, W).decision, 'allow', iex);
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    const iexCp = evaluateBashForFiles(`${iex} 'Get-Date${CR}\ncp /work/x ${CFG}/settings.json'`, o);
+    assert.equal(iexCp.decision, 'deny', iex);
+    assert.doesNotMatch(iexCp.reason, /carriage return/, iex);
+    const iexBash = evaluateBashForFiles(`${iex} "bash -c 'echo hi${CR}# ; cp /work/x ${CFG}/settings.json'"`, o);
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
   }
 });

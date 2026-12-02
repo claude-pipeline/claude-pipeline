@@ -20,7 +20,7 @@ import { routeConfigFor } from '../lib/review-round.mjs';
 import { isSubstituteRound, loadState, lowerCapTo } from '../lib/state.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { noteReviewed } from '../lib/codex-usage.mjs';
-import { fableBypassNote, fableBypassRounds, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
+import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
 import { verifyOwnerGrants } from '../lib/owner-grants.mjs';
 import { docsExemptFrom } from '../lib/docs-exempt.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../lib/review-marker.mjs';
@@ -88,7 +88,8 @@ function whyNot(state, hash, maxRounds) {
 // working-tree config's default_branch, which the PR can edit: #398).
 export async function laneProblem(state, root, config, base, { prBase, rate = rateBranch } = {}) {
   const recorded = LEVELS.includes(state.risk) ? state.risk : 'low';
-  const proven = state.rounds.some((r) => r.fableRequired === true && r.arbiter?.proofOk === true);
+  // An Opus proof stands only beside a Fable whole-PR (anchor) round: Opus alone never makes a Fable-lane PR proven.
+  const proven = state.rounds.some((r) => r.fableRequired === true && r.arbiter?.proofOk === true) && (!state.rounds.some(isOpusRound) || state.rounds.some(isAnchorRound));
   const needs = (why) => (proven ? null : `the PR needs the Fable review pass (${why}), but no review round ran a proven one`);
   if (recorded === 'high') return needs('high risk');
   let rated;
@@ -295,7 +296,7 @@ export const run = guarded(async (argv, ctx) => {
       if (subRefusal) return { exitCode: EXIT.FAILED, output: { ok: false, reason: subRefusal.reason, error: subRefusal.error, currentContentHash: hash } };
       // Items that read as resolved but are not yet: a Claude-ruled follow-up with no issue, a fix made outside the file the finding names that no
       // later round confirmed (triage.mjs#reviewEligibilityProblems).
-      const eligibility = reviewEligibilityProblems(state);
+      const eligibility = reviewEligibilityProblems(state, gate);
       if (eligibility.length > 0) return { exitCode: EXIT.FAILED, output: { ok: false, reason: eligibility.join('; '), currentContentHash: hash } };
       // Last, once the review itself is valid: a body that names several issues after ONE closing keyword ("Closes #170, #171") closes only the
       // first on merge. Fixing it is a body edit, not a code change, so no round is owed (lib/closing-keywords.mjs).
