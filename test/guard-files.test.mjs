@@ -2792,7 +2792,12 @@ const FLAG_1032 = {
   'f4.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.createReadStream(p, { flags: "w" }))',
   'f5.mjs': 'const fs = require("fs"); [1].forEach(n => fs.linkSync("/tmp/x", "/repo/.review/round-9/verdict.json"))',
   'f6.mjs': 'const fs = require("fs"); [1].forEach(n => fs.symlinkSync("/tmp/x", "/repo/.review/round-9/verdict.json"))',
+  // R5-B3: the option as a shorthand and as a quoted key (the allow row below is a `.flags` data field)
+  'f7.mjs': 'const fs = require("fs"); const flag = "w"; ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { flag }))',
+  'f8.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { "flag": "w" }))',
 };
+// R5-B3 (#1072): a `.flags` field of parsed data and a comment that says flags are not an option of a call
+const FLAGS_DATA_1032 = 'const fs = require("fs"); // the flags of the run\nconsole.log(JSON.parse(fs.readFileSync("/repo/.review/state.json", "utf8")).flags)';
 test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a cd to an unknown directory are no redirect; a real redirect or write still refuses', () => {
   for (const cmd of [`cd "$X" && node -e '${READER_1032}'`, `cd "$X" && node <<'EOF'\n${READER_1032}\nEOF`, `cd "$X"; node - <<'EOF'\n${READER_1032}\nEOF`]) {
     const v = verdictOf(cmd, FS_1032);
@@ -2812,8 +2817,8 @@ test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a c
 test('#1032: a node script file / fed text that names a protected file and only reads (arrow, `>` comparison) is allowed; one that writes, or hands a redirect to a shell, is refused', () => {
   const NAMES = 'const s = "/repo/.review/state.json"; ';
   const reader = `${NAMES}${READER_1032}`;
-  const o = withFiles746({ '/repo/r.mjs': reader, '/repo/w.mjs': `${NAMES}${WRITER_1032}`, '/repo/o.mjs': OPENER_1032, ...Object.fromEntries(Object.entries(FLAG_1032).map(([k, t]) => [`/repo/${k}`, t])), '/repo/x.mjs': `${NAMES}require("child_process").execSync("echo x > " + s)`, '/repo/y.mjs': `${NAMES}require("child_process").execSync("echo x >> /repo/.review/state.json")` });
-  for (const cmd of ['node r.mjs', 'node < r.mjs', 'cat r.mjs | node']) {
+  const o = withFiles746({ '/repo/r.mjs': reader, '/repo/fd.mjs': FLAGS_DATA_1032, '/repo/w.mjs': `${NAMES}${WRITER_1032}`, '/repo/o.mjs': OPENER_1032, ...Object.fromEntries(Object.entries(FLAG_1032).map(([k, t]) => [`/repo/${k}`, t])), '/repo/x.mjs': `${NAMES}require("child_process").execSync("echo x > " + s)`, '/repo/y.mjs': `${NAMES}require("child_process").execSync("echo x >> /repo/.review/state.json")` });
+  for (const cmd of ['node r.mjs', 'node < r.mjs', 'cat r.mjs | node', 'node fd.mjs']) {
     const v = verdictOf(cmd, o);
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason ?? ''}`);
   }
@@ -2981,6 +2986,8 @@ const COPY_ALLOW_1076 = [
   'mode=dev; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mode=prod; mkdir -p "$bin"',
   // R4-B3: two copies in one word, from one source an if/else chooses (every combination stays under build/), with unused copies that push the count over the budget
   'if true; then mode=dev; else mode=prod; fi; out=build/$mode; dir=$out/d; name=$mode.txt; docs=$mode-docs; logs=$mode-logs; mkdir -p "$dir/$name"',
+  // R5-B2: five used copies of one if/else-chosen name are two readings (the source's), not 2^5 = 32
+  'if true; then mode=dev; else mode=prod; fi; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; obj=build/$mode/obj; mkdir -p "$bin" "$lib" "$docs" "$logs" "$obj"',
   // R2-F1: a name that appends to itself is not a name with several values it was copied from
   'out=build; out="$out/release"; mkdir -p "$out"',
   'opts=""; opts="$opts -a"; rsync $opts /work/src /work/dst',
@@ -3007,6 +3014,12 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     // R4-B2: a protected path built from two copies, over the budget (an unused copy pads it): in two words of one command (env -C DIR cp SRC "$B/...": the directory is its own word) and in two commands (a cd, then a cp); only the pair of second values reaches the config dir
     'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; env -C "$A" cp /work/src "$B/settings.json"',
     'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; cd "$A" && cp /work/src "$B/settings.json"',
+    // R5-B1 / R5-F1: a name only a sourced or run script reads, an env-prefix assignment on a command, and a substitution inside an assignment are uses, not copies: the write reaches the config dir for one value
+    `dest=build; dest=${H}; bin=$dest/bin; lib=$dest/lib; docs=$dest/docs; logs=$dest/logs; source /work/emit.sh`,
+    `dest=build; dest=${H}; bin=$dest/bin; lib=$dest/lib; docs=$dest/docs; logs=$dest/logs; . /work/emit.sh`,
+    `if true; then d=/work; else d=${H}; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; D=$d bash /work/emit2.sh`,
+    'if true; then d=/work; else d=/home/u; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; out=$(cp /work/src "$d/.claude/settings.json")',
+    'if true; then d=/work; else d=/home/u; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; out=`cp /work/src "$d/.claude/settings.json"`',
     // R2-F1: a self-appended name that reaches a protected path
     `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
     // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name
@@ -3016,6 +3029,7 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
   ];
   Object.assign(files, {
     '/work/BUILD.sh': 'echo harmless\n', '/work/TEST.sh': 'echo harmless\n', '/work/build.sh': `echo x > ${H}/settings.json\n`,
+    '/work/emit.sh': `printf x > "$dest/settings.json"\n`, '/work/emit2.sh': `printf x > "$D/settings.json"\n`,
     '/work/up.sh': 'echo harmless\n', '/work/down.sh': 'echo harmless\n', '/work/UP.sh': `echo x > ${H}/settings.json\n`, '/work/DOWN.sh': 'echo harmless\n',
   });
   deny.forEach((line, i) => { files[`/work/d${i}.sh`] = `${line}\n`; });
