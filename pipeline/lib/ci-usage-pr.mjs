@@ -64,7 +64,12 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const checked = judgeable.filter((h) => headProvable(h.sha, commits));
     if (checked.length < judgeable.length && !capped) warnings.push(`pushed-while-ready check: ${judgeable.length - checked.length} head(s) pushed while the PR was ready are not in its commit list (a force push dropped them), so they could not be checked and are left out`);
     // nothing named, but a head was left out (cap, force push, unlinked run) or no run is linked to this PR any more (a merge between the PR read and this listing unlinks them, or leaves them linked to another PR only): the check could not judge, so an earlier line is carried over, not erased
-    if (checked.length === 0) return found.heads.length > 0 || unlinkedHeads.size > 0 || (sinceCreated.length > 0 && runs.length === 0) ? { warnings, noVerdict: true } : { warnings };
+    if (checked.length === 0) {
+      if (found.heads.length > 0 || unlinkedHeads.size > 0 || (sinceCreated.length > 0 && runs.length === 0)) return { warnings, noVerdict: true };
+      // a merge between two run-list pages unlinks only the later page's runs, so some stay linked and the list looks whole: the PR read again after listing says whether it was still open
+      if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
+      return { warnings };
+    }
     const count = checked.length;
     const heads = checked.map((h) => h.sha.slice(0, 12));
     const times = count === 1 ? 'once' : `${count} times`;
