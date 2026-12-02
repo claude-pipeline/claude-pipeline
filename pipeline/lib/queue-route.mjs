@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, attemptAfterLastRemoval, beginAttempt, confirmAttempt, dropPendingAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, attemptAfterLastRemoval, beginAttempt, attemptOwns, confirmAttempt, dropPendingAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -22,7 +22,7 @@ import { approvalGap } from '../hooks/lib/owner-go.mjs';
 const CONFIRM_MS = 60_000; // GitHub shows the entry within this long of an accepted enqueue, or the enqueue failed
 const OUTPUT_LINES = 20;
 
-const ONE_PASS_TRIES = 3; // the stop-condition pass after the confirmed re-queue: how often an unchecked one is repeated before the normal watch takes over
+const ONE_PASS_TRIES = 3; // the stop-condition pass after the confirmed re-queue: how often an unchecked one is repeated confirmPollMs apart (after that pollMs apart, until the run's budget ends)
 // Test switches (they can only shorten a wait, like PIPELINE_MERGE_WAIT_MS): PIPELINE_QUEUE_POLL_MS (watch poll; production 90 s, the shared
 // GitHub API budget), PIPELINE_QUEUE_CONFIRM_MS / PIPELINE_QUEUE_CONFIRM_POLL_MS, PIPELINE_QUEUE_WAIT_MS (the watch budget),
 // PIPELINE_QUEUE_HEARTBEAT_MS / PIPELINE_QUEUE_STALL_MS (the progress line and the "not moved" warning; production 4 min / 30 min, shortened only).
@@ -442,7 +442,7 @@ export function createQueueRoute({
 
   // Did GitHub take it? A good exit gets the full window; a failed one a single look (the command may have queued it before it failed).
   // Inside the window a poll that shows no entry (and no new `added` event) is a lagging read: reconcile keeps the pending attempt and its anchor however many come (keepPending),
-  // and the attempt is dropped here once, when the window ends with no entry (#487).
+  // and the attempt is dropped here once, when the window ends with no entry and no `added` event of its own on the timeline (#487).
   async function confirm(sent) {
     const deadline = now() + (sent.ok ? timing.confirmMs : 0);
     let readError = null;
@@ -467,6 +467,24 @@ export function createQueueRoute({
       if (left <= 0) break;
       await sleep(Math.min(timing.confirmPollMs, left));
     }
+    // The window ended with no entry: the attempt never happened and is dropped, unless the timeline shows its `added` event (the enqueue landed, its removal or merge is not visible yet):
+    // that attempt stays counted, so a relaunch finds "attempts > removals" and makes no further enqueue (#487).
+    let landed = false;
+    if (readError === null) {
+      try {
+        const pending = readQueueRecord(root, pr)?.pending;
+        if (pending) {
+          const events = gh.queueEvents(pr);
+          landed = attemptOwns(pending, events, events.map((e) => e.type).lastIndexOf('added'));
+        }
+      } catch (err) {
+        readError = err;
+      }
+    }
+    if (readError === null && landed) {
+      confirmAttempt(root, pr, null);
+      return { done: refusal('queue-unreadable', [`the enqueue of PR #${pr} at ${head.slice(0, 12)} shows on GitHub's timeline but no queue entry or removal for it yet (the attempt is counted, the queue record and its hold are kept): run \`P merge\` again`], { queued: null }) };
+    }
     if (readError === null) dropPendingAttempt(root, pr, head, log);
     if (readError !== null) return { done: unreadable(`could not confirm the enqueue of PR #${pr} (it may have landed: run P merge again, it reconciles first)`, readError) };
     const ranNote = sent.ran ? ` (the merge command exited ${sent.ran.code}${sent.ran.timedOut ? ', timed out' : ''})` : '';
@@ -486,7 +504,8 @@ export function createQueueRoute({
     const withFirst = (out) => (firstRemoval === null || !out?.output ? out : { ...out, output: { ...out.output, firstRemoval: { reason: firstRemoval.reason ?? null, beforeCommit: firstRemoval.beforeCommit ?? null, actor: firstRemoval.actor ?? null, at: firstRemoval.at ?? null } } });
     let enqueueNow = !watchOnly;
     let first = null; // the one-pass watch that follows a confirmed re-queue, when it did not answer still-queued
-    const watch = (ms) => watchQueue({ gh, root, pr, head, budgetMs: ms, pollMs: timing.pollMs, heartbeatMs: timing.heartbeatMs, stallMs: timing.stallMs, blockers: waitBlockers(gh, { base: null }), now, sleep, log });
+    // `quiet`: an intermediate one-pass watch does not print watchQueue's end-of-watch "still queued ... re-run P merge" line (the run is still watching); the loop prints it once when it ends.
+    const watch = (ms, quiet = false) => watchQueue({ gh, root, pr, head, budgetMs: ms, pollMs: timing.pollMs, heartbeatMs: timing.heartbeatMs, stallMs: timing.stallMs, blockers: waitBlockers(gh, { base: null }), now, sleep, log: quiet ? (line) => { if (!/ still queued after \d+ min — /.test(line)) log(line); } : log });
     try {
       for (;;) {
         if (enqueueNow) {
@@ -501,18 +520,20 @@ export function createQueueRoute({
           await onBeforeAttempt({ rec: readQueueRecord(root, pr) });
           beginAttempt(root, pr, head, approval, opts);
           const confirmed = await confirm(await sendEnqueue());
-          if (confirmed.done) return confirmed.done;
+          if (confirmed.done) return confirmed.done.output?.merged === true ? withFirst(confirmed.done) : confirmed.done; // (docs/cli.md: firstRemoval is on a merged or queue-removed result that ends the run)
           // The stop conditions are looked at once before reporting (a pause / needs-human that appeared while the re-queue was sent dequeues it, as the watch's first poll did): budget 0 = one pass.
           // A pass that could not evaluate them (the read threw, or no entry was seen) is tried again, ONE_PASS_TRIES times confirmPollMs apart, then pollMs apart until the run's own budget
           // ends (never fewer than ONE_PASS_TRIES + 1 reads): the first removal is reported at the first pass that checked, never held back by a longer watch (a merge or a second removal in between would lose it). Never reported as checked
           // when no pass was: the last unchecked pass is then the plain still-queued answer below.
           if (firstRemoval !== null && confirmed.gone !== true) {
-            const until = now() + budgetMs;
+            const startedAt = now();
+            const until = startedAt + budgetMs;
+            const stillQueued = () => log(`PR #${pr} still queued after ${Math.max(0, Math.floor((now() - startedAt) / 60_000))} min — re-run P merge to keep watching`);
             for (let pass = 0; ; pass += 1) {
-              first = await watch(0);
+              first = await watch(0, true);
               if (first.state !== 'still-queued') break;
-              if (first.checked === true) return requeuedOut(firstRemoval);
-              if (pass >= ONE_PASS_TRIES && now() >= until) break; // (at least ONE_PASS_TRIES + 1 reads, as the pass loop and the watch's own first poll made before)
+              if (first.checked === true) { stillQueued(); return requeuedOut(firstRemoval); }
+              if (pass >= ONE_PASS_TRIES && now() >= until) { stillQueued(); break; } // (at least ONE_PASS_TRIES + 1 reads, as the pass loop and the watch's own first poll made before)
               await sleep(Math.min(pass < ONE_PASS_TRIES - 1 ? timing.confirmPollMs : timing.pollMs, Math.max(0, until - now())));
             }
           }

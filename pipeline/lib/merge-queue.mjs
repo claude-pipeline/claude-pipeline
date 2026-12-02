@@ -442,7 +442,7 @@ export async function reconcile({ gh, root, pr, head, sleep = defaultSleep, poll
 
 // Is the latest `added` event (index `lastAdded`, -1 = none) the pending attempt's enqueue? With the anchor: an `added` event came after the
 // ones the timeline showed when the attempt began. Without it (back-compat): the event is not older than the attempt, within the legacy slack.
-function attemptOwns(pending, events, lastAdded) {
+export function attemptOwns(pending, events, lastAdded) {
   if (Number.isInteger(pending.addedSeen)) return events.filter((e) => e.type === 'added').length > pending.addedSeen;
   return Date.parse(events[lastAdded]?.at) >= Date.parse(pending.at) - LEGACY_CLOCK_SLACK_MS;
 }

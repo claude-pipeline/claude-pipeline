@@ -291,6 +291,7 @@ test('R3-B2 #487: stop-condition reads that keep failing after the re-queue, the
   assert.equal(r.json.removal?.reason, 'failed_checks');
   assert.deepEqual(r.json.removal?.failing, ['ci: failure']);
   assert.equal(s.enqueueCalls().length, 2);
+  assert.equal((r.stderr.match(/still queued after/g) ?? []).length, 1, 'R5-S1: the "re-run P merge" line is printed once, not for every unread pass');
 });
 
 // R4-B1 (#487): the lag is not one poll: ANY number of confirm polls can still show the timeline at the first removal. The pending attempt must survive them all (a second stale read used to
@@ -323,6 +324,37 @@ test('R4-B1 #487: confirm polls that keep showing nothing until the window ends:
   const rec = s.record();
   assert.equal(rec.attempts, 1, 'only the first attempt counts');
   assert.equal(rec.pending, null);
+});
+
+// R5-B1 (#487): the retry's `added` event is on the timeline (it landed) but its removal is not visible yet and no entry is shown when the confirm window ends. The attempt is NOT dropped
+// (it would read as "attempts 1, removals 1" and a relaunch would enqueue a third time under the one approval).
+test('R5-B1 #487: the retry\'s added event is visible, nothing else, when the confirm window ends: the attempt stays counted and a relaunch makes no third enqueue', () => {
+  const first = [added(), removed('failed_checks')];
+  const again = [...first, added()];
+  const s = world({ env: { PIPELINE_QUEUE_CONFIRM_MS: '150' }, after: [[Q(), OUT(first)], [OUT(again)]] });
+  const run1 = s.run();
+  assertExit(run1, 1);
+  assert.notEqual(run1.json.error, 'enqueue-failed', 'the retry landed: it did not fail');
+  const rec = s.record();
+  assert.equal(rec.attempts, 2, 'the retry that landed is counted');
+  assert.equal(rec.pending, null);
+  assert.equal(rec.terminal, null);
+  s.q.show([OUT(again)]);
+  const r = s.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-unreadable');
+  assert.equal(s.enqueueCalls().length, 2, 'no third enqueue');
+  assert.equal(s.record().removals.length, 1);
+});
+
+// R5-B2 (#487): the retry is already merged when the confirm polls: the merge result still names the first removal (docs/cli.md).
+test('R5-B2 #487: the re-queue is already merged when the confirm polls: merged, and the first removal is named', () => {
+  const first = [added(), removed('failed_checks')];
+  const s = world({ after: [[Q(), OUT(first)], [M()]] });
+  const r = s.run();
+  assertExit(r, 0);
+  assert.equal(r.json.merged, true);
+  assert.equal(r.json.firstRemoval?.reason, 'failed_checks');
 });
 
 // R4-B2 (#487): once the unread passes are used up, the first removal is reported at the first poll that checked the stop conditions, not after a long watch (a merge in between lost it).
