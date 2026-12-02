@@ -2797,4 +2797,14 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
   }
   assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R1-S1: a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
+  for (const command of [`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, `sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, `eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `bash -c $'echo one\r\necho two'`]) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work' });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1 (the files side): PowerShell text handed to bash stays refused
+  const viaBash = evaluateBashForFiles(`Get-Date${CR}\nbash -c $'echo hi\r# ; cp /work/x C:/u/.claude/settings.json'`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
 });

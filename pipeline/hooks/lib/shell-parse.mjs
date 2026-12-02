@@ -2722,6 +2722,8 @@ class Parser {
   subParse(text, depth, hold = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }]) {
     const ctx = this.ctx;
     if (depth > ctx.maxDepth) { ctx.truncated = true; return []; }
+    // (#1073 R1-S1: the text of a `bash -c $'a\rb'`, an eval or a script a pipe feeds a shell is DECODED text: it may hold a carriage return the typed line only spelled, which the shells read as a word character and this parser as a blank)
+    if (text.includes('\r')) { ctx.refused ??= CARRIAGE_RETURN; ctx.truncated = true; return []; }
     const p = new Parser(ctx, text);
     const up = ctx.up;
     const upHold = ctx.upHold;

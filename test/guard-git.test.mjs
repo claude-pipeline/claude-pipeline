@@ -43,6 +43,7 @@ function evaluate(command, o = {}) {
     },
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
+    ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -2683,4 +2684,18 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const v = evaluate(command, o);
     assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
   }
+  // R1-S1: a CR the typed line only SPELLS ($'\r') but a -c / eval text DECODES to is read as a blank by the parser: `# ; git push` after it hid the push, a backslash-CR-LF joined two lines
+  for (const command of [`bash -c $'echo hi\r# ; git push'`, `bash -c $'echo a\\\r\ngit push'`, `sh -c $'echo hi\r# ; git push'`, `su -c $'echo hi\r# ; git push' u`, `eval $'echo hi\r# ; git push'`, `bash -c $'echo one\r\necho two'`]) {
+    const v = evaluate(command);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1: the PowerShell tool's own text may hold CRLF line ends (they are line ends there); what it hands to a POSIX shell stays refused
+  assert.equal(evaluate(`Get-Date${CR}\nGet-Location${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  const viaBash = evaluate(`Get-Date${CR}\nbash -c $'echo hi\r# ; git push'`, { shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  const viaScript = evaluate(`Get-Date${CR}\nbash /other/step.sh`, { shell: 'powershell', ...script(`echo one${CR}\n`) });
+  assert.equal(viaScript.decision, 'deny');
+  assert.match(viaScript.reason, /carriage return/);
 });
