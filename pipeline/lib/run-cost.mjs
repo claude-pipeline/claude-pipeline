@@ -196,15 +196,16 @@ export function setGuardBlocks(cost, n, bySession, { merge = false, full } = {})
     next.guardBySession = null;
     if (full) full.map = null;
   } else if (merge && isPlainObject(bySession)) {
-    const merged = isPlainObject(full?.map) ? { ...full.map } : isPlainObject(cost?.guardBySession) ? { ...cost.guardBySession } : {};
+    // a Map: `merged[id]` on a plain object reads an inherited member for an id like `toString` and drops `__proto__` (#1037)
+    const merged = new Map(Object.entries(isPlainObject(full?.map) ? full.map : isPlainObject(cost?.guardBySession) ? cost.guardBySession : {}));
     for (const [id, v] of Object.entries(bySession)) {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
       // the guard log only grows, so a session's count never falls: the larger one is the later reading, whichever booking is replayed first (a summary of a workspace whose log lacks the session says 0)
-      merged[id] = Math.max(amount(v, 'guard blocks', { integer: true }), Number(merged[id]) || 0);
+      merged.set(id, Math.max(amount(v, 'guard blocks', { integer: true }), Number(merged.get(id)) || 0));
     }
-    if (full) full.map = merged;
-    next.guardBySession = Object.fromEntries(Object.entries(merged).slice(-MAX_SESSIONS));
-    if (Object.keys(merged).length > 0) next.guardBlocks = Object.values(merged).reduce((a, b) => a + (Number(b) || 0), 0);
+    if (full) full.map = Object.fromEntries(merged);
+    next.guardBySession = Object.fromEntries([...merged].slice(-MAX_SESSIONS));
+    if (merged.size > 0) next.guardBlocks = [...merged.values()].reduce((a, b) => a + (Number(b) || 0), 0);
   } else if (bySession !== undefined) {
     next.guardBySession = Object.fromEntries(Object.entries(bySession ?? {}).slice(-MAX_SESSIONS).map(([id, v]) => {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
@@ -346,7 +347,8 @@ export function readGuardLog(file, sessions) {
     return { present: false, blocks: 0, bySession: {}, skipped: 0 };
   }
   const wanted = new Set((sessions ?? []).map(String));
-  const bySession = {};
+  // a Map, not a plain object: a session id like `toString` (SESSION_RE allows it) would read the inherited function (#1037)
+  const counts = new Map();
   let skipped = 0;
   for (const raw of text.split('\n')) {
     if (!raw.trim()) continue;
@@ -361,9 +363,10 @@ export function readGuardLog(file, sessions) {
       skipped += 1;
       continue;
     }
-    if (wanted.has(e.session)) bySession[e.session] = (bySession[e.session] ?? 0) + 1;
+    if (wanted.has(e.session)) counts.set(e.session, (counts.get(e.session) ?? 0) + 1);
   }
-  for (const id of wanted) bySession[id] ??= 0; // (a session with no denies is listed with 0)
+  for (const id of wanted) if (!counts.has(id)) counts.set(id, 0); // (a session with no denies is listed with 0)
+  const bySession = Object.fromEntries(counts); // own data properties, even for `__proto__`
   return { present: true, blocks: Object.values(bySession).reduce((a, b) => a + b, 0), bySession, skipped };
 }
 
