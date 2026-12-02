@@ -390,6 +390,18 @@ test('R5-B1: the newest own comment holds a recognised line the merge cannot par
   assert.doesNotMatch(text, /2 times/);
 });
 
+test('R6-B1: the same three comments (newest a full SHA) on an open-PR rerun that confirms a new head: the line names the older heads and the new one', () => {
+  // failure caught: the unparsed newest line was returned for the positive path too, so heads a and b were dropped and only the new head d was rendered
+  const line = (heads, n) => `Pushed to the ready PR without \`pipeline redraft\` first ${n}: ${heads} (a push to a ready PR starts the full CI suite).`;
+  const a = earlierComment(line('aaaaaaaaaaaa', 'once'));
+  const b = { ...earlierComment(line('bbbbbbbbbbbb', 'once')), id: 6 };
+  const c = { ...earlierComment(line('c'.repeat(40), 'once')), id: 7 };
+  const fake = gh({ runs: [run(1, sha('f'), T('09:30')), run(2, sha('d'), T('10:30'))], commits: [commitOf('f'), commitOf('d')], comments: [a, b, c] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 3 times: a{12}, b{12}, d{12} \(/);
+});
+
 test('R4-B4 (duplicate comments): an older own comment holding a rendered Outcome and a newer checkpoint-only one: a closed-PR rerun does not say there was no earlier summary', () => {
   // failure caught: the checkpoint-only newest comment\'s rendered:false won, so the "no earlier rendered summary" warning was emitted though an Outcome exists
   const newer = { id: 6, user: { login: 'me' }, body: `${MARKERS.summary}\n\n(no summary yet)` };
