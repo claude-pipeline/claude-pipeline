@@ -26,6 +26,11 @@ async function onPrompt(input) {
   // (#497) a merge request pasted from another session records nothing; said once when no usable record was written (a record with a repo means the request was this session's)
   const nudge = ruling || round || past ? null : (queuedNudge(input) ?? (record?.requests?.some((q) => q.repo) ? null : pastedRequestNudge(input)) ?? rulingNudge(input));
   if (ruling) process.stdout.write(`[claude-pipeline owner-go] the owner's ruling is recorded for ${ruling.repo} #${ruling.pr}: ${ruling.ids.join(', ')} (pass words from it as --owner-quote).\n`);
+  // (a ruling is recorded for ANY short answer after a ruling request, so a merge block pasted from another session can read as one: the pasted line is still said)
+  if (ruling && !record?.requests?.some((q) => q.repo)) {
+    const pasted = pastedRequestNudge(input);
+    if (pasted) process.stdout.write(`${pasted}\n`);
+  }
   if (round) process.stdout.write(`[claude-pipeline owner-go] the owner's extra round is recorded for ${round.repo} #${round.pr} counted round ${round.k} head ${round.head.slice(0, 12)}: run P codex-review --pr ${round.pr} --round <the n from round-request>\n`);
   else if (past) process.stdout.write(`[claude-pipeline owner-go] the owner's past-round approval is recorded for ${past.repo} #${past.pr} counted round ${past.k} head ${past.head.slice(0, 12)}: run P state past-round-grant --pr ${past.pr} --round <the n from round-request --past>\n`);
   else if (nudge) process.stdout.write(`${nudge}\n`);
