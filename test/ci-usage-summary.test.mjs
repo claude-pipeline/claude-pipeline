@@ -269,3 +269,26 @@ test('R7-B2: a PR merged between two run-list pages (some runs unlinked, the PR 
   assert.equal(r.json.pushedWhileReady, undefined);
   assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
 });
+
+// R8-B3: head b's first run came in draft (09:45) but, after a merge, GitHub links it only to ANOTHER PR; the ready-time run (10:30) still links to this one
+const draftRunOfB = run(4, sha('b'), T('09:45'), { pull_requests: [{ number: PR + 1 }] });
+const mergeBetweenPages = [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('10:30')), draftRunOfB];
+
+test('R8-B3: a PR merged between two run-list pages, the older draft run of a head left linked to another PR only, is not named as a push while ready', () => {
+  // failure caught: the draft-time run was in neither `runs` nor `unlinkedHeads`, the newer run looked like the head's first, so a false "pushed to the ready PR" finding was published and the state re-read was skipped
+  const fake = gh({ runs: mergeBetweenPages, stateSeq: ['open', 'closed'], comments: [earlierComment(null)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.doesNotMatch(body(fake), /Pushed to the ready PR/);
+  assert.doesNotMatch((r.json.warnings ?? []).join('\n'), /pushed to the ready PR without/);
+});
+
+test('R8-B3: a head with a pull_request run linked only to other PRs is not judged, even when the PR still reads as open', () => {
+  // failure caught: such a head was judged from this PR's runs alone, so its draft-time first run was missed and the head was named as a push while ready
+  const fake = gh({ runs: mergeBetweenPages });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady, undefined);
+  assert.match((r.json.warnings ?? []).join('\n'), /1 head\(s\) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked/);
+});
