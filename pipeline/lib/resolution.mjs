@@ -220,6 +220,21 @@ export function parseConflictBlocks(markerLines, stage2Lines, stage3Lines, tick 
   return found[0];
 }
 
+// The 1-based [first, last] line spans (opening marker to closing marker) of the blocks of a parse of a marker blob of `lineCount` lines, from the parse itself (the stage- and label-verified one):
+// null when its lines do not add up to the blob's, so nothing is then taken as inside a block.
+export function blockSpans(parsed, lineCount) {
+  const spans = [];
+  let pos = 0;
+  for (let i = 0; i < parsed.blocks.length; i++) {
+    pos += parsed.outsides[i].length;
+    const len = parsed.blocks[i].ours.length + parsed.blocks[i].theirs.length + 3;
+    spans.push([pos + 1, pos + len]);
+    pos += len;
+  }
+  pos += parsed.outsides[parsed.blocks.length].length;
+  return pos === lineCount ? spans : null;
+}
+
 // line -> ascending positions, for both sides of a block. Charged one step per line.
 export function positionMaps(ours, theirs, tick = makeBudget()) {
   tick(ours.length + theirs.length + 1);

@@ -389,6 +389,17 @@ test('analysePr / aggregate: reviewKind and resolutionIneligible per counted rou
   assert.match(renderTable({ since: '2026-11-01', repos: ['acme/widgets'], totals: t, prs: [p], withoutState: 0 }), /Why a conflict resolution was not reviewed alone: history-nonmerge 1, unknown 2/);
 });
 
+// Failure caught (#716): a catch-up round is a full review with its own items; skipping it as "the round before" made the past-limit round that checks its fixes read previous: no-accepts.
+test('analysePr: a catch-up round supplies the accepts the next past-limit round re-checks (not the counted round before it)', () => {
+  const state = stateOf([
+    round(1, []),
+    round(2, [acc('R2-B1', 'BLOCKING', { category: 'bug' })], { catchUp: true, reviewBaseKind: 'conflict' }),
+    round(3, [], { admission: 'auto-extra' }),
+  ]);
+  const p = analysePr({ repo: 'acme/widgets', pr: 7, state, record: null });
+  assert.deepEqual(p.rounds.map((r) => [r.n, r.pastCap, r.previous]), [[1, false, undefined], [3, true, 'blocking-or-security']]);
+});
+
 // ---- cap-low deferral stats (review.cap_low_accepts): what fired, what was tightened back, what would have fired ---------------------------------------------------------------
 const capLow = (id, over = {}) => ({ ...acc(id), final: { decision: 'FOLLOW-UP', by: 'judge', postMax: { from: 'ACCEPT', by: 'judge', ordinal: 1, max: 1, rule: 'cap-low' } }, ...over });
 

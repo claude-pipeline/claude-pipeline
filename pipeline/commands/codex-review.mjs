@@ -49,8 +49,8 @@ export const meta = {
     '    at least review.codex_budget.soft, every other round that is not protected use review.effort.small_fix. Protected rounds always keep the normal effort: round 1, the first round after a maxRisk rise (or one that sees the rise),',
     '    a round with confirmFixed items, a resolution-only round, a whole-PR round that is owed. The round records effort; a round the governor lowered also records governor:{usedPct, threshold, observedAt} (state version 4)',
     '  --plan prints what the round would do and runs nothing, writes no route.json and no round: {ok, plan:{route: codex|substitute, evidence: none|budget|governor, effort, why, round, base (the base to pass as --base: the previous round toHead, else the fork point), reviewBase + reviewBaseKind (the range the round reviews), wholePrOwed, protected, small, lowered?, budget:{used, budget},',
-    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
-    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried',
+    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, catchUp?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
+    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted unless catchUp is true: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried (it does not say the round counts); catchUp: true = a conflict round with no own commit since the last reviewed head (only merges of the default branch), reviewed in full but not counted and needing no owner grant',
     '  a small fix-check (not protected, see above) goes to the substitute instead of Codex when the PR has used review.codex_round_budget Codex runs (recorded Codex rounds and recorded Codex second reviews in the state; a killed or retried run',
     '    does not count) or the weekly Codex quota used is at least review.codex_budget.hard (P codex-status; an unreadable figure turns the governor off). Codex is not run: exit 3 {ok:false, unavailable:true, reason:withheld, message,',
     '    substitute:{eligible:true, why: budget-spent|governor-hard, evidence: budget|governor, agent, resetAt:null}, plan}; route.json holds {evidence: budget, budget:{used, budget}} or {evidence: governor, governor:{usedPct, threshold, observedAt}}',
@@ -89,7 +89,7 @@ export const meta = {
     '    is recorded without running Codex: {ok:true, baseOnly:true, counts all 0}',
     '  when that merge conflicted and the resolution only chose lines the two sides already had, Codex reviews just the resolution:',
     '    {resolutionOnly:true, conflicted, conflictedCount}; the round is a real review but does not count toward the cap. Otherwise, when the history is the PR\'s own plus merges of the default branch and every conflict\'s resolution can be shown',
-    '    (git.mjs#conflictReviewBase), the round is a COUNTED conflict round (reviewKind conflict; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR\'s own changes since the last review plus',
+    '    (git.mjs#conflictReviewBase), the round is a conflict round (reviewKind conflict, counted unless catchUp: true; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR\'s own changes since the last review plus',
     '    how each text conflict was resolved, with the default branch\'s own commits left out; where that evidence cannot be complete (attributes, a foreign or octopus merge, a rewrite, markers left in, more than 50 conflicts) the whole PR is reviewed as before',
     '    (a counted round). Either way {resolutionIneligible:"<reason>"} says why the free resolution was not; every round output also carries reviewKind',
     '    taken alone',
@@ -189,7 +189,7 @@ export const run = guarded(async (argv, ctx) => {
   const plan = adm.baseOnly ? null : planRound(adm, { env: ctx.env });
   if (planOnly) {
     // What the round reviews (display only): its kind, and why the free resolution-only round was refused when it was tried.
-    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
+    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
     return {
       exitCode: EXIT.OK,
       output: {
@@ -355,6 +355,7 @@ export const run = guarded(async (argv, ctx) => {
       },
       ...(baseOnly ? { baseOnly: true } : {}),
       reviewKind: adm.review.kind,
+      ...(adm.catchUp ? { catchUp: true } : {}),
       ...(retried ? { retried } : {}),
       ...(modelNote === undefined ? {} : { modelNote }),
       ...(plan?.effortNote === undefined ? {} : { effortNote: plan.effortNote }),

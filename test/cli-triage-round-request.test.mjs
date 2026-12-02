@@ -457,6 +457,48 @@ test('round-request nextRound: a main merge with a provable conflict resolution 
   assert.match(counted.json.summary, /^Prediction: the next round would be a counted round on the PR's own changes since the last reviewed head and its conflict resolutions \(the default branch's commits left out\)[^\n]*\.$/m);
 });
 
+// Failure caught (#716 R1-F1): a typed main merge with no own commit is an uncounted catch-up round, but the ask still said "a counted round" and sent the owner a click for an extra round it does not need.
+const typedMergeWorld = (t) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  w.repo.checkout('main');
+  w.repo.write('src/a.js', aFile(false).replace('v12 = 12', 'v12 = 1200'));
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  try {
+    w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  } catch {
+    w.repo.write('src/a.js', typed);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['commit', '-q', '--no-edit']);
+  }
+  return w;
+};
+
+test('round-request nextRound: a typed main merge with no own commit is a catch-up round: no extra round is asked for, and the reason says it is not counted', (t) => {
+  const w = typedMergeWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+});
+
+// Failure caught (#716 R2-B3): the prediction models the default branch as the target, so for a PR on another base branch (where admission reviews the plain slice and COUNTS the round) round-request refused the ask and codex-review refused round-cap: no way to the owner's grant.
+test('round-request nextRound: a catch-up prediction for a PR that targets another base branch keeps the ask line, worded as conditional', (t) => {
+  const w = typedMergeWorld(t);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'parent', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  assert.match(r.json.summary, /catch-up: .*unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round/);
+  assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
+});
+
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
 // 232 files, 13405 lines for one function and three tests). Failure caught: the owner is told a tiny PR is huge because main moved.
 const changedLine = (r) => r.json.notClean.find((l) => l.startsWith('changed since the last review'));

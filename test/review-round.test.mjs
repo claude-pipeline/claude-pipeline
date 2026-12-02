@@ -142,13 +142,14 @@ test('classifyReview: a conflicting merge gives the conflict kind, except where 
   const main = w.repo.commit('main edits line 12');
   const o = { cwd: w.root };
   const tried = [];
+  const spans = new Map([['src/a.js', [[1, 3]]]]); // (#716: the conflict result also carries ownCommits and the parsed block spans: both must reach the caller)
   const common = {
     state: { rounds: [{ toHead: w.head, items: [] }] }, base: w.head, forkPoint: main, trusted: true,
     tryResolution: () => { tried.push('resolution'); return { ineligible: 'history-nonmerge' }; },
-    tryConflict: () => { tried.push('conflict'); return { base: 'tree0', conflicted: ['src/a.js'], conflictedCount: 1, records: [] }; },
+    tryConflict: () => { tried.push('conflict'); return { base: 'tree0', conflicted: ['src/a.js'], conflictedCount: 1, records: [], ownCommits: 1, spans }; },
   };
   const counted = classifyReview(common, o);
-  assert.deepEqual([counted.review, counted.conflict, counted.resolutionIneligible], [{ base: 'tree0', kind: 'conflict' }, { conflicted: ['src/a.js'], conflictedCount: 1, records: [] }, 'history-nonmerge']);
+  assert.deepEqual([counted.review, counted.conflict, counted.resolutionIneligible], [{ base: 'tree0', kind: 'conflict' }, { conflicted: ['src/a.js'], conflictedCount: 1, records: [], ownCommits: 1, spans }, 'history-nonmerge']);
 
   tried.length = 0;
   const owed = classifyReview({ ...common, wholePr: true }, o);

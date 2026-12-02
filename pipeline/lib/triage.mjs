@@ -983,8 +983,9 @@ export function markLightLane(items) {
 // maxRounds. Nor does a round that is only the resolution of a merge conflict with the base branch (resolutionOnly: git.mjs#
 // resolutionReviewBase proved the resolver only chose lines the two sides already had). That one IS a real review (Codex, triage
 // and Fable all run), only the cap is waived. Nor does a Fable refresh round (fableRefresh: state fable-refresh re-runs ONLY the Fable pass on a head
-// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Only the other rounds are counted by the cap.
-export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true;
+// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
+// no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
+export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true;
 export const reviewedRoundCount = (state) => (state?.rounds ?? []).filter(countsTowardCap).length;
 
 // ---- owner-granted rounds (the pure side; the owner's records are looked up by the caller and INJECTED) ---------------------------
@@ -1120,13 +1121,13 @@ export function roundOutcome(state, { grants, head } = {}) {
   };
 }
 
-// How may round `n` start? -> { admission, problem }. admission: 'uncounted' (baseOnly / resolutionOnly / fableRefresh: never capped, never needs or uses a
+// How may round `n` start? -> { admission, problem }. admission: 'uncounted' (baseOnly / resolutionOnly / fableRefresh / catchUp: never capped, never needs or uses a
 // grant), 'normal' (within maxRounds, or no finite maxRounds), 'auto-extra' (the one extra confirm round roundOutcome grants), 'owner' (an
 // open owner grant for counted ordinal reviewed + 1 that covers `head`), or null with `problem` (the reason it may not). The automatic
 // extra is checked first and wins; a grant only admits what ordinary admission does not cover.
-export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, head, grants } = {}) {
+export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, catchUp = false, head, grants } = {}) {
   const max = state?.maxRounds;
-  if (baseOnly || resolutionOnly || fableRefresh) return { admission: 'uncounted', problem: null };
+  if (baseOnly || resolutionOnly || fableRefresh || catchUp) return { admission: 'uncounted', problem: null };
   if (!Number.isFinite(max)) return { admission: 'normal', problem: null };
   const reviewed = reviewedRoundCount(state);
   const next = reviewed + 1;
