@@ -11,6 +11,7 @@ import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
+import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
 const PR = 4;
 const HEAD = 'c'.repeat(40);
@@ -346,7 +347,8 @@ test('createRunRecorder.update: a corrupt cost booking on the PR leaves the writ
 
 // Hand-edited record marker whose JSON is built as text, so a depth the test cannot recurse into still gets in.
 const handMarker = (json) => `<!-- claude-pipeline:record:${gzipSync(Buffer.from(json)).toString('base64')} -->`;
-const junkFields = () => Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')]));
+// 16 fields of ~4,000 chars plus a short one: the comment as hand-edited fits GitHub's 65,536, its bare rendering (with the status block) does not (the margin is 65,000).
+const junkFields = () => ({ ...Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')])), junkX: randomBytes(150).toString('base64') });
 
 // Failure caught: 16 unknown fields of ~4,000 chars decode fine but the next write is over GitHub's 65,536-char limit, so every write failed for good.
 test('recorder: a record that decodes but is too big to write back is replaced by a fresh one marked resumed, with the event and a warning', () => {
@@ -440,8 +442,16 @@ test('writeRunRecord: a stored record whose bare body fits but whose empty check
   const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
   const tooBig = (record) => { try { rendered(record); return false; } catch (err) { if (err.code === 'record-unwritable') return true; throw err; } };
   const grown = (record) => applyCheckpoint(record, {}, { host: 'pc-1', now: NOW });
-  let n = 0;
-  while (!tooBig(grown(withLast(n)))) n += 1; // the first length at which the empty checkpoint tips the record over
+  // The first length at which the empty checkpoint tips the record over: a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
+  assert.ok(tooBig(grown(withLast(big.length))), 'the longest fixture tips over with the empty checkpoint');
+  assert.ok(!tooBig(grown(withLast(0))), 'the shortest fixture does not');
+  let lo = 0;
+  let hi = big.length;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (tooBig(grown(withLast(mid)))) hi = mid; else lo = mid;
+  }
+  const n = hi;
   const stored = withLast(n);
   assert.ok(!tooBig(stored), 'the stored record fits bare');
   assert.ok(tooBig(grown(stored)), 'but not with the heartbeat and history entry');
@@ -461,4 +471,83 @@ test('recorder: a too-big record that stores resumed:false is still replaced mar
   assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
   assert.ok(readSummaryComment(gh, PR).record.resumed, 'the replacement carries a resumed stamp');
   assert.equal(eventsOf(gh).length, 1);
+});
+
+// ---- review round 1 of #1113 ----------------------------------------------------------------------------------------------------
+
+const withId = (gh) => Object.assign(gh, { scanOutbound: (fn) => fn(), prView: () => ({ headRefOid: HEAD, headRefName: ID.branch, baseRefName: ID.baseRef, id: 'PR_node_4' }) });
+const storedBody = (extra) => `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...extra })}`;
+
+// Failure caught (R1-B1): with no stored record, an oversized first record (the caller's own tasks) was answered by a record with an empty task list and a resumed event, and the command said ok.
+test('writeRunRecord: a first record that is too big on its own (no stored record) throws; nothing is posted, no event', () => {
+  const gh = memoryGh();
+  assert.throws(() => writeRunRecord(gh, PR, { record: { ...plain(), ...junkFields() }, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.deepEqual(gh.comments, [], 'no summary comment, no run-resumed event');
+});
+
+// Failure caught (R1-B3): the replacement dropped the stored cost section, so the first booking after it froze an empty base and the PR total read lower for good.
+test('recorder: replacing a too-big record carries its cost section over', () => {
+  const withCost = applyCheckpoint(plain(), { cost: { retries: 3 } }, { host: 'pc-1', now: NOW });
+  assert.equal(withCost.cost.retries, 3);
+  const gh = memoryGh([{ id: 7, body: storedBody({ ...withCost, ...junkFields() }), user: { login: 'me' } }]);
+  assert.ok(mineBody(gh).length < 65536, 'the stored comment fits GitHub');
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  const after = readSummaryComment(gh, PR).record;
+  assert.deepEqual([after.step, after.junk0, after.cost?.retries], ['gate', undefined, 3]);
+  assert.ok(after.resumed);
+});
+
+// A stored section-free record of about 'target' characters rendered bare (fits GitHub's real limit, or does not).
+const nearLimit = (target) => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15));
+  const withLast = (last) => ({ ...plain(), ...junk, junk99: randomBytes(last).toString('base64') });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
+  return withLast(10 + Math.floor(((target - rendered(withLast(10))) * 3) / 4));
+};
+
+// Failure caught (R1-B6): the 65,000 posting margin was used as proof that the stored record is unwritable, so a record GitHub still accepts (65,000 to 65,536 characters) was deleted by the fallback.
+test('writeRunRecord: a stored record whose bare body is between the 65,000 margin and GitHub\'s 65,536 stays untouched (error goes up, no replacement, no event)', () => {
+  const stored = nearLimit(65250);
+  const bare = summaryBody({ status: 'none', sections: '' }, { record: stored, sections: '', limit: 1e9 }).body.length;
+  assert.ok(bare > 65000 && bare < 65536, `the stored record sits between the margin and GitHub's limit (${bare})`);
+  const gh = memoryGh([{ id: 7, body: storedBody(stored), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B5): the stored-record probe rendered the live booking cost (twenty 80-char session ids), so a healthy near-limit record looked unwritable and was replaced.
+test('writeRunRecord: booked session ids that push the status block over the limit do not make a healthy stored record look unwritable', () => {
+  const stored = nearLimit(64800);
+  const gh = withId(memoryGh([{ id: 7, body: storedBody(stored), user: { login: 'me' } }]));
+  const sessions = Array.from({ length: 20 }, (_, i) => `s${String(i).padStart(2, '0')}${'x'.repeat(77)}`);
+  const booked = postCostBooking(gh, PR, { sessions, guardBlocks: 20, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])) }).output; assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
+  const shown = summaryBody(readSummaryComment(gh, PR, { prNode: 'PR_node_4' }), { sections: '', limit: 1e9 }).body.length;
+  assert.ok(shown > 65536, `with the booking shown the stored record is over GitHub's limit (${shown})`);
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B7): decode does not check the shape of `resumed`, and the replacement copied the whole stored stamp, so junk inside it made every replacement unwritable again.
+test('recorder: junk inside a stored resumed stamp is not copied into the replacement', () => {
+  const gh = memoryGh([{ id: 7, body: storedBody({ resumed: { ...RESUMED, ...junkFields() } }), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, RESUMED);
+});
+
+// Failure caught (R1-B8): the depth limit was enforced on decode only, so a verify report whose mode nested 70 levels deep wrote a record that the next read called invalid.
+test('writeRunRecord: a record nested deeper than decode accepts is refused before posting (it would read back invalid)', () => {
+  let mode = 1;
+  for (let i = 0; i < 70; i += 1) mode = { a: mode };
+  const gh = memoryGh();
+  assert.throws(() => writeRunRecord(gh, PR, { record: { ...plain(), verify: { mode } }, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.deepEqual(gh.comments, []);
 });

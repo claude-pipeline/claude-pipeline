@@ -7,6 +7,8 @@ import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock
 
 // GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
 const MAX_BODY = 65000;
+// GitHub's real limit: a stored record that fits it was written by someone, so only one over THIS is proven unwritable (the margin above is for posting, not proof).
+export const GITHUB_MAX_BODY = 65536;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
 
 const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });
@@ -69,7 +71,7 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
 
 // The body writeSummaryComment would post (same defaults: an omitted record / sections are kept from `current`), without posting it: throws the
 // 'record-unwritable' error when it cannot be built or is over the limit. writeRunRecord uses it to find out WHAT is too big before it replaces anything.
-export function summaryBody(current, { record, sections } = {}) {
+export function summaryBody(current, { record, sections, limit = MAX_BODY } = {}) {
   const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
   const useSections = sections !== undefined ? sections : current.sections;
   const parts = [MARKERS.summary, ''];
@@ -83,6 +85,6 @@ export function summaryBody(current, { record, sections } = {}) {
     throw err;
   }
   const body = parts.join('\n').trimEnd();
-  if (body.length > MAX_BODY) throw unwritable(`the summary comment would be ${body.length} characters, over the ${MAX_BODY} limit`);
+  if (body.length > limit) throw unwritable(`the summary comment would be ${body.length} characters, over the ${limit} limit`);
   return { body, useRecord, shownCost };
 }

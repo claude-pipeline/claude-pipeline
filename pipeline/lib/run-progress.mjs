@@ -9,7 +9,7 @@
 import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
-import { readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
+import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
 export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
@@ -38,7 +38,10 @@ export function baseRecordFor(existing, { repo, pr, branch, baseRef, step = 'bui
 }
 
 export const RESUMED_UNREADABLE = "the existing run record could not be read; started a new one, marked resumed (the merge then needs the owner's word)";
+export const COST_NOT_CARRIED = 'the stored cost section could not be carried into the replacement run record: the PR cost may read lower until bookings are made';
 const UNSUPPORTED = 'the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first';
+// A stored stamp reduced to {at, host, head} strings (as applyCheckpoint does), or null when it is not a plain object.
+const cleanStamp = (r) => (r !== null && typeof r === 'object' && !Array.isArray(r) ? { at: String(r.at ?? '').slice(0, 64), host: String(r.host ?? '').slice(0, 200), head: String(r.head ?? '').slice(0, 200) } : null);
 const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString(), host: String(host ?? ''), head: String(head ?? '') });
 
 // The ONE guarded writer of a run record (the recorder, `P checkpoint`, `P summary` and `P comment --kind summary` all use it). It
@@ -94,25 +97,38 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       recordIsCause = probe?.code === 'record-unwritable';
     }
     if (!recordIsCause) throw err;
+    // Only a stored record can be replaced: with no stored record (absent / legacy) or an unreadable one the caller's own input is what does not fit (a first checkpoint with huge
+    // tasks), and a replacement would drop that input and still report success, so the error goes up.
+    if (fresh.status !== 'ok') throw err;
     // `out` includes the caller's own patch (and every write also adds a heartbeat and a history entry): a stored record whose own body, as stored, still fits is healthy and
     // only tips over with that growth (a large --detail, --request-file, tasks), so it stays and the error goes up: a loud failure, not the loss of its tasks, cost and history.
-    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced.
-    if (fresh.status === 'ok') {
-      let storedIsCause = true; // a record that cannot even be cloned or serialised counts as the cause
-      try {
-        summaryBody(fresh, { record: fresh.record, sections: '' });
-        storedIsCause = false;
-      } catch { /* the stored record cannot take a write of its own */ }
-      if (!storedIsCause) throw err;
-    }
+    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced. It is probed without the live booking cost (a non-enumerable getter the spread
+    // leaves out): bookings are not part of the stored record, so they must not make a healthy one look unwritable.
+    let storedIsCause = true; // a record that cannot even be cloned or serialised counts as the cause
+    try {
+      summaryBody({ ...fresh }, { record: fresh.record, sections: '', limit: GITHUB_MAX_BODY });
+      storedIsCause = false;
+    } catch { /* the stored record cannot take a write of its own */ }
+    if (!storedIsCause) throw err;
     // A record that decodes but cannot be written back would fail every later write too (#1035): replace it exactly as an invalid one, a fresh record stamped resumed
     // (fail closed), the event posted first. A function `record` is built again on an invalid read, so the caller's own patch is kept; a ready-made record keeps only
-    // its printed fields. The replacement is checked against the limit BEFORE the event is posted (the event is append-only): still too big with the fresh one
-    // (huge sections) throws with nothing posted, no second fallback.
+    // its printed fields. The stored `resumed` stamp is reduced to {at, host, head} (decode does not check its shape: junk inside it would make the replacement unwritable too),
+    // and the stored cost section is carried (a legacy cost the first booking has not frozen yet must not vanish). The replacement is checked against the limit BEFORE the event
+    // is posted (the event is append-only): still too big with the fresh one (huge sections) throws with nothing posted, no second fallback.
     const base = typeof record === 'function'
       ? record({ status: 'invalid' })
       : { ...emptyRecord(out), ...Object.fromEntries(['step', 'outcome', 'next', 'detail', 'head'].filter((k) => k in out).map((k) => [k, out[k]])) };
-    const replacement = { ...base, resumed: out.resumed || base.resumed || stampResumed({ host, now, head: base.head }) }; // truthiness: a stored `resumed: false` must not defeat the stamp
+    const stamp = cleanStamp(out.resumed) ?? cleanStamp(base.resumed) ?? stampResumed({ host, now, head: base.head }); // a stored `resumed: false` must not defeat the stamp
+    let replacement = { ...base, resumed: stamp };
+    if (base.cost === undefined && fresh.record.cost !== undefined) {
+      try {
+        summaryBody(fresh, { record: { ...replacement, cost: fresh.record.cost }, sections });
+        replacement = { ...replacement, cost: fresh.record.cost };
+      } catch (probe) {
+        if (probe?.code !== 'record-unwritable') throw probe;
+        warnings.push(COST_NOT_CARRIED);
+      }
+    }
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);

@@ -119,7 +119,6 @@ export function emptyRecord({ repo, pr, branch, baseRef }) {
   };
 }
 
-export const encodeRecord = (record) => `<!-- claude-pipeline:record:${packJson(record)} -->`;
 
 // A record nests about 7 levels deep (cost.byPrice[key].input ...). A hand-edited one nested tens of thousands of levels deep is parsed by JSON.parse, but
 // structuredClone / JSON.stringify then throw RangeError on every write (#1035): decode refuses anything deeper than this.
@@ -142,6 +141,22 @@ function oversizedText(root) {
   }
   return false;
 }
+
+// The write side of the depth limit: a record nested deeper than decode accepts would be written and then read back as invalid. Throws RangeError (summaryBody reports it as unwritable).
+function assertShallow(root) {
+  const stack = [[root, 0]];
+  while (stack.length) {
+    const [v, depth] = stack.pop();
+    if (v === null || typeof v !== 'object') continue;
+    if (depth >= MAX_DEPTH) throw new RangeError(`the record is nested deeper than ${MAX_DEPTH} levels`);
+    for (const x of Object.values(v)) stack.push([x, depth + 1]);
+  }
+}
+
+export const encodeRecord = (record) => {
+  assertShallow(record);
+  return `<!-- claude-pipeline:record:${packJson(record)} -->`;
+};
 
 function shapeProblem(r) {
   if (!isPlainObject(r)) return 'not an object';
