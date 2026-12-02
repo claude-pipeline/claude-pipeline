@@ -376,6 +376,20 @@ test('R4-B1: two own summary comments naming different heads (two first writers,
   assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: a{12}, b{12} \(/);
 });
 
+test('R5-B1: the newest own comment holds a recognised line the merge cannot parse (a full SHA) and two older ones hold parseable lines: the newest line stands, it is not overwritten', () => {
+  // failure caught: only the parseable lines of the older comments were merged, so the newest comment's line (naming c) was replaced by "2 times: a, b"
+  const line = (heads, n) => `Pushed to the ready PR without \`pipeline redraft\` first ${n}: ${heads} (a push to a ready PR starts the full CI suite).`;
+  const a = earlierComment(line('aaaaaaaaaaaa', 'once'));
+  const b = { ...earlierComment(line('bbbbbbbbbbbb', 'once')), id: 6 };
+  const c = { ...earlierComment(line('c'.repeat(40), 'once')), id: 7 };
+  const fake = gh({ runs: closedRuns, state: 'closed', comments: [a, b, c] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  const text = body(fake);
+  assert.match(text, /Pushed to the ready PR without `pipeline redraft` first once: c{40} \(/);
+  assert.doesNotMatch(text, /2 times/);
+});
+
 test('R4-B4 (duplicate comments): an older own comment holding a rendered Outcome and a newer checkpoint-only one: a closed-PR rerun does not say there was no earlier summary', () => {
   // failure caught: the checkpoint-only newest comment\'s rendered:false won, so the "no earlier rendered summary" warning was emitted though an Outcome exists
   const newer = { id: 6, user: { login: 'me' }, body: `${MARKERS.summary}\n\n(no summary yet)` };

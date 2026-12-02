@@ -142,7 +142,10 @@ export const run = guarded(async (argv, ctx) => {
       const older = (fresh.olderSections ?? []).map(earlierPushedNote);
       const rendered = newest.rendered || older.some((e) => e.rendered);
       // the entries of every line this module wrote, oldest comment first; a line that cannot be parsed back is not merged (with fewer than two parseable ones the newest line stands as it is)
-      const named = [newest, ...older].reverse().map((e) => /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(e.note ?? '')?.[1].split(', ')).filter((h) => h !== undefined);
+      const parsed = (e) => /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(e.note ?? '')?.[1].split(', ');
+      const named = [newest, ...older].reverse().map(parsed).filter((h) => h !== undefined);
+      // a newest line that is there but cannot be parsed back is never overwritten by a merge of the older ones
+      if (newest.note !== undefined && parsed(newest) === undefined) return { rendered, note: newest.note };
       // carriedPushedNote keeps the entries of the line it is given and takes over an equal entry of the next one once, so a head both comments name counts once
       const note = named.length < 2 ? newest.note ?? older.find((e) => e.note !== undefined)?.note : named.slice(1).reduce((acc, h) => carriedPushedNote(acc, h), carriedPushedNote(undefined, named[0]));
       return { rendered, note };
