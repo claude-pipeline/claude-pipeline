@@ -417,3 +417,4 @@ full record.
 - 2026-12-01 · #1036 · Cost bookings: append-only, bound to the PR, on a frozen legacy base (#958 #1003 #1013) · risk high · rounds 6 · arbiter 6 (fix-verify 1) · awaiting-owner-merge · Codex 7d: 719 runs (299 high)
 - 2026-12-01 · #1067 · Guard: a plain node --check of an owner-go library is no longer refused (#884) · risk high · rounds 3 · arbiter 3 · awaiting-owner-merge · Codex 7d: 724 runs (300 high)
 - 2026-12-01 · #1017 · Fable reviews round 1, Opus reviews ordinary later rounds of Fable-lane PRs · risk high · rounds 6 · arbiter 6 (fix-verify 3) · blocked · Codex 7d: 736 runs (305 high)
+2026-12-01 · #1066 · Busy-Mac guard tests on a still clock; Opus stand-in second review back at high (#1039 #1040) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 713 runs (297 high)
