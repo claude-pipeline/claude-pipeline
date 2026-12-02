@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateGitCommand, VAR_BUILTINS, DIR_CHANGERS } from '../pipeline/hooks/lib/git-policy.mjs';
-import { WRAPPER_NAMES, SHELLS, INTERPRETER } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { WRAPPER_NAMES, SHELLS, INTERPRETER, shebangShell } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { binInterpreter } from '../pipeline/hooks/lib/package-scripts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOOK = resolve(HERE, '../pipeline/hooks/guard-git.mjs');
@@ -1578,6 +1579,30 @@ test('a script file is read and judged by what it runs', () => {
   const dirFiles = { sub: null, [resolve('/work/repo/sub/push.sh')]: 'git push origin main' }; // D:\\work\\... on Windows
   const v = evaluate('cd sub && bash push.sh', { readText: (p) => dirFiles[p] ?? null, pathExists: (p) => p in dirFiles });
   assert.equal(v.decision, 'deny');
+});
+
+// #1074: real env treats EVERY word holding "=" before the program as a setting, whatever its name. The guard read `a.b=1` as the program, so the command behind it
+// (a bare push on main, a script that pushes) was never judged. Each deny row has NO literal guarded text, so only the unwrapping can catch it.
+test('env with an odd assignment word (a.b=1, X%%=1) still judges the command behind it (#1074)', () => {
+  const files = { 'push.sh': 'git push origin main\n', 'ok.sh': 'git status\n' };
+  for (const w of ['a.b=1', "'X%%=1'", 'a-b=', '1x=y', 'A.B=1 C.D=2']) {
+    assert.equal(evaluate(`env ${w} git push`, { branch: 'main' }).decision, 'deny', `env ${w} git push (on main)`);
+    assert.equal(evaluate(`env -i ${w} git push`, { branch: 'main' }).decision, 'deny', `env -i ${w} git push (on main)`);
+    assert.equal(evaluate(`env ${w} bash push.sh`, withFiles(files)).decision, 'deny', `env ${w} bash push.sh`);
+    assert.equal(evaluate(`env ${w} git status`, { branch: 'main' }).decision, 'allow', `env ${w} git status`);
+    assert.equal(evaluate(`env ${w} bash ok.sh`, withFiles(files)).decision, 'allow', `env ${w} bash ok.sh`);
+  }
+  assert.equal(evaluate('env =1 git push', { branch: 'main' }).decision, 'deny', 'an empty name is still consumed, the rest judged');
+  assert.equal(evaluate('env AB=1 git push', { branch: 'main' }).decision, 'deny', 'control: an ordinary name');
+  assert.equal(evaluate('env a.b=1 git push', { branch: 'agent/x' }).decision, 'allow', 'control: a push from a feature branch');
+  assert.equal(evaluate('env -- a.b=1 git push', { branch: 'main' }).decision, 'deny', 'after --');
+});
+
+// #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
+test('a shebang through env with an odd assignment word names the same shell / project interpreter as one with an ordinary word (#1074)', () => {
+  assert.deepEqual(shebangShell('#!/usr/bin/env a.b=1 bash -x\n'), ['bash', '-x']);
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  assert.equal(binInterpreter('#!/usr/bin/env a.b=1 node\nx', site), '/w/node_modules/.bin/node');
 });
 
 test('a shell script that exists but cannot be read is denied; one that does not exist is not', () => {

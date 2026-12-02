@@ -376,9 +376,12 @@ function unwrapEnv(argv) {
       i += step;
       continue;
     }
-    const kv = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(t);
-    if (!kv) break;
-    setEnv(env, kv[1], kv[2]);
+    // (#1074: real env takes EVERY word holding `=` before the program as a setting, whatever its name: `env a.b=1 git push` runs git. Only a name that can
+    // be a variable is recorded; an odd one (`a.b`, `X%%`, empty) is consumed and the words after it are still judged.)
+    const eq = t.indexOf('=');
+    if (eq < 0) break;
+    const name = t.slice(0, eq);
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) setEnv(env, name, t.slice(eq + 1));
     i++;
   }
   const out = rest(a, i, env);
@@ -2434,7 +2437,7 @@ export function shebangShell(text) {
       const t = tokens[i];
       if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
       else if (/^-S./.test(t) && !t.startsWith('--')) { tokens[i] = t.slice(2); break; } // `-Sbash -l`
-      else if (!t.startsWith('-') && !ASSIGN_RE.test(t)) break;
+      else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
     }
   }
   const prog = tokens[i];
