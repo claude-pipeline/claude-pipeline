@@ -598,3 +598,19 @@ test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no 
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
   assert.equal(repo.totals.pushesWhileReady, 0);
 });
+
+test('R1-B1: a head pushed during #7\'s draft interval whose only run is shared by #7 and #8 is evidence of work: the redraft is not wasted', () => {
+  // failure caught: the shared run (charged to neither PR) was dropped from the run evidence of wastedRedrafts, so the 11:00-12:00 draft-to-ready cycle was reported as wasted though a new head ran in it
+  const shared = run(3401, { head_sha: sha('d'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('11:30'), run_started_at: T('11:30'), updated_at: plus(T('11:30'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3401/jobs', stdoutJson: { total_count: 1, jobs: [job(T('11:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  assert.equal(repo.prs.find((x) => x.pr === 7).wastedRedrafts, 0);
+  assert.equal(repo.totals.wastedRedrafts, 0);
+});

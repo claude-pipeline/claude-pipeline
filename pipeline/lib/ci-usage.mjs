@@ -296,9 +296,10 @@ export function pushedWhileReady({ pr, timeline, commits = [], runs }) {
 // A converted_to_draft (by `viewer`, else anybody) followed by a ready_for_review with no new head in between: the redraft bought nothing. A new head is a head with a first
 // run, a force push, or a commit dated in between.
 // `sinceMs`: only the cycles that ended (the ready_for_review) in the period count.
-export function wastedRedrafts({ pr, timeline, commits = [], runs, viewer = null, sinceMs = null }) {
+// `sharedRuns`: runs no PR owns (linked to several PRs): extra first-run evidence only, so a head whose only run is one of them still counts as a new head.
+export function wastedRedrafts({ pr, timeline, commits = [], runs, sharedRuns = [], viewer = null, sinceMs = null }) {
   const events = toggles(timeline);
-  const pushes = headPushes({ pr, timeline, commits, runs }).filter((h) => h.kind !== 'opening').map((h) => h.t);
+  const pushes = headPushes({ pr, timeline, commits, runs: [...runs, ...sharedRuns] }).filter((h) => h.kind !== 'opening').map((h) => h.t);
   for (const e of Array.isArray(timeline) ? timeline : []) {
     if (e?.event === 'head_ref_force_pushed' && ms(e.created_at) !== null) pushes.push(ms(e.created_at));
     if (e?.event === 'committed') {
@@ -324,13 +325,14 @@ const commitDate = (c) => ms(c?.commit?.committer?.date ?? c?.commit?.author?.da
 
 // -> the PR's row and its classified runs.
 // `evidenceRuns`: the PR's linked runs of EVERY workflow (default `runs`, which --workflow may have cut down): the first run of a head, and so every push, is judged on them; the cost is of `runs`.
+// `sharedRuns`: runs no PR owns (linked to several PRs): they only show that a new head ran in a draft interval (wastedRedrafts), never cost or a class.
 // `evidenceFromMs`: the runs before it were not read (default none; the reader passes the period start, later when the run list was cut): a head whose commit is older than that, or has no commit date, is not judged (headProvable).
 // A ready-phase head that is not in `commits` is not judged either: both are counted in `uncheckedHeads` like an ambiguous head.
 // `ambiguousHeads` (head SHAs): heads that ALSO have a pull_request run GitHub did not link to any PR. Which run came first on such a head cannot be proven (the unlinked run may have been the first, while the PR was a draft),
 // so the head is left out of pushesWhileReady / pushedHeads and counted in `uncheckedHeads`; its runs stay in every class, elapsed, job and cost total.
 // `sinceMs` (the report's period): the whole timeline and commit list still set the phase, but only the ready cycles, wasted redrafts and catch-ups dated in the period are counted.
 // `isPrivate`: a public repository is free, so its PR rows are 0 too.
-export function analysePrUsage({ number, pr, timeline, commits = [], runs, evidenceRuns = runs, jobsByRun = new Map(), rates = DEFAULT_RATES, viewer = null, sinceMs = null, evidenceFromMs = null, isPrivate = true, ambiguousHeads = [] }) {
+export function analysePrUsage({ number, pr, timeline, commits = [], runs, evidenceRuns = runs, jobsByRun = new Map(), rates = DEFAULT_RATES, viewer = null, sinceMs = null, evidenceFromMs = null, isPrivate = true, ambiguousHeads = [], sharedRuns = [] }) {
   const classified = classifyRuns({ pr, timeline, commits, runs, evidenceRuns, jobsByRun, rates });
   // evidenceRuns only decide which run came first: a head none of the kept runs belongs to (a push that ran another workflow only) is not this report's
   const keptHeads = new Set(runs.map((r) => r.head_sha));
@@ -370,7 +372,7 @@ export function analysePrUsage({ number, pr, timeline, commits = [], runs, evide
     pushedHeads: pushedReady.map((h) => sha12(h.sha)),
     uncheckedHeads: readyPushes.length - pushedReady.length,
     pushesWhileDraft: pushes.filter((h) => h.kind === 'push' && h.phase === 'draft').length,
-    wastedRedrafts: wastedRedrafts({ pr, timeline, commits, runs: evidenceRuns, viewer, sinceMs }),
+    wastedRedrafts: wastedRedrafts({ pr, timeline, commits, runs: evidenceRuns, sharedRuns, viewer, sinceMs }),
     catchups: new Set((commits ?? []).filter((c) => isCatchUpCommit(c, pr?.baseRef, pr?.baseRepo) && (sinceMs === null || (commitDate(c) ?? sinceMs) >= sinceMs)).map((c) => normalizeCommit(c).sha)).size,
     heavyRuns, workflowElapsedMin: round(workflowElapsedMin), jobMinutes: roundMinutes(jobMinutes), estimatedUsd: isPrivate ? round(usd, 4) : 0,
     churnRuns, churnMinutes: round(churnMinutes), churnUnreadRuns,
