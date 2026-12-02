@@ -9,7 +9,7 @@
 import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
-import { readSummaryComment, writeSummaryComment } from './summary-comment.mjs';
+import { readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
 export const VIEW_FIELDS = Object.freeze(['headRefOid', 'headRefName', 'baseRefName', 'id']);
@@ -56,6 +56,7 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //  - `firstRead`: the caller's OWN earlier read of the comment, for a caller that builds its record without baseRecordFor (`P summary`, `P comment --kind summary`):
 //    when it was invalid the record is stamped here exactly as baseRecordFor would have, so a stale writer that PATCHed an ordinary record in between does not
 //    leave the run unmarked and without an event.
+//  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
 // `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
@@ -72,8 +73,51 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     }
   }
-  if (out.resumed && !skipResumedEvent && !(fresh.status === 'ok' && fresh.record.resumed)) postResumedEvent(gh, pr, out.resumed);
-  return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+  let eventPosted = false;
+  const postEventFor = (r) => {
+    if (r.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
+      postResumedEvent(gh, pr, r.resumed);
+      eventPosted = true;
+    }
+  };
+  postEventFor(out);
+  try {
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+  } catch (err) {
+    if (err?.code !== 'record-unwritable') throw err;
+    // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
+    // are what is too big (a large --built, or large kept sections) the healthy record stays and the error goes up.
+    let recordIsCause = false;
+    try {
+      summaryBody(fresh, { record: out, sections: '' });
+    } catch (probe) {
+      recordIsCause = probe?.code === 'record-unwritable';
+    }
+    if (!recordIsCause) throw err;
+    // `out` includes the caller's own patch (and every write also adds a heartbeat and a history entry): a stored record whose own body, as stored, still fits is healthy and
+    // only tips over with that growth (a large --detail, --request-file, tasks), so it stays and the error goes up: a loud failure, not the loss of its tasks, cost and history.
+    // Only a stored record that is unwritable even as stored (or cannot be serialised) is replaced.
+    if (fresh.status === 'ok') {
+      let storedIsCause = true; // a record that cannot even be cloned or serialised counts as the cause
+      try {
+        summaryBody(fresh, { record: fresh.record, sections: '' });
+        storedIsCause = false;
+      } catch { /* the stored record cannot take a write of its own */ }
+      if (!storedIsCause) throw err;
+    }
+    // A record that decodes but cannot be written back would fail every later write too (#1035): replace it exactly as an invalid one, a fresh record stamped resumed
+    // (fail closed), the event posted first. A function `record` is built again on an invalid read, so the caller's own patch is kept; a ready-made record keeps only
+    // its printed fields. The replacement is checked against the limit BEFORE the event is posted (the event is append-only): still too big with the fresh one
+    // (huge sections) throws with nothing posted, no second fallback.
+    const base = typeof record === 'function'
+      ? record({ status: 'invalid' })
+      : { ...emptyRecord(out), ...Object.fromEntries(['step', 'outcome', 'next', 'detail', 'head'].filter((k) => k in out).map((k) => [k, out[k]])) };
+    const replacement = { ...base, resumed: out.resumed || base.resumed || stampResumed({ host, now, head: base.head }) }; // truthiness: a stored `resumed: false` must not defeat the stamp
+    summaryBody(fresh, { record: replacement, sections });
+    postEventFor(replacement);
+    warnings.push(RESUMED_UNREADABLE);
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
+  }
 }
 
 // The append-only evidence that this run was resumed: one new comment, never edited. Throws when it cannot be posted. The event id is built from

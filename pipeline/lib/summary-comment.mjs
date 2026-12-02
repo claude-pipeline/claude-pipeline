@@ -5,7 +5,11 @@ import { MARKERS } from './render.mjs';
 import { prCost } from './cost-booking.mjs';
 import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
+// GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
+const MAX_BODY = 65000;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
+
+const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });
 
 // What is left of a summary body once the marker, the status block and the record marker are cut out.
 export function sectionsOf(body) {
@@ -43,6 +47,8 @@ export function readSummaryComment(gh, pr, { prNode } = {}) {
 // `record` / `sections` left undefined are kept from the existing comment; pass `existing` (a readSummaryComment result)
 // to avoid reading it twice. An existing record this CLI cannot read (`unsupported`, newer version) is never dropped
 // silently: omit `record` and the write is refused.
+// A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
+// (writeRunRecord answers it with a fresh record, #1035).
 // `retry`: wait out a rate limit (the run recorder leaves it off; the comment, summary and checkpoint commands opt in).
 // The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
 // Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
@@ -51,14 +57,7 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
   if (record === undefined && current.status === 'unsupported') {
     throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
   }
-  const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
-  const useSections = sections !== undefined ? sections : current.sections;
-  const parts = [MARKERS.summary, ''];
-  const shownCost = useRecord ? current.cost : undefined;
-  if (useRecord) parts.push(renderStatusBlock(useRecord, { cost: shownCost }), '');
-  if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
-  if (useRecord) parts.push(encodeRecord(useRecord));
-  const body = parts.join('\n').trimEnd();
+  const { body, useRecord, shownCost } = summaryBody(current, { record, sections });
   // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
   // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
   const opts = retry ? [{ retry: true }] : [];
@@ -66,4 +65,24 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
     : gh.upsertComment(pr, MARKERS.summary, body, ...opts);
   return { ...posted, record: useRecord, cost: shownCost };
+}
+
+// The body writeSummaryComment would post (same defaults: an omitted record / sections are kept from `current`), without posting it: throws the
+// 'record-unwritable' error when it cannot be built or is over the limit. writeRunRecord uses it to find out WHAT is too big before it replaces anything.
+export function summaryBody(current, { record, sections } = {}) {
+  const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
+  const useSections = sections !== undefined ? sections : current.sections;
+  const parts = [MARKERS.summary, ''];
+  const shownCost = useRecord ? current.cost : undefined;
+  try {
+    if (useRecord) parts.push(renderStatusBlock(useRecord, { cost: shownCost }), '');
+    if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
+    if (useRecord) parts.push(encodeRecord(useRecord));
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw unwritable(`the summary comment cannot be built from this record (${err.message})`);
+    throw err;
+  }
+  const body = parts.join('\n').trimEnd();
+  if (body.length > MAX_BODY) throw unwritable(`the summary comment would be ${body.length} characters, over the ${MAX_BODY} limit`);
+  return { body, useRecord, shownCost };
 }
