@@ -16,9 +16,11 @@ export function pushedNote(heads) {
 }
 // The line for the heads this check names, with the heads an earlier line named kept: a head the check could not reassess (a force push dropped it) is still a push that was found, so naming only the new ones would lower the count.
 // An earlier line this module did not write (it cannot be parsed back) is not kept.
+// `heads` is one sha12 per distinct commit (two commits sharing a prefix are two entries); only an earlier line's entry that a new head also names (by its first 12 characters) is dropped.
 export function carriedPushedNote(earlierNote, heads) {
   const parsed = typeof earlierNote === 'string' ? earlierNote.startsWith(`${PUSHED_READY_NOTE} `) && /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(earlierNote) : null;
-  return pushedNote([...new Set([...(parsed ? parsed[1].split(', ') : []), ...heads])]);
+  const kept = new Set(heads);
+  return pushedNote([...new Set(parsed ? parsed[1].split(', ') : [])].filter((h) => !kept.has(h)).concat(heads));
 }
 // -> { rendered, note }: whether an earlier summary comment's sections hold a rendered summary (an Outcome section; a comment a checkpoint wrote holds only the run record), and the line of it that this module wrote (undefined if none).
 // The line is always the last of the Outcome section, so only the text under the LAST `### Outcome` heading is searched (the build text above it is free prose and may quote the line).
@@ -76,7 +78,7 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const judgeable = found.heads.filter((h) => !unlinkedHeads.has(h.sha));
     if (judgeable.length < found.heads.length) warnings.push(`pushed-while-ready check: ${found.heads.length - judgeable.length} head(s) pushed while the PR was ready also have a pull_request run GitHub did not link to this PR, so they could not be checked and are left out`);
     // a head with no commit record (past the cap, or dropped by a force push: an update-branch merge there would look like a push) is not named
-    const checked = judgeable.filter((h) => headProvable(h.sha, commits));
+    const checked = [...new Map(judgeable.filter((h) => headProvable(h.sha, commits)).map((h) => [h.sha, h])).values()]; // distinct by the full SHA
     if (checked.length < judgeable.length && !capped) warnings.push(`pushed-while-ready check: ${judgeable.length - checked.length} head(s) pushed while the PR was ready are not in its commit list (a force push dropped them), so they could not be checked and are left out`);
     // nothing named, but a head was left out (cap, force push, unlinked run) or no run is linked to this PR any more (a merge between the PR read and this listing unlinks them, or leaves them linked to another PR only): the check could not judge, so an earlier line is carried over, not erased
     if (checked.length === 0) {

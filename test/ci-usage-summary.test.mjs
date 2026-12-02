@@ -330,3 +330,15 @@ test('R1-B3: a head the earlier summary named, that this check could not reasses
   assert.match(text, /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first 2 times: c{12}, b{12} \(a push to a ready PR starts the full CI suite\)\./);
   assert.equal(text.split('Pushed to the ready PR').length, 2, 'the line is there once');
 });
+
+test('R2-B3: two distinct commits whose full SHAs share the first 12 characters are two pushes, in the count and in the comment line', () => {
+  // failure caught: the heads were deduped by their 12-char prefix, so the JSON said 2 pushes and the comment said "once"
+  const x = `${'d'.repeat(12)}${'1'.repeat(28)}`;
+  const y = `${'d'.repeat(12)}${'2'.repeat(28)}`;
+  const c = (s) => ({ sha: s, parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } });
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, x, T('10:30')), run(3, y, T('10:40'))], commits: [commitOf('a'), c(x), c(y)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady.count, 2);
+  assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: d{12}, d{12} \(/);
+});
