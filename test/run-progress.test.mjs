@@ -9,7 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
-import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { RESUMED_UNREADABLE, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { GhError } from '../pipeline/lib/proc.mjs';
 import { makeRetrier } from '../pipeline/lib/gh-retry.mjs';
@@ -594,4 +594,26 @@ test('writeRunRecord: a resumed mark seen only on the first attempt\'s fresh rea
   assert.deepEqual(readSummaryComment(gh, PR).record.resumed, RESUMED);
   assert.equal(eventsOf(gh).length, 1, 'the event is posted once, on the attempt whose fresh read lacked the mark');
   assert.deepEqual(posted.warnings, [], 'a carried stamp is not an unreadable record');
+});
+
+// Failure caught (R5-B1): the fresh read was INVALID but the builder's own live-head look hit a rate limit before baseRecordFor stamped anything, so nothing was remembered; a stale
+// writer's ordinary record on the retry was then written unmarked, with no run-resumed event.
+test('writeRunRecord: an invalid fresh read survives a builder that throws a rate limit before stamping: the retry stamps resumed, posts the event once and warns', () => {
+  const gh = memoryGh([{ id: 7, body: INVALID_BODY, user: { login: 'me' } }]);
+  gh.retrying = makeRetrier({ exec: () => ({ code: 0, stdout: '', stderr: '' }), env: {}, retry: { sleep: () => {}, log: () => {} } });
+  let calls = 0;
+  const build = (fresh) => {
+    calls += 1;
+    if (calls === 1) {
+      seed(gh, plain()); // the stale writer restores an ordinary record during the wait
+      throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api', 'x'] });
+    }
+    return buildOn(fresh);
+  };
+  const posted = writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(calls, 2);
+  assert.ok(posted.record.resumed, 'the record written is marked resumed');
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, posted.record.resumed);
+  assert.equal(eventsOf(gh).length, 1, 'the event is posted exactly once');
+  assert.deepEqual(posted.warnings, [RESUMED_UNREADABLE]);
 });

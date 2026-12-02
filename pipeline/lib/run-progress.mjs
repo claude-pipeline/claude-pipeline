@@ -61,7 +61,7 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // update-branch and cost never sleep). A retried attempt starts again at the read, so a `record` function is built on the comment as it is after the wait, and the
 // kept sections and resumed mark come from that read (#276); a ready-made `record` object is re-sent as it is. The run-resumed event is posted once, not once per attempt.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false }) {
-  const posted = { event: false, pending: null }; // outlives the attempts: the event is not idempotent, and an attempt's requirement to post it must not be forgotten
+  const posted = { event: false, pending: null, invalid: false }; // outlives the attempts: the event is not idempotent, and an attempt's requirement to post it must not be forgotten
   const attempt = () => writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firstRead, posted });
   return retry && typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
 }
@@ -70,6 +70,7 @@ function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firs
   const fresh = readSummaryComment(gh, pr);
   if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
   if (fresh.status === 'ok' && fresh.record.resumed) posted.pending = fresh.record.resumed; // saved BEFORE the builder runs: a builder that throws (a rate-limited look of its own) must not lose a mark this read saw
+  if (fresh.status === 'invalid') posted.invalid = true; // likewise: a builder that throws before baseRecordFor stamps must not lose that this call saw an unreadable record
   let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
   if (!out.resumed) {
@@ -78,7 +79,7 @@ function writeOnce(gh, pr, { record, sections, host, now, skipResumedEvent, firs
       out = { ...out, resumed: posted.pending };
       if (fresh.status === 'invalid' || firstRead?.status === 'invalid') warnings.push(RESUMED_UNREADABLE); // a carried stamp is silent: only an invalid read is "unreadable"
     } else if (firstRead?.status === 'ok' && firstRead.record.resumed) out = { ...out, resumed: firstRead.record.resumed }; // the caller's own read held the mark; a stale writer has since restored a record without it
-    else if (fresh.status === 'invalid' || firstRead?.status === 'invalid') {
+    else if (posted.invalid || firstRead?.status === 'invalid') { // (posted.invalid covers this attempt's own fresh read too)
       out = { ...out, resumed: stampResumed({ host, now, head: out.head }) };
       warnings.push(RESUMED_UNREADABLE); // the callers that build their record without baseRecordFor (P summary, P comment --kind summary) report it (#407)
     }
