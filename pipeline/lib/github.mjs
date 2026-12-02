@@ -323,7 +323,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     // marker, or someone else's comment, must never be rewritten, and the next run must find it again.
     // `{ retry: true }` waits out a rate limit and re-runs the whole operation, re-listing first: a POST that landed before the limit answer is then PATCHed, not repeated.
     // Off by default: the run recorder (merge, update-branch, cost) must never sleep on it.
-    upsertComment(n, marker, body, { retry = false } = {}) {
+    // `{ expectNone: true }`: the caller rendered `body` from "no comment yet"; a comment found now was made since, and PATCHing it would erase it, so the call refuses (run the command again).
+    upsertComment(n, marker, body, { retry = false, expectNone = false } = {}) {
       if (!String(body).startsWith(marker)) throw new Error('comment body must start with its marker, or the next run could not find it');
       const run = () => {
         const me = self.viewer();
@@ -331,6 +332,7 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
           .filter((c) => typeof c.body === 'string' && c.body.startsWith(marker) && c.user?.login === me)
           .sort((a, b) => Number(a.id) - Number(b.id));
         const existing = mine.at(-1);
+        if (existing && expectNone) throw new Error('the summary comment was created while it was being written: run the command again');
         const slug = self.repo().slug;
         const r = existing
           ? api('PATCH', `repos/${slug}/issues/comments/${existing.id}`, { body })

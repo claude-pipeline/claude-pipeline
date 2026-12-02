@@ -72,7 +72,9 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     const body = parts.join('\n').trimEnd();
     // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
     // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
-    const opts = retryWrite ? [{ retry: true }] : [];
+    // A create rendered from sections that depend on the comment (the guarded path above) tells the upsert it expects none: one made since the second read is refused, not PATCHed.
+    const expectNone = current.id == null && typeof sections === 'function';
+    const opts = retryWrite || expectNone ? [{ ...(retryWrite ? { retry: true } : {}), ...(expectNone ? { expectNone: true } : {}) }] : [];
     const posted = current.id != null && typeof gh.updateComment === 'function'
       ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
       : gh.upsertComment(pr, MARKERS.summary, body, ...opts);

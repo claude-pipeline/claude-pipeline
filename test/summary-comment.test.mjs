@@ -182,3 +182,19 @@ test('through the real wrapper: a sections-only write PATCHes the viewer comment
   assert.ok(sent.includes(SECTIONS));
   assert.ok(!fake.lines().some((l) => l.includes('-X POST')));
 });
+
+test('R2-B1: a summary comment that appears after the second read and before the upsert\'s own listing is refused, not PATCHed over with a body rendered from "absent"', () => {
+  // failure caught: no comment at the first two reads, another writer posts one (a finding + a run record), upsertComment lists, finds it and PATCHes the absent-state body onto it, erasing both
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'review', tasks: [{ id: 'T1', title: 'a', spec: 's' }] }, CTX);
+  const theirs = { id: 12, user: { login: 'me' }, html_url: 'u', body: `${MARKERS.summary}\n\n### Outcome\n\n**awaiting-owner-merge**\n\nPushed to the ready PR once.\n\n${encodeRecord(rec)}` };
+  const fake = createFakeGh([
+    { match: '^repo view', stdoutJson: REPO_VIEW },
+    { match: '^api user', stdout: 'me\n' },
+    { match: 'issues/4/comments --paginate', stdoutJsonSeq: [[], [], [theirs]] }, // first read, second read, the upsert's listing
+    { match: '^api -X PATCH repos/acme/widgets/issues/comments/12 ', stdoutJson: { id: 12, html_url: 'https://x/12' } },
+    { match: '^api -X POST repos/acme/widgets/issues/4/comments ', stdoutJson: { id: 13, html_url: 'https://x/13' } },
+  ]);
+  const gh = createGitHub({ cwd: process.cwd(), env: fake.env });
+  assert.throws(() => writeSummaryComment(gh, 4, { sections: () => '### Outcome\n\n**merged**' }), /run the command again/);
+  assert.ok(!fake.lines().some((l) => l.includes('-X PATCH') || l.includes('-X POST')), 'nothing is written');
+});

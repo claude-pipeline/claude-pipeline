@@ -659,3 +659,13 @@ test('a scanner that ignores SIGTERM is killed at the timeout and the write is b
   assert.ok(err instanceof OutboundScanBlocked, String(err));
   assert.match(err.message, /timed out/);
 });
+
+test('upsertComment with { expectNone: true } refuses (and writes nothing) when a marker comment of ours exists; with none it creates', () => {
+  // failure caught: a caller that rendered its body from "no comment" had it PATCHed onto a comment created since, erasing that comment
+  const existing = { match: 'issues/4/comments --paginate', stdoutJson: [{ id: 7, body: `${MARKER}\nold`, user: { login: 'me' } }] };
+  const { fake, gh } = mk([REPO, ME, existing]);
+  assert.throws(() => gh.upsertComment(4, MARKER, `${MARKER}\nnew`, { expectNone: true }), /run the command again/);
+  assert.ok(!fake.lines().some((l) => l.includes('-X PATCH') || l.includes('-X POST')));
+  const none = mk([REPO, ME, comments(), { match: '-X POST repos/acme/widgets/issues/4/comments', stdoutJson: { id: 9, html_url: 'u' } }]);
+  assert.equal(none.gh.upsertComment(4, MARKER, `${MARKER}\nnew`, { expectNone: true }).action, 'created');
+});
