@@ -352,9 +352,13 @@ export function beginAttempt(root, pr, head, approval, opts = {}) {
 }
 
 // GitHub accepted the enqueue: the entry exists. From here only a terminal end may restore a lifted hold.
+// A live entry is newer than every removal on the record, so the attempts count at least one more than the removals: a confirm poll that lagged
+// (reconcileNow dropped the pending attempt because GitHub showed no entry yet) is counted again here, or the guard of attemptAfterLastRemoval would
+// read an older removal as a new one and allow a third enqueue (#487).
 export function confirmAttempt(root, pr, entryId) {
   return mutate(root, pr, (rec) => {
     rec.pending = null;
+    rec.attempts = Math.max(rec.attempts, rec.removals.length + 1);
     if (typeof entryId === 'string' && !rec.entryIds.includes(entryId)) rec.entryIds.push(entryId);
     if (rec.hold) rec.hold.owner = 'entry';
   });
