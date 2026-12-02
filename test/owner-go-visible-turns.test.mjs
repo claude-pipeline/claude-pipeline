@@ -966,6 +966,19 @@ test('#402: an unanswered prompt that is not a near-miss of the answer, or whose
   for (const [refusal, answer] of [['merge no!', 'merge now!'], ['merge no.', 'merge now'], ['merge no,', 'merge now.']]) {
     assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt(answer)], answer), false, `merge: an unanswered "${refusal}" is a boundary`);
   }
+  // R4-B1. Failure caught: a refusal joined to the command by punctuation ("merge:no") stayed one space-split word, never read as "no", and was two edits from "merge now": it was skipped and "merge now" bound the earlier ask.
+  for (const refusal of ['merge:no', 'merge-no', 'merge,no']) {
+    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt('merge now')], 'merge now'), false, `merge: an unanswered "${refusal}" is a boundary`);
+  }
+  // R4-B2. Failure caught: digits were compared with the separators removed, so an unanswered question about PRs 1 and 23 ("merge 1 23?") read as a typo of "merge 123" and was skipped.
+  assert.equal(run('merge', [...mergeAsk, prompt('merge 1 23?'), prompt('merge 123')], 'merge 123'), false, 'merge: an unanswered "merge 1 23?" is a boundary');
+  // (controls: plain-word typos still bind)
+  for (const [typed, answer] of [['mer', 'merge'], ['merg', 'merge']]) {
+    assert.equal(run('merge', [...mergeAsk, prompt(typed), prompt(answer)], answer), true, `merge: an unanswered "${typed}" is a typo`);
+  }
+  for (const typed of ['extra roun', 'extra rou']) {
+    assert.equal(run('round', [prompt('ship it'), said(KINDS.round.ask), prompt(typed), prompt('extra round')], 'extra round'), true, `round: an unanswered "${typed}" is a typo`);
+  }
   // R3-B2. Failure caught: per-word distances let a three-edit different instruction ("purge them?") pass as a typo of "merge them.", so the question was skipped and the answer bound.
   assert.equal(run('merge', [...mergeAsk, prompt('purge them?'), prompt('merge them.')], 'merge them.'), false, 'merge: an unanswered "purge them?" is a boundary');
   // R3-S1. Failure caught: the per-word rule demanded the same word count, so a missing space ("extraround") stopped being a typo and the grant was lost. (control: records)

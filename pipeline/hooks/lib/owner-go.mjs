@@ -584,17 +584,18 @@ function originsOf(entries) {
 export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, prompt, skipSynthetic = false, liveDb = false } = {}) {
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
-// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? Same digits (a different PR or round number is a different instruction) and a case-insensitive edit distance of at most 2
-// over the whole string, under half the answer's length, so "merg" / "extra rund" are, and "do not merge" / "Leave #58 open. Switch to #59." are not. (R2-B1/R3-B1) Never when any typed word, with its
-// surrounding punctuation stripped (curly quotes read as plain), is a refusal word: "merge none" / "merge no!" are one slip from "merge now" but may be a refusal.
+// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? A case-insensitive edit distance of at most 2 over the whole string, under half the answer's length, so "merg" / "extra rund" are,
+// and "do not merge" / "Leave #58 open. Switch to #59." are not. (R4-B1/B2) Fail closed: only plain words qualify, on BOTH sides: letters, apostrophes (curly read as plain) and single spaces. A digit or any other
+// punctuation in either means no skip (a different PR or round number, "merge:no" or "merge 1 23?" are never typos): one re-ask. (R2-B1/R3-B1) Never when a space-split word is a refusal word: "merge none" /
+// "merge no" are one slip from "merge now" but may be a refusal.
 const REFUSAL_WORDS = new Set(['no', 'not', 'none', 'nope', 'dont', "don't", 'stop', 'hold', 'wait', 'cancel', 'never']);
 function nearMiss(typed, answer) {
-  const norm = (t) => plain(t).toLowerCase().replace(/\s+/g, ' ');
+  const norm = (t) => plain(t).toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
   const a = norm(typed);
   const b = norm(answer);
-  if (a.length === 0 || a.replace(/\D/g, '') !== b.replace(/\D/g, '') || Math.abs(a.length - b.length) > 2) return false;
-  const bare = (w) => w.replace(/[\u2018\u2019]/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-  if (a.split(' ').some((w) => REFUSAL_WORDS.has(bare(w)))) return false;
+  const words = /^[\p{L}']+(?: [\p{L}']+)*$/u;
+  if (!words.test(a) || !words.test(b) || Math.abs(a.length - b.length) > 2) return false;
+  if (a.split(' ').some((w) => REFUSAL_WORDS.has(w.replace(/^'+|'+$/g, '')))) return false;
   let row = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const next = [i];
