@@ -584,26 +584,24 @@ function originsOf(entries) {
 export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, prompt, skipSynthetic = false, liveDb = false } = {}) {
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
-// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? Same digits (a different PR or round number is a different instruction), and (R2-B1) compared word by word: the same number of
-// words, each typed word a case-insensitive edit distance of at most 2 from its answer word and under half that word's length, and none of them a refusal word. So "merg" / "extra rund" are, and
-// "do not merge" / "Leave #58 open. Switch to #59." / "merge none" (a refusal one slip from "merge now") are not.
+// #402 (R1-B1): is `typed` a typo of `answer` (the words being recorded)? Same digits (a different PR or round number is a different instruction) and a case-insensitive edit distance of at most 2
+// over the whole string, under half the answer's length, so "merg" / "extra rund" are, and "do not merge" / "Leave #58 open. Switch to #59." are not. (R2-B1/R3-B1) Never when any typed word, with its
+// surrounding punctuation stripped (curly quotes read as plain), is a refusal word: "merge none" / "merge no!" are one slip from "merge now" but may be a refusal.
 const REFUSAL_WORDS = new Set(['no', 'not', 'none', 'nope', 'dont', "don't", 'stop', 'hold', 'wait', 'cancel', 'never']);
 function nearMiss(typed, answer) {
-  const words = (t) => plain(t).toLowerCase().split(/\s+/).filter(Boolean);
-  const a = words(typed);
-  const b = words(answer);
-  if (a.length === 0 || a.length !== b.length || a.join('').replace(/\D/g, '') !== b.join('').replace(/\D/g, '')) return false;
-  const near = (x, y) => {
-    if (REFUSAL_WORDS.has(x) || Math.abs(x.length - y.length) > 2) return false;
-    let row = Array.from({ length: y.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= x.length; i++) {
-      const next = [i];
-      for (let j = 1; j <= y.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1));
-      row = next;
-    }
-    return row[y.length] <= 2 && row[y.length] * 2 < y.length;
-  };
-  return a.every((x, i) => near(x, b[i]));
+  const norm = (t) => plain(t).toLowerCase().replace(/\s+/g, ' ');
+  const a = norm(typed);
+  const b = norm(answer);
+  if (a.length === 0 || a.replace(/\D/g, '') !== b.replace(/\D/g, '') || Math.abs(a.length - b.length) > 2) return false;
+  const bare = (w) => w.replace(/[\u2018\u2019]/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  if (a.split(' ').some((w) => REFUSAL_WORDS.has(bare(w)))) return false;
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length] <= 2 && row[b.length] * 2 < b.length;
 }
 function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}) {
   const { origin, parent, forward } = originsOf(entries);

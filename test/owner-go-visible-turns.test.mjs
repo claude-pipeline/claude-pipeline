@@ -962,6 +962,14 @@ test('#402: an unanswered prompt that is not a near-miss of the answer, or whose
     assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt('merge now')], 'merge now'), false, `merge: an unanswered "${refusal}" is a boundary`);
   }
   assert.equal(run('merge', [...mergeAsk, prompt('merge nw'), prompt('merge now')], 'merge now'), true, 'merge: an unanswered typo of the two-word answer still binds');
+  // R3-B1. Failure caught: punctuation hid the refusal word ("no!" is not in the set, one slip from "now!"), so an unanswered "merge no!" was skipped and "merge now!" bound the earlier request.
+  for (const [refusal, answer] of [['merge no!', 'merge now!'], ['merge no.', 'merge now'], ['merge no,', 'merge now.']]) {
+    assert.equal(run('merge', [...mergeAsk, prompt(refusal), prompt(answer)], answer), false, `merge: an unanswered "${refusal}" is a boundary`);
+  }
+  // R3-B2. Failure caught: per-word distances let a three-edit different instruction ("purge them?") pass as a typo of "merge them.", so the question was skipped and the answer bound.
+  assert.equal(run('merge', [...mergeAsk, prompt('purge them?'), prompt('merge them.')], 'merge them.'), false, 'merge: an unanswered "purge them?" is a boundary');
+  // R3-S1. Failure caught: the per-word rule demanded the same word count, so a missing space ("extraround") stopped being a typo and the grant was lost. (control: records)
+  assert.equal(run('round', [prompt('ship it'), said(KINDS.round.ask), prompt('extraround'), prompt('extra round')], 'extra round'), true, 'round: an unanswered "extraround" is a typo, the grant is recorded');
 });
 
 // #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost.
