@@ -5926,7 +5926,7 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
     return landings(e, dirs);
   };
-  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 found, 32 patterns, 256 entries, 64 under a `**`, depth 6) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with `?`, `[..]` or `{..}` reads as `*` (over-reading is allowed, a missed workspace is not).
+  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 found, 32 patterns, 256 entries, 64 under a `**`, depth 6) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with any character beyond [A-Za-z0-9._-] (a leading `@` and `*` aside) reads as `*`; a directory that cannot be read cuts the walk too (over-reading is allowed, a missed workspace is not).
   // Read with the guard's own readText / readDir; a package.json that is missing, too big or not JSON declares none.
   const workspaceModules = (proj) => {
     let ws;
@@ -5940,12 +5940,13 @@ function evaluateBashForFilesFrame(command, opts) {
       if (!segs.length) { found.push(pathsFor().join(base, 'node_modules')); return; }
       const [sg, ...rest] = segs;
       if (sg === '.' || sg === '') return walk(base, rest, depth + 1);
-      if (!/[*?[{]/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
+      if (/^@?[A-Za-z0-9._-]+$/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
       if (sg === '**') walk(base, rest, depth + 1); // (zero levels)
       const names = ctx.readDir(base);
+      if (names === false) cut = true; // (R4-B1: a read error is an unknown list)
       if (!Array.isArray(names)) return;
       if (sg === '**') { if (names.length > 64) cut = true; for (const n of names.slice(0, 64)) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
-      const re = new RegExp(`^${/[?[{]/.test(sg) ? '.*' : sg.split('*').map(escapeRe).join('.*')}$`);
+      const re = new RegExp(`^${/^@?[A-Za-z0-9._*-]+$/.test(sg) ? sg.split('*').map(escapeRe).join('.*') : '.*'}$`);
       if (names.length > 256) cut = true;
       for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
     };

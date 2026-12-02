@@ -2981,6 +2981,9 @@ test('#991 R4: `npm ci` refuses when the workspace list is cut by a limit, and r
   r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'app-a'));
   r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-[ab]"]}', ['app-a', 'app-b'], 'app-b'));
   r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/{app-a,lib}"]}', ['app-a', 'lib'], 'lib'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/@(app-a|lib)"]}', ['app-a', 'lib'], 'lib')); // an extglob segment is no literal name
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/+(app-a)"]}', ['app-a', 'lib'], 'app-a'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', false, 'a')); // a directory the guard cannot read: the list is not known
   r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/*"]}', many.slice(0, 64), 'none')); // a full list of 64, none linked: complete, allowed
   r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'none'));
 });
