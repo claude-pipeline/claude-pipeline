@@ -544,3 +544,29 @@ test('R5-B3: a run linked to two PRs [9, 5] that predates #9 but not #5 is charg
   }
   assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
 });
+
+test('R6-B1: a run linked to [9, 5, 7] that predates #9 but not #5 or #7 is charged to neither (several open PRs on one head), whatever the link order', () => {
+  // failure caught: the run went to whichever of #5 and #7 came first in its links, so swapping them changed the PR charged and the timeline it was classified against
+  const prAt = (number, at) => ({ number, created_at: at, draft: false });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3101/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    ...[[5, T('08:00')], [7, T('08:30')], [9, T('11:00')]].flatMap(([n, at]) => [
+      { match: `^api repos/acme/widgets/pulls/${n}/commits`, stdoutJson: [] },
+      { match: `^api repos/acme/widgets/pulls/${n}$`, stdoutJson: prAt(n, at) },
+      { match: `^api repos/acme/widgets/issues/${n}/timeline`, stdoutJson: [] },
+    ]),
+  ];
+  const seen = [];
+  for (const links of [[9, 5, 7], [9, 7, 5]]) {
+    const shared = run(3101, { head_sha: sha('5'), pull_requests: links.map((number) => ({ number })), created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+    const r = usage(world({ runs: [shared], extra }), ['--json', '--since', '2026-11-05']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    const [repo] = r.json.repos;
+    assert.deepEqual(repo.prs, [], `links ${links}: no PR is charged the run`);
+    assert.equal(repo.totals.byClass.unclassified.runs, 1, `links ${links}: the run is unclassified`);
+    assert.match(r.json.warnings.join('\n'), /1 pull_request run\(s\) are linked by GitHub to several PRs that existed when they started \(several open PRs on one head\): left unclassified, not given to any PR/);
+    assert.doesNotMatch(r.json.warnings.join('\n'), /opened after them/);
+    seen.push(JSON.stringify(repo.totals));
+  }
+  assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
+});
