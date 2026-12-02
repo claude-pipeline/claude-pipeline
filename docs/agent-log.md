@@ -442,3 +442,4 @@ full record.
 - 2026-12-02 · #1133 · fix: a rate-limited comment write re-reads before it re-sends (#276) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 940 runs (374 high)
 - 2026-12-02 · #1132 · Owner-go: tell the agent at once when a merge request was pasted from another session (#497) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 940 runs (374 high)
 - 2026-12-02 · #1126 · PR summary keeps an earlier pushed-while-ready line when the check reaches no verdict (#832 #863) · risk high · rounds 7 · arbiter 7 (fix-verify 4, opus 5) · closed · Codex 7d: 944 runs (376 high)
+- 2026-12-02 · #1072 · Guard: node program text '=>' / '>' is no shell redirect (#1032); #746 loop and source shapes · risk high · rounds 5 · arbiter 5 (opus 3) · blocked · Codex 7d: 946 runs (378 high)
