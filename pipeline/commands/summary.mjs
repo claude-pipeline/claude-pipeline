@@ -136,10 +136,16 @@ export const run = guarded(async (argv, ctx) => {
     // The earlier summary is the comment the writer re-reads just before it writes (a summary posted since our first read is not erased), so the sections are rendered from that read.
     const ciWarnings = [...ciUsage.warnings];
     let closedUnchecked = false;
+    // the earlier line: from the newest own summary comment, else from the newest older one that holds one (two first writers can each have created a comment)
+    const earlierOf = (fresh) => {
+      const newest = earlierPushedNote(fresh.sections);
+      if (newest.note !== undefined) return newest;
+      return (fresh.olderSections ?? []).map(earlierPushedNote).find((e) => e.note !== undefined) ?? newest;
+    };
     const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     const sections = ciUsage.noVerdict
-      ? (fresh) => { const earlier = earlierPushedNote(fresh.sections); closedUnchecked = !earlier.rendered; return render(earlier.note); } // no comment yet, or only a run record (a checkpoint wrote it): no earlier summary to carry from
-      : ciUsage.field ? (fresh) => render(carriedPushedNote(earlierPushedNote(fresh.sections).note, ciUsage.field.heads)) // heads the check names, plus the ones an earlier line named that it could not reassess
+      ? (fresh) => { const earlier = earlierOf(fresh); closedUnchecked = !earlier.rendered; return render(earlier.note); } // no comment yet, or only a run record (a checkpoint wrote it): no earlier summary to carry from
+      : ciUsage.field ? (fresh) => render(carriedPushedNote(earlierOf(fresh).note, ciUsage.field.heads)) // heads the check names, plus the ones an earlier line named that it could not reassess
         : render(ciUsage.note);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
     const usage = codexUsage({ env: ctx.env, ...(ctx.home ? { home: ctx.home } : {}) });

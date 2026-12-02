@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { OUTCOMES, OUTCOME_STEP, applyCheckpoint, decodeRecord, emptyRecord, encodeRecord, recordForOutcome } from '../pipeline/lib/run-record.mjs';
-import { readSummaryComment, sectionsOf, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { readSummaryComment, sectionsOf, summaryFromComments, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { createFakeGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 
 const ID = { repo: 'acme/widgets', pr: 4, branch: 'feat/x', baseRef: 'main' };
@@ -197,4 +197,23 @@ test('R2-B1: a summary comment that appears after the second read and before the
   const gh = createGitHub({ cwd: process.cwd(), env: fake.env });
   assert.throws(() => writeSummaryComment(gh, 4, { sections: () => '### Outcome\n\n**merged**' }), /run the command again/);
   assert.ok(!fake.lines().some((l) => l.includes('-X PATCH') || l.includes('-X POST')), 'nothing is written');
+});
+
+test('R3-B2 (b): a first write whose post-create listing shows another own summary comment throws "run the command again" (the comment is posted)', () => {
+  // failure caught: two first writers both listed zero comments and both POSTed; neither noticed, and the reader only ever sees the newest of the two
+  const theirs = { id: 12, user: { login: 'me' }, html_url: 'u', body: `${MARKERS.summary}\n\n### Outcome\n\n**awaiting-owner-merge**\n\nPushed to the ready PR once.` };
+  const ours = { id: 13, user: { login: 'me' }, html_url: 'u', body: `${MARKERS.summary}\n\n### Outcome\n\n**merged**` };
+  const fake = createFakeGh([
+    { match: '^repo view', stdoutJson: REPO_VIEW },
+    { match: '^api user', stdout: 'me\n' },
+    { match: 'issues/4/comments --paginate', stdoutJsonSeq: [[], [], [], [theirs, ours]] }, // first read, second read, the upsert's listing, the listing after the create
+    { match: '^api -X POST repos/acme/widgets/issues/4/comments ', stdoutJson: { id: 13, html_url: 'https://x/13' } },
+  ]);
+  const gh = createGitHub({ cwd: process.cwd(), env: fake.env });
+  assert.throws(() => writeSummaryComment(gh, 4, { sections: () => '### Outcome\n\n**merged**' }), /run the command again/);
+  assert.equal(fake.lines().filter((l) => l.includes('-X POST')).length, 1);
+  // the rerun reads both comments: the newest is the one to edit, and the older one's sections stay reachable for the line to carry
+  const read = summaryFromComments([theirs, ours], 'me', 4, null);
+  assert.equal(read.id, 13);
+  assert.match(read.olderSections[0], /Pushed to the ready PR once/);
 });

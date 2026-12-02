@@ -328,15 +328,18 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       if (!String(body).startsWith(marker)) throw new Error('comment body must start with its marker, or the next run could not find it');
       const run = () => {
         const me = self.viewer();
-        const mine = self.listComments(n)
+        const ownOf = (list) => list
           .filter((c) => typeof c.body === 'string' && c.body.startsWith(marker) && c.user?.login === me)
           .sort((a, b) => Number(a.id) - Number(b.id));
+        const mine = ownOf(self.listComments(n));
         const existing = mine.at(-1);
         if (existing && expectNone) throw new Error('the summary comment was created while it was being written: run the command again');
         const slug = self.repo().slug;
         const r = existing
           ? api('PATCH', `repos/${slug}/issues/comments/${existing.id}`, { body })
           : api('POST', `repos/${slug}/issues/${prNumber(n)}/comments`, { body });
+        // GitHub has no conditional create: two writers can both list none and both POST. The one that sees the other after its own create says so (the comment is posted; the rerun edits the newest and carries from the older).
+        if (!existing && expectNone && ownOf(self.listComments(n)).some((c) => String(c.id) !== String(r.id))) throw new Error('another summary comment was created while this one was being written: run the command again');
         return { id: r.id, url: r.html_url, action: existing ? 'updated' : 'created' };
       };
       return retry ? retrying(run) : run();

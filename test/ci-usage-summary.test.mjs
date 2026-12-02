@@ -353,3 +353,14 @@ test('R3-B1: an earlier line naming one sha12 twice (two commits sharing a prefi
   assertExit(r, 0, r.stderr + r.stdout);
   assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: d{12}, d{12} \(/);
 });
+
+test('R3-B2 (a): two own summary comments, the older holding the line and the newer none (two first writers both created one): the next summary carries the older one\'s line', () => {
+  // failure caught: only the newest own comment was read for the earlier line, so the no-verdict writer's comment hid the found push and the next summary rendered without it
+  const newer = { ...earlierComment(null), id: 6 };
+  const fake = gh({ runs: closedRuns, state: 'closed', comments: [earlierComment(EARLIER_LINE), newer] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.warnings, []);
+  assert.match(body(fake), /\*\*merged-externally\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12} \(/);
+  assert.ok(fake.lines().some((l) => l.includes('-X PATCH repos/acme/widgets/issues/comments/6 ')), 'the newest comment is the one edited');
+});

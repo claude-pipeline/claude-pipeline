@@ -21,6 +21,7 @@ export function sectionsOf(body) {
 // The newest summary comment the viewer wrote that STARTS with the marker: the same one upsertComment edits.
 // -> {status: ok|absent|legacy|unsupported|invalid, record?, sections, url, id, cost}
 // `summaryFromComments(comments, viewerLogin, pr, prNode)` works on a comment list the caller already holds.
+// `olderSections` (not enumerable): the sections of the OLDER own summary comments, newest first. Two first writers can each create one; the newest is the one edited, but a line only an older one holds is still carried by the caller.
 // `cost` is the PR's cost (cost-booking.mjs#prCost: { mode: 'bookings', cost, contributions, warnings } | { mode: 'legacy', warnings } (no booking: show the record's own cost section) | { unavailable, warnings }),
 // a SIBLING of `record`, computed LAZILY on first read (a getter) so a reader that never displays a cost never asks for the PR's node id (`prNode`: a string or a function returning it).
 export function summaryFromComments(comments, viewerLogin, pr, prNode) {
@@ -32,7 +33,8 @@ export function summaryFromComments(comments, viewerLogin, pr, prNode) {
   const found = mine.at(-1);
   if (!found) return withCost({ status: 'absent', sections: '', url: null, id: null });
   const decoded = decodeRecord(found.body);
-  return withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
+  const out = withCost({ ...decoded, sections: sectionsOf(found.body), url: found.html_url ?? null, id: found.id });
+  return Object.defineProperty(out, 'olderSections', { enumerable: false, value: mine.slice(0, -1).reverse().map((c) => sectionsOf(c.body)) });
 }
 
 // `prNode`: the PR's node id when the caller holds it (a string), else read lazily (`gh pr view --json id`), only if a cost is displayed and the PR has a booking comment.
