@@ -2784,6 +2784,15 @@ const FS_1032 = { statId: (p) => ({ '/repo/.review': 'd:1', '/repo/.review/round
 const WRITER_1032 = 'const fs = require("fs"); fs.readdirSync(".").filter(f => f.endsWith(".jsonl")).map(f => fs.unlinkSync(f))';
 // R1-B1 (#1072): a truncating open: `openSync(p, "w")` empties an existing file; the arrow is no redirect any more, so the open itself has to be a write word
 const OPENER_1032 = 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.closeSync(fs.openSync(p, "w")))';
+// R4-B1 / R4-F1 (#1072): the other calls that write with no write word once the arrow is blanked: an option `flag` / `flags` on a read call (it truncates when node opens the file) and a hard or symbolic link
+const FLAG_1032 = {
+  'f1.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { flag: \'w+\' }))',
+  'f2.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.readFile(p, { flag: "w+" }, (e, d) => 0))',
+  'f3.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.promises.readFile(p, { flag: "w" }).then(d => 0))',
+  'f4.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.createReadStream(p, { flags: "w" }))',
+  'f5.mjs': 'const fs = require("fs"); [1].forEach(n => fs.linkSync("/tmp/x", "/repo/.review/round-9/verdict.json"))',
+  'f6.mjs': 'const fs = require("fs"); [1].forEach(n => fs.symlinkSync("/tmp/x", "/repo/.review/round-9/verdict.json"))',
+};
 test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a cd to an unknown directory are no redirect; a real redirect or write still refuses', () => {
   for (const cmd of [`cd "$X" && node -e '${READER_1032}'`, `cd "$X" && node <<'EOF'\n${READER_1032}\nEOF`, `cd "$X"; node - <<'EOF'\n${READER_1032}\nEOF`]) {
     const v = verdictOf(cmd, FS_1032);
@@ -2793,7 +2802,7 @@ test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a c
   const redirect = verdictOf(`cd "$X" && node -e '${READER_1032}' > out.txt`, FS_1032);
   assert.equal(redirect.decision, 'deny');
   assert.match(redirect.reason, /redirects output to out\.txt/);
-  for (const cmd of [`cd "$X" && node -e '${WRITER_1032}'`, `cd "$X" && node -e '${OPENER_1032}'`, `cd "$X" && node -e 'require("child_process").execSync("echo x > 1")'`]) {
+  for (const cmd of [`cd "$X" && node -e '${WRITER_1032}'`, `cd "$X" && node -e '${OPENER_1032}'`, `cd "$X" && node -e 'require("child_process").execSync("echo x > 1")'`, ...Object.values(FLAG_1032).map((t) => `cd "$X" && node -e '${t.replaceAll("'", `'\\''`)}'`)]) {
     const v = verdictOf(cmd, FS_1032);
     assert.equal(v.decision, 'deny', cmd);
     assert.match(v.reason, /node refers to a protected pipeline file \(or the directory that holds it\) and is not a read-only command/, `${cmd} -> ${v.reason}`);
@@ -2803,12 +2812,12 @@ test('#1032: an arrow and a `>` comparison in node -e / a node heredoc after a c
 test('#1032: a node script file / fed text that names a protected file and only reads (arrow, `>` comparison) is allowed; one that writes, or hands a redirect to a shell, is refused', () => {
   const NAMES = 'const s = "/repo/.review/state.json"; ';
   const reader = `${NAMES}${READER_1032}`;
-  const o = withFiles746({ '/repo/r.mjs': reader, '/repo/w.mjs': `${NAMES}${WRITER_1032}`, '/repo/o.mjs': OPENER_1032,'/repo/x.mjs': `${NAMES}require("child_process").execSync("echo x > " + s)`, '/repo/y.mjs': `${NAMES}require("child_process").execSync("echo x >> /repo/.review/state.json")` });
+  const o = withFiles746({ '/repo/r.mjs': reader, '/repo/w.mjs': `${NAMES}${WRITER_1032}`, '/repo/o.mjs': OPENER_1032, ...Object.fromEntries(Object.entries(FLAG_1032).map(([k, t]) => [`/repo/${k}`, t])), '/repo/x.mjs': `${NAMES}require("child_process").execSync("echo x > " + s)`, '/repo/y.mjs': `${NAMES}require("child_process").execSync("echo x >> /repo/.review/state.json")` });
   for (const cmd of ['node r.mjs', 'node < r.mjs', 'cat r.mjs | node']) {
     const v = verdictOf(cmd, o);
     assert.equal(v.decision, 'allow', `${cmd} -> ${v.reason ?? ''}`);
   }
-  for (const f of ['w.mjs', 'o.mjs', 'x.mjs', 'y.mjs']) {
+  for (const f of ['w.mjs', 'o.mjs', ...Object.keys(FLAG_1032), 'x.mjs', 'y.mjs']) {
     const v = verdictOf(`node ${f}`, o);
     assert.equal(v.decision, 'deny', f);
     assert.match(v.reason, /the program \S+ refers to a protected pipeline file and writes/, `${f} -> ${v.reason}`);
@@ -2970,6 +2979,8 @@ const COPY_ALLOW_1076 = [
   // R3-B1: copies of one source follow its values together: four copies of a two-valued name are two readings, not 2^5, and the write uses only some of them
   'if true; then mode=dev; else mode=prod; fi; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$lib" "$docs" "$logs"',
   'mode=dev; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mode=prod; mkdir -p "$bin"',
+  // R4-B3: two copies in one word, from one source an if/else chooses (every combination stays under build/), with unused copies that push the count over the budget
+  'if true; then mode=dev; else mode=prod; fi; out=build/$mode; dir=$out/d; name=$mode.txt; docs=$mode-docs; logs=$mode-logs; mkdir -p "$dir/$name"',
   // R2-F1: a name that appends to itself is not a name with several values it was copied from
   'out=build; out="$out/release"; mkdir -p "$out"',
   'opts=""; opts="$opts -a"; rsync $opts /work/src /work/dst',
@@ -2993,6 +3004,9 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     `if true; then mode=dev; else mode=${H}; fi; bin=build/$mode/bin; lib=$mode/settings.json; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$docs" "$logs"; cp /work/src "$lib"`,
     // R3-B1 (fail closed): over the budget two copies used in one word are not judged together (a2 + b2 is a combination the one-at-a-time readings skip): refused
     `if true; then p=dev; else p=${H}; fi; if true; then q=x; else q=settings.json; fi; A=$p; B=$q; C=$p; cp /work/src "$A/$B"`,
+    // R4-B2: a protected path built from two copies, over the budget (an unused copy pads it): in two words of one command (env -C DIR cp SRC "$B/...": the directory is its own word) and in two commands (a cd, then a cp); only the pair of second values reaches the config dir
+    'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; env -C "$A" cp /work/src "$B/settings.json"',
+    'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; cd "$A" && cp /work/src "$B/settings.json"',
     // R2-F1: a self-appended name that reaches a protected path
     `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
     // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name
