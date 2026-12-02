@@ -136,11 +136,11 @@ export const run = guarded(async (argv, ctx) => {
     // The earlier summary is the comment the writer re-reads just before it writes (a summary posted since our first read is not erased), so the sections are rendered from that read.
     const ciWarnings = [...ciUsage.warnings];
     let closedUnchecked = false;
-    // the earlier line: the newest own summary comment's, merged with the lines of the older ones (two first writers can each have created a comment, naming different heads)
+    // the earlier line: the newest own summary comment's, merged with the lines of the older ones (two first writers can each have created a comment, naming different heads); rendered if any of them holds an Outcome
     const earlierOf = (fresh) => {
       const newest = earlierPushedNote(fresh.sections);
       const older = (fresh.olderSections ?? []).map(earlierPushedNote);
-      const rendered = newest.rendered;
+      const rendered = newest.rendered || older.some((e) => e.rendered);
       // the entries of every line this module wrote, oldest comment first; a line that cannot be parsed back is not merged (with fewer than two parseable ones the newest line stands as it is)
       const named = [newest, ...older].reverse().map((e) => /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(e.note ?? '')?.[1].split(', ')).filter((h) => h !== undefined);
       // carriedPushedNote keeps the entries of the line it is given and takes over an equal entry of the next one once, so a head both comments name counts once

@@ -375,3 +375,12 @@ test('R4-B1: two own summary comments naming different heads (two first writers,
   assert.deepEqual(r.json.warnings, []);
   assert.match(body(fake), /Pushed to the ready PR without `pipeline redraft` first 2 times: a{12}, b{12} \(/);
 });
+
+test('R4-B4 (duplicate comments): an older own comment holding a rendered Outcome and a newer checkpoint-only one: a closed-PR rerun does not say there was no earlier summary', () => {
+  // failure caught: the checkpoint-only newest comment\'s rendered:false won, so the "no earlier rendered summary" warning was emitted though an Outcome exists
+  const newer = { id: 6, user: { login: 'me' }, body: `${MARKERS.summary}\n\n(no summary yet)` };
+  const fake = gh({ runs: closedRuns, state: 'closed', comments: [earlierComment(null), newer] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.warnings, []);
+});
