@@ -2898,6 +2898,9 @@ const COPY_ALLOW_1076 = [
   'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in a b; do out=$f.x; cp /work/src "$out"; done',
   // R2-B2: copies nobody uses must not use up the reading budget (2^5 = 32 > 16 readings made `mode` unknown and refused the mkdir)
   'mode=dev; bin=$mode/bin; lib=$mode/lib; docs=$mode/docs; logs=$mode/logs; mode=prod; mkdir -p "build/$mode"',
+  // R3-B1: copies of one source follow its values together: four copies of a two-valued name are two readings, not 2^5, and the write uses only some of them
+  'if true; then mode=dev; else mode=prod; fi; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$lib" "$docs" "$logs"',
+  'mode=dev; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mode=prod; mkdir -p "$bin"',
   // R2-F1: a name that appends to itself is not a name with several values it was copied from
   'out=build; out="$out/release"; mkdir -p "$out"',
   'opts=""; opts="$opts -a"; rsync $opts /work/src /work/dst',
@@ -2917,6 +2920,8 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     `if true; then D=settings.json; else D=b; fi; OUT=${H}/$D; cp /work/src "$OUT"`,
     `dir=${H}; out=$dir/settings.json; dir=build; printf ok > "$out"`,
     `for f in settings.json b; do out=$f; done; for f in c d; do cp /work/src ${H}/$out; done`,
+    // R3-B1: one copy of the four reaches a protected path for one value of the source
+    `if true; then mode=dev; else mode=${H}; fi; bin=build/$mode/bin; lib=$mode/settings.json; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$docs" "$logs"; cp /work/src "$lib"`,
     // R2-F1: a self-appended name that reaches a protected path
     `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
     // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name

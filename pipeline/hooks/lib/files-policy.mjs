@@ -3918,24 +3918,37 @@ function assignReadings(command, opts) {
   values.clear();
   for (const [k, vs] of cur) values.set(k, vs);
   let { ns: names, total } = readingsOf(values);
-  // (R2-B2: the copies' values multiply the readings, and an unused copy must not use up the budget the write being judged needs: over it, the copies are left unhandled (run-time unknown where they are used) and the
-  // names keep only the values the text gives, as before R1-B4)
+  // (R2-B2: the copies' values multiply the readings, and an unused copy must not use up the budget the write being judged needs.)
+  // (R3-B1: over it, each copy is judged over its own values one name at a time, the others held at their first value: four copies of a two-valued name are 2 x (1 + 4) readings, not 2^5, and `mkdir -p "$bin"`
+  // is still judged over both values of bin. Only when that is still over it are the copies left unhandled (run-time unknown where they are used) and the names kept to the values the text gives, as before R1-B4)
+  let oneAtATime = [];
   if (total > MAX_ASSIGN_READINGS && copied.size) {
-    copied.clear();
-    values.clear();
-    for (const [k, vs] of base) values.set(k, vs);
-    ({ ns: names, total } = readingsOf(values));
+    const own = names.filter((k) => copied.has(k) && !unsure.has(k));
+    const rest = names.filter((k) => !own.includes(k));
+    if (rest.reduce((n, k) => n * values.get(k).length, 1) * (1 + own.reduce((n, k) => n + values.get(k).length - 1, 0)) <= MAX_ASSIGN_READINGS) {
+      oneAtATime = own;
+      names = rest;
+      total = rest.reduce((n, k) => n * values.get(k).length, 1);
+    } else {
+      copied.clear();
+      values.clear();
+      for (const [k, vs] of base) values.set(k, vs);
+      ({ ns: names, total } = readingsOf(values));
+    }
   }
-  if (!names.length) return null;
+  if (!names.length && !oneAtATime.length) return null;
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
-    let rest = r;
-    for (const k of names) { const ws = values.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
+    let left = r;
+    for (const k of names) { const ws = values.get(k); pins.set(k, ws[left % ws.length]); left = Math.floor(left / ws.length); }
+    for (const k of oneAtATime) pins.set(k, values.get(k)[0]);
+    const handled = new Set([...copied].filter((k) => !unsure.has(k)));
+    pins.handled = handled;
     out.push(pins);
+    for (const k of oneAtATime) for (const w of values.get(k).slice(1)) { const p = new Map(pins); p.set(k, w); p.handled = handled; out.push(p); }
   }
-  for (const pins of out) pins.handled = new Set([...copied].filter((k) => !unsure.has(k)));
   return out;
 }
 const SKIP_READING = new Set(['HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME']); // (collectVars never records these)
