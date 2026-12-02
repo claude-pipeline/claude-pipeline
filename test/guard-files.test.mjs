@@ -2922,6 +2922,8 @@ test('#1076 (R1-B4): a copy of a name with several values is judged over each va
     `for f in settings.json b; do out=$f; done; for f in c d; do cp /work/src ${H}/$out; done`,
     // R3-B1: one copy of the four reaches a protected path for one value of the source
     `if true; then mode=dev; else mode=${H}; fi; bin=build/$mode/bin; lib=$mode/settings.json; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$docs" "$logs"; cp /work/src "$lib"`,
+    // R3-B1 (fail closed): over the budget two copies used in one word are not judged together (a2 + b2 is a combination the one-at-a-time readings skip): refused
+    `if true; then p=dev; else p=${H}; fi; if true; then q=x; else q=settings.json; fi; A=$p; B=$q; C=$p; cp /work/src "$A/$B"`,
     // R2-F1: a self-appended name that reaches a protected path
     `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
     // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name

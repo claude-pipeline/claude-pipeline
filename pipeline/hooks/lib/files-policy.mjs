@@ -3946,8 +3946,9 @@ function assignReadings(command, opts) {
     for (const k of oneAtATime) pins.set(k, values.get(k)[0]);
     const handled = new Set([...copied].filter((k) => !unsure.has(k)));
     pins.handled = handled;
+    pins.oneAtATime = new Set(oneAtATime);
     out.push(pins);
-    for (const k of oneAtATime) for (const w of values.get(k).slice(1)) { const p = new Map(pins); p.set(k, w); p.handled = handled; out.push(p); }
+    for (const k of oneAtATime) for (const w of values.get(k).slice(1)) { const p = new Map(pins); p.set(k, w); p.handled = handled; p.oneAtATime = pins.oneAtATime; out.push(p); }
   }
   return out;
 }
@@ -5923,6 +5924,17 @@ function evaluateBashForFilesFrame(command, opts) {
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
       if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
         return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]));
+      }
+    }
+  }
+
+  // (R3-B1, fail closed: over the reading budget each copy was judged one name at a time, so two different copies in one word (`$A$B`) were not judged together: such a word is only known at run time)
+  if (ctx.assignPins?.oneAtATime?.size > 1) {
+    const two = (w) => new Set([...String(w).matchAll(/\$\{?(\w+)/g)].map((x) => x[1]).filter((n) => ctx.assignPins.oneAtATime.has(n))).size > 1;
+    for (const [ci, c] of cmds.entries()) {
+      checkDeadline(ctx.budget); // (the evaluation deadline)
+      if (writeTargetsOf(c, cmds[ci + 1]).some((r) => two(r.target ?? '') || (typeof r.chdir === 'string' && two(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(two) || Object.values(c.env ?? {}).some(two)))) {
+        return deny('the command writes through two variables copied from names with several values, in one word, and the line has too many readings to judge them together, so the file it reaches cannot be checked; write the path out');
       }
     }
   }
