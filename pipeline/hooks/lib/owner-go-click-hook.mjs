@@ -84,6 +84,8 @@ export function clickLine(result) {
     return `${HEAD} the owner's click is recorded: "merge" for ${shown.join('; ')} — run ${runs.join(' and ')} now`;
   }
   if (result?.declined !== undefined) return `${HEAD} the owner chose ${JSON.stringify(String(result.declined))}: nothing is approved; stop and say what stays open`;
+  // #629: a refused click on the Follow up dialog (round-v2-follow-up) leaves the refusal on record, so the owner may type "follow up" (defer-fixes then needs --typed-follow-up) or "extra round"
+  if (result?.refused && result.variant === 'round-v2-follow-up') return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead: "follow up" (then run P triage defer-fixes with --typed-follow-up; the refused click is on record) or "extra round"`;
   if (result?.refused) return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead`;
   return null;
 }

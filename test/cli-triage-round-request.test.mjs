@@ -259,11 +259,32 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   const { h2 } = w.atCap();
+  assertExit(ask(w), 1, 'the process review (the trip-wire refusal) runs first (#855)');
   const r = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
   assert.equal(r.json.tripWire.tripped, true);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
+});
+
+// Failure caught (#855): a controller that skips the process review passes --after-process-review on the first call and the dialog tells the owner "You chose one more round at the process review" for a choice they never made.
+test('round-request --after-process-review is honoured only after the trip-wire refusal ran at this head: a first call, and a record from an older head, are refused', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const first = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(first, 1, first.stderr + first.stdout);
+  assert.equal(first.json.error, 'no-process-review');
+  assert.equal(first.json.line, undefined);
+  assert.equal(first.json.ask, undefined, 'no ask is issued');
+  assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
+  assertExit(ask(w), 1, 'the process review');
+  w.repo.commit('fix after the process review');
+  const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(stale, 1, stale.stderr + stale.stdout);
+  assert.equal(stale.json.error, 'no-process-review', 'the record is for the older head');
+  assertExit(ask(w), 1, 'the process review at the new head');
+  const ok = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
 });
 
 test('round-request trip-wire: the hard limit (review.trip_wire_extra_rounds) trips on its own; the smaller of the working-tree and fork-point values applies', (t) => {
