@@ -1,6 +1,6 @@
 // The "pushed while ready" check of ONE PR, for `pipeline summary`: the same classifier `pipeline ci-usage` uses (lib/ci-usage.mjs#pushedWhileReady) over this PR's timeline,
 // commits and pull_request runs. Only for a repository that iterates in draft (ci.draft_while_iterating: true), where a push to a ready PR means `pipeline redraft` was skipped
-// (and the push starts the full CI suite). Only runs GitHub linked to this PR count; a head that also has an unlinked pull_request run is not judged (its first run may be the unlinked one), nor a head the PR's commit list does not hold, and a PR that is no longer open or a list that was cut is not judged at all (a warning says so). Report only: it never redrafts and never fails the caller; any read error becomes one warning. Bounded like `stats` (MAX_PAGES per list).
+// (and the push starts the full CI suite). Only runs GitHub linked to this PR count; a head that also has an unlinked pull_request run (or one linked only to other PRs) is not judged (its first run may be that one), nor a head the PR's commit list does not hold, and a PR that is no longer open or a list that was cut is not judged at all (a warning says so). Report only: it never redrafts and never fails the caller; any read error becomes one warning. Bounded like `stats` (MAX_PAGES per list).
 import { loadConfig } from './config.mjs';
 import { MAX_PAGES, PAGE, pages } from './gh-pages.mjs';
 import { headProvable, pushedWhileReady } from './ci-usage.mjs';
@@ -49,14 +49,16 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const timeline = pages(gh, `repos/${slug}/issues/${pr}/timeline`, undefined, cut('timeline events'));
     const commits = pages(gh, `repos/${slug}/pulls/${pr}/commits`, undefined, cut('commits'));
     if (incomplete) return { warnings, noVerdict: true };
+    // a merge between two run-list pages unlinks only the later page's runs, so the list can look whole yet miss runs of this PR (an older run of a head left linked to another PR only): the PR read again after listing, before ANY verdict, says whether it was still open; if not, nothing is judged
+    if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
     // GitHub returns the OLDEST 250 commits, so the heads it left out are the newest; with no commit record the classifier would call an update-branch merge there a push
     const capped = Number.isInteger(pull?.commits) && pull.commits > commits.length;
     if (capped) warnings.push(`pushed-while-ready check: GitHub lists ${pull.commits} commits for this PR but returned ${commits.length} (it caps the commits of a PR at 250): the heads of the commits it left out could not be checked`);
     // a branch name can have been used by an earlier PR, or by a PR from another fork: only the runs since this one was created count, and of those only the ones GitHub linked to this PR
     const sinceCreated = listing.filter((r) => Date.parse(r.created_at) >= created);
     const runs = sinceCreated.filter((r) => (r.pull_requests ?? []).some((p) => p?.number === pr));
-    // an unlinked run on a head makes "the first run of that head came while the PR was ready" unprovable (that run may be the first): such heads are left out and counted
-    const unlinkedHeads = new Set(sinceCreated.filter((r) => (r.pull_requests ?? []).length === 0 && r.head_sha).map((r) => r.head_sha));
+    // an unlinked run on a head (or one linked only to OTHER PRs: a merge unlinked this PR from it) makes "the first run of that head came while the PR was ready" unprovable (that run may be the first): such heads are left out and counted
+    const unlinkedHeads = new Set(sinceCreated.filter((r) => !(r.pull_requests ?? []).some((p) => p?.number === pr) && r.head_sha).map((r) => r.head_sha));
     const found = pushedWhileReady({ pr: { createdAt: pull.created_at, draft: pull.draft === true, baseRef: pull.base?.ref, baseRepo: pull.base?.repo?.full_name }, timeline, commits, runs });
     const judgeable = found.heads.filter((h) => !unlinkedHeads.has(h.sha));
     if (judgeable.length < found.heads.length) warnings.push(`pushed-while-ready check: ${found.heads.length - judgeable.length} head(s) pushed while the PR was ready also have a pull_request run GitHub did not link to a PR, so they could not be checked and are left out`);
@@ -66,8 +68,6 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     // nothing named, but a head was left out (cap, force push, unlinked run) or no run is linked to this PR any more (a merge between the PR read and this listing unlinks them, or leaves them linked to another PR only): the check could not judge, so an earlier line is carried over, not erased
     if (checked.length === 0) {
       if (found.heads.length > 0 || unlinkedHeads.size > 0 || (sinceCreated.length > 0 && runs.length === 0)) return { warnings, noVerdict: true };
-      // a merge between two run-list pages unlinks only the later page's runs, so some stay linked and the list looks whole: the PR read again after listing says whether it was still open
-      if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state === 'closed') return { warnings: [], closed: true, noVerdict: true };
       return { warnings };
     }
     const count = checked.length;
