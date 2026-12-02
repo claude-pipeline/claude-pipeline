@@ -2797,8 +2797,9 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
   }
   assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
-  // R1-S1: a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
-  for (const command of [`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, `sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, `eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, `bash -c $'echo one\r\necho two'`]) {
+  // R1-S1 (R2-S1: String.raw, the typed line holds no real CR): a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
+  for (const command of [String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, String.raw`sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, String.raw`eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
     const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work' });
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
@@ -2807,4 +2808,17 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
   const viaBash = evaluateBashForFiles(`Get-Date${CR}\nbash -c $'echo hi\r# ; cp /work/x C:/u/.claude/settings.json'`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' });
   assert.equal(viaBash.decision, 'deny');
   assert.match(viaBash.reason, /carriage return/);
+  // R2-F1: a backtick line continuation in CRLF PowerShell is allowed (the span after the backtick is nested parse input)
+  assert.equal(evaluateBashForFiles(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload is PowerShell's own text: CRLF is a line end there, and a write on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluateBashForFiles(enc(`Get-Date${CR}\nGet-Location${CR}\n`), { ...LINUX, cwd: '/work' }).decision, 'allow');
+  const encCp = evaluateBashForFiles(enc(`Get-Date${CR}\ncp /work/x ${CFG}/settings.json${CR}\n`), { ...LINUX, cwd: '/work', ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encCp.decision, 'deny');
+  assert.doesNotMatch(encCp.reason, /carriage return/);
+  // R2-F2 / R2-B1: PowerShell ends a line at a lone CR, a `#` comment included, and at a backslash-LF: the cp after it is judged like its `;` twin
+  for (const text of [`echo hi${CR}cp /work/x ${CFG}/settings.json`, `# note${CR}cp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\${CR}\ncp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\\ncp /work/x ${CFG}/settings.json`]) {
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(text, o).decision, 'deny', JSON.stringify(text));
+  }
 });

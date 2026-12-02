@@ -2684,8 +2684,9 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const v = evaluate(command, o);
     assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
   }
-  // R1-S1: a CR the typed line only SPELLS ($'\r') but a -c / eval text DECODES to is read as a blank by the parser: `# ; git push` after it hid the push, a backslash-CR-LF joined two lines
-  for (const command of [`bash -c $'echo hi\r# ; git push'`, `bash -c $'echo a\\\r\ngit push'`, `sh -c $'echo hi\r# ; git push'`, `su -c $'echo hi\r# ; git push' u`, `eval $'echo hi\r# ; git push'`, `bash -c $'echo one\r\necho two'`]) {
+  // R1-S1 (R2-S1: String.raw, so the typed line holds no real CR and only the DECODED -c / eval text does): a CR the typed line only SPELLS ($'\r') but a -c / eval text DECODES to is read as a blank by the parser: `# ; git push` after it hid the push, a backslash-CR-LF joined two lines
+  for (const command of [String.raw`bash -c $'echo hi\r# ; git push'`, String.raw`bash -c $'echo a\\\r\ngit push'`, String.raw`sh -c $'echo hi\r# ; git push'`, String.raw`su -c $'echo hi\r# ; git push' u`, String.raw`eval $'echo hi\r# ; git push'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
     const v = evaluate(command);
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
@@ -2698,4 +2699,22 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
   const viaScript = evaluate(`Get-Date${CR}\nbash /other/step.sh`, { shell: 'powershell', ...script(`echo one${CR}\n`) });
   assert.equal(viaScript.decision, 'deny');
   assert.match(viaScript.reason, /carriage return/);
+  // R2-F1: a backtick line continuation is everyday PowerShell; the lexer hands the span after the backtick to a nested parse, which must not refuse it
+  assert.equal(evaluate(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload (decoded -EncodedCommand, or -Command text) is PowerShell's own: CRLF is a line end there; a denied push on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluate(enc(`Get-Date${CR}\nGet-Location${CR}\n`)).decision, 'allow');
+  const encPush = evaluate(enc(`Get-Date${CR}\ngit ${'push'} origin main${CR}\n`));
+  assert.equal(encPush.decision, 'deny');
+  assert.doesNotMatch(encPush.reason, /carriage return/);
+  assert.equal(evaluate(String.raw`pwsh -c $'Get-Date\r\nGet-Location'`).decision, 'allow');
+  // R2-B1 / R2-F2: PowerShell ends a line at CRLF, at a lone CR and at LF, a comment too, and a backslash before the end is a path separator: each is judged like its `;` twin
+  const ps = (command, branch) => { const v = evaluate(command, { shell: 'powershell', branch }); return [v.decision, v.calls.branchDirs.length]; };
+  const twin = ps('Get-ChildItem C:\\ ; git push');
+  assert.ok(twin[1] > 0, 'the twin looks the branch up');
+  for (const command of [`Get-ChildItem C:\\${CR}\ngit push`, 'Get-ChildItem C:\\\ngit push', `Get-ChildItem C:\\${CR}git push`]) assert.deepEqual(ps(command), twin, JSON.stringify(command));
+  const twin2 = ps('echo hi ; git push');
+  assert.ok(twin2[1] > 0, 'the twin looks the branch up');
+  for (const command of [`echo hi${CR}git push`, `echo hi${CR}\ngit push`, `# note${CR}git push`]) assert.deepEqual(ps(command), twin2, JSON.stringify(command));
+  assert.deepEqual(ps(`# note${CR}git ${'push'} origin main`), ps(`git ${'push'} origin main`));
 });

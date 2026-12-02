@@ -1476,8 +1476,47 @@ function interpReadsStdin(argv) {
 const PWSH_VALUE_FLAGS = ['executionpolicy', 'windowstyle', 'workingdirectory', 'inputformat', 'outputformat', 'version', 'configurationname', 'settingsfile', 'custompipename'];
 const PWSH_VALUE_ALIASES = ['ep', 'w', 'wd', 'if', 'of', 'o', 'v', 'config'];
 
+// (#1073 R2: PowerShell text, as the bash parser below reads it. PowerShell ends a line at CRLF, at a lone CR and at LF (a `#` comment too), and a backslash before the line end is a path separator, no continuation: so every line end OUTSIDE
+// quotes is written as LF and a backslash right before one is doubled (bash then reads a literal backslash and a line end, the twin of `C:\ ; cmd`). A CR inside a quote is data PowerShell hands on as it is (to a `bash -c "…"`, which reads it as a word
+// character): it stays, and wherever that text is run as a script the nested parse refuses it. Quotes and comments are followed as the bash lexer follows them, so both read the same text outside. Only the PowerShell tool's own text and a pwsh payload go through it; bash text keeps its rules.)
+export function psLineEnds(text) {
+  const s = String(text);
+  const n = s.length;
+  let out = '';
+  let q = '';
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    if (q) {
+      out += c;
+      if (q === '"' && c === '\\' && i + 1 < n) out += s[++i];
+      else if (c === q) q = '';
+    } else if (c === '\r') {
+      if (s[i + 1] === '\n') i++;
+      out += '\n';
+    } else if (c === '\\') {
+      const nx = s[i + 1];
+      if (nx === '\n' || nx === '\r') out += '\\\\';
+      else if (nx === undefined) out += c;
+      else { out += c + nx; i++; }
+    } else if (c === "'" || c === '"') {
+      q = c;
+      out += c;
+    } else if (c === '#' && (i === 0 || /[\s;|&(){}]/.test(s[i - 1]))) {
+      let j = i;
+      while (j < n && s[j] !== '\r' && s[j] !== '\n') j++;
+      out += s.slice(i, j);
+      i = j - 1;
+    } else out += c;
+  }
+  return out;
+}
+
 // pwsh -NoProfile -Command "script" / -c / -EncodedCommand <base64 utf16le> / positional script text
 function pwshInvocation(argv) {
+  const text = pwshText(argv);
+  return text === null ? null : psLineEnds(text);
+}
+function pwshText(argv) {
   for (let i = 1; i < argv.length; i++) {
     const f = argv[i].toLowerCase();
     if (f[0] !== '-' && f[0] !== '/') return argv.slice(i).join(' ');
