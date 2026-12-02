@@ -515,6 +515,8 @@ export function createQueueRoute({
         switch (w.state) {
           case 'merged': return mergedOut(w.mergeSha, w.warning ? { warning: w.warning } : {});
           case 'still-queued':
+            // The first removal is still owed to the owner: a watch poll that checked the stop conditions after the confirmed re-queue reports it, however many passes could not read first (#487).
+            if (firstRemoval !== null && w.checked === true) return requeuedOut(firstRemoval);
             // Not a failure and never a stop: the entry stays queued, so no dequeue, no disable-auto, no hold restore (a later P merge reconciles).
             return { exitCode: EXIT.OK, output: { ok: true, merged: false, ...fields({ queued: true, stillQueued: true, ...(w.position === null || w.position === undefined ? {} : { position: w.position }) }) } };
           case 'blocked':
