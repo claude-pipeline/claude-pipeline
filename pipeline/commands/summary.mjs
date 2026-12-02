@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { CLOSED_PR_WARNING, carriedPushedNote, earlierPushedNote, pushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { CLOSED_PR_WARNING, carriedPushedNote, earlierPushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -144,7 +144,7 @@ export const run = guarded(async (argv, ctx) => {
       // the entries of every line this module wrote, oldest comment first; a line that cannot be parsed back is not merged (with fewer than two parseable ones the newest line stands as it is)
       const named = [newest, ...older].reverse().map((e) => /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(e.note ?? '')?.[1].split(', ')).filter((h) => h !== undefined);
       // carriedPushedNote keeps the entries of the line it is given and takes over an equal entry of the next one once, so a head both comments name counts once
-      const note = named.length < 2 ? newest.note ?? older.find((e) => e.note !== undefined)?.note : named.slice(1).reduce((acc, h) => carriedPushedNote(acc, h), pushedNote(named[0]));
+      const note = named.length < 2 ? newest.note ?? older.find((e) => e.note !== undefined)?.note : named.slice(1).reduce((acc, h) => carriedPushedNote(acc, h), carriedPushedNote(undefined, named[0]));
       return { rendered, note };
     };
     const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
