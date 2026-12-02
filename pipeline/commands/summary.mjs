@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { CLOSED_PR_WARNING, earlierPushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { CLOSED_PR_WARNING, carriedPushedNote, earlierPushedNote, pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -139,7 +139,8 @@ export const run = guarded(async (argv, ctx) => {
     const render = (ciNote) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     const sections = ciUsage.noVerdict
       ? (fresh) => { const earlier = earlierPushedNote(fresh.sections); closedUnchecked = !earlier.rendered; return render(earlier.note); } // no comment yet, or only a run record (a checkpoint wrote it): no earlier summary to carry from
-      : render(ciUsage.note);
+      : ciUsage.field ? (fresh) => render(carriedPushedNote(earlierPushedNote(fresh.sections).note, ciUsage.field.heads)) // heads the check names, plus the ones an earlier line named that it could not reassess
+        : render(ciUsage.note);
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
     const usage = codexUsage({ env: ctx.env, ...(ctx.home ? { home: ctx.home } : {}) });
     const usageText = codexUsageSuffix(usage);

@@ -10,6 +10,16 @@ import { asciiLine } from './triage.mjs';
 export const PUSHED_READY_NOTE = 'Pushed to the ready PR without `pipeline redraft` first';
 // The warning when a PR is no longer open and no earlier summary was rendered to carry the line over from.
 export const CLOSED_PR_WARNING = 'pushed-while-ready check: the PR is no longer open (merged or closed), so GitHub no longer links its workflow runs to it: its pushes could not be checked';
+// The line of the summary comment for these heads (sha12): the one place it is worded.
+export function pushedNote(heads) {
+  return `${PUSHED_READY_NOTE} ${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).`;
+}
+// The line for the heads this check names, with the heads an earlier line named kept: a head the check could not reassess (a force push dropped it) is still a push that was found, so naming only the new ones would lower the count.
+// An earlier line this module did not write (it cannot be parsed back) is not kept.
+export function carriedPushedNote(earlierNote, heads) {
+  const parsed = typeof earlierNote === 'string' ? earlierNote.startsWith(`${PUSHED_READY_NOTE} `) && /: ((?:[0-9a-f]{12})(?:, [0-9a-f]{12})*) \(a push to a ready PR/.exec(earlierNote) : null;
+  return pushedNote([...new Set([...(parsed ? parsed[1].split(', ') : []), ...heads])]);
+}
 // -> { rendered, note }: whether an earlier summary comment's sections hold a rendered summary (an Outcome section; a comment a checkpoint wrote holds only the run record), and the line of it that this module wrote (undefined if none).
 // The line is always the last of the Outcome section, so only the text under the LAST `### Outcome` heading is searched (the build text above it is free prose and may quote the line).
 export function earlierPushedNote(sections) {
@@ -75,9 +85,8 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     }
     const count = checked.length;
     const heads = checked.map((h) => h.sha.slice(0, 12));
-    const times = count === 1 ? 'once' : `${count} times`;
     warnings.push(`pushed to the ready PR without \`P redraft\` first ${count} time(s): ${heads.join(', ')}; a push to a ready PR starts the full CI suite`);
-    return { warnings, field: { count, heads }, note: `${PUSHED_READY_NOTE} ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
+    return { warnings, field: { count, heads }, note: pushedNote(heads) };
   } catch (err) {
     warnings.push(`pushed-while-ready check skipped: GitHub could not be read (${asciiLine(err?.message, 120)})`);
     return { warnings, noVerdict: true };

@@ -318,3 +318,15 @@ for (const [what, over] of [
     assert.match(body(fake), /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first once: b{12}/);
   });
 }
+
+test('R1-B3: a head the earlier summary named, that this check could not reassess (a force push dropped it), is kept next to the heads now named', () => {
+  // failure caught: the check named only b (checked.length was 1), so the line was rewritten "once: b" over the earlier "2 times: c, b" and the count of confirmed pushes fell
+  const earlier = 'Pushed to the ready PR without `pipeline redraft` first 2 times: cccccccccccc, bbbbbbbbbbbb (a push to a ready PR starts the full CI suite).';
+  const fake = gh({ runs: pushedReady, comments: [earlierComment(earlier)] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.pushedWhileReady, { count: 1, heads: [sha('b').slice(0, 12)] });
+  const text = body(fake);
+  assert.match(text, /### Outcome\n\n\*\*blocked\*\*\n\nPushed to the ready PR without `pipeline redraft` first 2 times: c{12}, b{12} \(a push to a ready PR starts the full CI suite\)\./);
+  assert.equal(text.split('Pushed to the ready PR').length, 2, 'the line is there once');
+});
