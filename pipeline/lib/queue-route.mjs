@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, attemptAfterLastRemoval, beginAttempt, confirmAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, attemptAfterLastRemoval, beginAttempt, confirmAttempt, dropPendingAttempt, endRecord, failingChecksOn, REASON_GROUP_CHECKS, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -441,12 +441,14 @@ export function createQueueRoute({
   }
 
   // Did GitHub take it? A good exit gets the full window; a failed one a single look (the command may have queued it before it failed).
+  // Inside the window a poll that shows no entry (and no new `added` event) is a lagging read: reconcile keeps the pending attempt and its anchor however many come (keepPending),
+  // and the attempt is dropped here once, when the window ends with no entry (#487).
   async function confirm(sent) {
     const deadline = now() + (sent.ok ? timing.confirmMs : 0);
     let readError = null;
     for (;;) {
       try {
-        const r = await reconcile({ gh, root, pr, head, sleep, pollMs: Math.min(timing.pollMs, 2000), log });
+        const r = await reconcile({ gh, root, pr, head, sleep, pollMs: Math.min(timing.pollMs, 2000), log, keepPending: true });
         readError = null;
         if (r.kind === 'queued') {
           confirmAttempt(root, pr, r.entry.id);
@@ -465,6 +467,7 @@ export function createQueueRoute({
       if (left <= 0) break;
       await sleep(Math.min(timing.confirmPollMs, left));
     }
+    if (readError === null) dropPendingAttempt(root, pr, head, log);
     if (readError !== null) return { done: unreadable(`could not confirm the enqueue of PR #${pr} (it may have landed: run P merge again, it reconciles first)`, readError) };
     const ranNote = sent.ran ? ` (the merge command exited ${sent.ran.code}${sent.ran.timedOut ? ', timed out' : ''})` : '';
     return { done: refusal('enqueue-failed', [`GitHub's merge queue does not show PR #${pr} at ${head.slice(0, 12)} after the enqueue${ranNote}`], { enqueueOutput: sent.lines, ...(sent.ran ? { commandExitCode: sent.ran.code } : {}) }) };
@@ -479,6 +482,8 @@ export function createQueueRoute({
       const rec = readQueueRecord(root, pr);
       firstRemoval = rec?.removals?.[rec.removals.length - 1] ?? null;
     }
+    // A merge or a second removal that ends the run after the re-queue still names the first removal (what the owner would otherwise have been told by the early report).
+    const withFirst = (out) => (firstRemoval === null || !out?.output ? out : { ...out, output: { ...out.output, firstRemoval: { reason: firstRemoval.reason ?? null, beforeCommit: firstRemoval.beforeCommit ?? null, actor: firstRemoval.actor ?? null, at: firstRemoval.at ?? null } } });
     let enqueueNow = !watchOnly;
     let first = null; // the one-pass watch that follows a confirmed re-queue, when it did not answer still-queued
     const watch = (ms) => watchQueue({ gh, root, pr, head, budgetMs: ms, pollMs: timing.pollMs, heartbeatMs: timing.heartbeatMs, stallMs: timing.stallMs, blockers: waitBlockers(gh, { base: null }), now, sleep, log });
@@ -498,14 +503,17 @@ export function createQueueRoute({
           const confirmed = await confirm(await sendEnqueue());
           if (confirmed.done) return confirmed.done;
           // The stop conditions are looked at once before reporting (a pause / needs-human that appeared while the re-queue was sent dequeues it, as the watch's first poll did): budget 0 = one pass.
-          // A pass that could not evaluate them (the read threw, or no entry was seen) is tried again a few times, then the normal watch takes over: never reported as checked.
+          // A pass that could not evaluate them (the read threw, or no entry was seen) is tried again, ONE_PASS_TRIES times confirmPollMs apart, then pollMs apart until the run's own budget
+          // ends: the first removal is reported at the first pass that checked, never held back by a longer watch (a merge or a second removal in between would lose it). Never reported as checked
+          // when no pass was: the last unchecked pass is then the plain still-queued answer below.
           if (firstRemoval !== null && confirmed.gone !== true) {
-            for (let pass = 0; pass < ONE_PASS_TRIES; pass += 1) {
+            const until = now() + budgetMs;
+            for (let pass = 0; ; pass += 1) {
               first = await watch(0);
               if (first.state !== 'still-queued') break;
               if (first.checked === true) return requeuedOut(firstRemoval);
-              first = null;
-              if (pass < ONE_PASS_TRIES - 1) await sleep(timing.confirmPollMs);
+              if (now() >= until) break;
+              await sleep(Math.min(pass < ONE_PASS_TRIES - 1 ? timing.confirmPollMs : timing.pollMs, Math.max(0, until - now())));
             }
           }
         }
@@ -513,7 +521,7 @@ export function createQueueRoute({
         const w = first ?? await watch(budgetMs);
         first = null;
         switch (w.state) {
-          case 'merged': return mergedOut(w.mergeSha, w.warning ? { warning: w.warning } : {});
+          case 'merged': return withFirst(mergedOut(w.mergeSha, w.warning ? { warning: w.warning } : {}));
           case 'still-queued':
             // The first removal is still owed to the owner: a watch poll that checked the stop conditions after the confirmed re-queue reports it, however many passes could not read first (#487).
             if (firstRemoval !== null && w.checked === true) return requeuedOut(firstRemoval);
@@ -540,7 +548,7 @@ export function createQueueRoute({
             // (a watch resumed from a worktree at another head than the queued one follows the record's head and is never re-queued from here: #230. A removal that
             // WOULD be re-queued for the record's head is left live for the sweep, which re-queues it from the worktree that queued it: #232)
             if (rec !== null && rec.terminal === null && rec.head !== head && mayRequeue(rec, rec.head, w.removal.reason)) return await requeueElsewhere(w.removal);
-            return await removedRefusal(w.removal, rec !== null && rec.head !== head ? `not re-queued: this worktree is at ${head.slice(0, 12)}, the queued head was ${rec.head.slice(0, 12)}` : undefined);
+            return withFirst(await removedRefusal(w.removal, rec !== null && rec.head !== head ? `not re-queued: this worktree is at ${head.slice(0, 12)}, the queued head was ${rec.head.slice(0, 12)}` : undefined));
           }
           default: return refusal('queue-unreadable', [`unexpected queue watch result ${JSON.stringify(w.state)}`], { queued: null });
         }

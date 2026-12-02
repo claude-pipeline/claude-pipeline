@@ -434,8 +434,8 @@ const LEGACY_CLOCK_SLACK_MS = 60_000;
 // A removal counts only when it comes after the LAST `added` event, by timeline order (timestamps tie). A removal with reason `merged`
 // (GitHub emits one on every successful merge) reads as merged. A `pending` attempt that GitHub shows as not queued never happened: it is
 // dropped from the count (the enqueue failed, or died before it landed). Changes the record in that one case only.
-export async function reconcile({ gh, root, pr, head, sleep = defaultSleep, pollMs = 2000, log = () => {} }) {
-  const r = reconcileNow({ gh, root, pr, head, log });
+export async function reconcile({ gh, root, pr, head, sleep = defaultSleep, pollMs = 2000, log = () => {}, keepPending = false }) {
+  const r = reconcileNow({ gh, root, pr, head, log, keepPending });
   if (r.kind !== 'merged' || r.lookup === undefined) return r;
   return { kind: 'merged', mergeSha: await readMergeSha({ gh, pr, first: r.lookup.first, sleep, pollMs }) };
 }
@@ -449,7 +449,10 @@ function attemptOwns(pending, events, lastAdded) {
 
 // reconcile's decision without any waiting, so a signal handler (which cannot await) can use it too. A merged answer whose merge commit
 // is not known yet carries `lookup` (what reconcile then reads again); all else is final.
-export function reconcileNow({ gh, root, pr, head, log = () => {} }) {
+// `keepPending`: the caller is still inside its confirm window for the pending attempt (confirm in queue-route), so a timeline that shows no new `added` event yet is a lagging read,
+// not proof the enqueue never landed: the attempt and its `addedSeen` anchor are kept, however many such reads come, and the caller drops the attempt (dropPendingAttempt) when its window
+// ends with no entry. Without it (a restarted run, the sweep) one such read drops it, as before. (#487)
+export function reconcileNow({ gh, root, pr, head, log = () => {}, keepPending = false }) {
   const state = gh.queueState(pr);
   if (state.state === 'MERGED') return { kind: 'merged', lookup: { first: state.mergeSha } };
   if (state.state === 'CLOSED') return { kind: 'closed' };
@@ -475,15 +478,19 @@ export function reconcileNow({ gh, root, pr, head, log = () => {} }) {
   if (removal && ours && !seenAlready) {
     return { kind: 'removed', removal: { entryId: rec?.entryIds[rec.entryIds.length - 1] ?? null, reason: removal.reason, beforeCommit: removal.beforeCommit, actor: removal.actor, at: removal.at } };
   }
-  if (rec?.pending) {
-    mutate(root, pr, (r) => {
-      r.attempts = Math.max(0, r.attempts - 1);
-      r.pending = null;
-      if (r.hold?.owner === 'pending') r.hold.owner = 'session'; // no enqueue is in flight any more
-    });
-    log(`PR #${pr}: the enqueue at ${head.slice(0, 8)} never reached GitHub's queue; the attempt is not counted`);
-  }
+  if (rec?.pending && !keepPending) dropPendingAttempt(root, pr, head, log);
   return { kind: 'not-queued' };
+}
+
+// The pending attempt GitHub never showed: it did not happen, so it is not counted. A no-op when nothing is pending any more.
+export function dropPendingAttempt(root, pr, head, log = () => {}) {
+  if (readQueueRecord(root, pr)?.pending == null) return;
+  mutate(root, pr, (r) => {
+    r.attempts = Math.max(0, r.attempts - 1);
+    r.pending = null;
+    if (r.hold?.owner === 'pending') r.hold.owner = 'session'; // no enqueue is in flight any more
+  });
+  log(`PR #${pr}: the enqueue at ${head.slice(0, 8)} never reached GitHub's queue; the attempt is not counted`);
 }
 
 // ---- watchQueue --------------------------------------------------------------------------------------------------------------------
