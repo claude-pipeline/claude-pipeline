@@ -20,7 +20,7 @@ export const SKILLS = ['review', 'verify', 'pipeline-setup'];
 export const RETIRED_HOOKS = Object.freeze(['session-version']);
 export const RETIRED_SKILLS = Object.freeze(['ship']);
 // Explore: a Haiku stand-in for Claude Code's built-in Explore agent (same name, so it takes the built-in's place).
-export const AGENTS = ['implementer', 'verifier', 'judge', 'arbiter', 'arbiter-fix', 'substitute-opus', 'substitute-fable', 'Explore'];
+export const AGENTS = ['implementer', 'verifier', 'judge', 'arbiter', 'arbiter-fix', 'arbiter-opus', 'arbiter-opus-fix', 'substitute-opus', 'substitute-fable', 'Explore'];
 export const EXCLUDED_NAMES = new Set(['node_modules', '.DS_Store']);
 // Skipped only directly under the walked root (pipeline/, skills/<name>/): a nested reference/test/ is content.
 export const EXCLUDED_TOP_LEVEL = new Set(['test']);
@@ -48,7 +48,7 @@ export const OWNER_GO_CLICK_MATCHER = 'AskUserQuestion';
 export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'SessionStart', 'SessionEnd', 'UserPromptSubmit'];
 export const STAGING_REL = 'backups/.staging';
 export const TILDE_ALLOW_ENTRY = 'Bash(node ~/.claude/pipeline/bin/pipeline.mjs:*)';
-export const SUBAGENT_NOTE = 'Pinned agent models (judge=sonnet, arbiter=fable, verifier=haiku, Explore=haiku) still win over this env var — verified on Claude Code 2.1.285; unpinned subagents use it.';
+export const SUBAGENT_NOTE = 'Pinned agent models (judge=sonnet, arbiter=fable, arbiter-opus=opus, verifier=haiku, Explore=haiku) still win over this env var — verified on Claude Code 2.1.285; unpinned subagents use it.';
 const MODEL_VAR = 'CLAUDE_CODE_SUBAGENT_MODEL';
 const VERSION_TIMEOUT_MS = 10000;
 const SAFE_ROOTS = new Set(['skills', 'agents', 'pipeline']);

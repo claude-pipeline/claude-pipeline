@@ -8,14 +8,18 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { createCommentsGh } from './helpers/fakegh-env.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
+import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
+import { legacyBase, prCost } from '../pipeline/lib/cost-booking.mjs';
 import {
-  PHASES, PRICE_TABLE_DATE, ROLES, addCostEntry, deductBookedTranscript, costShapeProblem, listPriceUsd, priceMessage, modelFamily, addRetries, addSessions, costLines, costReport, emptyCost, readGuardLog, setGuardBlocks, usageFromTranscript,
+  PHASES, costMoneyProblem, PRICE_TABLE_DATE, ROLES, addCostEntry, deductBookedTranscript, costShapeProblem, listPriceUsd, priceMessage, modelFamily, addRetries, addSessions, costLines, costReport, emptyCost, readGuardLog, setGuardBlocks, usageFromTranscript,
 } from '../pipeline/lib/run-cost.mjs';
 import {
   STEPS, applyCheckpoint, decodeRecord, emptyRecord, encodeRecord, recordForOutcome, renderStatusBlock,
 } from '../pipeline/lib/run-record.mjs';
-import { writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { summaryFromComments, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { transcriptUsage } from '../pipeline/commands/cost.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 
@@ -47,6 +51,12 @@ test('addCostEntry: an unknown role or phase is booked as other, and the input i
   assert.ok(c.byPhase.other && !c.byPhase.lunch);
   assert.ok(ROLES.includes('other') && ROLES.includes('controller'));
   assert.deepEqual(before, emptyCost());
+});
+
+// Failure caught: the Opus arbiter's cost books as "other" (the per-role breakdown hides what the Opus later rounds cost).
+test('addCostEntry: a booking with role arbiter-opus is kept as arbiter-opus, not other', () => {
+  const c = addCostEntry(emptyCost(), entry({ role: 'arbiter-opus', phase: 'review' }));
+  assert.ok(c.byRole['arbiter-opus'] && !c.byRole.other);
 });
 
 test('addCostEntry: a negative or non-numeric amount is refused', () => {
@@ -125,12 +135,12 @@ test('costLines: an unknown guard count shows a dash; a cost section with nothin
   assert.deepEqual(costLines(undefined), []);
 });
 
-test('recordForOutcome: sessions join the recorded ones; guardBlocks replaces the count; absent keeps both', () => {
+test('recordForOutcome: the record\'s sessions and guard count are kept as they are (new ones are cost bookings now, never written into the record)', () => {
   const start = applyCheckpoint(rec(), { cost: { sessions: ['a'], guardBlocks: 1 } }, { host: 'h', now: NOW });
   const same = recordForOutcome(start, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW });
   assert.deepEqual([same.record.cost.sessions, same.record.cost.guardBlocks], [['a'], 1]);
   const more = recordForOutcome(start, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, sessions: ['b'], guardBlocks: 5 });
-  assert.deepEqual([more.record.cost.sessions, more.record.cost.guardBlocks], [['a', 'b'], 5]);
+  assert.deepEqual([more.record.cost.sessions, more.record.cost.guardBlocks], [['a'], 1], 'sessions / guardBlocks given are not applied: P summary books them');
 });
 
 // ---- guard log + transcripts ---------------------------------------------------------------------------------------
@@ -208,18 +218,434 @@ test('list prices: each transcript message at its own model, unknown models add 
 
 // ---- the CLI -------------------------------------------------------------------------------------------------------
 
-const PATCH_77 = { match: '-X PATCH repos/acme/widgets/issues/comments/77', stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } };
+// The fake gh REMEMBERS the PR's comments (what a post or an edit wrote is what the next listing shows): `P cost` posts a comment per booking and reads the PR back, so a test runs the
+// real sequence of writers. `stateful` swaps the scenario's scripted gh for it (`comments`: what the PR already holds); `costCli` does so on first use.
+// `repos`: what GitHub answers a read of another repository's name ({ 'old/name': 'acme/widgets' }; a slug left out fails the read).
+const stateful = (s, comments = [], repos = {}) => {
+  const lookups = Object.entries(repos).map(([slug, full]) => ({ match: `^api repos/${slug} --jq`, stdout: `${full}\n` }));
+  s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, ...lookups] }), { comments });
+  return s;
+};
+const ensureStateful = (s) => (typeof s.fake.comments === 'function' ? s : stateful(s));
 function existing(record, sections = '') {
   let body = '';
   writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections });
   return { id: 77, user: { login: 'me' }, body, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' };
 }
-const withComment = (s, comment, extra = []) => s.fake.setScript(ghEntries({ prHead: s.head, comments: comment ? [comment] : [], extra: [PATCH_77, { match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, ...extra] }));
+// The PR already holds this summary comment (and nothing else): a fresh stateful gh.
+const withComment = (s, comment, repos) => stateful(s, comment ? [comment] : [], repos);
+// What the PR's comments say now: the summary read the way every reader reads it (the record's cost section plus the bookings, replayed) and the record itself.
+const summaryNow = (s) => summaryFromComments(s.fake.comments(), 'me', PR, 'PR_node_12');
 const written = (s) => {
-  const w = s.fake.calls().filter((c) => c.argv[0] === 'api' && c.argv.includes('-X') && /issues\/(?:\d+\/comments|comments\/\d+)$/.test(c.argv.at(-3)));
-  return decodeRecord(JSON.parse(w.at(-1).stdin).body).record;
+  const sum = summaryNow(s);
+  assert.equal(sum.cost.unavailable, undefined, 'the cost replays');
+  return { cost: sum.cost.mode === 'bookings' ? sum.cost.cost : sum.record?.cost, record: sum.record };
 };
-const costCli = (s, args, env = {}) => cli(['cost', '--pr', String(PR), ...args], { dir: s.repo.dir, fake: s.fake, env: { ...s.env, ...env } });
+// The posted bookings (the comments P cost wrote), oldest first.
+const bookingComments = (s) => s.fake.comments().filter((c) => c.body.startsWith('<!-- claude-pipeline:event:cost-booking:'));
+const costCli = (s, args, env = {}) => cli(['cost', '--pr', String(PR), ...args], { dir: ensureStateful(s).repo.dir, fake: s.fake, env: { ...s.env, ...env } });
+
+// Issue #958: the run record is one editable comment and GitHub has no conditional edit, so a writer that read before another one wrote put its own total back and the other booking dropped out of the PR total.
+test('P cost: a booking survives a record write that read the PR before it (interleaved writers, #958)', () => {
+  const s = scenario();
+  const book = (usd) => costCli(s, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', String(usd)]);
+  const a = book(1);
+  assertExit(a, 0);
+  const stale = s.fake.comments();
+  const b = book(2);
+  assertExit(b, 0);
+  // a checkpoint (any run-record writer) whose read predates booking B
+  s.fake.freeze(stale);
+  assertExit(cli(['checkpoint', '--pr', String(PR), '--step', 'review'], { dir: s.repo.dir, fake: s.fake, env: s.env }), 0);
+  s.fake.unfreeze();
+  const c = book(4);
+  assertExit(c, 0);
+  assert.deepEqual([a.json.call.usd, b.json.call.usd, c.json.call.usd], [1, 2, 4], 'each call reports its own figure');
+  assert.deepEqual([written(s).cost.total.usd, written(s).cost.total.calls], [7, 3], 'all three bookings are in the total');
+});
+
+const book1 = (s, extra = []) => costCli(s, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', '2', ...extra]);
+const checkpoint = (s) => cli(['checkpoint', '--pr', String(PR), '--step', 'review'], { dir: s.repo.dir, fake: s.fake, env: s.env });
+const summaryBody = (s) => s.fake.comments().filter((c) => c.body.startsWith(MARKERS.summary)).at(-1).body;
+
+// A record write that comes after a booking must show it once (the status block adds the bookings up) and must not copy it into the record it encodes (the next read would count it twice).
+test('P cost: a booking after the summary comment shows once in the block after any number of record writes, and the encoded record stays the legacy base (#958)', () => {
+  const s = scenario();
+  withComment(s, existing({ ...rec(), cost: addCostEntry(emptyCost(), entry({ usd: 1 })) }));
+  assertExit(book1(s), 0);
+  for (let i = 0; i < 2; i++) {
+    assertExit(checkpoint(s), 0);
+    assert.match(summaryBody(s), /\*\*Cost:\*\* \$3\.00 · in 110 /, 'legacy $1 plus the booking $2, once');
+    assert.equal(decodeRecord(summaryBody(s)).record.cost.total.usd, 1, 'the encoded record keeps only its own cost');
+  }
+  assert.equal(written(s).cost.total.usd, 3);
+});
+
+// merge.mjs refuses when recorder.update returns null: a booking nobody can read must show as a note, never fail the write.
+test('a record write still succeeds, and says so in the block, when a booking of ours cannot be read (#958)', () => {
+  const s = scenario();
+  assertExit(book1(s), 0);
+  s.fake.addComment({ body: '<!-- claude-pipeline:event:cost-booking:broken -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' });
+  assertExit(checkpoint(s), 0);
+  assert.match(summaryBody(s), /cost unavailable: a cost booking could not be read/);
+});
+
+// ---- the one reader (prCost) and the first booking's decision (legacyBase) -----------------------------------------------------------------
+
+const NODE = 'PR_node_12';
+const sumC = (id, record, o = {}) => ({ ...existing(record), id, ...o });
+const bk = (id, bid, data, o = {}) => ({ id, user: { login: o.login ?? 'me' }, body: renderEvent('cost-booking', bid, 'Cost booked.', { id: bid, pr: o.pr ?? PR, prNode: o.node ?? NODE, ...data }) });
+const priced = (usd) => addCostEntry(emptyCost(), entry({ usd }));
+const e2 = { entry: entry({ usd: 2 }) };
+const base40 = { baseDecision: { kind: 'base', cost: priced(40) } };
+const read = (comments, o = {}) => prCost({ comments, viewer: 'me', pr: PR, prNode: NODE, ...o });
+const usdOf = (r) => r.cost?.total.usd;
+
+// The replay keeps every transcript's ledger (evict: false): the record's 200-key window would forget transcript A and book it in full again.
+test('prCost: a transcript unchanged since its first booking books 0 even after 200 other transcripts (no eviction in a replay)', () => {
+  const usage = (n) => ({ input: n, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, byPrice: {} });
+  const one = (cid, id, key, n, extra = {}) => bk(cid, id, { entry: entry({ input: n, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0 }), transcript: { key, usage: usage(n) }, ...extra });
+  const comments = [one(1, 'b-a1', 'a.jsonl', 10, { baseDecision: { kind: 'empty' } }), ...Array.from({ length: 200 }, (_, i) => one(2 + i, `b-${i}`, `k${i}.jsonl`, 1)), one(300, 'b-a2', 'a.jsonl', 10)];
+  const r = read(comments);
+  assert.equal(r.contributions.get('b-a2').input, 0);
+  assert.equal(r.cost.total.input, 210);
+});
+
+// #1003: a booking made while the summary held the legacy $40 must keep $40 whatever copied summaries come later or earlier.
+test('prCost: the first booking freezes the legacy $40; a newer OR older copied summary of another PR changes nothing (#1003)', () => {
+  const own = sumC(1, { ...rec(), cost: priced(40) });
+  const copy = (id) => sumC(id, { ...rec(), pr: 8, cost: priced(7) });
+  const first = bk(3, 'b-1', { ...e2, ...base40 });
+  assert.equal(usdOf(read([own, first])), 42);
+  assert.equal(usdOf(read([own, first, copy(5)])), 42, 'a copy after the booking');
+  assert.equal(usdOf(read([own, copy(2), first])), 42, 'a copy before the booking');
+  assert.equal(legacyBase([own, copy(2)], 'me', PR).baseDecision.kind, 'base', 'a copy never suppresses the older own record at the first booking');
+  assert.equal(legacyBase([copy(2)], 'me', PR).baseDecision.kind, 'empty');
+});
+
+test('legacyBase: a summary that cannot be trusted at the first booking makes the base unknown, never "no legacy cost" (#1003)', () => {
+  const bodyWith = (extra) => ({ ...sumC(1, { ...rec(), cost: priced(40) }), body: `${sumC(1, { ...rec(), cost: priced(40) }).body}${extra}` });
+  const kind = (...comments) => legacyBase(comments, 'me', PR).baseDecision.kind;
+  assert.equal(kind(sumC(1, rec())), 'empty', 'a record without cost');
+  assert.equal(kind({ id: 1, user: { login: 'me' }, body: `${MARKERS.summary}\n\nold summary, no record` }), 'empty', 'a marker-free legacy summary');
+  assert.equal(kind({ id: 1, user: { login: 'me' }, body: `${MARKERS.summary}\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->` }), 'unknown', 'invalid');
+  assert.equal(kind({ id: 1, user: { login: 'me' }, body: `${MARKERS.summary}\n\n<!-- claude-pipeline:record:!!!! -->` }), 'unknown', 'text the decoder pattern does not match');
+  assert.equal(kind(bodyWith('\n<!-- claude-pipeline:record:!!!! -->')), 'unknown', 'a valid marker followed by a damaged last one');
+  assert.equal(kind(sumC(1, { ...rec(), cost: priced(40) }), sumC(2, { ...rec(), cost: priced(50) })), 'unknown', 'two own records, two costs');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: '40' } } })), 'unknown', 'a money string');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: null } } })), 'unknown', 'R1-B7: total.usd nulled while the breakdown still holds $40: frozen as $0 it would book $2 beside $42 of breakdown');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, usd: 7 } } })), 'unknown', 'R1-B7: the phases add up to $40, the total says $7');
+  const roleOnly = priced(40);
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...roleOnly, total: { ...roleOnly.total, usd: 0 }, byPhase: {} } })), 'unknown', 'R2-B4: total.usd 0, no phases, byRole still $40');
+  const roundOnly = { ...priced(40), total: { ...priced(40).total, usd: 0 }, byPhase: {}, byRole: {}, byRound: { 1: { usd: 40, calls: 1 } } };
+  assert.equal(kind(sumC(1, { ...rec(), cost: roundOnly })), 'unknown', 'R3-B3: total.usd 0, no phases or roles, round 1 alone holds $40');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 3 }, byPhase: { build: { usd: 40.005, calls: 3 } }, byRole: { implementer: { usd: 40, calls: 3 } } } })), 'unknown', 'R3-B4: a breakdown half a cent over the total is not rounding (3 calls round by a micro-dollar each)');
+  assert.equal(kind(sumC(1, { ...rec(), cost: { ...priced(40), total: { ...priced(40).total, calls: 5 }, byPhase: { build: { usd: 40.000002, calls: 5 } }, byRole: { implementer: { usd: 40, calls: 5 } } } })), 'base', 'R3-B4: the rounding of 5 booked calls (2e-6) is not damage');
+  assert.equal(kind(sumC(1, { ...rec(), cost: priced(40) }), sumC(2, rec())), 'base', 'a fresh own record without cost beside the $40 one (a copy turned into a record by a writer) is not ambiguous');
+  assert.deepEqual(legacyBase([sumC(1, { ...rec(), cost: priced(40) })], 'me', PR).baseDecision.cost, priced(40), 'frozen byte-equal');
+});
+
+test('prCost: two first bookings that raced with unequal decisions: the earliest comment decides, the base counts at most once (Review Focus 1)', () => {
+  const full = { ...e2, ...base40 };
+  const empty = { ...e2, baseDecision: { kind: 'empty' } };
+  const unknown = { ...e2, baseDecision: { kind: 'unknown', why: 'ambiguous' } };
+  assert.equal(usdOf(read([bk(3, 'a', full), bk(4, 'b', empty)])), 44, 'base first: 40 + 2 + 2');
+  assert.equal(usdOf(read([bk(3, 'b', empty), bk(4, 'a', full)])), 4, 'empty first: the later $40 snapshot is ignored');
+  assert.equal(usdOf(read([bk(3, 'a', empty), bk(4, 'b', unknown)])), 4);
+  assert.match(read([bk(3, 'b', unknown), bk(4, 'a', empty)]).unavailable, /ambiguous/, 'unknown first: unavailable, not the bookings alone');
+});
+
+test('prCost: a number that cannot be trusted is unavailable, never a smaller total (corrupt, no decision, cut list, node unreadable, copies)', () => {
+  const good = bk(3, 'a', { ...e2, baseDecision: { kind: 'empty' } });
+  const corrupt = { id: 9, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' };
+  assert.match(read([corrupt]).unavailable, /could not be read/, 'corrupt only');
+  assert.match(read([good, corrupt]).unavailable, /could not be read/, 'corrupt among valid ones');
+  assert.match(read([bk(3, 'a', e2)]).unavailable, /no base decision/);
+  assert.match(read([good], { complete: false }).unavailable, /incomplete/);
+  assert.match(read([good], { prNode: () => { throw new Error('502'); } }).unavailable, /node id/);
+  assert.match(read([good], { prNode: '' }).unavailable, /node id/, 'a missing node is unavailable, not Mode L');
+  const foreign = bk(3, 'f', { ...e2, baseDecision: { kind: 'empty' } }, { node: 'PR_other' });
+  const only = read([foreign]);
+  assert.deepEqual([only.mode, only.warnings.length], ['legacy', 1], 'foreign only: Mode L with a warning');
+  let called = 0;
+  assert.deepEqual(read([sumC(1, rec())], { prNode: () => { called += 1; return NODE; } }), { mode: 'legacy', warnings: [] });
+  assert.equal(called, 0, 'no booking comment: the node is never read');
+});
+
+test('prCost: the run record\'s cost changing after the first booking (an older CLI booked here) is a warning, not part of the number', () => {
+  const r = read([sumC(1, { ...rec(), cost: priced(40) }), bk(3, 'a', { ...e2, ...base40 }), sumC(4, { ...rec(), cost: priced(45) })]);
+  assert.equal(usdOf(r), 42);
+  assert.match(r.warnings.join('\n'), /run record's cost changed after the first booking/);
+  assert.deepEqual(read([sumC(1, { ...rec(), cost: priced(40) }), bk(3, 'a', { ...e2, ...base40 })]).warnings, []);
+});
+
+test('costMoneyProblem: a genuine priced legacy record passes; a money string, NaN or Infinity does not', () => {
+  const real = addCostEntry(emptyCost(), entry({ usd: 1.5, round: 2, byPrice: { 'claude-fable-5-2|std|std': { input: 1, output: 2, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, messages: 1 } }, priceTable: PRICE_TABLE_DATE }));
+  const withLedger = deductBookedTranscript(addSessions(real, ['s1']), entry({ usd: 0 }), { key: 'a.jsonl-abc', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, usd: 0, byPrice: {} } }).cost;
+  assert.equal(costMoneyProblem(withLedger), null);
+  assert.equal(costMoneyProblem(undefined), null);
+  for (const bad of ['40', Number.NaN, Infinity, -1]) assert.notEqual(costMoneyProblem({ ...real, total: { ...real.total, usd: bad } }), null, String(bad));
+  assert.notEqual(costMoneyProblem({ ...real, byRole: { judge: { usd: '1' } } }), null);
+  assert.notEqual(costMoneyProblem({ ...real, sessions: ['bad id'] }), null);
+});
+
+// R4-B2: total.calls only widens the rounding slack, so it must agree with the phase and role call counts (addCostEntry adds one call to all three) and the slack is capped.
+test('R4-B2 costMoneyProblem: an inflated total.calls, or a call count that widens the slack past a cent, is not a genuine cost (#1003)', () => {
+  const sized = (calls, { totalUsd, breakdownUsd }) => ({ ...priced(40), total: { ...priced(40).total, usd: totalUsd, calls }, byPhase: { build: { usd: breakdownUsd, calls } }, byRole: { implementer: { usd: breakdownUsd, calls } } });
+  assert.equal(costMoneyProblem(sized(5, { totalUsd: 40, breakdownUsd: 40.000002 })), null, 'genuine rounding of 5 calls, calls equal everywhere');
+  const inflated = { ...priced(40), total: { ...priced(40).total, usd: 39.99, calls: 1_000_000 }, byPhase: { build: { usd: 40, calls: 3 } }, byRole: { implementer: { usd: 40, calls: 3 } } };
+  assert.notEqual(costMoneyProblem(inflated), null, 'total.calls 1,000,000 against 3 phase calls');
+  const roleOff = { ...sized(3, { totalUsd: 40, breakdownUsd: 40 }), byRole: { implementer: { usd: 40, calls: 2 } } };
+  assert.notEqual(costMoneyProblem(roleOff), null, 'the role calls must add up to total.calls too');
+  assert.notEqual(costMoneyProblem(sized(2_000_000, { totalUsd: 39, breakdownUsd: 40 })), null, 'a $1 gap is not rounding whatever the call count (calls equal everywhere)');
+});
+
+test('P cost: when the answer to the booking is not confirmed, the call is not booked twice and the warning names the booking id (#958)', () => {
+  const noList = scenario();
+  stateful(noList).fake.setFail({ list: true });
+  const a = book1(noList);
+  assertExit(a, 1);
+  assert.deepEqual([a.json.recorded, a.json.call, a.json.cost, bookingComments(noList).length], [false, null, null, 0], 'a failing pre-post read: nothing is posted');
+  assert.match(a.json.warnings.join('\n'), /not booked/);
+  const lost = scenario();
+  stateful(lost).fake.setFail({ lostAnswer: true });
+  const b = book1(lost);
+  assertExit(b, 0);
+  assert.deepEqual([b.json.confirmed, b.json.cost.total.usd], [true, 2], 'the POST answer was lost but the listing finds the id: booked, not an error');
+  const notPosted = scenario();
+  stateful(notPosted).fake.setFail({ write: true });
+  const c = book1(notPosted);
+  assertExit(c, 1);
+  assert.equal(c.json.outcome, 'unknown');
+  assert.match(c.json.warnings.join('\n'), new RegExp(`look for id ${c.json.id} on the PR before booking again`));
+  const neither = scenario();
+  stateful(neither).fake.setFail({ write: true, list: true });
+  assert.equal(book1(neither).json.recorded, false);
+});
+
+// gh exits 0 with an empty answer to a POST that landed: the unusable answer is an unknown outcome (looked up by id), not "not booked" (a retry would book a hand-entered amount twice).
+test('R1-B1 P cost: a POST whose answer is empty is looked up by its id, not reported as not booked (#958)', () => {
+  const s = scenario();
+  stateful(s).fake.setFail({ emptyAnswer: true });
+  const r = book1(s);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.recorded, r.json.confirmed, r.json.cost.total.usd], [true, true, 2]);
+  assert.equal(bookingComments(s).length, 1, 'booked once');
+});
+
+// A summary the viewer wrote on another PR (copied by hand) brings no cost: a record write rejects it, so the total shown before and after must agree.
+test('R1-B2 summaryFromComments: a record bound to another PR is no cost base (#958)', () => {
+  const other = sumC(1, { ...rec(), pr: PR - 1, cost: priced(7) });
+  const own = sumC(2, { ...rec(), cost: priced(40) });
+  const booking = bk(9, 'b-1', { ...e2, ...base40 });
+  assert.equal(summaryFromComments([own, booking, other], 'me', PR, NODE).cost.cost.total.usd, 42, 'the frozen $40 + the booking; the copy\'s $7 never counts');
+  assert.equal(summaryFromComments([booking], 'me', PR, NODE).cost.cost.total.usd, 42, 'and with no summary at all: the booking carries its own base');
+});
+
+// A sections-only write keeps the copied record (as before #958) but must show the reader's total: the status block would otherwise show another PR's cost.
+test('R8-B1 writeSummaryComment: a sections-only write of a summary copied from another PR does not show its cost (#958)', () => {
+  const other = sumC(1, { ...rec(), pr: PR - 1, cost: priced(40) });
+  const booking = bk(9, 'b-1', { ...e2, baseDecision: { kind: 'empty' } });
+  let body = '';
+  const gh = { viewer: () => 'me', listComments: () => [other, booking], prView: () => ({ id: NODE }), updateComment: (id, m, b) => { body = b; return { id, url: 'u', action: 'updated' }; } };
+  const r = writeSummaryComment(gh, PR, { sections: 'notes' });
+  assert.equal(r.cost.cost.total.usd, 2, 'only this PR\'s booking');
+  assert.doesNotMatch(body, /\$4[02]/, 'the status block does not show the other PR\'s $40');
+});
+
+// The replay is never written back, so it caps no session: whichever side (frozen base or bookings) holds 20, every session stays and the guard-deny read sees them all.
+test('R1-B8 / R2-B1 prCost: 20 frozen-base sessions and 20 booked ones are all kept, in either order (#958)', () => {
+  const ids = (p) => Array.from({ length: 20 }, (_, i) => `${p}-${i}`);
+  const booked = (p, decision) => ids(p).map((id, i) => bk(i + 1, `b-${i}`, { sessions: [id], ...(i === 0 ? { baseDecision: decision } : {}) }));
+  const r = read(booked('new', { kind: 'base', cost: addSessions(emptyCost(), ids('old')) }));
+  assert.deepEqual([...r.cost.sessions].sort(), [...ids('old'), ...ids('new')].sort());
+  assert.equal(read(booked('x', { kind: 'base', cost: addSessions(emptyCost(), ['new']) })).cost.sessions.length, 21);
+});
+
+// A legacy cost section with `n` transcripts of incompressible numbers: big enough to push a frozen base over GitHub's comment limit.
+const bigLegacy = (n) => {
+  let x = 12345;
+  const rnd = () => (x = (x * 1103515245 + 12345) % 2147483648);
+  const cost = priced(40);
+  cost.transcripts = {};
+  for (let i = 0; i < n; i++) {
+    cost.transcripts[`k${i}-${rnd()}.jsonl`] = { input: rnd(), output: rnd(), cacheRead: rnd(), cacheWrite: rnd(), usd: rnd() / 1e6, byPrice: Object.fromEntries(Array.from({ length: 12 }, () => [`m${rnd()}|std|std`, { input: rnd(), output: rnd(), cacheRead: rnd(), cacheWrite5m: rnd(), cacheWrite1h: rnd(), messages: rnd() % 1000 }])) };
+  }
+  return cost;
+};
+
+// Failure: a first booking carrying a frozen base too big for one comment would be refused by GitHub, or (if cut) silently replaced by a smaller total.
+test('P cost: a first booking whose frozen base is over the comment limit posts "unknown" (cost unavailable, still bookable); one just under the limit posts the base and round-trips (#1003)', () => {
+  const over = withComment(scenario(), existing({ ...rec(), cost: bigLegacy(120) }));
+  const a = costCli(over, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', '2']);
+  assertExit(a, 0, a.stderr + a.stdout);
+  const first = bookingComments(over)[0];
+  assert.ok(renderEvent('cost-booking', 'x', 's', { id: 'x', pr: PR, prNode: NODE, baseDecision: { kind: 'base', cost: bigLegacy(120) }, ...e2 }).length > 65000, 'the fixture really crosses the limit with its base frozen');
+  assert.equal(parseEvent(first.body).data.baseDecision.kind, 'unknown');
+  assert.ok(first.body.length < 65000);
+  assert.match(JSON.stringify(summaryFromComments(over.fake.comments(), 'me', PR, 'PR_node_12').cost), /too big to freeze/);
+  assert.equal(a.json.cost, null, 'unavailable, never a smaller total');
+  const under = withComment(scenario(), existing({ ...rec(), cost: bigLegacy(60) }));
+  const b = costCli(under, ['--phase', 'build', '--role', 'implementer', '--input', '10', '--usd', '2']);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42);
+  const underBody = bookingComments(under)[0].body;
+  assert.ok(underBody.length > 20000 && underBody.length < 65000, `the base fits: ${underBody.length}`);
+  assert.equal(parseEvent(underBody).data.baseDecision.kind, 'base');
+});
+
+// Failure (Codex P1): a newer copy of another PR's summary after the first booking, then a record write, must not turn the $40 legacy base into "just the bookings".
+test('P cost: legacy $40 + booking $2, then a viewer-authored copy of PR 8\'s summary and a record write: the shown total stays $42 (#1003)', () => {
+  const s = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  assertExit(book1(s), 0);
+  s.fake.addComment({ body: existing({ ...rec(), pr: 8, cost: priced(7) }).body });
+  assertExit(checkpoint(s), 0);
+  assert.match(summaryBody(s), /\*\*Cost:\*\* \$42\.00/);
+  assert.equal(summaryNow(s).cost.cost.total.usd, 42);
+});
+
+// Failure: an own summary from a NEWER CLI is unreadable here; booking anyway would freeze a permanent "unknown" (or a wrong base).
+test('P cost: an own summary from a newer CLI means nothing is posted ("update the pipeline CLI first")', () => {
+  const newer = { id: 77, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord({ ...rec(), v: 999 })}` };
+  const s = withComment(scenario(), newer);
+  const r = book1(s);
+  assertExit(r, 1);
+  assert.match(r.json.warnings.join('\n'), /update the pipeline CLI first/);
+  assert.equal(bookingComments(s).length, 0);
+});
+
+// R1-B1: the first booking freezes the legacy cost for good, so a summary copied from ANOTHER repository's PR with the same number (other branch) must not become the base; a renamed repository (same branch) still is the PR's own.
+test('R1-B1 P cost: a $40 summary copied from another repository\'s PR of the same number is no frozen base (a $2 first booking stays $2); a renamed repository still freezes its $40 (#1003)', () => {
+  const copied = withComment(scenario(), existing({ ...rec(), repo: 'other/app', branch: 'agent/other', cost: priced(40) }));
+  const a = book1(copied);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 2, 'not $42');
+  assert.equal(parseEvent(bookingComments(copied)[0].body).data.baseDecision.kind, 'empty');
+  assert.match(a.json.warnings.join('\n'), /does not belong|another PR|copied/);
+  const renamed = withComment(scenario(), existing({ ...rec(), repo: 'old/name', cost: priced(40) }), { 'old/name': 'acme/widgets' });
+  const b = book1(renamed);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42, 'a repository rename keeps the PR\'s own record: its $40 is frozen');
+});
+
+// R2-B2: a record naming THIS repository and PR is the PR's own whatever its branch (an old record has none; a PR's branch can be renamed): the same rule as stats.
+test('R2-B2 P cost: this repository\'s own $40 record with no branch, or with another branch than the PR\'s, is still frozen; a cost section with no repository is unknown (#1003)', () => {
+  const noBranch = withComment(scenario(), existing({ ...rec(), branch: undefined, cost: priced(40) }));
+  const a = book1(noBranch);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 42, 'a record without a branch is not a copy');
+  const renamedBranch = withComment(scenario(), existing({ ...rec(), repo: 'ACME/Widgets', branch: 'agent/old-name', cost: priced(40) }));
+  const b = book1(renamedBranch);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42, 'a renamed head branch (and a slug that differs only in case) is not a copy');
+  assert.equal(parseEvent(bookingComments(renamedBranch)[0].body).data.baseDecision.kind, 'base');
+  const noRepo = legacyBase([sumC(1, { ...rec(), repo: undefined, cost: priced(40) })], 'me', PR, { repo: 'acme/widgets', branch: 'agent/feature' });
+  assert.equal(noRepo.baseDecision.kind, 'unknown', 'a cost section that cannot be placed is never read as "no legacy cost"');
+});
+
+// R3-B2: a record of another slug with NO branch (an old record) is the PR's own only when GitHub says the old slug was renamed to this repository: the same lookup, not a silent drop of its $40.
+test('R3-B2 P cost: a branch-less $40 record of another slug is frozen when GitHub says it was renamed to this repository, a copy (\$2) when it names another repository (#1003)', () => {
+  // R4-B1: emptyRecord writes `branch: ''` (not a missing branch) for a record made without one: it is the same "no branch" case
+  for (const branch of [undefined, '']) {
+    const old = () => existing({ ...rec(), repo: 'old/name', branch, cost: priced(40) });
+    const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
+    const a = book1(renamed);
+    assertExit(a, 0, a.stderr + a.stdout);
+    assert.equal(a.json.cost.total.usd, 42, `the renamed repository's record with branch ${JSON.stringify(branch)} keeps its $40`);
+    const copied = withComment(scenario(), old(), { 'old/name': 'other/app' });
+    const b = book1(copied);
+    assertExit(b, 0, b.stderr + b.stdout);
+    assert.equal(b.json.cost.total.usd, 2, 'a copy from another repository: not $42');
+    assert.match(b.json.warnings.join('\n'), /another PR|copied/);
+    const unread = withComment(scenario(), old());
+    assertExit(book1(unread), 1);
+    assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
+  }
+});
+
+// #1043 (R3-B1): an outcome-only `P summary` (no booking) used to rewrite a copied record's slug to the live one, so the first booking later saw a matching slug and froze the copied $40.
+test('#1043 P summary: a $40 summary copied from another repository (same PR number and branch), then an outcome-only summary, then a $2 booking is $2; a confirmed rename keeps its $40; a failed lookup adopts as before with a warning', () => {
+  const old = () => existing({ ...rec(), repo: 'old/name', cost: priced(40) });
+  const outcome = (s) => cli(['summary', '--pr', String(PR), '--outcome', 'merged'], { dir: s.repo.dir, fake: s.fake, env: s.env });
+  const copied = withComment(scenario(), old(), { 'old/name': 'other/app' });
+  const a = outcome(copied);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(decodeRecord(summaryBody(copied)).record.repo, 'acme/widgets');
+  assert.equal(decodeRecord(summaryBody(copied)).record.cost, undefined, 'the copied $40 is not carried into this PR\'s record');
+  const b = book1(copied);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 2, 'a copy from another repository: not $42');
+  const renamed = withComment(scenario(), old(), { 'old/name': 'acme/widgets' });
+  assertExit(outcome(renamed), 0);
+  const c = book1(renamed);
+  assertExit(c, 0, c.stderr + c.stdout);
+  assert.equal(c.json.cost.total.usd, 42, 'the renamed repository keeps its $40');
+  const unread = withComment(scenario(), old());
+  const d = outcome(unread);
+  assertExit(d, 0, d.stderr + d.stdout);
+  assert.match(d.json.warnings.join('\n'), /could not confirm/);
+  assert.equal(decodeRecord(summaryBody(unread)).record.cost.total.usd, 40, 'a failed lookup keeps today\'s behaviour: the record is adopted');
+});
+
+// R2-B1: a record of another repository with this PR's number AND branch could be a rename or a copy: only GitHub's answer for the old slug tells them apart.
+test('R2-B1 P cost: a $40 summary of another repository with the same PR number and branch is frozen only when GitHub says that repository was renamed to this one; a failed lookup books nothing (#1003)', () => {
+  const foreign = () => existing({ ...rec(), repo: 'other/app', cost: priced(40) });
+  const copied = withComment(scenario(), foreign(), { 'other/app': 'other/app' });
+  const a = book1(copied);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.equal(a.json.cost.total.usd, 2, 'a copy of other/app#12 (same branch): not $42');
+  assert.equal(parseEvent(bookingComments(copied)[0].body).data.baseDecision.kind, 'empty');
+  const renamed = withComment(scenario(), foreign(), { 'other/app': 'Acme/Widgets' });
+  const b = book1(renamed);
+  assertExit(b, 0, b.stderr + b.stdout);
+  assert.equal(b.json.cost.total.usd, 42, 'GitHub redirects the old slug to this repository: its $40 is frozen');
+  const unread = withComment(scenario(), foreign());
+  const c = book1(unread);
+  assertExit(c, 1);
+  assert.match(c.json.warnings.join('\n'), /not booked: could not confirm that other\/app is this repository renamed/);
+  assert.equal(bookingComments(unread).length, 0, 'nothing is posted on a guess');
+});
+
+// R1-B2: the POST landed, its answer was lost and the first read-back did not show the comment yet: looked again, found by id: one booking, confirmed (a retry would have booked a hand amount twice).
+test('R1-B2 P cost: a POST whose answer is lost and whose comment shows only on the second read-back is confirmed, once; one that never shows is unknown with the retry advice (#958)', () => {
+  const late = scenario();
+  stateful(late).fake.setFail({ lostAnswer: true, hideReads: 1 });
+  const a = book1(late);
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.deepEqual([a.json.confirmed, a.json.cost.total.usd, bookingComments(late).length], [true, 2, 1]);
+  const never = scenario();
+  stateful(never).fake.setFail({ lostAnswer: true, hideReads: 99 });
+  const b = book1(never);
+  assertExit(b, 1);
+  assert.equal(b.json.outcome, 'unknown');
+  assert.match(b.json.warnings.join('\n'), /only from a transcript is safe to run again/);
+  assert.match(b.json.warnings.join('\n'), /hand amounts \(--usd \/ --input … \/ --retry\)/);
+});
+
+// R1-B3: the booking's session ids and guard-count keys ride packed in the event data, which the outbound scan of the rendered body never sees: the logical payload is scanned before the POST.
+test('R1-B3 P cost: a scanner that rejects a session id in the booking payload stops the booking before anything is posted (#958)', () => {
+  const s = scenario();
+  stateful(s);
+  const scanner = makeScanner(join(tmp(), 'scan'), 'scan');
+  writeScanConfig(s.fake.scanHome, { 'acme/widgets': { command: scanner.command } });
+  const r = costCli(s, ['--phase', 'build', '--role', 'implementer', '--session', PLANTED]);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.recorded, false);
+  assert.equal(bookingComments(s).length, 0, 'nothing posted');
+  assert.match(r.json.warnings.join('\n'), /not booked: .*outbound scan/);
+  const ok = costCli(s, ['--phase', 'build', '--role', 'implementer', '--session', 'clean-session']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
+  assert.equal(bookingComments(s).length, 1, 'a clean payload still goes through the scanner');
+});
+
+test('P cost --pr <an issue, not a PR>: refused before anything is posted (#958)', () => {
+  const s = scenario();
+  const r = cli(['cost', '--pr', '99', '--phase', 'build', '--role', 'judge', '--usd', '1'], { dir: ensureStateful(s).repo.dir, fake: s.fake, env: s.env });
+  assertExit(r, 1);
+  assert.equal(r.json.recorded, false);
+  assert.equal(s.fake.comments().length, 0);
+  assert.ok(!s.fake.lines().some((l) => /-X POST/.test(l)));
+});
 
 test('P cost: books an entry into a fresh record, then adds to it', () => {
   const s = scenario();
@@ -228,8 +654,6 @@ test('P cost: books an entry into a fresh record, then adds to it', () => {
   assert.equal(r.json.recorded, true);
   assert.equal(r.json.cost.total.usd, 0.4);
   assert.deepEqual(r.json.cost.sessions, ['sess-1']);
-  const first = written(s);
-  withComment(s, existing(first));
   const r2 = costCli(s, ['--phase', 'review', '--role', 'wizard', '--input', '1', '--usd', '0.1', '--retry']);
   assertExit(r2, 0);
   assert.deepEqual([r2.json.cost.total.input, r2.json.cost.total.usd, r2.json.cost.retries], [101, 0.5, 1]);
@@ -355,7 +779,6 @@ test('P cost --from-transcript: booking a continued agent\'s transcript again bo
   s.repo.write('.review/agent-a1.jsonl', msg('m1', 10));
   const first = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/agent-a1.jsonl']);
   assertExit(first, 0);
-  withComment(s, existing(written(s)));
   s.repo.write('.review/agent-a1.jsonl', msg('m1', 10) + msg('m2', 5));
   const second = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/agent-a1.jsonl', '--output', '1']);
   assertExit(second, 0);
@@ -366,21 +789,16 @@ test('P cost --from-transcript: booking a continued agent\'s transcript again bo
   assert.deepEqual([t.input, t.output, t.cacheRead, t.cacheWrite, t.calls], [15, 31, 45, 60, 2], 'the whole transcript once, plus the hand output');
   assert.equal(t.usd, (() => { const sc = scenario(); sc.repo.write('.review/agent-a1.jsonl', msg('m1', 10) + msg('m2', 5)); return costCli(sc, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/agent-a1.jsonl']).json.cost.total.usd; })(), 'USD too');
   // a third booking with nothing new adds no tokens
-  withComment(s, existing(written(s)));
   const third = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/agent-a1.jsonl']);
   assert.deepEqual([third.json.cost.total.input, third.json.cost.total.output], [15, 31]);
 });
 
-// R1-B1 / R2-B1 (#939): a booking that lands between this call's first look at the record and its write used to be erased by the write (A $2 under B $3 left $2) while the report said the total was right.
-// The record is now built on the writer's fresh read, so the total keeps both and `call` is this call's own amount. Two DIFFERENT amounts: identical ones hide an overwrite.
+// R1-B1 / R2-B1 (#939, #958): a booking next to another one used to be erased by the other's write (A $2 under B $3 left $2) while the report said the total was right.
+// Each booking is its own comment now, so the total keeps both and `call` is this call's own amount. Two DIFFERENT amounts: identical ones hide an overwrite.
 test('P cost: a booking that landed before this call\'s write stays in the total, and call is this call\'s own amount', () => {
   const s = scenario();
   const other = costCli(s, ['--phase', 'build', '--role', 'implementer', '--input', '20', '--usd', '2']); // the booking the other run made
   assertExit(other, 0);
-  const booked = existing(written(s));
-  // The fake counts matching calls over the whole log (the run above included), so the listing sequence is padded past them.
-  const earlier = s.fake.calls().filter((c) => /issues\/12\/comments --paginate/.test(c.argv.join(' '))).length;
-  s.fake.setScript(ghEntries({ prHead: s.head, extra: [PATCH_77, { match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [...Array(earlier).fill([]), [booked]] }] }));
   const mine = costCli(s, ['--phase', 'review', '--role', 'judge', '--input', '30', '--usd', '3']);
   assertExit(mine, 0);
   assert.equal(mine.json.recorded, true);
@@ -407,7 +825,7 @@ test('P cost: a round\'s cost is added to, not replaced, by bookings made under 
   })();
   assert.equal(old.repo, 'ianjamila/claude-pipeline');
   assert.deepEqual([old.cost.total.usd, old.cost.byRound['11'].usd, old.cost.byRound['11'].calls], [31.1, 2.14, 2]);
-  withComment(s, existing(old));
+  withComment(s, existing(old), { 'ianjamila/claude-pipeline': 'acme/widgets' }); // GitHub answers the old slug with the renamed repository
   s.repo.write('.review/agent-old.jsonl', `${JSON.stringify({ message: { id: 'm1', usage: { input_tokens: 10, output_tokens: 20 } } })}\n`);
   s.repo.write('.review/agent-new.jsonl', `${JSON.stringify({ message: { id: 'n1', usage: { input_tokens: 7, output_tokens: 9 } } })}\n`);
   // [args, usd the call adds]: the new transcript has no price (no model), the pre-move one is already in the ledger, so both add 0 USD but each is still a call
@@ -429,11 +847,10 @@ test('P cost: a round\'s cost is added to, not replaced, by bookings made under 
     total = Math.round((total + add) * 100) / 100;
     assert.deepEqual([r.json.cost.byRound['11'].calls, r.json.cost.byRound['11'].usd, r.json.cost.total.usd], [calls, usd, total], `booking ${i + 1}: round and PR total grew by this call`);
     if (i === 3) assert.deepEqual([r.json.call.input, r.json.call.output], [0, 0], 'the pre-move transcript ledger survived the move: its 10 / 20 tokens are not booked again');
-    assert.equal(r.json.warnings.some((w) => /the repo moved/.test(w)), i === 0, i === 0 ? 'the move is reported once' : 'the record is already on the live slug');
-    withComment(s, existing(written(s)));
   }
+  // A booking is its own comment and never rewrites the run record (#958): the record keeps the pre-move slug until the next record write moves it (adoptRecord), and its cost still counts as the base.
   const final = written(s);
-  assert.equal(final.repo, 'acme/widgets');
+  assert.equal(final.record.repo, 'ianjamila/claude-pipeline');
   assert.deepEqual([final.cost.byRound['11'].calls, final.cost.byRound['11'].usd, final.cost.total.usd, final.cost.total.calls], [6, 5.64, 34.6, 7]);
   assert.deepEqual(Object.keys(final.cost.transcripts).sort().map((k) => k.slice(0, 9)), ['agent-new', 'agent-old'], 'the pre-move transcript key still matches under the new slug');
 });
@@ -445,9 +862,6 @@ test('P cost: a transcript another booking took in the meantime books nothing ag
   const args = ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/agent-r1.jsonl'];
   const first = costCli(s, args);
   assertExit(first, 0);
-  const booked = existing(written(s));
-  const earlier = s.fake.calls().filter((c) => /issues\/12\/comments --paginate/.test(c.argv.join(' '))).length;
-  s.fake.setScript(ghEntries({ prHead: s.head, extra: [PATCH_77, { match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }, { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [...Array(earlier).fill([]), [booked]] }] }));
   const again = costCli(s, args);
   assertExit(again, 0);
   assert.equal(first.json.call.input, 10);
@@ -488,7 +902,6 @@ test('P cost --role plan-codex --from-transcript: re-booking a grown transcript 
   const args = ['--phase', 'plan', '--role', 'plan-codex', '--from-transcript', '.review/pc.jsonl'];
   s.repo.write('.review/pc.jsonl', `${line('m1')}\n`);
   assertExit(costCli(s, args), 0);
-  withComment(s, existing(written(s)));
   s.repo.write('.review/pc.jsonl', `${line('m1')}\n${line('m2')}\n`);
   const r = costCli(s, args);
   assertExit(r, 0);
@@ -503,11 +916,9 @@ test('P cost --from-transcript: same-named transcripts from different folders bo
   s.repo.write('.review/b/transcript.jsonl', one(50));
   const first = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/a/transcript.jsonl']);
   assertExit(first, 0);
-  withComment(s, existing(written(s)));
   const second = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/b/transcript.jsonl']);
   assertExit(second, 0);
   assert.equal(second.json.cost.total.input, 150, 'both transcripts booked in full');
-  withComment(s, existing(written(s)));
   const again = costCli(s, ['--phase', 'build', '--role', 'implementer', '--from-transcript', '.review/b/transcript.jsonl']);
   assert.equal(again.json.cost.total.input, 150, 'the same file again books nothing new');
   assert.doesNotMatch(JSON.stringify(written(s).cost.transcripts), /\.review|\/Users|\/tmp/, 'no folder path in the ledger');
@@ -643,8 +1054,9 @@ test('guard blocks by session: stored with the total, replaced on the next count
   assert.deepEqual(r.cost.guardBySession, { s1: 2, s2: 1 });
   const kept = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW });
   assert.deepEqual(kept.record.cost.guardBySession, { s1: 2, s2: 1 });
-  const next = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, guardBlocks: 1, guardBySession: { s1: 1, s2: 0 } });
-  assert.deepEqual(next.record.cost.guardBySession, { s1: 1, s2: 0 });
+  // the run's sessions and guard counts are cost bookings now: recordForOutcome leaves the record's cost section alone, whatever it is given
+  const next = recordForOutcome(r, { repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', outcome: 'merged', host: 'h', now: NOW, guardBlocks: 1, guardBySession: { s1: 1, s2: 0 }, sessions: ['s9'] });
+  assert.deepEqual(next.record.cost, r.cost);
 });
 
 test('P summary: the per-session guard denies are recorded and reported', () => {
@@ -660,6 +1072,132 @@ test('P summary: the per-session guard denies are recorded and reported', () => 
   const absent = scenario();
   withComment(absent, existing(withCost({ entry: entry(), sessions: ['s1'] })));
   assert.equal(summary(absent, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') }).json.cost.guardBySession, null);
+});
+
+// Review Focus 5: the guard counts of a Mode B PR show through a booking; the record's own cost section is never written; an outcome-only summary posts nothing.
+test('P summary --session with a guard log on a PR with legacy $40 + one booking: the shown cost holds the guard counts and $42, the record\'s cost section is byte-equal, an outcome-only summary posts no booking (Review Focus 5)', () => {
+  const s = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  assertExit(book1(s), 0);
+  const before = JSON.stringify(decodeRecord(summaryBody(s)).record.cost);
+  const file = join(tmp(), 'guard-log.jsonl');
+  writeFileSync(file, [logLine('s2'), logLine('s2')].join('\n') + '\n');
+  const n = bookingComments(s).length;
+  const r = summary(s, ['--session', 's2'], { PIPELINE_GUARD_LOG_FILE: file });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.cost.guardBlocks, r.json.cost.guardBySession, r.json.cost.total.usd], [2, { s2: 2 }, 42]);
+  assert.equal(bookingComments(s).length, n + 1);
+  assert.equal(JSON.stringify(decodeRecord(summaryBody(s)).record.cost), before, 'the record\'s cost section is untouched');
+  const none = summary(s, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(none, 0, none.stderr + none.stdout);
+  assert.equal(bookingComments(s).length, n + 1, 'no session and no log: nothing booked');
+  assert.equal(none.json.cost.total.usd, 42);
+});
+
+// A booking that cannot be made must not fail the summary; and a PR whose cost is unavailable books the sessions only (a guard count from a partial list would win over a fuller one).
+test('P summary: a refused booking is a warning (exit 0, summary written); with the cost unavailable only the sessions are booked, no guard count', () => {
+  const refused = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  const a = summary(refused, ['--session', 'bad id'], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(a, 0, a.stderr + a.stdout);
+  assert.match(a.json.warnings.join('\n'), /sessions \/ guard counts were not booked/);
+  assert.equal(bookingComments(refused).length, 0);
+  assert.ok(summaryBody(refused).includes('record:'), 'the summary was still written');
+  const file = join(tmp(), 'guard-log.jsonl');
+  writeFileSync(file, [logLine('s2')].join('\n') + '\n');
+  const un = withComment(scenario(), existing(withCost({ entry: entry(), sessions: ['s1'] })));
+  un.fake.addComment({ body: '<!-- claude-pipeline:event:cost-booking:broken -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' });
+  const b = summary(un, ['--session', 's2'], { PIPELINE_GUARD_LOG_FILE: file });
+  assertExit(b, 0, b.stderr + b.stdout);
+  const posted = parseEvent(bookingComments(un).at(-1).body).data;
+  assert.deepEqual([posted.sessions, 'guardBlocks' in posted], [['s2'], false]);
+});
+
+// R1-B4: two summaries that read the same session list each book an absolute count for their own session; the replay must keep both.
+test('R1-B4 prCost: two summaries that raced with different sessions keep both sessions\' guard counts (2 + 3 = 5), in either posting order; a later count of the same session wins (#958)', () => {
+  const first = bk(1, 'f', { ...e2, baseDecision: { kind: 'empty' } });
+  const a = (cid) => bk(cid, 'ga', { sessions: ['sA'], guardBlocks: 2, guardBySession: { sA: 2 } });
+  const b = (cid) => bk(cid, 'gb', { sessions: ['sB'], guardBlocks: 3, guardBySession: { sB: 3 } });
+  for (const order of [[a(2), b(3)], [b(2), a(3)]]) {
+    const r = read([first, ...order]);
+    assert.deepEqual([r.cost.guardBlocks, r.cost.guardBySession], [5, { sA: 2, sB: 3 }]);
+  }
+  const again = read([first, a(2), b(3), bk(4, 'gc', { guardBlocks: 4, guardBySession: { sA: 4 } })]);
+  assert.deepEqual([again.cost.guardBlocks, again.cost.guardBySession], [7, { sA: 4, sB: 3 }]);
+  const totalOnly = read([first, a(2), bk(3, 'gd', { guardBlocks: 9 })]);
+  assert.equal(totalOnly.cost.guardBlocks, 9, 'a count with no per-session map still replaces the total');
+});
+
+// R2-B5: a summary of a workspace whose guard log lacks a session reports that session as 0; that must not take back a count another workspace booked.
+test('R2-B5 prCost: a later booking that reports a known session as 0 does not erase its earlier count (2 + 3 = 5), in either order (#958)', () => {
+  const first = bk(1, 'f', { ...e2, baseDecision: { kind: 'empty' } });
+  const a = bk(2, 'ga', { sessions: ['sA'], guardBlocks: 2, guardBySession: { sA: 2 } });
+  const bWithoutA = bk(3, 'gb', { sessions: ['sA', 'sB'], guardBlocks: 3, guardBySession: { sA: 0, sB: 3 } });
+  const swap = (x, id) => ({ ...x, id });
+  for (const order of [[a, bWithoutA], [swap(bWithoutA, 2), swap(a, 3)]]) {
+    const r = read([first, ...order]);
+    assert.deepEqual([r.cost.guardBlocks, r.cost.guardBySession], [5, { sA: 2, sB: 3 }]);
+  }
+});
+
+// R5-1036: main's costShapeProblem refuses a guardBySession of more than MAX_SESSIONS ids, and setGuardBlocks keeps the full count in guardBlocks with only the last MAX_SESSIONS in the map: the replay stores the same shape, while an evicted session still merges.
+test('R5 prCost: bookings of 25 sessions replay to the full guardBlocks sum with only the last 20 sessions in the map, and a later count of an evicted session still counts', () => {
+  const sess = (from, to, v = 1) => Object.fromEntries(Array.from({ length: to - from }, (_, i) => [`s${from + i}`, v]));
+  const first = bk(1, 'f', { ...e2, baseDecision: { kind: 'empty' } });
+  const a = bk(2, 'ga', { sessions: Object.keys(sess(0, 15)), guardBlocks: 15, guardBySession: sess(0, 15) });
+  const b = bk(3, 'gb', { sessions: Object.keys(sess(15, 25)), guardBlocks: 10, guardBySession: sess(15, 25) });
+  const r = read([first, a, b]);
+  assert.equal(r.cost.guardBlocks, 25, 'the total is the sum of all 25 sessions');
+  assert.deepEqual(Object.keys(r.cost.guardBySession), Object.keys(sess(5, 25)), 'only the last 20 sessions are stored');
+  assert.equal(costShapeProblem(r.cost), null);
+  const later = read([first, a, b, bk(4, 'gc', { guardBlocks: 5, guardBySession: { s0: 5 } })]);
+  assert.equal(later.cost.guardBlocks, 29, 'the evicted session s0 went from 1 to 5: the replay still holds its count');
+  assert.equal(Object.keys(later.cost.guardBySession).length, 20);
+  assert.equal(costShapeProblem(later.cost), null);
+});
+
+// R1-B6: a booking that does nothing (identity only, or a transcript with no entry) replays as zero: it must read corrupt, never as a confirmed total.
+test('R1-B6 prCost: an identity-only booking and a transcript without an entry are corrupt, so the cost is unavailable (#958)', () => {
+  const good = bk(3, 'a', { ...e2, baseDecision: { kind: 'empty' } });
+  assert.equal(usdOf(read([good])), 2);
+  assert.match(read([good, bk(4, 'b', {})]).unavailable, /could not be read/, 'identity only');
+  const transcript = { key: 'a.jsonl', usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, byPrice: {} } };
+  assert.match(read([good, bk(4, 'c', { transcript })]).unavailable, /could not be read/, 'a transcript without its entry');
+  assert.equal(usdOf(read([good, bk(4, 'd', { retries: 1 })])), 2, 'a retry alone is a booking');
+  // R2-B3: every first booking carries a base decision, so it cannot be what proves the booking did something
+  assert.match(read([bk(3, 'e', { baseDecision: { kind: 'empty' } })]).unavailable, /could not be read/, 'a first booking whose entry was lost');
+  assert.match(read([bk(3, 'f', { baseDecision: { kind: 'empty' }, guardBySession: { sA: 1 } })]).unavailable, /could not be read/, 'per-session counts without the guard total');
+});
+
+// R1-B5: an outcome-only summary posts no booking, so the drift warning of the replay must come from the summary's own read.
+test('R1-B5 P summary: an outcome-only summary still warns that spend an older CLI added after the first booking is not in the total (#1003)', () => {
+  const s = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  assertExit(book1(s), 0);
+  s.fake.addComment({ body: existing({ ...rec(), cost: priced(45) }).body });
+  const r = summary(s, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.cost.total.usd, 42);
+  assert.match(r.json.warnings.join('\n'), /run record's cost changed after the first booking/);
+});
+
+// R1-B9: the booking is on the PR when only its read-back is missing: the summary must not say it was not booked.
+test('R1-B9 P summary: a booking whose read-back does not show it yet is reported as booked but not confirmed, not as not booked (#958)', () => {
+  const s = withComment(scenario(), existing({ ...rec(), cost: priced(40) }));
+  s.fake.setFail({ hideReads: 1 });
+  const r = summary(s, ['--session', 's2'], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(bookingComments(s).length, 1);
+  const w = r.json.warnings.join('\n');
+  assert.match(w, /booked, but not confirmed/);
+  assert.doesNotMatch(w, /were not booked/);
+});
+
+test('R1-F2 P summary: an unreadable cost booking is a warning, not a silent cost: null (#958)', () => {
+  const s = scenario();
+  withComment(s, existing(withCost({ entry: entry(), sessions: ['s1'] })));
+  s.fake.addComment({ body: '<!-- claude-pipeline:event:cost-booking:broken -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' });
+  const r = summary(s, [], { PIPELINE_GUARD_LOG_FILE: join(tmp(), 'nope.jsonl') });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.cost, null);
+  assert.match(r.json.warnings.join('\n'), /the booked cost is unavailable: a cost booking could not be read/);
 });
 
 // ---- per-version prices (fable floor + prices, A5) -----------------------------------------------------------------
@@ -801,7 +1339,6 @@ test('byPrice round trip: P cost --from-transcript -> run record comment -> P su
   const stored = written(s).cost;
   assert.deepEqual(stored.byPrice['claude-fable-5-2|std|std'], { input: 1000, output: 200, cacheRead: 0, cacheWrite5m: 100, cacheWrite1h: 200, messages: 1 });
   assert.equal(stored.byPrice['claude-haiku-5-5|>100k|std'].input, 200000);
-  withComment(s, existing(written(s)));
   const sum = summary(s, []);
   assertExit(sum, 0);
   assert.deepEqual(sum.json.cost.byPrice, stored.byPrice);
@@ -823,7 +1360,6 @@ test('byPrice: a hand entry is not bucketed; --model hand tokens are; --usd over
   const m = costCli(s, ['--phase', 'build', '--role', 'judge', '--input', '1000000', '--cache-write', '10', '--model', 'sonnet']);
   assert.equal(m.json.bucketed, true);
   assert.deepEqual(m.json.cost.byPrice['sonnet|std|std'], { input: 1e6, output: 0, cacheRead: 0, cacheWrite5m: 10, cacheWrite1h: 0, messages: 1 });
-  withComment(s, existing(written(s)));
   const m2 = costCli(s, ['--phase', 'review', '--role', 'judge', '--input', '5', '--model', 'sonnet']);
   assert.equal(m2.json.cost.byPrice['sonnet|std|std'].input, 1e6 + 5);
   assert.deepEqual(m2.json.cost.priceTables, { '2026-11-03': 2 });

@@ -119,7 +119,8 @@ export function ghEntries(o) {
     ...(typeof o.extra === 'function' ? o.extra(o) : (o.extra ?? [])),
     { match: '^pr view 12 --json state,headRefOid', stdoutJson: pr },
     // The run record merge / update-branch keep in the summary comment: no comment yet, and writing one succeeds.
-    { match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: { headRefOid: o.prHead, headRefName: 'agent/feature', baseRefName: o.base ?? 'main' } },
+    { match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: { headRefOid: o.prHead, headRefName: 'agent/feature', baseRefName: o.base ?? 'main', id: 'PR_node_12' } },
+    { match: '^pr view 12 --json id$', stdoutJson: { id: 'PR_node_12' } },
     { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJson: o.comments ?? [] },
     { match: '-X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },
     { match: '-X PATCH repos/acme/widgets/issues/comments/', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },

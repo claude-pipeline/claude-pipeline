@@ -21,6 +21,7 @@ import {
   STATE_VERSION_CAP_LOW,
   STATE_VERSION_CONFLICT,
   STATE_VERSION_CAP_LOWERED,
+  STATE_VERSION_OPUS_REVIEWER,
   STATE_VERSION_CATCH_UP,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
@@ -528,7 +529,7 @@ test('state version 4 is what is SAVED and PUBLISHED: saveState and encodeForCom
     assert.equal(loadState(dir).version, 4);
     assert.equal(decodeFromComment(encodeForComment(stale)).version, 4);
     saveState(dir, { ...s, version: SUPPORTED_STATE_VERSION + 1 });
-    assert.throws(() => loadState(dir), /version 14.*supports.*13/);
+    assert.throws(() => loadState(dir), new RegExp(`version ${SUPPORTED_STATE_VERSION + 1}.*supports.*${SUPPORTED_STATE_VERSION}`));
     assert.equal(decodeFromComment(encodeForComment({ ...s, version: SUPPORTED_STATE_VERSION + 1 })), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -743,17 +744,24 @@ test('cap lowered (#923): version 12 ONLY when lowerCapTo recorded capLoweredFro
 });
 
 // Failure caught (#716): an installation that reads conflict rounds but not catchUp counts a catch-up round, so its ordinal k is one higher: a grant it consumes is stored with that k and fails verification on the new reading, and a normal round at the cap reads there as an unadmitted past-cap round.
-test('catch-up round (#716): version 13 ONLY when a round carries catchUp (it wins over 12 and 11); a CLI supporting 12 refuses it', () => {
+test('catch-up round (#716): version 14 ONLY when a round carries catchUp (it wins over 13, 12 and 11); a CLI supporting 13 refuses it', () => {
   const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
   const round = (extra) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict', ...extra });
   const caught = round({ catchUp: true });
   assert.equal(requiredStateVersion(caught), STATE_VERSION_CATCH_UP);
-  assert.equal(STATE_VERSION_CATCH_UP, 13);
+  assert.equal(STATE_VERSION_CATCH_UP, 14);
+  assert.equal(STATE_VERSION_OPUS_REVIEWER, 13);
+  const opus = addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict' });
+  opus.rounds[0].arbiter = { reviewer: 'opus' };
+  assert.equal(requiredStateVersion(opus), STATE_VERSION_OPUS_REVIEWER, 'an Opus-reviewer state without a catch-up round keeps 13');
+  opus.rounds[0].catchUp = true;
+  assert.equal(requiredStateVersion(opus), STATE_VERSION_CATCH_UP, '14 wins over 13');
   assert.equal(requiredStateVersion(round({})), STATE_VERSION_CONFLICT, 'a counted conflict round keeps 11');
-  assert.equal(requiredStateVersion(lowerCapTo({ ...caught, maxRounds: 4 }, 3)), STATE_VERSION_CATCH_UP, '13 wins over 12');
+  assert.equal(requiredStateVersion(lowerCapTo({ ...caught, maxRounds: 4 }, 3)), STATE_VERSION_CATCH_UP, '14 wins over 12');
   assert.equal(decodeFromComment(encodeForComment({ ...caught, version: 1 })).version, STATE_VERSION_CATCH_UP, 'a writer that rebuilt the state from an old copy is lifted');
   assert.equal(caught.version, STATE_VERSION_CATCH_UP, 'addRound lifts the state');
-  assert.ok(STATE_VERSION_CATCH_UP > STATE_VERSION_CAP_LOWERED);
+  assert.ok(STATE_VERSION_CATCH_UP > STATE_VERSION_OPUS_REVIEWER);
+  assert.ok(STATE_VERSION_OPUS_REVIEWER > STATE_VERSION_CAP_LOWERED);
 });
 
 test('A2 (regression-only): version 9 ONLY when a final carries sameOnBase (also on a cached copy); version 9 wins over 7; a plain or owner-deferral-only state keeps its version; a CLI supporting 8 refuses 9', () => {

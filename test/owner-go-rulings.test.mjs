@@ -227,6 +227,14 @@ const refusal = (r, pattern) => {
   return r;
 };
 
+// Failure caught: the owner-go path (which re-runs the review-complete check) accepts an Opus round no Fable whole-PR round precedes.
+test('review-complete (owner-go site): a proven Opus round with no earlier Fable whole-PR round is refused', async () => {
+  const w = await checkWorld();
+  Object.assign(w.st.rounds[0], { fableRequired: true, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { 'claude-opus-5-5': 1 } } });
+  saveState(w.repo.dir, w.st);
+  refusal(await w.check(), /Opus review before any Fable whole-PR review/);
+});
+
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });
   const r = await none.check(gh([]));

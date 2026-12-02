@@ -1,6 +1,7 @@
 // A stand-in for `gh` that remembers the PR's comments, for the publication tests (test/review-publish.test.mjs, test/cli-triage-claude.test.mjs).
 // Same script format and call log as fake-gh.mjs (PIPELINE_FAKE_GH_SCRIPT, PIPELINE_FAKE_GH_LOG) plus a state file (PIPELINE_FAKE_GH_STATE):
-//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed> } }
+//   { me: "<login>", comments: [{id, body, user:{login}, created_at, updated_at}], seq, fail: { write?: true, list?: true, writeAfter?: <n comment writes allowed>, lostAnswer?: true, emptyAnswer?: true, hideReads?: <n> }, frozen?: [comments] }
+// `frozen`: the listing answers THIS list (a stale read) while writes still land on the live comments: a writer that read before another one wrote.
 // Routes: `api user` (the viewer), GET .../issues/N/comments --paginate, POST .../issues/N/comments, PATCH .../issues/comments/ID. Anything else is
 // answered by the script. A state file shared by two checkouts is how two worktrees of one PR see each other's publications.
 // The state is written atomically (temp file + rename, retried on Windows' transient EPERM/EACCES/EBUSY) and read with a bounded retry, so a process that
@@ -80,7 +81,13 @@ if (/^api user/.test(joined)) {
   out(`${state.me ?? 'me'}\n`);
 } else if (/^api repos\/[^/]+\/[^/]+\/issues\/\d+\/comments --paginate/.test(joined)) {
   if (state.fail?.list) out(undefined, 1, 'gh: Server Error (HTTP 502)');
-  else out(state.comments);
+  else if (state.hidden?.reads > 0) {
+    // fail.hideReads: the comment just posted is missing from the next n listings (a read-back that does not show it yet)
+    const hide = state.hidden;
+    hide.reads -= 1;
+    writeState(JSON.stringify(state));
+    out((state.frozen ?? state.comments).filter((c) => c.id !== hide.id));
+  } else out(state.frozen ?? state.comments);
 } else if (/^api -X POST repos\/[^/]+\/[^/]+\/issues\/\d+\/comments/.test(joined)) {
   if (!writable()) {
     outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
@@ -88,7 +95,12 @@ if (/^api user/.test(joined)) {
     const t = stamp();
     const id = 1000 + (state.comments.length + 1);
     state.comments.push({ id, body: JSON.parse(stdin).body, user: { login: state.me ?? 'me' }, created_at: t, updated_at: t, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
-    outSaved({ id, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
+    if (state.fail?.hideReads) state.hidden = { id, reads: state.fail.hideReads };
+    // fail.lostAnswer: the comment IS written but the caller gets an error (a response lost on the way back)
+    if (state.fail?.lostAnswer) outSaved(undefined, 1, 'gh: Server Error (HTTP 502)');
+    // fail.emptyAnswer: the comment IS written and gh exits 0, but the answer is empty (the caller reads null)
+    else if (state.fail?.emptyAnswer) outSaved('');
+    else outSaved({ id, html_url: `https://github.com/x/y/pull/1#issuecomment-${id}` });
   }
 } else if (/^api -X PATCH repos\/[^/]+\/[^/]+\/issues\/comments\/\d+/.test(joined)) {
   const c = state.comments.find((x) => String(x.id) === /comments\/(\d+)/.exec(joined)[1]);

@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, UNDECIDABLE_HEREDOC, plainExit, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1614,7 +1614,7 @@ function pathRunRefusal(rec, dir, ctx) {
   const abs = path.resolve(dir ?? ctx.cwd, home);
   checkDeadline(ctx.budget);
   if (isNodeModulesOrPipelineHome(abs)) return null;
-  const refuse = () => deny(`the program \`${word0}\` is run by its path but named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${word0}\` so the guard can read it.`);
+  const refuse = () => deny(rec.lookup ? `the command \`${rec.lookup}\` finds the file \`${word0}\` on a PATH this line sets, but that file is named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${word0}\` so the guard can read it.` : `the program \`${word0}\` is run by its path but named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${word0}\` so the guard can read it.`);
   if (writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: true }) !== null) return refuse(); // (a modelled write of this file earlier on the line, as `cp x.sh ./tool && ./tool`)
   if (!ctx.pathExists(abs)) return null; // missing: nothing runs
   if (ctx.readDir(abs)) return null; // a directory cannot be run
@@ -1626,6 +1626,50 @@ function pathRunRefusal(rec, dir, ctx) {
   if (typeof head !== 'string') return null; // exists but cannot be read: as a program run by path today
   if (!head.startsWith('#!') && head.includes('\u0000')) return null; // a binary
   return refuse();
+}
+// (#942) A bare command name on a line that sets PATH runs the first file of that name in the directories the line sets (see lineSetDirs; the hook's own PATH is not looked in). A file found there is judged like the same program run by its path: a text file
+// under a name the guard reads by name is refused (#904, pathRunRefusal); any other program is read as a script (a system bin, as for a path, is not). A directory only known at run time on the typed line (not a script's) that mentions a guarded operation is refused, as for `source`.
+// Not found in the line's directories: the command is judged as before. `dirOf(entry)`: the directory the entry is looked up from (null: unknown).
+function barePathLookup(c, cmds, dirOf, dir, ctx, level) {
+  const entries = c.bareRuns ?? [];
+  if (!entries.length || !lineBindsPath(cmds)) return null;
+  const values = pathValuesOf(c, cmds, { keepEmpty: true });
+  let unknown = false;
+  const seen = new Set();
+  for (const e of entries) {
+    const d = dirOf(e);
+    const lines = lineSetDirs(values, (w) => { // ($PWD is the directory the program is looked up from)
+      let x = expandVars(w, ctx).replace(/^\$\{?HOME\}?(?=\/|$)/, ctx.home);
+      if (d !== null) x = x.replace(/^\$\{?PWD\}?(?=\/|$)/, d);
+      return x === '~' || x.startsWith('~/') ? ctx.home + x.slice(1) : x;
+    });
+    if (lines.dynamic) unknown = true;
+    for (const comps of lines.values) {
+      for (const comp of comps) {
+        if (d === null && !path.isAbsolute(comp)) { unknown = true; continue; }
+        const file = path.join(path.resolve(d ?? ctx.cwd, comp), e.name);
+        checkDeadline(ctx.budget);
+        if (writtenTo(ctx.writeFrames, file, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: true }) === null && (!ctx.pathExists(file) || ctx.readDir(file))) continue; // (a file an earlier command on the line writes is found too)
+        if (!seen.has(file) && pathRunRecord([file])) {
+          seen.add(file);
+          if (e.byName || PATH_RUN_SWITCH.has(e.name)) {
+            const v = pathRunRefusal({ file, lookup: e.name }, d, ctx);
+            if (v) return v;
+          } else if (e.final) {
+            const outer = ctx.execCmd;
+            ctx.execCmd = { c, cmds };
+            let v;
+            try { v = withPrefixEnv(c, ctx, () => checkScriptFile({ kind: 'exec', file, candidate: true }, dir, ctx, level)); } finally { ctx.execCmd = outer; }
+            if (v) return v;
+          }
+        }
+        break; // (the first file of that name runs)
+      }
+    }
+  }
+  // (R1-F1: only the line the agent typed (level 0); a project script or sourced file that sets PATH from a run-time value ($ROOT, $VIRTUAL_ENV, ${PATH:+:$PATH}) is everyday and is judged by what it runs)
+  if (level === 0 && unknown && judgedTexts(ctx).some((x) => GUARDED_WORDS.test(x))) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line mentions a guarded operation, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
+  return null;
 }
 function checkScriptFile(sf, dir, ctx, level) {
   if (sf.kind === 'sqllines') return judgeSqlEscapes(sf.lines, sf, dir, ctx, level);
@@ -2208,7 +2252,10 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     if (!DIR_CHANGERS.includes(nm) || elsewhere(c)) continue;
     const next = cmds[j + 1];
     // (#427: the same rule as the files guard's cd narrowing: only a plain `exit` leaves, and no redirection on the closer of its group, `{ exit 1; } < f`)
-    const orExits = next?.sep === '||' && plainExit(next) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
+    // (#694: the one "leaves the body" rule, plainLeave: a plain `continue` / `break` of this loop leaves it too, for a cd directly in the body: `cd d || continue` ends the iteration in the places the body was in before the cd (the cd failed),
+    // a `break` / `exit` starts no iteration. The failure-group form `|| { …; continue; }` stays refused in loop texts, see #699)
+    // (R5-F1: a plain exit keeps main's rule, at any level (`cd d || { exit 1; }`); the same-level test is for the jumps only)
+    const orExits = next?.sep === '||' && (plainExit(next) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
       && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0);
     const sure = surelyHere(c, j) && !(next?.sep === '||' && !orExits);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)
@@ -2225,6 +2272,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     }
     // (#352 R35-F1: a cd in a loop inside the body may run any number of times: one that moves again from where it took the shell (`cd ..`) leads to places that cannot be listed)
     if ((c.loops?.length ?? 0) > ownLoops && moved.some((d) => d === null || nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}) !== d)) moved.push(null);
+    if (sure && orExits) { if (next.argv[0] === 'continue') ends.push(...dirs); j++; } // (the leaving command is skipped: it ran only when the cd failed)
     dirs = [...new Set(sure ? moved : [...dirs, ...moved])];
     if (dirs.length > 8) return [null];
   }
@@ -3475,7 +3523,8 @@ function evalString(str, startDir, ctx, level, child = false) {
       const op = own.sep === '|' ? ((deeper ? own.lead : own.pipeLead) ?? ';') : own.sep; // (a level's entry holds it as `lead`, a command as `pipeLead`: see emit)
       if (op === '&&') return true;
       // (#427: only a plain `exit` leaves (not `return`, not one with a redirection or extra words), and no redirection on the closer of its group right after it)
-      if (op === '||' && plainExit(c) && !c.pipe && !c.bg && !c.maybeBg && !(cmds[i + 1] !== undefined && cmds[i + 1].argv.length === 0 && (cmds[i + 1].redirects ?? []).length > 0)) {
+      // (#694: the one rule, plainLeave: in a loop body a plain `continue` / `break` of that loop leaves it too, for a change made directly in that body: proven for the REST OF THAT BODY only, kept soft and forgotten where the body ends, as D)
+      if (op === '||' && plainLeave(c, x.loopOnly ? x.loops : undefined, x.loopUp) && !c.pipe && !c.bg && !c.maybeBg && !(cmds[i + 1] !== undefined && cmds[i + 1].argv.length === 0 && (cmds[i + 1].redirects ?? []).length > 0)) {
         if (!deeper) return exits(x);
         // (#427 merge of main: `cd X || { exit 1; }`: the exit is the first command the `||` reaches (its own sep is ||) through `{ }` / if / while openings of this shell (no subshell level
         // between), so it runs when the change failed. Not in a function or trap body the change is not in (`cd X || function g { exit 1; }` only defines g), and no redirection on a closer
@@ -3738,6 +3787,7 @@ function evalString(str, startDir, ctx, level, child = false) {
         if (verdict) break;
       }
       if (!verdict && PATH_RUN_SWITCH.has(name)) { const pr = pathRunRecord(argv); if (pr) { checkDeadline(ctx.budget); verdict = pathRunRefusal(pr, dir, ctx); } }
+      if (!verdict) verdict = barePathLookup(c, cmds, (e) => (e.chdir === undefined ? startDir : e.chdir === null || startDir === null ? null : joinDir(startDir, e.chdir, ctx)), dir, ctx, level); // (#942)
     }
     if (verdict) { /* refused: returned below */ }
     else if (VAR_BUILTINS.includes(name)) {
@@ -3857,7 +3907,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     if (argv.length > 0 && (changesStateWords || changedState)) {
       // (#662: 'pipe': a switch in the last stage of a pipeline that the `&&` after it proves, see pipeSwitchProven. It lives only for that && chain: cond and and, never promoted by an exit)
       const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd)) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
-      const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
+      const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, loopUp: cmds.loopUps?.get(c.loops?.at(-1)), soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
       // (#478 R1-B1: `cd X || { …; exit 1; }`, read by exitOfGroup; doubt: not certain, or only for a chain (in a loop / branch / function body: the walk's state after the group would be one pass's)
       // (#557: a git command opens the group only when it can move a branch: a read ending a nested text with an exit would leave every branch unknown for the caller)
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)

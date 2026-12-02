@@ -330,3 +330,12 @@ test('writeRunRecord: stamping resumed on an unreadable record returns baseRecor
   assert.equal(baseRecordFor({ status: 'invalid' }, { ...ID, host: 'pc-1', now: NOW }).warnings[0], posted.warnings[0], 'the same wording');
   assert.deepEqual(writeRunRecord(memoryGh(), PR, { record: plain() }).warnings, []);
 });
+
+// merge.mjs refuses when recorder.update returns null: a cost booking nobody can read must show as a note in the block, never make the record write fail.
+test('createRunRecorder.update: a corrupt cost booking on the PR leaves the write succeeding (the record is returned, the block says the cost is unavailable)', () => {
+  const gh = memoryGh([{ id: 50, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->', html_url: 'https://x/50' }]);
+  const recorder = recorderFor(gh);
+  const record = recorder.update({ step: 'review', head: HEAD });
+  assert.notEqual(record, null, recorder.warnings.join('; '));
+  assert.match(mineBody(gh), /cost unavailable/);
+});

@@ -39,10 +39,11 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // Version 11: a round's `reviewBaseKind` is 'conflict' (#423): its Fable / Codex input depends on the conflict records and the sides file, which a pipeline of version 10 does not write, so an older reader would diff the cached marker tree and certify the round with a kept modify/delete or binary choice unseen.
 // Version 12: the state carries `capLoweredFrom` (review.max_rounds was lowered after the state was created, #923): a pipeline of version 11 reads the lowered `maxRounds` as the cap the rounds ran under and
 // would accept a legacy round (no admission field) at max + 1 as the automatic extra round, although it ran as an ordinary round under the higher cap.
-// Version 13: a round carries `catchUp` (#716: a conflict round with no own commit that is not counted): a pipeline of version 12 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and fails verification
+// Version 13: a round's `arbiter.reviewer` is 'opus' (the later-rounds Opus arbiter, review.later_rounds_reviewer): a pipeline of version 12 would complete that review under the Fable-only rules and read an Opus proof as a Fable one.
+// Version 14: a round carries `catchUp` (#716: a conflict round with no own commit that is not counted): a pipeline of version 13 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and fails verification
 // here, and a normal round at the cap reads there as an unadmitted past-cap round.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 13;
+export const SUPPORTED_STATE_VERSION = 14;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -53,7 +54,10 @@ export const STATE_VERSION_SAME_ON_BASE = 9;
 export const STATE_VERSION_CAP_LOW = 10;
 export const STATE_VERSION_CONFLICT = 11;
 export const STATE_VERSION_CAP_LOWERED = 12;
-export const STATE_VERSION_CATCH_UP = 13;
+export const STATE_VERSION_OPUS_REVIEWER = 13;
+// Does any round store an Opus arbiter pass (arbiter.reviewer 'opus', pending, proven or restored)? Then the writer lifts the state to STATE_VERSION_OPUS_REVIEWER (and only then: a Fable-only state stays readable by old CLIs).
+export const stateNeedsOpusVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.arbiter?.reviewer === 'opus');
+export const STATE_VERSION_CATCH_UP = 14;
 // Does any round of the state hold a catch-up round (catchUp: true)? Then the writer lifts the state to STATE_VERSION_CATCH_UP (and only then).
 export const stateNeedsCatchUpVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.catchUp === true);
 // Did review.max_rounds get lowered under this state (lowerCapTo recorded the higher cap it ran under)? Then the writer lifts the state to STATE_VERSION_CAP_LOWERED (and only then).
@@ -85,10 +89,11 @@ export const isSubstituteRound = (round) => round?.firstReviewer === 'substitute
 // Who gave a second review: 'codex' (no `by`, the first kind), or the pinned Claude substitute that did (R5-5). Anything else that starts with `substitute` reads as plain `substitute`.
 export const secondReviewerOf = (sr) => (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute') ? 'codex' : sr.by === 'substitute-opus' || sr.by === 'substitute-fable' ? sr.by : 'substitute');
 const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'string' && item.secondReview.by.startsWith('substitute');
-// The lowest version that may hold this state, the HIGHEST any feature in it needs: 13 when a round is a catch-up round (stateNeedsCatchUpVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
+// The lowest version that may hold this state, the HIGHEST any feature in it needs: 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
   if (stateNeedsCatchUpVersion(state)) return STATE_VERSION_CATCH_UP;
+  if (stateNeedsOpusVersion(state)) return STATE_VERSION_OPUS_REVIEWER;
   if (stateNeedsCapLoweredVersion(state)) return STATE_VERSION_CAP_LOWERED;
   if (stateNeedsConflictVersion(state)) return STATE_VERSION_CONFLICT;
   if (stateNeedsCapLowVersion(state)) return STATE_VERSION_CAP_LOW;

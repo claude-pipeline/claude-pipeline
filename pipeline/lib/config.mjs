@@ -108,6 +108,8 @@ export const DEFAULTS = deepFreeze({
     light_lane_max_lines: 50,
     // Who reviews after Codex when a PR is medium ONLY for its size (no hard-stop hit of any kind, no sensitive path): 'judge' (Sonnet) or 'fable'.
     size_only_medium_reviewer: 'judge',
+    // Who reviews the ordinary later rounds of a Fable-lane PR (a previous-round slice after a whole-PR Fable pass): 'opus' (the arbiter-opus agents) or 'fable' (off switch; round 1 is Fable either way).
+    later_rounds_reviewer: 'opus',
     // Paths whose every review round gets the Fable pass (triage + its own review), whatever the risk level.
     arbiter_always_paths: [],
     // EXACT repo-relative paths of ordinary documents (lib/doc-paths.mjs#isDocPath, no hard-stop path, not under supabase/ or a
@@ -224,7 +226,7 @@ const KEYS = {
   hard_stops: ['paths', 'patterns', 'auth_calls', 'disable_rules', 'report_only_rules', 'report_only_paths'],
   pattern: ['name', 'regex', 'paths'],
   integrity: ['test_globs'],
-  review: ['codex_model', 'effort', 'max_rounds', 'light_lane_max_lines', 'size_only_medium_reviewer', 'arbiter_always_paths', 'docs_exempt_paths', 'substitute', 'codex_round_budget', 'codex_budget', 'threat_models', 'regression_only_paths', 'fix_verify_after_round', 'fix_round_max_lines', 'post_max_suggestions', 'cap_low_accepts', 'trip_wire_extra_rounds', 'trip_wire_not_falling'],
+  review: ['codex_model', 'effort', 'max_rounds', 'light_lane_max_lines', 'size_only_medium_reviewer', 'later_rounds_reviewer', 'arbiter_always_paths', 'docs_exempt_paths', 'substitute', 'codex_round_budget', 'codex_budget', 'threat_models', 'regression_only_paths', 'fix_verify_after_round', 'fix_round_max_lines', 'post_max_suggestions', 'cap_low_accepts', 'trip_wire_extra_rounds', 'trip_wire_not_falling'],
   review_codex_budget: ['soft', 'hard'],
   review_substitute: ['mode', 'min_wait_minutes', 'max_packet_mb'],
   threat_model: ['name', 'paths', 'text'],
@@ -553,6 +555,7 @@ function checkProduction(p, errors) {
 // secret rules, nor R4-pipeline (the guard core: a PR that edits the rating config is itself an R4-pipeline hit, so it cannot lower its own rating).
 export const RISK_IGNORABLE_RULES = Object.freeze(['P-path', 'R4-config']);
 export const SIZE_ONLY_REVIEWERS = Object.freeze(['judge', 'fable']);
+export const LATER_ROUNDS_REVIEWERS = Object.freeze(['opus', 'fable']);
 export const POST_MAX_POLICIES = Object.freeze(['follow-up', 'review']);
 export const CAP_LOW_POLICIES = Object.freeze(['defer', 'extra-round']);
 
@@ -856,6 +859,7 @@ export function validateConfig(obj) {
     if (!inRange(review.trip_wire_extra_rounds, 1, 10)) errors.push('review.trip_wire_extra_rounds must be an integer 1..10');
     if (!inRange(review.trip_wire_not_falling, 1, 5)) errors.push('review.trip_wire_not_falling must be an integer 1..5');
     if (!SIZE_ONLY_REVIEWERS.includes(review.size_only_medium_reviewer)) errors.push(`review.size_only_medium_reviewer must be one of ${SIZE_ONLY_REVIEWERS.join('|')}`);
+    if (!LATER_ROUNDS_REVIEWERS.includes(review.later_rounds_reviewer)) errors.push(`review.later_rounds_reviewer must be one of ${LATER_ROUNDS_REVIEWERS.join('|')}`);
     if (!isObj(review.effort)) errors.push('review.effort must be a mapping');
     else {
       for (const lane of Object.keys(review.effort)) {

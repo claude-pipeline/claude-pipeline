@@ -380,6 +380,17 @@ test('#983: a dialog whose message holds only a progress note is accepted when t
   assert.equal(w2.apply().decision, 'allow');
 });
 
+test('#989: a progress-note click on a block over the guard\'s row limit is refused at the click, naming the recovery; a block within the limit stays silent', async (t) => {
+  // Failure caught (#989): the click hook saying nothing (then "the click is recorded") for a 45-line block the guard will refuse at the write, so the agent finds out only when the write is denied.
+  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  const line = await clickHookLine(long.input, { home: long.home, now: () => long.t, sleep: noSleep, pollMs: 0, check: OK });
+  assert.match(line ?? '', /will not be accepted.*progress note.*40 screen rows.*end the reply with its block as text/);
+  assert.equal(long.claim().status, 'unverified', 'the guard does refuse it');
+  const short = await world(t, { op: 'data', flush: true, reply: [progress] });
+  assert.doesNotMatch(await clickHookLine(short.input, { home: short.home, now: () => short.t, sleep: noSleep, pollMs: 0, check: OK }) ?? '', /will not be accepted|progress note/);
+});
+
 test('#983: a progress note stands in for the reply only when the question carries the block: a question without it is not claimed; no progress note and no text is still refused', async (t) => {
   // Failure caught: the progress-note exception accepting any click without checking the block, or widening to a turn with no text at all.
   const w = await world(t, { flush: true, reply: [progress] });
@@ -462,6 +473,29 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
 test('#983: a progress note followed by another turn\'s text before the dialog is still refused', async (t) => {
   // Failure caught: the progress-note exception hiding that another visible turn printed text between the note and the dialog.
   const w = await world(t, { flush: true, reply: [progress, { prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }] });
+  assert.ok((await w.hook()).recorded);
+  const c = w.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
+});
+
+test('#988: another turn\'s status text printed BEFORE the progress note does not refuse the click; the same text AFTER the note still does', async (t) => {
+  // Failure caught (#988): a note-only reply leaves no own text, so the intervening-turn scan started at the turn's prompt and an earlier status update from another turn refused a click the owner saw correctly (a typed go was needed).
+  const other = [{ prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }];
+  const before = await world(t, { flush: true, reply: [...other, progress] });
+  assert.ok((await before.hook()).recorded);
+  assert.equal(before.claim().status, 'claimed');
+  assert.equal(before.apply().decision, 'deny', 'the go is spent by the claim');
+  const after = await world(t, { flush: true, reply: [progress, ...other] });
+  assert.ok((await after.hook()).recorded);
+  const c = after.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
+});
+
+test('#988 R1-B1: own reply text, then another turn\'s text, then a progress note and the dialog is still refused (the note starts the scan only for a turn that never printed text)', async (t) => {
+  // Failure caught: the dialog's turn printed some other text, another turn's text cleared it, and the note then let the click be claimed on the dialog's block as if the turn had printed nothing.
+  const w = await world(t, { flush: true, reply: ['Applying the earlier change now.', { prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }, progress] });
   assert.ok((await w.hook()).recorded);
   const c = w.claim();
   assert.equal(c.status, 'unverified');
