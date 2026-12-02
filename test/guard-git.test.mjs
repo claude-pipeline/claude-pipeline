@@ -1644,8 +1644,8 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   assert.equal(binInterpreter('#!/usr/bin/env -S SDK_PATH="C:\\\\sdk" ./runner\n', site), '/w/./runner', 'two backslashes in double quotes are one escaped backslash');
   assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\"y" ./runner\n', site), '/w/./runner', 'an escaped quote inside double quotes does not close it');
   assert.equal(binInterpreter("#!/usr/bin/env -S A='x\\\\y' ./runner\n", site), '/w/./runner', 'an escaped backslash inside single quotes');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), '/w/./runner', 'a backslash-blank inside double quotes is consumed as a pair (env -S), one setting');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A=\\ ./runner\n', site), null, 'control: a backslash outside quotes is not guessed');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\ y" ./runner\n', site), null, 'R5: backslash-blank is no env -S escape: unknown boundaries, so the base reading (`A="x\\` skipped, then `y"`)');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=\\ ./runner\n', site), '/w/./runner', 'R5: backslash-blank outside quotes: unknown boundaries, so the base reading (identifier setting skipped, ./runner)');
   // R4-B1: GNU env's grouped short options ending in S (-vS, -iS, -i0vS) split like a bare -S
   for (const o of ['-vS', '-iS', '-i0vS']) {
     assert.equal(binIsProgram(`#!/usr/bin/env ${o} build.label="use node here" sh\n`), false, `${o}: the quoted value is one word, sh runs`);
@@ -1658,9 +1658,41 @@ test('a shebang env -S with a quoted setting value opens the bin instead of read
   assert.equal(binInterpreter('#!/usr/bin/env -S SDK=C:\\\\sdk ./runner\n', site), '/w/./runner', 'two backslashes outside quotes are one escaped backslash');
   assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\"y ./runner\n', site), '/w/./runner', 'an escaped quote outside quotes does not open one');
   assert.equal(binInterpreter("#!/usr/bin/env -S A=x\\'y ./runner\n", site), '/w/./runner', 'an escaped single quote outside quotes does not open one');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_y ./runner\n', site), null, 'control: \\_ is an env -S special');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), null, 'control: \\c is an env -S special');
-  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'control: a trailing backslash');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_y ./runner\n', site), null, 'R5: \\_ ends the setting; env runs `y`, which is no project bin');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), '/w/./runner', 'R5: \\c: unknown boundaries, so the base reading');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'a trailing backslash: the base reading (nothing follows)');
+});
+
+// #1074 review R5-B1: a boundary that cannot be told apart (-1) must never leave the project interpreter unplaced where the base (an identifier-named setting skipped as one blank word) placed it. env -S's escapes
+// that give one literal character (\\ \" \' \# \$ \f \n \r \t \v) keep the word boundary known; \_ ends the setting word outside quotes and is a blank inside double quotes; the rest falls back to the base reading.
+test('a shebang env -S escape giving a literal character keeps the project interpreter placed; an unreadable one falls back to the base reading (#1074 R5)', () => {
+  const site = { win: false, inside: (p) => p.startsWith('/w/'), hasBin: (n) => n === 'node', findBin: (n) => (n === 'node' ? '/w/node_modules/.bin/node' : null), resolve: (p) => `/w/${p}` };
+  for (const o of ['-S', '-vS']) {
+    assert.equal(binInterpreter(`#!/usr/bin/env ${o} PRICE=\\$5 ./runner\n`, site), '/w/./runner', `${o}: an escaped dollar`);
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} PRICE=\\$5 node\n`, site), false, `${o}: node is a project bin here, so it is opened`);
+    assert.equal(binIsProgram(`#!/usr/bin/env ${o} PRICE=\\$5 node\n`), true, `${o}: control: without a project node the escaped dollar is a plain setting`);
+  }
+  for (const e of ['\\#', '\\t', '\\n', '\\f', '\\r', '\\v']) {
+    assert.equal(binInterpreter(`#!/usr/bin/env -S A=x${e}y ./runner\n`, site), '/w/./runner', `outside quotes: ${e}`);
+    assert.equal(binInterpreter(`#!/usr/bin/env -S A="x${e}y" ./runner\n`, site), '/w/./runner', `inside double quotes: ${e}`);
+  }
+  // \_ outside quotes ends the setting word: env sets A=x and runs ./runner (with `node` as its argument), not node
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_./runner node\n', site), '/w/./runner', '\\_ in the middle of a word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_ ./runner\n', site), '/w/./runner', '\\_ at the end of a word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\_y" ./runner\n', site), '/w/./runner', 'inside double quotes \\_ is a blank of the same word');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\_B="y ./runner\n', site), '/w/./runner', 'a word left over after \\_ that holds a quote: unknown boundaries, so the base reading');
+  // unknown or unreadable: exactly the base reading of the whole line (an identifier setting skipped as one blank word)
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\cy ./runner\n', site), '/w/./runner', '\\c');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x\\cy" ./runner\n', site), '/w/./runner', '\\c inside double quotes');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=x\\\n', site), null, 'a trailing backslash (the base reading finds no program)');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A=${X} ./runner\n', site), '/w/./runner', 'an unescaped ${VAR}');
+  assert.equal(binInterpreter('#!/usr/bin/env -S A="x ./runner\n', site), '/w/./runner', 'an unclosed double quote');
+  assert.equal(binInterpreter("#!/usr/bin/env -S A='x ./runner\n", site), '/w/./runner', 'an unclosed single quote');
+  // the bin stays opened (fail-closed) whenever the boundaries are unknown, whatever the base reading says
+  for (const t of ['A=x\\cy node', 'A=${X} node', 'A="x node', 'A=\\ node']) assert.equal(binIsProgram(`#!/usr/bin/env -S ${t}\n`), false, t);
+  const files = { 'package.json': '{}', 'node_modules/.bin/tool': '#!/usr/bin/env -S PRICE=\\$5 ./runner\n', 'runner': 'git push origin main\n' };
+  assert.equal(evaluate('npx tool', withFiles(files)).decision, 'deny', "the project's ./runner is opened");
+  assert.equal(evaluate('npx tool', withFiles({ ...files, runner: 'echo ok\n' })).decision, 'allow', 'control: a harmless ./runner');
 });
 
 // #1074, the shebang twins: `#!/usr/bin/env a.b=1 bash -x` runs bash with -x, and `#!/usr/bin/env a.b=1 node` runs the project's own node bin; reading `a.b=1` as the program hid both.
