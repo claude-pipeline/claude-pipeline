@@ -17,7 +17,7 @@ import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, saveS
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
-import { adoptPublishedGrants, compareHistory, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
+import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
 
@@ -248,6 +248,14 @@ test('historyPreserved / compareHistory: rounds by identity, grants add-only, de
   const gap = { ...history(3), rounds: history(3).rounds.filter((r) => r.n !== 2) };
   assert.equal(compareHistory(history(3), gap), 'diverged');
   assert.equal(compareHistory(history(0), history(0)), 'in-sync');
+});
+
+test('decisionsDiff: cache provenance counts only for an ACCEPT (triage.mjs#isNewAccept), not for a dismissal', () => {
+  const pub = (decision, by) => change(history(1), 'R1-B1', { final: decided({ decision, by }) });
+  for (const decision of ['REJECT', 'FOLLOW-UP']) {
+    assert.deepEqual(decisionsDiff(pub(decision, 'cache'), pub(decision, 'judge')), { same: true, differing: [] }, `a ${decision} held from the cache locally equals the judge's`);
+  }
+  assert.deepEqual(decisionsDiff(pub('ACCEPT', 'cache'), pub('ACCEPT', 'judge')), { same: false, differing: ['R1-B1'] }, 'a cached ACCEPT is not a new accept');
 });
 
 test('adoptPublishedGrants: copies the PR\'s grant (and its admission) onto an identity-equal round and touches nothing else', () => {
