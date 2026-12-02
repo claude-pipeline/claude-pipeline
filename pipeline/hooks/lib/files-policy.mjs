@@ -3921,16 +3921,22 @@ function assignReadings(command, opts) {
   for (const [k, vs] of cur) values.set(k, vs);
   let { ns: names, total } = readingsOf(values);
   // (R2-B2: the copies' values multiply the readings, and an unused copy must not use up the budget the write being judged needs.)
-  // (R3-B1: over it, each copy is judged over its own values one name at a time, the others held at their first value: four copies of a two-valued name are 2 x (1 + 4) readings, not 2^5, and `mkdir -p "$bin"`
-  // is still judged over both values of bin. Only when that is still over it are the copies left unhandled (run-time unknown where they are used) and the names kept to the values the text gives, as before R1-B4)
-  let oneAtATime = [];
+  // (R4-B2 / R4-B3: over it, only the names the line USES (a `$name` outside the assignments' own values) are judged, as a full product: the copies one command or word uses together, or two commands (`cd "$A" && cp x "$B"`),
+  // are judged together, and a name nobody uses (a source whose copies carry its values, copies nothing reads) does not multiply. Still over it: the copies are left unhandled (run-time unknown where used) and the names kept
+  // to the values the text gives, as before R1-B4)
+  let idle = [];
   if (total > MAX_ASSIGN_READINGS && copied.size) {
-    const own = names.filter((k) => copied.has(k) && !unsure.has(k));
-    const rest = names.filter((k) => !own.includes(k));
-    if (rest.reduce((n, k) => n * values.get(k).length, 1) * (1 + own.reduce((n, k) => n + values.get(k).length - 1, 0)) <= MAX_ASSIGN_READINGS) {
-      oneAtATime = own;
-      names = rest;
-      total = rest.reduce((n, k) => n * values.get(k).length, 1);
+    const allUsed = /\(\(|\beval\b|\$\{[!(]/.test(command); // (an arithmetic, eval or indirect expansion can name any of them)
+    const usedIn = (n) => {
+      const re = new RegExp(`\\$(?:\\{${n}\\}|${n}(?![A-Za-z0-9_]))|\\$\\{[^}]*\\b${n}\\b`, 'g');
+      return (command.match(re)?.length ?? 0) !== assigns.reduce((c, [, v]) => c + (v.match(re)?.length ?? 0), 0);
+    };
+    const used = names.filter((k) => allUsed || usedIn(k));
+    const usedTotal = used.reduce((n, k) => n * values.get(k).length, 1);
+    if (usedTotal <= MAX_ASSIGN_READINGS) {
+      idle = names.filter((k) => !used.includes(k));
+      names = used;
+      total = usedTotal;
     } else {
       copied.clear();
       values.clear();
@@ -3938,19 +3944,16 @@ function assignReadings(command, opts) {
       ({ ns: names, total } = readingsOf(values));
     }
   }
-  if (!names.length && !oneAtATime.length) return null;
+  if (!names.length && !idle.length) return null;
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
     let left = r;
     for (const k of names) { const ws = values.get(k); pins.set(k, ws[left % ws.length]); left = Math.floor(left / ws.length); }
-    for (const k of oneAtATime) pins.set(k, values.get(k)[0]);
-    const handled = new Set([...copied].filter((k) => !unsure.has(k)));
-    pins.handled = handled;
-    pins.oneAtATime = new Set(oneAtATime);
+    for (const k of idle) pins.set(k, values.get(k)[0]);
+    pins.handled = new Set([...copied].filter((k) => !unsure.has(k)));
     out.push(pins);
-    for (const k of oneAtATime) for (const w of values.get(k).slice(1)) { const p = new Map(pins); p.set(k, w); p.handled = handled; p.oneAtATime = pins.oneAtATime; out.push(p); }
   }
   return out;
 }
@@ -4230,9 +4233,12 @@ const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync'
 const JS_RUNTIME = /^(?:node|nodejs|bun|deno|tsx|ts-node)$/;
 const JS_TEXT = /\b(?:require|console|JSON|const|let)\b|=>/;
 const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subprocess|eval|qx|sh|bash|zsh)\b/i;
+// R4-B1 / R4-F1 (#1072): with the arrow blanked, a call that writes without a write word is no longer seen: a `flag` / `flags` option (`readFileSync(p, { flag: 'w+' })`, `createReadStream(p, { flags: 'w' })` truncate the file
+// they open) and a hard or symbolic link (`linkSync(a, b)`). JavaScript text that holds either is a write.
+const JS_WRITE_OPTION = /\bflags?\b|\b(?:sym)?link(?:Sync)?\s*\(/i;
 function programWriteHint(text, runner) {
   const jsOnly = JS_RUNTIME.test(runner ?? '') && JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !text.includes('\\');
-  return WRITE_HINT.test(jsOnly ? text.replace(/=>|>=?(?=\s*\d)/g, ' ') : text);
+  return WRITE_HINT.test(jsOnly ? text.replace(/=>|>=?(?=\s*\d)/g, ' ') : text) || (jsOnly && JS_WRITE_OPTION.test(text));
 }
 // The runner of an inline-code command for programWriteHint: the one interpreter word of its argv when every interpreter word is a JavaScript runtime, else '' (no blanking).
 function inlineRunnerOf(c) {
@@ -5980,17 +5986,6 @@ function evaluateBashForFilesFrame(command, opts) {
       const refs = (w) => [...String(w).matchAll(/\$\{?(\w+)/g)].some((x) => ctx.unknownVars.has(x[1]) || snaps[ci]?.unknownV.has(x[1]));
       if (writeTargetsOf(c, cmds[ci + 1]).some((r) => refs(r.target ?? '') || (typeof r.chdir === 'string' && refs(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(refs) || Object.values(c.env ?? {}).some(refs)))) {
         return deny('the command writes through a variable whose value is only known at run time (a width or integer attribute, a loop word and another value on the line, or a binder such as `export $N=…` / `printf -v $N` / `${(P)N::=…}` whose name is only known at run time), so the file it reaches cannot be checked; write the path out' + loopHintIn(ctx, [...writeTargetsOf(c, cmds[ci + 1]).flatMap((r) => [r.target, r.chdir]), ...c.argv, ...Object.values(c.env ?? {})]));
-      }
-    }
-  }
-
-  // (R3-B1, fail closed: over the reading budget each copy was judged one name at a time, so two different copies in one word (`$A$B`) were not judged together: such a word is only known at run time)
-  if (ctx.assignPins?.oneAtATime?.size > 1) {
-    const two = (w) => new Set([...String(w).matchAll(/\$\{?(\w+)/g)].map((x) => x[1]).filter((n) => ctx.assignPins.oneAtATime.has(n))).size > 1;
-    for (const [ci, c] of cmds.entries()) {
-      checkDeadline(ctx.budget); // (the evaluation deadline)
-      if (writeTargetsOf(c, cmds[ci + 1]).some((r) => two(r.target ?? '') || (typeof r.chdir === 'string' && two(r.chdir))) || (c.argv.length && !['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0])) && !isReadOnly(c, ctx) && (c.argv.some(two) || Object.values(c.env ?? {}).some(two)))) {
-        return deny('the command writes through two variables copied from names with several values, in one word, and the line has too many readings to judge them together, so the file it reaches cannot be checked; write the path out');
       }
     }
   }
