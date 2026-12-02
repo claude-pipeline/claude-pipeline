@@ -983,6 +983,29 @@ export function roundUnrecordedNudge(input) {
   }
 }
 
+// #497, the hook's third nudge: the owner's prompt CONTAINS a merge request block (a `🔀 Ready to merge` line or a `Head <sha12> · items … · repo …` line) AND an approval ("merge", no copied prompt glyph) as its last line or as its first line above nothing but the request block's lines (Rulings, Areas, Hold, Head, Ready),
+// typed together. That records nothing, whoever printed the block (recordApproval binds only a bare "merge" typed right after a reply that ENDS with the request lines: that binding is the safety property and is
+// untouched); the agent is told at once, instead of the owner finding out when `P merge` refuses. The wording does not say where the text came from. A block quoted with no approval word (a question, a hand-off) is no answer: no line.
+// The caller prints it only when no usable record was written. Never for a prompt that is not the owner's. Never throws.
+export const PASTED_NUDGE = '[claude-pipeline owner-go] a "merge" typed together with a pasted request block records nothing (only a bare "merge" right after the reply that ENDS with the request lines is recorded). If the block\'s repo and PR are this session\'s, re-run `P merge --pr <that PR> --dry-run --owner-go`, end the reply with its closing lines and ask the owner to type "merge" alone; otherwise tell the owner the request belongs to another session/repo and do not stage it here.';
+export function pastedRequestNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const prompt = input?.prompt;
+    if (typeof prompt !== 'string') return null;
+    const lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
+    const isRequest = (l) => READY_FULL_LINE.test(l) || HEAD_LINE.test(l);
+    // (the approval is typed without a copied prompt glyph and is either the prompt's LAST line, or its FIRST line with only request lines after it: a pasted transcript line `❯ merge` followed by more text is no answer, R2-B2, R3-B1)
+    // (R4-B1: the closing block P merge --dry-run --owner-go prints is [rulings, areas, hold, line, ready]: those lines belong to the block, but the block must still hold a Head or Ready line)
+    const inBlock = (l) => isRequest(l) || AREAS_LINE.test(l) || HOLD_LINE.test(l) || RULINGS_HEADER.test(l) || RULINGS_ROW.test(l);
+    const approves = (l) => !inBlock(l) && answerBody(l) === l && parseApproval(l) !== null;
+    if (!lines.some(isRequest) || !(approves(lines[lines.length - 1]) || (approves(lines[0]) && lines.slice(1).every(inBlock)))) return null;
+    return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : PASTED_NUDGE;
+  } catch {
+    return null;
+  }
+}
+
 // Every valid "merge" record younger than maxAgeMs, from one session's file or (session null) from all of them. Never throws.
 export function readApprovals(opts = {}) {
   return readRecords(opts).filter((r) => r.kind === undefined).map((r) => ({
