@@ -244,6 +244,11 @@ test('#497: a request block plus an approval word in the prompt gets the pasted 
   const quoted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `The other session ended with:\n${OTHER}\nWhat is still blocking it?` });
   assert.equal(quoted.record, null);
   assert.equal(quoted.stdout, '', 'no approval word outside the request lines: nothing said');
+  // R2-B2: a pasted transcript (a glyph-prefixed "merge" line, then more text) is no answer; the approval is the prompt's LAST line and typed without a prompt glyph
+  const idle = [prompt('ship it'), said('nothing to ask')];
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge\nWhy did that fail?` }).stdout, '', 'a quoted transcript with a question after it');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge` }).stdout, '', 'a glyph-prefixed merge is a copied transcript line');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\nmerge\nWhy did that fail?` }).stdout, '', 'the approval word is not the last line');
   // an approval word that is only part of a question is no approval either
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
   // the pasted block does not take over a block this session did show: both present, only the unseen one counts
