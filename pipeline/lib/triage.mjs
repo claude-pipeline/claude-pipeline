@@ -1224,6 +1224,7 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
     }
   }
   // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
+  // (#1040: a NEW Opus second review is proven at high at the apply step (proveSubstituteRun, use 'second'); the gate keeps the first-review set so a second review already recorded at medium stands, as the #1019 proofs do, instead of dead-ending the PR.)
   const wantEfforts = proofEfforts(sub.agent);
   const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
   if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
@@ -1233,7 +1234,7 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
 // Why a recorded substitute review does not stand as proof, or []. Re-judged from the state at every gate (a state file is just JSON): every substitute FIRST review (a round) and every
 // substitute SECOND review (an item whose secondReview.by starts with `substitute`), by the same rules (substituteProofIssues). The risk a round needed: the highest known up to and
 // including it, else (no risk recorded) the PR's, failing toward the stronger reviewer; a second review is judged at the round that first holds it (a cached copy in a later round is
-// the same review, listed once as in the inventory). [string] one per problem.
+// the same review, listed once as in the inventory; the same finding re-reviewed under ANOTHER proof transcript is a distinct review, judged too). [string] one per problem.
 export function substituteProofProblems(state, gate = DEFAULT_GATE) {
   const out = [];
   const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
@@ -1248,7 +1249,7 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       out.push(...substituteProofIssues({ agent: sr.by, proof: sr.proof }, risk, gate, `second review of ${String(item.id)}`, { floorOk, pr: state?.pr }));
@@ -1275,7 +1276,7 @@ export function staleSubstituteFableRounds(state, gate = DEFAULT_GATE) {
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       for (const m of staleOf({ agent: sr.by, proof: sr.proof })) stale.add(m);
