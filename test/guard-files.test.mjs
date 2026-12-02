@@ -2836,3 +2836,30 @@ test('#746 D (files): the working loop is still judged word by word, a write out
     assert.match(r.v.reason, PICK_F, `${line} -> ${r.v.reason}`);
   }
 });
+
+// ---- #1076: a name copied from a name with several values is unknown for write targets ---------------------------------------------------------------------------------------
+// Failure caught: `F=settings; G=$F; F=.json; cp /work/x ~/.claude/$G$F` was ALLOWED although it writes the protected settings file: the readings of F and G were paired, so only the diagonal (settingssettings, .json.json) was judged.
+test('#1076: a write whose name is built from a copy of a name with several values is refused (cp, redirects, tee, rm, the two-loop form); the plain forms stay allowed', () => {
+  const H = '/home/u/.claude';
+  const deny = [
+    `F=settings; G=$F; F=.json; cp /work/src ${H}/$G$F`,
+    `F=settings; G=$F; F=.json; cp /work/src "${H}/\${G}\${F}"`,
+    `F=settings; G=$F; F=.json; cat /work/src > ${H}/$G$F`,
+    `F=settings; G=$F; F=.json; echo hi > ${H}/$G$F`,
+    `F=settings; G=$F; F=.json; echo hi | tee ${H}/$G$F`,
+    `F=pipe; G=$F; F=line; rm -rf ${H}/$G$F`,
+    `F=pipe; G=$F; F=line; H2=$G; rm -rf ${H}/$H2$F`,
+    `for v in a pipe; do X=$v; done; for v in line d; do rm -rf ${H}/$X$v; done`,
+  ];
+  for (const line of deny) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, WRITER_UNKNOWN_F, `${line} -> ${r.v.reason}`);
+  }
+  for (const line of ['F=a; G=$F; cp /work/src /work/out/$G', 'F=settings; G=.json; cp /work/src /work/$F$G', 'for f in a b; do t=$f; cp /work/src /work/out/$t; done']) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+  }
+  // (the control: the literal protected destination is refused for its own reason, so the rows above are not refused for a reason the copy never reaches)
+  assert.match(judgedF746(`cp /work/src ${H}/settings.json`).v.reason, /^cp refers to a protected pipeline file/);
+});

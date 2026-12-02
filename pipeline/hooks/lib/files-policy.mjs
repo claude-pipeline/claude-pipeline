@@ -3755,6 +3755,7 @@ function collectVars(cmds, ctx) {
   const pins = ctx.loopPins; // (see loopReadings: the word each loop variable holds in this reading, or null: every one is only known at run time)
   // #746 D: a loop name with one working loop (loopEpochName): its plain assignments are in inert stretches, so only the loop's pin is its value
   const workingNames = new Set();
+  const headCount = new Map(); // (#1076: how many `for NAME in` headers each loop name has)
   if (typeof ctx.ghLine === 'string') for (const c of cmds) if (c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '') && !workingNames.has(c.argv[1]) && loopEpochName(cmds, c.argv[1], ctx.ghLine, { tainted: false })) workingNames.add(c.argv[1]);
   for (const c of cmds) {
     // (#269 R10-F4) A `select NAME` reads its value at run time, and so does a two-word `for NAME` (the parser ends the header there: zsh's `for f (echo FILE) cp x $f` takes its words from the
@@ -3767,6 +3768,7 @@ function collectVars(cmds, ctx) {
       // (#269 R12-F2) no identifier filter: zsh accepts a digit name (a positional parameter, `for 1 in LIST` binds $1) and a subscripted one (`a[1]` marks `a`)
       const names = c.argv.slice(1, inAt < 0 ? undefined : inAt).map((w) => w.replace(/\[.*$/s, '') || w);
       if (c.argv[0] === 'for' && inAt === 2 && names.length === 1 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1])) {
+        headCount.set(c.argv[1], (headCount.get(c.argv[1]) ?? 0) + 1);
         if (pins !== undefined) { if (pins === null || !pins.has(names[0])) unknown.add(names[0]); else if (pins.get(names[0]) !== LOOP_NOT_RUN) set(names[0], pins.get(names[0]), true); }
       } else for (const n of names) unknown.add(n);
     }
@@ -3824,7 +3826,10 @@ function collectVars(cmds, ctx) {
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
       const srcs = [...g.v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]);
-      if (srcs.some((n) => unknown.has(n))) { unknown.add(k); changed = true; continue; }
+      // #1076: a name copied from a name that holds more than one value on the line (assigned twice, a loop name with several loops, or one a loop also gives a plain value) holds a value the readings of
+      // that name do not pair with this one (a copy G of F, then F changed: only the diagonal was judged): it is only known at run time, as one built from an unknown name is
+      const several = (n) => (raws.get(n)?.size ?? 0) > 1 || (headCount.get(n) ?? 0) > 1 || ((headCount.get(n) ?? 0) > 0 && raws.has(n));
+      if (srcs.some((n) => unknown.has(n) || several(n))) { unknown.add(k); changed = true; continue; }
       // (R2-B1: a name built from a span name is unknown from where its source is, not for the whole line: the writes inside the span use both)
       const from = Math.min(...srcs.map((n) => spanFrom.get(n) ?? Infinity));
       if (from < (spanFrom.get(k) ?? Infinity)) { spanFrom.set(k, from); changed = true; }
