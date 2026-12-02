@@ -1766,6 +1766,117 @@ test('#904: the by-name reading is kept in front of the refusal\'s reach: a guar
   assert.match(w.reason, /was given a string that contains a guarded command/);
 });
 
+// ---- #942: a bare command name run after the line sets PATH to a folder is looked up there ----------------------------------------------------------------------------
+// The failure: `PATH=bin:$PATH tool x` (also `export PATH=...; env x`, `PATH=/work/repo/bin; tool x`) was judged as a command named `tool`: a script planted as bin/tool (bin/env, bin/git) holding a guarded command was never read.
+// The rule: the first file of that name in the directories the line sets runs, and is judged like the same program run by its path (#904); a directory only known at run time is refused when the line mentions a guarded operation.
+const SH_PUSH = `#!/bin/sh\n${PUSH_G}\n`;
+test('#942: a script found in a folder the line puts on PATH is judged like the same program run by its path', () => {
+  const files = { 'bin/tool': SH_PUSH, 'bin/env': SH_PUSH, 'bin/git': SH_PUSH };
+  assert.equal(evaluate('bin/tool x', withFiles(files)).decision, 'deny', 'control: by its path');
+  for (const l of ['PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH env x', 'PATH=/work/repo/bin:$PATH git status', 'export PATH=/work/repo/bin:$PATH; env x', 'PATH=/work/repo/bin; tool x',
+    'export PATH=bin:$PATH && tool x', 'PATH=$PWD/bin:$PATH tool x', 'cd /work/repo && PATH=bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH nohup tool x', 'PATH=/work/repo/bin:$PATH env FOO=1 tool x', 'PATH=/work/repo/bin:/usr/bin tool x', 'PATH=:$PATH tool x',
+    'PATH=/other/bin:/work/repo/bin:$PATH tool x', 'PATH=/work/repo/bin:$PATH sudo -u me tool x']) {
+    const v = evaluate(l, withFiles({ ...files, 'tool': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // the directory a wrapper's own -C names, and a file the line writes first
+  assert.equal(evaluate('PATH=bin:$PATH env -C sub tool x', withFiles({ 'sub/bin/tool': SH_PUSH })).decision, 'deny', 'env -C');
+  assert.equal(evaluate('cp push.sh bin/tool && PATH=bin:$PATH tool x', withFiles({ 'push.sh': SH_PUSH })).decision, 'deny', 'written first');
+  // the first file in PATH order runs: a harmless one in front hides the later one only where the guard can tell (it judges every line directory's first match)
+  assert.equal(evaluate('PATH=/work/repo/ok:/work/repo/bin:$PATH tool x', withFiles({ 'ok/tool': '#!/bin/sh\necho ok\n', 'bin/tool': SH_PUSH })).decision, 'allow', 'the first match runs');
+});
+
+// (R1-B11) an explicitly empty PATH is the current directory in bash: `PATH= helper` runs ./helper
+test('#942: an explicitly empty PATH looks the program up in the current directory', () => {
+  for (const l of ['PATH= helper x', 'export PATH=; helper x', 'PATH=; helper x', "PATH='' helper x", 'PATH=: helper x']) {
+    assert.equal(evaluate(l, withFiles({ helper: SH_PUSH })).decision, 'deny', l);
+    assert.equal(evaluate(l, withFiles({ helper: HARMLESS_TEXT })).decision, 'allow', `${l} (harmless)`);
+    assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
+  }
+});
+
+test('#942: a TEXT file under a name the guard reads by name is refused (#904 rule), a binary or a node_modules program is not; the name in the message is the one looked up', () => {
+  for (const n of ['env', 'git', 'bash', 'node', 'gh']) {
+    const l = `PATH=/work/repo/bin:$PATH ${n} x`;
+    const v = evaluate(l, withFiles({ [`bin/${n}`]: HARMLESS_TEXT }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`(?:[A-Za-z]:)?[\\\\/]work[\\\\/]repo[\\\\/]bin[\\\\/]${n}\` on a PATH this line sets`), l); // (Windows CI shows the file as D:\work\repo\bin\NAME)
+    assert.equal(evaluate(l, withFiles({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
+    assert.equal(evaluate(l, withFiles({})).decision, 'allow', `${l} (nothing found)`);
+  }
+  assert.equal(evaluate('PATH=/work/repo/bin:$PATH env x', withFiles({ 'bin/env': HARMLESS_TEXT }, { realpath: (p) => '/h/lib/node_modules/p/bin/env.js' })).decision, 'allow', 'a link into node_modules');
+});
+
+test('#942: a program of a folder the line sets that is only known at run time is refused when the line mentions a guarded operation, as for `source`', () => {
+  for (const l of [`PATH=$X/bin:$PATH tool x && ${PUSH_G.replace('ma' + 'in', 'agent/x')}`, `export PATH="$(pwd)/bin:$PATH"; ${PUSH_G.replace('ma' + 'in', 'agent/x')}`]) {
+    const v = evaluate(l, withFiles({}));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /a directory this line sets PATH to is only known at run time/, l);
+  }
+  for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls', 'PATH=$X/bin:$PATH git status']) assert.equal(evaluate(l, withFiles({})).decision, 'allow', l);
+});
+
+// (R1-F1) the run-time-directory refusal is for the line the agent typed: a project script that sets PATH from a run-time value before the branch push is everyday
+test('#942: a script or sourced file that sets PATH from a run-time value does not refuse the feature-branch push that follows it', () => {
+  const PUSH_OK = 'git push -u origin agent/x';
+  const ok = (line, files) => { const v = evaluate(line, withFiles(files)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  const testSh = '#!/bin/bash\nROOT=$(cd "$(dirname "$0")" && pwd); export PATH="$ROOT/node_modules/.bin:$PATH"; vitest run\n';
+  ok(`bash scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`./scripts/test.sh && ${PUSH_OK}`, { 'scripts/test.sh': testSh });
+  ok(`source .venv/bin/activate && pytest && ${PUSH_OK}`, { '.venv/bin/activate': 'VIRTUAL_ENV=/work/repo/.venv\nPATH="$VIRTUAL_ENV/bin:$PATH"\nexport PATH\n' });
+  ok(`bash scripts/env.sh && ${PUSH_OK}`, { 'scripts/env.sh': 'export PATH="/opt/x/bin${PATH:+:$PATH}"\nvitest run\n' });
+  // kept: the line the agent typed itself, and a script's folder known to be a text program that pushes to the default branch
+  const v = evaluate(`PATH=$X/bin:$PATH tool x && ${PUSH_OK}`, withFiles({}));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /a directory this line sets PATH to is only known at run time/);
+  const w = evaluate('bash scripts/test.sh', withFiles({ 'scripts/test.sh': 'PATH=bin:$PATH tool x\n', 'scripts/bin/tool': SH_PUSH, 'bin/tool': SH_PUSH }));
+  assert.equal(w.decision, 'deny', 'a text tool in the script\'s known folder that pushes to the default branch');
+});
+
+test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
+  const ok = (line, files = {}, o = {}) => { const v = evaluate(line, withFiles(files, o)); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
+  for (const files of [{ '/home/u/.local/bin/codex': BIN_FILE }, { '/opt/homebrew/bin/codex': BIN_FILE }, { '/home/u/.local/bin/codex': '#!/usr/bin/env node\nconsole.log(1)\n' }, {}]) {
+    ok('export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; codex exec x', files);
+    ok('export PATH=~/.local/bin:/opt/homebrew/bin:$PATH && codex exec x', files);
+  }
+  ok('PATH=node_modules/.bin:$PATH vitest run', { 'node_modules/.bin/vitest': '#!/usr/bin/env node\nimport "../vitest/vitest.mjs"\n' });
+  ok('PATH=node_modules/.bin:$PATH vitest run', {});
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '#!/bin/sh\necho ok\n' });
+  ok('PATH=bin:$PATH tool x', {});
+  ok('PATH=/work/repo/bin:$PATH ls', { 'bin/tool': SH_PUSH });
+  ok('PATH=/work/repo/bin:$PATH ls', {});
+  ok('PATH=bin:$PATH git status', {});
+  ok('PATH=bin:$PATH git status', { 'bin/tool': SH_PUSH }); // another name in the folder
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': '/work/repo/bin' }); // a directory is no program
+  ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list && git status', { '/opt/homebrew/bin/gh': BIN_FILE });
+  ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_PUSH }); // echo is a shell builtin: the shell never looks it up
+  ok('export PATH=/opt/homebrew/bin:$PATH; cd /work/repo && git push -u origin agent/x'); // the everyday push of a branch stays allowed
+});
+
+// #963: the git guard follows the directory sudo -D / --chdir names too (before this fix it refused every such line: it could not tell the directory)
+test('#963: sudo -D DIR git ... is judged in DIR: a push to the default branch or a force push stays refused, a read is allowed', () => {
+  for (const l of ['sudo -D /work/repo git push origin main', 'sudo -D sub git push --force origin agent/x', 'sudo --chdir=/work/repo git push origin main', 'sudo --chdir sub git push -f', 'sudo -Dsub git push origin main', 'sudo -u me -D sub git push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ['sudo -D /work/repo/sub git status', 'sudo -D sub git log -1', 'sudo --chdir=/work/repo/sub git push -u origin agent/x']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+  // the branch of the directory it runs in decides a plain `git push`: sub is on main there
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'agent/x', '/work/repo/sub': 'main' } }).decision, 'deny', 'sub is on main');
+  assert.equal(evaluate('sudo -D /work/repo/sub git push', { byDir: { '/work/repo': 'main', '/work/repo/sub': 'agent/x' } }).decision, 'allow', 'sub is on a feature branch');
+});
+
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base (a literal DIR is the row above)
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a relative program is refused, not looked up in the literal word', () => {
+  for (const l of ['sudo -D release-* ./check', 'sudo -D release-? ./check', 'sudo -D release-[1] ./check', 'sudo -D "{a,b}" ./check', 'sudo -D ~/x ./check', 'sudo --chdir=release-* ./check', 'sudo --chdir release-* ./check', 'sudo -Drelease-* ./check']) {
+    const v = evaluate(l, withFiles({ 'release-1/check': SH_PUSH }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, /cannot tell which directory/, l);
+  }
+});
+
 test('string-running wrappers are unwrapped or scanned', () => {
   const deny = [
     'unbuffer git push origin main',
@@ -2520,6 +2631,30 @@ test('#1042: a guarded push after a runner directory option that npm reads as a 
     assert.equal(evaluate(l).decision, 'deny', l);
   }
   for (const l of ['pnpm exec --store-dir /tmp/x tsc','npx --store-dir /tmp/x tsc', 'npx --cache-dir /tmp/c git status', 'pnpm dlx --store-dir /tmp/s create-vite app', 'npm exec --cache-dir /tmp/c -- vitest run']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
+  }
+});
+
+// #1059: the child's own `-c` (git's `-c k=v`) stands after the runner's command word; it is the child's option, never the runner's --call, so the push behind it was never judged. A -c / --call is the runner's only where a reading
+// of the runner's own options reaches it before the command word; where the readings differ (--logs-dir / --cache-dir / --store-dir) both are judged.
+test('#1059: a child git -c after a package runner\'s command word is git\'s option, the push behind it is judged; the runner\'s own -c / --call stays shell text', () => {
+  const runners = ['npx', 'npm exec', 'npm x', 'pnpm exec', 'pnpm dlx', 'pnpx', 'yarn exec', 'bunx'];
+  for (const r of runners) {
+    for (const l of [`${r} git -c k=v push origin main`, `${r} git -c core.x=1 push --force origin agent/x`, `${r} -y git -c k=v push origin main`]) {
+      assert.equal(evaluate(l).decision, 'deny', l);
+    }
+  }
+  for (const l of ['npm exec -- git -c k=v push origin main', 'npx -- git -c k=v push origin main', 'npx -p git git -c k=v push origin main', 'npx --store-dir git -c k=v push origin main', 'npx --logs-dir /tmp/l git -c k=v push origin main', 'pnpm dlx --cache-dir git -c k=v push origin main']) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  // the runner's own -c / --call: still shell text (before the command word), also next to an option that either reading may take as its value
+  for (const l of ["npx -c 'git push origin main'", "npm exec -c 'git push origin main'", "npx --call 'git push origin main'", "npx --call='git push origin main'", "pnpm exec -c 'git push origin main'", "npx -p pkg -c 'git push origin main'",
+    "npx tool -c 'git push origin main'", "pnpm exec tool --call='git push origin main'", "npx --logs-dir -c 'git push origin main'", "npx --store-dir -c 'git push origin main'", "npx --store-dir /tmp/s -c 'git push origin main'", "pnpm exec --shell-mode git push origin main"]) {
+    assert.equal(evaluate(l).decision, 'deny', l);
+  }
+  for (const l of ["npx -c 'echo hi'", 'npx git -c k=v status', "npm exec -c 'node -v'", 'npx -y git -c user.email=a@b.c commit -m x', 'pnpm exec git -c k=v log -1', 'yarn exec git -c k=v status', 'bunx git -c k=v status', 'npm exec -- git -c k=v status',
+    "npx --store-dir /tmp/s -c 'echo hi'", 'npx --store-dir /tmp/s git -c k=v status', 'npx --logs-dir /tmp/l git -c k=v status']) {
     const v = evaluate(l);
     assert.equal(v.decision, 'allow', `${l}: ${v.reason}`);
   }

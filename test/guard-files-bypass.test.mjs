@@ -775,6 +775,114 @@ test('#904: the by-name reading is kept in front of the refusal\'s reach: a prot
   assert.match(v.reason, /the command copies a file onto/);
 });
 
+// ---- #942: a bare command name run after the line sets PATH to a folder is looked up there (the files guard) --------------------------------------------------------------
+// The failure: `PATH=bin:$PATH tool x` (also `export PATH=...; env x`, `PATH=/home/u/proj/bin; tool x`) was judged as a command named `tool`: a script planted as bin/tool (bin/env, bin/git) that writes a protected file was never read.
+const SH_WRITE = `#!/bin/sh\n${F_TEXT}\n`;
+test('#942: a script found in a folder the line puts on PATH is judged like the same program run by its path', () => {
+  const files = { 'bin/tool': SH_WRITE, 'bin/env': SH_WRITE, 'bin/git': SH_WRITE };
+  assert.equal(bash('bin/tool x', PROJ, inProj(files)).decision, 'deny', 'control: by its path');
+  for (const l of ['PATH=bin:$PATH tool x', `PATH=${PROJ}/bin:$PATH tool x`, `PATH=${PROJ}/bin:$PATH env x`, `PATH=${PROJ}/bin:$PATH git status`, `export PATH=${PROJ}/bin:$PATH; env x`, `PATH=${PROJ}/bin; tool x`,
+    'export PATH=bin:$PATH && tool x', 'PATH=$PWD/bin:$PATH tool x', `PATH=${PROJ}/bin:$PATH nohup tool x`, `PATH=${PROJ}/bin:$PATH env FOO=1 tool x`, 'PATH=:$PATH tool x', `PATH=/other/bin:${PROJ}/bin:$PATH tool x`, `PATH=${PROJ}/bin:$PATH sudo -u me tool x`]) {
+    const v = bash(l, PROJ, inProj({ ...files, tool: SH_WRITE }));
+    assert.equal(v.decision, 'deny', l);
+  }
+  assert.equal(bash('PATH=bin:$PATH env -C sub tool x', PROJ, inProj({ 'sub/bin/tool': SH_WRITE })).decision, 'deny', 'env -C');
+  assert.equal(bash('cp w.sh bin/tool && PATH=bin:$PATH tool x', PROJ, inProj({ 'w.sh': SH_WRITE })).decision, 'deny', 'written first');
+  assert.equal(bash(`PATH=${PROJ}/ok:${PROJ}/bin:$PATH tool x`, PROJ, inProj({ 'ok/tool': HARMLESS_TEXT, 'bin/tool': SH_WRITE })).decision, 'allow', 'the first match runs');
+});
+
+// (R1-B11) an explicitly empty PATH is the current directory in bash: `PATH= helper` runs ./helper
+test('#942: an explicitly empty PATH looks the program up in the current directory', () => {
+  for (const l of ['PATH= helper x', 'export PATH=; helper x', 'PATH=; helper x', "PATH='' helper x", 'PATH=: helper x']) {
+    assert.equal(bash(l, PROJ, inProj({ helper: SH_WRITE })).decision, 'deny', l);
+    assert.equal(bash(l, PROJ, inProj({ helper: HARMLESS_TEXT })).decision, 'allow', `${l} (harmless)`);
+    assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', `${l} (nothing found)`);
+  }
+});
+
+test('#942: a TEXT file under a name the parser reads by name is refused (#904 rule), a binary is not; git / gh keep the verdict of the file they hold (the files guard reads them as plain programs)', () => {
+  for (const n of ['env', 'bash', 'node', 'sudo']) {
+    const l = `PATH=${PROJ}/bin:$PATH ${n} x`;
+    const v = bash(l, PROJ, inProj({ [`bin/${n}`]: HARMLESS_TEXT }));
+    assert.equal(v.decision, 'deny', l);
+    assert.match(v.reason, new RegExp(`the command \`${n}\` finds the file \`${escRe(PROJ)}/bin/${n}\` on a PATH this line sets`), l);
+    assert.equal(bash(l, PROJ, inProj({ [`bin/${n}`]: BIN_FILE })).decision, 'allow', `${l} (binary)`);
+    assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', `${l} (nothing found)`);
+  }
+  assert.equal(bash(`PATH=${PROJ}/bin:$PATH git status`, PROJ, inProj({ 'bin/git': HARMLESS_TEXT })).decision, 'allow', 'git: a harmless file');
+});
+
+test('#942: a program of a folder the line sets that is only known at run time is refused when the line refers to a protected file, as for `source`', () => {
+  const v = bash(`PATH=$X/bin:$PATH tool x && cat ${F_TEXT.slice(5)} > o`, PROJ, inProj({}));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /a directory this line sets PATH to is only known at run time/);
+  for (const l of ['PATH=$X/bin:$PATH tool x', 'export PATH="$(pwd)/bin:$PATH"; ls']) assert.equal(bash(l, PROJ, inProj({})).decision, 'allow', l);
+});
+
+test('#942: everyday PATH settings keep their verdicts: a binary or nothing found, a harmless script, node_modules/.bin, a name that is not in the folder', () => {
+  const ok = (line, files = {}, o = {}) => { const v = bash(line, PROJ, { ...inProj(files), ...o }); assert.equal(v.decision, 'allow', `${line}: ${v.reason}`); };
+  for (const files of [{ '/opt/homebrew/bin/gh': BIN_FILE }, {}]) ok('export PATH="/opt/homebrew/bin:$PATH"; gh pr list', files);
+  for (const files of [{ '/home/u/.local/bin/codex': BIN_FILE }, { '/opt/homebrew/bin/codex': BIN_FILE }, { '/home/u/.local/bin/codex': '#!/usr/bin/env node\nconsole.log(1)\n' }, {}]) {
+    ok('export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; codex exec x', files);
+    ok('export PATH=~/.local/bin:/opt/homebrew/bin:$PATH && codex exec x', files);
+  }
+  ok('PATH=node_modules/.bin:$PATH vitest run', { 'node_modules/.bin/vitest': '#!/usr/bin/env node\nimport "../vitest/vitest.mjs"\n' });
+  ok('PATH=node_modules/.bin:$PATH vitest run');
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': HARMLESS_TEXT });
+  ok('PATH=bin:$PATH tool x');
+  ok(`PATH=${PROJ}/bin:$PATH ls`, { 'bin/tool': SH_WRITE });
+  ok(`PATH=${PROJ}/bin:$PATH ls`);
+  ok('PATH=bin:$PATH git status', { 'bin/tool': SH_WRITE });
+  ok('PATH=bin:$PATH tool x', { 'bin/tool': HARMLESS_TEXT }, { readDir: (p) => (p === path.posix.resolve(PROJ, 'bin/tool') ? [] : null) }); // a directory is no program
+  ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_WRITE }); // echo is a shell builtin: the shell never looks it up
+});
+
+// ---- #963: sudo -D DIR ./prog is looked up in DIR (the files guard) -------------------------------------------------------------------------------------------------------
+// The failure: `sudo -D DIR ./prog` set the command's directory to "unknown" and the files guard never looked for ./prog in DIR, so a planted DIR/prog that writes a protected file was allowed.
+test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is read', () => {
+  const planted = { 'sub/prog': SH_WRITE, 'sub/tool': SH_WRITE };
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, `sudo --chdir=${PROJ}/sub ./tool x`, 'sudo -D sub ./prog', 'sudo --chdir sub ./prog', 'sudo -Dsub ./prog', 'sudo -u me -D sub ./prog x', 'sudo -n -D sub -- ./prog', 'sudo -E -D sub ./prog', `sudo -D ${PROJ}/sub env ./prog`]) {
+    const v = bash(l, PROJ, inProj(planted));
+    assert.equal(v.decision, 'deny', l);
+  }
+  // allow side: the same lines with a harmless program, and a directory that cannot be read
+  for (const l of [`sudo -D ${PROJ}/sub ./prog`, 'sudo --chdir=sub ./prog', 'sudo -Dsub ./prog', 'sudo -D sub ls', 'sudo -D sub ./prog x']) assert.equal(bash(l, PROJ, inProj({ 'sub/prog': HARMLESS_TEXT })).decision, 'allow', l);
+});
+
+// (R1-B1) a glob / brace / leading-~ word in sudo's DIR is expanded by the shell before sudo starts: which directory runs stays unknown, as on the base
+test('#963: a glob, brace or ~ word in sudo -D / --chdir stays an unknown directory: a planted ./prog that writes a protected file is not skipped', () => {
+  const planted = { prog: SH_WRITE }; // (the files guard reads the program in the starting directory when DIR is unknown, as for sudo -D "$X"; a file inside a literal release-* is not read)
+  for (const l of ['sudo -D release-* ./prog', 'sudo -D release-? ./prog', 'sudo -D release-[1] ./prog', 'sudo -D "{a,b}" ./prog', 'sudo -D ~/x ./prog', 'sudo --chdir=release-* ./prog', 'sudo --chdir release-* ./prog', 'sudo -Drelease-* ./prog']) {
+    assert.equal(bash(l, PROJ, inProj(planted)).decision, 'deny', l);
+  }
+});
+
+// ---- #156: a script that does an absolute cd, sources an env file and runs `npm run dev` (predev: mkdir -p .next && xattr ...) is not refused for the sourced file ---------------------------------
+// The failure: the dev-server helper script was refused ("after a cd into a directory known only at run time, mkdir refers to a protected pipeline file") although the sourced env file only exports variables. Does not reproduce on this branch
+// (the sourced file with no cd keeps the known directory); these rows pin it, and pin the refusals that must stay: a sourced file that cd's into a run-time directory, and one that cannot be read.
+test('#156: a sourced env file with no cd keeps the known directory for the package script that follows; a run-time cd in it, or an unreadable file, keep the refusal', () => {
+  const WT = '/home/u/Claude/app/.worktrees/w1';
+  const ENV = '/home/u/Claude/app/.worktrees/w1.stack/env.sh';
+  const NEXT = 'mkdir -p .next && xattr -w com.apple.fileprovider.ignore#P 1 .next 2>/dev/null || true';
+  const run = (envText, predev, line = `bash ${WT}/.verify/shots/dev.sh`, readable = true) => {
+    const files = {
+      [`${WT}/.verify/shots/dev.sh`]: `#!/bin/bash\ncd ${WT} || exit 1\n. ${ENV}\nexec npm run dev\n`,
+      [`${WT}/package.json`]: JSON.stringify({ name: 'x', scripts: { predev, dev: 'next dev' } }),
+      ...(envText === null ? {} : { [ENV]: envText }),
+    };
+    return bash(line, WT, { existsSync: (p) => p in files, readText: (p) => (p === ENV && !readable ? null : typeof files[p] === 'string' ? files[p] : null) });
+  };
+  for (const envText of ['export X=1\nexport Y="two"\n', "# stack env\nexport DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:54322/postgres'\nexport PORT=4000\n", 'set -a\nX=1\nset +a\n']) {
+    const v = run(envText, NEXT);
+    assert.equal(v.decision, 'allow', `${envText}: ${v.reason}`);
+  }
+  assert.equal(run(null, NEXT).decision, 'allow', 'a missing file runs nothing');
+  for (const predev of [NEXT, 'touch settings.json']) {
+    for (const [what, v] of [['a cd into a run-time directory', run('cd "$UNSET"\n', predev)], ['an unreadable file', run('x', predev, undefined, false)]]) assert.equal(v.decision, 'deny', `${what}: ${predev}`);
+  }
+  assert.match(run('cd "$UNSET"\n', NEXT).reason, /after a cd into a directory known only at run time/);
+});
+
 test('script files: the pipeline CLI and node_modules programs are not scanned', () => {
   const files = {
     '/home/u/.claude/pipeline/bin/pipeline.mjs': "writeFileSync(join(home, '.claude', 'settings.json'), x); process.env.PIPELINE_ADMIN = '1'",

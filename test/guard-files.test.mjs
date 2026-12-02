@@ -2669,8 +2669,8 @@ test('#902: a log is judged in the directories the whole line may be in, as a re
   w902([`script -q x.log env -C ${W_P} ls`, `time -o x.log env -C ${W_P} ls`, `env -C ${W_P} script -q x.log ls`, `cd ${W_P} && script -q x.log env -C /tmp ls`, `env -C ${W_P} env -C pipeline script -q x.log ls`], 'deny');
   w902([`cd ${W_P} && env -C /tmp script -q x.log ls`, `cd ${W_P} && env -C /tmp time -o x.log ls`, 'env -C /tmp script -q x.log ls'], 'allow');
   // named over-denial: the directory cannot be told
-  w902(['sudo -D /tmp time -o t ls', 'env -C "$X" script -q x.log ls'], 'deny');
-  w902(['sudo -D /tmp time -o /tmp/t ls'], 'allow');
+  w902(['sudo -D "$X" time -o t ls', 'env -C "$X" script -q x.log ls'], 'deny'); // (#963: sudo -D DIR with a literal DIR is read like env -C; one only known at run time is not)
+  w902(['sudo -D /tmp time -o /tmp/t ls', 'sudo -D /tmp time -o t ls'], 'allow');
 });
 
 // R3-5 / R4-3: nohup.out is written only when stdout is a terminal; a pty-giving wrapper (script, screen, unbuffer, ssh) before nohup keeps it

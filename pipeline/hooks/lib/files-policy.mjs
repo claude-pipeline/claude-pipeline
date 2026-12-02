@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME } from './git-policy.mjs';
@@ -4457,18 +4457,20 @@ const inNodeModules = (abs, opts) => /\/node_modules\//.test(abs) && !(opts?._pk
 const selfDirLiteral = (w, cdpath) => { const i = w.lastIndexOf('/'); return i >= 0 && cdTargetLiteral(i === 0 ? '/' : w.slice(0, i), cdpath); };
 // (#904) see pathRunRefusal in git-policy.mjs: the same rule, the same reason. The word is looked up in every directory the command may start in (and each joined with the entry's own change of directory); the candidates are the
 // reading the files guard already has of a plain program run by path. Only a modelled write counts (ignoreUnmodelled), so an unrelated program earlier on the line refuses nothing new.
+function entryStarts(entry, dirs, ctx) {
+  if (typeof entry.chdir !== 'string') return dirs;
+  const P = pathsFor();
+  const cd = expandRefs(entry.chdir, ctx);
+  return /[$`]/.test(cd) ? dirs : unique([...dirs, ...dirs.map((d) => (isAbs(cd) ? P.normalize(cd) : P.join(d, cd)))]);
+}
 function pathRunRefusal(entry, dirs, ctx, opts) {
   const rec = entry.rec;
   const e = expandRefs(rec.file, ctx);
   if (/[$`*?[]/.test(e)) return null; // still only known at run time: as a plain `$X/tool`
   const name = baseOf(rec.file);
   const P = pathsFor();
-  let starts = dirs;
-  if (typeof entry.chdir === 'string') {
-    const cd = expandRefs(entry.chdir, ctx);
-    if (!/[$`]/.test(cd)) starts = unique([...dirs, ...dirs.map((d) => (isAbs(cd) ? P.normalize(cd) : P.join(d, cd)))]);
-  }
-  const refuse = () => deny(`the program \`${rec.file}\` is run by its path but named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${rec.file}\` so the guard can read it.`);
+  const starts = entryStarts(entry, dirs, ctx);
+  const refuse = () => deny(rec.lookup ? `the command \`${rec.lookup}\` finds the file \`${rec.file}\` on a PATH this line sets, but that file is named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${rec.file}\` so the guard can read it.` : `the program \`${rec.file}\` is run by its path but named like the \`${name}\` command, so the guard reads it as \`${name}\` and never reads the file. Rename the script, or run it as \`sh ${rec.file}\` so the guard can read it.`);
   const seen = new Set();
   for (const d of isAbs(e) ? [''] : starts) {
     checkDeadline(ctx.budget);
@@ -4487,6 +4489,44 @@ function pathRunRefusal(entry, dirs, ctx, opts) {
     if (!head.startsWith('#!') && head.includes('\u0000')) continue; // a binary
     return refuse();
   }
+  return null;
+}
+// (#942) A bare command name on a line that sets PATH runs the first file of that name in the directories the line sets (see lineSetDirs; the hook's own PATH is not looked in). A file found there is judged like the same program run by its path:
+// a text file under a name the guard reads by name is refused (pathRunRefusal), any other program is read as a script (a system bin, as for a path, is not). A directory only known at run time on a line that refers to a protected file is refused,
+// as for `source`. Not found in the line's directories: the command is judged as before.
+function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
+  const entries = c.bareRuns ?? [];
+  if (!entries.length || !lineBindsPath(cmds)) return null;
+  const P = pathsFor();
+  const values = pathValuesOf(c, cmds, { keepEmpty: true });
+  let unknown = false;
+  const seen = new Set();
+  for (const e of entries) {
+    for (const d of entryStarts(e, dirs, ctx)) {
+      const lines = lineSetDirs(values, (w) => expandRefs(w.replace(/^\$\{?PWD\}?(?=\/|$)/, d || ctx.cwd), ctx)); // ($PWD is the directory the program is looked up from)
+      if (lines.dynamic) unknown = true;
+      for (const comps of lines.values) {
+        for (const comp of comps) {
+          checkDeadline(ctx.budget);
+          const file = P.join(isAbs(comp) ? P.normalize(comp) : P.join(d, comp), e.name);
+          if (writtenTo(ctx.frames, file, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true }) === null && (!ctx.api.existsSync(file) || ctx.readDir(file))) continue; // (a file an earlier command on the line writes is found too)
+          if (!seen.has(file) && pathRunRecord([file])) {
+            seen.add(file);
+            let v = null;
+            if (e.byName) v = pathRunRefusal({ rec: { file, lookup: e.name } }, [''], ctx, opts);
+            else if (e.final) {
+              const outer = ctx.execCmd;
+              ctx.execCmd = { c, cmds };
+              try { v = judgeScriptFile({ kind: 'exec', file, candidate: true }, dirs, ctx, opts, scanRaw); } finally { ctx.execCmd = outer; }
+            }
+            if (v) return v;
+          }
+          break; // (the first file of that name runs)
+        }
+      }
+    }
+  }
+  if (unknown && makeMatchers(ctx).rawHit(scanRaw, dirs)) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line refers to a protected pipeline file, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
   return null;
 }
 // One existing script file (`abs`, found in directory `dir`).
@@ -5656,6 +5696,7 @@ function evaluateBashForFilesFrame(command, opts) {
         const v = pathRunRefusal(pr, sdirsNow(), ctx, withLineVars(opts, c));
         if (v) return v;
       }
+      { const v = barePathLookup(c, cmds, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); if (v) return v; } // (#942: a bare name run after the line sets PATH to a folder)
       // #903 A: a setting that gives a package runner its shell text or its shell (before the package-script judgment, so a runner line gets this reason, not the generic mover one)
       if (isRunnerCommand(c, c.argv.map((w) => expandRefs(w, ctx)))) {
         const set = runnerShellSetting([...Object.keys(ctx.vars), ...ctx.unknownVars, ...ctx.pickUnknown, ...Object.keys(c.env ?? {})]);
