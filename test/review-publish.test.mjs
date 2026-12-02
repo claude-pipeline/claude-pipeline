@@ -204,29 +204,43 @@ test('publishTriage: a failed upsert leaves the baseline alone', (t) => {
   assert.equal(readBaseline(root, 7), null);
 });
 
-// #276: a rate-limited publication waits and retries; the retry must re-read the PR and re-check before it writes, not re-send the state checked before the wait.
-test('publishTriage: a retry after a rate-limit wait re-checks the PR and refuses when another checkout published meanwhile (stale-publication), without writing', (t) => {
+// #276: a rate-limited READ waits and is re-run with its checks; a rate-limited WRITE is never retried (it may have landed). `gh` below models upsertComment's own retry option, as github.mjs does.
+const RATE_LIMIT = () => new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)', args: ['api'] });
+function rateLimitedGh(gh, { onWait = () => {}, limit }) {
+  gh.retrying = (fn) => retrying(fn, { sleep: onWait, log: () => {}, now: () => 0 });
+  const list = gh.listComments;
+  const write = gh.upsertComment;
+  let reads = 0;
+  let writes = 0;
+  gh.listComments = (...a) => { reads += 1; if (limit === 'read' && reads === 1) throw RATE_LIMIT(); return list(...a); };
+  gh.upsertComment = (pr, marker, body, opts) => {
+    const run = () => { writes += 1; if (limit === 'write' && writes === 1) throw RATE_LIMIT(); return write(pr, marker, body); };
+    return opts?.retry ? gh.retrying(run) : run();
+  };
+  return { writes: () => writes };
+}
+
+test('publishTriage: a rate-limited read that waits is re-checked: another checkout published during the wait -> stale-publication, nothing written', (t) => {
   const root = tmpRoot(t);
   const s0 = mk([it('R1-B1')]);
   const gh = memGh([mine(s0)]);
   writeBaseline(root, 7, reviewContentHash(s0));
   const theirs = change(s0, 'R1-B1', { reason: 'theirs' });
-  gh.retrying = (fn) => retrying(fn, { sleep: () => { gh.comments[0].body = triageBody(theirs); }, log: () => {}, now: () => 0 });
-  let limited = false;
-  const write = gh.upsertComment;
-  gh.upsertComment = (pr, marker, body, opts) => {
-    const run = () => {
-      if (!limited) {
-        limited = true;
-        throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)', args: ['api'] });
-      }
-      return write(pr, marker, body);
-    };
-    return opts?.retry ? gh.retrying(run) : run();
-  };
+  const { writes } = rateLimitedGh(gh, { limit: 'read', onWait: () => { gh.comments[0].body = triageBody(theirs); } });
   assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e.output?.error === 'stale-publication');
-  assert.equal(gh.upserts, 0, 'nothing of ours was written over their publication');
+  assert.equal(writes(), 0, 'nothing of ours was sent');
   assert.equal(reviewContentHash(published(gh.comments[0].body)), reviewContentHash(theirs), 'their publication is still what the PR holds');
+  assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
+});
+
+test('publishTriage: a rate-limited upsert is sent once and thrown (it may have landed): no retry, the baseline is not written', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const { writes } = rateLimitedGh(gh, { limit: 'write' });
+  assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e instanceof GhError);
+  assert.equal(writes(), 1, 'the write was not repeated after the rate limit');
   assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
 });
 

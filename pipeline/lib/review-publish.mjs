@@ -118,18 +118,29 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
-  // The read, every check and the upsert are ONE attempt: a rate-limit wait re-runs it from the read, so what another checkout published during the wait is seen and
-  // judged (stale-publication / history-loss) instead of overwritten with the state checked before the wait (#276). A gh without `retrying` (a test fake) runs it once.
-  const attempt = () => publishTriageOnce({ gh, root, pr, state, replaceGrants });
-  const result = typeof gh.retrying === 'function' ? gh.retrying(attempt) : attempt();
-  writeBaseline(root, pr, reviewContentHash(state));
+  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the upsert below is not retried:
+  // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
+  const check = () => {
+    const published = readPublished(gh, pr);
+    if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
+    const mine = reviewContentHash(state);
+    checkPublication({ published, mine, root, pr, state, replaceGrants });
+    return { published, mine };
+  };
+  const { published, mine } = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
+  let result;
+  if (published.state !== null && published.hash === mine) {
+    result = { action: 'unchanged' };
+  } else {
+    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
+    result = { action: r.action, url: r.url, id: r.id };
+  }
+  writeBaseline(root, pr, mine);
   return result;
 }
 
-function publishTriageOnce({ gh, root, pr, state, replaceGrants }) {
-  const published = readPublished(gh, pr);
-  if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-  const mine = reviewContentHash(state);
+// The history-loss and stale-publication checks of publishTriage (they throw Fail).
+function checkPublication({ published, mine, root, pr, state, replaceGrants }) {
   if (published.state !== null && published.hash !== mine) {
     // Before the baseline question, and on both paths: a baseline equal to the PR's hash proves only that this copy saw it, not that it kept it.
     const kept = historyPreserved(state, published.state);
@@ -152,9 +163,6 @@ function publishTriageOnce({ gh, root, pr, state, replaceGrants }) {
       });
     }
   }
-  if (published.state !== null && published.hash === mine) return { action: 'unchanged' };
-  const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
-  return { action: r.action, url: r.url, id: r.id };
 }
 
 /**
