@@ -183,7 +183,7 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
   const past = Number.isFinite(wire.max) ? Math.max(0, wire.reviewed - wire.max) : 0;
   const share = wire.reviewed > 0 ? Math.round((past / wire.reviewed) * 100) : 0;
   const headline = `Process review before round ${nextRound}: ${wire.reasons.map((r) => asciiLine(r, 160)).join('; ')}`;
-  const lines = [headline, 'This is a prompt, not a gate: the owner decides, and the usual extra-round words are still needed.', ...statusLines({ rounds, cost, open: open ?? [], notClean: notClean ?? [] })];
+  const lines = [headline, 'This is a prompt, not a gate: the owner decides, by the click on the dialog below or by typing the extra-round words.', ...statusLines({ rounds, cost, open: open ?? [], notClean: notClean ?? [] })];
   lines.push(`New accepts per round: ${wire.acceptsByRound.join(', ') || 'none'}. Past the limit: ${past} of ${wire.reviewed} counted rounds (${share}%).`);
   if (fixScope) {
     const verdict = fixScope.flagged ? `flagged (${fixScope.reasons.map((r) => asciiLine(r, 120)).join('; ')})` : `not flagged (${fixScope.nonTestLines} non-test added lines)`;
@@ -191,7 +191,7 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
   }
   lines.push(...longReviewLines(longReview));
   const words = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
-  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (round-request --after-process-review).`);
+  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (the Yes click, or the extra-round words; typed fallback: round-request --after-process-review).`);
   return { headline, summary: lines.join('\n') };
 }
 

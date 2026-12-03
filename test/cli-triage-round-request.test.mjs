@@ -4,7 +4,8 @@
 // Real CLI, real git, a fake gh that remembers the PR's comments (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
@@ -257,6 +258,25 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   const { processReviewIssued, ...after } = JSON.parse(w.stateText());
   assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
   assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
+});
+
+// Failure caught: the tripped --ask refusal issued the Follow up dialog without the discard list and the open ids that "Follow up" needs (revert the discard commits, then defer-fixes --ids).
+test('round-request trip-wire: --ask on a tripped follow-up case carries the follow-up fields with the issued round-v2-follow-up dialog', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  const { h1, h2 } = w.atCap();
+  const home = mkdtempSync(join(tmpdir(), 'cp-trip-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const r = w.cli(['triage', 'round-request', '--pr', '7', '--ask'], { HOME: home, AI_AGENT: 'claude-code_2-1-323_agent' });
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'trip-wire');
+  assert.ok(r.json.ask, JSON.stringify(r.json.askSkipped));
+  assert.equal(r.json.dialogVariant, 'round-v2-follow-up');
+  assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+  assert.equal(r.json.recommend, 'follow-up');
+  assert.deepEqual(r.json.open.map((i) => i.id), ['R2-S1']);
+  assert.deepEqual([r.json.discard.anchor, r.json.discard.count, r.json.discard.commits], [h1.slice(0, 12), 1, [`${h2.slice(0, 7)} fix 2`]]);
+  assert.doesNotMatch(r.json.processReview.summary, /usual extra-round words are still needed/, 'the summary no longer contradicts the Yes click');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {

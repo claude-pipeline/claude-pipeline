@@ -1184,15 +1184,18 @@ async function roundRequest(rest, ctx) {
     const processReview = tripped.processReview === null || prediction.length === 0 ? tripped.processReview : { ...tripped.processReview, summary: [tripped.processReview.summary, ...prediction].join('\n') };
     if (wire.tripped && values['after-process-review'] !== true) {
       // #855: the refusal IS the process review: record that it was issued for this head and round, so --after-process-review is honoured only after it (the dialog then says the owner chose).
+      let recorded = true;
       try {
         saveState(root, { ...stored, processReviewIssued: { head, k, n } });
       } catch (err) {
+        recorded = false;
         warnings.push(`the process-review record could not be saved (${asciiLine(err?.message, 160)}): --after-process-review will be refused until it is`);
       }
       // --ask: the refusal also issues the normal round dialog (the process review is pasted above it), so the owner answers with ONE click; the typed --after-process-review path stays.
       const tripVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: false });
-      const tripAsk = values.ask === true ? askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: tripVariant }), ctx }) : {};
-      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(tripAsk.ask ? { line, dialogVariant: tripVariant } : {}), ...tripAsk, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
+      // Only once the record is saved: the typed --after-process-review path is refused without it, and a Yes click would grant the round without it.
+      const tripAsk = values.ask !== true ? {} : !recorded ? { ask: null, askSkipped: 'the process-review record could not be saved, so no ask is issued (run the command again)' } : askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: tripVariant }), ctx });
+      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(tripAsk.ask ? { ...shown, line, dialogVariant: tripVariant } : {}), ...tripAsk, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
     }
     // #855: the flag claims the owner chose one more round at the process review; it is honoured only when the trip-wire refusal above ran first at this head for this round.
     const issued = stored.processReviewIssued;
