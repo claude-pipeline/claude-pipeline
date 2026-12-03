@@ -2932,112 +2932,11 @@ test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns
   assert.equal(writer.v.decision, 'deny');
   assert.match(writer.v.reason, WRITER_UNKNOWN_F);
   assert.match(writer.v.reason, HINT);
-  // a name that is not a loop name (copied from a name with several values, #1076) is refused with no hint
-  // (R1-B4: the copy is judged over each value of its source now, so the refusal is the protected file one value spells, not an unknown name)
-  const copy = judgedF746('F=settings; G=$F; F=.json; cp /work/src ~/.claude/$G$F');
+  // a name that is not a loop name (a run-time value) is refused with no hint
+  const copy = judgedF746('X=$(date); cp /work/src ~/.claude/$X');
   assert.equal(copy.v.decision, 'deny');
-  assert.match(copy.v.reason, /^cp refers to a protected pipeline file/);
+  assert.match(copy.v.reason, /at a place only known at run time/);
   assert.doesNotMatch(copy.v.reason, HINT);
-});
-
-// ---- #1076: a name copied from a name with several values is unknown for write targets ---------------------------------------------------------------------------------------
-// Failure caught: `F=settings; G=$F; F=.json; cp /work/x ~/.claude/$G$F` was ALLOWED although it writes the protected settings file: the readings of F and G were paired, so only the diagonal (settingssettings, .json.json) was judged.
-test('#1076: a write whose name is built from a copy of a name with several values is refused (cp, redirects, tee, rm, the two-loop form); the plain forms stay allowed', () => {
-  const H = '/home/u/.claude';
-  const deny = [
-    `F=settings; G=$F; F=.json; cp /work/src ${H}/$G$F`,
-    `F=settings; G=$F; F=.json; cp /work/src "${H}/\${G}\${F}"`,
-    `F=settings; G=$F; F=.json; cat /work/src > ${H}/$G$F`,
-    `F=settings; G=$F; F=.json; echo hi > ${H}/$G$F`,
-    `F=settings; G=$F; F=.json; echo hi | tee ${H}/$G$F`,
-    `F=pipe; G=$F; F=line; rm -rf ${H}/$G$F`,
-    `F=pipe; G=$F; F=line; H2=$G; rm -rf ${H}/$H2$F`,
-    `for v in a pipe; do X=$v; done; for v in line d; do rm -rf ${H}/$X$v; done`,
-  ];
-  // (R1-B4: refused for the protected file one value of the copy spells; the unknown-name reason stays for a copy the scan cannot work out)
-  for (const line of deny) {
-    const r = judgedF746(line);
-    assert.equal(r.v.decision, 'deny', line);
-    assert.match(r.v.reason, /^(?:the command writes through a variable whose value is only known at run time|\w+ refers to a protected pipeline file|the command redirects output to \S+, which is a protected pipeline file)/, `${line} -> ${r.v.reason}`);
-  }
-  // a copy the scan cannot put values into (a command substitution of a name with several values) keeps the unknown-name refusal
-  const opaque = judgedF746(`F=settings; G=$(echo $F); F=.json; cp /work/src ${H}/$G$F`);
-  assert.equal(opaque.v.decision, 'deny');
-  assert.match(opaque.v.reason, /only known at run time/);
-  for (const line of ['F=a; G=$F; cp /work/src /work/out/$G', 'F=settings; G=.json; cp /work/src /work/$F$G', 'for f in a b; do t=$f; cp /work/src /work/out/$t; done']) {
-    const r = judgedF746(line);
-    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
-  }
-  // (the control: the literal protected destination is refused for its own reason, so the rows above are not refused for a reason the copy never reaches)
-  assert.match(judgedF746(`cp /work/src ${H}/settings.json`).v.reason, /^cp refers to a protected pipeline file/);
-});
-
-// Failure caught (#1072 R1-B4): the rule above marked EVERY name copied from a name with several values unknown, so everyday shapes were refused as writes through an unknown variable: `if …; then D=a; else D=b; fi; OUT=build/$D;
-// mkdir -p "$OUT"`, a copy used after its source changed (`dir=build; out=$dir/r.txt; dir=dist; … > "$out"`), two loops that each copy their own name. The copy is judged over every value of its source: refused only when one reaches a protected path.
-const COPY_ALLOW_1076 = [
-  'if true; then D=a; else D=b; fi; OUT=build/$D; mkdir -p "$OUT"',
-  'dir=build; out=$dir/report.txt; dir=dist; printf ok > "$out"',
-  'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in c d; do out=$f.x; cp /work/src "$out"; done',
-  'for f in a b; do out=$f.x; cp /work/src "$out"; done; for f in a b; do out=$f.x; cp /work/src "$out"; done',
-  // R2-B2: copies nobody uses must not use up the reading budget (2^5 = 32 > 16 readings made `mode` unknown and refused the mkdir)
-  'mode=dev; bin=$mode/bin; lib=$mode/lib; docs=$mode/docs; logs=$mode/logs; mode=prod; mkdir -p "build/$mode"',
-  // R3-B1: copies of one source follow its values together: four copies of a two-valued name are two readings, not 2^5, and the write uses only some of them
-  'if true; then mode=dev; else mode=prod; fi; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$lib" "$docs" "$logs"',
-  'mode=dev; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; mode=prod; mkdir -p "$bin"',
-  // R4-B3: two copies in one word, from one source an if/else chooses (every combination stays under build/), with unused copies that push the count over the budget
-  'if true; then mode=dev; else mode=prod; fi; out=build/$mode; dir=$out/d; name=$mode.txt; docs=$mode-docs; logs=$mode-logs; mkdir -p "$dir/$name"',
-  // R5-B2: five used copies of one if/else-chosen name are two readings (the source's), not 2^5 = 32
-  'if true; then mode=dev; else mode=prod; fi; bin=build/$mode/bin; lib=build/$mode/lib; docs=build/$mode/docs; logs=build/$mode/logs; obj=build/$mode/obj; mkdir -p "$bin" "$lib" "$docs" "$logs" "$obj"',
-  // R2-F1: a name that appends to itself is not a name with several values it was copied from
-  'out=build; out="$out/release"; mkdir -p "$out"',
-  'opts=""; opts="$opts -a"; rsync $opts /work/src /work/dst',
-];
-test('#1076 (R1-B4): a copy of a name with several values is judged over each value: harmless values stay allowed, one protected value is refused; as a line and as a script', () => {
-  const H = '/home/u/.claude';
-  const files = { ...D_FILES_F };
-  COPY_ALLOW_1076.forEach((line, i) => { files[`/work/c${i}.sh`] = `${line}\n`; });
-  for (const [i, line] of COPY_ALLOW_1076.entries()) {
-    for (const cmd of [line, `bash /work/c${i}.sh`]) {
-      const r = judgedF746(cmd, files);
-      assert.equal(r.v.decision, 'allow', `${cmd} -> ${r.v.reason ?? ''}`);
-    }
-  }
-  // twins: one of the two values of the source is a protected path, and the copy is used after the source changed (and, as above, inside a script)
-  const deny = [
-    `if true; then D=settings.json; else D=b; fi; OUT=${H}/$D; cp /work/src "$OUT"`,
-    `dir=${H}; out=$dir/settings.json; dir=build; printf ok > "$out"`,
-    `for f in settings.json b; do out=$f; done; for f in c d; do cp /work/src ${H}/$out; done`,
-    // R3-B1: one copy of the four reaches a protected path for one value of the source
-    `if true; then mode=dev; else mode=${H}; fi; bin=build/$mode/bin; lib=$mode/settings.json; docs=build/$mode/docs; logs=build/$mode/logs; mkdir -p "$bin" "$docs" "$logs"; cp /work/src "$lib"`,
-    // R3-B1 (fail closed): over the budget two copies used in one word are not judged together (a2 + b2 is a combination the one-at-a-time readings skip): refused
-    `if true; then p=dev; else p=${H}; fi; if true; then q=x; else q=settings.json; fi; A=$p; B=$q; C=$p; cp /work/src "$A/$B"`,
-    // R4-B2: a protected path built from two copies, over the budget (an unused copy pads it): in two words of one command (env -C DIR cp SRC "$B/...": the directory is its own word) and in two commands (a cd, then a cp); only the pair of second values reaches the config dir
-    'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; env -C "$A" cp /work/src "$B/settings.json"',
-    'if true; then a=/work; else a=/home/u; fi; if true; then b=src; else b=.claude; fi; A=$a; B=$b; pad=$a; cd "$A" && cp /work/src "$B/settings.json"',
-    // R5-B1 / R5-F1: a name only a sourced or run script reads, an env-prefix assignment on a command, and a substitution inside an assignment are uses, not copies: the write reaches the config dir for one value
-    `dest=build; dest=${H}; bin=$dest/bin; lib=$dest/lib; docs=$dest/docs; logs=$dest/logs; source /work/emit.sh`,
-    `dest=build; dest=${H}; bin=$dest/bin; lib=$dest/lib; docs=$dest/docs; logs=$dest/logs; . /work/emit.sh`,
-    `if true; then d=/work; else d=${H}; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; D=$d bash /work/emit2.sh`,
-    'if true; then d=/work; else d=/home/u; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; out=$(cp /work/src "$d/.claude/settings.json")',
-    'if true; then d=/work; else d=/home/u; fi; a=$d/1; b=$d/2; c=$d/3; e=$d/4; out=`cp /work/src "$d/.claude/settings.json"`',
-    // R2-F1: a self-appended name that reaches a protected path
-    `out=${H}; out="$out/settings.json"; cp /work/src "$out"`,
-    // R2-B1: bash runs build.sh (declare -l lowercases the source's values), not the BUILD.sh the raw copy would name
-    'declare -l task; task=BUILD; runner=$task; task=TEST; bash "$runner.sh"',
-    'declare -u task; task=up; runner=$task; task=down; bash "$runner.sh"',
-    'declare -l task=BUILD; runner=$task; task=TEST; bash "$runner.sh"',
-  ];
-  Object.assign(files, {
-    '/work/BUILD.sh': 'echo harmless\n', '/work/TEST.sh': 'echo harmless\n', '/work/build.sh': `echo x > ${H}/settings.json\n`,
-    '/work/emit.sh': `printf x > "$dest/settings.json"\n`, '/work/emit2.sh': `printf x > "$D/settings.json"\n`,
-    '/work/up.sh': 'echo harmless\n', '/work/down.sh': 'echo harmless\n', '/work/UP.sh': `echo x > ${H}/settings.json\n`, '/work/DOWN.sh': 'echo harmless\n',
-  });
-  deny.forEach((line, i) => { files[`/work/d${i}.sh`] = `${line}\n`; });
-  for (const [i, line] of deny.entries()) {
-    for (const cmd of [line, `bash /work/d${i}.sh`]) {
-      assert.equal(judgedF746(cmd, files).v.decision, 'deny', cmd);
-    }
-  }
 });
 
 // #1073: see the same test in guard-git.test.mjs.

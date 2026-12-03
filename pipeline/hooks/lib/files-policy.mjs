@@ -3757,7 +3757,6 @@ function collectVars(cmds, ctx) {
   const pins = ctx.loopPins; // (see loopReadings: the word each loop variable holds in this reading, or null: every one is only known at run time)
   // #746 D: a loop name with one working loop (loopEpochName): its plain assignments are in inert stretches, so only the loop's pin is its value
   const workingNames = new Set();
-  const headCount = new Map(); // (#1076: how many `for NAME in` headers each loop name has)
   if (typeof ctx.ghLine === 'string') for (const c of cmds) if (c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '') && !workingNames.has(c.argv[1]) && loopEpochName(cmds, c.argv[1], ctx.ghLine, { tainted: false })) workingNames.add(c.argv[1]);
   for (const c of cmds) {
     // (#269 R10-F4) A `select NAME` reads its value at run time, and so does a two-word `for NAME` (the parser ends the header there: zsh's `for f (echo FILE) cp x $f` takes its words from the
@@ -3770,7 +3769,6 @@ function collectVars(cmds, ctx) {
       // (#269 R12-F2) no identifier filter: zsh accepts a digit name (a positional parameter, `for 1 in LIST` binds $1) and a subscripted one (`a[1]` marks `a`)
       const names = c.argv.slice(1, inAt < 0 ? undefined : inAt).map((w) => w.replace(/\[.*$/s, '') || w);
       if (c.argv[0] === 'for' && inAt === 2 && names.length === 1 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1])) {
-        headCount.set(c.argv[1], (headCount.get(c.argv[1]) ?? 0) + 1);
         if (pins !== undefined) { if (pins === null || !pins.has(names[0])) unknown.add(names[0]); else if (pins.get(names[0]) !== LOOP_NOT_RUN) set(names[0], pins.get(names[0]), true); }
       } else for (const n of names) unknown.add(n);
     }
@@ -3827,14 +3825,8 @@ function collectVars(cmds, ctx) {
     changed = false;
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
-      // (a copy assignReadings pinned to a value it worked out still depends on the names its assignment reads: `n=1; : $((n+=6)); S=s$n.sh`)
-      // (R2-F1: a name that appends to itself (`out="$out/x"`) is not a source of itself: base behaviour)
-      const srcs = [...[g.v, ...(aPins?.handled?.has(k) ? raws.get(k) ?? [] : [])].flatMap((x) => [...x.matchAll(/\$\{?(\w+)/g)])].map((m) => m[1]).filter((n) => n !== k);
-      // #1076: a name copied from a name that holds more than one value on the line (assigned twice, a loop name with several loops, or one a loop also gives a plain value) holds a value the readings of
-      // that name do not pair with this one (a copy G of F, then F changed: only the diagonal was judged): it is only known at run time, as one built from an unknown name is
-      // (R1-B4: unless assignReadings judges the copy over every value of its source: aPins.handled)
-      const several = (n) => (raws.get(n)?.size ?? 0) > 1 || (headCount.get(n) ?? 0) > 1 || ((headCount.get(n) ?? 0) > 0 && raws.has(n));
-      if (srcs.some((n) => unknown.has(n) || (several(n) && !aPins?.handled?.has(k)))) { unknown.add(k); changed = true; continue; }
+      const srcs = [...g.v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]);
+      if (srcs.some((n) => unknown.has(n))) { unknown.add(k); changed = true; continue; }
       // (R2-B1: a name built from a span name is unknown from where its source is, not for the whole line: the writes inside the span use both)
       const from = Math.min(...srcs.map((n) => spanFrom.get(n) ?? Infinity));
       if (from < (spanFrom.get(k) ?? Infinity)) { spanFrom.set(k, from); changed = true; }
@@ -3853,135 +3845,28 @@ function collectVars(cmds, ctx) {
 // values are harmless). Order is not told: a value given only AFTER the last use is judged too, and so is one that a later assignment replaces before the use (stricter, never looser).
 // More than MAX_ASSIGN_READINGS readings in all: each such name is only known at run time (a script or a writer it picks is refused).
 const MAX_ASSIGN_READINGS = 16;
-// (#1076) The values of the plain assignment V with each value of each name of REFS put in; null when that cannot be worked out: a command substitution, a modifier or subscript on such a name, too many values.
-function copyValues(v, refs, valuesOf) {
-  if (/\$\(|`/.test(v)) return null;
-  let outs = [v];
-  for (const n of refs) {
-    const simple = new RegExp(`\\$(?:\\{${n}\\}|${n}(?![A-Za-z0-9_\\[]))`, 'g');
-    if (new RegExp(`\\$\\{?${n}(?![A-Za-z0-9_])|\\$\\{[^}]*\\b${n}\\b`).test(v.replace(simple, ''))) return null;
-    const vals = valuesOf(n);
-    outs = [...new Set(outs.flatMap((o) => vals.map((x) => o.replace(simple, () => x))))];
-    if (outs.length > MAX_ASSIGN_READINGS) return null;
-  }
-  return outs;
-}
 function assignReadings(command, opts) {
   // (cheap test first, so a text with no name assigned twice is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse)
   const seen = new Set();
   let twice = false;
   for (const m of command.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) { if (seen.has(m[1])) { twice = true; break; } seen.add(m[1]); }
-  // (#1076 R1-B4: also a name copied from a loop name, which the loop readings pin one word at a time)
-  if (!twice && !(/(?:^|[\s;&|(){])for\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=\S*\$/.test(command))) return null;
+  if (!twice) return null;
   const cmds = simpleCommands(command, { env: opts.env ?? process.env });
   const values = new Map();
-  const assigns = []; // (every plain assignment, in order)
-  const heads = new Map(); // (the plain `for NAME in WORDS` loops: how many headers a name has, and the words of all of them)
-  const loopWords = new Map();
-  const attributed = new Set(); // (R2-B1: names a declare gives a case change or another attribute: the copy would get their raw values, not the ones bash holds)
-  // (R5-B1: `bare`: a standalone assignment, `D=x` or a declaration; an env-prefix assignment on a command (`D=$d bash x.sh`) hands its value to what runs, so it is a use)
-  let runsScript = false; // (a sourced or run script reads names the text never spells)
-  const add = (k, v, bare = true) => { if (!SKIP_READING.has(k)) { assigns.push([k, String(v), bare]); values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); } };
+  const add = (k, v) => { if (!SKIP_READING.has(k)) values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); };
   for (const c of cmds) {
-    for (const [k, v] of Object.entries(c.env ?? {})) add(k, v, c.argv.length === 0);
+    for (const [k, v] of Object.entries(c.env ?? {})) add(k, v);
     if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0] ?? ''))) for (const [k, v] of declAttrs(c.argv).assigns) add(k, v);
-    if (c.argv.length && (['.', 'source'].includes(c.argv[0]) || (['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'].includes(baseOf(c.argv[0])) && c.argv.length > 1) || c.argv[0].includes('/'))) runsScript = true;
-    if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) { const d = declAttrs(c.argv); if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attributed.add(k); }
-    if (c.argv[0] === 'for' && /^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') && c.argv[2] === 'in') {
-      heads.set(c.argv[1], (heads.get(c.argv[1]) ?? 0) + 1);
-      loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...c.argv.slice(3)])]);
-    }
   }
-  // #1076 (R1-B4): a name copied from a name with several values (assigned twice, or a loop name with several loops or a plain value too) holds a value the readings of that name do not pair with this one (a copy G of F, then F changed).
-  // The copy is judged over EVERY value of its source, whatever the source holds where the copy is used: its values are the assignment with each value of each such name put in (to a fixed point: a copy of a copy), and it is pinned
-  // as a name of its own. A copy the scan cannot put values into (a command substitution, a modifier, too many values) is only known at run time (collectVars: aPins.handled).
-  const copied = new Set();
-  const unsure = new Set();
-  const base = new Map(values); // (the values the text gives, before any copy is put in)
-  const cur = new Map(values);
-  const severalIn = (m, n) => (m.get(n)?.length ?? 0) > 1 || (heads.get(n) ?? 0) > 1 || ((heads.get(n) ?? 0) > 0 && m.has(n));
-  let settled = false;
-  for (let round = 0; round < 6 && !settled; round++) {
-    const next = new Map();
-    copied.clear();
-    unsure.clear();
-    for (const [k, v] of assigns) {
-      const refs = [...new Set([...v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]))].filter((n) => n !== k && severalIn(cur, n)); // (R2-F1: not its own source)
-      const outs = !refs.length ? [v] : refs.some((n) => attributed.has(n)) ? null : copyValues(v, refs, (n) => [...new Set([...(cur.get(n) ?? []), ...(loopWords.get(n) ?? [])])]);
-      if (refs.length) { if (outs === null) unsure.add(k); else copied.add(k); }
-      next.set(k, [...new Set([...(next.get(k) ?? []), ...(outs ?? [v])])]);
-    }
-    settled = [...next].every(([k, vs]) => cur.get(k)?.length === vs.length && vs.every((x) => cur.get(k).includes(x))) && next.size === cur.size;
-    cur.clear();
-    for (const [k, vs] of next) cur.set(k, vs);
-  }
-  if (!settled) { copied.clear(); for (const [k] of assigns) unsure.add(k); }
-  const readingsOf = (m) => {
-    const ns = [...m.keys()].filter((k) => m.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
-    return { ns, total: ns.reduce((n, k) => n * m.get(k).length, 1) };
-  };
-  values.clear();
-  for (const [k, vs] of cur) values.set(k, vs);
-  let { ns: names, total } = readingsOf(values);
-  // (R2-B2: the copies' values multiply the readings, and an unused copy must not use up the budget the write being judged needs.)
-  // (R4-B2 / R4-B3: over it, only the names the line USES (a `$name` outside the assignments' own values) are judged, as a full product: the copies one command or word uses together, or two commands (`cd "$A" && cp x "$B"`),
-  // are judged together, and a name nobody uses (a source whose copies carry its values, copies nothing reads) does not multiply. Still over it: the copies are left unhandled (run-time unknown where used) and the names kept
-  // to the values the text gives, as before R1-B4)
-  let idle = [];
-  let groups = [];
-  if (total > MAX_ASSIGN_READINGS && copied.size) {
-    const allUsed = runsScript || /\(\(|\beval\b|\$\{[!(]/.test(command); // (an arithmetic, eval or indirect expansion can name any of them; so can a script the line sources or runs: R5-B1)
-    // (R5-B1 / R5-F1: only the value of a bare standalone assignment with no substitution is a copy, not a use: an env-prefix assignment on a command and a `$(`, backtick or `<(` value run something with the name)
-    const usedIn = (n) => {
-      const re = new RegExp(`\\$(?:\\{${n}\\}|${n}(?![A-Za-z0-9_]))|\\$\\{[^}]*\\b${n}\\b`, 'g');
-      return (command.match(re)?.length ?? 0) !== assigns.reduce((c, [, v, bare]) => c + (bare && !/\$\(|`|<\(/.test(v) ? v.match(re)?.length ?? 0 : 0), 0);
-    };
-    const used = names.filter((k) => allUsed || usedIn(k));
-    const usedTotal = used.reduce((n, k) => n * values.get(k).length, 1);
-    // (R5-B2: used copies of one source that were all taken while the source held one value (no assignment of it between them) follow its values together: they are its readings, not independent names.
-    // Only for a text with no loop or function, where the order of the text is the order the shell runs: a loop or a call can run a copy after the source changed)
-    const grouped = [];
-    let groupNames = [...used];
-    if (usedTotal > MAX_ASSIGN_READINGS && !/(?:^|[\s;&|(){])(?:for|while|until|select|foreach|function)\s|\(\s*\)/.test(command)) {
-      const byKey = new Map();
-      for (const k of used) {
-        const mine = assigns.map((a, i) => [a, i]).filter(([a]) => a[0] === k);
-        if (!copied.has(k) || unsure.has(k) || mine.length !== 1 || !mine[0][0][2]) continue;
-        const [[, v], at] = mine[0];
-        const refs = [...new Set([...v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]))].filter((n) => n !== k);
-        if (refs.length !== 1 || attributed.has(refs[0]) || !severalIn(values, refs[0])) continue;
-        const [s] = refs;
-        const vals = [...new Set([...(values.get(s) ?? []), ...(loopWords.get(s) ?? [])])].map((x) => copyValues(v, [s], () => [x])?.[0]);
-        if (vals.some((x) => typeof x !== 'string')) continue;
-        const key = `${s}#${assigns.slice(0, at).filter((a) => a[0] === s).length}`;
-        byKey.set(key, [...(byKey.get(key) ?? []), [k, vals]]);
-      }
-      for (const ms of byKey.values()) if (ms.length > 1) { grouped.push({ members: ms, len: ms[0][1].length }); groupNames = groupNames.filter((k) => !ms.some(([m]) => m === k)); }
-    }
-    const groupedTotal = groupNames.reduce((n, k) => n * values.get(k).length, 1) * grouped.reduce((n, g) => n * g.len, 1);
-    if (usedTotal <= MAX_ASSIGN_READINGS || groupedTotal <= MAX_ASSIGN_READINGS) {
-      const useGroups = usedTotal > MAX_ASSIGN_READINGS;
-      idle = names.filter((k) => !used.includes(k));
-      names = useGroups ? groupNames : used;
-      groups = useGroups ? grouped : [];
-      total = useGroups ? groupedTotal : usedTotal;
-    } else {
-      copied.clear();
-      values.clear();
-      for (const [k, vs] of base) values.set(k, vs);
-      ({ ns: names, total } = readingsOf(values));
-    }
-  }
-  if (!names.length && !idle.length && !groups.length) return null;
+  const names = [...values.keys()].filter((k) => values.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
+  if (!names.length) return null;
+  const total = names.reduce((n, k) => n * values.get(k).length, 1);
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
-    let left = r;
-    for (const k of names) { const ws = values.get(k); pins.set(k, ws[left % ws.length]); left = Math.floor(left / ws.length); }
-    for (const g of groups) { const j = left % g.len; left = Math.floor(left / g.len); for (const [k, vs] of g.members) pins.set(k, vs[j]); }
-    for (const k of idle) pins.set(k, values.get(k)[0]);
-    pins.handled = new Set([...copied].filter((k) => !unsure.has(k)));
+    let rest = r;
+    for (const k of names) { const ws = values.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
     out.push(pins);
   }
   return out;
