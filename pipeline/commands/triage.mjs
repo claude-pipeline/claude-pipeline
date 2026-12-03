@@ -1181,7 +1181,8 @@ async function roundRequest(rest, ctx) {
     // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file, unless --ask issued the normal round dialog with the refusal (one click, not two).
     const tripped = tripWireOf({ state, config, root, head, k, shown, gh, longReview });
     const { wire } = tripped;
-    const processReview = tripped.processReview === null || prediction.length === 0 ? tripped.processReview : { ...tripped.processReview, summary: [tripped.processReview.summary, ...prediction].join('\n') };
+    const withPrediction = (review) => (review === null || prediction.length === 0 ? review : { ...review, summary: [review.summary, ...prediction].join('\n') });
+    let processReview = withPrediction(tripped.processReview);
     if (wire.tripped && values['after-process-review'] !== true) {
       // #855: the refusal IS the process review: record that it was issued for this head and round, so --after-process-review is honoured only after it (the dialog then says the owner chose).
       let recorded = true;
@@ -1195,6 +1196,7 @@ async function roundRequest(rest, ctx) {
       const tripVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: false });
       // Only once the record is saved: the typed --after-process-review path is refused without it, and a Yes click would grant the round without it.
       const tripAsk = values.ask !== true ? {} : !recorded ? { ask: null, askSkipped: 'the process-review record could not be saved, so no ask is issued (run the command again)' } : askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: tripVariant }), ctx });
+      if (tripAsk.ask && tripped.summarize) processReview = withPrediction(tripped.summarize(true)); // its wording names the click only when a dialog was issued
       return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(tripAsk.ask ? { ...shown, line, dialogVariant: tripVariant } : {}), ...tripAsk, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
     }
     // #855: the flag claims the owner chose one more round at the process review; it is honoured only when the trip-wire refusal above ran first at this head for this round.
@@ -1230,7 +1232,8 @@ function tripWireOf({ state, config, root, head, k, shown, gh, longReview }) {
         fixScope = fixRoundScope({ files: measured.files, configs });
       }
     } catch { /* not measured: the line is left out */ }
-    return { wire, processReview: processReviewSummary({ rounds: shown.rounds ?? roundsFrom(state), cost: shown.cost ?? null, open: shown.open, notClean: shown.notClean, wire, fixScope, baseNote, nextRound: k, longReview, recommend: shown.recommend }) };
+    const summarize = (askIssued) => processReviewSummary({ rounds: shown.rounds ?? roundsFrom(state), cost: shown.cost ?? null, open: shown.open, notClean: shown.notClean, wire, fixScope, baseNote, nextRound: k, longReview, recommend: shown.recommend, askIssued });
+    return { wire, processReview: summarize(false), summarize };
   } catch {
     return { wire: { tripped: false, reviewed: 0, max: null, acceptsByRound: [], reasons: [] }, processReview: null };
   }

@@ -323,6 +323,7 @@ test('triage round-request --ask --after-process-review after a real trip: the d
   assert.equal(refused.output.error, 'trip-wire');
   // failure caught: a tripped first call that issues no dialog forces a second ask (two clicks), or the fallback loses its line
   assert.match(refused.output.line, /Extra review round needed/);
+  assert.match(refused.output.processReview.summary, /by the click on the dialog below/, 'an issued dialog: the summary names the click');
   assert.ok(refused.output.ask, 'the refusal issues the normal round dialog');
   assert.equal(refused.output.dialogVariant, 'round-v2-extra-round', 'a pending BLOCKING item at counted round 3: extra-round is recommended, and the dialog is not round-v2-chosen');
   assert.deepEqual(refused.output.ask.questions[0].options.map((o) => o.label), ['Yes, one more round (Recommended)', 'No']);
@@ -351,7 +352,8 @@ test('triage round-request --ask --after-process-review after a real trip: the d
 });
 
 // failure caught: the ask is issued although the process-review record was not saved, so a Yes click grants a round the typed --after-process-review path refuses
-test('triage round-request --ask on a tripped wire: when the process-review record cannot be saved, no ask and no line are issued (nothing written)', async (t) => {
+// (a read-only folder blocks nothing on Windows or for root, so the failing save cannot be made there)
+test('triage round-request --ask on a tripped wire: when the process-review record cannot be saved, no ask and no line are issued (nothing written)', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
   const s = triageWorld(CHAT('review:\n  trip_wire_extra_rounds: 1\n'), {}, { secondRound: true });
   const home = newHome();
   const dir = join(s.repo.dir, '.review');
@@ -364,6 +366,7 @@ test('triage round-request --ask on a tripped wire: when the process-review reco
   assert.match(r.output.askSkipped, /could not be saved/);
   assert.equal('line' in r.output, false);
   assert.match(r.output.warnings.join(';'), /process-review record could not be saved/);
+  assert.doesNotMatch(r.output.processReview.summary, /click/, 'no dialog was issued: the summary does not point to one');
   assert.deepEqual(asks(home), []);
 });
 
