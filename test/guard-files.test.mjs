@@ -2795,6 +2795,8 @@ const FLAG_1032 = {
   // R5-B3: the option as a shorthand and as a quoted key (the allow row below is a `.flags` data field)
   'f7.mjs': 'const fs = require("fs"); const flag = "w"; ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { flag }))',
   'f8.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { "flag": "w" }))',
+  // R6-B1: a block comment between the key and its colon
+  'f9.mjs': 'const fs = require("fs"); ["/repo/.review/state.json"].forEach(p => fs.readFileSync(p, { flag /* open mode */ : "w+" }))',
 };
 // R5-B3 (#1072): a `.flags` field of parsed data and a comment that says flags are not an option of a call
 const FLAGS_DATA_1032 = 'const fs = require("fs"); // the flags of the run\nconsole.log(JSON.parse(fs.readFileSync("/repo/.review/state.json", "utf8")).flags)';

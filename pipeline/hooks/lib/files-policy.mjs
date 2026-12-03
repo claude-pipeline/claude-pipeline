@@ -4143,7 +4143,7 @@ const INLINE_NODE_METHODS = new Set(['readFileSync', 'existsSync', 'readdirSync'
 // #1032: WRITE_HINT on the text of a JavaScript program (a script file, fed text or `node -e` code): there `=>` (an arrow) and a comparison `>` / `>=` before a number are no shell redirects, so just those are blanked first (any other `>`, as in
 // `'> /path'`, stays), as inlineNodeReadOnly does for its own shape. Only when the runner is a JavaScript runtime (`runner`: the interpreter's base name as the call site knows it; another language's `open F, ">F"` next to a hash `=>` writes,
 // and an unknown runner is not one), the text is plainly JavaScript, cannot hand a string to a shell (INLINE_NODE_WORDS: a child process, a template, `process`; or a system / exec / spawn / print word of another language) and holds no backslash
-// (`\x65xecSync`, an octal escape, `\u` spell any word): anything else keeps the redirect reading, since `exec('echo x > F')` and an awk `print > "F"` really write.
+// (`\x65xecSync`, an octal escape, `\u` spell any word) and no `/*` (R6-B1: a block comment between an option key and its colon hides the key from JS_WRITE_OPTION): anything else keeps the redirect reading, since `exec('echo x > F')` and an awk `print > "F"` really write.
 const JS_RUNTIME = /^(?:node|nodejs|bun|deno|tsx|ts-node)$/;
 const JS_TEXT = /\b(?:require|console|JSON|const|let)\b|=>/;
 const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subprocess|eval|qx|sh|bash|zsh)\b/i;
@@ -4151,7 +4151,7 @@ const SHELL_OUT_WORDS = /\b(?:system|popen\w*|exec\w*|spawn\w*|print|printf|subp
 // they open) and a hard or symbolic link (`linkSync(a, b)`). JavaScript text that holds either is a write.
 const JS_WRITE_OPTION = /\bflags?\s*(?::|=(?![=>]))|['"`]flags?['"`]|[{,]\s*flags?\s*[,}]|\b(?:sym)?link(?:Sync)?\s*\(/i;
 function programWriteHint(text, runner) {
-  const jsOnly = JS_RUNTIME.test(runner ?? '') && JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !text.includes('\\');
+  const jsOnly = JS_RUNTIME.test(runner ?? '') && JS_TEXT.test(text) && !INLINE_NODE_WORDS.test(text) && !SHELL_OUT_WORDS.test(text) && !text.includes('\\') && !text.includes('/*');
   return WRITE_HINT.test(jsOnly ? text.replace(/=>|>=?(?=\s*\d)/g, ' ') : text) || (jsOnly && JS_WRITE_OPTION.test(text));
 }
 // The runner of an inline-code command for programWriteHint: the one interpreter word of its argv when every interpreter word is a JavaScript runtime, else '' (no blanking).
