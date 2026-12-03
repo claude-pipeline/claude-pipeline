@@ -444,3 +444,4 @@ full record.
 - 2026-12-02 · #1126 · PR summary keeps an earlier pushed-while-ready line when the check reaches no verdict (#832 #863) · risk high · rounds 7 · arbiter 7 (fix-verify 4, opus 5) · closed · Codex 7d: 944 runs (376 high)
 - 2026-12-02 · #1072 · Guard: node program text '=>' / '>' is no shell redirect (#1032); #746 loop and source shapes · risk high · rounds 5 · arbiter 5 (opus 3) · blocked · Codex 7d: 946 runs (378 high)
 2026-12-03 · #1072 · guard: a loop name also assigned plainly and a name used after sourcing a plain env file (#746 D/E) · risk high · rounds 9 · arbiter 9 (opus 6) · awaiting-owner-merge · Codex 7d: 991 runs (393 high)
+- 2026-12-03 · #1147 · Late extra rounds: one click instead of two (trip-wire dialog) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1047 runs (409 high)
