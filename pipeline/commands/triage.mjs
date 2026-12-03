@@ -1178,7 +1178,7 @@ async function roundRequest(rest, ctx) {
       warnings.push(`the ask could not be summarised (${asciiLine(err?.message, 160)}): the line above still stands`);
     }
     if (prediction.length > 0) shown = { ...shown, summary: [shown.summary, ...prediction].filter(Boolean).join('\n') };
-    // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file.
+    // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file, unless --ask issued the normal round dialog with the refusal (one click, not two).
     const tripped = tripWireOf({ state, config, root, head, k, shown, gh, longReview });
     const { wire } = tripped;
     const processReview = tripped.processReview === null || prediction.length === 0 ? tripped.processReview : { ...tripped.processReview, summary: [tripped.processReview.summary, ...prediction].join('\n') };
@@ -1189,7 +1189,10 @@ async function roundRequest(rest, ctx) {
       } catch (err) {
         warnings.push(`the process-review record could not be saved (${asciiLine(err?.message, 160)}): --after-process-review will be refused until it is`);
       }
-      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
+      // --ask: the refusal also issues the normal round dialog (the process review is pasted above it), so the owner answers with ONE click; the typed --after-process-review path stays.
+      const tripVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: false });
+      const tripAsk = values.ask === true ? askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: tripVariant }), ctx }) : {};
+      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(tripAsk.ask ? { line, dialogVariant: tripVariant } : {}), ...tripAsk, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
     }
     // #855: the flag claims the owner chose one more round at the process review; it is honoured only when the trip-wire refusal above ran first at this head for this round.
     const issued = stored.processReviewIssued;

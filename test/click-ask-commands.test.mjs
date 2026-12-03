@@ -321,6 +321,21 @@ test('triage round-request --ask --after-process-review after a real trip: the d
   const refused = await run(tripped, {});
   assert.equal(refused.exitCode, 1, JSON.stringify(refused.output));
   assert.equal(refused.output.error, 'trip-wire');
+  // failure caught: a tripped first call that issues no dialog forces a second ask (two clicks), or the fallback loses its line
+  assert.match(refused.output.line, /Extra review round needed/);
+  assert.ok(refused.output.ask, 'the refusal issues the normal round dialog');
+  assert.match(refused.output.dialogVariant, /^round-v2-(extra-round|follow-up|park)$/, 'a normal round variant, not round-v2-chosen');
+  assert.equal(refused.output.ask.questions[0].question.endsWith(refused.output.line), true, 'the ask file shows exactly the printed line');
+  assert.equal(presentedRoundRequest(refused.output.ask.questions[0].question).pr, PR);
+  const refusedLegacy = await run(tripped, { PIPELINE_ROUND_DIALOG: 'legacy' });
+  assert.equal(refusedLegacy.exitCode, 1);
+  assert.equal(refusedLegacy.output.dialogVariant, 'round-v1');
+  const clicksOff = await run(triageWorld(CHAT('review:\n  trip_wire_extra_rounds: 1\nowner_go:\n  click: off\n'), {}, { secondRound: true }), {});
+  assert.equal(clicksOff.exitCode, 1, JSON.stringify(clicksOff.output));
+  assert.equal(clicksOff.output.error, 'trip-wire');
+  assert.equal(clicksOff.output.ask, null);
+  assert.match(clicksOff.output.askSkipped, /owner_go\.click is off/);
+  assert.equal('line' in clicksOff.output, false, 'no ask, no line: the typed path');
   const after = await run(tripped, {}, '--after-process-review');
   assert.equal(after.exitCode, 0, JSON.stringify(after.output));
   assert.equal(after.output.dialogVariant, 'round-v2-chosen');
