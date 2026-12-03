@@ -2329,3 +2329,24 @@ test('#965: a variable program that is find, tmux or a SQL client is not plain',
     'PSQL=/opt/homebrew/opt/libpq/bin/psql; launchctl list; "$PSQL" -c \'select 1\'']) assert.equal(decide(l), 'deny', l);
   assert.equal(decide('N=/tmp/h/tool; launchctl list; "$N" version'), 'allow'); // twin
 });
+
+// ---- #991: a package runner's directory is no file the line names ------------------------------------------------------------------------------------------------------------------
+// The failure caught: the runner's directory (`npx --cache c`) recorded as a file write would make `bash c` after it "a script the line wrote" (refused in both guards), and the git guard would not refuse the 17th record
+// (its truncated-line refusal is the only place the over-cap line is stopped there). npm creates a DIRECTORY `c` with a log in it: it writes no content to a name the line can run.
+test('#991: a runner directory is a directory record, never a script the line wrote: running a file of that name after it is judged as the file on disk', () => {
+  for (const line of ['npx --cache n.sh -c true', 'npx --prefix n.sh ls', 'npx --logs-dir n.sh ls', 'npm_config_cache=n.sh npx ls']) {
+    const wrote = simpleCommands(`${line}; bash n.sh`).flatMap((c) => c.wrapperOuts ?? []);
+    assert.ok(wrote.some((o) => o.dir === true && o.target === 'n.sh'), `${line}: the parser must emit the directory entry first`); // (else the no-record assertions below are vacuous)
+    allowBoth(`${line}; bash n.sh`);
+  }
+  allowBoth('npx --cache c ls; bash c');
+  // twin: the same name as a FILE a wrapper wrote (time -o) is a script the line wrote: refused as on main
+  denyBoth((bad) => `echo '${bad}' > n.sh; npx --cache n.sh -c true; bash n.sh`);
+});
+
+test('#991: the git guard refuses a line with 17 directory records (its truncated-line refusal), as the files guard does; 16 are allowed', () => {
+  const dirs = (n) => `npx ${Array.from({ length: n }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`;
+  assert.equal(git(dirs(17), fakeFs(GIT_ROOT, {})).decision, 'deny');
+  assert.match(git(dirs(17), fakeFs(GIT_ROOT, {})).reason, /more than 16 possible output files/);
+  assert.equal(git(dirs(16), fakeFs(GIT_ROOT, {})).decision, 'allow');
+});

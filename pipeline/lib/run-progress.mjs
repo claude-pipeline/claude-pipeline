@@ -68,11 +68,21 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
 // there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
-// `retry`: the summary write waits out a rate limit (the comment, summary and checkpoint commands opt in;
-// the run recorder never does, so merge, update-branch and cost never sleep).
+// `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
+// A retry re-runs the READ and the build (re-read, build, resumed stamp), so a wait of up to a minute never leaves a body built on a comment another writer has since changed (#276).
+// A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
-  const fresh = readSummaryComment(gh, pr, { prNode });
-  if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
+  const read = () => {
+    const fresh = readSummaryComment(gh, pr, { prNode });
+    if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
+    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead }) };
+  };
+  const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
+  return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent });
+}
+
+// The record to write on the fresh read `fresh`, with the resumed stamp when the read or the caller's first read was unreadable. -> { out, warnings }
+function buildRecord({ fresh, record, host, now, firstRead }) {
   let out = typeof record === 'function' ? record(fresh) : record;
   const warnings = [];
   if (!out.resumed) {
@@ -85,6 +95,11 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       out = { ...out, resumed: cleanStamp(firstRead.record.resumed) ?? stampResumed({ host, now, head: out.head }) };
     }
   }
+  return { out, warnings };
+}
+
+// The event post and the write of the record built on `fresh`: one pass, never retried.
+function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent }) {
   let eventPosted = false;
   const postEventFor = (r) => {
     if (r.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
@@ -94,7 +109,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
   };
   postEventFor(out);
   try {
-    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
     // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
@@ -149,7 +164,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
-    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
   }
 }
 

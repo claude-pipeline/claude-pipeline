@@ -13,11 +13,13 @@ import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createCommentsGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { retrying } from '../pipeline/lib/gh-retry.mjs';
+import { GhError } from '../pipeline/lib/proc.mjs';
 import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
-import { adoptPublishedGrants, compareHistory, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
+import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
 
@@ -202,6 +204,46 @@ test('publishTriage: a failed upsert leaves the baseline alone', (t) => {
   assert.equal(readBaseline(root, 7), null);
 });
 
+// #276: a rate-limited READ waits and is re-run with its checks; a rate-limited WRITE is never retried (it may have landed). `gh` below models upsertComment's own retry option, as github.mjs does.
+const RATE_LIMIT = () => new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)', args: ['api'] });
+function rateLimitedGh(gh, { onWait = () => {}, limit }) {
+  gh.retrying = (fn) => retrying(fn, { sleep: onWait, log: () => {}, now: () => 0 });
+  const list = gh.listComments;
+  const write = gh.upsertComment;
+  let reads = 0;
+  let writes = 0;
+  gh.listComments = (...a) => { reads += 1; if (limit === 'read' && reads === 1) throw RATE_LIMIT(); return list(...a); };
+  gh.upsertComment = (pr, marker, body, opts) => {
+    const run = () => { writes += 1; if (limit === 'write' && writes === 1) throw RATE_LIMIT(); return write(pr, marker, body); };
+    return opts?.retry ? gh.retrying(run) : run();
+  };
+  return { writes: () => writes };
+}
+
+test('publishTriage: a rate-limited read that waits is re-checked: another checkout published during the wait -> stale-publication, nothing written', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const theirs = change(s0, 'R1-B1', { reason: 'theirs' });
+  const { writes } = rateLimitedGh(gh, { limit: 'read', onWait: () => { gh.comments[0].body = triageBody(theirs); } });
+  assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e.output?.error === 'stale-publication');
+  assert.equal(writes(), 0, 'nothing of ours was sent');
+  assert.equal(reviewContentHash(published(gh.comments[0].body)), reviewContentHash(theirs), 'their publication is still what the PR holds');
+  assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
+});
+
+test('publishTriage: a rate-limited upsert is sent once and thrown (it may have landed): no retry, the baseline is not written', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const { writes } = rateLimitedGh(gh, { limit: 'write' });
+  assert.throws(() => publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) }), (e) => e instanceof GhError);
+  assert.equal(writes(), 1, 'the write was not repeated after the rate limit');
+  assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
+});
+
 // ---- published history: rounds and owner grants are add-only (plan 2026-11-12-legacy-round-grants.md, A) ---------------------------------
 
 const GRANT = { grantId: 'g-3', k: 3, quote: 'extra round', ownerTs: '2026-11-05T10:00:00.000Z' };
@@ -248,6 +290,14 @@ test('historyPreserved / compareHistory: rounds by identity, grants add-only, de
   const gap = { ...history(3), rounds: history(3).rounds.filter((r) => r.n !== 2) };
   assert.equal(compareHistory(history(3), gap), 'diverged');
   assert.equal(compareHistory(history(0), history(0)), 'in-sync');
+});
+
+test('decisionsDiff: cache provenance counts only for an ACCEPT (triage.mjs#isNewAccept), not for a dismissal', () => {
+  const pub = (decision, by) => change(history(1), 'R1-B1', { final: decided({ decision, by }) });
+  for (const decision of ['REJECT', 'FOLLOW-UP']) {
+    assert.deepEqual(decisionsDiff(pub(decision, 'cache'), pub(decision, 'judge')), { same: true, differing: [] }, `a ${decision} held from the cache locally equals the judge's`);
+  }
+  assert.deepEqual(decisionsDiff(pub('ACCEPT', 'cache'), pub('ACCEPT', 'judge')), { same: false, differing: ['R1-B1'] }, 'a cached ACCEPT is not a new accept');
 });
 
 test('adoptPublishedGrants: copies the PR\'s grant (and its admission) onto an identity-equal round and touches nothing else', () => {

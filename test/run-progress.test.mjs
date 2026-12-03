@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
@@ -641,4 +642,63 @@ for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a st
   assert.equal(after.record.cost, undefined);
   assert.equal(after.cost.mode, 'bookings');
   assert.equal(JSON.stringify(after.cost.cost.total), total, 'the PR total is the frozen base plus the bookings, as before');
+});
+
+// ---- #276: a rate-limit retry re-runs the read and the build; a rate-limited write is never retried (it may have landed) ------------------------------------
+
+// The real github wrapper over a scripted gh that REMEMBERS the comments. The FIRST call of `limited` ('list' = the comment listing, 'PATCH', 'POST' = the event) answers a
+// secondary rate limit; with `stored` GitHub kept that write and still answered the limit. `duringWait` runs inside the (faked) wait, the moment another writer gets in.
+function limitedGh(initial, limited, { duringWait = () => {}, stored = false } = {}) {
+  const comments = initial.map((c) => ({ ...c }));
+  const calls = { list: 0, PATCH: 0, POST: 0 };
+  const LIMIT = { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+  const reply = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: '' });
+  const ghFn = (args, opts) => {
+    const line = args.join(' ');
+    if (args[0] === 'repo') return reply({ nameWithOwner: ID.repo, defaultBranchRef: { name: 'main' }, url: 'https://github.com/acme/widgets' });
+    if (line === 'api user -q .login') return { code: 0, stdout: 'me\n', stderr: '' };
+    const verb = line.includes('comments --paginate') ? 'list' : line.startsWith('api -X PATCH') ? 'PATCH' : line.startsWith('api -X POST') ? 'POST' : null;
+    if (!verb) throw new Error(`unexpected ${line}`);
+    calls[verb] += 1;
+    const limit = limited === verb && calls[verb] === 1;
+    if (verb === 'list') return limit ? LIMIT : reply(comments);
+    if (limit && !stored) return LIMIT;
+    const body = JSON.parse(opts.input).body;
+    let target = verb === 'PATCH' ? comments.find((c) => `repos/${ID.repo}/issues/comments/${c.id}` === args[3]) : null;
+    if (target) target.body = body;
+    else comments.push(target = { id: 200 + comments.length, user: { login: 'me' }, body });
+    return limit ? LIMIT : reply({ id: target.id, html_url: `https://x/${target.id}` });
+  };
+  const gh = createGitHub({ cwd: process.cwd(), env: {}, ghFn, retry: { sleep: () => duringWait(comments), log: () => {}, now: () => 0 } });
+  return { gh, comments, calls };
+}
+const storedRecord = (comments) => readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record;
+const seededPlain = () => ({ id: 7, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord(plain())}` });
+const rateLimited = (e) => e?.name === 'GhError' && /rate limit/.test(e.message);
+
+test('writeRunRecord { retry: true }: a rate-limited first READ is re-run after the wait, so the single write carries what another writer put on the record meanwhile', () => {
+  const other = applyCheckpoint(plain(), { detail: 'from the other writer' }, { host: 'pc-2', now: NOW });
+  const { gh, comments, calls } = limitedGh([seededPlain()], 'list', { duringWait: (list) => { list[0].body = `${MARKERS.summary}\n\n${encodeRecord(other)}`; } });
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(calls.PATCH, 1, 'one write');
+  assert.equal(storedRecord(comments).detail, 'from the other writer', 'built on the read after the wait, so the other writer\'s change survives');
+  assert.equal(storedRecord(comments).step, 'review', 'and this writer\'s own change is on it');
+});
+
+test('writeRunRecord { retry: true }: a rate-limited PATCH (stored by GitHub) is sent once and thrown: no second PATCH, one history entry', () => {
+  const { gh, comments, calls } = limitedGh([seededPlain()], 'PATCH', { stored: true });
+  const before = storedRecord(comments).history.length;
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  assert.throws(() => writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW }), rateLimited);
+  assert.equal(calls.PATCH, 1, 'the write is not retried: it may have landed');
+  assert.equal(storedRecord(comments).history.length, before + 1, 'the checkpoint is on the history once, not twice');
+});
+
+test('writeRunRecord { retry: true }: a rate-limited run-resumed event POST is posted once and thrown, and no record is written', () => {
+  const { gh, comments, calls } = limitedGh([{ id: 7, user: { login: 'me' }, body: INVALID_BODY }], 'POST');
+  assert.throws(() => writeRunRecord(gh, PR, { record: plain(), retry: true, host: 'pc-1', now: NOW }), rateLimited);
+  assert.equal(calls.POST, 1, 'the event is not posted a second time');
+  assert.equal(calls.PATCH, 0, 'the record was not written without its event');
+  assert.equal(comments[0].body, INVALID_BODY, 'the unreadable comment stays unreadable, which the merge gate reads as unchecked');
 });

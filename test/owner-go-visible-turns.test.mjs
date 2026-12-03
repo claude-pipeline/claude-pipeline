@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, ROUND_UNRECORDED_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
+  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, PASTED_NUDGE, ROUND_UNRECORDED_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, link, linesOf, mergeRequest, pastRoundRequest, roundRequest, rulingRequest, runHook } from './helpers/owner-go.mjs';
 
@@ -224,6 +224,53 @@ test('#191 B1: the hook prints the queued nudge and records nothing for a queued
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`);
   // a typed ruling-shaped prompt with no ask keeps the ruling nudge
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept' }).stdout, `${RULING_NUDGE}\n`);
+});
+
+// #497: a "merge" typed together with a pasted merge request block binds nothing (the binding is to a bare "merge" right after THIS session's reply that ENDS with the lines). Without the line the owner's "merge" looked like it worked until `P merge` refused it.
+test('#497: a request block plus an approval word in the prompt gets the pasted nudge and no record, whoever showed the block; a bare typed "merge", or a quoted block with no approval word, does not', (t) => {
+  const OTHER = mergeRequest(77, 'f'.repeat(40), ITEMS);
+  const pasted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge` });
+  assert.equal(pasted.status, 0);
+  assert.equal(pasted.record, null, 'nothing is recorded from pasted text');
+  assert.equal(pasted.stdout, `${PASTED_NUDGE}\n`);
+  const typed = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: 'merge' });
+  assert.notEqual(typed.record, null, 'the typed word still records');
+  assert.doesNotMatch(typed.stdout, /typed together with a pasted request block/);
+  const own = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${MERGE_ASK}\nmerge` });
+  // R1-F2: the multi-line prompt records nothing even when this session showed the lines, so the owner is told (the same line, whoever showed the block)
+  assert.equal(own.record, null, 'a block pasted back with "merge" records nothing');
+  assert.equal(own.stdout, `${PASTED_NUDGE}\n`, 'this session\'s own block pasted back with "merge" is said too');
+  // R1-F1: a block quoted as context with a question and no approval word is not an answer: no line
+  const quoted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `The other session ended with:\n${OTHER}\nWhat is still blocking it?` });
+  assert.equal(quoted.record, null);
+  assert.equal(quoted.stdout, '', 'no approval word outside the request lines: nothing said');
+  // R2-B2: a pasted transcript (a glyph-prefixed "merge" line, then more text) is no answer; the approval is the prompt's LAST line and typed without a prompt glyph
+  const idle = [prompt('ship it'), said('nothing to ask')];
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge\nWhy did that fail?` }).stdout, '', 'a quoted transcript with a question after it');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge` }).stdout, '', 'a glyph-prefixed merge is a copied transcript line');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\nmerge\nWhy did that fail?` }).stdout, '', 'the approval word is not the last line');
+  // R3-B1: the approval typed FIRST with the block pasted below it (nothing but request lines after it) records nothing either, so the line is said; any other line after the block keeps it silent
+  const block = OTHER.split('\n').slice(1).join('\n'); // (the Head and Ready lines only: the helper's first line is prose)
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}\nWhy did that fail?` }).stdout, '', 'a line that is no request line after the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `❯ merge\n${block}` }).stdout, '', 'a glyph-prefixed first line is a copied transcript line');
+  // R4-B1: the closing block `P merge --dry-run --owner-go` prints can also carry Rulings, Areas and Hold lines above its Head and Ready lines; those are part of the block too, but an Areas line alone is no request
+  const [, headLine, readyLine] = OTHER.split('\n');
+  const held = ['Areas substitute', 'Hold ev-1 by octocat at 2026-12-01T10:00:00Z', headLine.replace(' · repo', ' · hold ev-1 · repo'), readyLine].join('\n');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${held}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then a block with Areas and Hold lines');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\nAreas substitute` }).stdout, '', 'an Areas line alone is no merge request');
+  // an approval word that is only part of a question is no approval either
+  assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
+  // the pasted block does not take over a block this session did show: both present, only the unseen one counts
+  const both = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.equal(both.stdout, `${PASTED_NUDGE}\n`);
+  assert.equal(both.record, null);
+  // R1-B4: the last reply ended with a ruling request, so the pasted block is also "recorded" as a ruling answer: the pasted line must still be said
+  const afterRuling = runHook(t, { entries: [prompt('ship it'), said(RULING_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.doesNotMatch(afterRuling.stdout, /"merge" is recorded/, 'nothing is approved from pasted text');
+  assert.match(afterRuling.stdout, /the owner's ruling is recorded/);
+  assert.ok(afterRuling.stdout.includes(PASTED_NUDGE), afterRuling.stdout);
 });
 
 test('#191 F3/F6: the nudge text tells the agent what happened and what to do', () => {

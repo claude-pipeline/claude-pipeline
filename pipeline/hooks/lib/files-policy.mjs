@@ -2561,13 +2561,15 @@ const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors
 function writeTargetsOf(c, next) {
   const out = [];
   for (const r of c.redirects ?? []) if (WRITE_OPS.has(r.op)) out.push({ kind: 'redirect', op: r.op, fd: r.fd, target: r.target });
-  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, dir: o.dir === true });
+  for (const o of wrapperTargetsOf(c, next)) out.push({ kind: 'wrapper', op: '>>', target: o.target, wrapper: o.wrapper, chdir: o.chdir, dyn: o.dyn === true, ...(o.dir === true ? { dir: true, layout: o.layout, via: o.via, strict: o.strict === true, tree: o.tree === true, up: o.up === true } : {}) });
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
 const fileTarget = (r) => typeof r.target === 'string' && r.target !== '' && r.target !== '/dev/null' && (r.kind === 'wrapper' || !FD_DUP.test(r.target));
 // what a wrapper's own file is called in a refusal
 const WRAPPER_FILE = { time: 'output', nohup: 'output', flock: 'lock' };
+// (#991) what npm puts in its cache directory (npm 11: logs, content, npx installs, the TUF root, the update notifier's stamp): each is judged as its own path, so a linked child that leads into a protected directory is caught
+const NPM_CACHE_CHILDREN = ['_logs', '_cacache', '_npx', '_tuf', '_update-notifier-last-checked'];
 // xargs is unwrapped by the parser, so its name only survives in the raw text.
 // (#618: a quote opens a word too: `env -S 'xargs rm'`, `rg --pre 'xargs rm'`, `git -c core.pager='xargs rm'` hand the quoted text to a shell)
 const LOG_WRAPPERS = new Set(['script', 'time', 'screen']); // (#902 R4-8: the wrappers whose own file the hooks-mention rule counts as a write)
@@ -5923,6 +5925,7 @@ function evaluateBashForFilesFrame(command, opts) {
     for (const [ci, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       for (const r of writeTargetsOf(c, cmds[ci + 1])) {
+        if (r.dir && r.layout === 'prefix' && !r.strict) continue; // (#991 Rule C: npm writes nothing into its --prefix: the unknown-directory rules below ask a file's questions)
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
         const e = expandRefs(r.target ?? '', ctx);
@@ -5989,6 +5992,52 @@ function evaluateBashForFilesFrame(command, opts) {
     if (!e || /[$`(){}\\]/.test(e) || (e.startsWith('~') && !isAbs(e))) return null;
     return landings(e, dirs);
   };
+  // (R3-B2) the node_modules of the workspaces a project directory declares in its package.json (`workspaces`: an array, or { packages }), as far as cheap: a literal path, or segments with a `*` / `**` read from the directory listings, at most 64 found. (R4-B1) A limit that cuts the walk (64 workspaces found, 32 patterns, 256 entries of a `*` listing, 2000 directories listed, depth 12) makes the list incomplete: null, and the caller refuses. (R4-B2) A segment with any character beyond [A-Za-z0-9._-] (a leading `@` and `*` aside) reads as `*`; a directory that cannot be read cuts the walk too (over-reading is allowed, a missed workspace is not).
+  // Read with the guard's own readText / readDir; a package.json that is missing, too big or not JSON declares none.
+  const workspaceModules = (proj) => {
+    let ws;
+    try { ws = JSON.parse(ctx.readText(pathsFor().join(proj, 'package.json')) ?? 'null')?.workspaces; } catch { return []; }
+    if (ws && !Array.isArray(ws)) ws = ws.packages;
+    if (!Array.isArray(ws)) return [];
+    const found = [];
+    let cut = false;
+    let dirsRead = 0;
+    // (R5-B2) npm's map-workspaces takes a match only when it is a directory holding a package.json: a file, or a directory without one, is no target and costs nothing of the 64
+    const isPkg = (d) => { const pj = pathsFor().join(d, 'package.json'); return ctx.readText(pj) !== null || ctx.api.existsSync(pj); };
+    const walk = (base, segs, depth) => {
+      if (!segs.length) { if (!isPkg(base)) return; if (found.length >= 64) { cut = true; return; } found.push(pathsFor().join(base, 'node_modules')); return; }
+      const [sg, ...rest] = segs;
+      if (sg === '.' || sg === '') return walk(base, rest, depth + 1);
+      if (/^@?[A-Za-z0-9._-]+$/.test(sg)) return walk(pathsFor().join(base, sg), rest, depth + 1);
+      if (sg === '**') walk(base, rest, depth + 1); // (zero levels)
+      checkDeadline(ctx.budget);
+      const names = ctx.readDir(base);
+      if (names === false) cut = true; // (R4-B1: a read error is an unknown list)
+      if (!Array.isArray(names)) return;
+      if (depth > 12 || ++dirsRead > 2000) { cut = true; return; } // (R5-F1: a `**` walk over a source tree is bounded by the directories it lists and their depth, not by the 64 workspaces)
+      if (sg === '**') { for (const n of names) if (n !== 'node_modules' && !n.startsWith('.')) walk(pathsFor().join(base, n), segs, depth + 1); return; }
+      const re = new RegExp(`^${/^@?[A-Za-z0-9._*-]+$/.test(sg) ? sg.split('*').map(escapeRe).join('.*') : '.*'}$`, 'i'); // (npm's glob ignores case on darwin / win32: over-reading is allowed)
+      if (names.length > 256) cut = true;
+      for (const n of names.slice(0, 256)) if (n !== 'node_modules' && re.test(n)) walk(pathsFor().join(base, n), rest, depth + 1);
+    };
+    // (R5-B1) brace groups are expanded into separate patterns BEFORE the split on '/' (`packages/{api,clients/web}` is two paths); more than 32 patterns, a nested or unbalanced group: the list is incomplete
+    const pats = [];
+    const expand = (q, from) => {
+      if (pats.length > 32) { cut = true; return; }
+      const i = q.indexOf('{', from);
+      if (i < 0) { pats.push(q); return; }
+      const j = q.indexOf('}', i);
+      const inner = j < 0 ? '' : q.slice(i + 1, j);
+      if (j < 0 || inner.includes('{')) { cut = true; pats.push(q); return; }
+      if (!inner.includes(',')) { if (inner.includes('/')) cut = true; expand(q, j + 1); return; } // ({x} alone is no alternation: the segment reads as `*` below)
+      for (const alt of inner.split(',')) expand(q.slice(0, i) + alt + q.slice(j + 1), i);
+    };
+    if (ws.length > 32) cut = true;
+    for (const w of ws.slice(0, 32)) if (typeof w === 'string' && !w.startsWith('!') && !isAbs(w)) expand(toPosix(w), 0);
+    for (const q of pats.slice(0, 32)) walk(proj, q.split('/'), 0);
+    if (pats.length > 32) cut = true;
+    return cut ? null : found;
+  };
   // one body for a redirect's target and a wrapper's own file; `verb` opens the refusal (their wording differs, not their rule)
   // (#991: `dir`: the target is a directory a runner writes below; a directory ABOVE a protected place is no write to it, only the directory itself or a place inside it is refused)
   const judgeWrite = (verb, target, tdirs, dyn, dir = false) => {
@@ -6001,19 +6050,76 @@ function evaluateBashForFilesFrame(command, opts) {
     if (m.rawHit(target, tdirs) || m.pathHit(target, tdirs, true) || viaLink) return deny(`${verb} ${target}, which is a protected pipeline file or the directory that holds it (${PROTECTED_MSG})`);
     return null;
   };
+  // a wrapper's own file or a directory its runner fills, judged by the one rule (#902, #991): a refusal, or null
+  const judgeWrapperRec = (r) => {
+    checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
+    const tdirs = wrapperDirs(r);
+    const verb = r.dir ? `\`${r.wrapper}\` writes below its cache, prefix, log or store directory` : `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
+    for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
+      if (tdirs === null && !isAbs(toPosix(expandRefs(target, ctx))) && !/^~(?:\/|$)/.test(expandRefs(target, ctx))) return deny(`\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file ${target} in a directory that cannot be told (a wrapper changed it), so the file it reaches cannot be checked; write the full path out`);
+      const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn, r.dir);
+      if (hit) return hit;
+    }
+    return null;
+  };
   for (const [ci, c] of cmds.entries()) {
     checkDeadline(ctx.budget); // (the evaluation deadline)
     for (const r of writeTargetsOf(c, cmds[ci + 1])) {
       if (!fileTarget(r)) continue;
-      if (r.kind === 'wrapper') {
-        checkDeadline(ctx.budget); // (#902: each wrapper file is looked up on its own, up to 16 on a command: the clock is read per target)
+      if (r.dir && r.layout !== undefined) { // (#991) a directory a package runner fills, read from the runner's original words (a record the unwrap reading did not repeat carries no layout: judgeWrapperRec asks it)
+        checkDeadline(ctx.budget);
+        if (r.strict) { const hitS = judgeWrapperRec(r); if (hitS) return hitS; } // (the unwrap reading gave this directory too: its rule and wording come first)
         const tdirs = wrapperDirs(r);
-        const verb = r.dir ? `\`${r.wrapper}\` writes below its cache, prefix, log or store directory` : `\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file to`;
+        const verbD = `\`${r.wrapper}\` writes its cache / log files (${r.via}) into`;
+        const denyDir = (D) => deny(`${verbD} ${D}, a protected pipeline directory or one inside it (${PROTECTED_MSG})`);
+        const nullBase = (D) => deny(`\`${r.wrapper}\` writes its cache / log files (${r.via}) into ${D} in a directory that cannot be told (a wrapper changed it), so the files it reaches cannot be checked; write the full path out`);
         for (const target of [r.target, ...braceExpand(expandRefs(r.target, ctx), ctx).split(/\s+/).filter((x) => x && x !== r.target)]) {
-          if (tdirs === null && !isAbs(toPosix(expandRefs(target, ctx))) && !/^~(?:\/|$)/.test(expandRefs(target, ctx))) return deny(`\`${r.wrapper}\` writes its ${WRAPPER_FILE[r.wrapper] ?? 'log'} file ${target} in a directory that cannot be told (a wrapper changed it), so the file it reaches cannot be checked; write the full path out`);
-          const hit = judgeWrite(verb, target, tdirs ?? dirs, r.dyn, r.dir);
-          if (hit) return hit;
+          const e = expandRefs(target, ctx);
+          if (r.layout === 'npm-cache') { // Rule A: npm's known layout, each child judged as a redirect target is (the config folder itself, their parent, stays allowed as a redirect into it is)
+            if (tdirs === null && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e)) return nullBase(target);
+            for (const child of NPM_CACHE_CHILDREN) {
+              checkDeadline(ctx.budget);
+              const hitA = judgeWrite(verbD, `${target.replace(/\/+$/, '')}/${child}`, tdirs ?? dirs, false);
+              if (hitA) return hitA;
+            }
+            continue;
+          }
+          if (r.layout === 'prefix') { // Rule C: npm writes nothing into its --prefix (measured), so no ancestor, tree, run-time-name or null-base rule: refused only when the word IS a protected place or one inside it
+            if (assumedCwd) break; // (the rerun in each assumed directory asks the file rules of a directory nobody can name: a prefix is no file)
+            let wsCut = false;
+            const wsP = []; // (the directories of declared workspaces: real names, never skipped for a glob character the way a path built from a command word is)
+            let absP = isAbs(e) ? [pathsFor().normalize(e)] : (tdirs ?? dirs).map((d) => pathsFor().join(d, e));
+            if (r.tree) {
+              // (R3-B1: a plain `npm ci` finds its project by walking up from the directory: the node_modules of each directory above counts too. R3-B2: it also empties the node_modules of every declared workspace of that project)
+              if (r.up && !isAbs(e) && !/[*?[`$]/.test(e)) absP = absP.flatMap((p) => { const up = [p]; for (let q = pathsFor().dirname(pathsFor().dirname(p)); up.length < 64; q = pathsFor().dirname(q)) { up.push(pathsFor().join(q, 'node_modules')); if (pathsFor().dirname(q) === q) break; } return up; });
+              absP = unique(absP.flatMap((p) => { const wm = workspaceModules(pathsFor().dirname(p)); if (wm === null) wsCut = true; wsP.push(...(wm ?? [])); return [p]; }));
+              if (wsCut) return deny(`${verbD} ${target}, in a project with more workspaces (or a deeper pattern) than the guard lists, so the node_modules \`npm ci\` empties cannot all be checked; name fewer workspaces or run it elsewhere (${PROTECTED_MSG})`); // (R4-B1: an incomplete list is no list)
+            }
+            if (m.rawHit(target, tdirs ?? dirs) || m.pathHit(target, tdirs ?? dirs, false) || [...absP.filter((p) => !/[*?[`$]/.test(p)), ...wsP].some((p) => ctx.hit(realResolve(p, ctx.api)) || ctx.hitInode(p) || (r.tree && [ctx.hitAncestor, ctx.hitTranscriptDir, ctx.hitTranscriptBelow].some((hitQ) => hitQ(realResolve(p, ctx.api)))))) return denyDir(target); // (R2-B1: `npm ci` removes what is inside node_modules, a link to a folder ABOVE a protected one included)
+            continue;
+          }
+          // Rule B (--logs-dir and another tool's directory): the names inside D are only known at run time
+          const cut = e.search(/[`$]/);
+          let K = cut < 0 ? e : e.slice(0, cut);
+          if (cut >= 0) K = K.slice(0, K.lastIndexOf('/') + 1); // (a segment cut by the run-time piece names no directory)
+          if (/^~(?:\/|$)/.test(K)) K = pathsFor().join(ctx.homePosix, K.slice(1));
+          const kAbs = isAbs(toPosix(K));
+          if (!kAbs && tdirs === null) return nullBase(target);
+          { const hitB = judgeWrite(verbD, target, tdirs ?? dirs, false); if (hitB) return hitB; } // (the word's own rule as a redirect's: not the run-time-name rule of the directories the LINE is in, that is asked of D's landings below)
+          const lands = kAbs ? [pathsFor().normalize(K)] : (tdirs ?? dirs).map((d) => (K ? pathsFor().join(d, K) : d));
+          for (const p of lands) {
+            checkDeadline(ctx.budget);
+            if (/[*?[]/.test(p)) continue; // (a glob: judgeWrite's globHit read it)
+            const rp = realResolve(p, ctx.api);
+            if ([p, rp].some((q) => ctx.hit(q) || ctx.hitAncestor(q) || ctx.hitTree(q) || ctx.hitInode(q))) return denyDir(target);
+          }
+          if (m.rawHit(target, tdirs ?? dirs)) return denyDir(target);
         }
+        continue;
+      }
+      if (r.kind === 'wrapper') {
+        const hit = judgeWrapperRec(r);
+        if (hit) return hit;
         continue;
       }
       // (a brace list is several targets: `> settings.{json,x}`; only `&N` / `&-` duplicate a descriptor, any other `&NAME` is the file NAME as well)
