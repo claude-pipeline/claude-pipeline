@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cli, ghEntries, PR, REPO, scenario, ymlFor } from './helpers/gate-env.mjs';
@@ -321,16 +321,55 @@ test('triage round-request --ask --after-process-review after a real trip: the d
   const refused = await run(tripped, {});
   assert.equal(refused.exitCode, 1, JSON.stringify(refused.output));
   assert.equal(refused.output.error, 'trip-wire');
+  // failure caught: a tripped first call that issues no dialog forces a second ask (two clicks), or the fallback loses its line
+  assert.match(refused.output.line, /Extra review round needed/);
+  assert.match(refused.output.processReview.summary, /by the click on the dialog below/, 'an issued dialog: the summary names the click');
+  assert.ok(refused.output.ask, 'the refusal issues the normal round dialog');
+  assert.equal(refused.output.dialogVariant, 'round-v2-extra-round', 'a pending BLOCKING item at counted round 3: extra-round is recommended, and the dialog is not round-v2-chosen');
+  assert.deepEqual(refused.output.ask.questions[0].options.map((o) => o.label), ['Yes, one more round (Recommended)', 'No']);
+  assert.equal(refused.output.recommend, 'extra-round');
+  assert.equal(refused.output.ask.questions[0].question.endsWith(refused.output.line), true, 'the ask file shows exactly the printed line');
+  assert.equal(presentedRoundRequest(refused.output.ask.questions[0].question).pr, PR);
+  const refusedLegacy = await run(tripped, { PIPELINE_ROUND_DIALOG: 'legacy' });
+  assert.equal(refusedLegacy.exitCode, 1);
+  assert.equal(refusedLegacy.output.dialogVariant, 'round-v1');
+  const clicksOff = await run(triageWorld(CHAT('review:\n  trip_wire_extra_rounds: 1\nowner_go:\n  click: off\n'), {}, { secondRound: true }), {});
+  assert.equal(clicksOff.exitCode, 1, JSON.stringify(clicksOff.output));
+  assert.equal(clicksOff.output.error, 'trip-wire');
+  assert.equal(clicksOff.output.ask, null);
+  assert.match(clicksOff.output.askSkipped, /owner_go\.click is off/);
+  assert.equal('line' in clicksOff.output, false, 'no ask, no line: the typed path');
   const after = await run(tripped, {}, '--after-process-review');
   assert.equal(after.exitCode, 0, JSON.stringify(after.output));
   assert.equal(after.output.dialogVariant, 'round-v2-chosen');
   assert.deepEqual(after.output.ask.questions[0].options.map((o) => o.label), ['Yes, one more round (your choice)', 'No, stop and park']);
+  assert.match(after.output.processReview.summary, /by the click on the dialog below/, 'the dialog is issued: the summary names the click, not the typed words alone');
+  assert.doesNotMatch(after.output.processReview.summary, /usual extra-round words are still needed/);
   const legacy = await run(tripped, { PIPELINE_ROUND_DIALOG: 'legacy' }, '--after-process-review');
   assert.equal(legacy.output.dialogVariant, 'round-v1');
   const untripped = triageWorld();
   const flagOnly = await run(untripped, {}, '--after-process-review');
   assert.equal(flagOnly.exitCode, 0, JSON.stringify(flagOnly.output));
   assert.equal(flagOnly.output.dialogVariant, 'round-v2-extra-round', 'no trip, no process review: the flag alone changes nothing');
+});
+
+// failure caught: the ask is issued although the process-review record was not saved, so a Yes click grants a round the typed --after-process-review path refuses
+// (a read-only folder blocks nothing on Windows or for root, so the failing save cannot be made there)
+test('triage round-request --ask on a tripped wire: when the process-review record cannot be saved, no ask and no line are issued (nothing written)', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const s = triageWorld(CHAT('review:\n  trip_wire_extra_rounds: 1\n'), {}, { secondRound: true });
+  const home = newHome();
+  const dir = join(s.repo.dir, '.review');
+  chmodSync(dir, 0o555);
+  t.after(() => chmodSync(dir, 0o755));
+  const r = await triage(s, home, 'round-request', '--pr', String(PR), '--ask');
+  assert.equal(r.exitCode, 1, JSON.stringify(r.output));
+  assert.equal(r.output.error, 'trip-wire');
+  assert.equal(r.output.ask, null);
+  assert.match(r.output.askSkipped, /could not be saved/);
+  assert.equal('line' in r.output, false);
+  assert.match(r.output.warnings.join(';'), /process-review record could not be saved/);
+  assert.doesNotMatch(r.output.processReview.summary, /click/, 'no dialog was issued: the summary does not point to one');
+  assert.deepEqual(asks(home), []);
 });
 
 test('triage round-request --ask: the recommended variant is issued (v 2) unless the lever is the exact string "legacy", which issues the legacy ask byte for byte (v 1, no variant key); a reader from before the variants refuses the v 2 ask', async () => {

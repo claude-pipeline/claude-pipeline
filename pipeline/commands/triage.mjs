@@ -64,8 +64,8 @@ export const meta = {
     '  -> --recommend accept|follow-up|reject --why CODE (only together; cp #771, #944): the controller\'s recommendation for ALL the asked ids, as researched. CODE is one of accept: real-problem | unclear-safe; follow-up: minor-later | fix-separately; reject: not-a-bug | already-handled | no-user-impact (a code of another decision is a usage error; the code\'s text is fixed, never free prose). The CLI decides only whether it may be SHOWN (triage.mjs#rulingRecommendationRefusal): every id must be one `owner-ruling` could record for that decision; minor-later (the row says the pipeline rates it low) only when every item is low severity (itemSeverity, as round-request / defer-fixes judge it) and waits for a human on low confidence or is an open deferrable ACCEPT; fix-separately and reject (Claude\'s own rating, no severity claim, BLOCKING included) only for items waiting for a human (fix-separately also an open deferrable ACCEPT the owner raised the deferral of, but only when it is low severity, as for minor-later; a serious accepted fix gets the neutral dialog and the owner can still click Follow-up all), never an implemented one, a malfunction wait, an item whose second review says ACCEPT, a round-cap deferral, or (fix-separately) one whose same-on-base scope the PR diff contradicted. Accepted: the dialog is ruling-v2-accept / ruling-v2-follow-up (minor-later) / ruling-v2-follow-up-any (fix-separately) / ruling-v2-reject (v 2 ask), the recommended option first as `Accept all (Recommended)` / `Follow-up all (Recommended)` / `Reject all (Recommended)`, and the question gains one row `Claude recommends <Accept|Follow-up|Reject> all (when asked): <the fixed text of CODE>` just before the closing line; each item row shows its category, why it waits and any second review. Probe first without --ask (recommendRefused reports a refusal and issues nothing), issue once with --ask, and pass ask.questions to AskUserQuestion unchanged: an edited dialog is refused and the owner has to type. When the items need different rulings, ask one id per dialog in sequence. Refused (or no --recommend): exit 0 with the legacy ruling-v1 dialog, recommend null and recommendRefused (the reason): say in the reply that no bulk ruling can be recommended and per-item typed answers may be needed. Output adds {recommend, why, dialogVariant, recommendRefused?} with and without --ask. A recommendation records nothing: only the owner\'s click or typed answer does',
     'pipeline triage round-request --pr N [--ask] [--past] [--after-process-review] [--repo DIR]',
     '  -> the TRIP-WIRE (a prompt, not a gate; ON by default, review.trip_wire_extra_rounds / review.trip_wire_not_falling, the smaller of the working-tree and fork-point values): when the PR has reviewed max_rounds + extra counted rounds, or at least not_falling past-limit rounds',
-    '     accepted (more than 0 and) at least as many new items as the round before, the ask does not print a line: exit 1 {ok:false, error:"trip-wire", tripWire: {tripped, reviewed, max, acceptsByRound, reasons}, processReview: {headline, summary}[, longReview][, nextRound], warnings}. Park the PR with the headline',
-    '     (`pipeline comment --kind blocked --reason <headline>`, run-record outcome blocked, detail process-review), paste the summary and ask the owner. Only after the owner chooses one more round, run it again with --after-process-review: the usual answer and line, plus tripWire and processReview (with --ask, the dialog is round-v2-chosen: Yes first, no recommendation). The refusal records that the process review was issued for this head and round; the flag is refused (exit 1 error no-process-review, no line, no ask) unless that record exists for the CURRENT head and round, so run the refusal first and show it to the owner.',
+    '     accepted (more than 0 and) at least as many new items as the round before, the ask does not print a line: exit 1 {ok:false, error:"trip-wire", tripWire: {tripped, reviewed, max, acceptsByRound, reasons}, processReview: {headline, summary}[, longReview][, nextRound], warnings}. With --ask the refusal ALSO issues the normal round dialog when a click can be asked: it then carries line, dialogVariant (the normal variants, never round-v2-chosen) and ask, so the owner answers with ONE click; when no ask is issued (click off, label mode, hook or build refused) it is the refusal above plus ask: null and askSkipped. Park the PR with the headline',
+    '     (`pipeline comment --kind blocked --reason <headline>`, run-record outcome blocked, detail process-review), paste the summary and ask the owner. Without an issued ask, only after the owner chooses one more round, run it again with --after-process-review (the typed fallback): the usual answer and line, plus tripWire and processReview (with --ask, the dialog is round-v2-chosen: Yes first, no recommendation). The refusal records that the process review was issued for this head and round; the flag is refused (exit 1 error no-process-review, no line, no ask) unless that record exists for the CURRENT head and round, so run the refusal first and show it to the owner.',
     '     Not tripped: no tripWire field, the answer is unchanged.',
     '  -> {ok, line, k, n, head, rounds, cost, open, notClean, recommend, why, discard, summary, warnings[, nextRound][, longReview]}: the LAST line of the reply that asks the owner for ONE more review round past review.max_rounds, `🔁 Extra review round needed #N: round K · head <head12> · repo owner/name`',
     '     (k = the counted round it would be: reviewed rounds + 1, base-only and resolution-only rounds not counted; n = the round number to pass to codex-review --round; head = the checked-out HEAD)',
@@ -1178,18 +1178,26 @@ async function roundRequest(rest, ctx) {
       warnings.push(`the ask could not be summarised (${asciiLine(err?.message, 160)}): the line above still stands`);
     }
     if (prediction.length > 0) shown = { ...shown, summary: [shown.summary, ...prediction].filter(Boolean).join('\n') };
-    // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file.
+    // The trip-wire (#374 PR B): a prompt before another round, never a refusal of the owner's own words. Tripped without --after-process-review: no line, no ask file, unless --ask issued the normal round dialog with the refusal (one click, not two).
     const tripped = tripWireOf({ state, config, root, head, k, shown, gh, longReview });
     const { wire } = tripped;
-    const processReview = tripped.processReview === null || prediction.length === 0 ? tripped.processReview : { ...tripped.processReview, summary: [tripped.processReview.summary, ...prediction].join('\n') };
+    const withPrediction = (review) => (review === null || prediction.length === 0 ? review : { ...review, summary: [review.summary, ...prediction].join('\n') });
+    let processReview = withPrediction(tripped.processReview);
     if (wire.tripped && values['after-process-review'] !== true) {
       // #855: the refusal IS the process review: record that it was issued for this head and round, so --after-process-review is honoured only after it (the dialog then says the owner chose).
+      let recorded = true;
       try {
         saveState(root, { ...stored, processReviewIssued: { head, k, n } });
       } catch (err) {
+        recorded = false;
         warnings.push(`the process-review record could not be saved (${asciiLine(err?.message, 160)}): --after-process-review will be refused until it is`);
       }
-      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
+      // --ask: the refusal also issues the normal round dialog (the process review is pasted above it), so the owner answers with ONE click; the typed --after-process-review path stays.
+      const tripVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: false });
+      // Only once the record is saved: the typed --after-process-review path is refused without it, and a Yes click would grant the round without it.
+      const tripAsk = values.ask !== true ? {} : !recorded ? { ask: null, askSkipped: 'the process-review record could not be saved, so no ask is issued (run the command again)' } : askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: tripVariant }), ctx });
+      if (tripAsk.ask && tripped.summarize) processReview = withPrediction(tripped.summarize(true)); // its wording names the click only when a dialog was issued
+      return { exitCode: EXIT.FAILED, output: { ok: false, error: 'trip-wire', k, n, head, tripWire: wire, processReview, ...(tripAsk.ask ? { ...shown, line, dialogVariant: tripVariant } : {}), ...tripAsk, ...(longReview === null ? {} : { longReview: { ...longReview, recommended: recommendedWords(shown.recommend, longReview) } }), ...(nextRound === undefined ? {} : { nextRound }), warnings } };
     }
     // #855: the flag claims the owner chose one more round at the process review; it is honoured only when the trip-wire refusal above ran first at this head for this round.
     const issued = stored.processReviewIssued;
@@ -1199,6 +1207,7 @@ async function roundRequest(rest, ctx) {
     // (#261) click-to-approve: --ask also writes the dialog's ask file (the question text is exactly the line); it never changes the display fields above.
     const dialogVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: values['after-process-review'] === true && wire.tripped }); // the dialog whose first option is the summary's recommendation (after a real process review: round-v2-chosen, Yes first); the lever PIPELINE_ROUND_DIALOG=legacy narrows it to round-v1; the id issued is named in the output
     const asked = values.ask === true ? askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: dialogVariant }), ctx }) : {};
+    if (wire.tripped && asked.ask && tripped.summarize) processReview = withPrediction(tripped.summarize(true)); // a dialog was issued: its wording names the click
     return { exitCode: EXIT.OK, output: { ok: true, line, k, n, head, dialogVariant, ...shown, ...(nextRound === undefined ? {} : { nextRound }), warnings, ...asked, ...(wire.tripped ? { tripWire: wire, processReview } : {}) } };
   }, pr));
 }
@@ -1224,7 +1233,8 @@ function tripWireOf({ state, config, root, head, k, shown, gh, longReview }) {
         fixScope = fixRoundScope({ files: measured.files, configs });
       }
     } catch { /* not measured: the line is left out */ }
-    return { wire, processReview: processReviewSummary({ rounds: shown.rounds ?? roundsFrom(state), cost: shown.cost ?? null, open: shown.open, notClean: shown.notClean, wire, fixScope, baseNote, nextRound: k, longReview, recommend: shown.recommend }) };
+    const summarize = (askIssued) => processReviewSummary({ rounds: shown.rounds ?? roundsFrom(state), cost: shown.cost ?? null, open: shown.open, notClean: shown.notClean, wire, fixScope, baseNote, nextRound: k, longReview, recommend: shown.recommend, askIssued });
+    return { wire, processReview: summarize(false), summarize };
   } catch {
     return { wire: { tripped: false, reviewed: 0, max: null, acceptsByRound: [], reasons: [] }, processReview: null };
   }
