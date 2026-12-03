@@ -2774,6 +2774,81 @@ test('#902: more than 16 distinct wrapper output files on one command is refused
   w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
 });
 
+// ---- #746 D/E: a loop name the line also assigns plainly (files guard) ----------------------------------------------------------------------------------------------------------
+// Failure caught: `for v in a b c; do sh ./$v.sh; …; done; v=z; for v in d e; do echo $v; done` was refused ("the script is picked by a variable whose value is known only at run time"): the loop word and the plain
+// value of one name made it unknown for scripts AND writers. With one working loop and inert stretches elsewhere only the loop's words are read, each judged as the script or the write it is. Every neighbour keeps its refusal.
+const D_LINE_F = 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done';
+const D_BAD_F = ['/home/u', '.claude', 'settings.json'].join('/');
+const D_FILES_F = { '/work/a.sh': 'echo a\n', '/work/b.sh': 'echo b\n', '/work/c.sh': 'echo c\n', '/work/d.sh': 'echo d\n', '/work/e.sh': 'echo e\n', '/work/src': 'x\n', '/work/bad2.sh': `echo x > ${D_BAD_F}\n`, '/work/line.sh': `${D_LINE_F}\n` };
+function judgedF746(command, files = D_FILES_F) {
+  const reads = new Set();
+  const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', existsSync: (p) => p in files, readText: (p) => { if (typeof files[p] !== 'string') return null; reads.add(p); return files[p]; } });
+  return { v, reads: [...reads].sort() };
+}
+const PICK_F = /^the script is picked by a variable whose value is known only at run time/;
+const WRITER_UNKNOWN_F = /^the command writes through a variable whose value is only known at run time/;
+test('#746 D (files): a loop name also assigned plainly is allowed when one loop does the work and the rest is inert; the scripts read are the loop words\'', () => {
+  const rows = [
+    [D_LINE_F, ['/work/a.sh', '/work/b.sh', '/work/c.sh']],
+    ['sh /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
+    ['bash /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
+    ['for v in a b; do sh ./$v.sh; done; v=z', ['/work/a.sh', '/work/b.sh']],
+    ['v=z; echo $v; for v in a b; do sh ./$v.sh; done', ['/work/a.sh', '/work/b.sh']],
+  ];
+  for (const [line, reads] of rows) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+    assert.deepEqual(r.reads, reads, line);
+  }
+});
+
+test('#746 D (files): the working loop is still judged word by word, a write outside it and a second use keep the refusal', () => {
+  const bad = judgedF746('for v in a bad2; do sh ./$v.sh; done; v=z; echo $v');
+  assert.equal(bad.v.decision, 'deny');
+  assert.match(bad.v.reason, /^the script \.\/bad2\.sh would run: the command redirects output to \/home\/u\/\.claude\/settings\.json, which is a protected pipeline file/);
+  // the working loop's own write is judged per word: the protected one is named
+  const own = judgedF746('for v in settings.json b; do cp /work/src ~/.claude/$v; done; v=z');
+  assert.equal(own.v.decision, 'deny');
+  assert.match(own.v.reason, /^cp refers to a protected pipeline file/);
+  // a write outside the working loop, with no script pick in the loop (so the pick refusal cannot answer first): the unknown-writer refusal
+  const outside = judgedF746('for v in a b; do cp /work/src ./$v.txt; done; v=settings.json; cp /work/src ~/.claude/$v');
+  assert.equal(outside.v.decision, 'deny');
+  assert.match(outside.v.reason, WRITER_UNKNOWN_F);
+  const MORE = [
+    'for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh',
+    'for v in a b; do sh ./$v.sh; done; v=z; npm test',
+    'for v in a b; do X=$v; done; v=c; sh ./$X$v.sh',
+    'for v in a b; do sh ./$v.sh; done; v=z; echo x > $v.sh',
+    'for v in a b; do sh ./$v.sh; done; true && v=z',
+    'for v in a b; do sh ./$v.sh; v=z; done',
+    'export v; for v in a b; do sh ./$v.sh; done; v=z',
+    'for v in a $(ls); do sh ./$v.sh; done; v=z',
+  ];
+  for (const line of MORE) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, PICK_F, `${line} -> ${r.v.reason}`);
+  }
+});
+
+test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns plainly says how to rewrite it, on the script pick and on the writer; a refusal of another name carries none', () => {
+  const HINT = /If it is a loop name, give the plain assignment \(or the other loop\) a name of its own\./;
+  const pick = judgedF746('for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh');
+  assert.equal(pick.v.decision, 'deny');
+  assert.match(pick.v.reason, PICK_F);
+  assert.match(pick.v.reason, HINT);
+  const writer = judgedF746('for v in a b; do cp /work/src ./$v.txt; done; v=settings.json; cp /work/src ~/.claude/$v');
+  assert.equal(writer.v.decision, 'deny');
+  assert.match(writer.v.reason, WRITER_UNKNOWN_F);
+  assert.match(writer.v.reason, HINT);
+  // a name that is not a loop name (a run-time value) is refused with no hint
+  const copy = judgedF746('X=$(date); cp /work/src ~/.claude/$X');
+  assert.equal(copy.v.decision, 'deny');
+  assert.match(copy.v.reason, /at a place only known at run time/);
+  assert.doesNotMatch(copy.v.reason, HINT);
+});
+
+
 // ---- #991: a package runner's own cache / logs / store directory is a write target the files guard judges --------------------------------------------------------------------------------
 // The failure: `npx --cache <protected dir> ls` (and --logs-dir, --prefix, npm_config_cache=, HOME=) let the runner fill a protected pipeline directory with its debug log / cache while the guard saw only `ls`:
 // skipOpts dropped the option and its value, WRAPPER_OUTPUTS said the runners write 'none', and a prefix assignment is read only for a writer child. Rows marked (allowed on main) are the gap.
