@@ -1207,6 +1207,7 @@ async function roundRequest(rest, ctx) {
     // (#261) click-to-approve: --ask also writes the dialog's ask file (the question text is exactly the line); it never changes the display fields above.
     const dialogVariant = issuedRoundVariant({ env: ctx.env ?? process.env, recommend: shown.recommend, longReview, afterProcessReview: values['after-process-review'] === true && wire.tripped }); // the dialog whose first option is the summary's recommendation (after a real process review: round-v2-chosen, Yes first); the lever PIPELINE_ROUND_DIALOG=legacy narrows it to round-v1; the id issued is named in the output
     const asked = values.ask === true ? askFields({ gate: clickGate({ config, root, ctx }), parts: roundAsk({ repo: slug, pr, line, variant: dialogVariant }), ctx }) : {};
+    if (wire.tripped && asked.ask && tripped.summarize) processReview = withPrediction(tripped.summarize(true)); // a dialog was issued: its wording names the click
     return { exitCode: EXIT.OK, output: { ok: true, line, k, n, head, dialogVariant, ...shown, ...(nextRound === undefined ? {} : { nextRound }), warnings, ...asked, ...(wire.tripped ? { tripWire: wire, processReview } : {}) } };
   }, pr));
 }

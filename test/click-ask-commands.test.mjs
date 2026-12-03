@@ -343,6 +343,8 @@ test('triage round-request --ask --after-process-review after a real trip: the d
   assert.equal(after.exitCode, 0, JSON.stringify(after.output));
   assert.equal(after.output.dialogVariant, 'round-v2-chosen');
   assert.deepEqual(after.output.ask.questions[0].options.map((o) => o.label), ['Yes, one more round (your choice)', 'No, stop and park']);
+  assert.match(after.output.processReview.summary, /by the click on the dialog below/, 'the dialog is issued: the summary names the click, not the typed words alone');
+  assert.doesNotMatch(after.output.processReview.summary, /usual extra-round words are still needed/);
   const legacy = await run(tripped, { PIPELINE_ROUND_DIALOG: 'legacy' }, '--after-process-review');
   assert.equal(legacy.output.dialogVariant, 'round-v1');
   const untripped = triageWorld();
