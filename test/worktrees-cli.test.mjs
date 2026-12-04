@@ -667,7 +667,7 @@ test('--just-merged keeps it: closed unmerged, an open PR, no PR, another head, 
   w.setMode('on');
   merged(w, { patch: { state: 'CLOSED', mergedAt: null } });
   assert.match(w.keptReason(w.cli(JM).json, 'done'), /closed without merging/);
-  merged(w, { patch: { headRefOid: 'f'.repeat(40) } });
+  merged(w, { patch: { state: 'MERGED', headRefOid: 'f'.repeat(40) } });
   assert.match(w.keptReason(w.cli(JM).json, 'done'), /merged less than 24h ago; HEAD is not the merged head of PR #1/);
   for (const [slug, re] of [['open', /^open PR #2/], ['nopr', /^no PR$/], ['dirty', /scratch\.txt/], ['ghost', /no worktree named or at ghost/]]) {
     const r = w.cli(['prune', '--only', slug, '--just-merged']);
