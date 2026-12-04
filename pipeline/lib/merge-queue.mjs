@@ -319,9 +319,9 @@ export function openRecord(root, pr, head, approval, { repo = null, repoId = nul
     // (a live record is kept, but an enqueue that stands on the owner's word upgrades it, and nothing lowers it: R2-F4)
     return approval?.ownerRequired === true && old.approval?.ownerRequired !== true ? writeRecord(root, { ...old, approval: { ...old.approval, ownerRequired: true } }) : old;
   }
-  // The signatures of this head's group-check removals outlive the record that saw them (#1148): a new record for the SAME head carries them forward in
+  // This head's group-check removals (with their signatures) outlive the record that saw them (#1148): a new record for the SAME head carries them forward in
   // `failures`; any other head starts with none. A record written before the field reads as none.
-  const failures = old !== null && old.head === head ? failureHistory(old) : [];
+  const failures = old !== null && old.head === head ? failureItems(old) : [];
   return writeRecord(root, {
     pr: Number(pr), repo, repoId, root, head,
     approval: { items: approval?.items ?? null, areas: approval?.areas ?? null, rulings: approval?.rulings ?? null, ...(approval?.ownerRequired === true ? { ownerRequired: true } : {}) },
@@ -370,8 +370,7 @@ export function noteRemoval(root, pr, removal, { gh = null } = {}) {
   return mutate(root, pr, (rec) => {
     const entryId = removal.entryId ?? rec.entryIds[rec.entryIds.length - 1] ?? null;
     const item = { entryId, reason: removal.reason ?? null, beforeCommit: removal.beforeCommit ?? null, at: removal.at ?? null };
-    const key = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
-    if (rec.removals.some((r) => key(r) === key(item))) return;
+    if (rec.removals.some((r) => removalKey(r) === removalKey(item))) return;
     if (item.reason === REASON_GROUP_CHECKS) item.signature = typeof removal.signature === 'string' ? removal.signature : gh === null ? null : failureSignature(gh, item.beforeCommit);
     rec.removals.push(item);
   });
@@ -409,10 +408,18 @@ export function adoptHeadMoved(root, pr, { head, entryId, now = Date.now }) {
   });
 }
 
-// The signatures (string | null) of every group-check removal of this record's head: the ones carried from the earlier records of the head, then its own.
-function failureHistory(rec) {
-  return [...(Array.isArray(rec?.failures) ? rec.failures : []), ...(rec?.removals ?? []).filter((r) => r.reason === REASON_GROUP_CHECKS).map((r) => r.signature ?? null)];
+// One removal's identity: the same removal read again (a restarted job, a re-read after a new record opened) has the same key.
+const removalKey = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
+
+// Every group-check removal of this record's head: the ones carried from the earlier records of the head, then its own, each counted once by its key (a
+// removal a new record notes again because GitHub still shows it as the last one is the SAME removal).
+function failureItems(rec) {
+  const seen = new Set();
+  return [...(Array.isArray(rec?.failures) ? rec.failures : []), ...(rec?.removals ?? [])]
+    .filter((r) => r !== null && typeof r === 'object' && r.reason === REASON_GROUP_CHECKS)
+    .filter((r) => !seen.has(removalKey(r)) && seen.add(removalKey(r)));
 }
+const failureHistory = (rec) => failureItems(rec).map((r) => r.signature ?? null);
 
 // Did this head fail the same way twice (#1148)? Two group-check removals of it, across every record it has had, with one non-null signature: not a flake.
 // A null (unknown) signature never matches anything, so an unreadable failure behaves as before.
@@ -633,7 +640,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       return out;
     }
     if (out.state === 'removed') {
-      if (rec) noteRemoval(root, pr, out.removal, { gh });
+      if (rec && rec.head === watched()) noteRemoval(root, pr, out.removal, { gh }); // (an ended record of ANOTHER head is not this entry's: its history stays its own)
       log(`PR #${pr} was removed from the merge queue (reason ${out.removal?.reason ?? 'unknown'})`);
       return out;
     }
@@ -708,7 +715,10 @@ export function failureSignature(gh, sha) {
       const step = failedStepOf(gh, c);
       parts.push(step === null ? String(c.name) : `${c.name} :: ${step}`);
     }
+    const seen = new Set(); // (the status list is every status ever posted, newest first: only the newest of a context stands, as in failingChecksOn)
     for (const s of gh.statusesOf(sha)) {
+      if (seen.has(s?.context)) continue;
+      seen.add(s?.context);
       if (['failure', 'error'].includes(s?.state)) parts.push(String(s.context));
     }
     return parts.length === 0 ? null : [...new Set(parts)].sort().join(' ; ');

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { GhError } from '../pipeline/lib/proc.mjs';
 import { createGitHub } from '../pipeline/lib/github.mjs';
-import { QueueUnreadable, queueModeFor, queueRulesOf, queueWaitMs, beginAttempt, confirmAttempt, endRecord, liveRecords, mayRequeue, noteRemoval, openRecord, readQueueRecord, reconcile, recordIsFor, setHold, watchQueue, queueRecordPath, REASON_GROUP_CHECKS, REASON_MANUAL, REASON_MERGED, REQUEUE_REASONS } from '../pipeline/lib/merge-queue.mjs';
+import { QueueUnreadable, queueModeFor, queueRulesOf, queueWaitMs, beginAttempt, confirmAttempt, endRecord, liveRecords, mayRequeue, noteRemoval, openRecord, readQueueRecord, reconcile, recordIsFor, setHold, watchQueue, queueRecordPath, REASON_GROUP_CHECKS, REASON_MANUAL, REASON_MERGED, REQUEUE_REASONS, failureSignature, repeatedFailure } from '../pipeline/lib/merge-queue.mjs';
 import { createFakeGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 
 const REPO = { match: '^repo view', stdoutJson: REPO_VIEW };
@@ -374,6 +374,49 @@ test('mayRequeue: once per head, across restarts (record on disk); a repeated no
   assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), true, 'still one confirmed removal: the re-queue itself does not spend it');
   noteRemoval(root, 7, { entryId: 'MQE_2', reason: REASON_GROUP_CHECKS, beforeCommit: 'e'.repeat(40), at: '2026-11-09T09:30:00Z' });
   assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), false, 'a second confirmed removal ends the budget');
+});
+
+// #1148 review round 1. R1-B1: the removals of a head carry into the head's next record, each counted once by its identity: GitHub still shows the previous record's
+// last removal as the newest one, and noting it again on the new record (a retry after enqueue-failed) must not read as a second failure of the same kind.
+test('#1148 R1-B1: a removal the new record notes again (GitHub still shows it) is the SAME removal: no repeated failure, the one re-queue stays', () => {
+  const root = repoDir();
+  const rem = (id, at, signature) => ({ entryId: id, reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at, signature });
+  beginAttempt(root, 7, HEAD, APPROVAL, IDENT);
+  noteRemoval(root, 7, rem('MQE_1', '2026-11-09T08:30:00Z', 'ci :: unit'));
+  noteRemoval(root, 7, rem('MQE_2', '2026-11-09T09:30:00Z', 'ci :: pgTAP'));
+  endRecord(root, 7, 'removed');
+  openRecord(root, 7, HEAD, APPROVAL, IDENT); // the owner's fresh word
+  assert.deepEqual(readQueueRecord(root, 7).failures.map((f) => f.signature), ['ci :: unit', 'ci :: pgTAP']);
+  noteRemoval(root, 7, rem('MQE_2', '2026-11-09T09:30:00Z', 'ci :: pgTAP')); // read again from GitHub's timeline
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), null, 'one real failure of each kind so far');
+  assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), true);
+  noteRemoval(root, 7, rem('MQE_3', '2026-11-09T10:30:00Z', 'ci :: unit')); // a real new one that repeats the first
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit');
+  noteRemoval(root, 7, rem('MQE_4', '2026-11-09T11:30:00Z', null));
+  assert.equal(readQueueRecord(root, 7).removals.length, 3);
+});
+
+// R1-B2: an ended record of another head keeps its own history: a watch of a head queued elsewhere does not write that head's removal onto it.
+test('#1148 R1-B2: watching an externally queued head J never notes its removal on the ended record of head H', async () => {
+  const OTHER = 'd'.repeat(40);
+  const c = clock();
+  const root = repoDir();
+  beginAttempt(root, 7, HEAD, APPROVAL, IDENT);
+  noteRemoval(root, 7, { entryId: 'MQE_1', reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at: '2026-11-09T07:30:00Z', signature: 'ci :: unit' });
+  endRecord(root, 7, 'removed');
+  const gh = stubGh({ states: [{ ...inQ(), head: OTHER }, st({ head: OTHER })], events: [[added(), removed(REASON_GROUP_CHECKS)]] });
+  const r = await watchQueue({ gh, root, pr: 7, head: OTHER, budgetMs: 3_600_000, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'removed');
+  assert.equal(readQueueRecord(root, 7).removals.length, 1, "H's record is untouched");
+});
+
+// R1-B3: the status list is every status ever posted: only the newest of a context counts, or two different failures could share a signature.
+test('#1148 R1-B3: a status that failed and then recovered is not part of the failure signature', () => {
+  const run = (statuses) => ({ checkRunsOf: () => [], statusesOf: () => statuses });
+  const lintFailing = run([{ context: 'unit', state: 'failure' }, { context: 'lint', state: 'success' }, { context: 'lint', state: 'failure' }]); // newest first
+  const unitFailing = run([{ context: 'lint', state: 'failure' }, { context: 'unit', state: 'success' }, { context: 'unit', state: 'failure' }]);
+  assert.equal(failureSignature(lintFailing, QUEUE_COMMIT), 'unit');
+  assert.equal(failureSignature(unitFailing, QUEUE_COMMIT), 'lint');
 });
 
 test('manual removal never re-queues; unknown reasons never re-queue', () => {

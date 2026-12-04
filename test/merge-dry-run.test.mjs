@@ -15,6 +15,7 @@ import { ciEntries, okGate } from './helpers/ci-proof-merge-env.mjs';
 import { scenario } from './helpers/gate-env.mjs';
 import { readyLine } from '../pipeline/hooks/lib/owner-go.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
+import { beginAttempt, endRecord, noteRemoval } from '../pipeline/lib/merge-queue.mjs';
 import { treeFingerprint } from '../pipeline/lib/git.mjs';
 import { verifyReportCheck } from '../pipeline/lib/finalgate.mjs';
 import { writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
@@ -724,6 +725,21 @@ test('dry run, queue ON: a PR already in the queue is a queueState blocker namin
   const m = dry(s, ['--owner-go']);
   assertExit(m.r, 1);
   assert.match(m.r.json.blockers.find((b) => b.kind === 'queueState')?.detail ?? '', /already merged/);
+});
+
+// #1148 R1-B5: a head that failed the same way twice is refused by the real run whatever the owner says, so the dry run must not ask for a merge.
+test('dry run --owner-go, queue ON, head removed twice with the same failure signature: a queue-removed blocker, wouldMerge false; nothing is written', () => {
+  const s = scenario({ report: null, state: null });
+  s.fake.setScript(script(s, { gh: { queue: true } }));
+  beginAttempt(s.repo.dir, PR, s.head, { items: 'none', areas: [], rulings: null }, { repo: 'acme/widgets', repoId: 1 });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: 'b'.repeat(40), at: '2026-11-09T08:00:00Z', signature: 'ci :: unit' });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: 'e'.repeat(40), at: '2026-11-09T09:00:00Z', signature: 'ci :: unit' });
+  endRecord(s.repo.dir, PR, 'removed');
+  const d = dry(s, ['--owner-go']);
+  assertExit(d.r, 1);
+  assert.match(d.r.json.blockers.find((b) => b.kind === 'queue-removed')?.detail ?? '', /failed the same way twice[\s\S]*not a flake/);
+  assert.equal(d.r.json.wouldMerge, false);
+  assert.deepEqual(d.writes, []);
 });
 
 test('dry run, queue state UNREADABLE: fails closed with a queue-unreadable blocker (never an all-clear), no `queue` field', () => {

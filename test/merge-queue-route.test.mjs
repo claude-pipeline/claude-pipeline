@@ -478,15 +478,20 @@ test('terminal record for head H, a "merge" newer than the end whose entry is qu
 // queue commit; the signature is the failed job + its failed step, kept per head across the queue records the owner's fresh words open.
 const jobChecks = (commit, id, step) => [
   { match: `commits/${commit}/check-runs`, stdoutJson: [{ id, name: 'Queue gate', conclusion: 'failure', app: { id: 15368 } }, { id: id + 1000, name: 'lint', conclusion: 'success', app: { id: 15368 } }] },
+  { match: `commits/${commit}/statuses`, stdoutJson: [] },
   { match: `actions/jobs/${id} --jq`, stdoutJson: [{ name: 'Set up job', conclusion: 'success' }, { name: step, conclusion: 'failure' }, { name: 'Post checkout', conclusion: 'skipped' }] },
 ];
 const twiceFirst = [added(), removed('failed_checks')];
 const twiceSecond = [...twiceFirst, added(), removed('failed_checks', QUEUE_COMMIT_2)];
-const twiceWorld = (stepOne, stepTwo) => world({
-  route: 'owner-go', command: 'default',
-  gh: { extra: [...jobChecks(QUEUE_COMMIT, 501, stepOne), ...jobChecks(QUEUE_COMMIT_2, 502, stepTwo)] },
-  after: [[Q(), OUT(twiceFirst)], [Q(1, [...twiceFirst, added()]), OUT(twiceSecond)], [Q(), M()]],
-});
+const QUEUE_COMMIT_3 = 'd'.repeat(40);
+const twiceWorld = (stepOne, stepTwo, stepThree = null) => {
+  const third = [...twiceSecond, added(), removed('failed_checks', QUEUE_COMMIT_3)];
+  return world({
+    route: 'owner-go', command: 'default',
+    gh: { extra: [...jobChecks(QUEUE_COMMIT, 501, stepOne), ...jobChecks(QUEUE_COMMIT_2, 502, stepTwo), ...(stepThree === null ? [] : jobChecks(QUEUE_COMMIT_3, 503, stepThree))] },
+    after: [[Q(), OUT(twiceFirst)], [Q(1, [...twiceFirst, added()]), OUT(twiceSecond)], stepThree === null ? [Q(), M()] : [Q(1, [...twiceSecond, added()]), OUT(third)]],
+  });
+};
 
 test('#1148: the same head removed twice with the same failed job + step: not a flake, and a fresh owner "merge" is refused (no third enqueue)', (t) => {
   const s = twiceWorld('Run pgTAP', 'Run pgTAP');
@@ -504,6 +509,7 @@ test('#1148: the same head removed twice with the same failed job + step: not a 
   assertExit(again, 1);
   assert.equal(again.json.error, 'queue-removed');
   assert.equal(again.json.sameFailureTwice, true);
+  assert.deepEqual(again.json.removal.failing, ['Queue gate: failure (step: Run pgTAP)'], 'the later refusal carries the failed job and step in removal.failing too (R1-B6)');
   assert.match(again.json.reasons[0], /failed the same way twice[\s\S]*not a flake[\s\S]*catch up/);
   assert.match(again.json.reasons[0], /Queue gate: failure \(step: Run pgTAP\)/);
   assert.equal(s.enqueueCalls().length, 2, 'nothing was enqueued for the third word');
@@ -523,6 +529,22 @@ test('#1148: two removals of one head with DIFFERENT failed steps: a fresh owner
   assert.equal(again.json.merged, true);
   assert.equal(s.enqueueCalls().length, 3);
   assert.equal(s.record().attempts, 1, 'a new record with a new budget');
+});
+
+// R1-F1: the match goes through the signatures carried from the earlier record (failures), not through the record's own removals.
+test('#1148: record 1 ended with two DIFFERENT failures; a fresh "merge" opens record 2 and its first removal repeats the first failure: queue-removed sameFailureTwice, no automatic re-queue', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run unit tests', 'Run pgTAP');
+  approve(t, s);
+  assertExit(s.run(), 1);
+  assert.equal(s.enqueueCalls().length, 2);
+  approve(t, s);
+  const again = s.run();
+  assertExit(again, 1);
+  assert.equal(again.json.error, 'queue-removed');
+  assert.equal(again.json.sameFailureTwice, true);
+  assert.equal(again.json.requeued, 0, 'no automatic re-queue');
+  assert.equal(s.enqueueCalls().length, 3, 'one enqueue for the fresh word, no fourth');
+  assert.equal(s.record().terminal, 'removed');
 });
 
 test('#1148: the PR head changed after two same-signature removals: the new head is enqueued with no history', (t) => {

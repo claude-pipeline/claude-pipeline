@@ -220,7 +220,8 @@ export function createQueueRoute({
   const removedRefusal = async (removal, why) => {
     const failing = failingChecksOn(gh, removal?.beforeCommit);
     // The head failed the same way twice (#1148): said plainly, whatever else ends it
-    const same = removal?.reason === REASON_GROUP_CHECKS && repeatedFailure(readQueueRecord(root, pr)) !== null;
+    const recNow = readQueueRecord(root, pr);
+    const same = removal?.reason === REASON_GROUP_CHECKS && recNow !== null && (recNow.terminal === null || recNow.head === head) && repeatedFailure(recNow) !== null; // (an ended record of another head is not this removal's)
     if (same && !why) why = SAME_FAILURE_MESSAGE;
     log(`PR #${pr}: not re-queued${why ? ` (${why.replace(/^not re-queued: /, '')})` : requeued > 0 ? ' (the one automatic re-queue was already used)' : ''}`);
     const holdFields = await terminal('removed');
@@ -352,7 +353,7 @@ export function createQueueRoute({
       // The same head failed the same way twice (#1148): no word and no gate re-queues it until the head changes. Refused before anything is lifted, written or enqueued.
       if (repeatedFailure(rec) !== null) {
         const failing = failingChecksOn(gh, last?.beforeCommit);
-        return { done: refusal('queue-removed', [`PR #${pr} at ${head.slice(0, 12)} was removed from the merge queue (reason ${last?.reason ?? rec.terminal})${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}; ${SAME_FAILURE_MESSAGE}: neither the owner's "merge" nor a new final-gate run re-queues this exact head`], { removal: last, recordTerminal: rec.terminal, sameFailureTwice: true }) };
+        return { done: refusal('queue-removed', [`PR #${pr} at ${head.slice(0, 12)} was removed from the merge queue (reason ${last?.reason ?? rec.terminal})${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}; ${SAME_FAILURE_MESSAGE}: neither the owner's "merge" nor a new final-gate run re-queues this exact head`], { removal: { ...last, failing }, recordTerminal: rec.terminal, sameFailureTwice: true }) };
       }
       return {
         enqueue: true,
