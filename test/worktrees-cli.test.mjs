@@ -6,7 +6,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -679,6 +679,20 @@ test('--just-merged keeps it: closed unmerged, an open PR, no PR, another head, 
   for (const slug of ['done', 'dirty', 'open']) assert.ok(existsSync(w.wtPath(slug)), slug);
 });
 
+// A name that is one worktree and, from the caller's folder, a path that is ANOTHER one would be two selections (and two waivers).
+test('--only: a name and a path that point at two different worktrees is ambiguous: nothing is removed, one kept entry says so', { skip: process.platform === 'win32' }, () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  symlinkSync(w.wtPath('local'), join(w.repo.dir, 'done')); // ./done is the worktree 'local'; 'done' is also a worktree name
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.removed, []);
+  assert.deepEqual(r.json.kept.map((k) => k.slug), ['done']);
+  assert.match(w.keptReason(r.json, 'done'), /^ambiguous: done names more than one worktree \(/);
+  assert.ok(existsSync(w.wtPath('done')) && existsSync(w.wtPath('local')));
+});
+
 test('--just-merged: the calling process standing inside the worktree refuses ("cd out first"); report and off mode remove nothing and say so', () => {
   const w = world();
   w.setMode('on');
@@ -753,6 +767,8 @@ test('holding: lists batches; --purge needs mode: on', () => {
 test('usage errors exit 2', () => {
   const w = world();
   assert.equal(w.cli(['bogus']).code, 2);
+  const newline = w.cli(['prune', '--only', 'a\nb']);
+  assert.equal(newline.code, 2, 'a control character in --only would write two lines of the one-line prune log');
   assert.equal(w.cli(['keep']).code, 2);
   assert.equal(w.cli(['keep', '../x']).code, 2);
 });

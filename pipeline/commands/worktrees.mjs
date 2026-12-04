@@ -244,6 +244,7 @@ export const run = guarded(async (argv, ctx) => {
     });
     if (positionals.length) throw new UsageError('worktrees prune takes no NAME (use --only NAME|DIR)');
     if (values.only !== undefined && values.only.trim() === '') throw new UsageError('--only needs a worktree name or path');
+    if (values.only !== undefined && /[\x00-\x1f]/.test(values.only)) throw new UsageError('--only must be one line'); // it is written to the one-line prune log
     if (values['just-merged'] && values.only === undefined) throw new UsageError('--just-merged needs --only NAME|DIR');
     if (!values['summary-only']) return prune(values, ctx);
     let result;

@@ -238,6 +238,12 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
     const named = (x) => x.slug === only || samePath(x.path, want);
     candidates = candidates.filter(named);
     skipped = skipped.filter(named);
+    // exactly one worktree: a name that is one tree and a path (a symlink, say) that is another selects none, so the waiver is never granted twice
+    if (candidates.length + skipped.length > 1) {
+      const names = [...candidates, ...skipped].map((x) => x.slug).join(', ');
+      candidates = [];
+      skipped = [{ slug: only, reason: `ambiguous: ${only} names more than one worktree (${names})` }];
+    }
     if (!candidates.length && !skipped.length) skipped = [{ slug: only, reason: `no worktree named or at ${only} under ${worktreeDir}/ (already removed?)` }];
   }
   const kept = skipped.map(({ slug, reason }) => ({ slug, reason }));
