@@ -237,7 +237,7 @@ export const run = guarded(async (argv, ctx) => {
     const ownerApproved = values['owner-approved-head'] !== undefined && approvalProblem === null;
     const withProblem = (reason) => (approvalProblem ? `${reason} (${approvalProblem})` : reason);
     const { resumed, unchecked } = resumedRunState(gh, pr); // (the record's mark OR a viewer-authored run-resumed event; either unreadable => unchecked)
-    // The record of this head already ended (pre.since): it re-queues only on a fresh decision newer than that end, and a new record starts with a new one-retry budget.
+    // The record of this head already ended (pre.since): it re-queues only on a fresh decision newer than that end, and a new record starts with a new one-retry budget (unless the head already failed the same way twice: the queue precheck refuses it first).
     // Where the owner's word is required (a resumed run, a run record that cannot be checked, items for the owner) that decision is the owner's "merge" newer than the end:
     // a final-gate run after the end never revives an older word (R1-F1). Otherwise a final-gate run that passed after the end is enough, or a fresh word.
     const wordRequired = resumed || unchecked !== null || Number(gate.ownerMerge) > 0;
