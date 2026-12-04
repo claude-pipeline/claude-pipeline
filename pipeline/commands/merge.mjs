@@ -32,7 +32,7 @@ import { hashBranch } from '../lib/risk.mjs';
 
 // The default branch the gate resolved for its run (finalgate.mjs#evaluateGate's trustedBranch), recorded in the gate file; absent (an older gate file) -> undefined, so the hash helper works it out.
 const trustedBranchOf = (gate) => (typeof gate?.trustedBranch === 'string' && gate.trustedBranch !== '' ? gate.trustedBranch : undefined);
-import { QueueUnreadable, clearSessionHold, endRecord, guardLinks, guardQueuedCapMs, guardRerunGraceMs, holdOnSignal, predatesQueueMessage, queueCatchUpState, queueModeFor, readQueueRecord, recordOwnsHold, recordedHold, recoverQueuedLift, restoreHoldLabel, setHold, settleGuardStatuses } from '../lib/merge-queue.mjs';
+import { QueueUnreadable, clearSessionHold, endRecord, guardLinks, guardQueuedCapMs, guardRerunGraceMs, holdOnSignal, predatesQueueMessage, queueCatchUpState, queueModeFor, readQueueRecord, recordOwnsHold, recordedHold, recoverQueuedLift, repeatedFailure, restoreHoldLabel, setHold, settleGuardStatuses, SAME_FAILURE_MESSAGE } from '../lib/merge-queue.mjs';
 import { approvalGapSince, createQueueRoute, queueTiming, isDefaultMergeCommand, gateFreshSince, recheckGated, recheckOwnerGo, restoreHoldOnTerminal } from '../lib/queue-route.mjs';
 import { bestEffortSweep } from '../lib/queue-sweep.mjs';
 import { checkHolds, holdBeforeUpdate, holdGate, holdGateFrom, holdsConfigured, queuedBehindFrom, queuedBehindRefusal, recordSuccessor, releaseHold, unreleasedWarning } from '../lib/merge-hold.mjs';
@@ -237,7 +237,7 @@ export const run = guarded(async (argv, ctx) => {
     const ownerApproved = values['owner-approved-head'] !== undefined && approvalProblem === null;
     const withProblem = (reason) => (approvalProblem ? `${reason} (${approvalProblem})` : reason);
     const { resumed, unchecked } = resumedRunState(gh, pr); // (the record's mark OR a viewer-authored run-resumed event; either unreadable => unchecked)
-    // The record of this head already ended (pre.since): it re-queues only on a fresh decision newer than that end, and a new record starts with a new one-retry budget.
+    // The record of this head already ended (pre.since): it re-queues only on a fresh decision newer than that end, and a new record starts with a new one-retry budget (unless the head already failed the same way twice: the queue precheck refuses it first).
     // Where the owner's word is required (a resumed run, a run record that cannot be checked, items for the owner) that decision is the owner's "merge" newer than the end:
     // a final-gate run after the end never revives an older word (R1-F1). Otherwise a final-gate run that passed after the end is enough, or a fresh word.
     const wordRequired = resumed || unchecked !== null || Number(gate.ownerMerge) > 0;
@@ -810,6 +810,15 @@ async function dryRunMerge({ root, config, pr, gh, ctx, ownerGo }) {
   else if (queue.on) {
     if (queue.state.state === 'MERGED') add('queueState', `PR #${pr} is already merged`);
     else if (queue.state.entry) add('queueState', `PR #${pr} is already queued at position ${queue.state.entry.position}`);
+    else {
+      // The real run refuses a head whose record (ended, or still live with no entry) shows it failed the same way twice (queue-route precheck): no merge is asked for.
+      try {
+        const rec = readQueueRecord(root, pr);
+        if (rec !== null && rec.terminal !== 'merged' && rec.head === head && repeatedFailure(rec) !== null) add('queue-removed', `PR #${pr} at ${head.slice(0, 12)} already failed the same way twice in the merge queue: ${SAME_FAILURE_MESSAGE}; no "merge" re-queues this exact head`);
+      } catch (err) {
+        add('queue-unreadable', `the merge-queue record could not be read (${String(err?.message ?? err).split('\n')[0]})`);
+      }
+    }
     // A repo's own merge command runs the branch's code: a branch older than the queue may carry a script that does not know it (the real run refuses; so no merge is asked for).
     if (!isDefaultMergeCommand(config)) {
       const old = queueCatchUpState({ gh, branch: hashBranch(root, config), head });
