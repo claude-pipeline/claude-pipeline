@@ -736,6 +736,34 @@ test('--just-merged: a session of ANOTHER party open there, or another session\'
   void record; void transcript;
 });
 
+// Two running processes with one resumed session id share its transcript: the other one may have worked here and moved on.
+test('--just-merged: another live process with the caller\'s session id keeps the shared transcript counting (fail closed)', async () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  const dir = join(w.dirs.home, '.claude', 'projects', '-p');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${SESSION_ID}.jsonl`), [w.wtPath('done'), w.dirs.home].map((cwd) => JSON.stringify({ type: 'user', cwd })).join('\n') + '\n'); // worked in the worktree, then moved back out
+  const { run: runCli } = await import('../pipeline/commands/worktrees.mjs');
+  const homeBefore = process.env.HOME;
+  process.env.HOME = w.dirs.home; // in-process: transcript and memory lookups must not read the real home
+  let r;
+  try {
+    r = await runCli(JM, {
+      cwd: w.repo.dir, env: { ...w.env, CLAUDE_CODE_SESSION_ID: SESSION_ID, CLAUDE_PID: '111' },
+      pruneDeps: {
+        processesInside: () => ({ available: true, pids: [], hidden: 0 }), ancestors: () => [111],
+        liveSessions: () => ({ available: true, sessions: [], unplaced: [], live: [{ pid: 111, sessionId: SESSION_ID }, { pid: 222, sessionId: SESSION_ID }] }),
+      },
+    });
+  } finally {
+    process.env.HOME = homeBefore;
+  }
+  assert.deepEqual(r.output.removed, []);
+  assert.match(w.keptReason(r.output, 'done'), /a Claude session mentioned it recently/);
+  assert.ok(existsSync(w.wtPath('done')));
+});
+
 test('--just-merged: HEAD behind the merged PR head (update-branch / catch-up left it) is removable; HEAD with a local commit the PR lacks is kept', () => {
   const w = world();
   w.repo.git(['-C', w.wtPath('done'), 'reset', '-q', '--hard', 'HEAD~1']); // the PR head (done) is now a child of this worktree's HEAD

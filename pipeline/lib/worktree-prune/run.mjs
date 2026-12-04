@@ -193,11 +193,13 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   const sinceMs = nowMs - w.min_idle_hours * HOUR_MS;
   const processes = procs(c.path);
   const self = justMerged ? caller() : null;
+  // another running process with the caller's session id (a resumed session) shares its <id>.jsonl: that file may hold ITS recent work here, so it is not skipped
+  const sharedId = self !== null && (live()?.live ?? []).some((l) => l.sessionId === self.sessionId && l.pid !== self.pid);
   const busy = inUseReasons({
     locked: null,
     processes,
     liveSessions: withoutCaller(liveSessionsIn(live(), pathSpellings(c.path), { full: self !== null }), self),
-    transcripts: transcriptMentions([c.path], { dirs: transcriptDirs, sinceMs, skip: self ? (file) => isSessionTranscript(file, self.sessionId) : undefined }),
+    transcripts: transcriptMentions([c.path], { dirs: transcriptDirs, sinceMs, skip: self && !sharedId ? (file) => isSessionTranscript(file, self.sessionId) : undefined }),
     memoryNotes: memoryMentions({ slug: c.slug, branch: c.branch }, { dirs: w.memory_dirs }),
     recentFiles: waived ? [] : recentFiles(walk, { sinceMs, ignore: [...w.delete, ...w.archive] }),
   });
