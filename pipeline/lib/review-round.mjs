@@ -248,10 +248,13 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
   let resolution = null;
   let conflict = null;
   let resolutionIneligible;
+  const baseMergeOwed = baseMergeConfirmItems(state, head, o);
   if (state?.rounds.length > 0 && !wholePr) {
     review = trusted ? effectiveReviewBase({ from: base, forkPoint }, o) : { base, kind: 'previous' };
     if (review.kind === 'whole-pr') {
       const found = tryResolution();
+      // A pending base-merge confirmation makes this a counted confirm round, never the uncounted resolution-only one (#1155): the proof is set aside like a refused one.
+      if (found.ineligible === undefined && baseMergeOwed.length > 0) found.ineligible = 'base-merge confirmation owed: a counted confirm round, not a resolution-only one';
       if (found.ineligible === undefined) {
         resolution = found;
         review = { base: found.base, kind: 'resolution' };
@@ -270,12 +273,15 @@ export function classifyReview({ state, wholePr, base, forkPoint, trusted, escal
     resolution = null;
     conflict = null;
   }
-  return { review, resolution, conflict, resolutionIneligible, baseMergeOwed: baseMergeConfirmItems(state, head, o) };
+  return { review, resolution, conflict, resolutionIneligible, baseMergeOwed };
 }
 
 // Items marked fixed by a clean merge of the default branch (state mark-implemented --fixed-by-base-merge: implementedVia 'base-merge', the merge pinned as baseMergeSha) that no round has asked about since the
 // mark, while the pinned merge is in `head`'s history (a rewritten head that lost it owes nothing and confirms nothing). A round with such an item is a counted confirm round: never base-only, catch-up or
 // empty-range, whatever the classified range holds (the merge may already be behind the last round's head). The shared rule: admitRound and predictNextRound both read it from classifyReview (#1155).
+// What round.confirmFixed records for an item the prompt asked about: its id, and for a base-merge mark also the merge the prompt named ("R1-B1@<sha>"), so a mark made while the round ran does not borrow the confirmation (triage.mjs#confirmedAfterMark).
+export const confirmedEntry = (i) => (i.implementedVia === 'base-merge' && typeof i.baseMergeSha === 'string' ? `${i.id}@${i.baseMergeSha}` : i.id);
+
 export function baseMergeConfirmItems(state, head, o) {
   if (!state || typeof head !== 'string') return [];
   const rounds = state.rounds ?? [];
@@ -716,7 +722,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       n: round, fromHead: base, toHead: head, contentHashAtToHead: adm.hashAtHead, items: ruled, risk: adm.level,
       reviewBase: adm.review.base, reviewBaseKind: adm.review.kind, ...(adm.resolutionIneligible === undefined ? {} : { resolutionIneligible: String(adm.resolutionIneligible).split(':')[0] }), forkPoint: adm.forkPoint, trustedConfigSha: adm.trustedConfigSha, ...roundFields, ...(adm.baseOnly ? { baseOnly: true } : {}),
       ...(admission === 'uncounted' ? {} : { admission }), ...(ownerGrant === undefined ? {} : { ownerGrant }),
-      ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => i.id) } : {}),
+      ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map(confirmedEntry) } : {}),
       ...(adm.wholePr ? { wholePr: true } : {}),
       ...(adm.escalated ? { escalated: true } : {}),
       ...(adm.resolutionOnly ? { resolutionOnly: true, ...adm.resolutionView } : {}),

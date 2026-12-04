@@ -182,7 +182,7 @@ export function predictNextRound({ root, config, state, head }) {
       contentRestored = currentContentHash(root, config) === last.contentHashAtToHead;
     } catch { /* an unreadable hash leaves the hint shown */ }
   }
-  if (previousClean && ownCommits > 0 && anchorOnChain && kind !== 'base-only' && !contentRestored && !owed) {
+  if (previousClean && ownCommits > 0 && anchorOnChain && kind !== 'base-only' && !contentRestored && !owed && baseMergeOwed.length === 0) {
     const revert = `revert the ${plural(ownCommits, 'own commit')} since the last reviewed head (newest first)`;
     // With a merge in the range, nothing is promised after the revert: the filter below only decides WHICH wording shows, and the owner confirms by running round-request again
     // (the revert's result is the only proof: identical edits on both sides, for one, are removed by the revert but kept by the synthetic base). The filter: a clean trial merge
@@ -204,7 +204,7 @@ export function predictNextRound({ root, config, state, head }) {
         ? `${revert}; a free base-only recording may then follow (the default branch merges cleanly; run round-request again after the revert to confirm; if that still predicts a counted round, the revert did not make it free: do not revert again)${unlessCounted}`
         : `${revert}; that does not make the next round free here: a merge since the last reviewed head is not a clean, unedited merge of the default branch, so a counted round would still follow`;
   }
-  const nothingNew = contentRestored && !owed; // contentRestored alone still hides the alternative (a revert was made); the owed whole-PR round keeps the counted prediction
+  const nothingNew = contentRestored && !owed && baseMergeOwed.length === 0; // contentRestored alone still hides the alternative (a revert was made); an owed whole-PR round or base-merge confirmation keeps the counted prediction
   if (nothingNew) nextRound.contentRestored = true;
   // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#catchUpIsCertain is false).
   const catchUpUnless = `${unlessCounted.slice(0, -1)}; the ask also stays when this copy's decisions are not the published ones or GitHub or git could not be read)`;

@@ -84,7 +84,7 @@ export const meta = {
     '    default branch\'s fork point (stricter wins; an unreadable one means fable). A PR that goes from judge to fable reviews the WHOLE PR in that round (kind whole-pr)',
     '  confirm fixed: an accepted item that a forced or Claude ruling marked implemented through files other than the one it names (state mark-implemented,',
     '    implementedVia other-files), or that was marked fixed by a clean merge of the default branch (--fixed-by-base-merge, implementedVia base-merge; that round is a counted confirm round, never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD; its range is the classified one, and the prompt names the merge by its sha as default-branch code to check at HEAD) is listed in the prompt of the next round that runs Codex (not a base-only one), with its original finding fenced as untrusted',
-    '    text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none)',
+    '    text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none; a base-merge item is recorded as <id>@<merge sha>)',
     '  commits merged in from the PR\'s base branch since the previous round are left out of the reviewed diff; a round that only merged them in',
     '    is recorded without running Codex: {ok:true, baseOnly:true, counts all 0}',
     '  when that merge conflicted and the resolution only chose lines the two sides already had, Codex reviews just the resolution:',

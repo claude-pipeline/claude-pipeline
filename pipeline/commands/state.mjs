@@ -637,6 +637,13 @@ function baseMergeRefusal(root, config, round, item) {
   }
 }
 
+// The round number a mark records as implementedAfterRound: the newest round now, except for a re-mark that changes nothing (same way, same pinned merge, the content the last round reviewed): that keeps its earlier number,
+// so a confirmation already recorded for it still counts (a moved number would leave the item unconfirmed while the next round is refused as empty-range).
+function markRound(state, item, via, mergeSha, hash) {
+  const unchanged = item.implemented === true && Number.isInteger(item.implementedAfterRound) && item.implementedVia === via && item.baseMergeSha === mergeSha && hash === state.rounds.at(-1)?.contentHashAtToHead;
+  return unchanged ? item.implementedAfterRound : Math.max(...state.rounds.map((r) => r.n));
+}
+
 async function markImplemented(rest, ctx) {
   const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' }, 'fixed-by-base-merge': { type: 'boolean' } }, { allowPositionals: false });
   const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
@@ -671,10 +678,11 @@ async function markImplemented(rest, ctx) {
     if (values['fixed-by-base-merge'] === true) {
       const merges = found.map(({ round, item }) => baseMergeRefusal(root, config, round, item));
       for (const m of merges) if (m.fail !== undefined) throw m.fail;
+      const mergedHash = currentContentHash(root, config);
       // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the pinned merge (review-round.mjs).
       found.forEach(({ round, item }, k) => {
         const { implementedVia: _earlier, ...rest } = item;
-        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), implementedVia: 'base-merge', baseMergeSha: merges[k].sha }]);
+        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, 'base-merge', merges[k].sha, mergedHash), implementedVia: 'base-merge', baseMergeSha: merges[k].sha }]);
       });
       saveState(root, state);
       return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
@@ -746,7 +754,7 @@ async function markImplemented(rest, ctx) {
     for (const { round, item } of found) {
       const { implementedVia: _earlier, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since
       // implementedAfterRound: the newest round number at the time of the mark, so a later deferral can tell a fix made before the last reviewed round from one made after it (triage.mjs deferEligibility).
-      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
+      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, otherFiles.has(item.id) ? 'other-files' : undefined, undefined, hash), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
     }
     saveState(root, state);
     return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };

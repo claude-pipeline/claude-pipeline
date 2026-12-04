@@ -18,6 +18,8 @@ import { SUPPORTED_STATE_VERSION, decodeFromComment } from '../pipeline/lib/stat
 import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 import { RULING_WHY, reviewEligibilityProblems, rulingRecommendationRefusal, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { loadConfig } from '../pipeline/lib/config.mjs';
+import { predictNextRound } from '../pipeline/lib/round-status.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { ownerRules, rulingRequest } from './helpers/owner-go.mjs';
 import { ownerGoDir } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -1079,7 +1081,7 @@ test('mark-implemented --fixed-by-base-merge: the next round is a real confirm r
   assertExit(r, 0, r.stdout + r.stderr);
   assert.notEqual(r.json.baseOnly, true);
   assert.equal(w.state().rounds[1].baseOnly, undefined);
-  assert.deepEqual(w.state().rounds[1].confirmFixed, ['R1-B1']);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, [`R1-B1@${merged}`]);
   assert.equal(w.state().rounds[1].reviewBaseKind, 'synthetic', 'the PR\'s own changes keep the classified range; main\'s commits are not put in front of the reviewers');
   assert.equal(w.item('R1-B1').baseMergeSha, merged, 'the mark pins the qualifying merge');
   const prompt = roundPrompt(w, 2);
@@ -1111,7 +1113,7 @@ test('mark-implemented --fixed-by-base-merge: a merge already recorded by a base
   const r = w.codex(3, findingsOf(), { from: merged, to: merged });
   assertExit(r, 0, r.stdout + r.stderr);
   assert.notEqual(r.json.baseOnly, true);
-  assert.deepEqual(w.state().rounds[2].confirmFixed, ['R1-B1']);
+  assert.deepEqual(w.state().rounds[2].confirmFixed, [`R1-B1@${merged}`]);
   assert.deepEqual(reviewEligibilityProblems(w.state()), []);
 });
 
@@ -1143,6 +1145,69 @@ test('mark-implemented --fixed-by-base-merge: re-marking an item an earlier roun
   w.repo.git(['merge', '--no-ff', '-q', '-m', 'Update branch', 'main']);
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
   assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/, 'round 2 confirmed the old mark, not this one');
+});
+
+// Catches (#1155 R2-B4): a retry of the same mark at the same head advanced implementedAfterRound past the round that had already confirmed it, so the confirmation read as stale while the next round was refused as empty-range: the PR could not complete without an unrelated code change.
+test('mark-implemented: an unchanged retry of a confirmed other-files mark keeps its confirmation', (t) => {
+  const w = world(t);
+  const fix = acceptAndFix(w, { by: 'claude', file: 'src/b.js' });
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: fix }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1, 'the retry changed nothing: the earlier mark round stands');
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'round 2 still confirms the item');
+});
+
+// Catches (#1155 R2-B4): the same for an identical base-merge re-mark: it moved implementedAfterRound past the confirm round and cost another counted round.
+test('mark-implemented --fixed-by-base-merge: an identical retry of a confirmed mark keeps its confirmation', (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'round 2 still confirms the item');
+});
+
+// Catches (#1155 R2-B1): un-merging the default branch leaves the content hash alone, so review-complete credited the old confirmation to a head that no longer holds the merge that was said to fix the item.
+test('review-complete: a confirmed base-merge fix is refused once the head no longer holds the pinned merge', (t) => {
+  const w = world(t, { comments: true });
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state(), undefined, { holdsMerge: () => true }), [], 'with the merge in the head the confirmation stands');
+  w.repo.git(['reset', '--hard', '-q', w.head]);
+  const r = w.cli(['review-complete', '--pr', '7']);
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.match(r.json.reason, /R1-B1.*merg|merg.*R1-B1/);
+  assert.match(r.json.reason, /does not contain that merge/);
+  assert.equal(markerBodies(w).length, 0);
+});
+
+// Catches (#1155 R2-B2): a base-merge mark made while a round ran borrowed that round's confirmation (recorded by id only), so the merge was credited as confirmed though the reviewer was never told about it.
+test('mark-implemented --fixed-by-base-merge: only a confirmation that names the pinned merge counts', (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, [`R1-B1@${merged}`]);
+  w.edit((s) => { s.rounds[1].confirmFixed = ['R1-B1']; }); // what a round recorded for an earlier mark of the item (plain id)
+  assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/);
+});
+
+// Catches (#1155 R2-B6): after a base-only round recorded the merge, a mark and a content-neutral own commit, the owner was told "nothing new to review" while admission runs a counted confirm round.
+test('mark-implemented --fixed-by-base-merge: round-request does not say nothing new to review while a confirm round is owed', async (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assert.equal(w.codex(2, findingsOf(), { from: w.head, to: merged }).json.baseOnly, true);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  w.repo.git(['commit', '--allow-empty', '-q', '-m', 'empty']);
+  const { config } = await loadConfig(w.repo.dir);
+  const { nextRound, lines } = predictNextRound({ root: w.repo.dir, config, state: w.state(), head: w.repo.git(['rev-parse', 'HEAD']).trim() });
+  assert.doesNotMatch(lines.join('\n'), /nothing new to review/);
+  assert.equal(nextRound.contentRestored, undefined);
 });
 
 // ---- owner deferral of an unimplemented arbiter ACCEPT (#559; plan 2026-11-17 PR A1) ------------------------------------------------------------------------------------

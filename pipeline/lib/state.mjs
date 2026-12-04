@@ -290,7 +290,7 @@ export function newerFormatInComment(body) {
 // admission: which rule let a COUNTED round start, 'normal' | 'auto-extra' | 'owner' (recorded on every new counted round, never on a
 // baseOnly / resolutionOnly / fableRefresh one; an ownerGrant implies 'owner'). ownerGrant: { grantId, k, quote, ownerTs } of the owner's extra-round
 // record that admitted it (hooks/lib/owner-go.mjs claimGrantMarkers; the final gate re-verifies it against the record and its marker).
-// confirmFixed: the ids of accepted items marked implemented through other files (item.implementedVia 'other-files', or 'base-merge') that this round's prompt
+// confirmFixed: the ids (a base-merge item as '<id>@<pinned merge sha>', so only the mark the prompt named is confirmed) of accepted items marked implemented through other files (item.implementedVia 'other-files', or 'base-merge') that this round's prompt
 // asked Codex to confirm; recorded only when there are some, so an ordinary round is unchanged. review-complete needs every such item to appear
 // in the confirmFixed of a round later than the item's implementedAfterRound (triage.mjs#reviewEligibilityProblems).
 // firstReviewer: 'substitute' when the Claude stand-in reviewed the round instead of Codex; substitute: { agent, models, reason, resetAt, outageAt, proof ... }

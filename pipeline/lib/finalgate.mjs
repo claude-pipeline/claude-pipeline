@@ -30,7 +30,7 @@ import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
 import { readReviewGate } from './model-floor.mjs';
 import { skipOf } from './verify-steps.mjs';
-import { NETWORK_TIMEOUT_MS, commitTime, diffFiles, displayRef, git, headSha, isAncestor, mergeBase, revParse, reviewBaseRef, reviewContentHash, showFile, treeFingerprint } from './git.mjs';
+import { NETWORK_TIMEOUT_MS, commitTime, diffFiles, displayRef, git, headHoldsCommit, headSha, isAncestor, mergeBase, revParse, reviewBaseRef, reviewContentHash, showFile, treeFingerprint } from './git.mjs';
 import { ownerItemsDigest, rulingsBlockDigest } from '../hooks/lib/owner-go.mjs';
 import { QueueUnreadable, queueModeFor } from './merge-queue.mjs';
 
@@ -696,7 +696,7 @@ export function reviewCheck({ root, config, pr, repo, diff, hash, hashError, own
   }
   // What keeps a review from completing although its items read as resolved (a Claude-ruled follow-up with no issue, a fix made outside the named file nobody confirmed).
   const fableGate = readReviewGate(floorOpts);
-  const eligibility = reviewEligibilityProblems(state, fableGate);
+  const eligibility = reviewEligibilityProblems(state, fableGate, { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return check('review', false, eligibility.join('; '));
   // A Fable pass proven below MIN_FABLE is re-reviewed, not grandfathered: the same refusal as review-complete (plan 2026-11-10 A4b).
   const staleFable = staleFableRounds(state, fableGate);
@@ -1122,7 +1122,7 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     problem = problemWith(published);
   }
   if (problem !== null) return fail(problem, rulings);
-  const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }));
+  const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }), { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
   return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings, substitute: sub };
