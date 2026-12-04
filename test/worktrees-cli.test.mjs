@@ -745,8 +745,9 @@ test('--just-merged: another live process with the caller\'s session id keeps th
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${SESSION_ID}.jsonl`), [w.wtPath('done'), w.dirs.home].map((cwd) => JSON.stringify({ type: 'user', cwd })).join('\n') + '\n'); // worked in the worktree, then moved back out
   const { run: runCli } = await import('../pipeline/commands/worktrees.mjs');
-  const homeBefore = process.env.HOME;
-  process.env.HOME = w.dirs.home; // in-process: transcript and memory lookups must not read the real home
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = w.dirs.home; // in-process: transcript and memory lookups must not read the real home (os.homedir() reads USERPROFILE on Windows)
+  process.env.USERPROFILE = w.dirs.home;
   let r;
   try {
     r = await runCli(JM, {
@@ -757,7 +758,7 @@ test('--just-merged: another live process with the caller\'s session id keeps th
       },
     });
   } finally {
-    process.env.HOME = homeBefore;
+    for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
   assert.deepEqual(r.output.removed, []);
   assert.match(w.keptReason(r.output, 'done'), /a Claude session mentioned it recently/);

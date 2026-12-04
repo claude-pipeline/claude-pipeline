@@ -304,7 +304,7 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
       res = { removed: false, reason: `removal failed: ${oneLine(err)}` };
     }
     const archived = (res.archived ?? []).map((a) => a.stored);
-    if (res.removed) removed.push({ ...item, archived, deleted: res.deleted });
+    if (res.removed) removed.push({ ...item, archived, deleted: res.deleted, ...(res.keptEnv ? { keptEnv: res.keptEnv } : {}) });
     else kept.push({ slug: c.slug, reason: res.reason, pr: v.pr, ...(archived.length ? { archived } : {}) });
   }
   return { removed, wouldRemove, kept, hiddenProcesses, liveSessions: liveReport(liveScan) };

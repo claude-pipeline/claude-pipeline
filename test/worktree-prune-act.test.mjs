@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -535,4 +535,34 @@ test('removeWorktree: a worktree moved back at the last check keeps its identica
   assert.deepEqual([rotated.removed, rotated.restored], [false, true]);
   assert.match(rotated.reason, /write detected during removal \(\.env\.local\)/);
   assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n', 'the old settings are still in the kept worktree');
+});
+
+// The main file can rotate in the gap between the last compare and `git worktree remove`: the tree's copy is then the last one
+// of the old value, so it is parked in holding before git deletes the tree, and kept there when the main file no longer matches.
+test('removeWorktree: the main env rotating just before git removes the tree => the old copy survives in holding and is named in keptEnv', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'h-'));
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e6', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { beforeGitRemove: () => writeFileSync(join(repo.dir, '.env.local'), 'SECRET=2\n') } });
+  assert.equal(r.removed, true, r.reason);
+  assert.equal(existsSync(wt), false);
+  assert.deepEqual(r.deleted, [], 'the old copy was not deleted');
+  assert.equal(r.keptEnv?.length, 1);
+  assert.equal(readFileSync(r.keptEnv[0], 'utf8'), 'SECRET=1\n');
+  assert.ok(r.keptEnv[0].startsWith(h), 'it is in the holding folder');
+  if (process.platform !== 'win32') assert.equal(statSync(r.keptEnv[0]).mode & 0o777, 0o600);
+});
+
+// An env copy that first shows up at the last look (identical to the main one) is a new write: git would delete it unreported.
+test('removeWorktree: an identical env copy written after the first check => moved back, not removed and left out of the deleted list', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e5', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { beforeRemove: (q) => writeFileSync(join(q, '.env.local'), 'SECRET=1\n') } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.match(r.reason, /write detected during removal \(\.env\.local\)/);
+  assert.ok(existsSync(join(wt, '.env.local')));
 });

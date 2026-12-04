@@ -3,7 +3,7 @@
 // quarantine-move removal itself, the only code that removes a worktree.
 import { createHash } from 'node:crypto';
 import {
-  constants as fsConstants, copyFileSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, constants as fsConstants, copyFileSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -566,24 +566,87 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
     return moveBack(why, { archived });
   }
 
+  let envRels = [];
   // Archive + delete took time, and `git worktree remove` deletes ignored files without --force: look once more. Every
   // archive and delete match was handled above, so anything left at all (evidence or cache included) is a new write.
   try {
     await hooks.beforeRemove?.(q);
     const c = classifyEntries(entriesFor(q), cfg, { isEnvCopy: envCopyChecker(q, envDirs, readEnv) });
-    const late = [...c.blockers, ...c.arch, ...c.del]; // an env copy changed since the first check is a blocker now; an identical one is `c.env`
+    // an env copy changed since the first check is a blocker now; an identical one is `c.env`, and one that was not in the first check is new
+    const late = [...c.blockers, ...c.arch, ...c.del, ...c.env.filter((p) => !verdict.env.includes(p))];
     if (late.length) return moveBack(`write detected during removal (${late[0]})`, { archived });
     await hooks.beforeGitRemove?.(q);
+    envRels = c.env;
   } catch (err) {
     return moveBack(`could not re-inspect during removal: ${gitMessage(err)}`, { archived });
+  }
+
+  // An identical env copy may be the last copy of its value once the main file rotates after the last compare, and `git worktree
+  // remove` deletes it: park each in holding (0600) first, and unlink it only when the main file still matches afterwards.
+  const lockOpts = { lockDir, lockWaitMs, lockPollMs };
+  const held = [];
+  let holdRoot = null;
+  const unhold = () => { // -> the held paths that could not go back into the tree
+    const stuck = [];
+    for (const h of held.splice(0)) {
+      try {
+        if (moveFileExclusive(h.stored, h.abs) === false) throw new Error('taken');
+        chmodSync(h.abs, h.mode);
+      } catch {
+        stuck.push(h.stored);
+      }
+    }
+    return stuck;
+  };
+  const keptWith = (reason, stuck) => moveBack(stuck.length ? `${reason}; env copy left in holding: ${stuck.join(', ')}` : reason, { archived, ...(stuck.length ? { keptEnv: stuck } : {}) });
+  if (envRels.length) {
+    try {
+      await withHoldingLock(holdingDir, () => {
+        mkdirSync(holdingDir, { recursive: true });
+        holdRoot = ensureRealDirs(holdingDir, [new Date().toISOString().slice(0, 10), safeName(wt.slug), `env-${runId}`]);
+        for (const rel of envRels) {
+          const abs = resolveInside(q, rel, 'hold');
+          assertNoSymlinkBetween(q, abs);
+          const parts = String(rel).split('/');
+          const stored = path.join(ensureRealDirs(holdRoot, parts.slice(0, -1)), parts[parts.length - 1]);
+          const mode = lstatSync(abs).mode & 0o777;
+          if (moveFileExclusive(abs, stored) === false) throw new Error(`${stored} already exists`);
+          held.push({ rel, abs, stored, mode });
+          chmodSync(stored, 0o600);
+        }
+      }, lockOpts);
+    } catch (err) {
+      return keptWith(`could not hold env copy during removal: ${gitMessage(err)}`, unhold());
+    }
   }
 
   try {
     git(['worktree', 'remove', q], { cwd: root });
   } catch (err) {
-    return moveBack(`git refused removal: ${gitMessage(err)}`, { archived });
+    return keptWith(`git refused removal: ${gitMessage(err)}`, unhold());
   }
-  return { removed: true, archived, deleted: [...verdict.del, ...verdict.env] };
+  const envDeleted = [];
+  const keptEnv = [];
+  if (held.length) {
+    const same = envCopyChecker(holdRoot, envDirs, readEnv); // the held copy against the main checkout / foundation file, as it is now
+    try {
+      await withHoldingLock(holdingDir, () => {
+        for (const h of held) {
+          try {
+            if (!same(h.rel)) throw new Error('differs');
+            unlinkSync(h.stored);
+            envDeleted.push(h.rel);
+          } catch {
+            keptEnv.push(h.stored);
+          }
+        }
+        pruneEmptyParents(holdRoot, holdingDir);
+      }, lockOpts);
+    } catch {
+      keptEnv.splice(0, keptEnv.length, ...held.filter((h) => !envDeleted.includes(h.rel)).map((h) => h.stored)); // no lock in time: nothing is unlinked
+    }
+  }
+  return { removed: true, archived, deleted: [...verdict.del, ...envDeleted], ...(keptEnv.length ? { keptEnv } : {}) };
 }
 
 // A dead run's quarantine goes back to <root>/<worktreeDir>/<slug> before anything else is evaluated (spec §2). Never
