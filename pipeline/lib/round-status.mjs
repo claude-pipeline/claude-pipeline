@@ -161,14 +161,14 @@ export function predictNextRound({ root, config, state, head }) {
   const owed = wholePrOwed(state); // a whole-PR round is owed: it runs whatever the content, and reverting commits does not clear it
   const forkPoint = mergeBase(baseRef, headFull, o);
   const base = requiredBase(state, forkPoint);
-  const { review, conflict, resolutionIneligible } = classifyReview({
-    state, wholePr: owed, base, forkPoint, trusted: true,
+  const { review, conflict, resolutionIneligible, baseMergeOwed } = classifyReview({
+    state, wholePr: owed, base, forkPoint, trusted: true, head: headFull,
     tryResolution: () => resolutionReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
     tryConflict: () => conflictReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
   }, o);
-  const baseOnly = review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
+  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
   // #716: the same predicate admitRound applies (a large binary is a binary change in its numstat, so it needs no separate list here).
-  const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull }, o);
+  const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull, baseMergeOwed }, o);
   const kind = baseOnly ? 'base-only' : review.kind;
   const nextRound = { prediction: true, previousClean, sinceReviewed: rewritten ? { rewritten: true, commits: chain.length } : { merges, ownCommits }, kind };
   if (resolutionIneligible !== undefined) nextRound.resolutionIneligible = asciiLine(resolutionIneligible, 160);

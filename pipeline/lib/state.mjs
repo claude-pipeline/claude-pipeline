@@ -42,8 +42,10 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // Version 13: a round's `arbiter.reviewer` is 'opus' (the later-rounds Opus arbiter, review.later_rounds_reviewer): a pipeline of version 12 would complete that review under the Fable-only rules and read an Opus proof as a Fable one.
 // Version 14: a round carries `catchUp` (#716: a conflict round with no own commit that is not counted): a pipeline of version 13 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and fails verification
 // here, and a normal round at the cap reads there as an unadmitted past-cap round.
+// Version 15: an item carries `implementedVia: 'base-merge'` (#1155: marked fixed by a clean merge of the default branch, to be confirmed by the next round): a pipeline of version 14 filters confirmations on 'other-files' only, so it reads the item as implemented with nothing to confirm and
+// could complete the review after any ordinary round without ever asking about the merge fix.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 14;
+export const SUPPORTED_STATE_VERSION = 15;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -57,6 +59,9 @@ export const STATE_VERSION_CAP_LOWERED = 12;
 export const STATE_VERSION_OPUS_REVIEWER = 13;
 // Does any round store an Opus arbiter pass (arbiter.reviewer 'opus', pending, proven or restored)? Then the writer lifts the state to STATE_VERSION_OPUS_REVIEWER (and only then: a Fable-only state stays readable by old CLIs).
 export const stateNeedsOpusVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.arbiter?.reviewer === 'opus');
+export const STATE_VERSION_BASE_MERGE = 15;
+// Does any item of the state carry implementedVia 'base-merge'? Then the writer lifts the state to STATE_VERSION_BASE_MERGE (and only then).
+export const stateNeedsBaseMergeVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => i?.implementedVia === 'base-merge'));
 export const STATE_VERSION_CATCH_UP = 14;
 // Does any round of the state hold a catch-up round (catchUp: true)? Then the writer lifts the state to STATE_VERSION_CATCH_UP (and only then).
 export const stateNeedsCatchUpVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.catchUp === true);
@@ -89,9 +94,10 @@ export const isSubstituteRound = (round) => round?.firstReviewer === 'substitute
 // Who gave a second review: 'codex' (no `by`, the first kind), or the pinned Claude substitute that did (R5-5). Anything else that starts with `substitute` reads as plain `substitute`.
 export const secondReviewerOf = (sr) => (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute') ? 'codex' : sr.by === 'substitute-opus' || sr.by === 'substitute-fable' ? sr.by : 'substitute');
 const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'string' && item.secondReview.by.startsWith('substitute');
-// The lowest version that may hold this state, the HIGHEST any feature in it needs: 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
+// The lowest version that may hold this state, the HIGHEST any feature in it needs: 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
+  if (stateNeedsBaseMergeVersion(state)) return STATE_VERSION_BASE_MERGE;
   if (stateNeedsCatchUpVersion(state)) return STATE_VERSION_CATCH_UP;
   if (stateNeedsOpusVersion(state)) return STATE_VERSION_OPUS_REVIEWER;
   if (stateNeedsCapLoweredVersion(state)) return STATE_VERSION_CAP_LOWERED;
@@ -284,9 +290,9 @@ export function newerFormatInComment(body) {
 // admission: which rule let a COUNTED round start, 'normal' | 'auto-extra' | 'owner' (recorded on every new counted round, never on a
 // baseOnly / resolutionOnly / fableRefresh one; an ownerGrant implies 'owner'). ownerGrant: { grantId, k, quote, ownerTs } of the owner's extra-round
 // record that admitted it (hooks/lib/owner-go.mjs claimGrantMarkers; the final gate re-verifies it against the record and its marker).
-// confirmFixed: the ids of accepted items marked implemented through other files (item.implementedVia 'other-files') that this round's prompt
+// confirmFixed: the ids of accepted items marked implemented through other files (item.implementedVia 'other-files', or 'base-merge') that this round's prompt
 // asked Codex to confirm; recorded only when there are some, so an ordinary round is unchanged. review-complete needs every such item to appear
-// in the confirmFixed of a LATER round (triage.mjs#reviewEligibilityProblems).
+// in the confirmFixed of a round later than the item's implementedAfterRound (triage.mjs#reviewEligibilityProblems).
 // firstReviewer: 'substitute' when the Claude stand-in reviewed the round instead of Codex; substitute: { agent, models, reason, resetAt, outageAt, proof ... }
 // (no codexModel then). wholePr: the round reviewed the whole PR (reviewBase is its merge base), patchSha256: sha256 of the patch it reviewed. risk: this round's
 // risk assessment (the state's maxRisk is the highest of them). governor / budget: the Codex-spend decision that sent the round to the substitute, or (governor)

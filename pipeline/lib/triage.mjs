@@ -1421,6 +1421,13 @@ export function rulingsBlock(state) {
   return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
 }
 
+// Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation
+// (implementedAfterRound moved up) needs a new one: the old entry confirmed the old fix. `since`: the round that holds the item, which a confirmation must also follow.
+export const confirmedAfterMark = (rounds, item, since = 0) => {
+  const floor = Math.max(since, Number.isInteger(item?.implementedAfterRound) ? item.implementedAfterRound : 0);
+  return rounds.some((later) => later.n > floor && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(item?.id));
+};
+
 // What keeps a review from completing even though its items read as resolved (local, no marker, no GitHub). One line per problem, naming the ids:
 // - a FOLLOW-UP that Claude ruled (or a cached copy of one) with no follow-up issue filed yet (E9: the issue is what makes the dismissal real);
 // - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7), or by merging the default branch in ('base-merge', #1155), that no LATER round's prompt
@@ -1444,7 +1451,7 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE) {
   const noDeferralIssue = allItems(state).filter((i) => isOwnerDeferral(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noDeferralIssue.length > 0) problems.push(`owner-deferred follow-up(s) without a filed issue: ${noDeferralIssue.join(', ')} (run followups create)`);
   const unconfirmed = rounds.flatMap((r) => (r.items ?? [])
-    .filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
+    .filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && !confirmedAfterMark(rounds, i, r.n))
     .map((i) => i.id));
   if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names or by merging the default branch in, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
   problems.push(...reviewerProofProblems(state, gate));

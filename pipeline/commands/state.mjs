@@ -6,7 +6,7 @@ import { mkdirSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { GitError, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, revParse } from '../lib/git.mjs';
+import { GitError, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, mergeTree, revParse } from '../lib/git.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
 import { fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantedRounds, ownerPastRoundHistory, ownerPastRoundRecords, verifyOwnerGrant } from '../hooks/lib/owner-go.mjs';
@@ -67,9 +67,9 @@ export const meta = {
     '  -> a forced or Claude-ruled ACCEPT whose named file is empty or was not changed is still marked, with implementedVia \'other-files\': the next codex-review',
     '     round asks Codex to confirm it (round.confirmFixed) and review-complete waits for that round. Ordinary ACCEPTs get no such field',
     '  --fixed-by-base-merge (#1155): the fix is a clean merge of the default branch into the PR (the hash leaves such a merge out, so no-code-change would refuse it). Instead of the content checks it',
-    '     requires a merge commit after the accepting round (first-parent chain of that round\'s head..HEAD) whose non-first parent is on the refreshed default branch, and that the merge was clean:',
-    '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} after a conflicting one. The mark gets implementedVia \'base-merge\': the next codex-review round is then a confirm round',
-    '     (not base-only, never empty-range) whose range is the previous head..HEAD as a plain diff, so it includes what the merge brought in; Codex confirms it and review-complete waits for that round',
+    '     requires a merge commit on HEAD\'s first-parent chain after the accepting round\'s head (which must itself be on that chain): exactly two parents, the second on the refreshed default branch and new since that head, and its committed tree equal to the clean merge of its parents:',
+    '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} when the only candidates conflicted or were edited. The mark gets implementedVia \'base-merge\' and pins that merge as baseMergeSha (state version 15): the next codex-review round is then a confirm round',
+    '     (counted; never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD, even when it is already behind the head of the last round) over the classified range; the prompt names the merge by its sha as default-branch code to check at HEAD; review-complete waits for a confirmation made after the mark',
     '  -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)',
     '  -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub\'s default) cannot be fetched (offline, remote down) while the',
     '     hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch\'s commits as the fix',
@@ -606,36 +606,35 @@ const notWritten = (paths) => (paths.length === 0 ? ''
   : ` (their current content was not written by an ordinary commit of this PR — it came from a merge or from the default branch: ${paths.slice(0, 3).join(', ')}; commit any further change to those files after the merge, or fix another file)`);
 
 // --fixed-by-base-merge (#1155): the fix of an accepted item is a clean merge of the default branch into the PR. The default-branch merge is left out of
-// the content hash by design, so the hash / own-authored checks cannot see it; instead it must exist: a merge commit on the first-parent chain of
-// round.toHead..HEAD whose non-first parent is on the refreshed default branch and was not already part of the reviewed head, and the merge must have been clean
-// (a conflicting one makes the resolution the PR's own work, which only an ordinary fix commit proves). -> null, or the Fail to throw.
+// the content hash by design, so the hash / own-authored checks cannot see it; instead the merge commit itself must qualify: on the first-parent chain AFTER the reviewed head
+// (which must be on HEAD's first-parent history), exactly two parents, the second one on the refreshed default branch and not already part of the reviewed head, and its committed tree
+// equal to the clean trial merge of its parents (an edited or conflict-resolved merge makes the resolution the PR's own work, which only an ordinary fix commit proves).
+// -> { sha } (the newest qualifying merge: pinned on the item as baseMergeSha) or { fail } (the Fail to throw).
 function baseMergeRefusal(root, config, round, item) {
   const o = { cwd: root };
   const ref = reviewBaseRef(root, config);
+  const refuse = (error, message) => ({ fail: new Fail(EXIT.USAGE, { ok: false, error, message: `${item.id} cannot be marked fixed by a base merge: ${message}` }) });
   try {
-    if (!isAncestor(round.toHead, 'HEAD', o)) throw new Error(`round ${round.n}'s reviewed head is not an ancestor of HEAD`);
-    const lines = git(['rev-list', '--first-parent', '--merges', '--parents', `${round.toHead}..HEAD`], o).split('\n').filter(Boolean);
-    const found = lines.some((line) => line.split(' ').slice(2).some((p) => isAncestor(p, ref, o) && !isAncestor(p, round.toHead, o)));
-    if (!found) {
-      return new Fail(EXIT.USAGE, {
-        ok: false, error: 'no-base-merge',
-        message: `${item.id} cannot be marked fixed by a base merge: no merge of ${displayRef(ref)} was committed after round ${round.n} (merge the default branch into the PR first, or commit the fix and mark without --fixed-by-base-merge)`,
-      });
+    const anchor = revParse(round.toHead, o);
+    const chain = git(['rev-list', '--first-parent', '--parents', `${anchor}..HEAD`], o).split('\n').filter(Boolean);
+    // The reviewed head is on HEAD's first-parent history exactly when the oldest listed commit's first parent is it (a HEAD that reached it only through a second parent, or a rewritten one, is not).
+    if (!(chain.length > 0 && chain.at(-1).split(' ')[1] === anchor)) {
+      if (revParse('HEAD', o) !== anchor) return refuse('base-unresolved', `round ${round.n}'s reviewed head is not on HEAD's first-parent history, so a merge made after it cannot be told from an older one`);
     }
-    const forkPoint = mergeBase(ref, 'HEAD', o);
-    if (effectiveReviewBase({ from: round.toHead, forkPoint }, o).kind === 'whole-pr') {
-      return new Fail(EXIT.USAGE, {
-        ok: false, error: 'base-merge-conflicted',
-        message: `${item.id} cannot be marked fixed by a base merge: the default branch was merged into the PR since round ${round.n} with a conflict, and a conflict resolution is the PR's own work: commit the fix itself and mark without --fixed-by-base-merge`,
-      });
+    let conflicted = false;
+    for (const line of chain) {
+      const [sha, p1, p2, ...more] = line.split(' ');
+      if (p2 === undefined || more.length > 0 || !isAncestor(p2, ref, o) || isAncestor(p2, anchor, o)) continue;
+      const trial = mergeTree(p1, p2, o);
+      if (trial.clean && trial.tree === revParse(`${sha}^{tree}`, o)) return { sha };
+      conflicted = true;
     }
+    return conflicted
+      ? refuse('base-merge-conflicted', `the default branch was merged into the PR since round ${round.n} with a conflict or an edit, and that resolution is the PR's own work: commit the fix itself and mark without --fixed-by-base-merge`)
+      : refuse('no-base-merge', `no merge of ${displayRef(ref)} was committed after round ${round.n} (merge the default branch into the PR first, or commit the fix and mark without --fixed-by-base-merge)`);
   } catch (err) {
-    return new Fail(EXIT.USAGE, {
-      ok: false, error: 'base-unresolved',
-      message: `${item.id} cannot be marked fixed by a base merge: could not tell whether the default branch was merged in since round ${round.n} (${err.message})`,
-    });
+    return refuse('base-unresolved', `could not tell whether the default branch was merged in since round ${round.n} (${err.message})`);
   }
-  return null;
 }
 
 async function markImplemented(rest, ctx) {
@@ -670,15 +669,13 @@ async function markImplemented(rest, ctx) {
       });
     }
     if (values['fixed-by-base-merge'] === true) {
-      for (const { round, item } of found) {
-        const refusal = baseMergeRefusal(root, config, round, item);
-        if (refusal !== null) throw refusal;
-      }
-      // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the merge itself (review-round.mjs).
-      for (const { round, item } of found) {
+      const merges = found.map(({ round, item }) => baseMergeRefusal(root, config, round, item));
+      for (const m of merges) if (m.fail !== undefined) throw m.fail;
+      // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the pinned merge (review-round.mjs).
+      found.forEach(({ round, item }, k) => {
         const { implementedVia: _earlier, ...rest } = item;
-        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), implementedVia: 'base-merge' }]);
-      }
+        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), implementedVia: 'base-merge', baseMergeSha: merges[k].sha }]);
+      });
       saveState(root, state);
       return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
     }
