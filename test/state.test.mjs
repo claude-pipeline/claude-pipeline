@@ -22,6 +22,7 @@ import {
   STATE_VERSION_CONFLICT,
   STATE_VERSION_CAP_LOWERED,
   STATE_VERSION_OPUS_REVIEWER,
+  STATE_VERSION_BASE_MERGE,
   STATE_VERSION_CATCH_UP,
   stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
@@ -587,7 +588,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_CATCH_UP);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_BASE_MERGE);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
@@ -762,6 +763,18 @@ test('catch-up round (#716): version 14 ONLY when a round carries catchUp (it wi
   assert.equal(caught.version, STATE_VERSION_CATCH_UP, 'addRound lifts the state');
   assert.ok(STATE_VERSION_CATCH_UP > STATE_VERSION_OPUS_REVIEWER);
   assert.ok(STATE_VERSION_OPUS_REVIEWER > STATE_VERSION_CAP_LOWERED);
+});
+
+// Failure caught (#1155): an installation from before the base-merge mark filters confirmations on 'other-files' only, so it reads a base-merge item as implemented with nothing to confirm and completes the review after any ordinary round.
+test('base-merge item (#1155): version 15 ONLY when an item carries implementedVia base-merge (it wins over 14); a CLI supporting 14 refuses it', () => {
+  const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
+  const round = (items) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items, reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict', catchUp: true });
+  assert.equal(requiredStateVersion(round([it('R1-B1', { implementedVia: 'other-files' })])), STATE_VERSION_CATCH_UP, 'an other-files item keeps the lower version');
+  const marked = round([it('R1-B1', { implementedVia: 'base-merge', baseMergeSha: 'd'.repeat(40) })]);
+  assert.equal(requiredStateVersion(marked), STATE_VERSION_BASE_MERGE);
+  assert.equal(STATE_VERSION_BASE_MERGE, 15);
+  assert.equal(marked.version, STATE_VERSION_BASE_MERGE, 'addRound lifts the state');
+  assert.equal(decodeFromComment(encodeForComment({ ...marked, version: 1 })).version, STATE_VERSION_BASE_MERGE, 'a writer that rebuilt the state from an old copy is lifted');
 });
 
 test('A2 (regression-only): version 9 ONLY when a final carries sameOnBase (also on a cached copy); version 9 wins over 7; a plain or owner-deferral-only state keeps its version; a CLI supporting 8 refuses 9', () => {

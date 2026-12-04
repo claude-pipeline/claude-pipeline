@@ -1165,6 +1165,40 @@ test('state mark-implemented --fixed-by-base-merge (#1155): a conflicting defaul
   assert.equal(w.stateText(), before, 'nothing was marked');
 });
 
+// Catches (#1155 B1): the conflict check trial-merged the ROUND's head with main, not the parents of the merge actually committed. A PR commit made after the round that edits the same line as main,
+// resolved by hand in the merge, read as clean, so a typed resolution passed for "the default branch brought the fix in".
+test('state mark-implemented --fixed-by-base-merge (#1155): a merge whose conflict was resolved by hand after a later own commit is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/a.js', aFile(true).replace('v20 = 20', 'v20 = 2000'));
+  w.repo.commit('own change after the round');
+  mergeMainInto(w, { 'src/a.js': aFile(false).replace('v20 = 20', 'v20 = 20000') }, { resolve: { 'src/a.js': aFile(true).replace('v20 = 20', 'v20 = 20001') } });
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-merge-conflicted');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
+// Catches (#1155 B8): the reviewed head only reachable through a second parent made isAncestor pass, and the first-parent walk then picked a sibling line's earlier merge of main as "the merge after the round".
+test('state mark-implemented --fixed-by-base-merge (#1155): a merge of main that lies on a sibling line the reviewed head was merged into does not count', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.checkout('main');
+  w.repo.write('src/from-main.js', 'export const other = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.git(['checkout', '-q', '-b', 'sib', w.base]);
+  w.repo.write('src/sib.js', 'export const sib = 1;\n');
+  w.repo.commit('sibling work');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'sibling takes main', 'main']);
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'sibling takes the PR', w.head]);
+  w.repo.checkout('feat/x');
+  w.repo.git(['reset', '--hard', '-q', 'sib']);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-unresolved');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
 test('state mark-implemented (#151): a changed path that is not valid UTF-8 refuses the mark (base-unresolved), whatever else was fixed', (t) => {
   const w = worldIgnoringReview(t);
   assertExit(w.codex(1, findingsOf([finding()])), 0);
