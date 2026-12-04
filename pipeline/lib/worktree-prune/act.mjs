@@ -569,11 +569,15 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   let envRels = [];
   // Archive + delete took time, and `git worktree remove` deletes ignored files without --force: look once more. Every
   // archive and delete match was handled above, so anything left at all (evidence or cache included) is a new write.
-  try {
-    await hooks.beforeRemove?.(q);
+  // `known`: env copies already seen (and, once parked in holding, any env copy still in the tree is a new one).
+  const lateScan = (known) => {
     const c = classifyEntries(entriesFor(q), cfg, { isEnvCopy: envCopyChecker(q, envDirs, readEnv) });
     // an env copy changed since the first check is a blocker now; an identical one is `c.env`, and one that was not in the first check is new
-    const late = [...c.blockers, ...c.arch, ...c.del, ...c.env.filter((p) => !verdict.env.includes(p))];
+    return { c, late: [...c.blockers, ...c.arch, ...c.del, ...c.env.filter((p) => !known.includes(p))] };
+  };
+  try {
+    await hooks.beforeRemove?.(q);
+    const { c, late } = lateScan(verdict.env);
     if (late.length) return moveBack(`write detected during removal (${late[0]})`, { archived });
     await hooks.beforeGitRemove?.(q);
     envRels = c.env;
@@ -582,11 +586,23 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   }
 
   // An identical env copy may be the last copy of its value once the main file rotates after the last compare, and `git worktree
-  // remove` deletes it: park each in holding (0600) first, and unlink it only when the main file still matches afterwards.
+  // remove` deletes it: park each in holding (0600) first, and unlink it only when the main file still matches afterwards. Each
+  // is written as a pending entry in the batch manifest BEFORE it moves (as archivePaths does), so a run that dies with the copy
+  // in holding leaves a listed, restorable entry that the purge keeps. The copy is a NEW file (never a hard link), so its
+  // permissions never reach the main checkout's file when the worktree's was linked to it.
   const lockOpts = { lockDir, lockWaitMs, lockPollMs };
   const held = [];
   let holdRoot = null;
-  const unhold = () => { // -> the held paths that could not go back into the tree
+  let batchDir = null;
+  // Settles the entries of the parked files against the disk: one that went back or was deleted is dropped, one still in holding stays listed.
+  const reconcileLocked = () => {
+    if (!batchDir) return;
+    const m = manifestToAppend(batchDir);
+    if (m.items.length) writeManifestAtomic(batchDir, m);
+    else rmSync(path.join(batchDir, MANIFEST), { force: true });
+    if (holdRoot) pruneEmptyParents(holdRoot, holdingDir);
+  };
+  const unhold = async () => { // -> the held paths that could not go back into the tree
     const stuck = [];
     for (const h of held.splice(0)) {
       try {
@@ -596,6 +612,9 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
         stuck.push(h.stored);
       }
     }
+    try {
+      await withHoldingLock(holdingDir, reconcileLocked, lockOpts);
+    } catch { /* a stale intent is settled on the next read of the manifest */ }
     return stuck;
   };
   const keptWith = (reason, stuck) => moveBack(stuck.length ? `${reason}; env copy left in holding: ${stuck.join(', ')}` : reason, { archived, ...(stuck.length ? { keptEnv: stuck } : {}) });
@@ -603,27 +622,55 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
     try {
       await withHoldingLock(holdingDir, () => {
         mkdirSync(holdingDir, { recursive: true });
-        holdRoot = ensureRealDirs(holdingDir, [new Date().toISOString().slice(0, 10), safeName(wt.slug), `env-${runId}`]);
+        batchDir = ensureRealDirs(holdingDir, [new Date().toISOString().slice(0, 10)]);
+        holdRoot = ensureRealDirs(batchDir, [safeName(wt.slug), `env-${runId}`]);
+        const manifest = manifestToAppend(batchDir);
+        const archivedAt = new Date().toISOString();
         for (const rel of envRels) {
           const abs = resolveInside(q, rel, 'hold');
           assertNoSymlinkBetween(q, abs);
           const parts = String(rel).split('/');
           const stored = path.join(ensureRealDirs(holdRoot, parts.slice(0, -1)), parts[parts.length - 1]);
           const mode = lstatSync(abs).mode & 0o777;
-          if (moveFileExclusive(abs, stored) === false) throw new Error(`${stored} already exists`);
+          const data = readFileSync(abs);
+          manifest.items.push({
+            original: path.join(wt.path, ...parts), stored, size: data.length, sha256: createHash('sha256').update(data).digest('hex'),
+            archivedAt, slug: wt.slug, pr: pr ?? null, status: 'pending', source: abs,
+          });
+          writeManifestAtomic(batchDir, manifest); // intent first: from here on the copy is recorded wherever the run dies
+          let created = false;
+          try {
+            writeFileSync(stored, data, { flag: 'wx', mode: 0o600 });
+            created = true;
+            unlinkSync(abs);
+          } catch (err) {
+            if (created) {
+              try { unlinkSync(stored); } catch { /* the pending entry keeps it listed */ }
+            }
+            manifest.items.pop();
+            try { writeManifestAtomic(batchDir, manifest); } catch { /* settled on the next read */ }
+            throw err;
+          }
           held.push({ rel, abs, stored, mode });
-          chmodSync(stored, 0o600);
         }
       }, lockOpts);
     } catch (err) {
-      return keptWith(`could not hold env copy during removal: ${gitMessage(err)}`, unhold());
+      return keptWith(`could not hold env copy during removal: ${gitMessage(err)}`, await unhold());
+    }
+    // The lock wait and the moves took time: a write that landed meanwhile means the tree goes back whole.
+    try {
+      await hooks.afterHold?.(q);
+      const { late } = lateScan([]);
+      if (late.length) return keptWith(`write detected during removal (${late[0]})`, await unhold());
+    } catch (err) {
+      return keptWith(`could not re-inspect during removal: ${gitMessage(err)}`, await unhold());
     }
   }
 
   try {
     git(['worktree', 'remove', q], { cwd: root });
   } catch (err) {
-    return keptWith(`git refused removal: ${gitMessage(err)}`, unhold());
+    return keptWith(`git refused removal: ${gitMessage(err)}`, await unhold());
   }
   const envDeleted = [];
   const keptEnv = [];
@@ -640,7 +687,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
             keptEnv.push(h.stored);
           }
         }
-        pruneEmptyParents(holdRoot, holdingDir);
+        reconcileLocked();
       }, lockOpts);
     } catch {
       keptEnv.splice(0, keptEnv.length, ...held.filter((h) => !envDeleted.includes(h.rel)).map((h) => h.stored)); // no lock in time: nothing is unlinked

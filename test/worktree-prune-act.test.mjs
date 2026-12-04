@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync, linkSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -553,6 +553,56 @@ test('removeWorktree: the main env rotating just before git removes the tree => 
   assert.equal(readFileSync(r.keptEnv[0], 'utf8'), 'SECRET=1\n');
   assert.ok(r.keptEnv[0].startsWith(h), 'it is in the holding folder');
   if (process.platform !== 'win32') assert.equal(statSync(r.keptEnv[0]).mode & 0o777, 0o600);
+  // the kept copy is listed in its batch manifest: restorable, and an ordinary archive aging out in the same day folder cannot purge it
+  const [batch] = listHolding(h);
+  assert.equal(batch.items, 1);
+  assert.ok(batch.restore[0].includes(r.keptEnv[0]) && batch.restore[0].includes(join(wt, '.env.local')));
+  assert.deepEqual(purgeHolding(h, { nowMs: Date.now() + 10 * 86400e3, days: 30 }).purged, []);
+  assert.equal(readFileSync(r.keptEnv[0], 'utf8'), 'SECRET=1\n');
+});
+
+// A run that dies while the env copy is parked must leave a record that lists it (and where it came from), or the next run
+// restores the tree without its env file and nothing points at the parked copy.
+test('removeWorktree: an env copy parked in holding is already listed in the manifest (what a crash right then leaves)', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'h-'));
+  let seen;
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e7', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterHold: () => { seen = listHolding(h); } } });
+  assert.equal(r.removed, true, r.reason);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].incomplete, 1);
+  assert.ok(seen[0].restore[0].includes(join(wt, '.env.local')));
+  assert.deepEqual(listHolding(h), [], 'a deleted copy leaves no entry behind');
+});
+
+// moveFileExclusive hard-links on one filesystem: a worktree env linked to the main file must not drag the main file's mode to 0600.
+test('removeWorktree: an env copy hard-linked to the main file leaves the main file permissions alone', { skip: process.platform === 'win32' && 'modes' }, async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n'); chmodSync(join(repo.dir, '.env.local'), 0o640);
+  linkSync(join(repo.dir, '.env.local'), join(wt, '.env.local'));
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e8', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir] });
+  assert.equal(r.removed, true, r.reason);
+  assert.equal(statSync(join(repo.dir, '.env.local')).mode & 0o777, 0o640);
+});
+
+// The holding-lock wait and the moves leave a window: a file written into the tree meanwhile must send the tree back with its env.
+test('removeWorktree: a file written after the env copy was parked => the tree goes back whole, env file included', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'h-'));
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e9', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterHold: (q) => writeFileSync(join(q, 'late.txt'), 'x') } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.match(r.reason, /write detected during removal \(late\.txt\)/);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n');
+  assert.ok(existsSync(join(wt, 'late.txt')));
+  assert.deepEqual(listHolding(h), [], 'nothing is left parked');
 });
 
 // An env copy that first shows up at the last look (identical to the main one) is a new write: git would delete it unreported.
