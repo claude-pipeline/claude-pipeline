@@ -445,3 +445,4 @@ full record.
 - 2026-12-02 · #1072 · Guard: node program text '=>' / '>' is no shell redirect (#1032); #746 loop and source shapes · risk high · rounds 5 · arbiter 5 (opus 3) · blocked · Codex 7d: 946 runs (378 high)
 2026-12-03 · #1072 · guard: a loop name also assigned plainly and a name used after sourcing a plain env file (#746 D/E) · risk high · rounds 9 · arbiter 9 (opus 6) · awaiting-owner-merge · Codex 7d: 991 runs (393 high)
 - 2026-12-03 · #1147 · Late extra rounds: one click instead of two (trip-wire dialog) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1047 runs (409 high)
+- 2026-12-04 · #1149 · Merge queue: stop re-queuing a head that failed the same way twice (#1148) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1074 runs (412 high)
