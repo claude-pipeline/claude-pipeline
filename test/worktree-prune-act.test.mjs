@@ -495,3 +495,27 @@ test('holdingLockName: a holding folder not created yet, under a symlinked paren
   assert.equal(holdingLockName(join(aliasParent, 'not', 'yet')), holdingLockName(join(realParent, 'not', 'yet')));
   assert.notEqual(holdingLockName(join(realParent, 'a')), holdingLockName(join(realParent, 'b')));
 });
+
+// An env copy goes with the worktree (never to holding); an env file changed after the check must come back untouched.
+test('removeWorktree: an identical root env copy is deleted with the worktree and never archived', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: ['.review/'] }, pr: 9, holdingDir: h, runId: 'e1', runStartMs: Date.now() + 5000, settleMs: 0, procOpts: noProcs(), envDirs: [repo.dir] });
+  assert.equal(r.removed, true, r.reason);
+  assert.deepEqual(r.deleted, ['.env.local']);
+  assert.equal(existsSync(wt), false);
+  assert.deepEqual(listHolding(h), [], 'a secret copy is not archived');
+});
+
+test('removeWorktree: an env file changed after the copy check (same mtime window) => moved back with the new content intact', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e2', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterMove: (q) => writeFileSync(join(q, '.env.local'), 'SECRET=2 (new)\n') } }); // mtime stays before runStartMs: only the byte compare can see it
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.match(r.reason, /write detected during removal \(\.env\.local\)/);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=2 (new)\n');
+});

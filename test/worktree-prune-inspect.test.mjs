@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { classifyEntries } from '../pipeline/lib/worktree-prune/rules.mjs';
-import { resolveCanonicalRoot, listCandidates, entriesFor, walkTree, defaultTranscriptDirs, checkAncestry, processesInside, transcriptMentions, memoryMentions, recentFiles } from '../pipeline/lib/worktree-prune/inspect.mjs';
+import { envCopyChecker, resolveCanonicalRoot, listCandidates, entriesFor, walkTree, defaultTranscriptDirs, checkAncestry, processesInside, transcriptMentions, memoryMentions, recentFiles } from '../pipeline/lib/worktree-prune/inspect.mjs';
 
 function world() {
   const repo = createTmpRepo();
@@ -523,4 +523,21 @@ test('entriesFor: a failing `git ls-files -v` is an error, never "clean" (caller
   }
   assert.ok(entriesFor(wt), 'the real git still works afterwards');
   void repo;
+});
+
+// A wrong "identical" would delete a secret that exists nowhere else; a wrong "different" only keeps the worktree.
+test('envCopyChecker: identical to the main checkout or foundation => copy; differing, missing counterpart or a symlink => not; the reader is injectable', () => {
+  const d = (n) => mkdtempSync(join(tmpdir(), `env-${n}-`));
+  const [wt, main, foundation, other] = ['wt', 'main', 'foundation', 'other'].map(d);
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(main, '.env.local'), 'SECRET=1\n');
+  writeFileSync(join(wt, '.env.dev'), 'A=1\n'); writeFileSync(join(main, '.env.dev'), 'A=2\n'); writeFileSync(join(foundation, '.env.dev'), 'A=1\n');
+  writeFileSync(join(wt, '.env.differs'), 'A=1\n'); writeFileSync(join(main, '.env.differs'), 'A=1 \n');
+  writeFileSync(join(wt, '.env.only'), 'X=1\n');
+  writeFileSync(join(other, 'real'), 'S=1\n'); writeFileSync(join(main, '.env.link'), 'S=1\n'); symlinkSync(join(other, 'real'), join(wt, '.env.link'));
+  const isCopy = envCopyChecker(wt, [main, foundation]);
+  assert.deepEqual(['.env.local', '.env.dev', '.env.differs', '.env.only', '.env.link', '.env.gone'].map(isCopy), [true, true, false, false, false, false]);
+  const seen = [];
+  assert.equal(envCopyChecker('/w', ['/m'], (f) => { seen.push(f); return Buffer.from('x'); })('.env'), true);
+  assert.deepEqual(seen, ['/w/.env', '/m/.env']);
+  assert.equal(envCopyChecker('/w', ['/m'], (f) => (f.startsWith('/w') ? Buffer.from('x') : null))('.env'), false, 'no counterpart: not a copy');
 });
