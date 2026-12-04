@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, repeatedFailure, restoreHoldLabel, watchQueue, REASON_GROUP_CHECKS, SAME_FAILURE_MESSAGE } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -219,11 +219,14 @@ export function createQueueRoute({
 
   const removedRefusal = async (removal, why) => {
     const failing = failingChecksOn(gh, removal?.beforeCommit);
+    // The head failed the same way twice (#1148): said plainly, whatever else ends it
+    const same = removal?.reason === REASON_GROUP_CHECKS && repeatedFailure(readQueueRecord(root, pr)) !== null;
+    if (same && !why) why = SAME_FAILURE_MESSAGE;
     log(`PR #${pr}: not re-queued${why ? ` (${why.replace(/^not re-queued: /, '')})` : requeued > 0 ? ' (the one automatic re-queue was already used)' : ''}`);
     const holdFields = await terminal('removed');
     const reason = removal?.reason ?? 'unknown';
     return refusal('queue-removed', [`PR #${pr} was removed from the merge queue (reason ${reason})${requeued > 0 ? ' after one automatic re-queue' : ''}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}${why ? `; ${why}` : ''}`], {
-      removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...holdFields,
+      removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...(same ? { sameFailureTwice: true } : {}), ...holdFields,
     });
   };
   const unmergedEnd = async (kind) => {
@@ -283,7 +286,7 @@ export function createQueueRoute({
         case 'queued': return { watch: true };
         case 'closed': return { done: await unmergedEnd('closed') };
         case 'removed': {
-          const noted = noteRemoval(root, pr, r.removal); // (judged on the record AFTER the removal is on it, never the copy read before)
+          const noted = noteRemoval(root, pr, r.removal, { gh }); // (judged on the record AFTER the removal is on it, never the copy read before)
           if (mayRequeue(noted ?? readQueueRecord(root, pr), rec.head, r.removal.reason)) return { done: await requeueElsewhere(r.removal) };
           return { done: await removedRefusal(r.removal) };
         }
@@ -346,6 +349,11 @@ export function createQueueRoute({
     if (rec !== null && rec.terminal !== null && rec.terminal !== 'merged' && rec.head === head) {
       const since = Date.parse(rec.terminalAt);
       const last = rec.removals[rec.removals.length - 1] ?? null;
+      // The same head failed the same way twice (#1148): no word and no gate re-queues it until the head changes. Refused before anything is lifted, written or enqueued.
+      if (repeatedFailure(rec) !== null) {
+        const failing = failingChecksOn(gh, last?.beforeCommit);
+        return { done: refusal('queue-removed', [`PR #${pr} at ${head.slice(0, 12)} was removed from the merge queue (reason ${last?.reason ?? rec.terminal})${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}; ${SAME_FAILURE_MESSAGE}: neither the owner's "merge" nor a new final-gate run re-queues this exact head`], { removal: last, recordTerminal: rec.terminal, sameFailureTwice: true }) };
+      }
       return {
         enqueue: true,
         since: Number.isFinite(since) ? since : Infinity,
@@ -360,7 +368,7 @@ export function createQueueRoute({
       };
     }
     if (r.kind === 'removed' && rec !== null && rec.head === head) {
-      noteRemoval(root, pr, r.removal);
+      noteRemoval(root, pr, r.removal, { gh });
       if (!mayRequeue(readQueueRecord(root, pr), head, r.removal.reason)) return { done: await removedRefusal(r.removal) };
       return { enqueue: true, requeue: true };
     }

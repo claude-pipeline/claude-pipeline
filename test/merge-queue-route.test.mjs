@@ -73,7 +73,7 @@ function world({ route = 'gated', command = 'default', hold = false, after = [],
   const owner = route === 'owner-go';
   const s = scenario({
     yml, baseFiles: { 'scripts/fake-enqueue.mjs': FAKE_ENQUEUE, ...(hold ? holdFiles : {}) }, env, change: unique, ...(owner ? { report: null, state: null } : {}),
-    gh: { queue: true, ...gh, extra: [...extraGh(), ...(gh.extra ?? [])] },
+    gh: { queue: true, ...gh, extra: [...(gh.extra ?? []), ...extraGh()] },
   });
   const phases = [[OUT([])], ...after].map((p) => p.map((make) => make(s.head)));
   const q = {
@@ -472,6 +472,73 @@ test('terminal record for head H, a "merge" newer than the end whose entry is qu
   assertExit(stale, 1);
   assert.equal(stale.json.error, 'queue-removed');
   assert.match(stale.json.reasons[0], /already left the merge queue/);
+});
+
+// #1148: the same head failing the same way twice is not a flake. The queue gate (a GitHub Actions job: check run id = job id) fails at one step on each
+// queue commit; the signature is the failed job + its failed step, kept per head across the queue records the owner's fresh words open.
+const jobChecks = (commit, id, step) => [
+  { match: `commits/${commit}/check-runs`, stdoutJson: [{ id, name: 'Queue gate', conclusion: 'failure', app: { id: 15368 } }, { id: id + 1000, name: 'lint', conclusion: 'success', app: { id: 15368 } }] },
+  { match: `actions/jobs/${id} --jq`, stdoutJson: [{ name: 'Set up job', conclusion: 'success' }, { name: step, conclusion: 'failure' }, { name: 'Post checkout', conclusion: 'skipped' }] },
+];
+const twiceFirst = [added(), removed('failed_checks')];
+const twiceSecond = [...twiceFirst, added(), removed('failed_checks', QUEUE_COMMIT_2)];
+const twiceWorld = (stepOne, stepTwo) => world({
+  route: 'owner-go', command: 'default',
+  gh: { extra: [...jobChecks(QUEUE_COMMIT, 501, stepOne), ...jobChecks(QUEUE_COMMIT_2, 502, stepTwo)] },
+  after: [[Q(), OUT(twiceFirst)], [Q(1, [...twiceFirst, added()]), OUT(twiceSecond)], [Q(), M()]],
+});
+
+test('#1148: the same head removed twice with the same failed job + step: not a flake, and a fresh owner "merge" is refused (no third enqueue)', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run pgTAP');
+  approve(t, s);
+  const first = s.run();
+  assertExit(first, 1);
+  assert.equal(first.json.error, 'queue-removed');
+  assert.equal(first.json.requeued, 1);
+  assert.match(first.json.reasons[0], /Queue gate: failure \(step: Run pgTAP\)/, 'the refusal names the failed job AND its step');
+  assert.match(first.json.reasons[0], /failed the same way twice[\s\S]*not a flake/);
+  assert.equal(s.enqueueCalls().length, 2);
+
+  approve(t, s); // a fresh word after the record ended
+  const again = s.run();
+  assertExit(again, 1);
+  assert.equal(again.json.error, 'queue-removed');
+  assert.equal(again.json.sameFailureTwice, true);
+  assert.match(again.json.reasons[0], /failed the same way twice[\s\S]*not a flake[\s\S]*catch up/);
+  assert.match(again.json.reasons[0], /Queue gate: failure \(step: Run pgTAP\)/);
+  assert.equal(s.enqueueCalls().length, 2, 'nothing was enqueued for the third word');
+  assert.equal(s.record().terminal, 'removed');
+});
+
+test('#1148: two removals of one head with DIFFERENT failed steps: a fresh owner "merge" still re-queues it with a new budget', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run unit tests');
+  approve(t, s);
+  const first = s.run();
+  assertExit(first, 1);
+  assert.equal(first.json.error, 'queue-removed');
+  assert.doesNotMatch(first.json.reasons[0], /same way twice/);
+  approve(t, s);
+  const again = s.run();
+  assertExit(again, 0);
+  assert.equal(again.json.merged, true);
+  assert.equal(s.enqueueCalls().length, 3);
+  assert.equal(s.record().attempts, 1, 'a new record with a new budget');
+});
+
+test('#1148: the PR head changed after two same-signature removals: the new head is enqueued with no history', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run pgTAP');
+  approve(t, s);
+  const old = 'f'.repeat(40);
+  beginAttempt(s.repo.dir, PR, old, { items: 'none', areas: [], rulings: null }, { repo: 'acme/widgets', repoId: 4242 });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT, at: STAMP, signature: 'Queue gate :: Run pgTAP' });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT_2, at: STAMP, signature: 'Queue gate :: Run pgTAP' });
+  endRecord(s.repo.dir, PR, 'removed');
+  approve(t, s); // the owner's word for the current head, after the old head's record ended
+  const r = s.run();
+  assertExit(r, 1); // (the first removal of the NEW head is re-queued once; its own two removals then end it)
+  assert.equal(s.enqueueCalls().length, 2, 'the new head got its own one-retry budget');
+  assert.equal(s.record().head, s.head);
+  assert.deepEqual(s.record().failures ?? [], [], 'no history carried over from another head');
 });
 
 // ---- preMergeProblems, queue variant ----------------------------------------------------------------------------------------------

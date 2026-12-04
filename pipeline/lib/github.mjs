@@ -425,6 +425,19 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     checkRunsOf: (head) => pagedList(`repos/${self.repo().slug}/commits/${encodeURIComponent(head)}/check-runs?per_page=100`, '.check_runs'),
     // The status LIST of a commit (every status ever posted, newest first; carries creator.login). NOT the combined /status.
     statusesOf: (head) => pagedList(`repos/${self.repo().slug}/commits/${encodeURIComponent(head)}/statuses?per_page=100`),
+    // The steps of one GitHub Actions job ([{ name, conclusion }], in run order). A check run created by Actions has the same id as its job, so
+    // the merge queue's failure signature reads the failed step of a failed check run through this. Anything but a list of steps throws.
+    jobStepsOf(jobId) {
+      const text = self.apiText(`repos/${self.repo().slug}/actions/jobs/${Number(jobId)}`, '[.steps[] | {name, conclusion}]');
+      let steps;
+      try {
+        steps = JSON.parse(text);
+      } catch { /* reported below */ }
+      if (!Array.isArray(steps) || !steps.every((s) => s !== null && typeof s === 'object' && typeof s.name === 'string')) {
+        throw new GhError({ code: 0, stderr: `job ${jobId} has no readable steps: ${String(text).slice(0, 200)}`, args: ['api', 'actions/jobs', String(jobId)] });
+      }
+      return steps;
+    },
     // Rules that apply to a branch from repository rulesets; an empty list means none.
     branchRules: (branch) => pagedList(`repos/${self.repo().slug}/rules/branches/${encodePath(branch)}?per_page=100`),
     // The numeric id of this repository (a rename or transfer keeps it; the queue record binds to it). Read once; null when GitHub does not
