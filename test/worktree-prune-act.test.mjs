@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync, lstatSync, linkSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync, lstatSync, linkSync, chmodSync, appendFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -385,6 +385,21 @@ test('restoreLeftovers: a quarantine left by a killed run goes back to its origi
   assert.equal(existsSync(wt), true);
 });
 
+// A run killed while an env file sat under its parked name must not hand the tree back without the env file's name.
+test('restoreLeftovers: an env file left under its parked name gets its name back, and never replaces a file that is there', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  const q = join(quarantineOf(repo), 'agent-x.dead1');
+  mkdirSync(quarantineOf(repo));
+  repo.git(['worktree', 'move', wt, q]);
+  writeFileSync(join(q, '.prune-held-dead1-.env.local'), 'SECRET=1\n');
+  writeFileSync(join(q, '.env'), 'NEW\n'); writeFileSync(join(q, '.prune-held-dead1-.env'), 'OLD\n');
+  assert.deepEqual(restoreLeftovers(repo.dir, '.worktrees').map((x) => x.restored), [true]);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n');
+  assert.equal(readFileSync(join(wt, '.env'), 'utf8'), 'NEW\n');
+  assert.equal(readFileSync(join(wt, '.prune-held-dead1-.env'), 'utf8'), 'OLD\n', 'kept next to the new file');
+});
+
 test('restoreLeftovers: dotted slug splits on the last dot; taken target and plain dirs are reported, not touched', () => {
   const { repo, add } = world();
   const dotted = add('ops.v2', 'ops/v2');
@@ -611,12 +626,39 @@ test('removeWorktree: another archiver settling the parked env entry does not le
   writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
   const h = mkdtempSync(join(tmpdir(), 'h-'));
   const other = mkdtempSync(join(tmpdir(), 'o-')); writeFileSync(join(other, 'x.txt'), 'x');
+  let purged;
   const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e12', runStartMs: Date.now() + 5000, settleMs: 0,
-    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterHold: () => { archivePaths({ wtPath: other, rels: ['x.txt'], holdingDir: h, slug: 'other', pr: 1, nowMs: Date.now() }); } } });
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterHold: () => { archivePaths({ wtPath: other, rels: ['x.txt'], holdingDir: h, slug: 'other', pr: 1, nowMs: Date.now() }); purged = purgeHolding(h, { nowMs: Date.now() + 40 * 86400e3, days: 30 }).purged; } } });
   assert.equal(r.removed, true, r.reason);
+  assert.deepEqual(purged, [], 'a parked env copy that another archiver settled is still not purged');
   const batches = listHolding(h);
   assert.equal(batches.length, 1);
   assert.equal(batches[0].items, 1, 'only the other archive is listed');
+});
+
+// A writer that still has the env file open can add bytes after they were copied: the parked file is compared again before it goes.
+test('removeWorktree: bytes added to the parked env file after it was copied => nothing is deleted, the tree goes back with them', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'h-'));
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e13', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterCopy: (parked) => appendFileSync(parked, 'MORE=1\n') } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\nMORE=1\n');
+  assert.deepEqual(listHolding(h), [], 'the copy and its entry are gone');
+});
+
+// The parked name is never written over: a file that is there is left alone and the env file stays in the tree.
+test('removeWorktree: a file already at the parked name is not overwritten => tree kept whole', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e14', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { beforeGitRemove: (q) => writeFileSync(join(q, '.prune-held-e14-.env.local'), 'OTHER\n') } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.equal(readFileSync(join(wt, '.prune-held-e14-.env.local'), 'utf8'), 'OTHER\n');
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n');
 });
 
 // moveFileExclusive hard-links on one filesystem: a worktree env linked to the main file must not drag the main file's mode to 0600.

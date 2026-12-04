@@ -432,7 +432,7 @@ export function purgeHolding(holdingDir, { nowMs, days = 30 }) {
       kept.push({ batch, reason: 'manifest lists no items' });
       continue;
     }
-    const retained = items.find((i) => i?.retain);
+    const retained = items.find((i) => i?.retain && isFile(i.stored)); // an entry whose file is gone holds nothing back
     if (retained) { // the last copy of an env value the main checkout no longer has: only the owner removes it
       kept.push({ batch, reason: `holds a retained env copy (${path.basename(String(retained.stored))}) — restore or remove by hand` });
       continue;
@@ -600,11 +600,12 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   let holdRoot = null;
   let batchDir = null;
   // Settles the manifest once the parked files have left holding (`gone`, by stored path: dropped even when another archiver already
-  // persisted them as finished) or stay there (`keep`: marked `retain`, which the purge honors). Intents of files that went back are dropped by the settle.
-  const reconcileLocked = (gone = [], keep = []) => {
+  // persisted them as finished). Every entry is written with `retain` (the purge keeps it), so one that stays in holding needs no
+  // marking; intents of files that went back are dropped by the settle.
+  const reconcileLocked = (gone = []) => {
     if (!batchDir) return;
     const m = manifestToAppend(batchDir);
-    m.items = m.items.filter((i) => !gone.includes(i?.stored)).map((i) => (keep.includes(i?.stored) ? { ...i, retain: true } : i));
+    m.items = m.items.filter((i) => !gone.includes(i?.stored));
     if (m.items.length) writeManifestAtomic(batchDir, m);
     else rmSync(path.join(batchDir, MANIFEST), { force: true });
     if (holdRoot) pruneEmptyParents(holdRoot, holdingDir);
@@ -621,7 +622,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
       }
     }
     try {
-      await withHoldingLock(holdingDir, () => reconcileLocked(all.map((h) => h.stored).filter((p) => !stuck.includes(p)), stuck), lockOpts);
+      await withHoldingLock(holdingDir, () => reconcileLocked(all.map((h) => h.stored).filter((p) => !stuck.includes(p))), lockOpts);
     } catch { /* a stale intent is settled on the next read of the manifest */ }
     return stuck;
   };
@@ -640,68 +641,67 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
           if (!lstatSync(abs).isFile()) throw new SymlinkInPathError(`symlink in path: ${abs} is not a regular file`);
           const parts = String(rel).split('/');
           const stored = path.join(ensureRealDirs(holdRoot, parts.slice(0, -1)), parts[parts.length - 1]);
-          // Rename the entry to a parked name first (atomic): what is read is exactly what left the tree, and a file written at
-          // `abs` afterwards stays in the tree, where the scan below sees it. It goes back (never over a new file) on any failure.
-          const parked = path.join(path.dirname(abs), `.prune-held-${runId}-${path.basename(abs)}`);
-          renameSync(abs, parked);
-          const putBack = () => {
-            try {
-              if (statKind(parked) !== 'absent') moveFileExclusive(parked, abs);
-            } catch { /* the parked file stays in the tree's folder under its parked name */ }
-          };
-          let data;
-          let mode;
-          try {
-            hooks.afterPark?.(abs);
-            const fd = openSync(parked, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)); // never follows a link, never waits on a pipe
+          // The bytes are read from `abs` (never following a link, never waiting on a pipe) and the intent is written BEFORE anything
+          // moves; the entry then goes to a parked name by rename, so a file written at `abs` afterwards stays in the tree, where the
+          // scan below sees it, and the parked file must still hold the bytes that were copied right before it is removed.
+          const readRegular = (file) => {
+            const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
             try {
               const st = fstatSync(fd);
-              if (!st.isFile()) throw new SymlinkInPathError(`symlink in path: ${abs} is not a regular file`);
-              mode = st.mode & 0o777;
-              data = readFileSync(fd);
+              if (!st.isFile()) throw new SymlinkInPathError(`symlink in path: ${file} is not a regular file`);
+              return { data: readFileSync(fd), mode: st.mode & 0o777 };
             } finally {
               closeSync(fd);
             }
-            manifest.items.push({
-              original: path.join(wt.path, ...parts), stored, size: data.length, sha256: createHash('sha256').update(data).digest('hex'),
-              archivedAt, slug: wt.slug, pr: pr ?? null, status: 'pending', source: abs,
-            });
-            try {
-              writeManifestAtomic(batchDir, manifest); // intent first: from here on the copy is recorded wherever the run dies
-            } catch (err) {
-              manifest.items.pop();
-              throw err;
-            }
+          };
+          const { data, mode } = readRegular(abs);
+          const parked = path.join(path.dirname(abs), `.prune-held-${runId}-${path.basename(abs)}`); // restoreLeftovers renames it back
+          manifest.items.push({
+            original: path.join(wt.path, ...parts), stored, size: data.length, sha256: createHash('sha256').update(data).digest('hex'),
+            archivedAt, slug: wt.slug, pr: pr ?? null, retain: true, status: 'pending', source: abs,
+          });
+          try {
+            writeManifestAtomic(batchDir, manifest); // from here on the copy is recorded wherever the run dies
           } catch (err) {
-            putBack();
-            throw err;
-          }
-          let fd;
-          try {
-            fd = openSync(stored, 'wx', 0o600);
-          } catch (err) { // taken by a file that is not ours (EEXIST): it stays as it is; the intent goes
-            putBack();
             manifest.items.pop();
-            try { writeManifestAtomic(batchDir, manifest); } catch { /* settled on the next read */ }
             throw err;
           }
+          let parkedNow = false;
+          let storedMade = false;
           try {
+            if (statKind(parked) !== 'absent') throw new Error(`${parked} already exists`); // never replace what is there
+            renameSync(abs, parked);
+            parkedNow = true;
+            hooks.afterPark?.(abs);
+            if (!readRegular(parked).data.equals(data)) throw new Error(`${rel} changed while being held`);
+            const fd = openSync(stored, 'wx', 0o600); // EEXIST: a file that is not ours stays as it is
+            storedMade = true;
             try {
               writeFileSync(fd, data);
             } finally {
               closeSync(fd);
             }
+            hooks.afterCopy?.(parked);
+            if (!readRegular(parked).data.equals(data)) throw new Error(`${rel} changed while being held`); // a writer with the file open
             unlinkSync(parked);
+            parkedNow = false;
           } catch (err) {
-            putBack();
-            let gone = false;
-            try {
-              unlinkSync(stored);
-              gone = true;
-            } catch (rmErr) {
-              gone = rmErr?.code === 'ENOENT';
+            if (parkedNow) { // back to its place, never over a new file (that leaves it parked, for restoreLeftovers)
+              try {
+                const kind = statKind(parked);
+                if (kind === 'file') moveFileExclusive(parked, abs);
+                else if (kind === 'other' && statKind(abs) === 'absent') renameSync(parked, abs); // a link is moved as itself, never followed
+              } catch { /* stays parked */ }
             }
-            if (gone) { // only a copy confirmed absent loses its intent; one that stays keeps its entry (unverified: kept by the purge)
+            let settled = true; // the intent goes only once our copy is confirmed absent
+            if (storedMade) {
+              try {
+                unlinkSync(stored);
+              } catch (rmErr) {
+                settled = rmErr?.code === 'ENOENT';
+              }
+            }
+            if (settled) {
               manifest.items.pop();
               try { writeManifestAtomic(batchDir, manifest); } catch { /* settled on the next read */ }
             }
@@ -745,13 +745,25 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
             keptEnv.push(h.stored);
           }
         }
-        reconcileLocked(envDeletedStored, keptEnv);
+        reconcileLocked(envDeletedStored);
       }, lockOpts);
     } catch {
       keptEnv.splice(0, keptEnv.length, ...held.filter((h) => !envDeleted.includes(h.rel)).map((h) => h.stored)); // no lock in time: nothing is unlinked
     }
   }
   return { removed: true, archived, deleted: [...verdict.del, ...envDeleted], ...(keptEnv.length ? { keptEnv } : {}) };
+}
+
+// A run that died with an env file parked (.prune-held-<runId>-<name>) leaves it in the tree's root: give it its name back,
+// never over a file that is there now (it then stays parked, next to the new one).
+function unparkEnv(wtPath, runId) {
+  const prefix = `.prune-held-${runId}-`;
+  try {
+    for (const n of readdirSync(wtPath).filter((x) => x.startsWith(prefix) && x.length > prefix.length)) {
+      const from = path.join(wtPath, n);
+      if (isFile(from)) moveFileExclusive(from, path.join(wtPath, n.slice(prefix.length)));
+    }
+  } catch { /* the parked file stays where it is */ }
 }
 
 // A dead run's quarantine goes back to <root>/<worktreeDir>/<slug> before anything else is evaluated (spec §2). Never
@@ -787,6 +799,7 @@ export function restoreLeftovers(root, worktreeDir) {
     if (!isKnown(from)) return { from, to, restored: false, reason: 'not a worktree any more — inspect by hand' };
     try {
       git(['worktree', 'move', from, to], { cwd: root });
+      unparkEnv(to, name.slice(dot + 1));
       return { from, to, restored: true };
     } catch (err) {
       return { from, to, restored: false, reason: `move back refused: ${gitMessage(err)}` };
