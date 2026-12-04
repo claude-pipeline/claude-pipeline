@@ -3,7 +3,7 @@
 // quarantine-move removal itself, the only code that removes a worktree.
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, constants as fsConstants, copyFileSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -432,6 +432,11 @@ export function purgeHolding(holdingDir, { nowMs, days = 30 }) {
       kept.push({ batch, reason: 'manifest lists no items' });
       continue;
     }
+    const retained = items.find((i) => i?.retain);
+    if (retained) { // the last copy of an env value the main checkout no longer has: only the owner removes it
+      kept.push({ batch, reason: `holds a retained env copy (${path.basename(String(retained.stored))}) — restore or remove by hand` });
+      continue;
+    }
     let reason = null;
     for (const item of items) {
       const at = typeof item?.archivedAt === 'string' ? Date.parse(item.archivedAt) : NaN;
@@ -594,17 +599,20 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   const held = [];
   let holdRoot = null;
   let batchDir = null;
-  // Settles the entries of the parked files against the disk: one that went back or was deleted is dropped, one still in holding stays listed.
-  const reconcileLocked = () => {
+  // Settles the manifest once the parked files have left holding (`gone`, by stored path: dropped even when another archiver already
+  // persisted them as finished) or stay there (`keep`: marked `retain`, which the purge honors). Intents of files that went back are dropped by the settle.
+  const reconcileLocked = (gone = [], keep = []) => {
     if (!batchDir) return;
     const m = manifestToAppend(batchDir);
+    m.items = m.items.filter((i) => !gone.includes(i?.stored)).map((i) => (keep.includes(i?.stored) ? { ...i, retain: true } : i));
     if (m.items.length) writeManifestAtomic(batchDir, m);
     else rmSync(path.join(batchDir, MANIFEST), { force: true });
     if (holdRoot) pruneEmptyParents(holdRoot, holdingDir);
   };
   const unhold = async () => { // -> the held paths that could not go back into the tree
     const stuck = [];
-    for (const h of held.splice(0)) {
+    const all = held.splice(0);
+    for (const h of all) {
       try {
         if (moveFileExclusive(h.stored, h.abs) === false) throw new Error('taken');
         chmodSync(h.abs, h.mode);
@@ -613,7 +621,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
       }
     }
     try {
-      await withHoldingLock(holdingDir, reconcileLocked, lockOpts);
+      await withHoldingLock(holdingDir, () => reconcileLocked(all.map((h) => h.stored).filter((p) => !stuck.includes(p)), stuck), lockOpts);
     } catch { /* a stale intent is settled on the next read of the manifest */ }
     return stuck;
   };
@@ -629,26 +637,74 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
         for (const rel of envRels) {
           const abs = resolveInside(q, rel, 'hold');
           assertNoSymlinkBetween(q, abs);
+          if (!lstatSync(abs).isFile()) throw new SymlinkInPathError(`symlink in path: ${abs} is not a regular file`);
           const parts = String(rel).split('/');
           const stored = path.join(ensureRealDirs(holdRoot, parts.slice(0, -1)), parts[parts.length - 1]);
-          const mode = lstatSync(abs).mode & 0o777;
-          const data = readFileSync(abs);
-          manifest.items.push({
-            original: path.join(wt.path, ...parts), stored, size: data.length, sha256: createHash('sha256').update(data).digest('hex'),
-            archivedAt, slug: wt.slug, pr: pr ?? null, status: 'pending', source: abs,
-          });
-          writeManifestAtomic(batchDir, manifest); // intent first: from here on the copy is recorded wherever the run dies
-          let created = false;
+          // Rename the entry to a parked name first (atomic): what is read is exactly what left the tree, and a file written at
+          // `abs` afterwards stays in the tree, where the scan below sees it. It goes back (never over a new file) on any failure.
+          const parked = path.join(path.dirname(abs), `.prune-held-${runId}-${path.basename(abs)}`);
+          renameSync(abs, parked);
+          const putBack = () => {
+            try {
+              if (statKind(parked) !== 'absent') moveFileExclusive(parked, abs);
+            } catch { /* the parked file stays in the tree's folder under its parked name */ }
+          };
+          let data;
+          let mode;
           try {
-            writeFileSync(stored, data, { flag: 'wx', mode: 0o600 });
-            created = true;
-            unlinkSync(abs);
-          } catch (err) {
-            if (created) {
-              try { unlinkSync(stored); } catch { /* the pending entry keeps it listed */ }
+            hooks.afterPark?.(abs);
+            const fd = openSync(parked, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)); // never follows a link, never waits on a pipe
+            try {
+              const st = fstatSync(fd);
+              if (!st.isFile()) throw new SymlinkInPathError(`symlink in path: ${abs} is not a regular file`);
+              mode = st.mode & 0o777;
+              data = readFileSync(fd);
+            } finally {
+              closeSync(fd);
             }
+            manifest.items.push({
+              original: path.join(wt.path, ...parts), stored, size: data.length, sha256: createHash('sha256').update(data).digest('hex'),
+              archivedAt, slug: wt.slug, pr: pr ?? null, status: 'pending', source: abs,
+            });
+            try {
+              writeManifestAtomic(batchDir, manifest); // intent first: from here on the copy is recorded wherever the run dies
+            } catch (err) {
+              manifest.items.pop();
+              throw err;
+            }
+          } catch (err) {
+            putBack();
+            throw err;
+          }
+          let fd;
+          try {
+            fd = openSync(stored, 'wx', 0o600);
+          } catch (err) { // taken by a file that is not ours (EEXIST): it stays as it is; the intent goes
+            putBack();
             manifest.items.pop();
             try { writeManifestAtomic(batchDir, manifest); } catch { /* settled on the next read */ }
+            throw err;
+          }
+          try {
+            try {
+              writeFileSync(fd, data);
+            } finally {
+              closeSync(fd);
+            }
+            unlinkSync(parked);
+          } catch (err) {
+            putBack();
+            let gone = false;
+            try {
+              unlinkSync(stored);
+              gone = true;
+            } catch (rmErr) {
+              gone = rmErr?.code === 'ENOENT';
+            }
+            if (gone) { // only a copy confirmed absent loses its intent; one that stays keeps its entry (unverified: kept by the purge)
+              manifest.items.pop();
+              try { writeManifestAtomic(batchDir, manifest); } catch { /* settled on the next read */ }
+            }
             throw err;
           }
           held.push({ rel, abs, stored, mode });
@@ -673,6 +729,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
     return keptWith(`git refused removal: ${gitMessage(err)}`, await unhold());
   }
   const envDeleted = [];
+  const envDeletedStored = [];
   const keptEnv = [];
   if (held.length) {
     const same = envCopyChecker(holdRoot, envDirs, readEnv); // the held copy against the main checkout / foundation file, as it is now
@@ -683,11 +740,12 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
             if (!same(h.rel)) throw new Error('differs');
             unlinkSync(h.stored);
             envDeleted.push(h.rel);
+            envDeletedStored.push(h.stored);
           } catch {
             keptEnv.push(h.stored);
           }
         }
-        reconcileLocked();
+        reconcileLocked(envDeletedStored, keptEnv);
       }, lockOpts);
     } catch {
       keptEnv.splice(0, keptEnv.length, ...held.filter((h) => !envDeleted.includes(h.rel)).map((h) => h.stored)); // no lock in time: nothing is unlinked

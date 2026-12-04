@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync, linkSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync, statSync, lstatSync, linkSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -557,7 +557,7 @@ test('removeWorktree: the main env rotating just before git removes the tree => 
   const [batch] = listHolding(h);
   assert.equal(batch.items, 1);
   assert.ok(batch.restore[0].includes(r.keptEnv[0]) && batch.restore[0].includes(join(wt, '.env.local')));
-  assert.deepEqual(purgeHolding(h, { nowMs: Date.now() + 10 * 86400e3, days: 30 }).purged, []);
+  assert.deepEqual(purgeHolding(h, { nowMs: Date.now() + 40 * 86400e3, days: 30 }).purged, [], 'past the 30 days, the last copy of the old value still stays');
   assert.equal(readFileSync(r.keptEnv[0], 'utf8'), 'SECRET=1\n');
 });
 
@@ -576,6 +576,47 @@ test('removeWorktree: an env copy parked in holding is already listed in the man
   assert.equal(seen[0].incomplete, 1);
   assert.ok(seen[0].restore[0].includes(join(wt, '.env.local')));
   assert.deepEqual(listHolding(h), [], 'a deleted copy leaves no entry behind');
+});
+
+// A settings writer replacing the env file while it is being parked must not lose the new bytes: the replacement stays in the tree.
+test('removeWorktree: an env file replaced while it is being parked => the replacement is kept in the tree, the old copy stays in holding', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e10', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterPark: (abs) => writeFileSync(abs, 'SECRET=NEW\n') } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=NEW\n');
+  assert.equal(r.keptEnv?.length, 1);
+  assert.equal(readFileSync(r.keptEnv[0], 'utf8'), 'SECRET=1\n');
+});
+
+// A link swapped in for the env file during the lock wait must not be followed (it would be read, then unlinked).
+test('removeWorktree: an env file turned into a symlink before it is parked => refused, the tree goes back with the link untouched', { skip: process.platform === 'win32' && 'symlinks' }, async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId: 'e11', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { beforeGitRemove: (q) => { rmSync(join(q, '.env.local')); symlinkSync(join(repo.dir, '.env.local'), join(q, '.env.local')); } } });
+  assert.deepEqual([r.removed, r.restored], [false, true]);
+  assert.match(r.reason, /could not hold env copy/);
+  assert.ok(lstatSync(join(wt, '.env.local')).isSymbolicLink());
+  assert.equal(readFileSync(join(repo.dir, '.env.local'), 'utf8'), 'SECRET=1\n');
+});
+
+// Another clone appending to the same day batch while our copy is parked persists our entry as finished; deleting the copy must drop it.
+test('removeWorktree: another archiver settling the parked env entry does not leave a restore command for the deleted copy', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const h = mkdtempSync(join(tmpdir(), 'h-'));
+  const other = mkdtempSync(join(tmpdir(), 'o-')); writeFileSync(join(other, 'x.txt'), 'x');
+  const r = await removeWorktree({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId: 'e12', runStartMs: Date.now() + 5000, settleMs: 0,
+    procOpts: noProcs(), envDirs: [repo.dir], hooks: { afterHold: () => { archivePaths({ wtPath: other, rels: ['x.txt'], holdingDir: h, slug: 'other', pr: 1, nowMs: Date.now() }); } } });
+  assert.equal(r.removed, true, r.reason);
+  const batches = listHolding(h);
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].items, 1, 'only the other archive is listed');
 });
 
 // moveFileExclusive hard-links on one filesystem: a worktree env linked to the main file must not drag the main file's mode to 0600.
