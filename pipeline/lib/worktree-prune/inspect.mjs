@@ -148,6 +148,27 @@ export function entriesFor(wtPath) {
   return entries;
 }
 
+const ENV_MAX_BYTES = 1 << 20;
+// A regular file's bytes (never through a symlink); null for anything else, a file over 1 MiB or one that cannot be read.
+function readRegular(file) {
+  try {
+    const st = lstatSync(file);
+    return st.isFile() && st.size <= ENV_MAX_BYTES ? readFileSync(file) : null;
+  } catch {
+    return null;
+  }
+}
+
+// spec rule 5 (env copies): `(rel) => boolean`, true when the root-level file `rel` of the tree at `wtPath` is byte-identical to
+// the same-named file in one of `dirs` (the main checkout, <worktree_dir>/foundation). Anything unreadable, a symlink on either
+// side or a missing counterpart is false (the file keeps blocking). `read` is a test seam. Asked again on the quarantined tree.
+export function envCopyChecker(wtPath, dirs, read = readRegular) {
+  return (rel) => {
+    const mine = read(path.join(wtPath, rel));
+    return mine !== null && dirs.some((d) => read(path.join(d, rel))?.equals(mine) === true);
+  };
+}
+
 // Is every commit of the worktree's HEAD already in the PR's final head? Fetches refs/pull/<n>/head into a temporary ref
 // (always deleted afterwards) and checks it is the head GitHub reported before trusting it.
 export function checkAncestry(root, { head, pr }) {
@@ -481,13 +502,14 @@ export function pathSpellings(p) {
 
 // Paths of Claude transcripts (*.jsonl) modified at or after sinceMs with a line showing a session working in `paths`,
 // under any of their spellings (lineShowsWork, pathSpellings), or that cannot be read. Paths only: a branch name also appears
-// in every PR list.
-export function transcriptMentions(paths, { dirs, sinceMs }) {
+// in every PR list. `skip(file)` leaves a transcript out (the calling session's own, in `worktrees prune --just-merged`).
+export function transcriptMentions(paths, { dirs, sinceMs, skip }) {
   const wanted = [...new Set(paths.filter(Boolean).flatMap(pathSpellings))];
   if (!wanted.length) return [];
   const hits = [];
   for (const dir of dirs) {
     for (const file of transcriptFiles(dir)) {
+      if (skip?.(file)) continue;
       const st = tolerant(() => lstatSync(file), null);
       if (st && st.mtimeMs >= sinceMs && recentTranscriptMentions(file, wanted)) hits.push(file);
     }

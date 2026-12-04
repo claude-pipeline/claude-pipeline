@@ -37,13 +37,21 @@ export const ALWAYS_BLOCK = Object.freeze([/(^|\/)\.env/, /(^|\/)HANDOFF[^/]*\.m
 // entries: [{ path (posix, relative), kind, isSymlink }]. A `.superpowers` symlink is allowed (removal unlinks it only);
 // anything under a real `.superpowers/` directory blocks. An archive pattern wins over a delete pattern: evidence is
 // never deleted, so `.verify/logs/tests.log` is archived even though the default `*.log` would delete it.
-export function classifyEntries(entries, { delete: del, archive }) {
+// `isEnvCopy(rel)` (inspect.mjs envCopyChecker) says an env file is a byte-identical copy of one in the main checkout or
+// foundation: only an ignored, non-symlink `.env*` file at the worktree ROOT that passes it is no blocker. It is deleted with
+// the worktree, never archived (a secret, and a copy). Any other env file blocks as always.
+export function classifyEntries(entries, { delete: del, archive }, { isEnvCopy } = {}) {
   const out = { del: [], arch: [], blockers: [] };
   for (const e of entries) {
     const p = e.path;
     if (p === '.superpowers' && e.isSymlink) continue;
     if (e.kind === 'tracked-change' || e.kind === 'untracked') { out.blockers.push(p); continue; }
-    if (ALWAYS_BLOCK.some((re) => re.test(p))) { out.blockers.push(p); continue; }
+    if (ALWAYS_BLOCK.some((re) => re.test(p))) {
+      const rootEnv = e.kind === 'ignored' && !e.isSymlink && !p.includes('/') && p.startsWith('.env') && !ALWAYS_BLOCK[2].test(p);
+      if (rootEnv && isEnvCopy?.(p)) out.del.push(p);
+      else out.blockers.push(p);
+      continue;
+    }
     if (archive.some((pat) => matchesPattern(p, pat))) out.arch.push(p);
     else if (del.some((pat) => matchesPattern(p, pat))) out.del.push(p);
     else out.blockers.push(p);
@@ -51,7 +59,7 @@ export function classifyEntries(entries, { delete: del, archive }) {
   return out;
 }
 
-// prs: same-branch PRs from prs.mjs. spec §4 rule 3.
+// prs: same-branch PRs from prs.mjs. spec §4 rule 3. `minMergedHours: 0` waives the merged-long-enough wait only.
 export function selectLifecycle(prs, { nowMs, minMergedHours }) {
   if (prs.length === 0) return { ok: false, reason: 'no PR' };
   if (prs.some((p) => p.isCrossRepository)) return { ok: false, reason: 'ambiguous: fork PR with the same branch name' };
