@@ -112,10 +112,10 @@ export function mergeBase(a, b, o) {
 // not know (exit 128) still throws, so a missing object can never read as "no".
 export const isAncestor = (a, b, o) => gitOrNull(['merge-base', '--is-ancestor', assertRef(a, ['merge-base', a, b]), assertRef(b, ['merge-base', a, b])], 1, o) !== null;
 
-// Does HEAD contain commit `sha`? A commit git does not know reads as "no" (the completion gates ask it of a merge a rewritten branch may have lost).
-export function headHoldsCommit(sha, o) {
+// Does `target` (default HEAD) contain commit `sha`? A commit git does not know, or a missing sha, reads as "no" (the completion gates ask it of a merge a rewritten branch may have lost).
+export function headHoldsCommit(sha, o, target = 'HEAD') {
   try {
-    return isAncestor(sha, 'HEAD', o);
+    return isAncestor(sha, target, o);
   } catch {
     return false;
   }

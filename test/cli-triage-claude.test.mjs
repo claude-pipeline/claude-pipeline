@@ -1204,6 +1204,21 @@ test('review-complete: a confirmed base-merge fix is refused once the head no lo
   assert.equal(markerBodies(w).length, 0);
 });
 
+// Catches (#1155 R4-B1): in a fresh clone that lacks the old merge object (the branch was force-pushed without it) git exits 128 for the pinned sha, and review-complete ended in a generic git/usage error instead of the lost-merge refusal.
+test('review-complete: a pinned merge the repo does not know is the lost-merge refusal, not a git error', (t) => {
+  const w = world(t, { comments: true });
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').baseMergeSha = 'deadbeef'.repeat(5); });
+  w.repo.git(['reset', '--hard', '-q', w.head]);
+  const r = w.cli(['review-complete', '--pr', '7']);
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.match(r.json.reason, /R1-B1/);
+  assert.match(r.json.reason, /does not contain that merge/);
+  assert.equal(markerBodies(w).length, 0);
+});
+
 // Catches (#1155 R2-B2): a base-merge mark made while a round ran borrowed that round's confirmation (recorded by id only), so the merge was credited as confirmed though the reviewer was never told about it.
 test('mark-implemented --fixed-by-base-merge: only a confirmation that names the pinned merge counts', (t) => {
   const w = world(t);
