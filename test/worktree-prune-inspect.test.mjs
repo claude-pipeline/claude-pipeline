@@ -526,18 +526,25 @@ test('entriesFor: a failing `git ls-files -v` is an error, never "clean" (caller
 });
 
 // A wrong "identical" would delete a secret that exists nowhere else; a wrong "different" only keeps the worktree.
-test('envCopyChecker: identical to the main checkout or foundation => copy; differing, missing counterpart or a symlink => not; the reader is injectable', () => {
+test('envCopyChecker: identical to the main checkout or foundation => copy; differing or a missing counterpart => not; the reader is injectable', () => {
   const d = (n) => mkdtempSync(join(tmpdir(), `env-${n}-`));
-  const [wt, main, foundation, other] = ['wt', 'main', 'foundation', 'other'].map(d);
+  const [wt, main, foundation] = ['wt', 'main', 'foundation'].map(d);
   writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(main, '.env.local'), 'SECRET=1\n');
   writeFileSync(join(wt, '.env.dev'), 'A=1\n'); writeFileSync(join(main, '.env.dev'), 'A=2\n'); writeFileSync(join(foundation, '.env.dev'), 'A=1\n');
   writeFileSync(join(wt, '.env.differs'), 'A=1\n'); writeFileSync(join(main, '.env.differs'), 'A=1 \n');
   writeFileSync(join(wt, '.env.only'), 'X=1\n');
-  writeFileSync(join(other, 'real'), 'S=1\n'); writeFileSync(join(main, '.env.link'), 'S=1\n'); symlinkSync(join(other, 'real'), join(wt, '.env.link'));
   const isCopy = envCopyChecker(wt, [main, foundation]);
-  assert.deepEqual(['.env.local', '.env.dev', '.env.differs', '.env.only', '.env.link', '.env.gone'].map(isCopy), [true, true, false, false, false, false]);
+  assert.deepEqual(['.env.local', '.env.dev', '.env.differs', '.env.only', '.env.gone'].map(isCopy), [true, true, false, false, false]);
   const seen = [];
   assert.equal(envCopyChecker('/w', ['/m'], (f) => { seen.push(f); return Buffer.from('x'); })('.env'), true);
-  assert.deepEqual(seen, ['/w/.env', '/m/.env']);
-  assert.equal(envCopyChecker('/w', ['/m'], (f) => (f.startsWith('/w') ? Buffer.from('x') : null))('.env'), false, 'no counterpart: not a copy');
+  assert.deepEqual(seen, [join('/w', '.env'), join('/m', '.env')]);
+  assert.equal(envCopyChecker('/w', ['/m'], (f) => (f === join('/w', '.env') ? Buffer.from('x') : null))('.env'), false, 'no counterpart: not a copy');
+});
+
+// A symlinked env file may point anywhere (maybe at the only copy of a secret): never a copy, even when its target's bytes match.
+test('envCopyChecker: a symlink in the worktree is not a copy', { skip: process.platform === 'win32' && 'symlinks need privileges on Windows CI' }, () => {
+  const d = (n) => mkdtempSync(join(tmpdir(), `env-${n}-`));
+  const [wt, main, other] = ['wt', 'main', 'other'].map(d);
+  writeFileSync(join(other, 'real'), 'S=1\n'); writeFileSync(join(main, '.env.link'), 'S=1\n'); symlinkSync(join(other, 'real'), join(wt, '.env.link'));
+  assert.equal(envCopyChecker(wt, [main])('.env.link'), false);
 });
