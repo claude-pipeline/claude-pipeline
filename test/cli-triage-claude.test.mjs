@@ -1057,6 +1057,37 @@ test('codex-review: a base-only round does not consume a pending confirm; the ne
   assert.match(roundPrompt(w, 3), /## Confirm fixed/);
 });
 
+// #1155: after state mark-implemented --fixed-by-base-merge the next round must be able to run and confirm. Catches: it being a base-only round
+// (nothing asked, nothing counted: the PR could never go clean) or an empty-range refusal (the content hash did not move), and review-complete
+// accepting the PR with the merge-fix never confirmed.
+test('mark-implemented --fixed-by-base-merge: the next round is a real confirm round over the merge (not base-only), records confirmFixed and words the prompt for the merge', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  w.wait('R1-B1');
+  assertExit(w.cli(ruling('R1-B1', 'ACCEPT', { reason: 'real bug' })), 0);
+  w.repo.checkout('main');
+  w.repo.write('src/main-only.js', 'export const m = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Update branch', 'main']);
+  const merged = w.repo.git(['rev-parse', 'HEAD']).trim();
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assert.equal(w.item('R1-B1').implementedVia, 'base-merge');
+  assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/, 'not eligible until a later round asked');
+
+  const r = w.codex(2, findingsOf(), { from: w.head, to: merged });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.notEqual(r.json.baseOnly, true);
+  assert.equal(w.state().rounds[1].baseOnly, undefined);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, ['R1-B1']);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'previous', 'a plain diff: what the merge brought in is the fix under review');
+  assert.equal(w.state().rounds[1].reviewBase, w.head, 'the range starts at the previous head, so the merge is inside it');
+  const prompt = roundPrompt(w, 2);
+  assert.match(prompt, /## Confirm fixed/);
+  assert.match(prompt, /by merging the default branch/);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'a later round asked');
+});
+
 // ---- owner deferral of an unimplemented arbiter ACCEPT (#559; plan 2026-11-17 PR A1) ------------------------------------------------------------------------------------
 
 // What an arbiter / judge ACCEPT leaves behind (the fix is owed, nothing implemented).

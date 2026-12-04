@@ -1125,6 +1125,46 @@ test('state mark-implemented: files that came in from merging the base branch do
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
 });
 
+// #1155: an accepted item whose correct fix is a clean merge of the default branch (the arbiter named it: the drift baseline matched main, not the branch).
+// Catches: the mark refused with no-code-change although the merge IS the fix, so the PR could only park needs-human.
+test('state mark-implemented --fixed-by-base-merge (#1155): a clean default-branch merge after the round is accepted, marked implementedVia base-merge; without the flag it is still no-code-change', (t) => {
+  const w = acceptedWorld(t);
+  mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  const plain = markA(w);
+  assertExit(plain, 2, plain.stderr + plain.stdout);
+  assert.equal(plain.json.error, 'no-code-change');
+  assert.match(plain.json.message, /--fixed-by-base-merge/, 'the refusal names the way out');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.item('R1-B1').implemented, true);
+  assert.equal(w.item('R1-B1').implementedVia, 'base-merge');
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1);
+});
+
+// Catches: the flag becoming a way to clear a BLOCKING finding with no fix at all (own commit, no default-branch merge).
+test('state mark-implemented --fixed-by-base-merge (#1155): refused with no-base-merge when no default-branch merge came in after the round, even with an own fix', (t) => {
+  const w = acceptedWorld(t);
+  fixA(w);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'no-base-merge');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
+// Catches: a merge that conflicted (its resolution is the PR's own work) being counted as "the default branch brought the fix in".
+test('state mark-implemented --fixed-by-base-merge (#1155): a conflicting default-branch merge is refused', (t) => {
+  const w = acceptedWorld(t);
+  conflictMerge(w);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-merge-conflicted');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
 test('state mark-implemented (#151): a changed path that is not valid UTF-8 refuses the mark (base-unresolved), whatever else was fixed', (t) => {
   const w = worldIgnoringReview(t);
   assertExit(w.codex(1, findingsOf([finding()])), 0);
