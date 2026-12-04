@@ -249,7 +249,7 @@ pipeline codex-review --pr N --round R --base SHA --head SHA --plan [--repo DIR]
     review.size_only_medium_reviewer is fable; the output then has sizeOnly:true and laneNote (and laneNotes when origin/HEAD and pipeline.yml name different default branches: see `pipeline risk`). The rating uses the working-tree config AND the one committed at the
     default branch's fork point (stricter wins; an unreadable one means fable). A PR that goes from judge to fable reviews the WHOLE PR in that round (kind whole-pr)
   confirm fixed: an accepted item that a forced or Claude ruling marked implemented through files other than the one it names (state mark-implemented,
-    implementedVia other-files) is listed in the prompt of the next round that runs Codex (not a base-only one), with its original finding fenced as untrusted
+    implementedVia other-files), or that was marked fixed by a clean merge of the default branch (--fixed-by-base-merge, implementedVia base-merge; that round is never base-only or empty-range and its range is the previous head..HEAD as a plain diff, merge included) is listed in the prompt of the next round that runs Codex (not a base-only one), with its original finding fenced as untrusted
     text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none)
   commits merged in from the PR's base branch since the previous round are left out of the reviewed diff; a round that only merged them in
     is recorded without running Codex: {ok:true, baseOnly:true, counts all 0}
@@ -932,12 +932,16 @@ pipeline state fix-scope --round R [--head HEAD] [--pr N] [--repo DIR]
      when GitHub answers). It does a best-effort fetch of origin/<default branch> and one `gh pr view` read, so "read-only" means it writes no review state. flagged = more non-test added lines than the smaller review.fix_round_max_lines of the working-tree and fork-point configs, or a new non-test SOURCE file (not a document / review.docs_exempt_paths file);
      a file counts as a test only when the working-tree, fork-point and trusted configs ALL classify it so (a renamed file is new unless both paths are tests). New exports are advisory text only.
      The review skill runs it before the push and asks the owner (own PR / plan first / push as is) when flagged; it is a prompt, never a gate. Exit 2 {error: no-round | not-descendant | bad-head}
-pipeline state mark-implemented --ids a,b [--pr N] [--repo DIR]
+pipeline state mark-implemented --ids a,b [--fixed-by-base-merge] [--pr N] [--repo DIR]
   --pr N (here and on fix-scope, as on discard-round): when given it must be the PR the review state belongs to, else exit 2 {error:state-pr-mismatch} before anything is changed; absent it is ignored
   -> exit 2 {error:no-code-change} unless the branch content differs from what the accepting round reviewed
      and a non-test file changed since (a test file counts for a testing finding or the finding's own file)
   -> a forced or Claude-ruled ACCEPT whose named file is empty or was not changed is still marked, with implementedVia 'other-files': the next codex-review
      round asks Codex to confirm it (round.confirmFixed) and review-complete waits for that round. Ordinary ACCEPTs get no such field
+  --fixed-by-base-merge (#1155): the fix is a clean merge of the default branch into the PR (the hash leaves such a merge out, so no-code-change would refuse it). Instead of the content checks it
+     requires a merge commit after the accepting round (first-parent chain of that round's head..HEAD) whose non-first parent is on the refreshed default branch, and that the merge was clean:
+     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} after a conflicting one. The mark gets implementedVia 'base-merge': the next codex-review round is then a confirm round
+     (not base-only, never empty-range) whose range is the previous head..HEAD as a plain diff, so it includes what the merge brought in; Codex confirms it and review-complete waits for that round
   -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)
   -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub's default) cannot be fetched (offline, remote down) while the
      hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch's commits as the fix
