@@ -262,7 +262,16 @@ the job's minimal `PATH` finds `node`, `git`, `gh` and `lsof`.
 | Codex: ship resume enters worktrees directly; release only own locks | §2 locks paragraph; §5 keep on resume; resume re-creates a missing worktree |
 | Fable findings (rev 1) | carried from rev 2: transcripts + memory signals, temp-worktree exclusion, allowlist additions, stash dropped, CLOSED ⇒ report, one query per branch not per PR, Command Centre untouched |
 
-## 12. Out of scope
+## 12. Same-day removal after a merge (owner decisions 2026-12-04)
+
+Evidence: the nightly logs showed "would remove 0" every night, blocked mostly by "PR merged less than 24h ago" (and by files that exist only here). Decision: a merged PR's worktree goes the same day, through this command's existing safety.
+
+- **`prune --only NAME|DIR [--just-merged]`.** `--only` judges one worktree by every rule, without the outside report or the holding purge; a refusal is a normal `kept` entry (exit 0). `--just-merged` waives `min_merged_hours` and the changed-recently-files half of `min_idle_hours` for that worktree ONLY when GitHub says its newest PR is MERGED and the worktree HEAD is that PR's head or an ancestor of it (the rule 4 check, so a branch left behind by `update-branch` or the queue's catch-up still goes; ahead or diverged ⇒ kept). Everything else stays: protected names, locks, detached HEAD, git busy, processes, open sessions, other sessions' transcripts within `min_idle_hours`, memory notes, only-here files, the quarantine move, settle and re-inspection, never `--force`, the branch kept, and `worktrees.mode` (off / report / `--dry-run` remove nothing).
+- **The calling session** is left out of the open-session check (also at the re-inspection) and of the transcript check (its own `<id>.jsonl` and `<id>/subagents/`), identified like `worktrees sessions --self-ok` (`callerOf`); with no identifiable caller nothing is excluded. A calling process whose cwd is inside the worktree refuses ("cd out of the worktree first").
+- **Caller.** The review skill runs it from the main checkout after `merged: true` and after the post-merge steps (database auto-apply, live checks); one line to the owner either way, no retry, the nightly run catches the rest.
+- **Env copies are not waived here.** An identical env copy (a root `.env*` file that matches the main checkout's) still counts as "a file that exists only here" and blocks, also under `--just-merged`; waiving it is tracked in #1157.
+
+## 13. Out of scope
 
 Deleting branches; moving/deleting B, C, D or root evidence; other repos until they opt in via `pipeline.yml` (DRMed can
 later); Windows scheduling (the Mac is covered by launchd, §5).

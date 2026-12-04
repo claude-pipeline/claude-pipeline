@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +63,37 @@ test('purge: only batches whose every item is > 30 days old; bad/future timestam
   assert.deepEqual(r.purged, ['2026-09-01']);
   assert.deepEqual(r.kept.map((k) => k.batch).sort(), ['2026-10-01', 'bad', 'future']);
   assert.equal(existsSync(join(h, '2026-09-01')), false);
+});
+
+test('purge: an expired batch with a retain:true item (older revision manifest) whose file exists is not purged and the file survives', () => {
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const stored = join(h, 'old', 's', '.env.local');
+  mkdirSync(dirname(stored), { recursive: true }); writeFileSync(stored, 'SECRET=old\n');
+  const archivedAt = new Date(T - 40 * day).toISOString();
+  writeFileSync(join(h, 'old', 'MANIFEST.json'), JSON.stringify({ version: 1, items: [{ original: '/x/.env.local', stored, size: 11, sha256: '', archivedAt, retain: true }] }));
+  const r = purgeHolding(h, { nowMs: T });
+  assert.deepEqual(r.purged, []);
+  assert.match(r.kept.find((k) => k.batch === 'old').reason, /retained copy \(\.env\.local\)/);
+  assert.equal(readFileSync(stored, 'utf8'), 'SECRET=old\n');
+});
+
+test('purge: a retain:true item whose stored copy cannot be inspected keeps the batch; one whose file is gone does not', { skip: process.getuid?.() === 0 }, () => {
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const archivedAt = new Date(T - 40 * day).toISOString();
+  const mk = (name, stored) => { mkdirSync(join(h, name)); writeFileSync(join(h, name, 'MANIFEST.json'), JSON.stringify({ version: 1, items: [{ original: '/x/.env.local', stored, size: 11, sha256: '', archivedAt, retain: true }] })); };
+  const sealed = join(h, 'sealed-dir');
+  mkdirSync(sealed); writeFileSync(join(sealed, '.env.local'), 'SECRET=old\n');
+  mk('unreadable', join(sealed, '.env.local'));
+  mk('gone', join(h, 'gone', 'missing'));
+  chmodSync(sealed, 0o000); // lstat of a path below it fails with EACCES, not ENOENT
+  try {
+    const r = purgeHolding(h, { nowMs: T });
+    assert.deepEqual(r.purged, ['gone']);
+    assert.deepEqual(r.kept.map((k) => k.batch), ['sealed-dir', 'unreadable']);
+  } finally {
+    chmodSync(sealed, 0o755);
+  }
+  assert.equal(readFileSync(join(sealed, '.env.local'), 'utf8'), 'SECRET=old\n');
 });
 
 test('archive: records size + sha256, handles nested rels, prunes emptied dirs but never the worktree root', () => {

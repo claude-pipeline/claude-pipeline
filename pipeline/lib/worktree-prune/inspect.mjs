@@ -481,13 +481,14 @@ export function pathSpellings(p) {
 
 // Paths of Claude transcripts (*.jsonl) modified at or after sinceMs with a line showing a session working in `paths`,
 // under any of their spellings (lineShowsWork, pathSpellings), or that cannot be read. Paths only: a branch name also appears
-// in every PR list.
-export function transcriptMentions(paths, { dirs, sinceMs }) {
+// in every PR list. `skip(file)` leaves a transcript out (the calling session's own, in `worktrees prune --just-merged`).
+export function transcriptMentions(paths, { dirs, sinceMs, skip }) {
   const wanted = [...new Set(paths.filter(Boolean).flatMap(pathSpellings))];
   if (!wanted.length) return [];
   const hits = [];
   for (const dir of dirs) {
     for (const file of transcriptFiles(dir)) {
+      if (skip?.(file)) continue;
       const st = tolerant(() => lstatSync(file), null);
       if (st && st.mtimeMs >= sinceMs && recentTranscriptMentions(file, wanted)) hits.push(file);
     }

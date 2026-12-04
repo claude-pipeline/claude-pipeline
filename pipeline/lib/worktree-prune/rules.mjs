@@ -51,7 +51,7 @@ export function classifyEntries(entries, { delete: del, archive }) {
   return out;
 }
 
-// prs: same-branch PRs from prs.mjs. spec §4 rule 3.
+// prs: same-branch PRs from prs.mjs. spec §4 rule 3. `minMergedHours: 0` waives the merged-long-enough wait only.
 export function selectLifecycle(prs, { nowMs, minMergedHours }) {
   if (prs.length === 0) return { ok: false, reason: 'no PR' };
   if (prs.some((p) => p.isCrossRepository)) return { ok: false, reason: 'ambiguous: fork PR with the same branch name' };

@@ -2,7 +2,7 @@
 // (decisions), prs.mjs (GitHub), inspect.mjs (facts) and act.mjs (the only mutations). Every mutation asks the mode table
 // first, so `off` / `report` / `--dry-run` leave the repo and the holding folder exactly as they were. Also the repo
 // context the other `worktrees` subcommands share (canonical root, its config, the origin-derived repo slug).
-import { promises as fsp, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { promises as fsp, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EXIT, UnavailableError } from '../cli.mjs';
@@ -13,13 +13,13 @@ import { createGitHub, guardGh } from '../github.mjs';
 import { listWorktrees } from '../local-branches.mjs';
 import { LockTimeoutError, withLock } from '../locks.mjs';
 import { parseRemote } from '../remote-url.mjs';
-import { samePath } from '../paths.mjs';
+import { isInside, samePath } from '../paths.mjs';
 import { QUARANTINE_DIR, holdingRoot, listHolding, purgeHoldingLocked, removeWorktree, restoreLeftovers } from './act.mjs';
 import {
   checkAncestry, defaultTranscriptDirs, entriesFor, listCandidates, memoryMentions, pathSpellings, processesInside, recentFiles,
   resolveCanonicalRoot, transcriptMentions, walkTree,
 } from './inspect.mjs';
-import { liveSessionsIn, scanLiveSessions } from './live-sessions.mjs';
+import { callerOf, isSessionTranscript, liveSessionsIn, psAncestors, scanLiveSessions, withoutCaller } from './live-sessions.mjs';
 import { checkRepoIdentity, fetchBranchPrs } from './prs.mjs';
 import { classifyEntries, inUseReasons, lockNameFor, modeAllows, selectLifecycle } from './rules.mjs';
 
@@ -172,11 +172,18 @@ function treeBytes(wtPath, walk) {
 
 // spec §4 rules 2–6 for one candidate. -> { ok: true, pr, bytes } | { reason }. The first failing rule is the reason.
 // `hiddenProcesses`: processes that could not be inspected (other users'); reported by the run, never a keep reason.
-function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInside, live }) {
+// `justMerged` (--just-merged): the merged-long-enough wait and the idle wait (recently changed files) are waived, but ONLY when
+// the newest PR is MERGED and the worktree's HEAD is its head or one of its ancestors (checkAncestry, as the nightly run); the calling session (`caller()`, its own transcript
+// included) does not count as using the worktree, and a calling process whose cwd is inside it refuses. `cwds`: where this process is.
+function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInside, live, justMerged = false, caller = () => null, cwds = [] }) {
+  if (justMerged && inTree(cwds, c.path)) return { reason: 'the calling process is inside this worktree: cd out of the worktree first' };
   const found = fetchBranchPrs(gh, c.branch);
   if (!found.ok) return { reason: found.reason };
-  const life = selectLifecycle(found.prs, { nowMs, minMergedHours: w.min_merged_hours });
-  if (!life.ok) return { reason: life.reason };
+  const lifeAt = (minMergedHours) => selectLifecycle(found.prs, { nowMs, minMergedHours });
+  const early = justMerged ? lifeAt(0) : null;
+  const waived = early?.ok === true && (c.head === early.pr.headRefOid || checkAncestry(root, { head: c.head, pr: early.pr }).ok);
+  const life = waived ? early : lifeAt(w.min_merged_hours);
+  if (!life.ok) return { reason: early?.ok ? `${life.reason}; HEAD is not in the merged PR #${early.pr.number} (ahead of it, diverged or unverifiable), so it is not removed early` : life.reason };
   const pr = life.pr.number;
   const ancestry = checkAncestry(root, { head: c.head, pr: life.pr });
   if (!ancestry.ok) return { reason: ancestry.reason, pr };
@@ -185,16 +192,32 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   if (blockers.length) return { reason: `files that exist only here (${blockers.slice(0, 3).join(', ')})`, pr };
   const sinceMs = nowMs - w.min_idle_hours * HOUR_MS;
   const processes = procs(c.path);
+  const self = justMerged ? caller() : null;
+  // another running process with the caller's session id (a resumed session) shares its <id>.jsonl: that file may hold ITS recent work here, so it is not skipped
+  const sharedId = self !== null && (live()?.live ?? []).some((l) => l.sessionId === self.sessionId && l.pid !== self.pid);
   const busy = inUseReasons({
     locked: null,
     processes,
-    liveSessions: liveSessionsIn(live(), pathSpellings(c.path)),
-    transcripts: transcriptMentions([c.path], { dirs: transcriptDirs, sinceMs }),
+    liveSessions: withoutCaller(liveSessionsIn(live(), pathSpellings(c.path), { full: self !== null }), self),
+    transcripts: transcriptMentions([c.path], { dirs: transcriptDirs, sinceMs, skip: self && !sharedId ? (file) => isSessionTranscript(file, self.sessionId) : undefined }),
     memoryNotes: memoryMentions({ slug: c.slug, branch: c.branch }, { dirs: w.memory_dirs }),
-    recentFiles: recentFiles(walk, { sinceMs, ignore: [...w.delete, ...w.archive] }),
+    recentFiles: waived ? [] : recentFiles(walk, { sinceMs, ignore: [...w.delete, ...w.archive] }),
   });
   if (busy.length) return { reason: busy.join('; '), pr, hiddenProcesses: processes.hidden };
   return { ok: true, pr, bytes: treeBytes(c.path, walk), hiddenProcesses: processes.hidden };
+}
+
+// Is any of `cwds` (a working folder, as given or resolved) inside the worktree at `wtPath` (under any spelling of it)?
+function inTree(cwds, wtPath) {
+  const real = (d) => {
+    try {
+      return realpathSync(d);
+    } catch {
+      return d;
+    }
+  };
+  const spots = cwds.filter(Boolean).flatMap((d) => [d, real(d)]);
+  return pathSpellings(wtPath).some((s) => spots.some((d) => isInside(d, s)));
 }
 
 // Right before removal: the worktree must still be where, what and as unlocked as it was when it was evaluated.
@@ -209,9 +232,22 @@ function settleMs(env) {
   return env.PIPELINE_PRUNE_SETTLE_MS !== undefined && Number.isInteger(n) && n >= 0 ? n : SETTLE_MS;
 }
 
-async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStartMs, deps = {} }) {
+async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStartMs, deps = {}, only, justMerged = false, cwd }) {
   const { root, w, worktreeDir } = repo;
-  const { candidates, skipped } = listCandidates(root, { worktreeDir, protect: w.protect, nowMs: runStartMs });
+  let { candidates, skipped } = listCandidates(root, { worktreeDir, protect: w.protect, nowMs: runStartMs });
+  if (only) { // --only NAME|DIR: every rule still decides, for that one worktree
+    const want = path.resolve(cwd, only);
+    const named = (x) => x.slug === only || samePath(x.path, want);
+    candidates = candidates.filter(named);
+    skipped = skipped.filter(named);
+    // exactly one worktree: a name that is one tree and a path (a symlink, say) that is another selects none, so the waiver is never granted twice
+    if (candidates.length + skipped.length > 1) {
+      const names = [...candidates, ...skipped].map((x) => x.slug).join(', ');
+      candidates = [];
+      skipped = [{ slug: only, reason: `ambiguous: ${only} names more than one worktree (${names})` }];
+    }
+    if (!candidates.length && !skipped.length) skipped = [{ slug: only, reason: `no worktree named or at ${only} under ${worktreeDir}/ (already removed?)` }];
+  }
   const kept = skipped.map(({ slug, reason }) => ({ slug, reason }));
   const removed = [];
   const wouldRemove = [];
@@ -221,9 +257,15 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
   // One scan of the open Claude sessions per run (the first candidate that gets that far asks for it); removeWorktree scans
   // again, fresh, right before it removes anything. deps.liveSessions is a test seam (ctx.pruneDeps.liveSessions), like
   // deps.processesInside (the process check) and deps.listWorktrees below.
-  const scanLive = deps.liveSessions ?? (() => scanLiveSessions({ home: os.homedir(), env }));
+  // just-merged mode needs the `detail` scan (full session ids) to tell the calling session (callerOf) from any other one.
+  const scanLive = deps.liveSessions ?? (() => scanLiveSessions({ home: os.homedir(), env, detail: justMerged }));
   let liveScan = null;
-  const facts = { root, gh, w, nowMs: runStartMs, transcriptDirs: defaultTranscriptDirs(os.homedir(), env), procs: deps.processesInside, live: () => (liveScan ??= scanLive()) };
+  let callerMemo = null;
+  const caller = () => (callerMemo ??= { v: callerOf(liveScan ??= scanLive(), env, deps.ancestors ?? (() => psAncestors(process.ppid))) }).v;
+  const facts = {
+    root, gh, w, nowMs: runStartMs, transcriptDirs: defaultTranscriptDirs(os.homedir(), env), procs: deps.processesInside, live: () => (liveScan ??= scanLive()),
+    justMerged, caller, cwds: [cwd, process.cwd()],
+  };
   const holdingDir = holdingRoot(repo.slug, env);
   for (const c of candidates) {
     let v;
@@ -254,7 +296,10 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
     }
     let res;
     try {
-      res = await removeWorktree({ root, wt: c, cfg: w, pr: v.pr, holdingDir, runId, runStartMs, settleMs: settleMs(env), lockDir: env.PIPELINE_LOCK_DIR || undefined, liveScan: scanLive });
+      res = await removeWorktree({
+        root, wt: c, cfg: w, pr: v.pr, holdingDir, runId, runStartMs, settleMs: settleMs(env), lockDir: env.PIPELINE_LOCK_DIR || undefined, liveScan: scanLive,
+        caller: justMerged ? caller() : null,
+      });
     } catch (err) {
       res = { removed: false, reason: `removal failed: ${oneLine(err)}` };
     }
@@ -367,6 +412,15 @@ export function summaryLine({ name, mode, dryRun, removed, wouldRemove, kept, hi
   return `${summaryHead({ name, mode, dryRun })}: ${parts.join(' · ')}`;
 }
 
+// --only: the one line for the one worktree asked about.
+export function onlyLine({ name, mode, dryRun, only, justMerged, removed, wouldRemove, kept }) {
+  const head = `worktrees prune --only ${only}${justMerged ? ' --just-merged' : ''} (${name}, ${mode} mode${dryRun ? ', dry run' : ''})`;
+  const item = (x) => `${x.slug}${x.pr ? ` #${x.pr}` : ''}`;
+  if (removed.length) return `${head}: removed ${item(removed[0])} (${formatBytes(removed[0].bytes ?? 0)})`;
+  if (wouldRemove.length) return `${head}: ${item(wouldRemove[0])} could be removed, nothing removed (${dryRun ? 'dry run' : `${mode} mode`})`;
+  return `${head}: kept ${kept[0]?.slug ?? only} — ${kept[0]?.reason ?? 'not a candidate'}`;
+}
+
 // The one line for a run that evaluated nothing: skipped (already running, git busy) or disabled (off mode).
 export function shortSummary({ name, mode, dryRun, skipped, restored = [] }) {
   const what = skipped ? `skipped — ${skipped}` : 'disabled';
@@ -402,7 +456,7 @@ function finishShort(repo, env, output) {
   return { exitCode: EXIT.OK, output };
 }
 
-async function pruneLocked(repo, { mode, dryRun, ctx, env }) {
+async function pruneLocked(repo, { mode, dryRun, ctx, env, only, justMerged }) {
   const { root, worktreeDir } = repo;
   const runStartMs = Date.now();
   const runId = `${runStartMs.toString(36)}-${process.pid}`;
@@ -415,7 +469,7 @@ async function pruneLocked(repo, { mode, dryRun, ctx, env }) {
       if (identity.unavailable) throw new UnavailableError(identity.reason);
       throw new Fail(EXIT.USAGE, { ok: false, error: 'repo-mismatch', message: identity.reason });
     }
-    return evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStartMs, deps: ctx?.pruneDeps });
+    return evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStartMs, deps: ctx?.pruneDeps, only, justMerged, cwd: ctx?.cwd ?? process.cwd() });
   });
 
   // Worktrees may already be gone: from here on a failing step becomes an `errors` entry, never a lost report.
@@ -428,13 +482,14 @@ async function pruneLocked(repo, { mode, dryRun, ctx, env }) {
       return fallback;
     }
   };
-  const outside = await step('outside', () => outsideReport(root, env), []);
+  const outside = only ? [] : await step('outside', () => outsideReport(root, env), []); // one worktree asked for: no report on the rest, no purge
   const holdingDir = holdingRoot(repo.slug, env);
-  const purge = modeAllows(mode, 'purge', { dryRun })
+  const purge = !only && modeAllows(mode, 'purge', { dryRun })
     ? await step('purge', () => purgeHoldingLocked(holdingDir, { nowMs: Date.now(), lockDir: env.PIPELINE_LOCK_DIR || undefined }), { purged: [] })
     : { purged: [] };
   const holding = { batches: await step('holding', () => listHolding(holdingDir), []), purged: purge.purged, ...(purge.skipped ? { purgeSkipped: purge.skipped } : {}) };
-  const summary = summaryLine({ name: repo.name, mode, dryRun, removed, wouldRemove, kept, hiddenProcesses, liveSessions, restored, outside, holding })
+  const summary = (only ? onlyLine({ name: repo.name, mode, dryRun, only, justMerged, removed, wouldRemove, kept })
+    : summaryLine({ name: repo.name, mode, dryRun, removed, wouldRemove, kept, hiddenProcesses, liveSessions, restored, outside, holding }))
     + (errors.length ? ` · errors: ${errors.map((e) => e.step).join(', ')}` : '');
   const output = { ok: true, mode, dryRun, removed, wouldRemove, kept, hiddenProcesses, ...(liveSessions ? { liveSessions } : {}), restored, outside, holding, summary, errors };
 
@@ -448,16 +503,20 @@ export async function prune(values, ctx) {
   const repo = await loadRepo(values, ctx);
   const mode = repo.w.mode;
   const dryRun = values['dry-run'] === true;
+  const only = values.only;
+  const justMerged = values['just-merged'] === true;
+  // --only: a refusal is a kept entry for that worktree like any other, so the caller's flow never breaks on it.
+  const asKept = (reason) => (only ? { removed: [], wouldRemove: [], kept: [{ slug: only, reason }] } : {});
   // Every completed invocation logs one line: the skips and off mode here, a full run in pruneLocked.
   const result = await withRunLock(repo.commonDir, env, async () => {
     // spec §4 rule 7: git is busy => no evaluation and no move at all, not even restoring a leftover quarantine.
-    if (gitBusy(repo.commonDir)) return finishShort(repo, env, { ok: true, mode, dryRun, skipped: 'git operation in progress' });
+    if (gitBusy(repo.commonDir)) return finishShort(repo, env, { ok: true, mode, dryRun, skipped: 'git operation in progress', ...asKept('git operation in progress') });
     // off: no evaluation at all; only a dead run's quarantine is undone (that is allowed in every mode).
     if (!modeAllows(mode, 'evaluate', { dryRun })) {
-      return finishShort(repo, env, { ok: true, mode, dryRun, disabled: true, restored: restoreLeftovers(repo.root, repo.worktreeDir) });
+      return finishShort(repo, env, { ok: true, mode, dryRun, disabled: true, restored: restoreLeftovers(repo.root, repo.worktreeDir), ...asKept('worktrees.mode is off: nothing evaluated') });
     }
-    return pruneLocked(repo, { mode, dryRun, ctx, env });
-  }, () => finishShort(repo, env, { ok: true, mode, dryRun, skipped: 'already running' }));
+    return pruneLocked(repo, { mode, dryRun, ctx, env, only, justMerged });
+  }, () => finishShort(repo, env, { ok: true, mode, dryRun, skipped: 'already running', ...asKept('another prune is already running') }));
   if (repo.configSource === 'worktree') return result;
   const warning = `the main checkout has no ${CONFIG_FILE}; used the copy committed on ${repo.configSource}`;
   return { ...result, output: { ...result.output, warnings: [warning] } };

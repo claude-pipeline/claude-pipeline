@@ -12,7 +12,7 @@ import { listWorktrees } from '../local-branches.mjs';
 import { LockTimeoutError, withLock } from '../locks.mjs';
 import { canonicalPath, isInside, samePath } from '../paths.mjs';
 import { entriesFor, pathSpellings, processesInside, recentFiles, walkTree } from './inspect.mjs';
-import { liveSessionsIn, scanLiveSessions } from './live-sessions.mjs';
+import { liveSessionsIn, scanLiveSessions, withoutCaller } from './live-sessions.mjs';
 import { classifyEntries, liveSessionReasons } from './rules.mjs';
 
 const DAY_MS = 86400e3;
@@ -432,6 +432,12 @@ export function purgeHolding(holdingDir, { nowMs, days = 30 }) {
       kept.push({ batch, reason: 'manifest lists no items' });
       continue;
     }
+    // Manifests written by an older revision may carry `retain` (the last copy of a value the main checkout no longer has; #1157).
+    const retained = items.find((i) => i?.retain && statKind(i.stored) !== 'absent'); // only a file known to be gone holds nothing back; one that cannot be inspected keeps the batch
+    if (retained) {
+      kept.push({ batch, reason: `holds a retained copy (${path.basename(String(retained.stored))}) — restore or remove by hand` });
+      continue;
+    }
     let reason = null;
     for (const item of items) {
       const at = typeof item?.archivedAt === 'string' ? Date.parse(item.archivedAt) : NaN;
@@ -458,6 +464,7 @@ const gitMessage = (err) => String(err instanceof GitError ? err.message : err?.
 // Final inspection of the quarantined tree (spec §2 step 3). -> null when it may go, else the reason to keep it.
 // `live` = { scan, spellings }: a FRESH scan of the open Claude sessions (one may have moved in since the run began),
 // matched against the spellings of the path the worktree had BEFORE the move (the quarantine path is only temporary).
+// `live.caller` (just-merged mode) is the session running the prune: it does not count as open there.
 function reinspect(q, cfg, runStartMs, procOpts, live) {
   let walk;
   let classified;
@@ -472,7 +479,7 @@ function reinspect(q, cfg, runStartMs, procOpts, live) {
   if (recent.length) return { reason: `write detected during removal (${recent[0]})` };
   const procs = processesInside(q, procOpts);
   if (!procs.available || procs.pids.length) return { reason: 'in use during removal' };
-  const open = liveSessionReasons(liveSessionsIn(live.scan(), [...live.spellings, ...pathSpellings(q)]));
+  const open = liveSessionReasons(withoutCaller(liveSessionsIn(live.scan(), [...live.spellings, ...pathSpellings(q)], { full: Boolean(live.caller) }), live.caller));
   if (open.length) return { reason: `in use during removal: ${open.join('; ')}` };
   for (const rel of [...classified.del, ...classified.arch]) {
     try {
@@ -507,7 +514,8 @@ function deleteInside(q, rel) {
 // The quarantine sits next to the worktree: candidates are direct children of <root>/<worktree_dir>.
 // -> { removed: true, archived: [manifest items], deleted: [rels] } | { removed: false, reason, restored }
 // `liveScan` -> a scan of the open Claude sessions (live-sessions.mjs); it is called once, after the move and the settle wait.
-export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, runStartMs, settleMs = 5000, hooks = {}, procOpts, liveScan = scanLiveSessions, lockDir, lockWaitMs, lockPollMs }) {
+// `caller`: the session running this prune, left out of the open-session check (needs a `detail` liveScan).
+export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, runStartMs, settleMs = 5000, hooks = {}, procOpts, liveScan = scanLiveSessions, lockDir, lockWaitMs, lockPollMs, caller = null }) {
   if (!RUN_ID.test(String(runId))) throw new Error(`removeWorktree: runId must match ${RUN_ID}: ${runId}`);
   if (!Number.isFinite(runStartMs)) throw new Error('removeWorktree: runStartMs must be a number');
   const qDir = path.join(path.dirname(wt.path), QUARANTINE_DIR);
@@ -535,7 +543,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   try {
     await hooks.afterMove?.(q);
     if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
-    verdict = reinspect(q, cfg, runStartMs, procOpts, { scan: liveScan, spellings });
+    verdict = reinspect(q, cfg, runStartMs, procOpts, { scan: liveScan, spellings, caller });
   } catch (err) {
     return moveBack(`could not re-inspect during removal: ${gitMessage(err)}`);
   }
