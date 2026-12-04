@@ -740,6 +740,17 @@ test('dry run --owner-go, queue ON, head removed twice with the same failure sig
   assert.match(d.r.json.blockers.find((b) => b.kind === 'queue-removed')?.detail ?? '', /failed the same way twice[\s\S]*not a flake/);
   assert.equal(d.r.json.wouldMerge, false);
   assert.deepEqual(d.writes, []);
+
+  // R2-B3: the same two removals on a record that is still LIVE (a restart between noting the second removal and ending the record), no queue entry.
+  const live = scenario({ report: null, state: null });
+  live.fake.setScript(script(live, { gh: { queue: true } }));
+  beginAttempt(live.repo.dir, PR, live.head, { items: 'none', areas: [], rulings: null }, { repo: 'acme/widgets', repoId: 1 });
+  noteRemoval(live.repo.dir, PR, { reason: 'failed_checks', beforeCommit: 'b'.repeat(40), at: '2026-11-09T08:00:00Z', signature: 'ci :: unit' });
+  noteRemoval(live.repo.dir, PR, { reason: 'failed_checks', beforeCommit: 'e'.repeat(40), at: '2026-11-09T09:00:00Z', signature: 'ci :: unit' });
+  const l = dry(live, ['--owner-go']);
+  assertExit(l.r, 1);
+  assert.ok(l.r.json.blockers.some((b) => b.kind === 'queue-removed'), 'a live record with the same failure twice blocks the dry run too');
+  assert.equal(l.r.json.wouldMerge, false);
 });
 
 test('dry run, queue state UNREADABLE: fails closed with a queue-unreadable blocker (never an all-clear), no `queue` field', () => {

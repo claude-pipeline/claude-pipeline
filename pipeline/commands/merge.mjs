@@ -811,10 +811,10 @@ async function dryRunMerge({ root, config, pr, gh, ctx, ownerGo }) {
     if (queue.state.state === 'MERGED') add('queueState', `PR #${pr} is already merged`);
     else if (queue.state.entry) add('queueState', `PR #${pr} is already queued at position ${queue.state.entry.position}`);
     else {
-      // The real run refuses a head whose ended record shows it failed the same way twice (queue-route precheck): no merge is asked for.
+      // The real run refuses a head whose record (ended, or still live with no entry) shows it failed the same way twice (queue-route precheck): no merge is asked for.
       try {
         const rec = readQueueRecord(root, pr);
-        if (rec !== null && rec.terminal !== null && rec.terminal !== 'merged' && rec.head === head && repeatedFailure(rec) !== null) add('queue-removed', `PR #${pr} at ${head.slice(0, 12)} already failed the same way twice in the merge queue: ${SAME_FAILURE_MESSAGE}; no "merge" re-queues this exact head`);
+        if (rec !== null && rec.terminal !== 'merged' && rec.head === head && repeatedFailure(rec) !== null) add('queue-removed', `PR #${pr} at ${head.slice(0, 12)} already failed the same way twice in the merge queue: ${SAME_FAILURE_MESSAGE}; no "merge" re-queues this exact head`);
       } catch (err) {
         add('queue-unreadable', `the merge-queue record could not be read (${String(err?.message ?? err).split('\n')[0]})`);
       }
