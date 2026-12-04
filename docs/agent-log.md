@@ -448,3 +448,4 @@ full record.
 - 2026-12-04 · #1149 · Merge queue: stop re-queuing a head that failed the same way twice (#1148) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1074 runs (412 high)
 - 2026-12-04 · #1153 · Worktrees: remove a just-merged PR's worktree the same day; identical env copies no longer block · risk high · rounds 6 · arbiter 6 (fix-verify 4, opus 5) · blocked · Codex 7d: 1098 runs (415 high)
 - 2026-12-04 · #1153 · Worktrees: remove a just-merged PR's worktree the same day (env copies split to #1157) · risk high · rounds 7 · arbiter 7 (fix-verify 5, opus 6) · substitute 1 · blocked · Codex 7d: 1101 runs (415 high)
+- 2026-12-04 · #1156 · mark-implemented can record a fix that is a clean merge of main, confirmed by the next round (#1155) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 1105 runs (417 high)
