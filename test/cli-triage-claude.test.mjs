@@ -18,6 +18,8 @@ import { SUPPORTED_STATE_VERSION, decodeFromComment } from '../pipeline/lib/stat
 import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 import { RULING_WHY, reviewEligibilityProblems, rulingRecommendationRefusal, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { loadConfig } from '../pipeline/lib/config.mjs';
+import { predictNextRound } from '../pipeline/lib/round-status.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { ownerRules, rulingRequest } from './helpers/owner-go.mjs';
 import { ownerGoDir } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -1055,6 +1057,190 @@ test('codex-review: a base-only round does not consume a pending confirm; the ne
   assertExit(w.codex(3, findingsOf(), { from: merged, to: fix }), 0);
   assert.deepEqual(w.state().rounds[2].confirmFixed, ['R1-B1']);
   assert.match(roundPrompt(w, 3), /## Confirm fixed/);
+});
+
+// #1155: after state mark-implemented --fixed-by-base-merge the next round must be able to run and confirm. Catches: it being a base-only round
+// (nothing asked, nothing counted: the PR could never go clean) or an empty-range refusal (the content hash did not move), and review-complete
+// accepting the PR with the merge-fix never confirmed.
+test('mark-implemented --fixed-by-base-merge: the next round is a real confirm round over the merge (not base-only), records confirmFixed and words the prompt for the merge', (t) => {
+  const w = world(t);
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  w.wait('R1-B1');
+  assertExit(w.cli(ruling('R1-B1', 'ACCEPT', { reason: 'real bug' })), 0);
+  w.repo.checkout('main');
+  w.repo.write('src/main-only.js', 'export const m = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Update branch', 'main']);
+  const merged = w.repo.git(['rev-parse', 'HEAD']).trim();
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assert.equal(w.item('R1-B1').implementedVia, 'base-merge');
+  assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/, 'not eligible until a later round asked');
+
+  const r = w.codex(2, findingsOf(), { from: w.head, to: merged });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.notEqual(r.json.baseOnly, true);
+  assert.equal(w.state().rounds[1].baseOnly, undefined);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, [`R1-B1@${merged}`]);
+  assert.equal(w.state().rounds[1].reviewBaseKind, 'synthetic', 'the PR\'s own changes keep the classified range; main\'s commits are not put in front of the reviewers');
+  assert.equal(w.item('R1-B1').baseMergeSha, merged, 'the mark pins the qualifying merge');
+  const prompt = roundPrompt(w, 2);
+  assert.match(prompt, /## Confirm fixed/);
+  assert.match(prompt, new RegExp(`by merging the default branch in \\(merge commit ${merged}`));
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'a later round asked');
+});
+
+// The world after round 1 accepted R1-B1: main moves and is merged into the branch (the merge is the fix). Returns the merge sha.
+function acceptedAndMerged(w) {
+  assertExit(w.codex(1, findingsOf([finding()])), 0);
+  w.wait('R1-B1');
+  assertExit(w.cli(ruling('R1-B1', 'ACCEPT', { reason: 'real bug' })), 0);
+  w.repo.checkout('main');
+  w.repo.write('src/main-only.js', 'export const m = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Update branch', 'main']);
+  return w.repo.git(['rev-parse', 'HEAD']).trim();
+}
+
+// Catches (#1155 B3): a base-only round already recorded the merge, so the confirm round starts at the head that holds it (base === head): it was refused as empty-range and the marked item could never be confirmed without a filler commit.
+test('mark-implemented --fixed-by-base-merge: a merge already recorded by a base-only round is still confirmed by the next round (empty own range, counted)', (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  const baseOnly = w.codex(2, findingsOf(), { from: w.head, to: merged });
+  assert.equal(baseOnly.json.baseOnly, true);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  const r = w.codex(3, findingsOf(), { from: merged, to: merged });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.notEqual(r.json.baseOnly, true);
+  assert.deepEqual(w.state().rounds[2].confirmFixed, [`R1-B1@${merged}`]);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+});
+
+// Catches (#1155 B6): a branch rewritten after the mark so its head no longer holds the merge (same tree as the reviewed head, a new commit id) was admitted as a confirm round over an empty diff and credited with confirming a merge that is not in the tree.
+test('mark-implemented --fixed-by-base-merge: a head that no longer holds the pinned merge is refused as empty-range, nothing is confirmed', (t) => {
+  const w = world(t);
+  acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  w.repo.git(['reset', '--hard', '-q', w.head]);
+  w.repo.git(['commit', '--allow-empty', '-q', '-m', 'rewritten']);
+  const rewritten = w.repo.git(['rev-parse', 'HEAD']).trim();
+  const r = w.codex(2, findingsOf(), { from: w.head, to: rewritten });
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.error, 'empty-range');
+  assert.equal(w.state().rounds.length, 1);
+});
+
+// Catches (#1155 B5): a later base-merge re-mark of an item that an earlier round already confirmed through 'other-files' was read as confirmed by that old round, so the merge fix was never asked about.
+test('mark-implemented --fixed-by-base-merge: re-marking an item an earlier round confirmed needs a new confirmation', (t) => {
+  const w = world(t);
+  const fix = acceptAndFix(w, { by: 'claude', file: 'src/b.js' });
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: fix }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  w.repo.checkout('main');
+  w.repo.write('src/main-only.js', 'export const m = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'Update branch', 'main']);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/, 'round 2 confirmed the old mark, not this one');
+});
+
+// Catches (#1155 R2-B4): a retry of the same mark at the same head advanced implementedAfterRound past the round that had already confirmed it, so the confirmation read as stale while the next round was refused as empty-range: the PR could not complete without an unrelated code change.
+test('mark-implemented: an unchanged retry of a confirmed other-files mark keeps its confirmation', (t) => {
+  const w = world(t);
+  const fix = acceptAndFix(w, { by: 'claude', file: 'src/b.js' });
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: fix }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1, 'the retry changed nothing: the earlier mark round stands');
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'round 2 still confirms the item');
+});
+
+// Catches (#1155 R2-B4): the same for an identical base-merge re-mark: it moved implementedAfterRound past the confirm round and cost another counted round.
+test('mark-implemented --fixed-by-base-merge: an identical retry of a confirmed mark keeps its confirmation', (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'round 2 still confirms the item');
+});
+
+// Catches (#1155 R3-B2): re-marking a base-merge mark without the flag kept the old baseMergeSha on the new other-files mark, so once a round confirmed it the identical retry compared that stale sha with undefined, advanced implementedAfterRound past the confirm round and the next round was refused as empty-range.
+test('mark-implemented: a plain re-mark of a base-merge mark drops the pinned merge, so an identical retry after its confirmation keeps it', (t) => {
+  const w = world(t);
+  acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  w.repo.write('src/b.js', `${bFile}export const fixedElsewhere = true;\n`);
+  const fix = w.repo.commit('fix elsewhere');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assert.equal(w.item('R1-B1').implementedVia, 'other-files');
+  assert.equal('baseMergeSha' in w.item('R1-B1'), false, 'the earlier merge pin is gone');
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: fix }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state()), []);
+  const after = w.item('R1-B1').implementedAfterRound;
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  assert.equal(w.item('R1-B1').implementedAfterRound, after, 'the retry changed nothing: the earlier mark round stands');
+  assert.deepEqual(reviewEligibilityProblems(w.state()), [], 'round 2 still confirms the item');
+});
+
+// Catches (#1155 R2-B1): un-merging the default branch leaves the content hash alone, so review-complete credited the old confirmation to a head that no longer holds the merge that was said to fix the item.
+test('review-complete: a confirmed base-merge fix is refused once the head no longer holds the pinned merge', (t) => {
+  const w = world(t, { comments: true });
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(reviewEligibilityProblems(w.state(), undefined, { holdsMerge: () => true }), [], 'with the merge in the head the confirmation stands');
+  w.repo.git(['reset', '--hard', '-q', w.head]);
+  const r = w.cli(['review-complete', '--pr', '7']);
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.match(r.json.reason, /R1-B1.*merg|merg.*R1-B1/);
+  assert.match(r.json.reason, /does not contain that merge/);
+  assert.equal(markerBodies(w).length, 0);
+});
+
+// Catches (#1155 R4-B1): in a fresh clone that lacks the old merge object (the branch was force-pushed without it) git exits 128 for the pinned sha, and review-complete ended in a generic git/usage error instead of the lost-merge refusal.
+test('review-complete: a pinned merge the repo does not know is the lost-merge refusal, not a git error', (t) => {
+  const w = world(t, { comments: true });
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').baseMergeSha = 'deadbeef'.repeat(5); });
+  w.repo.git(['reset', '--hard', '-q', w.head]);
+  const r = w.cli(['review-complete', '--pr', '7']);
+  assertExit(r, 1, r.stdout + r.stderr);
+  assert.match(r.json.reason, /R1-B1/);
+  assert.match(r.json.reason, /does not contain that merge/);
+  assert.equal(markerBodies(w).length, 0);
+});
+
+// Catches (#1155 R2-B2): a base-merge mark made while a round ran borrowed that round's confirmation (recorded by id only), so the merge was credited as confirmed though the reviewer was never told about it.
+test('mark-implemented --fixed-by-base-merge: only a confirmation that names the pinned merge counts', (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: merged }), 0);
+  assert.deepEqual(w.state().rounds[1].confirmFixed, [`R1-B1@${merged}`]);
+  w.edit((s) => { s.rounds[1].confirmFixed = ['R1-B1']; }); // what a round recorded for an earlier mark of the item (plain id)
+  assert.match(reviewEligibilityProblems(w.state()).join('\n'), /R1-B1/);
+});
+
+// Catches (#1155 R2-B6): after a base-only round recorded the merge, a mark and a content-neutral own commit, the owner was told "nothing new to review" while admission runs a counted confirm round.
+test('mark-implemented --fixed-by-base-merge: round-request does not say nothing new to review while a confirm round is owed', async (t) => {
+  const w = world(t);
+  const merged = acceptedAndMerged(w);
+  assert.equal(w.codex(2, findingsOf(), { from: w.head, to: merged }).json.baseOnly, true);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  w.repo.git(['commit', '--allow-empty', '-q', '-m', 'empty']);
+  const { config } = await loadConfig(w.repo.dir);
+  const { nextRound, lines } = predictNextRound({ root: w.repo.dir, config, state: w.state(), head: w.repo.git(['rev-parse', 'HEAD']).trim() });
+  assert.doesNotMatch(lines.join('\n'), /nothing new to review/);
+  assert.equal(nextRound.contentRestored, undefined);
 });
 
 // ---- owner deferral of an unimplemented arbiter ACCEPT (#559; plan 2026-11-17 PR A1) ------------------------------------------------------------------------------------

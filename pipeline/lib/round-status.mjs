@@ -161,14 +161,14 @@ export function predictNextRound({ root, config, state, head }) {
   const owed = wholePrOwed(state); // a whole-PR round is owed: it runs whatever the content, and reverting commits does not clear it
   const forkPoint = mergeBase(baseRef, headFull, o);
   const base = requiredBase(state, forkPoint);
-  const { review, conflict, resolutionIneligible } = classifyReview({
-    state, wholePr: owed, base, forkPoint, trusted: true,
+  const { review, conflict, resolutionIneligible, baseMergeOwed } = classifyReview({
+    state, wholePr: owed, base, forkPoint, trusted: true, head: headFull,
     tryResolution: () => resolutionReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
     tryConflict: () => conflictReviewBase({ from: base, forkPoint, head: headFull, baseRef }, o),
   }, o);
-  const baseOnly = review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
+  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && git(['diff', '--name-only', `${review.base}..${headFull}`], o) === '';
   // #716: the same predicate admitRound applies (a large binary is a binary change in its numstat, so it needs no separate list here).
-  const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull }, o);
+  const catchUp = !baseOnly && isCatchUp({ state, review, conflict, head: headFull, baseMergeOwed }, o);
   const kind = baseOnly ? 'base-only' : review.kind;
   const nextRound = { prediction: true, previousClean, sinceReviewed: rewritten ? { rewritten: true, commits: chain.length } : { merges, ownCommits }, kind };
   if (resolutionIneligible !== undefined) nextRound.resolutionIneligible = asciiLine(resolutionIneligible, 160);
@@ -182,7 +182,7 @@ export function predictNextRound({ root, config, state, head }) {
       contentRestored = currentContentHash(root, config) === last.contentHashAtToHead;
     } catch { /* an unreadable hash leaves the hint shown */ }
   }
-  if (previousClean && ownCommits > 0 && anchorOnChain && kind !== 'base-only' && !contentRestored && !owed) {
+  if (previousClean && ownCommits > 0 && anchorOnChain && kind !== 'base-only' && !contentRestored && !owed && baseMergeOwed.length === 0) {
     const revert = `revert the ${plural(ownCommits, 'own commit')} since the last reviewed head (newest first)`;
     // With a merge in the range, nothing is promised after the revert: the filter below only decides WHICH wording shows, and the owner confirms by running round-request again
     // (the revert's result is the only proof: identical edits on both sides, for one, are removed by the revert but kept by the synthetic base). The filter: a clean trial merge
@@ -204,7 +204,7 @@ export function predictNextRound({ root, config, state, head }) {
         ? `${revert}; a free base-only recording may then follow (the default branch merges cleanly; run round-request again after the revert to confirm; if that still predicts a counted round, the revert did not make it free: do not revert again)${unlessCounted}`
         : `${revert}; that does not make the next round free here: a merge since the last reviewed head is not a clean, unedited merge of the default branch, so a counted round would still follow`;
   }
-  const nothingNew = contentRestored && !owed; // contentRestored alone still hides the alternative (a revert was made); the owed whole-PR round keeps the counted prediction
+  const nothingNew = contentRestored && !owed && baseMergeOwed.length === 0; // contentRestored alone still hides the alternative (a revert was made); an owed whole-PR round or base-merge confirmation keeps the counted prediction
   if (nothingNew) nextRound.contentRestored = true;
   // The catch-up wording also names the third reason the ask stays (triage.mjs round-request: review-round.mjs#catchUpIsCertain is false).
   const catchUpUnless = `${unlessCounted.slice(0, -1)}; the ask also stays when this copy's decisions are not the published ones or GitHub or git could not be read)`;

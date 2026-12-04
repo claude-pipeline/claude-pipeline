@@ -1319,3 +1319,18 @@ test('codex-review --plan after a non-free merge of main: plan.base is the base 
   assert.notEqual(refused.code, 0, 'the reviewed range\'s start is not a base --base admits');
   assert.equal(refused.json.ok, false);
 });
+
+// Catches (#1155 R2-B3): a later conflicting merge whose resolution qualified for the free resolution-only review made the round uncounted while it also recorded the pending base-merge confirmation: a confirm round that cost nothing.
+test('codex-review: a pending base-merge confirmation makes a would-be resolution-only round a counted round', (t) => {
+  const w = acceptedWorld(t);
+  const m1 = mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  assert.equal(w.codex(2, findingsOf(), { from: w.head, to: m1 }).json.baseOnly, true);
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
+  const m2 = conflictKeepingOurs(w);
+  const r = w.codex(3, findingsOf(), { from: m1, to: m2 });
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.resolutionOnly, undefined);
+  assert.equal(w.state().rounds[2].resolutionOnly, undefined);
+  assert.equal(w.state().rounds[2].confirmFixed.length, 1);
+  assert.equal(w.cli(['state', 'outcome']).json.reviewedRounds, 2, 'the confirm round counts');
+});

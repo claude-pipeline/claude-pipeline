@@ -6,7 +6,7 @@ import { mkdirSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { GitError, effectiveReviewBase, git, headSha, isAncestor, mergeBase, revParse } from '../lib/git.mjs';
+import { GitError, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, mergeTree, revParse } from '../lib/git.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
 import { fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantedRounds, ownerPastRoundHistory, ownerPastRoundRecords, verifyOwnerGrant } from '../hooks/lib/owner-go.mjs';
@@ -60,12 +60,16 @@ export const meta = {
     '     when GitHub answers). It does a best-effort fetch of origin/<default branch> and one `gh pr view` read, so "read-only" means it writes no review state. flagged = more non-test added lines than the smaller review.fix_round_max_lines of the working-tree and fork-point configs, or a new non-test SOURCE file (not a document / review.docs_exempt_paths file);',
     '     a file counts as a test only when the working-tree, fork-point and trusted configs ALL classify it so (a renamed file is new unless both paths are tests). New exports are advisory text only.',
     '     The review skill runs it before the push and asks the owner (own PR / plan first / push as is) when flagged; it is a prompt, never a gate. Exit 2 {error: no-round | not-descendant | bad-head}',
-    'pipeline state mark-implemented --ids a,b [--pr N] [--repo DIR]',
+    'pipeline state mark-implemented --ids a,b [--fixed-by-base-merge] [--pr N] [--repo DIR]',
     '  --pr N (here and on fix-scope, as on discard-round): when given it must be the PR the review state belongs to, else exit 2 {error:state-pr-mismatch} before anything is changed; absent it is ignored',
     '  -> exit 2 {error:no-code-change} unless the branch content differs from what the accepting round reviewed',
     '     and a non-test file changed since (a test file counts for a testing finding or the finding\'s own file)',
     '  -> a forced or Claude-ruled ACCEPT whose named file is empty or was not changed is still marked, with implementedVia \'other-files\': the next codex-review',
     '     round asks Codex to confirm it (round.confirmFixed) and review-complete waits for that round. Ordinary ACCEPTs get no such field',
+    '  --fixed-by-base-merge (#1155): the fix is a clean merge of the default branch into the PR (the hash leaves such a merge out, so no-code-change would refuse it). Instead of the content checks it',
+    '     requires a merge commit on HEAD\'s first-parent chain after the accepting round\'s head (which must itself be on that chain): exactly two parents, the second on the refreshed default branch and new since that head, and its committed tree equal to the clean merge of its parents:',
+    '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} when the only candidates conflicted or were edited. The mark gets implementedVia \'base-merge\' and pins that merge as baseMergeSha (state version 15): the next codex-review round is then a confirm round',
+    '     (counted; never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD, even when it is already behind the head of the last round) over the classified range; the prompt names the merge by its sha as default-branch code to check at HEAD; review-complete waits for a confirmation made after the mark',
     '  -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)',
     '  -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub\'s default) cannot be fetched (offline, remote down) while the',
     '     hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch\'s commits as the fix',
@@ -601,8 +605,47 @@ function ownAuthored({ root, config, toHead, changes }) {
 const notWritten = (paths) => (paths.length === 0 ? ''
   : ` (their current content was not written by an ordinary commit of this PR — it came from a merge or from the default branch: ${paths.slice(0, 3).join(', ')}; commit any further change to those files after the merge, or fix another file)`);
 
+// --fixed-by-base-merge (#1155): the fix of an accepted item is a clean merge of the default branch into the PR. The default-branch merge is left out of
+// the content hash by design, so the hash / own-authored checks cannot see it; instead the merge commit itself must qualify: on the first-parent chain AFTER the reviewed head
+// (which must be on HEAD's first-parent history), exactly two parents, the second one on the refreshed default branch and not already part of the reviewed head, and its committed tree
+// equal to the clean trial merge of its parents (an edited or conflict-resolved merge makes the resolution the PR's own work, which only an ordinary fix commit proves).
+// -> { sha } (the newest qualifying merge: pinned on the item as baseMergeSha) or { fail } (the Fail to throw).
+function baseMergeRefusal(root, config, round, item) {
+  const o = { cwd: root };
+  const ref = reviewBaseRef(root, config);
+  const refuse = (error, message) => ({ fail: new Fail(EXIT.USAGE, { ok: false, error, message: `${item.id} cannot be marked fixed by a base merge: ${message}` }) });
+  try {
+    const anchor = revParse(round.toHead, o);
+    const chain = git(['rev-list', '--first-parent', '--parents', `${anchor}..HEAD`], o).split('\n').filter(Boolean);
+    // The reviewed head is on HEAD's first-parent history exactly when the oldest listed commit's first parent is it (a HEAD that reached it only through a second parent, or a rewritten one, is not).
+    if (!(chain.length > 0 && chain.at(-1).split(' ')[1] === anchor)) {
+      if (revParse('HEAD', o) !== anchor) return refuse('base-unresolved', `round ${round.n}'s reviewed head is not on HEAD's first-parent history, so a merge made after it cannot be told from an older one`);
+    }
+    let conflicted = false;
+    for (const line of chain) {
+      const [sha, p1, p2, ...more] = line.split(' ');
+      if (p2 === undefined || more.length > 0 || !isAncestor(p2, ref, o) || isAncestor(p2, anchor, o)) continue;
+      const trial = mergeTree(p1, p2, o);
+      if (trial.clean && trial.tree === revParse(`${sha}^{tree}`, o)) return { sha };
+      conflicted = true;
+    }
+    return conflicted
+      ? refuse('base-merge-conflicted', `the default branch was merged into the PR since round ${round.n} with a conflict or an edit, and that resolution is the PR's own work: commit the fix itself and mark without --fixed-by-base-merge`)
+      : refuse('no-base-merge', `no merge of ${displayRef(ref)} was committed after round ${round.n} (merge the default branch into the PR first, or commit the fix and mark without --fixed-by-base-merge)`);
+  } catch (err) {
+    return refuse('base-unresolved', `could not tell whether the default branch was merged in since round ${round.n} (${err.message})`);
+  }
+}
+
+// The round number a mark records as implementedAfterRound: the newest round now, except for a re-mark that changes nothing (same way, same pinned merge, the content the last round reviewed): that keeps its earlier number,
+// so a confirmation already recorded for it still counts (a moved number would leave the item unconfirmed while the next round is refused as empty-range).
+function markRound(state, item, via, mergeSha, hash) {
+  const unchanged = item.implemented === true && Number.isInteger(item.implementedAfterRound) && item.implementedVia === via && item.baseMergeSha === mergeSha && hash === state.rounds.at(-1)?.contentHashAtToHead;
+  return unchanged ? item.implementedAfterRound : Math.max(...state.rounds.map((r) => r.n));
+}
+
 async function markImplemented(rest, ctx) {
-  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' }, 'fixed-by-base-merge': { type: 'boolean' } }, { allowPositionals: false });
   const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
   if (ids.length === 0) throw new UsageError('--ids must list at least one item id');
   const root = resolveRepo(values, ctx);
@@ -632,6 +675,18 @@ async function markImplemented(rest, ctx) {
         message: `origin/${hashBranch(root, config)} could not be refreshed${refresh.reason ? ` (${refresh.reason})` : ''}, and a stale base would count the default branch's new commits as the fix: nothing was marked; retry when the remote is reachable`,
       });
     }
+    if (values['fixed-by-base-merge'] === true) {
+      const merges = found.map(({ round, item }) => baseMergeRefusal(root, config, round, item));
+      for (const m of merges) if (m.fail !== undefined) throw m.fail;
+      const mergedHash = currentContentHash(root, config);
+      // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the pinned merge (review-round.mjs).
+      found.forEach(({ round, item }, k) => {
+        const { implementedVia: _earlier, ...rest } = item;
+        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, 'base-merge', merges[k].sha, mergedHash), implementedVia: 'base-merge', baseMergeSha: merges[k].sha }]);
+      });
+      saveState(root, state);
+      return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
+    }
     // An accepted item is only "implemented" by a change to the code: the branch content must differ from what the
     // round that accepted it reviewed. Otherwise an empty fix and an empty review round would clear a BLOCKING finding.
     const hash = currentContentHash(root, config);
@@ -640,7 +695,7 @@ async function markImplemented(rest, ctx) {
       if (hash === round.contentHashAtToHead) {
         throw new Fail(EXIT.USAGE, {
           ok: false, error: 'no-code-change',
-          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed)`,
+          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed; if the fix is a clean merge of the default branch into the PR, use --fixed-by-base-merge)`,
         });
       }
       // A settle-by-test commit changes the hash too, so also require a non-test file to have changed since then.
@@ -697,9 +752,9 @@ async function markImplemented(rest, ctx) {
       if (claudeOrForced && (itemFile === '' || !own.includes(itemFile))) otherFiles.add(item.id);
     }
     for (const { round, item } of found) {
-      const { implementedVia: _earlier, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since
+      const { implementedVia: _earlier, baseMergeSha: _pin, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since, and a merge pinned by an earlier base-merge mark is not this mark's
       // implementedAfterRound: the newest round number at the time of the mark, so a later deferral can tell a fix made before the last reviewed round from one made after it (triage.mjs deferEligibility).
-      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
+      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, otherFiles.has(item.id) ? 'other-files' : undefined, undefined, hash), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
     }
     saveState(root, state);
     return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };

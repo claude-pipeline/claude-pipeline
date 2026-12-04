@@ -1421,12 +1421,23 @@ export function rulingsBlock(state) {
   return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
 }
 
+// Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation
+// (implementedAfterRound moved up) needs a new one: the old entry confirmed the old fix. `since`: the round that holds the item, which a confirmation must also follow.
+// A base-merge mark is confirmed only by an entry that names its pinned merge ("<id>@<sha>", review-round.mjs#confirmedEntry): a mark replaced while a round ran is not the one that round's prompt named.
+export const confirmedAfterMark = (rounds, item, since = 0) => {
+  const floor = Math.max(since, Number.isInteger(item?.implementedAfterRound) ? item.implementedAfterRound : 0);
+  const entry = item?.implementedVia === 'base-merge' && typeof item?.baseMergeSha === 'string' ? `${item.id}@${item.baseMergeSha}` : item?.id;
+  return rounds.some((later) => later.n > floor && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(entry));
+};
+
 // What keeps a review from completing even though its items read as resolved (local, no marker, no GitHub). One line per problem, naming the ids:
 // - a FOLLOW-UP that Claude ruled (or a cached copy of one) with no follow-up issue filed yet (E9: the issue is what makes the dismissal real);
-// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7) that no LATER round's prompt
+// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7), or by merging the default branch in ('base-merge', #1155), that no LATER round's prompt
 //   asked Codex to confirm (round.confirmFixed);
 // - a Fable-lane review that does not stand as to who reviewed it (reviewerProofProblems: one model family per proof, an Opus round needs its anchor).
-export function reviewEligibilityProblems(state, gate = DEFAULT_GATE) {
+// `holdsMerge` (optional): (sha) => whether the head being completed contains that commit; a base-merge fix counts only while it does (the content hash ignores default-branch merges, so
+// taking the merge back out leaves an old confirmation looking valid).
+export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMerge } = {}) {
   const problems = [];
   const rounds = state?.rounds ?? [];
   const noIssue = allItems(state).filter((i) => isClaudeRuled(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
@@ -1443,10 +1454,13 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE) {
   // An ACCEPT the owner deferred (final.ownerDeferral, also on a cached copy) leaves the merge only through its issue.
   const noDeferralIssue = allItems(state).filter((i) => isOwnerDeferral(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noDeferralIssue.length > 0) problems.push(`owner-deferred follow-up(s) without a filed issue: ${noDeferralIssue.join(', ')} (run followups create)`);
+  const merged = (i) => i.implementedVia !== 'base-merge' || typeof holdsMerge !== 'function' || holdsMerge(i.baseMergeSha) === true;
+  const lost = rounds.flatMap((r) => (r.items ?? []).filter((i) => i.implementedVia === 'base-merge' && !merged(i)).map((i) => i.id));
+  if (lost.length > 0) problems.push(`fix(es) marked as made by merging the default branch in, but this head does not contain that merge any more: ${lost.join(', ')} (merge the default branch in again and re-mark with --fixed-by-base-merge, then run a codex-review round)`);
   const unconfirmed = rounds.flatMap((r) => (r.items ?? [])
-    .filter((i) => i.implementedVia === 'other-files' && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
+    .filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && merged(i) && !confirmedAfterMark(rounds, i, r.n))
     .map((i) => i.id));
-  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
+  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names or by merging the default branch in, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
   problems.push(...reviewerProofProblems(state, gate));
   return problems;
 }
@@ -1484,6 +1498,7 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
   if (item.bucket === 'BLOCKING') return high('it is a BLOCKING finding');
   if (!LOW_SEVERITY_CATEGORIES.includes(item.category)) return high(`category ${asciiLine(item.category, 30) || 'unknown'} is not a low-severity kind`);
   if (item.implementedVia === 'other-files') return high('its fix was made in other files than the one it names');
+  if (item.implementedVia === 'base-merge') return high('its fix was a merge of the default branch');
   const bad = locationProblem(item.file);
   if (bad) return high(bad);
   if (!Array.isArray(files)) return high('the reviewed diff is not known');
