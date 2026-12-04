@@ -379,9 +379,16 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // A PR the judge has been reviewing that now needs Fable (it gained a hit or a sensitive path, or grew past risk.high_lines): this round reviews the
   // WHOLE PR, so the Fable pass sees everything the judge-only rounds covered (never a resolution-only round: that is a slice by definition).
   const escalated = state?.rounds.length > 0 && state.reviewer === 'judge' && lane.reviewer === 'fable';
-  const { review, resolution, conflict, resolutionIneligible } = classifyReview({
+  const classified = classifyReview({
     state, wholePr, base, forkPoint, trusted: prBase === rated.defaultBranch && rated.untrusted === null, escalated, tryResolution: c.tryResolution, tryConflict: c.tryConflict,
   }, o);
+  const { resolution, conflict, resolutionIneligible } = classified;
+  // An item marked fixed by merging the default branch in (state mark-implemented --fixed-by-base-merge, implementedVia 'base-merge') that no earlier round asked about: the merge IS
+  // the fix under review, so this round is a confirm round. Its range is the previous round's head..HEAD as a plain diff (what the merge brought in included): left as the
+  // synthetic range it would be base-only (nothing asked, not counted) or, with the content hash unmoved, refused as empty-range, and the item could never be confirmed (#1155).
+  const confirmed = new Set((state?.rounds ?? []).flatMap((r) => (Array.isArray(r.confirmFixed) ? r.confirmFixed : [])));
+  const baseMergeOwed = allItems(state ?? { rounds: [] }).some((i) => i.implementedVia === 'base-merge' && !confirmed.has(i.id));
+  const review = baseMergeOwed && classified.review.kind === 'synthetic' ? { base, kind: 'previous' } : classified.review;
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
   // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
@@ -398,7 +405,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // An escalated round (judge to Fable) reviews the whole PR whatever changed since the last round, so with no accepted item waiting for its fix it is
   // never empty: review-complete needs that Fable round and nothing else can produce it (a config change merged in from main moves no content).
   const waiting = state ? roundOutcome(state).newAccepted : [];
-  if (state && hasAccepted && !baseOnly && !wholePr && !(escalated && waiting.length === 0) && (base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead)) {
+  if (state && hasAccepted && !baseOnly && !wholePr && !(escalated && waiting.length === 0) && !(baseMergeOwed && base !== head) && (base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead)) {
     const last = state.rounds.at(-1).n;
     throw new Fail(EXIT.USAGE, {
       ok: false, error: 'empty-range',
@@ -423,10 +430,9 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     id: item.id, title: item.title, ruling: `${cache[fp].decision ?? 'unknown'}: ${cache[fp].reason ?? ''}`,
   }));
   // Accepted items a forced or Claude ruling marked fixed through OTHER files than the one they name (state mark-implemented, implementedVia
-  // 'other-files'), not yet asked about in an earlier round: this round's prompt asks whether they are really fixed, and the round records the ids
+  // 'other-files'; or by a merge of the default branch, 'base-merge'), not yet asked about in an earlier round: this round's prompt asks whether they are really fixed, and the round records the ids
   // (round.confirmFixed) so review-complete can see they were asked. A base-only round asks nothing, so it consumes none.
-  const confirmed = new Set((state?.rounds ?? []).flatMap((r) => (Array.isArray(r.confirmFixed) ? r.confirmFixed : [])));
-  const confirmItems = baseOnly ? [] : priorItems.filter((i) => i.implementedVia === 'other-files' && !confirmed.has(i.id));
+  const confirmItems = baseOnly ? [] : priorItems.filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && !confirmed.has(i.id));
   // The trusted default-branch config this round is rated under (F7): pinned on the round (trustedConfigSha; null = unavailable) and the source of the threat models in the prompt.
   const trustedConfigSha = rated.baseConfig?.ok === true && typeof rated.trustedFork === 'string' ? rated.trustedFork : null;
   // Shown to Codex (and the substitute) only on a Fable round: a threat-model finding they downgrade to a SUGGESTION is routed to a filed issue or a human only by
@@ -460,7 +466,7 @@ export const roundPrompt = (adm) => buildReviewPrompt({
   lightLane: adm.lightLane, priorRulings: adm.priorRulings, rulesRef: adm.forkPoint, largeBinaries: adm.largeBinaries, baseKind: adm.review.kind,
   sensitivePaths: adm.lane.sensitivePaths, threatModels: adm.threatModels,
   ...(adm.regressionOnly ? { regressionOnly: adm.regressionOnly } : {}),
-  ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail })) } : {}),
+  ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail, via: i.implementedVia })) } : {}),
   ...(adm.resolutionOnly ? { resolution: { from: adm.base, forkPoint: adm.forkPoint, ...adm.resolutionView } } : {}),
   ...(adm.conflict ? { conflict: { from: adm.base, forkPoint: adm.forkPoint, ...adm.conflict } } : {}),
 });

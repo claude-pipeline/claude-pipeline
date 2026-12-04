@@ -1423,7 +1423,7 @@ export function rulingsBlock(state) {
 
 // What keeps a review from completing even though its items read as resolved (local, no marker, no GitHub). One line per problem, naming the ids:
 // - a FOLLOW-UP that Claude ruled (or a cached copy of one) with no follow-up issue filed yet (E9: the issue is what makes the dismissal real);
-// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7) that no LATER round's prompt
+// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7), or by merging the default branch in ('base-merge', #1155), that no LATER round's prompt
 //   asked Codex to confirm (round.confirmFixed);
 // - a Fable-lane review that does not stand as to who reviewed it (reviewerProofProblems: one model family per proof, an Opus round needs its anchor).
 export function reviewEligibilityProblems(state, gate = DEFAULT_GATE) {
@@ -1444,9 +1444,9 @@ export function reviewEligibilityProblems(state, gate = DEFAULT_GATE) {
   const noDeferralIssue = allItems(state).filter((i) => isOwnerDeferral(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noDeferralIssue.length > 0) problems.push(`owner-deferred follow-up(s) without a filed issue: ${noDeferralIssue.join(', ')} (run followups create)`);
   const unconfirmed = rounds.flatMap((r) => (r.items ?? [])
-    .filter((i) => i.implementedVia === 'other-files' && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
+    .filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
     .map((i) => i.id));
-  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
+  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names or by merging the default branch in, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
   problems.push(...reviewerProofProblems(state, gate));
   return problems;
 }
@@ -1484,6 +1484,7 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
   if (item.bucket === 'BLOCKING') return high('it is a BLOCKING finding');
   if (!LOW_SEVERITY_CATEGORIES.includes(item.category)) return high(`category ${asciiLine(item.category, 30) || 'unknown'} is not a low-severity kind`);
   if (item.implementedVia === 'other-files') return high('its fix was made in other files than the one it names');
+  if (item.implementedVia === 'base-merge') return high('its fix was a merge of the default branch');
   const bad = locationProblem(item.file);
   if (bad) return high(bad);
   if (!Array.isArray(files)) return high('the reviewed diff is not known');
