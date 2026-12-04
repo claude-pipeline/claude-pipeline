@@ -6,7 +6,7 @@ import { mkdirSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { GitError, effectiveReviewBase, git, headSha, isAncestor, mergeBase, revParse } from '../lib/git.mjs';
+import { GitError, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, revParse } from '../lib/git.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
 import { fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantedRounds, ownerPastRoundHistory, ownerPastRoundRecords, verifyOwnerGrant } from '../hooks/lib/owner-go.mjs';
@@ -60,12 +60,16 @@ export const meta = {
     '     when GitHub answers). It does a best-effort fetch of origin/<default branch> and one `gh pr view` read, so "read-only" means it writes no review state. flagged = more non-test added lines than the smaller review.fix_round_max_lines of the working-tree and fork-point configs, or a new non-test SOURCE file (not a document / review.docs_exempt_paths file);',
     '     a file counts as a test only when the working-tree, fork-point and trusted configs ALL classify it so (a renamed file is new unless both paths are tests). New exports are advisory text only.',
     '     The review skill runs it before the push and asks the owner (own PR / plan first / push as is) when flagged; it is a prompt, never a gate. Exit 2 {error: no-round | not-descendant | bad-head}',
-    'pipeline state mark-implemented --ids a,b [--pr N] [--repo DIR]',
+    'pipeline state mark-implemented --ids a,b [--fixed-by-base-merge] [--pr N] [--repo DIR]',
     '  --pr N (here and on fix-scope, as on discard-round): when given it must be the PR the review state belongs to, else exit 2 {error:state-pr-mismatch} before anything is changed; absent it is ignored',
     '  -> exit 2 {error:no-code-change} unless the branch content differs from what the accepting round reviewed',
     '     and a non-test file changed since (a test file counts for a testing finding or the finding\'s own file)',
     '  -> a forced or Claude-ruled ACCEPT whose named file is empty or was not changed is still marked, with implementedVia \'other-files\': the next codex-review',
     '     round asks Codex to confirm it (round.confirmFixed) and review-complete waits for that round. Ordinary ACCEPTs get no such field',
+    '  --fixed-by-base-merge (#1155): the fix is a clean merge of the default branch into the PR (the hash leaves such a merge out, so no-code-change would refuse it). Instead of the content checks it',
+    '     requires a merge commit after the accepting round (first-parent chain of that round\'s head..HEAD) whose non-first parent is on the refreshed default branch, and that the merge was clean:',
+    '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} after a conflicting one. The mark gets implementedVia \'base-merge\': the next codex-review round is then a confirm round',
+    '     (not base-only, never empty-range) whose range is the previous head..HEAD as a plain diff, so it includes what the merge brought in; Codex confirms it and review-complete waits for that round',
     '  -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)',
     '  -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub\'s default) cannot be fetched (offline, remote down) while the',
     '     hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch\'s commits as the fix',
@@ -601,8 +605,41 @@ function ownAuthored({ root, config, toHead, changes }) {
 const notWritten = (paths) => (paths.length === 0 ? ''
   : ` (their current content was not written by an ordinary commit of this PR — it came from a merge or from the default branch: ${paths.slice(0, 3).join(', ')}; commit any further change to those files after the merge, or fix another file)`);
 
+// --fixed-by-base-merge (#1155): the fix of an accepted item is a clean merge of the default branch into the PR. The default-branch merge is left out of
+// the content hash by design, so the hash / own-authored checks cannot see it; instead it must exist: a merge commit on the first-parent chain of
+// round.toHead..HEAD whose non-first parent is on the refreshed default branch and was not already part of the reviewed head, and the merge must have been clean
+// (a conflicting one makes the resolution the PR's own work, which only an ordinary fix commit proves). -> null, or the Fail to throw.
+function baseMergeRefusal(root, config, round, item) {
+  const o = { cwd: root };
+  const ref = reviewBaseRef(root, config);
+  try {
+    if (!isAncestor(round.toHead, 'HEAD', o)) throw new Error(`round ${round.n}'s reviewed head is not an ancestor of HEAD`);
+    const lines = git(['rev-list', '--first-parent', '--merges', '--parents', `${round.toHead}..HEAD`], o).split('\n').filter(Boolean);
+    const found = lines.some((line) => line.split(' ').slice(2).some((p) => isAncestor(p, ref, o) && !isAncestor(p, round.toHead, o)));
+    if (!found) {
+      return new Fail(EXIT.USAGE, {
+        ok: false, error: 'no-base-merge',
+        message: `${item.id} cannot be marked fixed by a base merge: no merge of ${displayRef(ref)} was committed after round ${round.n} (merge the default branch into the PR first, or commit the fix and mark without --fixed-by-base-merge)`,
+      });
+    }
+    const forkPoint = mergeBase(ref, 'HEAD', o);
+    if (effectiveReviewBase({ from: round.toHead, forkPoint }, o).kind === 'whole-pr') {
+      return new Fail(EXIT.USAGE, {
+        ok: false, error: 'base-merge-conflicted',
+        message: `${item.id} cannot be marked fixed by a base merge: the default branch was merged into the PR since round ${round.n} with a conflict, and a conflict resolution is the PR's own work: commit the fix itself and mark without --fixed-by-base-merge`,
+      });
+    }
+  } catch (err) {
+    return new Fail(EXIT.USAGE, {
+      ok: false, error: 'base-unresolved',
+      message: `${item.id} cannot be marked fixed by a base merge: could not tell whether the default branch was merged in since round ${round.n} (${err.message})`,
+    });
+  }
+  return null;
+}
+
 async function markImplemented(rest, ctx) {
-  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' }, 'fixed-by-base-merge': { type: 'boolean' } }, { allowPositionals: false });
   const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
   if (ids.length === 0) throw new UsageError('--ids must list at least one item id');
   const root = resolveRepo(values, ctx);
@@ -632,6 +669,19 @@ async function markImplemented(rest, ctx) {
         message: `origin/${hashBranch(root, config)} could not be refreshed${refresh.reason ? ` (${refresh.reason})` : ''}, and a stale base would count the default branch's new commits as the fix: nothing was marked; retry when the remote is reachable`,
       });
     }
+    if (values['fixed-by-base-merge'] === true) {
+      for (const { round, item } of found) {
+        const refusal = baseMergeRefusal(root, config, round, item);
+        if (refusal !== null) throw refusal;
+      }
+      // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the merge itself (review-round.mjs).
+      for (const { round, item } of found) {
+        const { implementedVia: _earlier, ...rest } = item;
+        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), implementedVia: 'base-merge' }]);
+      }
+      saveState(root, state);
+      return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
+    }
     // An accepted item is only "implemented" by a change to the code: the branch content must differ from what the
     // round that accepted it reviewed. Otherwise an empty fix and an empty review round would clear a BLOCKING finding.
     const hash = currentContentHash(root, config);
@@ -640,7 +690,7 @@ async function markImplemented(rest, ctx) {
       if (hash === round.contentHashAtToHead) {
         throw new Fail(EXIT.USAGE, {
           ok: false, error: 'no-code-change',
-          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed)`,
+          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed; if the fix is a clean merge of the default branch into the PR, use --fixed-by-base-merge)`,
         });
       }
       // A settle-by-test commit changes the hash too, so also require a non-test file to have changed since then.
