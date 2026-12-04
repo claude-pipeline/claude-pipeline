@@ -1174,14 +1174,14 @@ test('mark-implemented --fixed-by-base-merge: an identical retry of a confirmed 
 // Catches (#1155 R3-B2): re-marking a base-merge mark without the flag kept the old baseMergeSha on the new other-files mark, so once a round confirmed it the identical retry compared that stale sha with undefined, advanced implementedAfterRound past the confirm round and the next round was refused as empty-range.
 test('mark-implemented: a plain re-mark of a base-merge mark drops the pinned merge, so an identical retry after its confirmation keeps it', (t) => {
   const w = world(t);
-  const merged = acceptedAndMerged(w);
+  acceptedAndMerged(w);
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']), 0);
   w.repo.write('src/b.js', `${bFile}export const fixedElsewhere = true;\n`);
   const fix = w.repo.commit('fix elsewhere');
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
   assert.equal(w.item('R1-B1').implementedVia, 'other-files');
   assert.equal('baseMergeSha' in w.item('R1-B1'), false, 'the earlier merge pin is gone');
-  assertExit(w.codex(2, findingsOf(), { from: merged, to: fix }), 0);
+  assertExit(w.codex(2, findingsOf(), { from: w.head, to: fix }), 0);
   assert.deepEqual(reviewEligibilityProblems(w.state()), []);
   const after = w.item('R1-B1').implementedAfterRound;
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
