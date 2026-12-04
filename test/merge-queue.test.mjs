@@ -2,7 +2,7 @@
 // The gh calls run against the scripted fake gh (the queue is only read live, never from config).
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -394,6 +394,21 @@ test('#1148 R1-B1: a removal the new record notes again (GitHub still shows it) 
   assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit');
   noteRemoval(root, 7, rem('MQE_4', '2026-11-09T11:30:00Z', null));
   assert.equal(readQueueRecord(root, 7).removals.length, 3);
+});
+
+// R2-B2: revision 50c32570 wrote `failures` as bare signature strings; such a record must still count them (and keep them when the head's record is reopened).
+test('#1148 R2-B2: a record whose `failures` holds a bare signature string counts it: a matching new removal is a repeated failure, and the string survives a reopen', () => {
+  const root = repoDir();
+  openRecord(root, 7, HEAD, APPROVAL, IDENT);
+  const file = queueRecordPath(root, 7);
+  const rec = { ...readQueueRecord(root, 7), failures: ['ci :: unit'] };
+  writeFileSync(file, JSON.stringify(rec));
+  noteRemoval(root, 7, { entryId: 'MQE_1', reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at: '2026-11-09T08:30:00Z', signature: 'ci :: unit' });
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit');
+  assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), false);
+  endRecord(root, 7, 'removed');
+  openRecord(root, 7, HEAD, APPROVAL, IDENT);
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit', 'the history is carried into the reopened record');
 });
 
 // R1-B2: an ended record of another head keeps its own history: a watch of a head queued elsewhere does not write that head's removal onto it.

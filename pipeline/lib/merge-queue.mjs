@@ -413,11 +413,13 @@ const removalKey = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r
 
 // Every group-check removal of this record's head: the ones carried from the earlier records of the head, then its own, each counted once by its key (a
 // removal a new record notes again because GitHub still shows it as the last one is the SAME removal).
+// A bare string in `failures` (the first form of the field: signatures only) is a carried failure with that signature and no removal key (`legacy`): it is never
+// deduped against a removal, and it is kept as an item when the head's record is reopened.
 function failureItems(rec) {
   const seen = new Set();
-  return [...(Array.isArray(rec?.failures) ? rec.failures : []), ...(rec?.removals ?? [])]
+  return [...(Array.isArray(rec?.failures) ? rec.failures : []).map((f) => (typeof f === 'string' ? { reason: REASON_GROUP_CHECKS, signature: f, legacy: true } : f)), ...(rec?.removals ?? [])]
     .filter((r) => r !== null && typeof r === 'object' && r.reason === REASON_GROUP_CHECKS)
-    .filter((r) => !seen.has(removalKey(r)) && seen.add(removalKey(r)));
+    .filter((r) => r.legacy === true || (!seen.has(removalKey(r)) && seen.add(removalKey(r))));
 }
 const failureHistory = (rec) => failureItems(rec).map((r) => r.signature ?? null);
 
