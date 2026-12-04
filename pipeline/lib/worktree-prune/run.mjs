@@ -173,7 +173,7 @@ function treeBytes(wtPath, walk) {
 // spec §4 rules 2–6 for one candidate. -> { ok: true, pr, bytes } | { reason }. The first failing rule is the reason.
 // `hiddenProcesses`: processes that could not be inspected (other users'); reported by the run, never a keep reason.
 // `justMerged` (--just-merged): the merged-long-enough wait and the idle wait (recently changed files) are waived, but ONLY when
-// the newest PR is MERGED and the worktree's HEAD is exactly its head; the calling session (`caller()`, its own transcript
+// the newest PR is MERGED and the worktree's HEAD is its head or one of its ancestors (checkAncestry, as the nightly run); the calling session (`caller()`, its own transcript
 // included) does not count as using the worktree, and a calling process whose cwd is inside it refuses. `cwds`: where this process is.
 function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInside, live, envDirs, readEnv, justMerged = false, caller = () => null, cwds = [] }) {
   if (justMerged && inTree(cwds, c.path)) return { reason: 'the calling process is inside this worktree: cd out of the worktree first' };
@@ -181,9 +181,9 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   if (!found.ok) return { reason: found.reason };
   const lifeAt = (minMergedHours) => selectLifecycle(found.prs, { nowMs, minMergedHours });
   const early = justMerged ? lifeAt(0) : null;
-  const waived = early?.ok === true && c.head === early.pr.headRefOid;
+  const waived = early?.ok === true && (c.head === early.pr.headRefOid || checkAncestry(root, { head: c.head, pr: early.pr }).ok);
   const life = waived ? early : lifeAt(w.min_merged_hours);
-  if (!life.ok) return { reason: early?.ok ? `${life.reason}; HEAD is not the merged head of PR #${early.pr.number}, so it is not removed early` : life.reason };
+  if (!life.ok) return { reason: early?.ok ? `${life.reason}; HEAD is not in the merged PR #${early.pr.number} (ahead of it, diverged or unverifiable), so it is not removed early` : life.reason };
   const pr = life.pr.number;
   const ancestry = checkAncestry(root, { head: c.head, pr: life.pr });
   if (!ancestry.ok) return { reason: ancestry.reason, pr };
