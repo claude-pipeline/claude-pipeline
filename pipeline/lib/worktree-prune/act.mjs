@@ -432,6 +432,12 @@ export function purgeHolding(holdingDir, { nowMs, days = 30 }) {
       kept.push({ batch, reason: 'manifest lists no items' });
       continue;
     }
+    // Manifests written by an older revision may carry `retain` (the last copy of a value the main checkout no longer has; #1157).
+    const retained = items.find((i) => i?.retain && isFile(i.stored)); // an entry whose file is gone holds nothing back
+    if (retained) {
+      kept.push({ batch, reason: `holds a retained copy (${path.basename(String(retained.stored))}) — restore or remove by hand` });
+      continue;
+    }
     let reason = null;
     for (const item of items) {
       const at = typeof item?.archivedAt === 'string' ? Date.parse(item.archivedAt) : NaN;

@@ -65,6 +65,18 @@ test('purge: only batches whose every item is > 30 days old; bad/future timestam
   assert.equal(existsSync(join(h, '2026-09-01')), false);
 });
 
+test('purge: an expired batch with a retain:true item (older revision manifest) whose file exists is not purged and the file survives', () => {
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const stored = join(h, 'old', 's', '.env.local');
+  mkdirSync(dirname(stored), { recursive: true }); writeFileSync(stored, 'SECRET=old\n');
+  const archivedAt = new Date(T - 40 * day).toISOString();
+  writeFileSync(join(h, 'old', 'MANIFEST.json'), JSON.stringify({ version: 1, items: [{ original: '/x/.env.local', stored, size: 11, sha256: '', archivedAt, retain: true }] }));
+  const r = purgeHolding(h, { nowMs: T });
+  assert.deepEqual(r.purged, []);
+  assert.match(r.kept.find((k) => k.batch === 'old').reason, /retained copy \(\.env\.local\)/);
+  assert.equal(readFileSync(stored, 'utf8'), 'SECRET=old\n');
+});
+
 test('archive: records size + sha256, handles nested rels, prunes emptied dirs but never the worktree root', () => {
   const wt = mkdtempSync(join(tmpdir(), 'wt-')); const h = mkdtempSync(join(tmpdir(), 'hold-'));
   mkdirSync(join(wt, 'a', 'b'), { recursive: true });
