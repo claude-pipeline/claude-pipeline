@@ -752,7 +752,7 @@ async function markImplemented(rest, ctx) {
       if (claudeOrForced && (itemFile === '' || !own.includes(itemFile))) otherFiles.add(item.id);
     }
     for (const { round, item } of found) {
-      const { implementedVia: _earlier, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since
+      const { implementedVia: _earlier, baseMergeSha: _pin, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since, and a merge pinned by an earlier base-merge mark is not this mark's
       // implementedAfterRound: the newest round number at the time of the mark, so a later deferral can tell a fix made before the last reviewed round from one made after it (triage.mjs deferEligibility).
       state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, otherFiles.has(item.id) ? 'other-files' : undefined, undefined, hash), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
     }
