@@ -16,7 +16,7 @@ import { parseRemote } from '../remote-url.mjs';
 import { isInside, samePath } from '../paths.mjs';
 import { QUARANTINE_DIR, holdingRoot, listHolding, purgeHoldingLocked, removeWorktree, restoreLeftovers } from './act.mjs';
 import {
-  checkAncestry, defaultTranscriptDirs, entriesFor, envCopyChecker, listCandidates, memoryMentions, pathSpellings, processesInside, recentFiles,
+  checkAncestry, defaultTranscriptDirs, entriesFor, listCandidates, memoryMentions, pathSpellings, processesInside, recentFiles,
   resolveCanonicalRoot, transcriptMentions, walkTree,
 } from './inspect.mjs';
 import { callerOf, isSessionTranscript, liveSessionsIn, psAncestors, scanLiveSessions, withoutCaller } from './live-sessions.mjs';
@@ -175,7 +175,7 @@ function treeBytes(wtPath, walk) {
 // `justMerged` (--just-merged): the merged-long-enough wait and the idle wait (recently changed files) are waived, but ONLY when
 // the newest PR is MERGED and the worktree's HEAD is its head or one of its ancestors (checkAncestry, as the nightly run); the calling session (`caller()`, its own transcript
 // included) does not count as using the worktree, and a calling process whose cwd is inside it refuses. `cwds`: where this process is.
-function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInside, live, envDirs, readEnv, justMerged = false, caller = () => null, cwds = [] }) {
+function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInside, live, justMerged = false, caller = () => null, cwds = [] }) {
   if (justMerged && inTree(cwds, c.path)) return { reason: 'the calling process is inside this worktree: cd out of the worktree first' };
   const found = fetchBranchPrs(gh, c.branch);
   if (!found.ok) return { reason: found.reason };
@@ -188,7 +188,7 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   const ancestry = checkAncestry(root, { head: c.head, pr: life.pr });
   if (!ancestry.ok) return { reason: ancestry.reason, pr };
   const walk = walkTree(c.path);
-  const { blockers } = classifyEntries(entriesFor(c.path), w, { isEnvCopy: envCopyChecker(c.path, envDirs, readEnv) });
+  const { blockers } = classifyEntries(entriesFor(c.path), w);
   if (blockers.length) return { reason: `files that exist only here (${blockers.slice(0, 3).join(', ')})`, pr };
   const sinceMs = nowMs - w.min_idle_hours * HOUR_MS;
   const processes = procs(c.path);
@@ -264,7 +264,7 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
   const caller = () => (callerMemo ??= { v: callerOf(liveScan ??= scanLive(), env, deps.ancestors ?? (() => psAncestors(process.ppid))) }).v;
   const facts = {
     root, gh, w, nowMs: runStartMs, transcriptDirs: defaultTranscriptDirs(os.homedir(), env), procs: deps.processesInside, live: () => (liveScan ??= scanLive()),
-    envDirs: [root, path.join(root, worktreeDir, 'foundation')], readEnv: deps.readEnv, justMerged, caller, cwds: [cwd, process.cwd()],
+    justMerged, caller, cwds: [cwd, process.cwd()],
   };
   const holdingDir = holdingRoot(repo.slug, env);
   for (const c of candidates) {
@@ -298,13 +298,13 @@ async function evaluateCandidates(repo, { gh, mode, dryRun, env, runId, runStart
     try {
       res = await removeWorktree({
         root, wt: c, cfg: w, pr: v.pr, holdingDir, runId, runStartMs, settleMs: settleMs(env), lockDir: env.PIPELINE_LOCK_DIR || undefined, liveScan: scanLive,
-        envDirs: facts.envDirs, readEnv: deps.readEnv, caller: justMerged ? caller() : null,
+        caller: justMerged ? caller() : null,
       });
     } catch (err) {
       res = { removed: false, reason: `removal failed: ${oneLine(err)}` };
     }
     const archived = (res.archived ?? []).map((a) => a.stored);
-    if (res.removed) removed.push({ ...item, archived, deleted: res.deleted, ...(res.keptEnv ? { keptEnv: res.keptEnv } : {}) });
+    if (res.removed) removed.push({ ...item, archived, deleted: res.deleted });
     else kept.push({ slug: c.slug, reason: res.reason, pr: v.pr, ...(archived.length ? { archived } : {}) });
   }
   return { removed, wouldRemove, kept, hiddenProcesses, liveSessions: liveReport(liveScan) };

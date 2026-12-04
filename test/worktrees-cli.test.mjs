@@ -601,40 +601,6 @@ test('a quarantine left by a killed run is moved back, even in off mode', () => 
   assert.equal(existsSync(join(qDir, 'open.deadrun')), false);
 });
 
-// ---- env copies: a root .env* identical to the main checkout's file does not pin a finished worktree ------------------------
-const putEnv = (w, name, inWorktree, inMain) => {
-  const file = join(w.wtPath('done'), name);
-  writeFileSync(file, inWorktree);
-  utimesSync(file, OLD, OLD);
-  if (inMain !== null) writeFileSync(join(w.repo.dir, name), inMain);
-};
-
-test('env copies: identical root file => removable; differing, nested or no counterpart => kept as "exist only here"', () => {
-  const w = world();
-  putEnv(w, '.env.local', 'SECRET=1\n', 'SECRET=1\n');
-  assertDoneEvaluated(w, w.cli(['prune']).json, 'wouldRemove');
-  putEnv(w, '.env.local', 'SECRET=2\n', 'SECRET=1\n');
-  assert.match(w.keptReason(w.cli(['prune']).json, 'done'), /files that exist only here \(.*\.env\.local/, 'differing');
-  putEnv(w, '.env.local', 'SECRET=1\n', 'SECRET=1\n');
-  putEnv(w, '.env.other', 'X=1\n', null);
-  assert.match(w.keptReason(w.cli(['prune']).json, 'done'), /\.env\.other/, 'no counterpart');
-  rmSync(join(w.wtPath('done'), '.env.other'));
-  mkdirSync(join(w.wtPath('done'), '.review'), { recursive: true });
-  writeFileSync(join(w.wtPath('done'), '.review', '.env'), 'SECRET=1\n');
-  utimesSync(join(w.wtPath('done'), '.review', '.env'), OLD, OLD);
-  assert.match(w.keptReason(w.cli(['prune']).json, 'done'), /\.review\/\.env/, 'nested');
-});
-
-test('env copies: mode on removes the worktree with an identical env copy and archives no secret', { skip: !LINUX && 'process inspection needs /proc' }, () => {
-  const w = world();
-  w.setMode('on');
-  putEnv(w, '.env.local', 'SECRET=1\n', 'SECRET=1\n');
-  const r = w.cli(['prune']);
-  assert.deepEqual(slugs(r.json.removed), ['done'], JSON.stringify(r.json.kept));
-  assert.equal(existsSync(w.wtPath('done')), false);
-  assert.equal(existsSync(join(w.holdingRepo, new Date().toISOString().slice(0, 10), 'done', '.env.local')), false);
-});
-
 // ---- --only NAME --just-merged: the post-merge removal of ONE worktree ---------------------------------------------------------
 const merged = (w, { minutes = 5, patch = {} } = {}) => {
   Object.assign(w.prs[0], { mergedAt: iso(Date.now() - minutes * 60e3) }, patch);
