@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -518,4 +518,21 @@ test('removeWorktree: an env file changed after the copy check (same mtime windo
   assert.deepEqual([r.removed, r.restored], [false, true]);
   assert.match(r.reason, /write detected during removal \(\.env\.local\)/);
   assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=2 (new)\n');
+});
+
+// The env copy is the only copy of nothing while it is identical, but it must not be unlinked before the last point the tree can
+// still be moved back (a worktree reported as kept must keep it), and it is compared again there (the main one may have rotated).
+test('removeWorktree: a worktree moved back at the last check keeps its identical env copy; a main-checkout env that changed by then keeps the tree too', async () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'SECRET=1\n'); writeFileSync(join(repo.dir, '.env.local'), 'SECRET=1\n');
+  const args = (runId, hooks) => ({ root: repo.dir, wt: { slug: 'agent-x', path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: mkdtempSync(join(tmpdir(), 'h-')), runId, runStartMs: Date.now() + 5000, settleMs: 0, procOpts: noProcs(), envDirs: [repo.dir], hooks });
+  const late = await removeWorktree(args('e3', { beforeRemove: (q) => writeFileSync(join(q, 'new.txt'), 'x') })); // a new untracked file after the cache cleanup
+  assert.deepEqual([late.removed, late.restored], [false, true]);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n', 'the kept worktree still has its env file');
+  rmSync(join(wt, 'new.txt'));
+  const rotated = await removeWorktree(args('e4', { beforeRemove: () => writeFileSync(join(repo.dir, '.env.local'), 'SECRET=2\n') })); // the main copy rotates while cleanup waits
+  assert.deepEqual([rotated.removed, rotated.restored], [false, true]);
+  assert.match(rotated.reason, /write detected during removal \(\.env\.local\)/);
+  assert.equal(readFileSync(join(wt, '.env.local'), 'utf8'), 'SECRET=1\n', 'the old settings are still in the kept worktree');
 });

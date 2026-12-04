@@ -115,7 +115,7 @@ test('inUseReasons', () => {
 });
 
 // An env copy (identical to the main checkout's file) must not pin a finished worktree for ever; anything else env keeps blocking.
-test('classifyEntries: only an ignored, non-symlink root .env* that isEnvCopy confirms is no blocker (it is deleted with the worktree, never archived)', () => {
+test('classifyEntries: only an ignored, non-symlink root .env* that isEnvCopy confirms is no blocker (it is listed as `env`: never deleted early, never archived)', () => {
   const cfg = { delete: ['node_modules/'], archive: ['.review/'] };
   const asked = [];
   const isEnvCopy = (rel) => { asked.push(rel); return true; };
@@ -128,10 +128,10 @@ test('classifyEntries: only an ignored, non-symlink root .env* that isEnvCopy co
     { path: '.review/.env', kind: 'ignored' },
     { path: 'node_modules/.env.x', kind: 'ignored' },
   ], cfg, { isEnvCopy });
-  assert.deepEqual(r.del, ['.env.local']);
-  assert.deepEqual(r.arch, []);
+  assert.deepEqual(r.env, ['.env.local']);
+  assert.deepEqual([r.del, r.arch], [[], []]);
   assert.deepEqual(r.blockers.sort(), ['.env', '.env.patch', '.env.untracked', '.review/.env', 'apps/web/.env.local', 'node_modules/.env.x']);
   assert.deepEqual(asked, ['.env.local'], 'the copy check is only asked about the one eligible file');
   const no = classifyEntries([{ path: '.env.local', kind: 'ignored' }], cfg, { isEnvCopy: () => false });
-  assert.deepEqual([no.del, no.blockers], [[], ['.env.local']]);
+  assert.deepEqual([no.env, no.del, no.blockers], [[], [], ['.env.local']]);
 });

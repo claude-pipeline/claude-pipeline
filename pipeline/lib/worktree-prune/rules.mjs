@@ -38,17 +38,18 @@ export const ALWAYS_BLOCK = Object.freeze([/(^|\/)\.env/, /(^|\/)HANDOFF[^/]*\.m
 // anything under a real `.superpowers/` directory blocks. An archive pattern wins over a delete pattern: evidence is
 // never deleted, so `.verify/logs/tests.log` is archived even though the default `*.log` would delete it.
 // `isEnvCopy(rel)` (inspect.mjs envCopyChecker) says an env file is a byte-identical copy of one in the main checkout or
-// foundation: only an ignored, non-symlink `.env*` file at the worktree ROOT that passes it is no blocker. It is deleted with
-// the worktree, never archived (a secret, and a copy). Any other env file blocks as always.
+// foundation: only an ignored, non-symlink `.env*` file at the worktree ROOT that passes it is no blocker. It is listed in `env`,
+// never in `del`/`arch`: it is left for `git worktree remove` (a secret, and a copy; never archived), so a tree that is moved back
+// keeps it, and it is compared again just before that. Any other env file blocks as always.
 export function classifyEntries(entries, { delete: del, archive }, { isEnvCopy } = {}) {
-  const out = { del: [], arch: [], blockers: [] };
+  const out = { del: [], arch: [], env: [], blockers: [] };
   for (const e of entries) {
     const p = e.path;
     if (p === '.superpowers' && e.isSymlink) continue;
     if (e.kind === 'tracked-change' || e.kind === 'untracked') { out.blockers.push(p); continue; }
     if (ALWAYS_BLOCK.some((re) => re.test(p))) {
       const rootEnv = e.kind === 'ignored' && !e.isSymlink && !p.includes('/') && p.startsWith('.env') && !ALWAYS_BLOCK[2].test(p);
-      if (rootEnv && isEnvCopy?.(p)) out.del.push(p);
+      if (rootEnv && isEnvCopy?.(p)) out.env.push(p);
       else out.blockers.push(p);
       continue;
     }

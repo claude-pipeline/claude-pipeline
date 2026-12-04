@@ -459,7 +459,8 @@ const gitMessage = (err) => String(err instanceof GitError ? err.message : err?.
 // `live` = { scan, spellings }: a FRESH scan of the open Claude sessions (one may have moved in since the run began),
 // matched against the spellings of the path the worktree had BEFORE the move (the quarantine path is only temporary).
 // `live.caller` (just-merged mode) is the session running the prune: it does not count as open there. `isEnvCopy` is asked
-// again on the quarantined tree, so an env file changed since the check blocks.
+// again on the quarantined tree, so an env file changed since the check blocks. An env copy is NOT deleted here (`env`): it stays
+// until `git worktree remove`, so every later move back returns the tree with it.
 function reinspect(q, cfg, runStartMs, procOpts, live, isEnvCopy) {
   let walk;
   let classified;
@@ -485,7 +486,7 @@ function reinspect(q, cfg, runStartMs, procOpts, live, isEnvCopy) {
       return { reason: `symlink in path (${rel})${err instanceof SymlinkInPathError ? '' : `: ${err.message}`}` };
     }
   }
-  return { del: classified.del, arch: classified.arch };
+  return { del: classified.del, arch: classified.arch, env: classified.env };
 }
 
 // Delete one cache path inside q without following links: unlink a file or link, recurse only into a real directory.
@@ -570,7 +571,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   try {
     await hooks.beforeRemove?.(q);
     const c = classifyEntries(entriesFor(q), cfg, { isEnvCopy: envCopyChecker(q, envDirs, readEnv) });
-    const late = [...c.blockers, ...c.arch, ...c.del];
+    const late = [...c.blockers, ...c.arch, ...c.del]; // an env copy changed since the first check is a blocker now; an identical one is `c.env`
     if (late.length) return moveBack(`write detected during removal (${late[0]})`, { archived });
     await hooks.beforeGitRemove?.(q);
   } catch (err) {
@@ -582,7 +583,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   } catch (err) {
     return moveBack(`git refused removal: ${gitMessage(err)}`, { archived });
   }
-  return { removed: true, archived, deleted: verdict.del };
+  return { removed: true, archived, deleted: [...verdict.del, ...verdict.env] };
 }
 
 // A dead run's quarantine goes back to <root>/<worktreeDir>/<slug> before anything else is evaluated (spec §2). Never
