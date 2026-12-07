@@ -147,6 +147,34 @@ test('execCodex: exit 0 is a success whatever the stream says', async (t) => {
   assert.equal('retried' in r, false);
 });
 
+// cp #684: Codex hung 2 h+ refreshing the OAuth token of an MCP server from the user's config; a read-only review never needs one.
+test('execCodex: every enabled, plainly named MCP server of `codex mcp list --json` is switched off, before the stdin marker; the list call is not a review run', async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const list = join(dir, 'mcp.json');
+  writeFileSync(list, JSON.stringify([{ name: 'figma', enabled: true }, { name: 'a.b', enabled: true }, { name: 'old', enabled: false }, { name: 'docs' }]));
+  const r = await run(dir, { FAKE_CODEX_CAPTURE: capture, FAKE_CODEX_MCP_LIST: list });
+  assert.equal(r.ok, true);
+  const runs = readFileSync(capture, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(runs.length, 1, 'only the exec run is captured');
+  assert.deepEqual(runs[0].argv, ['exec', '-o', join(dir, 'out.json'), '-c', 'mcp_servers.figma.enabled=false', '-c', 'mcp_servers.docs.enabled=false', '-']);
+  assert.equal(runs[0].stdin, 'PROMPT');
+});
+
+test('execCodex: a failing `mcp list` (or one the command does not know) leaves the argv exactly as it was and the review still runs', async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const list = join(dir, 'mcp.json');
+  for (const [label, env] of [['exit 1', { FAKE_CODEX_MCP_LIST: list, FAKE_CODEX_MCP_FAIL: '1' }], ['unknown subcommand', {}], ['not JSON', { FAKE_CODEX_MCP_LIST: list }], ['not a list', { FAKE_CODEX_MCP_LIST: list }]]) {
+    writeFileSync(list, label === 'not JSON' ? 'oops' : '{"figma":true}');
+    rmSync(capture, { force: true });
+    const r = await run(dir, { FAKE_CODEX_CAPTURE: capture, ...env });
+    assert.equal(r.ok, true, label);
+    const runs = readFileSync(capture, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(runs.map((x) => x.argv), [['exec', '-o', join(dir, 'out.json'), '-']], label);
+  }
+});
+
 test('execCodex: a timeout is retried once with the same prompt and output path; the second run can succeed', async (t) => {
   const dir = scratch(t);
   const capture = join(dir, 'capture.jsonl');

@@ -3,7 +3,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { analyzeCodexFailure, isCapacityFailure, isRateLimitBurst, parseModelNotFound, parseQuotaReset } from './codex.mjs';
+import { analyzeCodexFailure, isCapacityFailure, isRateLimitBurst, parseModelNotFound, parseQuotaReset, withMcpServersDisabled } from './codex.mjs';
 import { findSessionLog, readSessionModel, readTaskCompleteError } from './codex-session.mjs';
 import { codexCommand, runAsync } from './proc.mjs';
 
@@ -121,6 +121,20 @@ async function modelFacts({ message, threadId }, { env, now, args, requestedMode
   }
 }
 
+const MCP_LIST_TIMEOUT_MS = 20 * 1000;
+// cp #684: the review's argv plus `-c mcp_servers.<name>.enabled=false` for every enabled MCP server of the user's Codex config (see withMcpServersDisabled). Any failure here (no such command, a fake that does
+// not know `mcp list`, non-zero exit, timeout, bad JSON) leaves the argv as it was.
+async function withoutMcpServers({ root, env, args }) {
+  try {
+    const { cmd, prefixArgs } = codexCommand(env);
+    const r = await runAsync(cmd, [...prefixArgs, 'mcp', 'list', '--json'], { cwd: root, env, timeoutMs: MCP_LIST_TIMEOUT_MS });
+    if (r.code !== 0 || r.timedOut) return args;
+    return withMcpServersDisabled(args, JSON.parse(r.stdout));
+  } catch {
+    return args;
+  }
+}
+
 // Runs `codex <args>` with `promptBytes` on stdin (stdout is Codex's --json event stream). Whatever is at outPath beforehand was not
 // written by this run, so it is removed first. A timeout, or a failure whose LAST turn.failed says the model is at capacity (isCapacityFailure; after
 // PIPELINE_CODEX_CAPACITY_RETRY_MS, default 30 s), is retried ONCE IN TOTAL with the same prompt bytes, the same outPath and the same remove-first guard
@@ -132,7 +146,8 @@ async function modelFacts({ message, threadId }, { env, now, args, requestedMode
 // `detail` is the turn.failed message when Codex gave one, else the stderr tail. `quota` (reason 'quota' only) is
 // {eligible, proof: 'session-log'|'stream', resetAt, resetText, message, threadId}.
 // `modelStop` (reason 'model' only; a model stop is never retried) is modelFacts' record: the caller passes `requestedModel`, the model its argv asks for. `now`/`timeZone` are for tests.
-export async function execCodex({ root, env, args, promptBytes, outPath, now, timeZone, requestedModel }) {
+export async function execCodex({ root, env, args: givenArgs, promptBytes, outPath, now, timeZone, requestedModel }) {
+  const args = await withoutMcpServers({ root, env, args: givenArgs }); // once per call: a retry and the model confirmation run reuse it
   let retried;
   let { r, startedAt } = await attempt({ root, env, args, promptBytes, outPath });
   if (r.timedOut) {

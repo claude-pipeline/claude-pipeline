@@ -79,6 +79,15 @@ export function buildCodexArgs({ cwd, model, effort, schemaPath, outPath }) {
   ];
 }
 
+// cp #684: a read-only review never needs an MCP server, and one that cannot refresh its OAuth token hung a run for 2 h+. `entries` is the parsed output of `codex mcp list --json`;
+// each enabled server whose name is a plain key gets `-c mcp_servers.<name>.enabled=false` (a bare dotted key: a quoted key would read as a new server), placed before the final `-` (stdin marker).
+// Anything that is not a list (or has no `-`) returns the argv unchanged: this is a hang mitigation, never a new way for a review to fail.
+export function withMcpServersDisabled(args, entries) {
+  if (!Array.isArray(entries) || args.at(-1) !== '-') return args;
+  const names = [...new Set(entries.filter((e) => e !== null && typeof e === 'object' && e.enabled !== false && typeof e.name === 'string' && /^[A-Za-z0-9_-]+$/.test(e.name)).map((e) => e.name))];
+  return [...args.slice(0, -1), ...names.flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]), '-'];
+}
+
 // ---------- prompt ----------
 
 // base/head land in a `git diff` line Codex may run, so only plain SHAs and ref names are allowed
