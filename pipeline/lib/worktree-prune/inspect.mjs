@@ -59,7 +59,7 @@ function lockedReason(entry, nowMs) {
 // Direct children of <root>/<worktreeDir> only. Dot-named children (the quarantine dir, dotfiles) are ignored silently;
 // every other worktree that is not a candidate is reported with the reason it was skipped.
 export function listCandidates(root, { worktreeDir, protect, nowMs = Date.now() }) {
-  const wtDir = path.join(root, worktreeDir);
+  const wtDir = path.resolve(root, worktreeDir);
   const candidates = [];
   const skipped = [];
   for (const entry of listWorktrees(root).slice(1)) {

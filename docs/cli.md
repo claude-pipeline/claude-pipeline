@@ -321,7 +321,7 @@ Exit: 0 comment posted/updated · 1 `record-unwritable` (`--kind summary` only: 
 load and validate .claude/pipeline.yml.
 
 ```
-pipeline config [--repo DIR]   -> {ok, path, config, worktreeDir}; exit 2 when missing or invalid. worktreeDir = config.worktree_dir made absolute against the MAIN worktree (the root `pipeline worktrees` judges), null when git cannot say; a relative path resolved from inside a linked worktree would nest the new worktree in it (cp #353, #696)
+pipeline config [--repo DIR]   -> {ok, path, config, worktreeDir}; exit 2 when missing or invalid. worktreeDir = the worktree_dir of the MAIN worktree (read the way `pipeline worktrees` reads it) made absolute against the MAIN worktree, null when that cannot be read; a relative path resolved from inside a linked worktree would nest the new worktree in it (cp #353, #696)
 ```
 
 Optional `merge.hold_command`, `merge.hold_release_command` and `merge.hold_check_command` (all three or none) are documented under Merge hold in the `merge` section.

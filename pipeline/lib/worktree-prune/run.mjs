@@ -145,7 +145,7 @@ function gitBusy(commonDir) {
 
 // --dry-run: what restoreLeftovers would move back, without moving anything.
 function pendingLeftovers(root, worktreeDir) {
-  const qDir = path.join(root, worktreeDir, QUARANTINE_DIR);
+  const qDir = path.resolve(root, worktreeDir, QUARANTINE_DIR);
   let names;
   try {
     names = readdirSync(qDir).sort();
@@ -154,7 +154,7 @@ function pendingLeftovers(root, worktreeDir) {
   }
   return names.map((name) => {
     const dot = name.lastIndexOf('.');
-    const to = dot > 0 ? path.join(root, worktreeDir, name.slice(0, dot)) : null;
+    const to = dot > 0 ? path.resolve(root, worktreeDir, name.slice(0, dot)) : null;
     return { from: path.join(qDir, name), to, restored: false, reason: 'dry run: would move back' };
   });
 }

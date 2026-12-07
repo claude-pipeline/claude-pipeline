@@ -592,7 +592,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
 // A dead run's quarantine goes back to <root>/<worktreeDir>/<slug> before anything else is evaluated (spec §2). Never
 // deletes anything; whatever cannot be moved back is reported for the owner.
 export function restoreLeftovers(root, worktreeDir) {
-  const wtDir = path.join(root, worktreeDir);
+  const wtDir = path.resolve(root, worktreeDir);
   const qDir = path.join(wtDir, QUARANTINE_DIR);
   let names;
   try {

@@ -82,6 +82,21 @@ test('config: worktreeDir is absolute and rooted in the MAIN worktree, also when
   assert.equal(abs.json.worktreeDir, elsewhere);
 });
 
+// cp #353 (review R1-B3): prune and keep read root AND worktree_dir from the main checkout; a linked checkout's own
+// pipeline.yml must not pick another directory, or a review started there creates a worktree prune never looks in.
+test('config: worktreeDir follows the MAIN checkout\'s worktree_dir, not the linked checkout\'s own config', (t) => {
+  const repo = project();
+  t.after(() => repo.cleanup());
+  const linked = join(repo.dir, '.worktrees', 'foundation');
+  repo.git(['worktree', 'add', '-q', '--no-track', '-b', 'agent/foundation', linked]);
+  const yml = readFileSync(join(fixtures, 'pipeline-valid.yml'), 'utf8');
+  writeFileSync(join(linked, '.claude', 'pipeline.yml'), `${yml}${yml.endsWith('\n') ? '' : '\n'}worktree_dir: .feature-trees\n`);
+  const fromLinked = cli(linked, ['config']);
+  assertExit(fromLinked, 0, fromLinked.stdout + fromLinked.stderr);
+  assert.equal(fromLinked.json.config.worktree_dir, '.feature-trees', 'the linked checkout\'s own config is still what config prints');
+  assert.equal(realpathSync.native(fromLinked.json.worktreeDir), join(repo.dir, '.worktrees'));
+});
+
 test('config: required_checks that omit the guard contexts print a warning but still exit 0', (t) => {
   const repo = project();
   t.after(() => repo.cleanup());
