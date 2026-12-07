@@ -175,6 +175,19 @@ test('execCodex: a failing `mcp list` (or one the command does not know) leaves 
   }
 });
 
+// cp #684 (review R1-F1): Codex refuses to start when a `-c mcp_servers.<name>…` override names a server the run's config does not define as a table (a listed server from elsewhere).
+// The overrides are used only if `mcp list` still works WITH them; else every review would fail at start-up.
+test('execCodex: when `mcp list` fails once the overrides are added, the review runs with the argv exactly as it was', async (t) => {
+  const dir = scratch(t);
+  const capture = join(dir, 'capture.jsonl');
+  const list = join(dir, 'mcp.json');
+  writeFileSync(list, JSON.stringify([{ name: 'figma', enabled: true }]));
+  const r = await run(dir, { FAKE_CODEX_CAPTURE: capture, FAKE_CODEX_MCP_LIST: list, FAKE_CODEX_MCP_FAIL_OVERRIDDEN: '1' });
+  assert.equal(r.ok, true);
+  const runs = readFileSync(capture, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(runs.map((x) => x.argv), [['exec', '-o', join(dir, 'out.json'), '-']]);
+});
+
 test('execCodex: a timeout is retried once with the same prompt and output path; the second run can succeed', async (t) => {
   const dir = scratch(t);
   const capture = join(dir, 'capture.jsonl');

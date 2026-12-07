@@ -19,7 +19,7 @@
 //                              while "Codex is thinking"
 //   FAKE_CODEX_DURING_OUTPUT=<file>  FAKE_CODEX_OUTPUT for that command (cmd.exe has no `VAR=x cmd` prefix)
 //   FAKE_CODEX_MCP_LIST=<file> `codex mcp list --json` (lib/codex-exec.mjs asks once before a review run) prints that file's bytes; unset or FAKE_CODEX_MCP_FAIL=1: exit 1 with no output.
-//                              Never captured and never read from stdin, so FAKE_CODEX_CAPTURE lines are the exec runs only
+//                              FAKE_CODEX_MCP_FAIL_OVERRIDDEN=1: the same call fails when it carries `-c` overrides (Codex refusing a server the config does not define). Never captured and never read from stdin, so FAKE_CODEX_CAPTURE lines are the exec runs only
 //   FAKE_CODEX_HANG=<pidfile>  start a helper (its pid goes to <pidfile>, its pipes are closed) that writes the `-o`
 //                              file after 2 s, then never answer: a hung Codex that left a helper behind
 import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
@@ -37,8 +37,11 @@ function threadId() {
   return process.env.FAKE_CODEX_THREAD_ID || '01a1c97d-8cee-7c50-83a7-9994cab1b194';
 }
 
-if (argv[0] === 'mcp') {
-  if (argv[1] === 'list' && process.env.FAKE_CODEX_MCP_LIST && process.env.FAKE_CODEX_MCP_FAIL !== '1') writeSync(1, readFileSync(process.env.FAKE_CODEX_MCP_LIST));
+let mcpAt = 0;
+while (argv[mcpAt] === '-c') mcpAt += 2; // global `-c key=value` overrides come before the subcommand
+if (argv[mcpAt] === 'mcp') {
+  const overridden = mcpAt > 0 && process.env.FAKE_CODEX_MCP_FAIL_OVERRIDDEN === '1';
+  if (argv[mcpAt + 1] === 'list' && process.env.FAKE_CODEX_MCP_LIST && process.env.FAKE_CODEX_MCP_FAIL !== '1' && !overridden) writeSync(1, readFileSync(process.env.FAKE_CODEX_MCP_LIST));
   else process.exitCode = 1;
   process.exit();
 }
