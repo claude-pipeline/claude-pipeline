@@ -358,10 +358,11 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   let view;
   let slug;
+  let host;
   try {
     view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName']);
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
-    if (!state) slug = gh.repo().slug;
+    if (!state) ({ slug, host } = gh.repo());
   } catch (err) {
     if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
     throw err;
@@ -473,7 +474,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
 
   return {
-    ...c, state, view, slug, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
+    ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
     baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
@@ -713,7 +714,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         }
       };
     }
-    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
+    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
     const reviewer = adm.fable || fresh?.reviewer === 'fable' ? 'fable' : 'judge';
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];

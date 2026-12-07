@@ -86,7 +86,7 @@ export const meta = {
     'pipeline state set-outcome --outcome TEXT [--repo DIR]',
     'pipeline state set-aside --pr OLD [--repo DIR]',
     '  -> {ok, movedTo, moved}: a worktree reused for a new PR still holds the review files of the merged PR OLD (every command then refuses with state-pr-mismatch): moves everything in .review/ except archive/ into',
-    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless .review is a real directory (review-not-a-directory), the state belongs to PR OLD (state-pr-mismatch) and to the repository gh resolves now (state-repo-mismatch; owner/name only, no host; a state with no repository is refused),',
+    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless .review is a real directory (review-not-a-directory), the state belongs to PR OLD (state-pr-mismatch) and to the repository gh resolves now (state-repo-mismatch; a state with no repository is refused; the GitHub host the state records must equal the one gh resolves, a state with no host only passes on github.com),',
     '     GitHub says PR OLD is merged or closed (pr-not-finished), the branch\'s open PR is not OLD (branch-pr-is-old), .review/archive is a real directory (archive-not-a-directory) and no pipeline job in .review/jobs is running or starting (job-running; a start lock left by a crash is removed by hand); a run killed between two renames is resumed into its own archive folder; exit 1 set-aside-failed when a rename fails (what moved is moved back); exit 3 when GitHub cannot be reached. Runs under the review state lock',
     'pipeline state past-round-grant --pr N --round n [--repo DIR]',
     '  -> {ok, round, k, grantId, claimed, saved, published, remaining}: records the owner\'s approval of round n, which ALREADY ran (before owner grants were recorded, so it carries none): the owner typed',
@@ -1039,7 +1039,7 @@ async function pastRoundGrant(rest, ctx) {
 
 // #470: a worktree reused for a new PR still holds the review files of the PR that was merged, so every command refuses with state-pr-mismatch. Moves everything in .review/ (except
 // archive/) into .review/archive/pr<old>-<UTC time>/, so the new PR starts clean and nothing is deleted. Refused (exit 2, nothing moved) unless the state belongs to PR <old> (and to the
-// repository gh resolves now: a state with no recorded repository is refused; the state records owner/name only, so the GitHub host is not compared), GitHub says <old> is MERGED or CLOSED,
+// repository gh resolves now: a state with no recorded repository is refused; the state's recorded GitHub host must be the one gh resolves, and a state with no host (made before it was recorded) is accepted only when gh resolves github.com), GitHub says <old> is MERGED or CLOSED,
 // the branch's open PR is not <old>, .review and .review/archive are real directories (not links), and no pipeline job of this worktree is still running or starting (its output lives in
 // .review/jobs; that scan runs last, right before the move, and again on the moved folder: a job that slipped in between puts everything back and is refused). GitHub unreachable: exit 3,
 // nothing moved. The state file moves last; a rename that fails moves back what already moved (best effort) and exits 1, so a retry finds the review files where they were. A run killed
@@ -1056,10 +1056,14 @@ async function setAside(rest, ctx) {
     if (exists(path.join(root, '.review')) && !lstatSync(path.join(root, '.review')).isDirectory()) throw refuse('review-not-a-directory', '.review is not a real directory (a link or a file): nothing was moved');
     const state = requireState(root);
     if (state.pr !== old) throw refuse('state-pr-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${old}: nothing to set aside for #${old}`);
-    // the GitHub answers below are about a number in the repository gh resolves now: it must be the one the state was made for (owner/name only: the state records no host)
+    // the GitHub answers below are about a number in the repository gh resolves now: it must be the one the state was made for (owner/name and the GitHub host)
     if (typeof state.repo !== 'string' || state.repo === '') throw refuse('state-repo-mismatch', `the review state records no repository, so GitHub cannot say whether PR #${old} there is the one these files belong to: nothing was moved`);
-    const slug = gh.repo().slug;
+    const { slug, host } = gh.repo();
     if (String(slug).toLowerCase() !== state.repo.toLowerCase()) throw refuse('state-repo-mismatch', `the review state belongs to ${state.repo}, but gh now resolves ${slug}: PR #${old} there says nothing about these files`);
+    // owner/name is only a repository within one server: a state records the host it was made on; an older state records none, which can only be trusted for github.com
+    const recordedHost = typeof state.host === 'string' && state.host !== '' ? state.host.toLowerCase() : null;
+    if (recordedHost !== null && host !== recordedHost) throw refuse('state-repo-mismatch', `the review state was made on ${recordedHost}, but gh now resolves ${slug} on ${host ?? 'an unknown host'}: PR #${old} there says nothing about these files`);
+    if (recordedHost === null && host !== 'github.com') throw refuse('state-repo-mismatch', `the review state records no GitHub host and gh resolves ${slug} on ${host ?? 'an unknown host'}, not github.com, so GitHub cannot say whether PR #${old} there is the one these files belong to: nothing was moved; move the files of .review/ (except archive/) into .review/archive/pr${old}-<time>/ by hand`);
     const view = gh.prView(old, ['state']);
     if (view.state !== 'MERGED' && view.state !== 'CLOSED') throw refuse('pr-not-finished', `PR #${old} is ${view.state ?? 'in an unknown state'} on GitHub, not merged or closed: its review files stay where they are`);
     const branch = currentBranch({ cwd: root });

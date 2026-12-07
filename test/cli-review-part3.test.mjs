@@ -524,6 +524,31 @@ test('state set-aside: refuses (nothing moved) when gh resolves another reposito
   assert.deepEqual(reviewEntries(w), before);
 });
 
+// R3-B5: owner/name is only a repository within one GitHub server; a closed PR of the same number on another server must not authorize the move of an open PR's files.
+test('state set-aside: the state records the host it was made on; another host refuses, the same host and an older host-less state on github.com pass', (t) => {
+  const onHost = (w, host) => w.fake.setScript([{ match: '^repo view', stdoutJson: { ...REPO_VIEW, url: `https://${host}/acme/widgets` } }, ...JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'))]);
+  const w = setAsideWorld(t);
+  assert.equal(w.state().host, 'github.com'); // recorded where the state was created
+  const before = reviewEntries(w);
+  editState(w, (s) => { s.host = 'ghe.example.com'; });
+  const other = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(other, 2, other.stderr + other.stdout);
+  assert.equal(other.json.error, 'state-repo-mismatch');
+  assert.match(other.json.message, /ghe\.example\.com/);
+  assert.deepEqual(reviewEntries(w), before);
+
+  editState(w, (s) => { delete s.host; });
+  onHost(w, 'ghe.example.com');
+  const hostless = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(hostless, 2, hostless.stderr + hostless.stdout);
+  assert.equal(hostless.json.error, 'state-repo-mismatch');
+  assert.match(hostless.json.message, /by hand/);
+  assert.deepEqual(reviewEntries(w), before);
+
+  onHost(w, 'github.com'); // an older state (no host) on github.com
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0);
+});
+
 // R1-B3 / R1-F2: a job of this worktree that is running (or starting) while the files are set aside loses its folder (no exit.json is ever written, every waiter reads "missing").
 test('state set-aside: refuses (nothing moved) while a job of this worktree is running or starting', (t) => {
   const w = setAsideWorld(t);
