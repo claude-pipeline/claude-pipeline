@@ -19,6 +19,7 @@ export const meta = {
     'pipeline job wait  [--repo DIR] [--run-id ID] NAME [--timeout SEC]   (default 540, max 570) -> {ok, name, state, tag, runId, exitCode?, tail}',
     'pipeline job wait  [--repo DIR] [--run-id ID] --until-done [--max-minutes M] NAME   (M default 60, max 120) -> same shape; BACKGROUND ONLY (Bash run_in_background): a foreground call is killed at 600 s,',
     '  which ends only the wait (the job keeps running; wait again to pick it up). Without --until-done the 570 s cap above applies. Still running after M minutes -> state "running", exit 0',
+    '  --until-done also wakes on an event: a log line `pipeline-event <ISO time> <name> [<json>]` stamped after this wait began (the merge job prints queue-removed-once at a merge queue\'s first removal) ends the wait with state "running" and event {name, time, data}; the job keeps running, and a wait started after that event does not wake on it again. A --timeout wait ignores events',
     'pipeline job read  [--repo DIR] [--run-id ID] [--full] NAME   -> same shape, without waiting',
     '  --full (read, wait): a finished job also returns {output, outputTruncated, drainTimedOut?}: the command\'s whole stdout (first 4 MiB); output is null for a job an older runner started; drainTimedOut:true = a process the command left running still held stdout open 3 s after it exited (its later lines are in the log only; it keeps logging)',
     '  --run-id ID: the runId start returned; if the job name was started again since, state is "replaced" ({ok:false}, exit 1)',
@@ -147,7 +148,7 @@ async function inspect(sub, rest, ctx) {
   if (expectRunId !== undefined && expectRunId.trim() === '') throw new UsageError('--run-id must not be empty');
   try {
     const snap = sub === 'wait'
-      ? await waitJob(name, { cwd: root, timeoutMs: timeoutSec * 1000, pollMs: POLL_MS, expectRunId, full: values.full === true })
+      ? await waitJob(name, { cwd: root, timeoutMs: timeoutSec * 1000, pollMs: POLL_MS, expectRunId, full: values.full === true, wakeOnEvent: untilDone })
       : readJob(name, { cwd: root, expectRunId, full: values.full === true });
     return jobResult(name, snap);
   } catch (err) {

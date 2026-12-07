@@ -210,8 +210,8 @@ export function startJob(name, command, { cwd, dir, policy, env, tag } = {}) {
   }
 }
 
-// Last TAIL_LINES lines of the log, '' when there is none yet.
-function tailOf(jobDir) {
+// The lines of the last TAIL_BYTES of the log ([] when there is none yet).
+function logLines(jobDir) {
   let fd;
   try {
     fd = openSync(path.join(jobDir, 'log'), 'r');
@@ -227,12 +227,30 @@ function tailOf(jobDir) {
     const lines = buf.subarray(0, got).toString('utf8').split(/\r?\n/);
     if (lines[lines.length - 1] === '') lines.pop(); // the final newline
     if (start > 0 && lines.length > 1) lines.shift(); // we began mid-line
-    return lines.slice(-TAIL_LINES).join('\n');
+    return lines;
   } catch {
-    return '';
+    return [];
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+// Last TAIL_LINES lines of the log, '' when there is none yet.
+const tailOf = (jobDir) => logLines(jobDir).slice(-TAIL_LINES).join('\n');
+
+// A command announces something worth waking a waiter for with one log line: `pipeline-event <ISO time> <name> [<json>]` (the merge job's first queue removal).
+// -> the newest such line stamped at or after `sinceMs`, as { name, time, data }, else null. data is the parsed JSON, or null when the line has none or it is not JSON.
+const EVENT_LINE = /^pipeline-event (\S+) (\S+)(?: (.*))?$/;
+function eventSince(jobDir, sinceMs) {
+  let found = null;
+  for (const line of logLines(jobDir)) {
+    const m = EVENT_LINE.exec(line);
+    if (m === null || !(Date.parse(m[1]) >= sinceMs)) continue;
+    let data = null;
+    try { data = m[3] === undefined ? null : JSON.parse(m[3]); } catch { /* the line carries no JSON */ }
+    found = { name: m[2], time: m[1], data };
+  }
+  return found;
 }
 
 function exitCodeOf({ code, signal }) {
@@ -336,13 +354,18 @@ export function jobMayBeRunning(name, opts = {}) {
 // timeoutMs under the 10-minute tool limit (default 9 minutes). With expectRunId, a job directory that
 // now belongs to another run (checked on every poll) resolves as 'replaced'.
 // shouldStop() (optional) is polled with the snapshot: true ends the wait with the job still running (the caller's parent is gone).
-export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 1000, expectRunId, full = false, shouldStop } = {}) {
+// wakeOnEvent: a `pipeline-event` line in the log stamped at or after THIS wait's start ends it with the job still running, as { ...snapshot, event }. An older event
+// never wakes a later wait, so a caller that loops on waits is woken once per event.
+export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 1000, expectRunId, full = false, shouldStop, wakeOnEvent = false } = {}) {
   const { jobDir } = locate(name, { cwd, dir });
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   for (;;) {
     const s = snapshot(jobDir, expectRunId, { full });
     if (s.state !== 'running') return s;
     if (shouldStop?.()) return { ...s, stopped: true };
+    const event = wakeOnEvent ? eventSince(jobDir, startedAt) : null;
+    if (event !== null) return { ...s, event };
     const left = deadline - Date.now();
     if (left <= 0) return s;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, left)));

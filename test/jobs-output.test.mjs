@@ -178,6 +178,43 @@ test('job wait --until-done waits past the foreground cap value and returns done
   assert.equal(cliSync(repo.dir, ['job', 'wait', 'slow2', '--until-done']).json.state, 'done');
 });
 
+// #487: the merge job prints one `pipeline-event` line at a merge queue's first removal and keeps running; a session waiting on it must hear that at once.
+// A job that prints the event `afterMs` after it starts (stamped then, like the merge job) and ends `endMs` after it starts.
+const eventJob = (afterMs, endMs) => `const e={pr:12,reason:'failed_checks',failing:['ci: failure']};setTimeout(()=>console.error('pipeline-event '+new Date().toISOString()+' queue-removed-once '+JSON.stringify(e)),${afterMs});setTimeout(()=>{},${endMs})`;
+
+test('wait --until-done wakes on a pipeline-event printed during the wait (job still running); the next wait does not wake on that same event; a plain wait ignores events', async (t) => {
+  const cwd = scratch(t);
+  start('ev', node(eventJob(500, 3500)), { cwd });
+  const woke = await waitJob('ev', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running', 'the job keeps running');
+  assert.equal(woke.event.name, 'queue-removed-once');
+  assert.equal(Number.isNaN(Date.parse(woke.event.time)), false);
+  assert.deepEqual(woke.event.data, { pr: 12, reason: 'failed_checks', failing: ['ci: failure'] });
+  // a wait that begins after the event runs to the end of the job instead of waking again on it
+  const next = await waitJob('ev', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(next.state, 'done');
+  assert.equal('event' in next, false);
+  // without --until-done nothing wakes: the whole wait runs to done even though the event is printed 300 ms in
+  start('ev2', node(eventJob(300, 1500)), { cwd });
+  const plain = await waitJob('ev2', { cwd, timeoutMs: 15_000, ...FAST });
+  assert.equal(plain.state, 'done');
+});
+
+test('job wait --until-done (the CLI) returns running + event, exit 0, and the job is still running; --timeout does not', (t) => {
+  const repo = repoWith();
+  t.after(() => repo.cleanup());
+  repo.write('ev.mjs', `${eventJob(2500, 9000)}\n`); // (a script file: the command guard reads the arrow in -e text as a redirect)
+  const st = cliSync(repo.dir, ['job', 'start', 'ev', '--', 'node', 'ev.mjs']);
+  assert.equal(st.code, 0, st.stdout + st.stderr);
+  const r = cliSync(repo.dir, ['job', 'wait', 'ev', '--until-done']);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(r.json.state, 'running');
+  assert.equal(r.json.event.name, 'queue-removed-once');
+  assert.equal(r.json.event.data.pr, 12);
+  assert.equal(cliSync(repo.dir, ['job', 'read', 'ev']).json.state, 'running');
+  assert.equal(cliSync(repo.dir, ['job', 'wait', 'ev', '--timeout', '1']).json.event, undefined);
+});
+
 test('job wait --until-done: limits are validated; --max-minutes alone and --timeout together are usage errors', (t) => {
   const repo = repoWith();
   t.after(() => repo.cleanup());
