@@ -1196,6 +1196,17 @@ test('#475 / F9: the Evidence map lists the exact categories (so the packet dige
   assertExit(bad, 1, bad.stdout + bad.stderr);
   assert.match(bad.json.errors.join('\n'), new RegExp(`"nonsense" is not one of ${list}`));
   assert.equal(existsSync(join(w.dir(), '..', 'state.json')), false, 'nothing recorded');
+  // cp #525: the refusal says WHY (a findings problem, not an unproven run) and where the proof is
+  assert.equal(bad.json.why, 'invalid-findings');
+  assert.ok(existsSync(join(w.repo.dir, bad.json.proofPath)), 'proofPath names the proof file apply wrote');
+  const gone = w.apply(w.projects);
+  assertExit(gone, 2, gone.stdout + gone.stderr);
+  assert.equal(gone.json.error, 'no-prepare');
+  assert.equal(gone.json.lastAttempt.attempt, 1);
+  assert.equal(gone.json.lastAttempt.status, 'invalid');
+  assert.match(gone.json.lastAttempt.why, /findings: .*nonsense/);
+  assert.equal(gone.json.lastAttempt.proofPath, bad.json.proofPath);
+  assert.match(gone.json.message, /the last attempt \(1\) was invalid: findings: .*; see .*substitute-proof\.json; run `pipeline substitute prepare` for a new attempt/);
 
   const next = w.prepare().json;
   const ok = w.apply(install(w, next, { answer: findingsOf([], [low({ category: 'tests' })]), agentId: 'a2' }));
