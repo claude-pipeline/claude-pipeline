@@ -33,12 +33,14 @@ export function matchesPattern(rel, pattern) {
 }
 
 const PATCH_RE = /\.patch$/;
+// The only patches the pipeline writes under .review/ (review-round.mjs, arbiter.mjs, substitute.mjs); a hand-saved one stays blocked.
+const PIPELINE_PATCH_RE = /^\.review\/round-\d+\/(?:diff|fable-diff|substitute\/diff)\.patch$/;
 export const ALWAYS_BLOCK = Object.freeze([/(^|\/)\.env/, /(^|\/)HANDOFF[^/]*\.md$/i, PATCH_RE]);
 
 // entries: [{ path (posix, relative), kind, isSymlink }]. A `.superpowers` symlink is allowed (removal unlinks it only);
 // anything under a real `.superpowers/` directory blocks. An archive pattern wins over a delete pattern: evidence is
 // never deleted, so `.verify/logs/tests.log` is archived even though the default `*.log` would delete it. The pipeline's own
-// review diffs (top-level `.review/**/*.patch`) skip the `.patch` always-block and fall through to the archive/delete/blocker
+// review diffs (`.review/round-N/{diff,fable-diff}.patch`, `.review/round-N/substitute/diff.patch`) skip the `.patch` always-block and fall through to the archive/delete/blocker
 // rules (#1176); `.env*`, HANDOFF and every other `.patch` still block.
 export function classifyEntries(entries, { delete: del, archive }) {
   const out = { del: [], arch: [], blockers: [] };
@@ -46,7 +48,7 @@ export function classifyEntries(entries, { delete: del, archive }) {
     const p = e.path;
     if (p === '.superpowers' && e.isSymlink) continue;
     if (e.kind === 'tracked-change' || e.kind === 'untracked') { out.blockers.push(p); continue; }
-    if (ALWAYS_BLOCK.some((re) => re.test(p) && !(re === PATCH_RE && p.startsWith('.review/')))) { out.blockers.push(p); continue; }
+    if (ALWAYS_BLOCK.some((re) => re.test(p) && !(re === PATCH_RE && PIPELINE_PATCH_RE.test(p)))) { out.blockers.push(p); continue; }
     if (archive.some((pat) => matchesPattern(p, pat))) out.arch.push(p);
     else if (del.some((pat) => matchesPattern(p, pat))) out.del.push(p);
     else out.blockers.push(p);
