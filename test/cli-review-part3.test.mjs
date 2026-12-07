@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, utimesSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, utimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -511,6 +511,77 @@ test('state set-aside: a gh outage is exit 3 and nothing is moved', (t) => {
   w.fake.setScript([{ match: '.', code: 1, stderr: 'HTTP 502' }]);
   assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 3);
   assert.deepEqual(reviewEntries(w), before);
+});
+
+// R1-B2: the GitHub answers are about a number in the repository gh resolves NOW; a state made for another repository (an inherited GH_REPO, a changed gh default) must not be archived on them.
+test('state set-aside: refuses (nothing moved) when gh resolves another repository than the one the state was made for', (t) => {
+  const w = setAsideWorld(t);
+  editState(w, (s) => { s.repo = 'other/elsewhere'; });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'state-repo-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+// R1-B3 / R1-F2: a job of this worktree that is running (or starting) while the files are set aside loses its folder (no exit.json is ever written, every waiter reads "missing").
+test('state set-aside: refuses (nothing moved) while a job of this worktree is running or starting', (t) => {
+  const w = setAsideWorld(t);
+  const jobs = join(w.repo.dir, '.review', 'jobs');
+  mkdirSync(join(jobs, 'x'), { recursive: true });
+  writeFileSync(join(jobs, 'x', 'meta.json'), JSON.stringify({ name: 'x', runnerPid: process.pid, startedAt: new Date().toISOString() }));
+  const before = reviewEntries(w);
+  const running = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(running, 2, running.stderr + running.stdout);
+  assert.equal(running.json.error, 'job-running');
+  assert.deepEqual(reviewEntries(w), before);
+
+  rmSync(join(jobs, 'x'), { recursive: true });
+  mkdirSync(join(jobs, 'y.starting'));
+  const starting = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(starting, 2, starting.stderr + starting.stdout);
+  assert.equal(starting.json.error, 'job-running');
+  assert.deepEqual(reviewEntries(w), before);
+
+  // and a finished job does not block
+  rmSync(join(jobs, 'y.starting'), { recursive: true });
+  mkdirSync(join(jobs, 'z'));
+  writeFileSync(join(jobs, 'z', 'meta.json'), JSON.stringify({ name: 'z', runnerPid: process.pid, startedAt: new Date().toISOString() }));
+  writeFileSync(join(jobs, 'z', 'exit.json'), JSON.stringify({ exitCode: 0, finishedAt: new Date().toISOString() }));
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0);
+});
+
+// R1-B4: an archive link would carry the moved review files out of the worktree while movedTo still reads as a path inside it.
+test('state set-aside: refuses (nothing moved) when .review/archive is a symlink', (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  symlinkSync(outside, join(w.repo.dir, '.review', 'archive'), 'dir');
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'archive-not-a-directory');
+  assert.deepEqual(reviewEntries(w), before);
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+// R1-B5: a rename that fails midway used to leave the files split between the review folder and the archive (and, once the state file had moved, a retry answered no-state).
+// A read-only folder cannot be moved to another parent (EACCES), which stands in for a transient Windows rename failure.
+test('state set-aside: a rename that fails moves back what already moved and exits 1', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+  const w = setAsideWorld(t);
+  writeFileSync(join(w.repo.dir, '.review', 'aaa-note.txt'), 'x'); // sorts before round-1, so it has moved when round-1 fails
+  const stuck = join(w.repo.dir, '.review', 'round-1');
+  chmodSync(stuck, 0o555);
+  t.after(() => { try { chmodSync(stuck, 0o755); } catch { /* the retry moved it */ } });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'set-aside-failed');
+  assert.match(r.json.message, /moved back/);
+  assert.deepEqual(reviewEntries(w), before);
+  assert.equal(w.state().pr, 7);
+  chmodSync(stuck, 0o755);
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0); // the retry works
 });
 
 test('state-pr-mismatch messages name the set-aside remedy', (t) => {
