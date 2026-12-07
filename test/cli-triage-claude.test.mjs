@@ -1508,6 +1508,32 @@ test('ruling-request: an ACCEPT the owner may defer is said to be accepted and n
   assert.match(question, /ACCEPTED by arbiter, NOT fixed/);
 });
 
+// cp #708: nine settled ACCEPT items were offered to the owner (line + dialog) and every owner-ruling refused them.
+test('ruling-request: an id no decision can be recorded for is refused with the askable ids; an item waiting for a human is still asked', (t) => {
+  const w = dWorld(t);
+  assertExit(w.codex(1, findingsOf([finding()], [sugg()])), 0);
+  arbiterAccepts(w, 'R1-B1');
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').implemented = true; }); // settled and fixed: nothing left to rule on
+  w.wait('R1-S1');
+  const before = w.stateText();
+  const alone = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1']);
+  assertExit(alone, 1, alone.stdout + alone.stderr);
+  assert.equal(alone.json.ok, false);
+  assert.deepEqual(alone.json.unaskable.map((u) => u.id), ['R1-B1']);
+  assert.deepEqual(alone.json.askable, []);
+  assert.match(alone.json.reason, /R1-B1 \(R1-B1 does not need a human decision.*nothing in this request needs a ruling/);
+  assert.equal('line' in alone.json, false, 'no closing line is written for an id nobody can rule on');
+  const mixed = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R1-S1', '--ask']);
+  assertExit(mixed, 1, mixed.stdout + mixed.stderr);
+  assert.deepEqual(mixed.json.unaskable.map((u) => u.id), ['R1-B1']);
+  assert.deepEqual(mixed.json.askable, ['R1-S1']);
+  assert.match(mixed.json.reason, /ask again with only the askable ids: R1-S1/);
+  const waiting = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-S1']);
+  assertExit(waiting, 0, waiting.stdout + waiting.stderr);
+  assert.match(waiting.json.line, /^⚖️ Owner ruling needed #7: R1-S1 · content /);
+  assert.equal(w.stateText(), before);
+});
+
 test('state show: a local owner deferral over a published arbiter ACCEPT is kept (local-ahead), publishes later, and stays version 7', (t) => {
   const w = dWorld(t);
   assertExit(w.codex(1, findingsOf([finding({ category: 'security' })])), 0);

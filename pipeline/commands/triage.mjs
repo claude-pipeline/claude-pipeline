@@ -1033,6 +1033,17 @@ async function rulingRequest(rest, ctx) {
       const missing = ids.filter((id) => itemsFor(state, [id]) === null);
       return refuse(`no item ${missing.join(', ')} in the review state`);
     }
+    // cp #708: an id no decision could be recorded for (owner-ruling would refuse ACCEPT, FOLLOW-UP and REJECT alike: settled, or implemented) is not offered to the owner.
+    const unaskable = items.flatMap((i) => {
+      const round = (state.rounds ?? []).find((r) => (r.items ?? []).includes(i))?.n ?? null;
+      const refusals = ['ACCEPT', 'FOLLOW-UP', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d));
+      return refusals.every((x) => x !== null) ? [{ id: i.id, why: refusals[0] }] : [];
+    });
+    if (unaskable.length > 0) {
+      const askable = items.map((i) => i.id).filter((id) => !unaskable.some((u) => u.id === id));
+      const next = askable.length > 0 ? `ask again with only the askable ids: ${askable.join(',')}` : 'nothing in this request needs a ruling';
+      return { exitCode: EXIT.FAILED, output: { ok: false, reason: `no owner ruling can be recorded for ${unaskable.map((u) => `${u.id} (${u.why})`).join('; ')}; ${next}`, unaskable, askable } };
+    }
     const { slug, host } = gh.repo();
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded ruling names a repository on github.com`);
     const line = `⚖️ Owner ruling needed #${pr}: ${items.map((i) => i.id).join(', ')} · content ${rulingContentDigest(items)} · repo ${slug}`;
