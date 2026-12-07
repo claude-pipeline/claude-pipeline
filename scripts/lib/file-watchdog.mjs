@@ -7,8 +7,9 @@ import { basename } from 'node:path';
 
 export const DEFAULT_FILE_LIMIT_MS = 30 * 60 * 1000;
 export const CHECK_INTERVAL_MS = 5000;
-// A file registers a moment after its process starts, and the start time has second resolution: a process that started more than this after the file registered is not that file.
+// A file registers a moment after its process starts: a process that started after the file registered (by more than the slack) is not that file. POSIX `ps etime` counts whole seconds, so it needs a few seconds of slack; Windows reports an absolute creation time, so it needs none.
 export const START_SLACK_MS = 3000;
+const startSlackMs = (platform) => (platform === 'win32' ? 0 : START_SLACK_MS);
 
 // CP_TEST_FILE_LIMIT_MS: a positive whole number of milliseconds; anything else is the default.
 export function fileLimitMs(value) {
@@ -100,7 +101,7 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
     if (!alive(f.pid)) { gone.add(id); continue; }
     if (now - f.startedAt <= limitMs) continue;
     const started = startMs(f.pid);
-    if (started !== null && started !== undefined && started > f.startedAt + START_SLACK_MS) { gone.add(id); continue; }
+    if (started !== null && started !== undefined && started > f.startedAt + startSlackMs(platform)) { gone.add(id); continue; }
     if (rootPid !== undefined && platform !== 'win32') {
       if (!treeRead) {
         const text = ps();

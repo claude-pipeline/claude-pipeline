@@ -596,7 +596,7 @@ test('stopOverdueFiles leaves a file inside its limit and a file that already en
       { file: 'old.test.mjs', pid: 103, startedAt: now - 5000 },
     ].map((e) => JSON.stringify(e)).join('\n') + '\nnot json\n');
     const killed = [];
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid) });
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid), startMs: () => null });
     assert.deepEqual(killed, [103]);
     assert.deepEqual(stopped.map((s) => s.file), ['old.test.mjs']);
     // the next check does not stop (or report) it twice
@@ -639,6 +639,7 @@ test('stopOverdueFiles does not stop a live pid that started after the registere
         return { killed, stopped };
       };
       assert.deepEqual(run(() => 30000).killed, [], `${platform}: a process that started long after the file registered is not the file`);
+      assert.deepEqual(run(() => 3000).killed, platform === 'win32' ? [] : [4242], `${platform}: a start 2 s after registering is a reused pid on Windows (absolute creation time) but within the whole-second rounding of POSIX etime`);
       assert.deepEqual(run(() => 900).killed, [4242], `${platform}: the file itself (started just before it registered) is stopped`);
       assert.deepEqual(run(() => null).killed, [4242], `${platform}: a start time that cannot be read falls back to stopping it (the limit must stay a hard limit)`);
       const gone = new Set();
