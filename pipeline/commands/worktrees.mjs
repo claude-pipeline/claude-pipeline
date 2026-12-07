@@ -45,7 +45,7 @@ function findWorktree(repo, positionals, sub) {
   if (positionals.length !== 1) throw new UsageError(`worktrees ${sub} takes exactly one NAME`);
   const [name] = positionals;
   if (!/^[^/\\.\x00-\x1f][^/\\\x00-\x1f]*$/.test(name)) throw new UsageError(`not a worktree name: ${JSON.stringify(name)}`);
-  const target = path.resolve(repo.root, repo.worktreeDir, name);
+  const target = path.join(path.resolve(repo.root, repo.worktreeDir), name);
   const entry = listWorktrees(repo.root).find((e) => samePath(e.path, target));
   if (!entry) throw new Fail(EXIT.USAGE, { ok: false, error: 'no-such-worktree', message: `no worktree at ${target}` });
   return { name, entry };

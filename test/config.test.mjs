@@ -123,6 +123,16 @@ test('bad enforcement is rejected', () => {
   assert.equal(validateConfig({ ...minimal(), enforcement: 'gate' }).ok, true);
 });
 
+test('worktree_dir: an empty or non-string value is rejected (it would resolve to the repository root)', () => {
+  assert.equal(validateConfig(minimal()).ok, true);
+  for (const bad of ['', '  ', 7, null]) {
+    const r = validateConfig({ ...minimal(), worktree_dir: bad });
+    assert.equal(r.ok, false, JSON.stringify(bad));
+    assert.ok(has(r, 'worktree_dir must be a non-empty string'), JSON.stringify(bad));
+  }
+  assert.equal(validateConfig({ ...minimal(), worktree_dir: '.team-trees' }).ok, true);
+});
+
 test('owner_approval: defaults to label, accepts label|chat, rejects anything else', () => {
   assert.equal(DEFAULTS.owner_approval, 'label');
   assert.equal(validateConfig(minimal()).config.owner_approval, 'label');
