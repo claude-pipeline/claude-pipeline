@@ -3239,3 +3239,10 @@ test('#1012: a zsh modifier on a variable in a wrapper\'s output word is a run-t
   w902([`F=${W_S}.x; script -q $F:r ls`, `F=${W_S}.x; ls > $F:r`, `F=${W_S}.x; time -o $F:r ls`, `F=${W_S}.x; script -q $F[1,6] ls`], 'deny');
   w902([`F=/tmp/a.x; script -q /tmp/y.log ls`, `F=/tmp/a.x; script -q $F ls`], 'allow');
 });
+
+// #900: a redirect target that looks like a descriptor is one only for a dup operator (`>&`, `<&`). Failure caught: `> '&1'` opens a FILE named &1, but the target text alone was read as a descriptor, so the
+// write into a protected directory was never judged.
+test('#900: `> \'&1\'` writes a file named &1; `2>&1`, `>&2` and `>&-` are descriptors', () => {
+  w902([`cd ${W_P} && echo x > '&1'`, `cd ${W_P} && echo x >> '&1'`, `cd ${W_P} && echo x &> '&1'`, `cd ${W_P} && echo x >| '&1'`], 'deny');
+  w902(['ls 2>&1', 'ls >&2', 'ls >&-', `cd ${W_P} && ls 2>&1`, `cd ${W_P} && ls >&2`, `cd ${W_P} && ls >&-`, "ls > '&1'"], 'allow');
+});

@@ -2555,6 +2555,7 @@ function arithView(raw) {
   });
 }
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
+const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
 // shell-parse.mjs, kept apart from `redirects` so that the readers of every redirect keep their view). ONE view for every question of the form "where does this command write", so that no reader judges one set and forgets the other.
 // `next`: the command after it (a `nohup.out` is dropped when stdout is piped). Not a write question, so not asked of this: input redirects, descriptor names, process substitutions and here-strings (they stay on `redirects`).
@@ -2565,7 +2566,7 @@ function writeTargetsOf(c, next) {
   return out;
 }
 // does a write target name a file? A redirect that duplicates a descriptor (`>&2`) or discards (`/dev/null`) names none; a wrapper's file is a file name whatever it looks like (a quoted `&1` is a literal name), except the device
-const fileTarget = (r) => typeof r.target === 'string' && r.target !== '' && r.target !== '/dev/null' && (r.kind === 'wrapper' || !FD_DUP.test(r.target));
+const fileTarget = (r) => typeof r.target === 'string' && r.target !== '' && r.target !== '/dev/null' && (r.kind === 'wrapper' || !isFdDup(r));
 // what a wrapper's own file is called in a refusal
 const WRAPPER_FILE = { time: 'output', nohup: 'output', flock: 'lock' };
 // (#991) what npm puts in its cache directory (npm 11: logs, content, npx installs, the TUF root, the update notifier's stamp): each is judged as its own path, so a linked child that leads into a protected directory is caught
@@ -5929,7 +5930,7 @@ function evaluateBashForFilesFrame(command, opts) {
         writeUps = Math.max(writeUps, ...ups(r.target));
         // (a relative target that still holds a run-time part may climb as far as it likes)
         const e = expandRefs(r.target ?? '', ctx);
-        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && (r.kind === 'wrapper' || !FD_DUP.test(e))) return deny(r.kind === 'wrapper' ? `the command's wrapper (\`${r.wrapper}\`) writes a file at a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out` : 'the command redirects output to a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out');
+        if (/[`$]/.test(e) && !isAbs(toPosix(e)) && !/^~(?:\/|$)/.test(e) && (r.kind === 'wrapper' || !isFdDup(r, e))) return deny(r.kind === 'wrapper' ? `the command's wrapper (\`${r.wrapper}\`) writes a file at a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out` : 'the command redirects output to a relative path with a part only known at run time after a cd into a directory known only at run time, so the file it reaches cannot be checked; write the path out');
       }
       if (!c.argv.length) continue;
       if (CD_CMDS.has(baseOf(c.argv[0]))) cdUps += Math.max(baseOf(c.argv[0]) === 'cd..' ? 1 : 0, ...c.argv.slice(1).flatMap(ups));
