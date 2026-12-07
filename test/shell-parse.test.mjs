@@ -1519,7 +1519,7 @@ test('#902: script records its log file: the BSD file operand, the util-linux lo
   // a run-time word as the file: the word after it may be the file as well (it can expand to an option or to nothing)
   assert.deepEqual(outsOf('script -q $X /tmp/x.log ls'), ['$X', '/tmp/x.log']);
   // (PR #1163 R2-B1) a script with no child starts the default shell and still opens its files: the log and the default typescript are recorded
-  assert.deepEqual(outsOf('script -O /tmp/l'), ['/tmp/l', 'typescript']);
+  assert.deepEqual(outsOf('script -O /tmp/l'), ['/tmp/l']); // (R3-B2: the -O log replaces the default name)
 });
 
 test('#902: time records its -o file in each spelling; -fo is a format, not an output; a word after the program is the program\'s', () => {
