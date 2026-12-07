@@ -3246,3 +3246,10 @@ test('#900: `> \'&1\'` writes a file named &1; `2>&1`, `>&2` and `>&-` are descr
   w902([`cd ${W_P} && echo x > '&1'`, `cd ${W_P} && echo x >> '&1'`, `cd ${W_P} && echo x &> '&1'`, `cd ${W_P} && echo x >| '&1'`], 'deny');
   w902(['ls 2>&1', 'ls >&2', 'ls >&-', `cd ${W_P} && ls 2>&1`, `cd ${W_P} && ls >&2`, `cd ${W_P} && ls >&-`, "ls > '&1'"], 'allow');
 });
+
+// PR #1163 round 1 (R1-B6): a pipe proves "not a terminal" only when no explicit fd-1 redirect is the last word on fd 1. Failure caught: `nohup ls > /dev/tty | cat` (the redirect is applied after the pipe is
+// connected, so stdout is the terminal) dropped the nohup.out candidate and a file in a protected directory was written unseen.
+test('PR #1163 R1-B6: a pipe after an explicit terminal redirect keeps the nohup.out candidate', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/tty | cat`, `cd ${W_P} && nohup ls > /dev/null > /dev/tty | cat`, `cd ${W_P} && nohup ls >&2 | cat`], 'deny');
+  w902([`cd ${W_P} && nohup ls | cat`, `cd ${W_P} && nohup ls 2>&1 | wc -l`, `cd ${W_P} && nohup ls > /dev/tty > /dev/null | cat`], 'allow');
+});

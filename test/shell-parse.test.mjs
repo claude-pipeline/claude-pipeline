@@ -1769,3 +1769,17 @@ test('#1029: a glued -qc"TEXT" / -qcTEXT cluster emits TEXT as the child command
   assert.ok(argvs('script -qc"git status"').includes('git status'));
   assert.ok(!argvs('script -qc"git status" /dev/null').includes('git status /dev/null'));
 });
+
+// PR #1163 round 1 (R1-B1..B5): leftovers of the script option reading. Failures caught: (B1) a literal long option with no -c child dropped both log files from the write checks; (B2) an expansion inside an option
+// cluster (`-q"$FLAGS"`) discarded the timing log already read; (B3) a dash-prefixed log name (`--log-out -capture.log`) was read as a glued -c and hid the real `-c date`; (B4) an expansion in a long option's VALUE
+// kept the BSD reading, so `-q` became a candidate output file; (B5) `-qctsc /dev/null` took `/dev/null` for the command.
+test('PR #1163 R1: script wrapper outputs and -c child across literal long options, expansions and dash-prefixed values', () => {
+  assert.deepEqual(outsOf('script --log-timing timing.log session.log'), ['timing.log', 'session.log']); // B1
+  assert.ok(outsOf('script --log-timing timing.log -q"$FLAGS" -c true /dev/null').includes('timing.log')); // B2
+  assert.ok(argvs('script --log-out -capture.log -c date').includes('sh -c date')); // B3
+  assert.ok(!argvs('script --log-out -capture.log -c date').includes('sh -c apture.log'));
+  assert.ok(!outsOf('script --command="echo $HOME" -q /dev/null').includes('-q')); // B4
+  assert.ok(outsOf('script --$X -q /dev/null ls').includes('-q'), 'control (#1009): an expansion in the option NAME keeps the BSD candidates');
+  assert.ok(argvs('script -qctsc /dev/null').includes('tsc')); // B5
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'), 'control (#1029)');
+});
