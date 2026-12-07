@@ -18,6 +18,7 @@ import { envWithGhDir, runShellAsync } from './proc.mjs';
 import { canonicalPath, samePath } from './paths.mjs';
 import { gitCommonDir } from './repo.mjs';
 import { approvalGap } from '../hooks/lib/owner-go.mjs';
+import { defaultNotify } from './queue-sweep.mjs';
 
 const CONFIRM_MS = 60_000; // GitHub shows the entry within this long of an accepted enqueue, or the enqueue failed
 const OUTPUT_LINES = 20;
@@ -177,9 +178,12 @@ export { failingChecksOn };
 //   onBeforeAttempt({ rec }) / onTerminal({ kind, rec }): the two SEAMS for the needs-human hold (no-ops by default; merge.mjs wires them). onBeforeAttempt writes the
 //   lifted hold to the record before every attempt; onTerminal runs at an unmerged end (removed / blocked / closed / head-moved) BEFORE the record ends and may return
 //   { fields, keepOpen }: `fields` join the refusal (holdRestored ...), `keepOpen` leaves the record live (the label could not be put back: the next settle retries).
+//   notify(text) / emitEvent(line): the side channel for the first removal (#487): a notice (stderr line, queue-removal-notices.log, a banner) and one `pipeline-event` line on
+//   stderr (which the job log holds, and `P job wait --until-done` wakes on). Neither changes what the route does.
 export function createQueueRoute({
   gh, root, config, pr, head, route = null, env = process.env, refuse, track = { started() {}, ended() {} }, approval, extra = {}, recheck,
   onBeforeAttempt = async () => {}, onTerminal = async () => {}, headOf, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now, log = () => {},
+  notify = defaultNotify({ env, event: 'queue-removal' }), emitEvent = (line) => process.stderr.write(`${line}\n`),
 }) {
   const timing = queueTiming(env);
   const repo = gh.repo().slug;
@@ -229,6 +233,15 @@ export function createQueueRoute({
     return refusal('queue-removed', [`PR #${pr} was removed from the merge queue (reason ${reason})${requeued > 0 ? ' after one automatic re-queue' : ''}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}${why ? `; ${why}` : ''}`], {
       removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...(same ? { sameFailureTwice: true } : {}), ...holdFields,
     });
+  };
+  // The first removal, said at once (#487), whatever the reason main re-queues on. A side channel only: it never returns, throws or changes the route.
+  const announceFirstRemoval = (removal) => {
+    try {
+      const reason = removal?.reason ?? 'unknown';
+      const failing = failingChecksOn(gh, removal?.beforeCommit);
+      notify(`PR #${pr} was removed from the merge queue (reason ${reason}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}); re-queued once, still watching`);
+      emitEvent(`pipeline-event ${new Date(now()).toISOString()} queue-removed-once ${JSON.stringify({ pr, reason, failing, head })}`);
+    } catch { /* the notice is best effort: the re-queue goes on */ }
   };
   const unmergedEnd = async (kind) => {
     // A head move over a live record: an entry at the new head (queued from another checkout or the GitHub UI) is tracked from here on, as settleRecord does for the
@@ -496,6 +509,7 @@ export function createQueueRoute({
               }
               requeued = 1;
               log(`PR #${pr}: re-queuing it once (the group's checks removed it)`);
+              announceFirstRemoval(w.removal);
               continue;
             }
             // (a watch resumed from a worktree at another head than the queued one follows the record's head and is never re-queued from here: #230. A removal that

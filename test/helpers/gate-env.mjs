@@ -17,6 +17,8 @@ const bin = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'pipeline'
 export const PR = 12;
 // The merge commands take a per-PR lock: the CLI runs get a private lock directory and machine id, never the developer's real ones.
 export const LOCK_DIR = mkdtempSync(join(tmpdir(), 'gate-env-locks-'));
+// The queue's first-removal notice (queue-removal-notices.log + a macOS banner) goes to a private log directory, never the developer's, and shows no banner.
+export const LOG_DIR = mkdtempSync(join(tmpdir(), 'gate-env-logs-'));
 // The agent-log line ends with the weekly Codex figure from the account's usage ledger: these tests (and the in-process summary runs, which read
 // process.env) get an empty ledger of their own, never the developer's real one or one other test files fill.
 process.env.PIPELINE_CODEX_USAGE_FILE = join(LOCK_DIR, 'codex-usage.jsonl');
@@ -39,7 +41,7 @@ export function cliEnv(fake, env = {}) {
   for (const k of ['PIPELINE_LEASE_HOLDER', 'PIPELINE_REVIEW_LEASE_DIR', 'PIPELINE_ADMISSION_WAIT_MS']) delete ambient[k];
   ambient.NODE_TEST_CONTEXT ??= 'child-v8';
   // PIPELINE_MERGEABLE_PAUSE_MS shortens the 2 s wait between `mergeable: UNKNOWN` re-reads (it can never lengthen it).
-  return { ...ambient, PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_LOCK_DIR: LOCK_DIR, PIPELINE_MACHINE_ID: 'gate-env-test-machine', ...(fake?.env ?? {}), ...createFakeCodex().env, ...env };
+  return { ...ambient, PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_LOCK_DIR: LOCK_DIR, PIPELINE_MACHINE_ID: 'gate-env-test-machine', PIPELINE_NO_BANNER: '1', PIPELINE_PRUNE_LOG_DIR: LOG_DIR, ...(fake?.env ?? {}), ...createFakeCodex().env, ...env };
 }
 
 // Spawns the real CLI inside `dir` against a fake gh. PIPELINE_* switches of the caller are scrubbed so a developer

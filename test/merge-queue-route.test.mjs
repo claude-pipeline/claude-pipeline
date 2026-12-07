@@ -160,6 +160,53 @@ test('removed once (group checks): the same head is re-queued once, then merged;
   never(s, /--disable-auto/, 'auto-merge is never touched');
 });
 
+// #487: the first removal used to be reported only when the job ended (about 25 min later). A side-channel notice + a machine-readable event line, and the
+// watch itself (the re-queue, the count, the result) stays exactly as it was.
+const eventLines = (r) => r.stderr.split('\n').filter((l) => l.startsWith('pipeline-event '));
+const logDir = () => mkdtempSync(join(tmpdir(), 'cp-queue-notices-'));
+
+test('#487: the first removal is reported at once (event line + notice naming the failing check) and the run still re-queues and merges as before', () => {
+  const dir = logDir();
+  const first = [added(), removed('failed_checks')];
+  const s = world({ env: { PIPELINE_PRUNE_LOG_DIR: dir, PIPELINE_NO_BANNER: '1' }, after: [[Q(), OUT(first)], [Q(1, [...first, added()]), M()]] });
+  const r = s.run();
+  const events = eventLines(r);
+  assert.equal(events.length, 1, r.stderr);
+  const m = /^pipeline-event (\S+) queue-removed-once (\{.*\})$/.exec(events[0]);
+  assert.ok(m, events[0]);
+  assert.ok(Math.abs(Date.parse(m[1]) - Date.now()) < 120_000 && m[1] === new Date(m[1]).toISOString(), 'an ISO time');
+  assert.deepEqual(JSON.parse(m[2]), { pr: PR, reason: 'failed_checks', failing: ['ci: failure'], head: s.head });
+  const notices = readFileSync(join(dir, 'queue-removal-notices.log'), 'utf8').trim().split('\n');
+  assert.equal(notices.length, 1, 'one notice');
+  assert.match(notices[0], /PR #12 was removed from the merge queue \(reason failed_checks; failing: ci: failure\); re-queued once, still watching/);
+  assert.match(r.stderr, /^queue-removal: PR #12 was removed from the merge queue/m);
+  // the queue flow is untouched: one re-queue of the same head, merged, stdout still ONE json object
+  assertExit(r, 0);
+  assert.deepEqual(JSON.parse(r.stdout), r.json);
+  assert.equal(r.json.merged, true);
+  assert.equal(r.json.requeued, 1);
+  assert.equal(s.enqueueCalls().length, 2);
+  assert.equal(s.record().attempts, 2);
+  assert.equal(s.record().terminal, 'merged');
+});
+
+test('#487: a removal that is not re-queued (second removal, or a manual dequeue) emits no queue-removed-once event; the second removal of a re-queued head adds none', () => {
+  const env = { PIPELINE_PRUNE_LOG_DIR: logDir(), PIPELINE_NO_BANNER: '1' };
+  const first = [added(), removed('failed_checks')];
+  const second = [...first, added(), removed('failed_checks', QUEUE_COMMIT_2)];
+  const twice = world({ env, after: [[Q(), OUT(first)], [Q(1, [...first, added()]), OUT(second)]] });
+  const r = twice.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-removed');
+  assert.equal(eventLines(r).length, 1, 'only the first removal (the one that was re-queued) is announced');
+  const hand = world({ env, after: [[Q(), OUT([added(), removed('manual')])]] });
+  const h = hand.run();
+  assertExit(h, 1);
+  assert.equal(h.json.requeued, 0);
+  assert.deepEqual(eventLines(h), [], 'no re-queue, no event');
+  assert.doesNotMatch(h.stderr, /queue-removal:/);
+});
+
 // #244: the wait used to print nothing. Progress goes to stderr, one "merge: " line each; stdout stays the ONE JSON result a script parses.
 test('P merge in queue mode narrates the wait on stderr (heartbeat, removal, re-queue, merge) and stdout is still exactly one JSON object (#244)', () => {
   const first = [added(), removed('failed_checks')];
