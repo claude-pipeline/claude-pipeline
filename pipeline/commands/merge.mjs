@@ -34,7 +34,7 @@ import { hashBranch } from '../lib/risk.mjs';
 const trustedBranchOf = (gate) => (typeof gate?.trustedBranch === 'string' && gate.trustedBranch !== '' ? gate.trustedBranch : undefined);
 import { QueueUnreadable, clearSessionHold, endRecord, guardLinks, guardQueuedCapMs, guardRerunGraceMs, holdOnSignal, predatesQueueMessage, queueCatchUpState, queueModeFor, readQueueRecord, recordOwnsHold, recordedHold, recoverQueuedLift, repeatedFailure, restoreHoldLabel, setHold, settleGuardStatuses, SAME_FAILURE_MESSAGE } from '../lib/merge-queue.mjs';
 import { approvalGapSince, createQueueRoute, queueTiming, isDefaultMergeCommand, gateFreshSince, recheckGated, recheckOwnerGo, restoreHoldOnTerminal } from '../lib/queue-route.mjs';
-import { bestEffortSweep } from '../lib/queue-sweep.mjs';
+import { bestEffortSweep, defaultNotify } from '../lib/queue-sweep.mjs';
 import { checkHolds, holdBeforeUpdate, holdGate, holdGateFrom, holdsConfigured, queuedBehindFrom, queuedBehindRefusal, recordSuccessor, releaseHold, unreleasedWarning } from '../lib/merge-hold.mjs';
 
 export const meta = {
@@ -112,7 +112,11 @@ const liveRecordHold = (root, pr) => {
 };
 
 // Progress for whoever is watching the terminal: stderr only (stdout stays the one JSON result), one line each.
-const progress = (line) => process.stderr.write(`merge: ${line}\n`);
+// (The job's stderr is its log, and `job wait --until-done` reads a line of it as an event: text that came from GitHub (check names) is flattened to one line.)
+const flat = (text) => String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ');
+const progress = (line) => process.stderr.write(`merge: ${flat(line)}\n`);
+// The first-removal side channel (#487) for createQueueRoute: the notice (stderr, queue-removal-notices.log, a banner) and the `pipeline-event` line.
+const removalSeams = (env) => ({ notify: defaultNotify({ env, event: 'queue-removal' }), emitEvent: (line) => process.stderr.write(`${line}\n`) });
 
 // An entry already exists (a re-run, or a restarted job): watch it, with the run record showing it. Nothing is gated again and nothing is enqueued.
 async function watchOnly({ route, gh, pr, head }) {
@@ -201,6 +205,7 @@ export const run = guarded(async (argv, ctx) => {
     if (queue.on) {
       route = createQueueRoute({
         gh, root, config, pr, head: gate.head, route: 'gated', env: ctx.env ?? process.env, refuse, track, log: progress,
+        ...removalSeams(ctx.env ?? process.env),
         approval,
         // (a watch-only resume returns before the run record is read: the live record says whether the enqueue stood on the owner's word, and then the word must still be on record, as for the sweep: R2-F1)
         recheck: () => queueRecheckGated({ root, config, pr, gh, ctx, gate, ownerApproved: values['owner-approved-head'] !== undefined || readQueueRecord(root, pr)?.approval?.ownerRequired === true }),
@@ -358,7 +363,7 @@ export const run = guarded(async (argv, ctx) => {
       }
 
       // 4q. Queue mode: enqueue the approved head (or run the repo's own enqueueing command), watch the entry, re-queue once.
-      if (queue.on) return route.enqueueAndWatch({ requeue: pre.requeue === true });
+      if (queue.on) return route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
 
       // 4. Merge with the approved head (fill is strict: a missing {sha} throws instead of merging whatever head exists).
       const { waitMs, pollMs } = mergeTiming(config, ctx.env ?? process.env);
@@ -510,7 +515,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
   // this run lifted, else the one a live record still owns, so a resumed watch (which returns before the live scan) can re-queue too.
   const rechecker = () => queueRecheckOwnerGo({ root, config, pr, gh, ctx, head, repo, hold: hold ?? liveRecordHold(root, pr) });
   if (queue.on) {
-    route = createQueueRoute({ gh, root, config, pr, head, route: 'owner-go', env: ctx.env ?? process.env, refuse, track, extra, approval, log: progress, recheck: () => rechecker(), ...queueHoldSeams({ gh, root, pr, getHold: () => hold }) });
+    route = createQueueRoute({ gh, root, config, pr, head, route: 'owner-go', env: ctx.env ?? process.env, refuse, track, extra, approval, log: progress, ...removalSeams(ctx.env ?? process.env), recheck: () => rechecker(), ...queueHoldSeams({ gh, root, pr, getHold: () => hold }) });
     pre = await route.precheck();
     if (pre.done) return pre.done;
     Object.assign(carried, pre.holdFields);
@@ -633,7 +638,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
     return late.length > 0 ? refuse('pre-merge', late, { head }) : null;
   };
   // Queue mode: the enqueue replaces the merge command; the lift / restore wrapper below is unchanged (the hold builder's seam: lib/queue-route.mjs onBeforeAttempt / onTerminal).
-  const queueStep = async () => (await settleGuards()) ?? route.enqueueAndWatch({ requeue: pre.requeue === true });
+  const queueStep = async () => (await settleGuards()) ?? route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
   const directStep = async (running) => (await settleGuards()) ?? mergeAndWait(running);
   const mergeStep = queue.on ? queueStep : directStep;
   if (hold === null) {

@@ -178,6 +178,131 @@ test('job wait --until-done waits past the foreground cap value and returns done
   assert.equal(cliSync(repo.dir, ['job', 'wait', 'slow2', '--until-done']).json.state, 'done');
 });
 
+// #487: the merge job prints one `pipeline-event` line at a merge queue's first removal and keeps running; a session waiting on it must hear that at once.
+// A job that prints the event `afterMs` after it starts (stamped then, like the merge job) and ends `endMs` after it starts.
+const eventJob = (afterMs, endMs) => `const e={pr:12,reason:'failed_checks',failing:['ci: failure']};setTimeout(()=>console.error('pipeline-event '+new Date().toISOString()+' queue-removed-once '+JSON.stringify(e)),${afterMs});setTimeout(()=>{},${endMs})`;
+
+test('wait --until-done wakes on a pipeline-event printed during the wait (job still running); the next wait does not wake on that same event; a plain wait ignores events', async (t) => {
+  const cwd = scratch(t);
+  start('ev', node(eventJob(500, 3500)), { cwd });
+  const woke = await waitJob('ev', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running', 'the job keeps running');
+  assert.equal(woke.event.name, 'queue-removed-once');
+  assert.equal(Number.isNaN(Date.parse(woke.event.time)), false);
+  assert.deepEqual(woke.event.data, { pr: 12, reason: 'failed_checks', failing: ['ci: failure'] });
+  // a wait that begins after the event runs to the end of the job instead of waking again on it
+  const next = await waitJob('ev', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(next.state, 'done');
+  assert.equal('event' in next, false);
+  // without --until-done nothing wakes: the whole wait runs to done even though the event is printed 300 ms in
+  start('ev2', node(eventJob(300, 1500)), { cwd });
+  const plain = await waitJob('ev2', { cwd, timeoutMs: 15_000, ...FAST });
+  assert.equal(plain.state, 'done');
+});
+
+// A log line still being written (no newline yet) is no event: waking on "pipeline-event <time> <name>" with its JSON missing would return data null, and the cursor would
+// then pass the finished line.
+const fragmentJob = `const t=new Date().toISOString();setTimeout(()=>process.stderr.write('pipeline-event '+t+' queue-removed-once '),500);setTimeout(()=>process.stderr.write(JSON.stringify({pr:12})+'\\n'),2500);setTimeout(()=>{},4500)`;
+
+test('wait --until-done does not wake on an unterminated pipeline-event fragment; it wakes once the line is complete', async (t) => {
+  const cwd = scratch(t);
+  start('frag', node(fragmentJob), { cwd });
+  const t0 = Date.now();
+  const woke = await waitJob('frag', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running');
+  assert.deepEqual(woke.event.data, { pr: 12 }, 'the event carries its JSON');
+  assert.ok(Date.now() - t0 >= 2000, 'not woken by the fragment written at 500 ms');
+});
+
+// R2-F1: the relaunched merge job prints its event within seconds of `job start`, usually BEFORE the session's wait process exists; a wait must still hear it, once.
+// A wait that returns an event leaves a per-run cursor; the next run of the job starts fresh. A far-future stamp must not hide a later event.
+const FUTURE_JOB = `const L=(n,t)=>console.error('pipeline-event '+t+' '+n+' {}');L('first','2999-01-01T00:00:00.000Z');setTimeout(()=>L('second',new Date().toISOString()),1500);setTimeout(()=>{},4000)`;
+test('an event printed before the wait begins wakes it at once; a second wait does not get it again; a new run starts fresh', async (t) => {
+  const cwd = scratch(t);
+  start('pre', node(eventJob(0, 6000)), { cwd });
+  await new Promise((r) => setTimeout(r, 1500)); // the event is in the log before any wait exists
+  const t0 = Date.now();
+  const woke = await waitJob('pre', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running');
+  assert.equal(woke.event?.name, 'queue-removed-once');
+  assert.ok(Date.now() - t0 < 1000, 'answered at once, not at the end of the job');
+  const again = await waitJob('pre', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(again.state, 'done', 'the same event does not wake a second wait');
+  // a new run of the same job name clears the cursor: its event wakes its wait
+  start('pre', node(eventJob(0, 6000)), { cwd });
+  await new Promise((r) => setTimeout(r, 1500));
+  const fresh = await waitJob('pre', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(fresh.state, 'running');
+  assert.equal(fresh.event?.name, 'queue-removed-once');
+});
+
+test('a plain wait never moves the event cursor; events are answered one per wait in log order, a far-future stamp hides nothing', async (t) => {
+  const cwd = scratch(t);
+  start('cur', node(FUTURE_JOB), { cwd });
+  await new Promise((r) => setTimeout(r, 1000));
+  const plain = await waitJob('cur', { cwd, timeoutMs: 100, ...FAST });
+  assert.equal(plain.state, 'running');
+  const one = await waitJob('cur', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(one.event?.name, 'first', 'the plain wait left it for this one');
+  const two = await waitJob('cur', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(two.state, 'running');
+  assert.equal(two.event?.name, 'second', 'a stamp in the year 2999 on the first did not hide the next');
+});
+
+// R3-B2: a waiter that stalled after its run check can write its run's cursor into the directory of the run that replaced it; the new run's first event must still wake its wait.
+test('an event cursor left by another run (or one with no runId) does not hide the new run\'s first event', async (t) => {
+  const cwd = scratch(t);
+  const started = start('stale', node(eventJob(0, 6000)), { cwd });
+  await new Promise((r) => setTimeout(r, 1500));
+  writeFileSync(join(started.jobDir, 'event-cursor.json'), JSON.stringify({ end: 1_000_000, runId: 'an-earlier-run' }));
+  const woke = await waitJob('stale', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.event?.name, 'queue-removed-once');
+  writeFileSync(join(started.jobDir, 'event-cursor.json'), JSON.stringify({ end: 1_000_000 }));
+  const legacy = await waitJob('stale', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(legacy.event?.name, 'queue-removed-once', 'a cursor with no runId is absent');
+});
+
+// R4-B1: a job whose meta.json has no runId (an older runner) reads as runId null; its cursor must still move past the event it answered.
+test('a job whose meta.json has no runId answers its first event, then its second, not the first twice', async (t) => {
+  const cwd = scratch(t);
+  const started = start('norunid', node(`const L=(n)=>console.error('pipeline-event '+new Date().toISOString()+' '+n+' {}');L('first');setTimeout(()=>L('second'),2500);setTimeout(()=>{},6000)`), { cwd });
+  await new Promise((r) => setTimeout(r, 700));
+  const metaFile = join(started.jobDir, 'meta.json');
+  const { runId, ...noRunId } = JSON.parse(readFileSync(metaFile, 'utf8'));
+  writeFileSync(metaFile, JSON.stringify(noRunId));
+  const one = await waitJob('norunid', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(one.event?.name, 'first');
+  const two = await waitJob('norunid', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(two.state, 'running');
+  assert.equal(two.event?.name, 'second');
+});
+
+// R2-B2: JSON.stringify leaves U+2028 / U+2029 raw in a payload (a failed check's name); a line split on LF only is still one event.
+test('an event whose JSON holds U+2028 / U+2029 wakes the wait', async (t) => {
+  const cwd = scratch(t);
+  const js = "console.error('pipeline-event '+new Date().toISOString()+' queue-removed-once '+JSON.stringify({failing:['a\\u2028b\\u2029c']}));setTimeout(()=>{},3000)";
+  start('sep', node(js), { cwd });
+  const woke = await waitJob('sep', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running');
+  assert.deepEqual(woke.event?.data, { failing: ['a\u2028b\u2029c'] });
+});
+
+test('job wait --until-done (the CLI) returns running + event, exit 0, and the job is still running; --timeout does not', (t) => {
+  const repo = repoWith();
+  // the job is still running at the end: wait it out, Windows will not remove a directory that is a live process's cwd
+  t.after(() => { cliSync(repo.dir, ['job', 'wait', 'ev', '--until-done']); repo.cleanup(); });
+  repo.write('ev.mjs', `${eventJob(2500, 9000)}\n`); // (a script file: the command guard reads the arrow in -e text as a redirect)
+  const st = cliSync(repo.dir, ['job', 'start', 'ev', '--', 'node', 'ev.mjs']);
+  assert.equal(st.code, 0, st.stdout + st.stderr);
+  const r = cliSync(repo.dir, ['job', 'wait', 'ev', '--until-done']);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(r.json.state, 'running');
+  assert.equal(r.json.event.name, 'queue-removed-once');
+  assert.equal(r.json.event.data.pr, 12);
+  assert.equal(cliSync(repo.dir, ['job', 'read', 'ev']).json.state, 'running');
+  assert.equal(cliSync(repo.dir, ['job', 'wait', 'ev', '--timeout', '1']).json.event, undefined);
+});
+
 test('job wait --until-done: limits are validated; --max-minutes alone and --timeout together are usage errors', (t) => {
   const repo = repoWith();
   t.after(() => repo.cleanup());
