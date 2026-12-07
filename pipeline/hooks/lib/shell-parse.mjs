@@ -764,7 +764,7 @@ function scriptOutputs(argv) {
       if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
       let step = 1;
       let seenExp = false; // (R5-B1: the letters after an expansion may be a variable name, no options; the t / T / c step below still reads them)
-      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
+      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) { step = 2; if (seenExp && argv[i + 1] !== undefined) cands.push(argv[i + 1]); } break; } } // (-c: util-linux's command word, never the file; R6-B1: after an expansion the letter may be part of a variable name, so the next word is no proven option value and stays a candidate)
       i += step;
     }
     if (longOpt || help) { /* no BSD reading */ }

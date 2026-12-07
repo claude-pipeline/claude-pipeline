@@ -1809,6 +1809,10 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
   assert.deepEqual(outsOf('script -O$X session.log ls'), ['$X']);
   // (the t / T / c step reading is unchanged by an expansion: a trailing t still takes the next word, so the file is the one after it)
   assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls');
+  // (R6-B1) a trailing t / T / c after an expansion is an unknown: `$opt` may be a variable named `opt` (unset: BSD runs `-q session.log ls`), so the next word stays a transcript candidate beside the one a t value would leave
+  for (const l of ['script -q$opt session.log ls', 'script -q"$opt" session.log ls', 'script -q${X}T session.log ls', 'script -q$Xc session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0'), 'script -q$Xt 0 session.log ls (the variable-name reading: 0 is the file)');
+  assert.ok(!outsOf('script -qt session.log ls').includes('session.log'), 'a literal trailing t still takes its value');
 });
 
 // (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
