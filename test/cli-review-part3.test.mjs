@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, utimesSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, utimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -17,7 +17,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, fakeGhPath, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { contentHash } from '../pipeline/lib/git.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
-import { currentContentHash, excerptWindow, reviewBaseRef } from '../pipeline/lib/review-context.mjs';
+import { currentContentHash, excerptWindow, reviewBaseRef, setAsideRemedy } from '../pipeline/lib/review-context.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
@@ -461,6 +461,264 @@ test('state discard-round: a gh outage is exit 3 and nothing is moved', (t) => {
   assertExit(w.cli(['state', 'discard-round', '--round', '2', '--pr', '7']), 3);
   assert.equal(w.state().rounds.length, 2);
   assert.deepEqual(staleDirs(w), []);
+});
+
+// #470: a worktree reused for a new PR still holds the merged PR's review files; every command then says state-pr-mismatch and there was no way out but deleting files by hand.
+const setAsideWorld = (t, { prState = 'MERGED', branchPrs = [{ number: 9 }] } = {}) => {
+  const { w } = publishedWorld(t);
+  const script = JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'));
+  w.fake.setScript([{ match: '^pr view 7 --json state', stdoutJson: { state: prState } }, { match: '^pr list --head feat/x', stdoutJson: branchPrs }, ...script]);
+  return w;
+};
+const reviewEntries = (w) => readdirSync(join(w.repo.dir, '.review')).sort();
+
+test('state set-aside: the merged PR\'s review files move into .review/archive/pr<N>-<time>/ and the root holds no state', (t) => {
+  const w = setAsideWorld(t);
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.movedTo, /^\.review\/archive\/pr7-\d{8}T\d{6}Z$/);
+  assert.deepEqual([...r.json.moved].sort(), before);
+  assert.deepEqual(reviewEntries(w), ['archive']);
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'state.json')));
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'round-1', 'codex.json')));
+});
+
+test('state set-aside: refuses (nothing moved) while PR is still open, for another PR\'s state, and when the branch\'s open PR is the one named', (t) => {
+  const open = setAsideWorld(t, { prState: 'OPEN' });
+  const before = reviewEntries(open);
+  const stillOpen = open.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(stillOpen, 2, stillOpen.stderr + stillOpen.stdout);
+  assert.equal(stillOpen.json.error, 'pr-not-finished');
+  assert.deepEqual(reviewEntries(open), before);
+
+  const w = setAsideWorld(t);
+  const wrong = w.cli(['state', 'set-aside', '--pr', '8']);
+  assertExit(wrong, 2, wrong.stderr + wrong.stdout);
+  assert.equal(wrong.json.error, 'state-pr-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+
+  const same = setAsideWorld(t, { branchPrs: [{ number: 7 }] });
+  const own = same.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(own, 2, own.stderr + own.stdout);
+  assert.equal(own.json.error, 'branch-pr-is-old');
+  assert.deepEqual(reviewEntries(same), before);
+});
+
+test('state set-aside: a gh outage is exit 3 and nothing is moved', (t) => {
+  const w = setAsideWorld(t);
+  const before = reviewEntries(w);
+  w.fake.setScript([{ match: '.', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 3);
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+// R1-B2: the GitHub answers are about a number in the repository gh resolves NOW; a state made for another repository (an inherited GH_REPO, a changed gh default) must not be archived on them.
+test('state set-aside: refuses (nothing moved) when gh resolves another repository than the one the state was made for', (t) => {
+  const w = setAsideWorld(t);
+  editState(w, (s) => { s.repo = 'other/elsewhere'; });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'state-repo-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+// R3-B5: owner/name is only a repository within one GitHub server; a closed PR of the same number on another server must not authorize the move of an open PR's files.
+test('state set-aside: the state records the host it was made on; another host refuses, and an older host-less state is refused whatever host gh resolves', (t) => {
+  const onHost = (w, host) => w.fake.setScript([{ match: '^repo view', stdoutJson: { ...REPO_VIEW, url: `https://${host}/acme/widgets` } }, ...JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'))]);
+  const w = setAsideWorld(t);
+  assert.equal(w.state().host, 'github.com'); // recorded where the state was created
+  const before = reviewEntries(w);
+  editState(w, (s) => { s.host = 'ghe.example.com'; });
+  const other = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(other, 2, other.stderr + other.stdout);
+  assert.equal(other.json.error, 'state-repo-mismatch');
+  assert.match(other.json.message, /ghe\.example\.com/);
+  assert.deepEqual(reviewEntries(w), before);
+
+  editState(w, (s) => { delete s.host; });
+  onHost(w, 'ghe.example.com');
+  const hostless = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(hostless, 2, hostless.stderr + hostless.stdout);
+  assert.equal(hostless.json.error, 'state-repo-mismatch');
+  assert.match(hostless.json.message, /by hand/);
+  assert.match(hostless.json.message, /job read --repo '[^']+' NAME/); // R7-B1: the worktree root is one quoted argument
+  assert.match(hostless.json.message, /state lost AND a number for elapsedMs/); // R7-B2: a dead runner with no exit record counts as finished
+  assert.deepEqual(reviewEntries(w), before);
+
+  // R4-B1: an older state (no host) is refused even when gh resolves github.com: the PR number it was made for may be on another server
+  onHost(w, 'github.com');
+  const hostlessGithub = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(hostlessGithub, 2, hostlessGithub.stderr + hostlessGithub.stdout);
+  assert.equal(hostlessGithub.json.error, 'state-repo-mismatch');
+  assert.match(hostlessGithub.json.message, /by hand/);
+  assert.deepEqual(reviewEntries(w), before);
+
+  editState(w, (s) => { s.host = 'github.com'; });
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0); // the recorded host matches: passes
+});
+
+// R4-B2: the PR lookups are pinned to the repository that passed the owner/name + host check, so a later change of gh's default (GH_REPO, another remote) cannot answer for another one.
+test('state set-aside: both PR lookups carry the repository that passed the check', (t) => {
+  const w = setAsideWorld(t);
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0);
+  const calls = w.fake.lines();
+  assert.ok(calls.some((l) => /^pr view 7 --json state(\s|$)/.test(l) && l.endsWith(' --repo github.com/acme/widgets')), calls.join('\n'));
+  assert.ok(calls.some((l) => /^pr list --head feat\/x /.test(l) && l.endsWith(' --repo github.com/acme/widgets')), calls.join('\n'));
+});
+
+// R1-B3 / R1-F2: a job of this worktree that is running (or starting) while the files are set aside loses its folder (no exit.json is ever written, every waiter reads "missing").
+test('state set-aside: refuses (nothing moved) while a job of this worktree is running or starting', (t) => {
+  const w = setAsideWorld(t);
+  const jobs = join(w.repo.dir, '.review', 'jobs');
+  mkdirSync(join(jobs, 'x'), { recursive: true });
+  writeFileSync(join(jobs, 'x', 'meta.json'), JSON.stringify({ name: 'x', runnerPid: process.pid, startedAt: new Date().toISOString() }));
+  const before = reviewEntries(w);
+  const running = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(running, 2, running.stderr + running.stdout);
+  assert.equal(running.json.error, 'job-running');
+  assert.deepEqual(reviewEntries(w), before);
+
+  rmSync(join(jobs, 'x'), { recursive: true });
+  mkdirSync(join(jobs, 'y.starting'));
+  const starting = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(starting, 2, starting.stderr + starting.stdout);
+  assert.equal(starting.json.error, 'job-running');
+  assert.deepEqual(reviewEntries(w), before);
+
+  // and a finished job does not block
+  rmSync(join(jobs, 'y.starting'), { recursive: true });
+  mkdirSync(join(jobs, 'z'));
+  writeFileSync(join(jobs, 'z', 'meta.json'), JSON.stringify({ name: 'z', runnerPid: process.pid, startedAt: new Date().toISOString() }));
+  writeFileSync(join(jobs, 'z', 'exit.json'), JSON.stringify({ exitCode: 0, finishedAt: new Date().toISOString() }));
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0);
+});
+
+// R1-B4: an archive link would carry the moved review files out of the worktree while movedTo still reads as a path inside it.
+test('state set-aside: refuses (nothing moved) when .review/archive is a symlink', (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  symlinkSync(outside, join(w.repo.dir, '.review', 'archive'), 'dir');
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'archive-not-a-directory');
+  assert.deepEqual(reviewEntries(w), before);
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+// R2-B2: without a recorded repository the comparison with gh's repository cannot happen, so a closed PR of the same number elsewhere must not authorize the move.
+test('state set-aside: refuses (nothing moved) when the state records no repository', (t) => {
+  const w = setAsideWorld(t);
+  editState(w, (s) => { delete s.repo; });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'state-repo-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+// R2-B4: a linked .review would make set-aside read and move another worktree's review files.
+test('state set-aside: refuses (nothing moved) when .review itself is a symlink', (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-review-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  renameSync(join(w.repo.dir, '.review'), join(outside, 'review'));
+  symlinkSync(join(outside, 'review'), join(w.repo.dir, '.review'), 'dir');
+  const before = readdirSync(join(outside, 'review')).sort();
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'review-not-a-directory');
+  assert.deepEqual(readdirSync(join(outside, 'review')).sort(), before);
+});
+
+// R2-B5: a run killed between two renames leaves its archive folder without the state file; the retry must finish into that folder, not start a second one.
+test('state set-aside: a retry after an interrupted run resumes into the same archive folder', (t) => {
+  const w = setAsideWorld(t);
+  const half = join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z');
+  mkdirSync(half, { recursive: true });
+  renameSync(join(w.repo.dir, '.review', 'round-1'), join(half, 'round-1'));
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.deepEqual(readdirSync(join(w.repo.dir, '.review', 'archive')), ['pr7-20200101T000000Z']);
+  assert.ok(existsSync(join(half, 'round-1', 'codex.json')));
+  assert.ok(existsSync(join(half, 'state.json')));
+});
+
+// R3-B1: a link named like a leftover folder must not become the destination, or the moved review files land wherever it points.
+test('state set-aside: a link named like an interrupted archive folder is not resumed into', { skip: process.platform === 'win32' }, (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-resume-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  mkdirSync(join(w.repo.dir, '.review', 'archive'), { recursive: true });
+  symlinkSync(outside, join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z'), 'dir');
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.notEqual(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.deepEqual(readdirSync(outside), []);
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'state.json')));
+});
+
+// R3-B2: resuming into a folder that already holds a same-named entry would replace the archived copy (a file) or fail on every retry (a non-empty folder).
+test('state set-aside: a leftover archive folder that holds a same-named entry is not resumed into; both copies are kept', (t) => {
+  const w = setAsideWorld(t);
+  const half = join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z');
+  mkdirSync(join(half, 'round-1'), { recursive: true });
+  writeFileSync(join(half, 'round-1', 'old.txt'), 'archived first');
+  writeFileSync(join(half, 'final-gate.json'), 'archived first');
+  writeFileSync(join(w.repo.dir, '.review', 'final-gate.json'), 'regenerated');
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.notEqual(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.equal(readFileSync(join(half, 'final-gate.json'), 'utf8'), 'archived first');
+  assert.equal(readFileSync(join(half, 'round-1', 'old.txt'), 'utf8'), 'archived first');
+  assert.equal(readFileSync(join(w.repo.dir, r.json.movedTo, 'final-gate.json'), 'utf8'), 'regenerated');
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'round-1', 'codex.json')));
+  assert.deepEqual(reviewEntries(w), ['archive']);
+});
+
+// R1-B5: a rename that fails midway used to leave the files split between the review folder and the archive (and, once the state file had moved, a retry answered no-state).
+// A read-only folder cannot be moved to another parent (EACCES), which stands in for a transient Windows rename failure.
+test('state set-aside: a rename that fails moves back what already moved and exits 1', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+  const w = setAsideWorld(t);
+  writeFileSync(join(w.repo.dir, '.review', 'aaa-note.txt'), 'x'); // sorts before round-1, so it has moved when round-1 fails
+  const stuck = join(w.repo.dir, '.review', 'round-1');
+  chmodSync(stuck, 0o555);
+  t.after(() => { try { chmodSync(stuck, 0o755); } catch { /* the retry moved it */ } });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'set-aside-failed');
+  assert.match(r.json.message, /moved back/);
+  assert.deepEqual(reviewEntries(w), before);
+  assert.equal(w.state().pr, 7);
+  chmodSync(stuck, 0o755);
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0); // the retry works
+});
+
+test('state-pr-mismatch messages name the set-aside remedy', (t) => {
+  const { w } = publishedWorld(t);
+  const r = w.cli(['state', 'discard-round', '--round', '1', '--pr', '8']);
+  assert.equal(r.json.error, 'state-pr-mismatch');
+  assert.match(r.json.message, /pipeline state set-aside --pr 7/);
+  assert.match(r.json.message, /merged or closed/);
+  // the first command of the review flow (checkIdentity of round codex) names it too
+  const round = w.cli(['round', 'codex', '--pr', '8', '--round', '2']);
+  assert.equal(round.json.error, 'identity-mismatch', round.stderr + round.stdout);
+  assert.match(round.json.message, /pipeline state set-aside --pr 7/);
+});
+
+// R1-B6: the remedy is a command the operator runs, so a state value that is not a positive safe integer (a hand-edited state) is never put into it.
+test('setAsideRemedy: only a positive safe integer is interpolated into the command', () => {
+  assert.match(setAsideRemedy(7), /pipeline state set-aside --pr 7`/);
+  for (const bad of ['7; rm -rf ~', '7', 0, -3, 1.5, Number.NaN, 2 ** 53, null, undefined, { x: 1 }]) {
+    const text = setAsideRemedy(bad);
+    assert.match(text, /pipeline state set-aside --pr <that PR number>/, String(bad));
+    assert.doesNotMatch(text, /rm -rf|--pr 7|--pr 0|--pr -3|--pr 1\.5|NaN|undefined|null|object/, String(bad));
+  }
 });
 
 // ---- followupsPending (state outcome) ----------------------------------------------------------------------

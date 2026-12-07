@@ -35,7 +35,7 @@ import { confirmedAfterMark, linkDeferredFollowups, reuseRuled, reviewedRoundCou
 import { clickNotes } from '../hooks/lib/owner-go-click.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantConfigDirHint, ownerGrantedRounds, ownerGrantGap } from '../hooks/lib/owner-go.mjs';
 import {
-  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
+  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, setAsideRemedy, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
 } from './review-context.mjs';
 
 // What the prompt and the stored round carry of a proven resolution. The lists are cut to 50 (dropped blocks first, so a cut never
@@ -106,7 +106,7 @@ export const readReviewState = (root) => {
 export const checkRound = (st, { pr, round }) => {
   if (st && st.pr !== pr) {
     throw new Fail(EXIT.USAGE, {
-      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}`,
+      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}.${setAsideRemedy(st.pr)}`,
     });
   }
   const expected = (st?.rounds.length ?? 0) + 1;
@@ -358,10 +358,11 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   let view;
   let slug;
+  let host;
   try {
     view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName']);
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
-    if (!state) slug = gh.repo().slug;
+    if (!state) ({ slug, host } = gh.repo());
   } catch (err) {
     if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
     throw err;
@@ -473,7 +474,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
 
   return {
-    ...c, state, view, slug, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
+    ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
     baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
@@ -713,7 +714,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         }
       };
     }
-    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
+    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
     const reviewer = adm.fable || fresh?.reviewer === 'fable' ? 'fable' : 'judge';
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];
