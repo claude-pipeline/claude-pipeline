@@ -452,3 +452,4 @@ full record.
 - 2026-12-07 · #1111 · Merge queue: report the first removal at once, keep the one retry (#487) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 3) · closed · Codex 7d: 816 runs (279 high)
 - 2026-12-07 · #1159 · Merge queue: report the first removal at once and wake the waiting session (#487) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 4) · substitute 1 · awaiting-owner-merge · Codex 7d: 883 runs (302 high)
 - 2026-12-07 · #1161 · Test runner hygiene: per-run temp folder, per-file time limit, current git; verify asks a deferred step first (#197 #421 #717 #502 #105) · risk high · rounds 4 · arbiter 4 (fix-verify 2, opus 3) · awaiting-owner-merge · Codex 7d: 937 runs (316 high)
+- 2026-12-07 · #1163 · Guard: script/nohup wrapper parse leftovers and > '&1' (#1028 #1029 #1001 #1009 #1012 #900) · risk high · rounds 10 · arbiter 10 (fix-verify 7, opus 9) · awaiting-owner-merge · Codex 7d: 1033 runs (349 high)
