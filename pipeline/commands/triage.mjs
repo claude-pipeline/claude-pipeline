@@ -34,7 +34,7 @@ import {
   countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
 } from '../lib/triage.mjs';
 import {
-  currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
+  currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 import { assertCurrentAttempt, finishAttempt, modelRefusalMessage, readRoute, startAttempt, substituteEligibility, superseded, writeFinalRoute } from '../lib/route-record.mjs';
 import { catchUpIsCertain, headMoved, modelNoteFor, routeConfigFor } from '../lib/review-round.mjs';
@@ -875,7 +875,7 @@ async function secondReviewApply(values, ctx) {
 
     // The locked snapshot checks of the Codex path, against the state as it is NOW: a changed final, finding, head or an item that has a second review by now refuses.
     const state = requireState(root);
-    if (state.pr !== pr) throw fail(EXIT.FAILED, 'state-pr-mismatch', `the review state is for PR #${state.pr}, not #${pr}`);
+    if (state.pr !== pr) throw fail(EXIT.FAILED, 'state-pr-mismatch', `the review state is for PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}`);
     const round = findRound(state, n);
     const items = [];
     for (const id of route.ids) {
@@ -1099,7 +1099,7 @@ function pastRoundRequest({ pr, root, config, ctx }) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => withStateLock(root, ctx, () => {
     const state = requireState(root);
-    if (state.pr !== pr) return refuse(`the review state is for PR #${state.pr}, not #${pr}`, 'state-pr-mismatch');
+    if (state.pr !== pr) return refuse(`the review state is for PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}`, 'state-pr-mismatch');
     const { slug, host } = gh.repo();
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded approval names a repository on github.com`, 'host');
     const found = readPublished(gh, pr);

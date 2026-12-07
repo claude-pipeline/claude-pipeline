@@ -31,7 +31,7 @@ import {
   opusRoundsNeedingReview, ruledCacheFrom, staleFableRounds, validateRulings,
 } from '../lib/triage.mjs';
 import {
-  ensureRoundDir, excerptWindow, findRound, oneLine, patchRound, readFileOrFail, requireState, roundDir, sha256,
+  ensureRoundDir, excerptWindow, findRound, oneLine, patchRound, readFileOrFail, requireState, roundDir, setAsideRemedy, sha256,
   withStateLock, writeFileAtomic, writeJson,
 } from '../lib/review-context.mjs';
 
@@ -103,7 +103,7 @@ function requireStatePr(root, pr) {
   if (pr === undefined) return;
   const local = requireState(root);
   if (local.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}.${setAsideRemedy(local.pr)}` });
   }
 }
 
