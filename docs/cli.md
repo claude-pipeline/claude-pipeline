@@ -958,6 +958,10 @@ pipeline state fable-refresh --pr N [--repo DIR]
      the whole-PR range starts at the PR's merge base with its base branch at the time of the call (a base branch merged in since the last round moves it); as a defensive guard only, should the anchor become untrusted between the two reads (a ref changing concurrently), the fork point the last round recorded is kept instead
 pipeline state record-followup --id ID --url URL [--repo DIR]
 pipeline state set-outcome --outcome TEXT [--repo DIR]
+pipeline state set-aside --pr OLD [--repo DIR]
+  -> {ok, movedTo, moved}: a worktree reused for a new PR still holds the review files of the merged PR OLD (every command then refuses with state-pr-mismatch): moves everything in .review/ except archive/ into
+     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless the state belongs to PR OLD (state-pr-mismatch), no pipeline job in .review/jobs may still be running (job-running),
+     GitHub says PR OLD is merged or closed (pr-not-finished) and the branch's open PR is not OLD (branch-pr-is-old); exit 3 when GitHub cannot be reached. Runs under the review state lock
 pipeline state past-round-grant --pr N --round n [--repo DIR]
   -> {ok, round, k, grantId, claimed, saved, published, remaining}: records the owner's approval of round n, which ALREADY ran (before owner grants were recorded, so it carries none): the owner typed
      "approve round" (or "extra round", "grant round K", optionally with #N) after a reply ending with the line `triage round-request --pr N --past` printed (`🔂 Approve past review round #N: round K · head <head12> · repo owner/name`;
