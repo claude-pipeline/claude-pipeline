@@ -35,7 +35,7 @@ import { confirmedAfterMark, linkDeferredFollowups, reuseRuled, reviewedRoundCou
 import { clickNotes } from '../hooks/lib/owner-go-click.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantConfigDirHint, ownerGrantedRounds, ownerGrantGap } from '../hooks/lib/owner-go.mjs';
 import {
-  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
+  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, setAsideRemedy, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
 } from './review-context.mjs';
 
 // What the prompt and the stored round carry of a proven resolution. The lists are cut to 50 (dropped blocks first, so a cut never
@@ -106,7 +106,7 @@ export const readReviewState = (root) => {
 export const checkRound = (st, { pr, round }) => {
   if (st && st.pr !== pr) {
     throw new Fail(EXIT.USAGE, {
-      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}`,
+      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}.${setAsideRemedy(st.pr)}`,
     });
   }
   const expected = (st?.rounds.length ?? 0) + 1;

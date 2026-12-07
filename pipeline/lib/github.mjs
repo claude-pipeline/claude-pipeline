@@ -216,6 +216,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     },
 
     prView: (n, fields) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(',')]),
+    // The numbers of the OPEN PRs whose head branch is `branch` (state set-aside: the branch's own PR is not the one being put aside).
+    openPrsForBranch: (branch) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20']) ?? []).map((p) => p.number),
     prLabels: (n) => (getJson(['pr', 'view', prNumber(n), '--json', 'labels']).labels ?? []).map((l) => l.name),
 
     // The pipeline's own transitions. The global hook stops agents doing some of these directly; that is intended.

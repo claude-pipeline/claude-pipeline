@@ -167,6 +167,9 @@ export function withStateLock(root, ctx, fn, pr) {
   return n === undefined ? fn() : withReviewLock(root, n, ctx, fn);
 }
 
+// The remedy every state-pr-mismatch message ends with (#470): a worktree reused for a new PR still holds the review files of the merged one.
+export const setAsideRemedy = (statePr) => ` If PR #${statePr} is merged or closed and this worktree now holds another PR, run \`pipeline state set-aside --pr ${statePr}\` to move its review files aside.`;
+
 // ---- state access ---------------------------------------------------------------------------
 
 // No state, or state that cannot be read, is an environment problem (exit 2), never "start fresh".

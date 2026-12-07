@@ -463,6 +463,64 @@ test('state discard-round: a gh outage is exit 3 and nothing is moved', (t) => {
   assert.deepEqual(staleDirs(w), []);
 });
 
+// #470: a worktree reused for a new PR still holds the merged PR's review files; every command then says state-pr-mismatch and there was no way out but deleting files by hand.
+const setAsideWorld = (t, { prState = 'MERGED', branchPrs = [{ number: 9 }] } = {}) => {
+  const { w } = publishedWorld(t);
+  const script = JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'));
+  w.fake.setScript([{ match: '^pr view 7 --json state', stdoutJson: { state: prState } }, { match: '^pr list --head feat/x', stdoutJson: branchPrs }, ...script]);
+  return w;
+};
+const reviewEntries = (w) => readdirSync(join(w.repo.dir, '.review')).sort();
+
+test('state set-aside: the merged PR\'s review files move into .review/archive/pr<N>-<time>/ and the root holds no state', (t) => {
+  const w = setAsideWorld(t);
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.movedTo, /^\.review\/archive\/pr7-\d{8}T\d{6}Z$/);
+  assert.deepEqual([...r.json.moved].sort(), before);
+  assert.deepEqual(reviewEntries(w), ['archive']);
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'state.json')));
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'round-1', 'codex.json')));
+});
+
+test('state set-aside: refuses (nothing moved) while PR is still open, for another PR\'s state, and when the branch\'s open PR is the one named', (t) => {
+  const open = setAsideWorld(t, { prState: 'OPEN' });
+  const before = reviewEntries(open);
+  const stillOpen = open.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(stillOpen, 2, stillOpen.stderr + stillOpen.stdout);
+  assert.equal(stillOpen.json.error, 'pr-not-finished');
+  assert.deepEqual(reviewEntries(open), before);
+
+  const w = setAsideWorld(t);
+  const wrong = w.cli(['state', 'set-aside', '--pr', '8']);
+  assertExit(wrong, 2, wrong.stderr + wrong.stdout);
+  assert.equal(wrong.json.error, 'state-pr-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+
+  const same = setAsideWorld(t, { branchPrs: [{ number: 7 }] });
+  const own = same.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(own, 2, own.stderr + own.stdout);
+  assert.equal(own.json.error, 'branch-pr-is-old');
+  assert.deepEqual(reviewEntries(same), before);
+});
+
+test('state set-aside: a gh outage is exit 3 and nothing is moved', (t) => {
+  const w = setAsideWorld(t);
+  const before = reviewEntries(w);
+  w.fake.setScript([{ match: '.', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 3);
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+test('state-pr-mismatch messages name the set-aside remedy', (t) => {
+  const { w } = publishedWorld(t);
+  const r = w.cli(['state', 'discard-round', '--round', '1', '--pr', '8']);
+  assert.equal(r.json.error, 'state-pr-mismatch');
+  assert.match(r.json.message, /pipeline state set-aside --pr 7/);
+  assert.match(r.json.message, /merged or closed/);
+});
+
 // ---- followupsPending (state outcome) ----------------------------------------------------------------------
 
 test('state outcome: followupsPending is true until every ready FOLLOW-UP has an issue; a held one never counts', (t) => {

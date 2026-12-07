@@ -2,11 +2,12 @@
 // facts only the skill knows (an item was implemented, a follow-up issue exists, how the run ended). The state is the
 // only memory of the review loop, so a lost local copy is rebuilt from the PR's triage comment, which embeds it.
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
-import { mkdirSync, existsSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, existsSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { GitError, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, mergeTree, revParse } from '../lib/git.mjs';
+import { jobMayBeRunning } from '../lib/jobs.mjs';
+import { GitError, currentBranch, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, mergeTree, revParse } from '../lib/git.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
 import { fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantedRounds, ownerPastRoundHistory, ownerPastRoundRecords, verifyOwnerGrant } from '../hooks/lib/owner-go.mjs';
@@ -23,7 +24,7 @@ import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, fi
 import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
 import {
   allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef,
-  adoptPublishedGrants, roundDir, stateExtends, withStateLock,
+  adoptPublishedGrants, roundDir, setAsideRemedy, stateExtends, withStateLock,
 } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -83,6 +84,10 @@ export const meta = {
     '     the whole-PR range starts at the PR\'s merge base with its base branch at the time of the call (a base branch merged in since the last round moves it); as a defensive guard only, should the anchor become untrusted between the two reads (a ref changing concurrently), the fork point the last round recorded is kept instead',
     'pipeline state record-followup --id ID --url URL [--repo DIR]',
     'pipeline state set-outcome --outcome TEXT [--repo DIR]',
+    'pipeline state set-aside --pr OLD [--repo DIR]',
+    '  -> {ok, movedTo, moved}: a worktree reused for a new PR still holds the review files of the merged PR OLD (every command then refuses with state-pr-mismatch): moves everything in .review/ except archive/ into',
+    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless the state belongs to PR OLD (state-pr-mismatch), no pipeline job in .review/jobs may still be running (job-running),',
+    '     GitHub says PR OLD is merged or closed (pr-not-finished) and the branch\'s open PR is not OLD (branch-pr-is-old); exit 3 when GitHub cannot be reached. Runs under the review state lock',
     'pipeline state past-round-grant --pr N --round n [--repo DIR]',
     '  -> {ok, round, k, grantId, claimed, saved, published, remaining}: records the owner\'s approval of round n, which ALREADY ran (before owner grants were recorded, so it carries none): the owner typed',
     '     "approve round" (or "extra round", "grant round K", optionally with #N) after a reply ending with the line `triage round-request --pr N --past` printed (`🔂 Approve past review round #N: round K · head <head12> · repo owner/name`;',
@@ -316,7 +321,7 @@ async function showLocked(values, n, pr, root, ctx) {
     recovered = true;
     source = 'published';
   } else if (pr !== undefined && state.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
   } else if (pr !== undefined) {
     // The triage comment is what survives the machine: when the two disagree the published one wins, unless the local
     // state only goes further (its extra rounds were never published).
@@ -393,7 +398,7 @@ async function showLocked(values, n, pr, root, ctx) {
 function assertStatePr(values, state) {
   const pr = intOption(values, 'pr', { min: 1 });
   if (pr !== undefined && state.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
   }
 }
 
@@ -409,7 +414,7 @@ async function discardRound(rest, ctx) {
   const local = requireState(root);
   pr ??= local.pr;
   if (local.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}.${setAsideRemedy(local.pr)}` });
   }
   return withStateLock(root, ctx, async () => {
     const state = requireState(root);
@@ -837,7 +842,7 @@ async function fableRefresh(rest, ctx) {
   return withStateLock(root, ctx, async () => {
     const state = requireState(root);
     if (state.pr !== pr) {
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `the review state belongs to PR #${state.pr}, not #${pr}` });
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `the review state belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
     }
     const gate = readReviewGate({ env: ctx.env ?? process.env });
     // The arbiter's Fable passes below the floor, the substitute-fable reviews below it (a substitute stood in for Codex) and the Opus rounds that need a re-review: one whole-PR Fable pass replaces all.
@@ -936,7 +941,7 @@ async function pastRoundGrant(rest, ctx) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => withStateLock(root, ctx, () => {
     const local = requireState(root);
-    if (local.pr !== pr) throw refuse('state-pr-mismatch', `the review state here belongs to PR #${local.pr}, not #${pr}`);
+    if (local.pr !== pr) throw refuse('state-pr-mismatch', `the review state here belongs to PR #${local.pr}, not #${pr}.${setAsideRemedy(local.pr)}`);
     const { slug, host } = gh.repo();
     if (host !== 'github.com') throw refuse('host', `gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded approval names a repository on github.com`);
     const found = readPublished(gh, pr);
@@ -1027,8 +1032,43 @@ async function pastRoundGrant(rest, ctx) {
   }, pr));
 }
 
+// ---- set-aside ---------------------------------------------------------------------------------
+
+// #470: a worktree reused for a new PR still holds the review files of the PR that was merged, so every command refuses with state-pr-mismatch. Moves everything in .review/ (except
+// archive/) into .review/archive/pr<old>-<UTC time>/, so the new PR starts clean and nothing is deleted. Refused (exit 2, nothing moved) unless the state belongs to PR <old>, GitHub says <old>
+// is MERGED or CLOSED, the branch's open PR is not <old>, and no pipeline job of this worktree is still running (its output lives in .review/jobs). GitHub unreachable: exit 3, nothing moved.
+async function setAside(rest, ctx) {
+  const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const old = intOption(values, 'pr', { required: true, min: 1 });
+  const root = resolveRepo(values, ctx);
+  const refuse = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
+  const gh = createGitHub({ cwd: root, env: ctx.env });
+  return guardGh(() => withStateLock(root, ctx, () => {
+    const state = requireState(root);
+    if (state.pr !== old) throw refuse('state-pr-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${old}: nothing to set aside for #${old}`);
+    const jobsDir = path.join(root, '.review', 'jobs');
+    for (const name of existsSync(jobsDir) ? readdirSync(jobsDir) : []) {
+      let running = { running: false };
+      try { running = jobMayBeRunning(name, { cwd: root }); } catch { continue; } // not a job name (a start lock, a stray file)
+      if (running.running) throw refuse('job-running', `the pipeline job "${name}" in .review/jobs may still be running: wait for it (pipeline job wait ${name}) before setting the review files aside`);
+    }
+    const view = gh.prView(old, ['state']);
+    if (view.state !== 'MERGED' && view.state !== 'CLOSED') throw refuse('pr-not-finished', `PR #${old} is ${view.state ?? 'in an unknown state'} on GitHub, not merged or closed: its review files stay where they are`);
+    const branch = currentBranch({ cwd: root });
+    if (branch !== 'HEAD' && gh.openPrsForBranch(branch).includes(old)) throw refuse('branch-pr-is-old', `the open PR of branch ${branch} is #${old} itself: its review files stay where they are`);
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const archive = path.join(root, '.review', 'archive');
+    let dir = path.join(archive, `pr${old}-${stamp}`);
+    for (let k = 2; existsSync(dir); k += 1) dir = path.join(archive, `pr${old}-${stamp}-${k}`);
+    mkdirSync(dir, { recursive: true });
+    const moved = readdirSync(path.join(root, '.review')).filter((name) => name !== 'archive');
+    for (const name of moved) renameSync(path.join(root, '.review', name), path.join(dir, name));
+    return { exitCode: EXIT.OK, output: { ok: true, movedTo: path.relative(root, dir).split(path.sep).join('/'), moved } };
+  }));
+}
+
 const SUBCOMMANDS = {
-  show, 'discard-round': discardRound, 'fix-scope': fixScope, outcome, 'mark-implemented': markImplemented, 'fable-refresh': fableRefresh, 'record-followup': recordFollowup, 'set-outcome': setOutcome, 'past-round-grant': pastRoundGrant,
+  'set-aside': setAside, show, 'discard-round': discardRound, 'fix-scope': fixScope, outcome, 'mark-implemented': markImplemented, 'fable-refresh': fableRefresh, 'record-followup': recordFollowup, 'set-outcome': setOutcome, 'past-round-grant': pastRoundGrant,
 };
 
 export const run = guarded(async (argv, ctx) => {
