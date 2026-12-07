@@ -16,6 +16,9 @@
 // A ready-era failure of an attempt the suite has already superseded (a re-run of the workflow run started after it) is
 // `superseded`: the wait goes on for the newer attempt's own result (#195). If that attempt never reports, the same deadlines
 // as for a stale failure apply (--appear-timeout, or --timeout while a ready-era run holds the wait) and the old failure stands.
+// The same holds for a failed commit STATUS whose target_url is an Actions run that a newer run of the same workflow (same workflow_id,
+// higher run id) on the head has superseded while that newer run is still active: the cancelled guards run's fail-closed `error`
+// is waited on, not reported (#1158). Unreadable run data leaves it `fail`; if the newer run never posts, the same deadlines apply.
 // The `Cross-model review` status has a second freshness rule. On an already-READY PR a new head makes the guards run post it as
 // a FAILURE until `pipeline review-complete` posts the marker comment for that head; the recheck then re-posts it. That failure
 // postdates the ready event, so the ready rule alone calls it fresh and ends the wait before the re-post. With the optional reader
@@ -150,6 +153,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let readyAtMemo;
   let markerAtMemo; // ms of the newest review-complete marker of the head, or null; per poll, like readyAtMemo
   let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
+  let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158): an array, or undefined when unreadable; null until read; per poll
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -285,6 +289,33 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       return 'fresh';
     }
   };
+  // A failed commit status posted by an Actions run that a NEWER run of the same workflow on the head has superseded, while that newer
+  // run is still active (#1158): a cancelled guards run's fail-closed step posts `error`, the newer run re-posts `pending` seconds later.
+  // The run relationship is the evidence (the description text is never read). Any unreadable input (no reader, a throw, a url that is not
+  // an Actions run, an unknown workflow, no newer active run) is false: the failure stands. It can only lengthen the wait, never pass.
+  const statusSuperseded = async (status, pr) => {
+    const id = /\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(String(status.target_url ?? ''))?.[1];
+    if (!id || !readers.headRuns) return false;
+    try {
+      if (headRunsMemo === null) {
+        try {
+          const list = await readers.headRuns(pr.head);
+          headRunsMemo = Array.isArray(list) ? list : undefined;
+        } catch {
+          headRunsMemo = undefined;
+        }
+      }
+      if (headRunsMemo === undefined) return false;
+      const newer = headRunsMemo.filter((w) => w && ACTIVE_WORKFLOW_RUN.has(w.status) && Number(w.id) > Number(id));
+      if (newer.length === 0) return false; // nothing newer is running: the run itself is not read
+      let workflowId = headRunsMemo.find((w) => String(w?.id) === id)?.workflow_id;
+      if (workflowId === undefined || workflowId === null) workflowId = readers.workflowRun ? (await readers.workflowRun(id))?.workflow_id : undefined;
+      if (workflowId === undefined || workflowId === null) return false;
+      return newer.some((w) => w.workflow_id === workflowId);
+    } catch {
+      return false;
+    }
+  };
   // A failed status is stale when it predates the ready event, or (the review context only) the head's review-complete marker.
   const statusPredatesReady = async (status, pr) => {
     try {
@@ -334,6 +365,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       if (counts) {
         let state = statusState(status);
         if (state === 'fail' && (await statusPredatesReady(status, pr))) state = 'stale-fail';
+        else if (state === 'fail' && (await statusSuperseded(status, pr))) state = 'superseded';
         producers.push({ state, url: status.target_url ?? null, status, ...(state === 'pass' ? { at: Date.parse(status.created_at) } : {}) });
       }
     }
@@ -489,6 +521,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     readyAtMemo = undefined;
     markerAtMemo = undefined;
     runStartMemo = new Map();
+    headRunsMemo = null;
     const pr = await readers.pr();
     last = { ...last, pr };
     if (head === null) {

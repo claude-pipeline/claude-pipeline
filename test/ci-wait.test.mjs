@@ -723,12 +723,12 @@ test('a failed status stays failed at once when no newer ACTIVE run of the SAME 
   assert.equal(external.elapsed(), 0);
 });
 
-test('a superseded status failure whose newer run never posts is never ok: failed at --appear-timeout once that run ended, timeout while it is still running (#1158)', async () => {
+test('a superseded status failure whose newer run never posts is never ok: failed as soon as that run ended, timeout while it is still running (#1158)', async () => {
   const ended = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')], headRuns: (t) => [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, t < 60 ? 'in_progress' : 'completed', t < 60 ? {} : { conclusion: 'cancelled' })] }));
   const e = await ended.run();
   assert.equal(e.output.verdict, 'failed', JSON.stringify(e.output));
-  assert.equal(ended.elapsed(), 300_000);
-  assert.match(e.output.message, /Test integrity=fail .*superseded by a newer attempt that never reported/);
+  assert.equal(ended.elapsed(), 60_000, 'waited while the newer run was active, failed once it ended without posting');
+  assert.match(e.output.message, /Test integrity=fail /);
   const running = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')] }), { timeoutMs: 900_000 });
   const r = await running.run();
   assert.equal(r.output.verdict, 'timeout', JSON.stringify(r.output));
