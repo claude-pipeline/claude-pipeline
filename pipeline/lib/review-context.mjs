@@ -168,7 +168,10 @@ export function withStateLock(root, ctx, fn, pr) {
 }
 
 // The remedy every state-pr-mismatch message ends with (#470): a worktree reused for a new PR still holds the review files of the merged one.
-export const setAsideRemedy = (statePr) => ` If PR #${statePr} is merged or closed and this worktree now holds another PR, run \`pipeline state set-aside --pr ${statePr}\` to move its review files aside.`;
+// A state value that is not a positive safe integer is never put into the command text (a hand-edited state could hold shell syntax).
+export const setAsideRemedy = (statePr) => (Number.isSafeInteger(statePr) && statePr > 0
+  ? ` If PR #${statePr} is merged or closed and this worktree now holds another PR, run \`pipeline state set-aside --pr ${statePr}\` to move its review files aside.`
+  : ' If the PR this state belongs to is merged or closed and this worktree now holds another PR, run `pipeline state set-aside --pr <that PR number>` to move its review files aside.');
 
 // ---- state access ---------------------------------------------------------------------------
 
@@ -383,7 +386,7 @@ export function newStaleDir(root, now = new Date()) {
 export function quarantineReviewDir(root) {
   const dir = newStaleDir(root);
   for (const name of readdirSync(reviewDir(root))) {
-    if (name.startsWith('stale-')) continue;
+    if (name.startsWith('stale-') || name === 'archive') continue; // both are keep-forever folders (archive: `pipeline state set-aside`)
     renameSync(path.join(reviewDir(root), name), path.join(dir, name));
   }
   return dir;

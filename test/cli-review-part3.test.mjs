@@ -17,7 +17,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, fakeGhPath, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { contentHash } from '../pipeline/lib/git.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
-import { currentContentHash, excerptWindow, reviewBaseRef } from '../pipeline/lib/review-context.mjs';
+import { currentContentHash, excerptWindow, reviewBaseRef, setAsideRemedy } from '../pipeline/lib/review-context.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
@@ -519,6 +519,20 @@ test('state-pr-mismatch messages name the set-aside remedy', (t) => {
   assert.equal(r.json.error, 'state-pr-mismatch');
   assert.match(r.json.message, /pipeline state set-aside --pr 7/);
   assert.match(r.json.message, /merged or closed/);
+  // the first command of the review flow (checkIdentity of round codex) names it too
+  const round = w.cli(['round', 'codex', '--pr', '8', '--round', '2']);
+  assert.equal(round.json.error, 'identity-mismatch', round.stderr + round.stdout);
+  assert.match(round.json.message, /pipeline state set-aside --pr 7/);
+});
+
+// R1-B6: the remedy is a command the operator runs, so a state value that is not a positive safe integer (a hand-edited state) is never put into it.
+test('setAsideRemedy: only a positive safe integer is interpolated into the command', () => {
+  assert.match(setAsideRemedy(7), /pipeline state set-aside --pr 7`/);
+  for (const bad of ['7; rm -rf ~', '7', 0, -3, 1.5, Number.NaN, 2 ** 53, null, undefined, { x: 1 }]) {
+    const text = setAsideRemedy(bad);
+    assert.match(text, /pipeline state set-aside --pr <that PR number>/, String(bad));
+    assert.doesNotMatch(text, /rm -rf|--pr 7|--pr 0|--pr -3|--pr 1\.5|NaN|undefined|null|object/, String(bad));
+  }
 });
 
 // ---- followupsPending (state outcome) ----------------------------------------------------------------------

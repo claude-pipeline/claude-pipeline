@@ -20,7 +20,7 @@ import { readJob, waitJob } from '../lib/jobs.mjs';
 import { defaultRoundRange } from '../lib/review-round.mjs';
 import { seamValue } from '../lib/seams.mjs';
 import { loadState } from '../lib/state.mjs';
-import { ensureRoundDir, roundDir, writeFileAtomic } from '../lib/review-context.mjs';
+import { ensureRoundDir, roundDir, setAsideRemedy, writeFileAtomic } from '../lib/review-context.mjs';
 
 export const meta = {
   summary: 'run Codex\'s review round (codex) or the publish half of a round (publish) as one command',
@@ -92,7 +92,7 @@ function readState(root) {
 function checkIdentity(root, pr, round, { mayBeRecorded = false } = {}) {
   const state = readState(root);
   if (state && state.pr !== pr) {
-    throw identityMismatch(`.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
+    throw identityMismatch(`.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run.${setAsideRemedy(state.pr)}`);
   }
   const recorded = state?.rounds.some((r) => r.n === round) === true;
   if (recorded && !mayBeRecorded) {
