@@ -49,6 +49,11 @@ export function descendantsOf(pid, psText) {
   return order;
 }
 
+// The process table as `ps -A -o pid=,ppid=` prints it ('' when ps cannot run).
+export function psTable() {
+  return spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? '';
+}
+
 // Kill pid and everything it started. POSIX: children first, then the file's process (so nothing is re-parented to a live parent that restarts it).
 // Windows: taskkill walks the tree itself.
 export function killTree(pid, { platform = process.platform } = {}) {
@@ -56,19 +61,29 @@ export function killTree(pid, { platform = process.platform } = {}) {
     spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
     return;
   }
-  const ps = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' });
-  for (const p of [...descendantsOf(pid, ps.stdout ?? ''), pid]) {
+  for (const p of [...descendantsOf(pid, psTable()), pid]) {
     try { process.kill(p, 'SIGKILL'); } catch { /* already gone */ }
   }
 }
 
 // One check: stop every registered file that is alive and has run longer than limitMs. Returns the files it stopped: [{ file, pid, ranMs }].
+// A file that crashes or is killed writes no end record, and the OS may give its pid to an unrelated program before the deadline passes, so:
+//  - liveness is looked at on EVERY check, not only once a file is overdue: `gone` remembers each registered file seen dead (by pid + start time) and it is never signalled afterwards;
+//  - with `rootPid` (the runner's `node --test` process; POSIX only) a file must also descend from it, by the process table.
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
-export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set() }) {
+export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable }) {
   const stopped = [];
+  let tree; // the runner's descendants, read once per check and only when a file is overdue
   for (const f of runningFiles(registryFile)) {
+    const id = `${f.pid}:${f.startedAt}`;
+    if (gone.has(id) || skip.has(f.pid)) continue;
+    if (!alive(f.pid)) { gone.add(id); continue; }
+    if (now - f.startedAt <= limitMs) continue;
+    if (rootPid !== undefined && platform !== 'win32') {
+      tree ??= new Set(descendantsOf(rootPid, ps()));
+      if (!tree.has(f.pid)) continue;
+    }
     const ranMs = now - f.startedAt;
-    if (ranMs <= limitMs || skip.has(f.pid) || !alive(f.pid)) continue;
     skip.add(f.pid);
     kill(f.pid);
     stopped.push({ file: f.file, pid: f.pid, ranMs });
@@ -81,11 +96,12 @@ export function limitMessage(file, limitMs) {
   return `FAIL: ${basename(file)} passed the per-file limit of ${Number.isInteger(min) ? min : Number(min.toFixed(2))} min and was stopped`;
 }
 
-// The runner's timer: checks every intervalMs, calls onStopped([{ file, pid, ranMs }]) for what it stopped. stop() ends it.
-export function startWatchdog({ registryFile, limitMs, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
+// The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs }]) for what it stopped. stop() ends it.
+export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
   const skip = new Set();
+  const gone = new Set();
   const timer = setInterval(() => {
-    const stopped = stopOverdueFiles({ registryFile, limitMs, skip });
+    const stopped = stopOverdueFiles({ registryFile, limitMs, rootPid, skip, gone });
     if (stopped.length > 0) onStopped(stopped);
   }, intervalMs);
   timer.unref?.();

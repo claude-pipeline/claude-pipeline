@@ -175,6 +175,7 @@ const overdue = [];
 const watchdog = startWatchdog({
   registryFile: deadlineFile,
   limitMs,
+  rootPid: child.pid,
   onStopped: (stopped) => { for (const f of stopped) { overdue.push(f); console.error(limitMessage(f.file, limitMs)); } },
 });
 const r = await new Promise((resolve) => {

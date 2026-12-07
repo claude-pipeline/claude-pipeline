@@ -30,3 +30,10 @@ test('CP_PROBE_LEAK=1: reports os.tmpdir() and leaves a folder in it', () => {
   console.log(`PROBE tmpdir=${tmpdir()}`);
   mkdtempSync(join(tmpdir(), 'cp-probe-leak-'));
 });
+
+// CP_PROBE_HANG=1 (#717): prints its pid and hangs, as a stuck test file does; the runner test sets a tiny CP_TEST_FILE_LIMIT_MS and checks the runner stops it. It ends by itself after 30 s, so a runner that never stops it still ends.
+test('CP_PROBE_HANG=1: prints its pid and hangs', async () => {
+  if (process.env.CP_PROBE_HANG !== '1') return;
+  console.log(`PROBE hang pid=${process.pid}`);
+  await sleep(30000);
+});

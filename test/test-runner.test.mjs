@@ -4,13 +4,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
 import { fileLimitMs, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
-import { gitVersionWarning, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
+import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,6 +22,7 @@ const nestedEnv = (extra = {}) => {
   delete env.NODE_TEST_CONTEXT;
   delete env.CP_TEST_TIMES;
   delete env.CP_TEST_TIMES_LINES;
+  delete env.CP_TEST_DEADLINE_LINES; // an outer runner's watchdog registry: a nested spawn must not write into it
   return { ...env, ...extra };
 };
 const preload = join(root, 'scripts', 'lib', 'file-times-preload.mjs');
@@ -442,11 +443,19 @@ test('testRunEnv points TMPDIR, TMP and TEMP at the run root: otherwise every te
   assert.deepEqual([env.TMPDIR, env.TMP, env.TEMP], [tempRoot, tempRoot, tempRoot]);
 });
 
-test('testRunEnv puts Homebrew git first on PATH when it is installed, and leaves PATH alone otherwise (#502)', () => {
-  const base = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/bin'].join(delimiter) };
-  const withBrew = testRunEnv(base, { platform: 'darwin', homebrewGit: true });
-  assert.deepEqual(withBrew.PATH.split(delimiter), ['/opt/homebrew/bin', '/usr/bin', '/bin']);
-  assert.equal(testRunEnv(base, { platform: 'darwin', homebrewGit: false }).PATH, base.PATH);
+test('testRunEnv puts Homebrew git, and only git, first on PATH when it is installed, and leaves PATH alone otherwise (#502)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-pathenv-'));
+  try {
+    const base = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/bin'].join(delimiter) };
+    const withBrew = testRunEnv(base, { tempRoot: dir, platform: 'darwin', homebrewGit: true });
+    // not /opt/homebrew/bin itself: that would also put Homebrew's node, npm and python3 ahead of the ones the suite was started with
+    assert.deepEqual(withBrew.PATH.split(delimiter), [join(dir, 'bin'), '/usr/bin', '/opt/homebrew/bin', '/bin']);
+    assert.deepEqual(readdirSync(join(dir, 'bin')), ['git']);
+    assert.equal(readlinkSync(join(dir, 'bin', 'git')), '/opt/homebrew/bin/git');
+    assert.equal(testRunEnv(base, { tempRoot: dir, platform: 'darwin', homebrewGit: false }).PATH, base.PATH);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('gitVersionWarning: warns below 2.48 (a fixture can pass on old git and fail on CI), stays quiet at or above it and on unreadable output (#502)', () => {
@@ -459,19 +468,40 @@ test('gitVersionWarning: warns below 2.48 (a fixture can pass on old git and fai
   assert.equal(gitVersionWarning(undefined), null);
 });
 
-test('sweepStaleRunRoots removes only old cp-test-XXXXXX folders: a killed run\'s root is collected, a live run\'s and unrelated folders are not (#197)', () => {
+test('sweepStaleRunRoots removes only old run roots this runner made whose runner is gone: a live run\'s, a lookalike\'s and unrelated folders are not (#197)', () => {
   const parent = mkdtempSync(join(tmpdir(), 'cp-sweep-'));
   try {
     const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
-    const mk = (name, when) => { const p = join(parent, name); mkdirSync(p); if (when) utimesSync(p, when, when); return p; };
-    const stale = mk('cp-test-abc123', old);
-    const fresh = mk('cp-test-def456');
-    const otherOld = mk('cp-other-abc123', old);
-    const longName = mk('cp-test-abc123-keep', old);
+    const mk = (name, { when = old, pid } = {}) => {
+      const p = join(parent, name);
+      mkdirSync(p);
+      if (pid !== undefined) writeFileSync(join(p, RUN_MARKER), JSON.stringify({ pid }));
+      if (when) utimesSync(p, when, when);
+      return p;
+    };
+    const gone = spawnSync(process.execPath, ['-e', '']).pid; // a pid that has exited
+    const stale = mk('cp-test-abc123', { pid: gone });
+    const fresh = mk('cp-test-def456', { when: null, pid: gone });
+    const liveRunner = mk('cp-test-ghi789', { pid: process.pid });
+    const lookalike = mk('cp-test-jkl012'); // a folder of someone else's that happens to match the name: no marker, so not ours
+    const brokenMarker = mk('cp-test-mno345');
+    writeFileSync(join(brokenMarker, RUN_MARKER), 'not json');
+    const otherOld = mk('cp-other-abc123', { pid: gone });
+    const longName = mk('cp-test-abc123-keep', { pid: gone });
     const removed = sweepStaleRunRoots(parent);
     assert.deepEqual(removed, ['cp-test-abc123']);
     assert.equal(existsSync(stale), false);
-    for (const p of [fresh, otherOld, longName]) assert.equal(existsSync(p), true, p);
+    for (const p of [fresh, liveRunner, lookalike, brokenMarker, otherOld, longName]) assert.equal(existsSync(p), true, p);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('makeRunRoot marks the root with the runner pid: that mark is what lets a later run sweep it (#197)', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-mark-'));
+  try {
+    const root = makeRunRoot(parent);
+    assert.equal(JSON.parse(readFileSync(join(root, RUN_MARKER), 'utf8')).pid, process.pid);
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }
@@ -576,6 +606,61 @@ test('stopOverdueFiles leaves a file inside its limit and a file that already en
     assert.deepEqual(stopOverdueFiles({ registryFile: join(dir, 'missing.jsonl'), limitMs: 1, now }), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopOverdueFiles never signals a pid it saw gone: a crashed file writes no end record, and its pid may be another program\'s by the time the deadline passes (#717)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'crashed.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
+    const killed = [];
+    const gone = new Set();
+    const kill = (pid) => killed.push(pid);
+    // first poll: inside its limit, but the process is already dead (it crashed)
+    assert.deepEqual(stopOverdueFiles({ registryFile: registry, limitMs: 10000, now: 2000, alive: () => false, kill, gone }), []);
+    // after the deadline the same pid is alive again: the OS gave it to someone else
+    assert.deepEqual(stopOverdueFiles({ registryFile: registry, limitMs: 10000, now: 20000, alive: () => true, kill, gone }), []);
+    assert.deepEqual(killed, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  const sleeper = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const ours = sleeper();
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    const entry = (file, pid) => JSON.stringify({ file, pid, startedAt: 1000 });
+    writeFileSync(registry, [entry('ours.test.mjs', ours.pid), entry('stranger.test.mjs', process.ppid)].join('\n') + '\n');
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 20000, rootPid: process.pid, kill: (pid) => killed.push(pid) });
+    assert.deepEqual(killed, [ours.pid]);
+    assert.deepEqual(stopped.map((x) => x.file), ['ours.test.mjs']);
+  } finally {
+    if (ours.exitCode === null && ours.signalCode === null) { const gone = new Promise((r) => ours.on('exit', r)); ours.kill('SIGKILL'); await gone; }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+// Catches: scripts/test.mjs losing its watchdog wiring (the preload import, the registry path, the exit code): the unit tests above call the pieces directly and would stay green while a hung file runs forever.
+test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-zero exit and a FAIL line naming the file, and nothing is left running (#717)', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
+  let pid;
+  try {
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
+    const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env, timeout: 90000 });
+    pid = Number(/PROBE hang pid=(\d+)/.exec(r.stdout)?.[1]);
+    assert.ok(Number.isInteger(pid), r.stdout + r.stderr);
+    assert.notEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, /FAIL: runner-env-probe\.test\.mjs passed the per-file limit of 0\.02 min and was stopped/);
+    await waitFor('the hung file to be gone', () => !pidAlive(pid));
+  } finally {
+    // Windows keeps a folder busy while a process runs from it, so the hung file is waited for (or killed) before the folder is removed
+    if (Number.isInteger(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
