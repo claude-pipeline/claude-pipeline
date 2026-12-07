@@ -1804,6 +1804,11 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
   assert.deepEqual(outsOf('script -q x.log df -h'), ['x.log']);
   assert.deepEqual(outsOf('script -q x.log python -V'), ['x.log']);
   for (const l of ['script --help', 'script --version', 'script --he', 'script -h', 'script -V', 'script -qh', 'script -h x.log', 'script -qV x.log']) assert.deepEqual(outsOf(l), [], l);
+  // (R5-B1) a letter inside an expanded variable NAME is no option: `-q"$OPTIONS"` may run as `-q`, the BSD file stays recorded; a literal letter BEFORE the expansion still counts
+  for (const l of ['script -q"$OPTIONS" session.log ls', 'script -q$VERBOSE session.log ls', 'script -q${HOME} session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.deepEqual(outsOf('script -O$X session.log ls'), ['$X']);
+  // (the t / T / c step reading is unchanged by an expansion: a trailing t still takes the next word, so the file is the one after it)
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls');
 });
 
 // (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.

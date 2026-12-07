@@ -763,7 +763,8 @@ function scriptOutputs(argv) {
       if (t.length < 2 || t[0] !== '-') break;
       if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
       let step = 1;
-      for (let k = 1; k < t.length; k++) { if ('hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
+      let seenExp = false; // (R5-B1: the letters after an expansion may be a variable name, no options; the t / T / c step below still reads them)
+      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
       i += step;
     }
     if (longOpt || help) { /* no BSD reading */ }

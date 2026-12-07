@@ -3272,4 +3272,6 @@ test('PR #1163 R3-B1 / R3-B2: a child\'s help flag does not hide the transcript 
   assert.doesNotMatch(verdictOf(`cd ${W_P} && script -O /tmp/l -c true`).reason ?? '', /typescript/);
   // (R4-B1) the attached spelling: the BSD walk read `-O/tmp/...` as flags and pushed the default
   for (const l of ['script -O/tmp/session.log -c true', 'script -I/tmp/in.log -c true', 'script -B/tmp/io.log -c true']) assert.doesNotMatch(verdictOf(l, { cwd: W_P }).reason ?? '', /typescript/, l);
+  // (R5-B1) a letter of a variable name is no option: the BSD log write of `script -q"$OPTIONS" session.log ls` is still judged
+  assert.match(verdictOf('script -q"$OPTIONS" session.log ls', { cwd: W_P }).reason, /writes its log file to session\.log/);
 });
