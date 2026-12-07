@@ -1821,6 +1821,11 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
   // (R8-W1 / #1166) the BSD walk reads each word once, however many ambiguous words follow each other (it was Fibonacci in their number)
   { const line = 'script ' + Array.from({ length: 40 }, () => '-q$opt').join(' ') + ' out.log ls'; const t0 = Date.now(); const o = outsOf(line); assert.ok(Date.now() - t0 < 1000, 'linear'); assert.ok(o.includes('out.log'), 'still reaches the file'); }
   assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0') && outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls keeps both');
+  // (R9-B1) a literal long option AFTER the file never hides the variable-name reading's file: `-q"$opt"` unset is `-q`, BSD opens `.env` as the transcript and only then fails to run `--help`
+  assert.ok(outsOf('script -q"$opt" .env --help').includes('.env'), 'script -q"$opt" .env --help');
+  // (a literal long option among the leading options is util-linux's alone: no BSD file is added)
+  assert.deepEqual(outsOf('script --quiet out.log'), ['out.log']);
+  assert.deepEqual(outsOf('script --log-out x'), ['x']);
 });
 
 // (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.

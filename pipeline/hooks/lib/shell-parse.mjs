@@ -752,7 +752,7 @@ function scriptLongOpt(argv) {
 }
 function scriptOutputs(argv) {
   const out = [];
-  if (!scriptLongOpt(argv)) { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output). (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
+  { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output). (BSD script has no long options: each reading ends at a literal one it reaches, so a line with a literal long option among its leading options has no BSD file; R9-B1: no whole-line precheck, the variable-name reading may reach the file before the long option)
     // A worklist over (word index, help) states, each walked once (#1166: a fork per ambiguous word, each recursing AND continuing, grew with the Fibonacci numbers). Each word is read as an option of a reading; a trailing t / T / c after an expansion has two readings (R6-B1 / R7-B1):
     // the option's value is the next word (continue at i + 2), or the letter is part of a variable name and the next word is read as an option again (continue at i + 1; that word stays a transcript candidate). A reading ends at the file position.
     const nodes = new Map();
