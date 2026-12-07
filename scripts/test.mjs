@@ -19,17 +19,29 @@
 // and the size and hash of the full unsharded list; CI prints it next to the times so scripts/shard-weights.mjs can check a run's shards add up.
 // CP_TEST_TIMES=<path> also records each file's wall-clock time into <path> as { file: { spanMs } }
 // (scripts/lib/file-times-preload.mjs); CI prints it so scripts/shard-weights.mjs can refresh the weights.
+// Per-file hard time limit (#717, scripts/lib/file-watchdog.mjs): a test file still running after 30 min (CP_TEST_FILE_LIMIT_MS overrides, in ms) is
+// killed with everything it started, the run prints `FAIL: <file> passed the per-file limit of N min and was stopped` and exits non-zero. Every file
+// registers itself through scripts/lib/file-deadline-preload.mjs; the runner checks every 5 s.
+// Run environment (scripts/lib/test-env.mjs): each run makes its own temp root (cp-test-XXXXXX under the real temp dir) and points TMPDIR, TMP
+// and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM); a root a killed run left
+// behind is swept by the next run once it is a day old. PIPELINE_LEASE_HOLDER is dropped from the files' environment (a run started by `job start`
+// inside a session must not hand that session's identity to the tests; CLAUDECODE is left alone, tests use test/helpers/no-claude-session.mjs).
+// On macOS Homebrew's git (/opt/homebrew/bin) goes first on PATH when installed, and ONE warning is printed when the git the tests use is older than
+// 2.48. The fixture trap behind it: since git 2.48 `git fetch` creates origin/HEAD, so a fixture that relies on "no origin/HEAD after a fetch" passes
+// on an old git and fails on CI. Such a fixture must delete it with `git remote set-head origin -d` or `git update-ref --no-deref -d refs/remotes/origin/HEAD`:
+// a plain `git update-ref -d refs/remotes/origin/HEAD` follows the symref and deletes origin/main.
 // The test files never see CP_TEST_TIMES: they get a private per-run scratch path in CP_TEST_TIMES_LINES instead, so a test that runs its own
 // scripts/test.mjs (test/test-runner.test.mjs does) cannot delete or overwrite the outer run's timing files.
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
 import { changedFiles, describeSelection, describeSelectionDetail, parseBudget, parseChangedCap, relatedTests } from './lib/related-tests.mjs';
 import { selectTestFiles } from './lib/select-tests.mjs';
 import { buildManifest, collectFileTimes } from './lib/file-times.mjs';
+import { fileLimitMs, killTree, limitMessage, startWatchdog } from './lib/file-watchdog.mjs';
+import { gitVersionWarning, makeRunRoot, removeRunRoot, sweepStaleRunRoots, testRunEnv } from './lib/test-env.mjs';
 import { realRegistryFile, registryChange, snapshotRegistry } from './lib/registry-snapshot.mjs';
 
 const libDir = join(dirname(fileURLToPath(import.meta.url)), 'lib');
@@ -118,8 +130,11 @@ if (files.length === 0) {
 }
 // A fixed machine id keeps lock tests from creating a machine-id file in the developer's own pipeline state folder; a scratch Codex usage
 // ledger keeps every codex-review / second-review the suite runs out of the account's real weekly figure (and the real figure out of the tests' summary lines).
-const usageDir = mkdtempSync(join(tmpdir(), 'cp-codex-usage-'));
-const env = {
+sweepStaleRunRoots();
+const runRoot = makeRunRoot();
+const usageDir = join(runRoot, 'usage');
+mkdirSync(usageDir);
+const env = testRunEnv({
   ...process.env,
   PIPELINE_MACHINE_ID: process.env.PIPELINE_MACHINE_ID || 'test-machine-id',
   PIPELINE_CODEX_USAGE_FILE: join(usageDir, 'codex-usage.jsonl'),
@@ -128,26 +143,52 @@ const env = {
   PIPELINE_CLICK_SETTLE: 'off',
   // The outbound text guard reads its machine-local scan config from the account home unless this seam names another: an empty scratch home keeps the owner's real config out of every test.
   PIPELINE_OUTBOUND_SCAN_HOME: join(usageDir, 'scan-home'),
-};
+}, { tempRoot: runRoot });
+const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding: 'utf8', env }).stdout);
+if (gitWarning) console.error(gitWarning);
 const timesOut = process.env.CP_TEST_TIMES;
-const nodeArgs = timesOut ? ['--import', pathToFileURL(join(libDir, 'file-times-preload.mjs')).href] : [];
+const nodeArgs = ['--import', pathToFileURL(join(libDir, 'file-deadline-preload.mjs')).href];
+if (timesOut) nodeArgs.push('--import', pathToFileURL(join(libDir, 'file-times-preload.mjs')).href);
 // Children get the private lines path (or none): never CP_TEST_TIMES itself, and never a path inherited from an outer runner.
 delete env.CP_TEST_TIMES;
 delete env.CP_TEST_TIMES_LINES;
-const timesDir = timesOut ? mkdtempSync(join(tmpdir(), 'cp-times-run-')) : null;
+// The same for the deadline registry: this run's own file, never one an outer runner handed down.
+const deadlineFile = join(runRoot, 'deadlines.jsonl');
+env.CP_TEST_DEADLINE_LINES = deadlineFile;
+const limitMs = fileLimitMs(process.env.CP_TEST_FILE_LIMIT_MS);
+const timesDir = timesOut ? join(runRoot, 'times') : null;
+if (timesDir) mkdirSync(timesDir);
 const linesFile = timesDir ? join(timesDir, 'lines.jsonl') : null;
 if (linesFile) env.CP_TEST_TIMES_LINES = linesFile;
 if (timesOut) writeFileSync(`${timesOut}.manifest`, JSON.stringify(buildManifest({ shard: shard ? `${shard.i}/${shard.n}` : null, files: names, full: fullNames })));
 // The suite must not touch the account's real Fable floor registry (tests use a scratch PIPELINE_MODEL_FLOOR_DIR): compare before and after.
 const registryBefore = snapshotRegistry();
-const r = spawnSync(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env });
-rmSync(usageDir, { recursive: true, force: true });
+const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env });
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    killTree(child.pid); // the node --test process and every test file it started
+    removeRunRoot(runRoot);
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  });
+}
+const overdue = [];
+const watchdog = startWatchdog({
+  registryFile: deadlineFile,
+  limitMs,
+  rootPid: child.pid,
+  onStopped: (stopped) => { for (const f of stopped) { overdue.push(f); console.error(limitMessage(f.file, limitMs)); } },
+});
+const r = await new Promise((resolve) => {
+  child.on('error', () => resolve({ status: 1 }));
+  child.on('exit', (status, signal) => resolve({ status: signal ? 1 : status }));
+});
+watchdog.stop();
 const registryProblem = registryChange(registryBefore, snapshotRegistry(), realRegistryFile());
 if (registryProblem) console.error(`FAIL: ${registryProblem}`);
 if (timesOut) {
   let lines = [];
   try { lines = readFileSync(linesFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { /* none recorded */ }
   writeFileSync(timesOut, JSON.stringify(collectFileTimes(lines)));
-  rmSync(timesDir, { recursive: true, force: true });
 }
-process.exit(registryProblem ? 1 : (r.status ?? 1));
+removeRunRoot(runRoot);
+process.exit(registryProblem || overdue.length > 0 ? 1 : (r.status ?? 1));
