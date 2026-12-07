@@ -525,7 +525,7 @@ test('state set-aside: refuses (nothing moved) when gh resolves another reposito
 });
 
 // R3-B5: owner/name is only a repository within one GitHub server; a closed PR of the same number on another server must not authorize the move of an open PR's files.
-test('state set-aside: the state records the host it was made on; another host refuses, the same host and an older host-less state on github.com pass', (t) => {
+test('state set-aside: the state records the host it was made on; another host refuses, and an older host-less state is refused whatever host gh resolves', (t) => {
   const onHost = (w, host) => w.fake.setScript([{ match: '^repo view', stdoutJson: { ...REPO_VIEW, url: `https://${host}/acme/widgets` } }, ...JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'))]);
   const w = setAsideWorld(t);
   assert.equal(w.state().host, 'github.com'); // recorded where the state was created
@@ -545,8 +545,25 @@ test('state set-aside: the state records the host it was made on; another host r
   assert.match(hostless.json.message, /by hand/);
   assert.deepEqual(reviewEntries(w), before);
 
-  onHost(w, 'github.com'); // an older state (no host) on github.com
+  // R4-B1: an older state (no host) is refused even when gh resolves github.com: the PR number it was made for may be on another server
+  onHost(w, 'github.com');
+  const hostlessGithub = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(hostlessGithub, 2, hostlessGithub.stderr + hostlessGithub.stdout);
+  assert.equal(hostlessGithub.json.error, 'state-repo-mismatch');
+  assert.match(hostlessGithub.json.message, /by hand/);
+  assert.deepEqual(reviewEntries(w), before);
+
+  editState(w, (s) => { s.host = 'github.com'; });
+  assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0); // the recorded host matches: passes
+});
+
+// R4-B2: the PR lookups are pinned to the repository that passed the owner/name + host check, so a later change of gh's default (GH_REPO, another remote) cannot answer for another one.
+test('state set-aside: both PR lookups carry the repository that passed the check', (t) => {
+  const w = setAsideWorld(t);
   assertExit(w.cli(['state', 'set-aside', '--pr', '7']), 0);
+  const calls = w.fake.lines();
+  assert.ok(calls.some((l) => /^pr view 7 --json state(\s|$)/.test(l) && l.endsWith(' --repo github.com/acme/widgets')), calls.join('\n'));
+  assert.ok(calls.some((l) => /^pr list --head feat\/x /.test(l) && l.endsWith(' --repo github.com/acme/widgets')), calls.join('\n'));
 });
 
 // R1-B3 / R1-F2: a job of this worktree that is running (or starting) while the files are set aside loses its folder (no exit.json is ever written, every waiter reads "missing").

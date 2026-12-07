@@ -215,9 +215,10 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return { ok: r.code === 0 && !r.timedOut, message: (r.stderr || r.stdout || '').trim() };
     },
 
-    prView: (n, fields) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(',')]),
-    // The numbers of the OPEN PRs whose head branch is `branch` (state set-aside: the branch's own PR is not the one being put aside).
-    openPrsForBranch: (branch) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20']) ?? []).map((p) => p.number),
+    // `{ repo: 'HOST/OWNER/NAME' }` pins the lookup to that repository (gh's -R/--repo) instead of the one gh resolves from the directory and the environment.
+    prView: (n, fields, { repo } = {}) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(','), ...(repo ? ['--repo', repo] : [])]),
+    // The numbers of the OPEN PRs whose head branch is `branch` (state set-aside: the branch's own PR is not the one being put aside); `{ repo }` as for prView.
+    openPrsForBranch: (branch, { repo } = {}) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20', ...(repo ? ['--repo', repo] : [])]) ?? []).map((p) => p.number),
     prLabels: (n) => (getJson(['pr', 'view', prNumber(n), '--json', 'labels']).labels ?? []).map((l) => l.name),
 
     // The pipeline's own transitions. The global hook stops agents doing some of these directly; that is intended.
