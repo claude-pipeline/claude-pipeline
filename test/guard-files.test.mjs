@@ -3232,3 +3232,10 @@ test('#1009: a `--` word holding an expansion keeps script\'s BSD reading; a lit
   w902([`script --$X ${W_S} ls`, `script --\${X} ${W_S} ls`, `script -q --$X ${W_S} ls`], 'deny');
   w902(['script -q --command ./ok.sh /dev/null', 'script --$X /tmp/x.log ls'], 'allow');
 });
+
+// #1012: zsh applies `:r` / `[1,6]` to a variable's value, so `$F:r` is not F's text. Failure caught: the modified-name scan read argv, env and redirect targets but not a wrapper's own output words, so in
+// `F=<protected file>.x; script -q $F:r ls` the name F stayed "known" and the wrapper's log (the file with its extension stripped) was judged by the literal text `$F:r`, a harmless relative name.
+test('#1012: a zsh modifier on a variable in a wrapper\'s output word is a run-time name, like the redirect twin', () => {
+  w902([`F=${W_S}.x; script -q $F:r ls`, `F=${W_S}.x; ls > $F:r`, `F=${W_S}.x; time -o $F:r ls`, `F=${W_S}.x; script -q $F[1,6] ls`], 'deny');
+  w902([`F=/tmp/a.x; script -q /tmp/y.log ls`, `F=/tmp/a.x; script -q $F ls`], 'allow');
+});
