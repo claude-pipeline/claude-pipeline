@@ -3215,3 +3215,20 @@ test('#1001: a BSD child\'s option cluster with a letter util-linux does not kno
   w902([`script -q /dev/null ls -lT ${W_P}`, `script -q /dev/null ls -lO ${W_P}`, `script -q /dev/null ls -xB ${W_P}`], 'allow');
   w902([`script -T ${W_P}/x -c true /dev/null`, `script -q -T ${W_P}/x -c true`, `script -qT ${W_P}/x -c true`, `script -q /dev/null ls -T ${W_P}`], 'deny');
 });
+
+// #1009 (a): nohup.out is written only when stdout is a terminal. Failure caught: ANY stdout redirect off a deny-list counted as proof, so `nohup ls > /dev/null > /dev/tty` (the LAST redirect wins), `> /dev/./tty`,
+// `> /proc/self/fd/1` and `>&2` dropped the nohup.out candidate and a file in a protected directory was written unseen. Proof = the last redirect applying to fd 1, and only a file that is not a device / proc path.
+test('#1009: nohup.out proof is the LAST stdout redirect and only an allow-listed target (/dev/null or a regular path)', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /dev/./tty`, `cd ${W_P} && nohup ls > /dev/null > /proc/self/fd/1`, `cd ${W_P} && nohup ls > /dev/null >&2`,
+    `cd ${W_P} && nohup ls &> /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /tmp/l > //dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /tmp/../dev/tty`, `cd ${W_P} && nohup ls > /dev/null/../tty`, `cd ${W_P} && nohup ls >&2`,
+    `cd ${W_P} && nohup ls > /dev/null 1>&2`, `cd ${W_P} && nohup ls > /dev/./fd/1`], 'deny');
+  w902([`cd ${W_P} && nohup ls > /dev/null`, `cd ${W_P} && nohup ls > /dev/null 2>&1`, `cd ${W_P} && nohup ls &> /dev/null`, `cd ${W_P} && nohup ls >& /dev/null`, `cd ${W_P} && nohup ls 2>&1 > /tmp/l`,
+    `cd ${W_P} && nohup ls > /dev/tty > /dev/null`, `cd ${W_P} && nohup ls > /tmp/a > /tmp/b`, `cd ${W_P} && nohup ls 2> /dev/tty > /dev/null`], 'allow');
+});
+
+// #1009 (b): script's BSD reading is dropped only by a LITERAL long option. Failure caught: `script --$X <protected file> ls` (the word may expand to nothing-but-`--` or to a short option) was read as util-linux's
+// alone, so the BSD log file operand was never judged.
+test('#1009: a `--` word holding an expansion keeps script\'s BSD reading; a literal long option still drops it', () => {
+  w902([`script --$X ${W_S} ls`, `script --\${X} ${W_S} ls`, `script -q --$X ${W_S} ls`], 'deny');
+  w902(['script -q --command ./ok.sh /dev/null', 'script --$X /tmp/x.log ls'], 'allow');
+});

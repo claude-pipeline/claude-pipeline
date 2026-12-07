@@ -11,6 +11,7 @@
 // non-enumerable `feeds`; scriptFeedsOf turns it into script-file records for the callers.
 
 import { sqlShellEscapes, sqlFamilyOf, sqlClientPlan, SQL_CLIENT_NAMES, SQL_RC_MENTION } from './sql-clients.mjs';
+import { posix } from 'node:path';
 const MAX_COMMANDS = 500;
 // (#352 R22-F1: a named-descriptor word `{fd}` before a redirect operator; bash >= 4.3 also takes an array element (`{a[0]}>f` assigns the number to a[0]), any subscript: a nested one too (`{a[b[0]]}`, R23-B1))
 const FD_NAME_WORD = /^\{([A-Za-z_]\w*)(?:\[.*\])?\}$/s; // (s: a subscript may hold a newline, inside a substitution: R24-B1)
@@ -750,12 +751,13 @@ function scriptOutputs(argv) {
   const out = [];
   { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output)
     let i = 1;
-    let longOpt = false;
+    const longOpt = scriptLongOpt(argv); // (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
+    const cands = []; // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value)
     while (i < argv.length) {
       const t = argv[i];
       if (t === '--') { i++; break; }
       if (t.length < 2 || t[0] !== '-') break;
-      if (t[1] === '-') { longOpt = true; break; } // (BSD script has no long options: a line with one is util-linux's, read by the second block only)
+      if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
       let step = 1;
       for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } // (-c: util-linux's command word, never the file)
       i += step;
@@ -763,6 +765,7 @@ function scriptOutputs(argv) {
     if (longOpt) { /* no BSD reading */ }
     else if (i >= argv.length) out.push('typescript');
     else { out.push(argv[i]); while (hasExpansion(argv[i]) && i + 1 < argv.length) { i++; out.push(argv[i]); } } // (a run-time word may expand to an option or to nothing: the word after it may be the file)
+    if (!longOpt) for (const c of cands) if (!out.includes(c)) out.push(c);
   }
   { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
     const ul = scriptUtilLinux(argv);
@@ -986,13 +989,22 @@ export const MAX_WRAPPER_OUTS = 16;
 export const REFUSED_WRAPPER_OUTS = "the command's wrappers name more than 16 possible output files (logs, timing or lock files), too many to check; split the command up";
 // The wrapper outputs of a command that count as writes. nohup.out is written only when stdout is a terminal: it is dropped when the command's stdout is provably not one (a write redirect of stdout, or the command is
 // not the last stage of a pipe), unless a pty-giving wrapper (script, screen, unbuffer, ssh) stood before the nohup: the redirect is then that wrapper's own and nohup still sees the pty.
-const TERMINALISH = /^\/dev\/(?:tty|stdout|stderr|fd\/|pts\/|ttys)/;
+// A stdout target that proves "not a terminal": /dev/null, or a regular file (normalised: `/dev/./tty`, `//dev/tty`, `/dev/null/../tty` are devices; a relative path with a `..` could reach one). Anything under /dev or /proc is no proof.
+function notTerminal(target) {
+  const p = posix.normalize(target);
+  if (p === '/dev/null') return true;
+  if (p === '/dev' || p === '/proc' || p.startsWith('/dev/') || p.startsWith('/proc/')) return false;
+  return p.startsWith('/') || !p.split('/').includes('..');
+}
 export function wrapperTargetsOf(c, next) {
   const outs = c?.wrapperOuts;
   if (!outs || !outs.length) return [];
   if (!outs.some((o) => o.tty && !o.pty)) return outs;
   const piped = next?.sep === '|' || next?.sep === '|&'; // (exactly: `||` is no pipe, stdout stays the terminal)
-  const redirected = (c.redirects ?? []).some((r) => ['>', '>>', '&>', '&>>', '>|', '>&'].includes(r.op) && (r.fd === null || r.fd === undefined || r.fd === 1) && typeof r.target === 'string' && !/^&(?:\d+|-)$/.test(r.target) && !TERMINALISH.test(r.target) && !hasExpansion(r.target)); // (a terminal device or a run-time target is no proof)
+  // (#1009) the LAST redirect that applies to fd 1 decides (a later `> /dev/tty` undoes an earlier `> /dev/null`), and it is proof only when it opens a file the allow-list names: a dup (`>&2`), a run-time target, a device or a /proc path is none
+  const toOne = (c.redirects ?? []).filter((r) => ['>', '>>', '&>', '&>>', '>|', '>&'].includes(r.op) && (r.op.startsWith('&') || r.fd === null || r.fd === undefined || r.fd === 1));
+  const last = toOne[toOne.length - 1];
+  const redirected = last !== undefined && typeof last.target === 'string' && !/^&?(?:\d+|-)$/.test(last.target) && !hasExpansion(last.target) && notTerminal(last.target);
   return piped || redirected ? outs.filter((o) => !o.tty || o.pty) : outs;
 }
 export const WRAPPER_NAMES = Object.keys(WRAPPERS); // (the names the parser unwraps; the #904 tests walk them)
