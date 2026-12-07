@@ -535,9 +535,13 @@ function unwrapScript(argv) {
     const t = argv[i];
     if (t === '--command' || /^-[A-Za-z]*c$/.test(t)) { at = i; text = argv[i + 1]; }
     else if (t.startsWith('--command=')) { at = i; text = t.slice('--command='.length); }
+    else if (t[0] === '-' && t[1] !== '-') { // (#1029) `-qc"git status"`: c in a short-option cluster takes the rest of the word, as scriptUtilLinux reads it (an earlier E / m / o / O / I / B / T / t takes the rest instead)
+      const k = [...t].findIndex((ch, j) => j > 0 && 'cEmoOIBTt'.includes(ch));
+      if (k > 0 && t[k] === 'c' && k < t.length - 1) { at = i; text = t.slice(k + 1); }
+    }
   }
   if (at >= 0 && at < file) return text === undefined ? null : shellCmd(text);
-  const out = rest(argv, file + 1); // + the typescript file
+  const out = scriptLongOpt(argv) ? null : rest(argv, file + 1); // + the typescript file (#1028: a line with a literal util-linux long option has no BSD reading, as scriptOutputs reads it)
   const alts = [];
   if (at >= 0 && text !== undefined) alts.push(shellCmd(text).argv);
   const afterDashes = scriptCommandAfterDashes(argv);
@@ -726,6 +730,19 @@ function scriptUtilLinux(argv) {
     }
   }
   return { ops, logs, dash };
+}
+// (#1028) a literal long option among script's leading options: BSD script has none, so the line is util-linux's alone. A `--` word holding an expansion is no literal option (#1009): it may expand to nothing or to a short one.
+function scriptLongOpt(argv) {
+  let i = 1;
+  while (i < argv.length) {
+    const t = argv[i];
+    if (t === '--' || t.length < 2 || t[0] !== '-') return false;
+    if (t[1] === '-') { if (hasExpansion(t)) { i++; continue; } return true; }
+    let step = 1;
+    for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; }
+    i += step;
+  }
+  return false;
 }
 function scriptOutputs(argv) {
   const out = [];

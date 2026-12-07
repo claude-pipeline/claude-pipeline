@@ -1752,3 +1752,20 @@ test('#991 R3-S2: a repeated record keeps the tree flag; plain `npm ci` walks up
   assert.deepEqual(trees('npm_config_prefix=x npm ci').map((r) => r.up), [false, true]);
   assert.deepEqual(trees('npm ci -C x'), [{ target: 'x/node_modules', up: false }]);
 });
+
+// #1028: a line holding a util-linux-only long option has no BSD reading. Failure caught: `script --log-timing timing.log ./session.log -c true` took `timing.log` for the BSD typescript and judged
+// `./session.log -c true` as a command (a path-run of the transcript), so an old push in that transcript refused recording `true`.
+test('#1028: a script line with a literal util-linux long option yields only the -c child, no BSD path-run child', () => {
+  const a = argvs('script --log-timing timing.log ./session.log -c true');
+  assert.ok(a.includes('sh -c true'));
+  assert.ok(!a.includes('./session.log -c true'), a.join(' | '));
+  assert.ok(argvs('script -q /dev/null ./run.sh -c true').includes('./run.sh -c true'), 'control: the BSD line keeps its child');
+});
+
+// #1029: `c` inside a short-option cluster takes the rest of the word (util-linux reads it so). Failure caught: `script -qc"git push origin main" /dev/null` emitted only the outer `script`, the push was never judged.
+test('#1029: a glued -qc"TEXT" / -qcTEXT cluster emits TEXT as the child command', () => {
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'));
+  assert.ok(argvs('script -qcgit\\ status /dev/null').includes('git status'));
+  assert.ok(argvs('script -qc"git status"').includes('git status'));
+  assert.ok(!argvs('script -qc"git status" /dev/null').includes('git status /dev/null'));
+});

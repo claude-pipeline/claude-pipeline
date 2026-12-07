@@ -3163,3 +3163,12 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.match(iexBash.reason, /carriage return/, iex);
   }
 });
+
+// #1029: util-linux reads `c` inside a short-option cluster as the command text (`script -qc"..." /dev/null`). Failure caught: the glued text was never judged, so a push to main inside it was allowed.
+test('script -qc"TEXT" (the command glued to its option cluster) is judged like script -c TEXT (#1029)', () => {
+  const push = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  assert.equal(evaluate(`script -qc"${push}" /dev/null`).decision, 'deny');
+  assert.equal(evaluate(`script -qc${push.replaceAll(' ', '\\ ')} /dev/null`).decision, 'deny');
+  assert.equal(evaluate('script -qc"git status" /dev/null').decision, 'allow');
+  assert.equal(evaluate('script -qcgit\\ status /dev/null').decision, 'allow');
+});
