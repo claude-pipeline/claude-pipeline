@@ -629,6 +629,38 @@ test('state set-aside: a retry after an interrupted run resumes into the same ar
   assert.ok(existsSync(join(half, 'state.json')));
 });
 
+// R3-B1: a link named like a leftover folder must not become the destination, or the moved review files land wherever it points.
+test('state set-aside: a link named like an interrupted archive folder is not resumed into', { skip: process.platform === 'win32' }, (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-resume-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  mkdirSync(join(w.repo.dir, '.review', 'archive'), { recursive: true });
+  symlinkSync(outside, join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z'), 'dir');
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.notEqual(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.deepEqual(readdirSync(outside), []);
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'state.json')));
+});
+
+// R3-B2: resuming into a folder that already holds a same-named entry would replace the archived copy (a file) or fail on every retry (a non-empty folder).
+test('state set-aside: a leftover archive folder that holds a same-named entry is not resumed into; both copies are kept', (t) => {
+  const w = setAsideWorld(t);
+  const half = join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z');
+  mkdirSync(join(half, 'round-1'), { recursive: true });
+  writeFileSync(join(half, 'round-1', 'old.txt'), 'archived first');
+  writeFileSync(join(half, 'final-gate.json'), 'archived first');
+  writeFileSync(join(w.repo.dir, '.review', 'final-gate.json'), 'regenerated');
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.notEqual(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.equal(readFileSync(join(half, 'final-gate.json'), 'utf8'), 'archived first');
+  assert.equal(readFileSync(join(half, 'round-1', 'old.txt'), 'utf8'), 'archived first');
+  assert.equal(readFileSync(join(w.repo.dir, r.json.movedTo, 'final-gate.json'), 'utf8'), 'regenerated');
+  assert.ok(existsSync(join(w.repo.dir, r.json.movedTo, 'round-1', 'codex.json')));
+  assert.deepEqual(reviewEntries(w), ['archive']);
+});
+
 // R1-B5: a rename that fails midway used to leave the files split between the review folder and the archive (and, once the state file had moved, a retry answered no-state).
 // A read-only folder cannot be moved to another parent (EACCES), which stands in for a transient Windows rename failure.
 test('state set-aside: a rename that fails moves back what already moved and exits 1', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
