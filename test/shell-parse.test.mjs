@@ -1813,6 +1813,9 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
   for (const l of ['script -q$opt session.log ls', 'script -q"$opt" session.log ls', 'script -q${X}T session.log ls', 'script -q$Xc session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
   assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0'), 'script -q$Xt 0 session.log ls (the variable-name reading: 0 is the file)');
   assert.ok(!outsOf('script -qt session.log ls').includes('session.log'), 'a literal trailing t still takes its value');
+  // (R7-B1) the variable-name reading goes on reading options from the next word, so a following -t / -T value cannot hide the file; a chain of such forks reaches the file each reading reaches
+  for (const l of ['script -q"$opt" -t 1 session.log ls', 'script -q$a -t 1 -q$b -T x out.log ls']) assert.ok(outsOf(l).includes(l.includes('out.log') ? 'out.log' : 'session.log'), l);
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0') && outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls keeps both');
 });
 
 // (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
