@@ -456,3 +456,4 @@ full record.
 - 2026-12-07 · #1168 · Review state: credit fixes made before a conflicting main merge (#158); state set-aside for a reused worktree (#470) · risk high · rounds 10 · arbiter 10 (fix-verify 7, opus 7) · awaiting-owner-merge · Codex 7d: 1140 runs (376 high)
 - 2026-12-07 · #1173 · Review messages and run fixes: no ruling asks nobody can record, substitute says why, absolute worktree dir, Codex without MCP (#708 #525 #353 #696 #684) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1173 runs (382 high)
 - 2026-12-07 · #1175 · ci-wait waits on a guard error from a run a newer run replaced (#1158) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1190 runs (389 high)
+- 2026-12-07 · #1177 · worktrees prune archives the pipeline's own .review patch files instead of keeping the worktree (#1176) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1206 runs (394 high)
