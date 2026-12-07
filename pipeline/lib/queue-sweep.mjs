@@ -40,7 +40,7 @@ export function defaultNotify({ env = process.env, platform = process.platform, 
     const given = input !== null && typeof input === 'object';
     const text = given ? String(input.text ?? '') : input;
     const banner = (given ? input.banner : extra?.banner) ?? text;
-    stderr.write(`${event}: ${text}\n`);
+    stderr.write(`${event}: ${String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ')}\n`); // (one line: a job's stderr is its log, which `job wait --until-done` reads line by line)
     try {
       const dir = pruneLogDir(env);
       mkdirSync(dir, { recursive: true });

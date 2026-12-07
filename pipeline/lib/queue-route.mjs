@@ -18,7 +18,6 @@ import { envWithGhDir, runShellAsync } from './proc.mjs';
 import { canonicalPath, samePath } from './paths.mjs';
 import { gitCommonDir } from './repo.mjs';
 import { approvalGap } from '../hooks/lib/owner-go.mjs';
-import { defaultNotify } from './queue-sweep.mjs';
 
 const CONFIRM_MS = 60_000; // GitHub shows the entry within this long of an accepted enqueue, or the enqueue failed
 const OUTPUT_LINES = 20;
@@ -178,12 +177,12 @@ export { failingChecksOn };
 //   onBeforeAttempt({ rec }) / onTerminal({ kind, rec }): the two SEAMS for the needs-human hold (no-ops by default; merge.mjs wires them). onBeforeAttempt writes the
 //   lifted hold to the record before every attempt; onTerminal runs at an unmerged end (removed / blocked / closed / head-moved) BEFORE the record ends and may return
 //   { fields, keepOpen }: `fields` join the refusal (holdRestored ...), `keepOpen` leaves the record live (the label could not be put back: the next settle retries).
-//   notify(text) / emitEvent(line): the side channel for the first removal (#487): a notice (stderr line, queue-removal-notices.log, a banner) and one `pipeline-event` line on
-//   stderr (which the job log holds, and `P job wait --until-done` wakes on). Neither changes what the route does.
+//   notify(text) / emitEvent(line): the side channel for the first removal (#487), no-ops by default; merge.mjs wires them: a notice (stderr line, queue-removal-notices.log, a banner)
+//   and one `pipeline-event` line on stderr (which the job log holds, and `P job wait --until-done` wakes on). Neither changes what the route does.
 export function createQueueRoute({
   gh, root, config, pr, head, route = null, env = process.env, refuse, track = { started() {}, ended() {} }, approval, extra = {}, recheck,
   onBeforeAttempt = async () => {}, onTerminal = async () => {}, headOf, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now, log = () => {},
-  notify = defaultNotify({ env, event: 'queue-removal' }), emitEvent = (line) => process.stderr.write(`${line}\n`),
+  notify = () => {}, emitEvent = () => {},
 }) {
   const timing = queueTiming(env);
   const repo = gh.repo().slug;
@@ -234,12 +233,12 @@ export function createQueueRoute({
       removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...(same ? { sameFailureTwice: true } : {}), ...holdFields,
     });
   };
-  // The first removal, said at once (#487), whatever the reason main re-queues on. A side channel only: it never returns, throws or changes the route.
+  // The first removal, said at once (#487), whatever the reason main re-queues on. The retry is still ahead (branch check, enqueue, confirm), so it is worded as pending. A side channel only: it never returns, throws or changes the route.
   const announceFirstRemoval = (removal) => {
     try {
       const reason = removal?.reason ?? 'unknown';
       const failing = failingChecksOn(gh, removal?.beforeCommit);
-      notify(`PR #${pr} was removed from the merge queue (reason ${reason}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}); re-queued once, still watching`);
+      notify(`PR #${pr} was removed from the merge queue (reason ${reason}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}); re-queuing it once, still watching`);
       emitEvent(`pipeline-event ${new Date(now()).toISOString()} queue-removed-once ${JSON.stringify({ pr, reason, failing, head })}`);
     } catch { /* the notice is best effort: the re-queue goes on */ }
   };
@@ -384,7 +383,7 @@ export function createQueueRoute({
     if (r.kind === 'removed' && rec !== null && rec.head === head) {
       noteRemoval(root, pr, r.removal, { gh });
       if (!mayRequeue(readQueueRecord(root, pr), head, r.removal.reason)) return { done: await removedRefusal(r.removal) };
-      return { enqueue: true, requeue: true };
+      return { enqueue: true, requeue: true, removal: r.removal }; // (removal: the first removal this job found itself; enqueueAndWatch announces it, #487)
     }
     return { enqueue: true, requeue: rec !== null && rec.head === head && rec.removals.length > 0 };
   }
@@ -467,9 +466,13 @@ export function createQueueRoute({
   }
 
   // ---- 3. the whole route after the gating -----------------------------------------------------------------------------------------
-  // { watchOnly } (an entry already exists): never begins an attempt. { requeue } (a removal is already on the record) starts at the re-queue.
-  async function enqueueAndWatch({ watchOnly = false, requeue = false } = {}) {
-    if (requeue) requeued = 1;
+  // { watchOnly } (an entry already exists): never begins an attempt. { requeue } (a removal is already on the record) starts at the re-queue; { removal } is that removal,
+  // announced here because no watch of this job saw it (a job resumed after the removal; a relaunch may say it a second time).
+  async function enqueueAndWatch({ watchOnly = false, requeue = false, removal = null } = {}) {
+    if (requeue) {
+      requeued = 1;
+      if (removal !== null) announceFirstRemoval(removal);
+    }
     let enqueueNow = !watchOnly;
     try {
       for (;;) {
