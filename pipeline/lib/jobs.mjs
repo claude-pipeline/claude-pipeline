@@ -210,8 +210,8 @@ export function startJob(name, command, { cwd, dir, policy, env, tag } = {}) {
   }
 }
 
-// The lines of the last TAIL_BYTES of the log ([] when there is none yet).
-function logLines(jobDir) {
+// The lines of the last TAIL_BYTES of the log ([] when there is none yet). completeOnly: a last line with no newline yet (a write in progress) is left out.
+function logLines(jobDir, { completeOnly = false } = {}) {
   let fd;
   try {
     fd = openSync(path.join(jobDir, 'log'), 'r');
@@ -226,6 +226,7 @@ function logLines(jobDir) {
     }
     const lines = buf.subarray(0, got).toString('utf8').split(/\r?\n/);
     if (lines[lines.length - 1] === '') lines.pop(); // the final newline
+    else if (completeOnly) lines.pop(); // an unterminated last line
     if (start > 0 && lines.length > 1) lines.shift(); // we began mid-line
     return lines;
   } catch {
@@ -243,7 +244,7 @@ const tailOf = (jobDir) => logLines(jobDir).slice(-TAIL_LINES).join('\n');
 const EVENT_LINE = /^pipeline-event (\S+) (\S+)(?: (.*))?$/;
 function eventSince(jobDir, sinceMs) {
   let found = null;
-  for (const line of logLines(jobDir)) {
+  for (const line of logLines(jobDir, { completeOnly: true })) {
     const m = EVENT_LINE.exec(line);
     if (m === null || !(Date.parse(m[1]) >= sinceMs)) continue;
     let data = null;
@@ -365,7 +366,11 @@ export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 10
     if (s.state !== 'running') return s;
     if (shouldStop?.()) return { ...s, stopped: true };
     const event = wakeOnEvent ? eventSince(jobDir, startedAt) : null;
-    if (event !== null) return { ...s, event };
+    if (event !== null) {
+      // (the log was read by pathname: a run that replaced this one in between owns that event, not s.runId)
+      if (readJson(path.join(jobDir, 'meta.json'))?.runId !== s.runId) return { state: 'replaced' };
+      return { ...s, event };
+    }
     const left = deadline - Date.now();
     if (left <= 0) return s;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, left)));

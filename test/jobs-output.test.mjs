@@ -200,6 +200,20 @@ test('wait --until-done wakes on a pipeline-event printed during the wait (job s
   assert.equal(plain.state, 'done');
 });
 
+// A log line still being written (no newline yet) is no event: waking on "pipeline-event <time> <name>" with its JSON missing would return data null, and the next wait
+// (stamped later) would skip the finished line.
+const fragmentJob = `const t=new Date().toISOString();setTimeout(()=>process.stderr.write('pipeline-event '+t+' queue-removed-once '),500);setTimeout(()=>process.stderr.write(JSON.stringify({pr:12})+'\\n'),2500);setTimeout(()=>{},4500)`;
+
+test('wait --until-done does not wake on an unterminated pipeline-event fragment; it wakes once the line is complete', async (t) => {
+  const cwd = scratch(t);
+  start('frag', node(fragmentJob), { cwd });
+  const t0 = Date.now();
+  const woke = await waitJob('frag', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.state, 'running');
+  assert.deepEqual(woke.event.data, { pr: 12 }, 'the event carries its JSON');
+  assert.ok(Date.now() - t0 >= 2000, 'not woken by the fragment written at 500 ms');
+});
+
 test('job wait --until-done (the CLI) returns running + event, exit 0, and the job is still running; --timeout does not', (t) => {
   const repo = repoWith();
   t.after(() => repo.cleanup());
