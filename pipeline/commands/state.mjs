@@ -540,18 +540,52 @@ async function outcome(rest, ctx) {
 // take the first whose own review base is exact (effectiveReviewBase from that merge: 'previous', or 'synthetic' when the default branch
 // was merged in again cleanly later, which leaves main's later files out). A merge counts only when its second parent is part of the
 // default branch (a merge of any other branch says nothing about what main brought in). A merge whose own base is still 'whole-pr'
-// (a second conflict) is skipped in favour of the next one. null when none gives an exact base: the caller refuses. Throws on a git error.
+// (a second conflict) is skipped in favour of the next one. -> { base, merge, first } (merge: the chosen merge commit; first: it is the FIRST default-branch merge after `toHead`),
+// or null when none gives an exact base: the caller refuses. Throws on a git error.
 function baseAfterConflictMerge({ root, config, toHead, forkPoint }) {
   const o = { cwd: root };
   const baseRef = reviewBaseRef(root, config);
   const merges = git(['rev-list', '--first-parent', '--merges', '--reverse', `${revParse(toHead, o)}..HEAD`], o).split('\n').filter(Boolean);
+  let seen = 0; // default-branch merges passed so far
   for (const m of merges) {
     const parents = git(['rev-list', '--parents', '-n', '1', m], o).trim().split(/\s+/).slice(1);
     if (parents.length !== 2 || !isAncestor(parents[1], baseRef, o)) continue;
+    seen += 1;
     const since = effectiveReviewBase({ from: m, forkPoint }, o);
-    if (since.kind === 'previous' || since.kind === 'synthetic') return since.base;
+    if (since.kind === 'previous' || since.kind === 'synthetic') return { base: since.base, merge: m, first: seen === 1 };
   }
   return null;
+}
+
+// #158: the PR's own fix commits made BEFORE the conflict-resolving merge `m` (the non-merge commits of the first-parent line `toHead..m^1`) are not in `m..HEAD`, so the
+// measurement from `m` never sees them. A path they changed is credited when its change survived the merge and is still there: the merge did not touch it (same entry in `m`
+// and `m^1`) and HEAD differs from `toHead` there (added, deleted and changed all count; the entry is mode + id, so a symlink or submodule is told apart by git's own record).
+// Fails closed: nothing is credited unless `m` is the first default-branch merge after `toHead`, `toHead` is the start of the line, and no commit on the line is a merge; a git
+// error or unreadable output also credits nothing (the caller then measures from `m` alone, as before). -> the credited paths (without the agent log).
+function preMergeFixPaths({ root, config, toHead, merge }) {
+  const o = { cwd: root };
+  try {
+    const anchor = revParse(toHead, o);
+    const mergeParent = revParse(`${merge}^1`, o);
+    const chain = git(['rev-list', '--first-parent', '--parents', `${anchor}..${mergeParent}`], o).split('\n').filter(Boolean);
+    if (chain.length === 0) return []; // the merge directly follows the reviewed head: no commit in between
+    if (chain.at(-1).split(' ')[1] !== anchor) return []; // the line does not start at the reviewed head
+    if (chain.some((line) => line.split(' ').length !== 2)) return []; // a merge (or a root) on the line
+    // the same `^<default branch>` as ownAuthored: the default branch's own commits are not the PR's work
+    const log = git(['log', '--first-parent', '--no-merges', '--no-show-signature', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=', `${anchor}..${mergeParent}`, `^${reviewBaseRef(root, config)}`], o);
+    // "<mode> <type> <id>" of the entry at exactly `p` in `rev`; '' when there is none
+    const entry = (rev, p) => git(['ls-tree', '-z', rev, '--', p], o).split('\0').map((l) => l.split('\t')).filter((f) => f.length === 2 && f[1] === p).map((f) => f[0]).join('');
+    const credited = [];
+    for (const p of new Set(parseRawZ(log).map((c) => c.path))) {
+      if (p === config.agent_log) continue;
+      if (entry(merge, p) !== entry(mergeParent, p)) continue; // the merge touched it: its content is the merge's, not the fix's
+      if (entry('HEAD', p) === entry(anchor, p)) continue; // gone again (or never differed from what the round reviewed)
+      credited.push(p);
+    }
+    return credited;
+  } catch {
+    return [];
+  }
 }
 
 // ---- small updates --------------------------------------------------------------------------
@@ -700,12 +734,13 @@ async function markImplemented(rest, ctx) {
       }
       // A settle-by-test commit changes the hash too, so also require a non-test file to have changed since then.
       // Measured from the round's head, minus whatever was merged in from the default branch since (those are not the PR's
-      // change). This gate fails closed: if that range cannot be worked out exactly (git failed, or a conflicting merge
+      // change), plus the PR's own fix commits made before a conflict-resolving merge when that merge left their files as they were (preMergeFixPaths, #158). This gate fails closed: if that range cannot be worked out exactly (git failed, or a conflicting merge
       // whose resolution is not recorded as a merge commit), the mark is refused rather than counting files the fix did not touch.
       let changed;
       let dropped = []; // changed since the base, but the current content was written by a merge or by the default branch
       let netEmpty = false;
       let wholePr = false;
+      let preMerge = []; // paths credited from before a conflict-resolving merge (#158)
       try {
         const forkPoint = mergeBase(reviewBaseRef(root, config), 'HEAD', { cwd: root });
         const since = effectiveReviewBase({ from: round.toHead, forkPoint }, { cwd: root });
@@ -714,10 +749,12 @@ async function markImplemented(rest, ctx) {
           wholePr = true;
           // The trial merge conflicted (or is unsupported), and it will never change: both of its inputs are fixed. The PR's
           // own work since then is measured from the merge commit that resolved the conflict.
-          base = baseAfterConflictMerge({ root, config, toHead: round.toHead, forkPoint });
-          if (base === null) {
+          const after = baseAfterConflictMerge({ root, config, toHead: round.toHead, forkPoint });
+          if (after === null) {
             throw new Error(`the default branch was merged into the PR since round ${round.n} with a conflict, and no merge commit of the default branch after that round records the resolution, so the PR's own changes cannot be told apart from the default branch's`);
           }
+          base = after.base;
+          if (after.first) preMerge = preMergeFixPaths({ root, config, toHead: round.toHead, merge: after.merge });
         } else if (since.kind !== 'previous' && since.kind !== 'synthetic') {
           throw new Error(`unexpected review base kind ${since.kind}`);
         }
@@ -725,7 +762,7 @@ async function markImplemented(rest, ctx) {
         netEmpty = net.length === 0;
         // The authorship filter covers every changed path, test files too, so a test hand-edited inside a merge cannot satisfy testFix.
         const authored = new Set(ownAuthored({ root, config, toHead: round.toHead, changes: net }).map((c) => c.path));
-        changed = net.filter((c) => authored.has(c.path)).map((c) => c.path);
+        changed = [...new Set([...net.filter((c) => authored.has(c.path)).map((c) => c.path), ...preMerge])];
         dropped = net.filter((c) => !authored.has(c.path) && c.path !== config.agent_log).map((c) => c.path);
       } catch (err) {
         throw new Fail(EXIT.USAGE, {
@@ -742,7 +779,7 @@ async function markImplemented(rest, ctx) {
       if (code.length === 0 && !testFix) {
         throw new Fail(EXIT.USAGE, {
           ok: false, error: 'no-code-change',
-          message: `${item.id} cannot be marked implemented: since round ${round.n} only test files changed (${changed.join(', ') || 'nothing'}); commit the fix itself (a test-only fix counts only for a testing finding or one about that test file)${notWritten(dropped)}${wholePr && netEmpty ? '; a fix committed before the conflict-resolving merge must be committed again after it' : ''}`,
+          message: `${item.id} cannot be marked implemented: since round ${round.n} only test files changed (${changed.join(', ') || 'nothing'}); commit the fix itself (a test-only fix counts only for a testing finding or one about that test file)${notWritten(dropped)}${wholePr && netEmpty && preMerge.length === 0 ? '; a fix committed before the conflict-resolving merge counts only when the merge left that file unchanged: otherwise commit it again after the merge' : ''}`,
         });
       }
       // A forced or Claude-ruled ACCEPT whose named file is empty or was not changed: the mark stands, but nobody has seen that the named problem is
