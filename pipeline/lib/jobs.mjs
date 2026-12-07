@@ -246,18 +246,18 @@ function logLines(jobDir) {
 const tailOf = (jobDir) => logLines(jobDir).slice(-TAIL_LINES).join('\n');
 
 // A command announces something worth waking a waiter for with one log line: `pipeline-event <ISO time> <name> [<json>]` (the merge job's first queue removal).
-// A wait of a run answers each such line once: EVENT_CURSOR in the job directory holds { end: the byte offset just past the last event line a wait returned }, so an event printed before
+// A wait of a run answers each such line once: EVENT_CURSOR in the job directory holds { end: the byte offset just past the last event line a wait returned, runId: the run that wait was of }, so an event printed before
 // the wait began still wakes it, a later wait of the same run does not get it again, and a stamp in the far future hides nothing (the offset, not the time, decides). The next run
-// of the job clears the directory, and the cursor with it.
+// of the job clears the directory, and the cursor with it; a cursor of another run (a stale waiter wrote it after the directory was recreated) or with no runId counts as absent.
 // `s`: the payload is the rest of a line already split on LF, and JSON.stringify leaves U+2028 / U+2029 raw in it.
 const EVENT_LINE = /^pipeline-event (\S+) (\S+)(?: (.*))?$/s;
 const EVENT_CURSOR = 'event-cursor.json';
 // -> the first complete event line past the cursor as { name, time, data, end } (data: the parsed JSON, or null when the line has none or it is not JSON), else null.
-function eventAfterCursor(jobDir) {
+function eventAfterCursor(jobDir, runId) {
   const tail = readTail(jobDir);
   if (tail === null) return null;
-  const cursorEnd = readJson(path.join(jobDir, EVENT_CURSOR))?.end;
-  const after = Number.isSafeInteger(cursorEnd) ? cursorEnd : 0;
+  const cursor = readJson(path.join(jobDir, EVENT_CURSOR));
+  const after = typeof cursor?.runId === 'string' && cursor.runId === runId && Number.isSafeInteger(cursor.end) ? cursor.end : 0;
   let from = 0;
   if (tail.start > 0) { // we began mid-line: skip to the first line start
     const nl = tail.buf.indexOf(10);
@@ -387,13 +387,13 @@ export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 10
     const s = snapshot(jobDir, expectRunId, { full });
     if (s.state !== 'running') return s;
     if (shouldStop?.()) return { ...s, stopped: true };
-    const found = wakeOnEvent ? eventAfterCursor(jobDir) : null;
+    const found = wakeOnEvent ? eventAfterCursor(jobDir, s.runId) : null;
     if (found !== null) {
       // (the log was read by pathname: a run that replaced this one in between owns that event, not s.runId; a missing runId reads as null, like in snapshot)
       const again = readJson(path.join(jobDir, 'meta.json'));
       if (!again || (again.runId ?? null) !== s.runId) return { state: 'replaced' };
       const { end, ...event } = found;
-      try { writeJsonAtomic(path.join(jobDir, EVENT_CURSOR), { end }); } catch { /* a cursor that cannot be kept: this wait still answers */ }
+      try { writeJsonAtomic(path.join(jobDir, EVENT_CURSOR), { end, runId: s.runId }); } catch { /* a cursor that cannot be kept: this wait still answers */ }
       return { ...s, event };
     }
     const left = deadline - Date.now();

@@ -249,6 +249,19 @@ test('a plain wait never moves the event cursor; events are answered one per wai
   assert.equal(two.event?.name, 'second', 'a stamp in the year 2999 on the first did not hide the next');
 });
 
+// R3-B2: a waiter that stalled after its run check can write its run's cursor into the directory of the run that replaced it; the new run's first event must still wake its wait.
+test('an event cursor left by another run (or one with no runId) does not hide the new run\'s first event', async (t) => {
+  const cwd = scratch(t);
+  const started = start('stale', node(eventJob(0, 6000)), { cwd });
+  await new Promise((r) => setTimeout(r, 1500));
+  writeFileSync(join(started.jobDir, 'event-cursor.json'), JSON.stringify({ end: 1_000_000, runId: 'an-earlier-run' }));
+  const woke = await waitJob('stale', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(woke.event?.name, 'queue-removed-once');
+  writeFileSync(join(started.jobDir, 'event-cursor.json'), JSON.stringify({ end: 1_000_000 }));
+  const legacy = await waitJob('stale', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(legacy.event?.name, 'queue-removed-once', 'a cursor with no runId is absent');
+});
+
 // R2-B2: JSON.stringify leaves U+2028 / U+2029 raw in a payload (a failed check's name); a line split on LF only is still one event.
 test('an event whose JSON holds U+2028 / U+2029 wakes the wait', async (t) => {
   const cwd = scratch(t);
