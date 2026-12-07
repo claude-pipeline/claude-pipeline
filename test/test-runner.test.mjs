@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
+import { gitVersionWarning, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -423,4 +424,68 @@ test('test/helpers/owner-go.mjs sets PIPELINE_CLICK_SETTLE=off when it is import
   }
   const control = spawnSync(process.execPath, [child, join(root, 'pipeline', 'hooks', 'lib', 'owner-go.mjs')], { encoding: 'utf8', env: (() => { const e = nestedEnv(); delete e.PIPELINE_CLICK_SETTLE; return e; })() });
   assert.equal(control.stdout.trim(), 'SETTLE=(unset)', 'the library itself never sets it: only tests do');
+});
+
+// ---- #421 / #197 / #502: the environment scripts/test.mjs hands every test file ----------------------------------------------------------------
+
+test('testRunEnv drops PIPELINE_LEASE_HOLDER: a suite started by `job start` inside a session must not hand the session identity to every test (#421)', () => {
+  const holder = JSON.stringify({ sessionId: 'x', pid: 1, pidStart: 'y' });
+  const env = testRunEnv({ PIPELINE_LEASE_HOLDER: holder, KEEP: 'me' }, { tempRoot: join(tmpdir(), 'cp-test-abc123'), platform: 'linux', homebrewGit: false });
+  assert.equal(env.PIPELINE_LEASE_HOLDER, undefined, 'review-lease-jobs.test.mjs "plain terminal passes nothing" would read the inherited holder');
+  assert.equal(env.KEEP, 'me');
+});
+
+test('testRunEnv points TMPDIR, TMP and TEMP at the run root: otherwise every test run leaks folders into the real temp dir (#197)', () => {
+  const tempRoot = join(tmpdir(), 'cp-test-abc123');
+  const env = testRunEnv({ TMPDIR: '/real', TMP: '/real', TEMP: '/real' }, { tempRoot, platform: 'linux', homebrewGit: false });
+  assert.deepEqual([env.TMPDIR, env.TMP, env.TEMP], [tempRoot, tempRoot, tempRoot]);
+});
+
+test('testRunEnv puts Homebrew git first on PATH when it is installed, and leaves PATH alone otherwise (#502)', () => {
+  const base = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/bin'].join(delimiter) };
+  const withBrew = testRunEnv(base, { platform: 'darwin', homebrewGit: true });
+  assert.deepEqual(withBrew.PATH.split(delimiter), ['/opt/homebrew/bin', '/usr/bin', '/bin']);
+  assert.equal(testRunEnv(base, { platform: 'darwin', homebrewGit: false }).PATH, base.PATH);
+});
+
+test('gitVersionWarning: warns below 2.48 (a fixture can pass on old git and fail on CI), stays quiet at or above it and on unreadable output (#502)', () => {
+  assert.match(gitVersionWarning('git version 2.39.5 (Apple Git-154)'), /2\.39.*older than 2\.48.*CI/);
+  assert.match(gitVersionWarning('git version 2.47.9'), /older than 2\.48/);
+  assert.equal(gitVersionWarning('git version 2.48.0'), null);
+  assert.equal(gitVersionWarning('git version 2.56.1'), null);
+  assert.equal(gitVersionWarning('git version 3.0.0'), null);
+  assert.equal(gitVersionWarning(''), null);
+  assert.equal(gitVersionWarning(undefined), null);
+});
+
+test('sweepStaleRunRoots removes only old cp-test-XXXXXX folders: a killed run\'s root is collected, a live run\'s and unrelated folders are not (#197)', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-sweep-'));
+  try {
+    const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    const mk = (name, when) => { const p = join(parent, name); mkdirSync(p); if (when) utimesSync(p, when, when); return p; };
+    const stale = mk('cp-test-abc123', old);
+    const fresh = mk('cp-test-def456');
+    const otherOld = mk('cp-other-abc123', old);
+    const longName = mk('cp-test-abc123-keep', old);
+    const removed = sweepStaleRunRoots(parent);
+    assert.deepEqual(removed, ['cp-test-abc123']);
+    assert.equal(existsSync(stale), false);
+    for (const p of [fresh, otherOld, longName]) assert.equal(existsSync(p), true, p);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test('scripts/test.mjs: what a test file leaves in os.tmpdir() lands in a per-run root that is gone when the run ends (#197)', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-runroot-'));
+  try {
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_LEAK: '1' });
+    const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const seen = /PROBE tmpdir=(.+)/.exec(r.stdout)?.[1]?.trim();
+    assert.ok(seen && dirname(seen) === parent && /^cp-test-/.test(basename(seen)), `the test file saw ${seen}, expected a cp-test- folder in ${parent}`);
+    assert.deepEqual(readdirSync(parent), [], 'the run root and the folder the probe made in it are removed');
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
 });
