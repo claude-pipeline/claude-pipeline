@@ -321,7 +321,7 @@ Exit: 0 comment posted/updated · 1 `record-unwritable` (`--kind summary` only: 
 load and validate .claude/pipeline.yml.
 
 ```
-pipeline config [--repo DIR]   -> {ok, path, config}; exit 2 when missing or invalid
+pipeline config [--repo DIR]   -> {ok, path, config, worktreeDir}; exit 2 when missing or invalid. worktreeDir = config.worktree_dir made absolute against the MAIN worktree (the root `pipeline worktrees` judges), null when git cannot say; a relative path resolved from inside a linked worktree would nest the new worktree in it (cp #353, #696)
 ```
 
 Optional `merge.hold_command`, `merge.hold_release_command` and `merge.hold_check_command` (all three or none) are documented under Merge hold in the `merge` section.
@@ -1007,7 +1007,7 @@ pipeline substitute apply --pr N --round R [--tag TAG] [--repo DIR]   (--project
   proven: the round is recorded through the shared recorder (round order, base rule, round cap / owner grants, head-moved, resolution proof, prior rulings reused, ids R<n>-B/S/W<k>) with
     firstReviewer substitute and substitute {agent, models, evidence, resetAt, outageAt, attempts, proof: {transcript, models, effort}} (no codexModel), the state saved as version 4, route.json ends
     {evidence none, outcome recorded, via substitute}; -> {ok, round, tag, attempt, transcript, counts, preRuled, ...}
-  unproven or malformed: exit 1 {ok:false, errors, attempt, retry: prepare|park}, the attempt recorded invalid in substitute-attempts.json, no round recorded; no transcript with the tag, of any age: exit 2 not-found (nothing recorded). A transcript that carries the tag is the run of this attempt however old it is (the tag binds it to the round content and the attempt number): it is judged like any other, never answered with not-found, so a session resumed after more than 6 h cannot be sent to start a second agent
+  unproven or malformed: exit 1 {ok:false, errors, why: invalid-findings|unproven, proofPath, attempt, retry: prepare|park}, the attempt recorded invalid in substitute-attempts.json, no round recorded; no transcript with the tag, of any age: exit 2 not-found (nothing recorded). No open attempt: exit 2 no-prepare, with lastAttempt {attempt, status, why, proofPath} when the last attempt was recorded invalid. A transcript that carries the tag is the run of this attempt however old it is (the tag binds it to the round content and the attempt number): it is judged like any other, never answered with not-found, so a session resumed after more than 6 h cannot be sent to start a second agent
   a Fable floor failure (stale-model, model-floor-unreadable, unrecognised-fable, model-floor-busy, model-floor-unwritable) is reported like `arbiter apply` does (restartRequired, floor, advice)
 ```
 
