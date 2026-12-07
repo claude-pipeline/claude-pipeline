@@ -1795,3 +1795,19 @@ test('PR #1163 R2: script outputs for a child-less short-option line, help / ver
   assert.ok(argvs("script -c true -c 'git push origin main' /dev/null").includes('git push origin main'));
   assert.ok(!argvs("script -c true -c 'git push origin main' /dev/null").includes('sh -c true'));
 });
+
+// PR #1163 round 3 (R3-B1). Failure caught: a CHILD's help / version flag (`script -q session.log du -h`, `git --version`) looked like script's own early exit, so the BSD transcript file the macOS script writes before
+// running the child was dropped from the record and a protected file went unchecked.
+test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcript file; script\'s own help / version still records none', () => {
+  assert.deepEqual(outsOf('script -q session.log du -h'), ['session.log']);
+  assert.deepEqual(outsOf('script -q x.log git --version'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log df -h'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log python -V'), ['x.log']);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script -h', 'script -V', 'script -qh', 'script -h x.log', 'script -qV x.log']) assert.deepEqual(outsOf(l), [], l);
+});
+
+// (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
+test('PR #1163 R3-B2: an explicit out / in log option replaces the default typescript; a timing-only log keeps it', () => {
+  for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
+    ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
+});

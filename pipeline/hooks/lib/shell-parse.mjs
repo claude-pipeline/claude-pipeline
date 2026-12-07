@@ -702,6 +702,7 @@ function scriptUtilLinux(argv) {
   const logs = [];
   let dash = -1;
   let cmd = null; // (R1-B3 / B5; R2-B2) the LAST -c / --command (getopt keeps the last): { at: the word, text: its value }, found by this walk so the value a preceding option consumed (`--log-out -capture.log`) is never read as one
+  let outLog = false; // (R3-B2) an out / in log option (-O / -I / -B, --log-out / --log-in / --log-io): util-linux then opens no default `typescript`; a timing-only log leaves it
   let early = false; // (R2-B3) -h / -V / --help / --version (or an unambiguous prefix): util-linux prints and exits before it opens any file
   let valid = true; // (#1001) false: a short option util-linux does not have (`-lT`): it refuses to run, so this reading writes no file
   for (let i = 1; i < argv.length; i++) {
@@ -714,6 +715,7 @@ function scriptUtilLinux(argv) {
       const kinds = Object.hasOwn(SCRIPT_UL_LONG, name) ? [SCRIPT_UL_LONG[name]] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name)).map((n) => SCRIPT_UL_LONG[n]);
       const names = Object.hasOwn(SCRIPT_UL_LONG, name) ? [name] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name));
       if (names.length === 1 && (names[0] === 'help' || names[0] === 'version') && valid) early = true;
+      if (names.length === 1 && ['log-io', 'log-in', 'log-out'].includes(names[0])) outLog = true;
       if (kinds.includes(3) && eq >= 0) logs.push(t.slice(eq + 1));
       if (kinds.some((k) => k === 1 || k === 2)) {
         const at = i;
@@ -726,13 +728,14 @@ function scriptUtilLinux(argv) {
     for (let k = 1; k < t.length; k++) {
       const c = t[k];
       if ('cEmo'.includes(c)) { if (c === 'c') cmd = { at: i, text: k === t.length - 1 ? argv[i + 1] : t.slice(k + 1) }; if (k === t.length - 1) i++; break; }
+      if ('OIB'.includes(c)) outLog = true;
       if ('OIBT'.includes(c)) { const v = k === t.length - 1 ? argv[++i] : t.slice(k + 1); if (v !== undefined) logs.push(v); break; }
       if (c === 't') { if (k < t.length - 1) logs.push(t.slice(k + 1)); break; }
       if ((c === 'h' || c === 'V') && valid) early = true;
       if (!'aefqVh'.includes(c)) { if (hasExpansion(c)) break; valid = false; } // (R1-B2: an expansion in the cluster is an unknown, not a proven bad letter; a literal unknown letter makes util-linux refuse, the rest of the cluster is still read for a -c)
     }
   }
-  return { ops, logs: valid ? logs : [], dash, valid, cmd, early };
+  return { ops, logs: valid ? logs : [], dash, valid, cmd, early, outLog };
 }
 // (#1028) a literal long option among script's leading options: BSD script has none, so the line is util-linux's alone. A `--` word holding an expansion is no literal option (#1009): it may expand to nothing or to a short one.
 function scriptLongOpt(argv) {
@@ -749,9 +752,9 @@ function scriptLongOpt(argv) {
 }
 function scriptOutputs(argv) {
   const out = [];
-  if (scriptUtilLinux(argv).early) return out; // (R2-B3: help / version exit before any file is opened)
   { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output)
     let i = 1;
+    let help = false; // (R3-B1) -h / -V among the LEADING options: BSD has neither (an illegal option, it runs nothing and writes nothing); a -h after the file is the child's own
     const longOpt = scriptLongOpt(argv); // (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
     const cands = []; // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value)
     while (i < argv.length) {
@@ -760,18 +763,20 @@ function scriptOutputs(argv) {
       if (t.length < 2 || t[0] !== '-') break;
       if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
       let step = 1;
-      for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } // (-c: util-linux's command word, never the file)
+      for (let k = 1; k < t.length; k++) { if (t[k] === 'h' || t[k] === 'V') help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
       i += step;
     }
-    if (longOpt) { /* no BSD reading */ }
+    if (longOpt || help) { /* no BSD reading */ }
     else if (i >= argv.length) out.push('typescript');
     else { out.push(argv[i]); while (hasExpansion(argv[i]) && i + 1 < argv.length) { i++; out.push(argv[i]); } } // (a run-time word may expand to an option or to nothing: the word after it may be the file)
-    if (!longOpt) for (const c of cands) if (!out.includes(c)) out.push(c);
+    if (!longOpt && !help) for (const c of cands) if (!out.includes(c)) out.push(c);
   }
   { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
     const ul = scriptUtilLinux(argv);
-    out.push(...ul.logs);
-    if (ul.valid && ul.ops.length <= 1) out.push(ul.ops[0] ?? 'typescript');
+    if (!ul.early) { // (R2-B3: help / version exit before any file is opened; R3-B1: only this reading, a child's -h is no help)
+      out.push(...ul.logs);
+      if (ul.valid && ul.ops.length <= 1 && (ul.ops.length === 1 || !ul.outLog)) out.push(ul.ops[0] ?? 'typescript'); // (R3-B2: no default name beside an out / in log)
+    }
   }
   return out;
 }

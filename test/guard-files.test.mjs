@@ -3262,3 +3262,12 @@ test('PR #1163 R2-B1 / R2-B3: a child-less script writes its typescript (short o
   for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) { const v = verdictOf(l, { cwd: W_P }); assert.doesNotMatch(v.reason ?? '', /writes its log file/, l); }
   w902(['script -q /tmp/x.log'], 'allow');
 });
+
+// PR #1163 round 3 (R3-B1 / R3-B2). Failures caught: (B1) `script -q session.log du -h` from a protected directory was allowed (the child's -h read as script's help); (B2) `script -O /tmp/l -c true` was refused for a
+// `typescript` it never opens (the -O log replaces it).
+test('PR #1163 R3-B1 / R3-B2: a child\'s help flag does not hide the transcript write; -O gets no typescript-in-cwd reason', () => {
+  w902([`cd ${W_P} && script -q session.log du -h`, `cd ${W_P} && script -q x.log git --version`], 'deny');
+  assert.match(verdictOf('script -q session.log du -h', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  assert.doesNotMatch(verdictOf('script -O /tmp/l -c true', { cwd: W_P }).reason ?? '', /typescript/);
+  assert.doesNotMatch(verdictOf(`cd ${W_P} && script -O /tmp/l -c true`).reason ?? '', /typescript/);
+});
