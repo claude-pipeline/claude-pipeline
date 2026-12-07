@@ -248,7 +248,7 @@ const tailOf = (jobDir) => logLines(jobDir).slice(-TAIL_LINES).join('\n');
 // A command announces something worth waking a waiter for with one log line: `pipeline-event <ISO time> <name> [<json>]` (the merge job's first queue removal).
 // A wait of a run answers each such line once: EVENT_CURSOR in the job directory holds { end: the byte offset just past the last event line a wait returned, runId: the run that wait was of }, so an event printed before
 // the wait began still wakes it, a later wait of the same run does not get it again, and a stamp in the far future hides nothing (the offset, not the time, decides). The next run
-// of the job clears the directory, and the cursor with it; a cursor of another run (a stale waiter wrote it after the directory was recreated) or with no runId counts as absent.
+// of the job clears the directory, and the cursor with it; a cursor of another run (a stale waiter wrote it after the directory was recreated) counts as absent (a run whose meta.json has no runId is waited on as runId null, and its cursor matches it).
 // `s`: the payload is the rest of a line already split on LF, and JSON.stringify leaves U+2028 / U+2029 raw in it.
 const EVENT_LINE = /^pipeline-event (\S+) (\S+)(?: (.*))?$/s;
 const EVENT_CURSOR = 'event-cursor.json';
@@ -257,7 +257,7 @@ function eventAfterCursor(jobDir, runId) {
   const tail = readTail(jobDir);
   if (tail === null) return null;
   const cursor = readJson(path.join(jobDir, EVENT_CURSOR));
-  const after = typeof cursor?.runId === 'string' && cursor.runId === runId && Number.isSafeInteger(cursor.end) ? cursor.end : 0;
+  const after = (cursor?.runId ?? null) === runId && Number.isSafeInteger(cursor?.end) ? cursor.end : 0;
   let from = 0;
   if (tail.start > 0) { // we began mid-line: skip to the first line start
     const nl = tail.buf.indexOf(10);

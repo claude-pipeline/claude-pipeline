@@ -262,6 +262,21 @@ test('an event cursor left by another run (or one with no runId) does not hide t
   assert.equal(legacy.event?.name, 'queue-removed-once', 'a cursor with no runId is absent');
 });
 
+// R4-B1: a job whose meta.json has no runId (an older runner) reads as runId null; its cursor must still move past the event it answered.
+test('a job whose meta.json has no runId answers its first event, then its second, not the first twice', async (t) => {
+  const cwd = scratch(t);
+  const started = start('norunid', node(`const L=(n)=>console.error('pipeline-event '+new Date().toISOString()+' '+n+' {}');L('first');setTimeout(()=>L('second'),2500);setTimeout(()=>{},6000)`), { cwd });
+  await new Promise((r) => setTimeout(r, 700));
+  const metaFile = join(started.jobDir, 'meta.json');
+  const { runId, ...noRunId } = JSON.parse(readFileSync(metaFile, 'utf8'));
+  writeFileSync(metaFile, JSON.stringify(noRunId));
+  const one = await waitJob('norunid', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(one.event?.name, 'first');
+  const two = await waitJob('norunid', { cwd, timeoutMs: 15_000, wakeOnEvent: true, ...FAST });
+  assert.equal(two.state, 'running');
+  assert.equal(two.event?.name, 'second');
+});
+
 // R2-B2: JSON.stringify leaves U+2028 / U+2029 raw in a payload (a failed check's name); a line split on LF only is still one event.
 test('an event whose JSON holds U+2028 / U+2029 wakes the wait', async (t) => {
   const cwd = scratch(t);
