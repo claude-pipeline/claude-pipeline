@@ -3208,3 +3208,70 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.match(iexBash.reason, /carriage return/, iex);
   }
 });
+
+// #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full
+// timestamps, log to /dev/null) was refused because the child's `T` was read as util-linux's --log-timing option; `l` is no util-linux option, so util-linux refuses to run and writes nothing.
+test('#1001: a BSD child\'s option cluster with a letter util-linux does not know is no util-linux log file; a real util-linux write stays refused', () => {
+  w902([`script -q /dev/null ls -lT ${W_P}`, `script -q /dev/null ls -lO ${W_P}`, `script -q /dev/null ls -xB ${W_P}`], 'allow');
+  w902([`script -T ${W_P}/x -c true /dev/null`, `script -q -T ${W_P}/x -c true`, `script -qT ${W_P}/x -c true`, `script -q /dev/null ls -T ${W_P}`], 'deny');
+});
+
+// #1009 (a): nohup.out is written only when stdout is a terminal. Failure caught: ANY stdout redirect off a deny-list counted as proof, so `nohup ls > /dev/null > /dev/tty` (the LAST redirect wins), `> /dev/./tty`,
+// `> /proc/self/fd/1` and `>&2` dropped the nohup.out candidate and a file in a protected directory was written unseen. Proof = the last redirect applying to fd 1, and only a file that is not a device / proc path.
+test('#1009: nohup.out proof is the LAST stdout redirect and only an allow-listed target (/dev/null or a regular path)', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /dev/./tty`, `cd ${W_P} && nohup ls > /dev/null > /proc/self/fd/1`, `cd ${W_P} && nohup ls > /dev/null >&2`,
+    `cd ${W_P} && nohup ls &> /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /tmp/l > //dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /tmp/../dev/tty`, `cd ${W_P} && nohup ls > /dev/null/../tty`, `cd ${W_P} && nohup ls >&2`,
+    `cd ${W_P} && nohup ls > /dev/null 1>&2`, `cd ${W_P} && nohup ls > /dev/./fd/1`], 'deny');
+  w902([`cd ${W_P} && nohup ls > /dev/null`, `cd ${W_P} && nohup ls > /dev/null 2>&1`, `cd ${W_P} && nohup ls &> /dev/null`, `cd ${W_P} && nohup ls >& /dev/null`, `cd ${W_P} && nohup ls 2>&1 > /tmp/l`,
+    `cd ${W_P} && nohup ls > /dev/tty > /dev/null`, `cd ${W_P} && nohup ls > /tmp/a > /tmp/b`, `cd ${W_P} && nohup ls 2> /dev/tty > /dev/null`], 'allow');
+});
+
+// #1009 (b): script's BSD reading is dropped only by a LITERAL long option. Failure caught: `script --$X <protected file> ls` (the word may expand to nothing-but-`--` or to a short option) was read as util-linux's
+// alone, so the BSD log file operand was never judged.
+test('#1009: a `--` word holding an expansion keeps script\'s BSD reading; a literal long option still drops it', () => {
+  w902([`script --$X ${W_S} ls`, `script --\${X} ${W_S} ls`, `script -q --$X ${W_S} ls`], 'deny');
+  w902(['script -q --command ./ok.sh /dev/null', 'script --$X /tmp/x.log ls'], 'allow');
+});
+
+// #1012: zsh applies `:r` / `[1,6]` to a variable's value, so `$F:r` is not F's text. Failure caught: the modified-name scan read argv, env and redirect targets but not a wrapper's own output words, so in
+// `F=<protected file>.x; script -q $F:r ls` the name F stayed "known" and the wrapper's log (the file with its extension stripped) was judged by the literal text `$F:r`, a harmless relative name.
+test('#1012: a zsh modifier on a variable in a wrapper\'s output word is a run-time name, like the redirect twin', () => {
+  w902([`F=${W_S}.x; script -q $F:r ls`, `F=${W_S}.x; ls > $F:r`, `F=${W_S}.x; time -o $F:r ls`, `F=${W_S}.x; script -q $F[1,6] ls`], 'deny');
+  w902([`F=/tmp/a.x; script -q /tmp/y.log ls`, `F=/tmp/a.x; script -q $F ls`], 'allow');
+});
+
+// #900: a redirect target that looks like a descriptor is one only for a dup operator (`>&`, `<&`). Failure caught: `> '&1'` opens a FILE named &1, but the target text alone was read as a descriptor, so the
+// write into a protected directory was never judged.
+test('#900: `> \'&1\'` writes a file named &1; `2>&1`, `>&2` and `>&-` are descriptors', () => {
+  w902([`cd ${W_P} && echo x > '&1'`, `cd ${W_P} && echo x >> '&1'`, `cd ${W_P} && echo x &> '&1'`, `cd ${W_P} && echo x >| '&1'`], 'deny');
+  w902(['ls 2>&1', 'ls >&2', 'ls >&-', `cd ${W_P} && ls 2>&1`, `cd ${W_P} && ls >&2`, `cd ${W_P} && ls >&-`, "ls > '&1'"], 'allow');
+});
+
+// PR #1163 round 1 (R1-B6): a pipe proves "not a terminal" only when no explicit fd-1 redirect is the last word on fd 1. Failure caught: `nohup ls > /dev/tty | cat` (the redirect is applied after the pipe is
+// connected, so stdout is the terminal) dropped the nohup.out candidate and a file in a protected directory was written unseen.
+test('PR #1163 R1-B6: a pipe after an explicit terminal redirect keeps the nohup.out candidate', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/tty | cat`, `cd ${W_P} && nohup ls > /dev/null > /dev/tty | cat`, `cd ${W_P} && nohup ls >&2 | cat`], 'deny');
+  w902([`cd ${W_P} && nohup ls | cat`, `cd ${W_P} && nohup ls 2>&1 | wc -l`, `cd ${W_P} && nohup ls > /dev/tty > /dev/null | cat`], 'allow');
+});
+
+// PR #1163 round 2 (R2-B1 / R2-B3): a `script` line with no child starts the default shell and opens its typescript file in the short-option spelling too, but `--help` / `--version` (and prefixes, -h, -V) exit
+// before opening any. Failure caught: `cd <protected> && script -q session.log` was allowed (file written unseen), and the first fix of it denied `script --help` there.
+test('PR #1163 R2-B1 / R2-B3: a child-less script writes its typescript (short options too); help and version queries write nothing', () => {
+  w902([`cd ${W_P} && script -q session.log`, `script -q ${W_P}/x.log`, `cd ${W_P} && script -q`, `cd ${W_P} && script --log-timing t.log s.log`], 'deny');
+  assert.match(verdictOf('script -q session.log', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) { const v = verdictOf(l, { cwd: W_P }); assert.doesNotMatch(v.reason ?? '', /writes its log file/, l); }
+  w902(['script -q /tmp/x.log'], 'allow');
+});
+
+// PR #1163 round 3 (R3-B1 / R3-B2). Failures caught: (B1) `script -q session.log du -h` from a protected directory was allowed (the child's -h read as script's help); (B2) `script -O /tmp/l -c true` was refused for a
+// `typescript` it never opens (the -O log replaces it).
+test('PR #1163 R3-B1 / R3-B2: a child\'s help flag does not hide the transcript write; -O gets no typescript-in-cwd reason', () => {
+  w902([`cd ${W_P} && script -q session.log du -h`, `cd ${W_P} && script -q x.log git --version`], 'deny');
+  assert.match(verdictOf('script -q session.log du -h', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  assert.doesNotMatch(verdictOf('script -O /tmp/l -c true', { cwd: W_P }).reason ?? '', /typescript/);
+  assert.doesNotMatch(verdictOf(`cd ${W_P} && script -O /tmp/l -c true`).reason ?? '', /typescript/);
+  // (R4-B1) the attached spelling: the BSD walk read `-O/tmp/...` as flags and pushed the default
+  for (const l of ['script -O/tmp/session.log -c true', 'script -I/tmp/in.log -c true', 'script -B/tmp/io.log -c true']) assert.doesNotMatch(verdictOf(l, { cwd: W_P }).reason ?? '', /typescript/, l);
+  // (R5-B1) a letter of a variable name is no option: the BSD log write of `script -q"$OPTIONS" session.log ls` is still judged
+  assert.match(verdictOf('script -q"$OPTIONS" session.log ls', { cwd: W_P }).reason, /writes its log file to session\.log/);
+});

@@ -429,7 +429,7 @@ const FD_DUP = /^&(?:\d+|-)$/; // (>&2, >&-: the only duplications)
 function redirectRecords(cmd, idx, next) {
   const out = [];
   for (const r of cmd.redirects ?? []) {
-    if (!WRITE_OPS.has(r.op) || typeof r.target !== 'string' || !r.target || FD_DUP.test(r.target) || r.target === '/dev/null') continue;
+    if (!WRITE_OPS.has(r.op) || typeof r.target !== 'string' || !r.target || ((r.op === '>&' || r.op === '<&') && FD_DUP.test(r.target)) || r.target === '/dev/null') continue; // (#900: only a dup operator makes `&1` a descriptor; `> '&1'` opens a file)
     let items;
     // Why: <> opens for reading AND writing: `cmd 1>&0 <> n.sh`, `exec 3<> n.sh` + `>&3` write the file with text we cannot follow, so it is never skipped as a read
     if (r.op === '<>' && (r.fd === null || r.fd === 0)) items = UNKNOWN;

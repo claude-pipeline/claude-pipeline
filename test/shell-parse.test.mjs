@@ -1518,8 +1518,8 @@ test('#902: script records its log file: the BSD file operand, the util-linux lo
   assert.ok(outsOf('script -c ls /tmp/x.log').includes('/tmp/x.log'), 'util-linux operand');
   // a run-time word as the file: the word after it may be the file as well (it can expand to an option or to nothing)
   assert.deepEqual(outsOf('script -q $X /tmp/x.log ls'), ['$X', '/tmp/x.log']);
-  // a wrapper that does not unwrap (no command) gets no record: the line itself is refused by name
-  assert.deepEqual(outsOf('script -O /tmp/l'), []);
+  // (PR #1163 R2-B1) a script with no child starts the default shell and still opens its files: the log and the default typescript are recorded
+  assert.deepEqual(outsOf('script -O /tmp/l'), ['/tmp/l']); // (R3-B2: the -O log replaces the default name)
 });
 
 test('#902: time records its -o file in each spelling; -fo is a format, not an output; a word after the program is the program\'s', () => {
@@ -1751,4 +1751,88 @@ test('#991 R3-S2: a repeated record keeps the tree flag; plain `npm ci` walks up
   assert.deepEqual(trees('npm ci --pref x').map((r) => r.up), [false, true], 'an abbreviation is read as a prefix too, and the walk up stays');
   assert.deepEqual(trees('npm_config_prefix=x npm ci').map((r) => r.up), [false, true]);
   assert.deepEqual(trees('npm ci -C x'), [{ target: 'x/node_modules', up: false }]);
+});
+
+// #1028: a line holding a util-linux-only long option has no BSD reading. Failure caught: `script --log-timing timing.log ./session.log -c true` took `timing.log` for the BSD typescript and judged
+// `./session.log -c true` as a command (a path-run of the transcript), so an old push in that transcript refused recording `true`.
+test('#1028: a script line with a literal util-linux long option yields only the -c child, no BSD path-run child', () => {
+  const a = argvs('script --log-timing timing.log ./session.log -c true');
+  assert.ok(a.includes('sh -c true'));
+  assert.ok(!a.includes('./session.log -c true'), a.join(' | '));
+  assert.ok(argvs('script -q /dev/null ./run.sh -c true').includes('./run.sh -c true'), 'control: the BSD line keeps its child');
+});
+
+// #1029: `c` inside a short-option cluster takes the rest of the word (util-linux reads it so). Failure caught: `script -qc"git push origin main" /dev/null` emitted only the outer `script`, the push was never judged.
+test('#1029: a glued -qc"TEXT" / -qcTEXT cluster emits TEXT as the child command', () => {
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'));
+  assert.ok(argvs('script -qcgit\\ status /dev/null').includes('git status'));
+  assert.ok(argvs('script -qc"git status"').includes('git status'));
+  assert.ok(!argvs('script -qc"git status" /dev/null').includes('git status /dev/null'));
+});
+
+// PR #1163 round 1 (R1-B1..B5): leftovers of the script option reading. Failures caught: (B1) a literal long option with no -c child dropped both log files from the write checks; (B2) an expansion inside an option
+// cluster (`-q"$FLAGS"`) discarded the timing log already read; (B3) a dash-prefixed log name (`--log-out -capture.log`) was read as a glued -c and hid the real `-c date`; (B4) an expansion in a long option's VALUE
+// kept the BSD reading, so `-q` became a candidate output file; (B5) `-qctsc /dev/null` took `/dev/null` for the command.
+test('PR #1163 R1: script wrapper outputs and -c child across literal long options, expansions and dash-prefixed values', () => {
+  assert.deepEqual(outsOf('script --log-timing timing.log session.log'), ['timing.log', 'session.log']); // B1
+  assert.ok(outsOf('script --log-timing timing.log -q"$FLAGS" -c true /dev/null').includes('timing.log')); // B2
+  assert.ok(argvs('script --log-out -capture.log -c date').includes('sh -c date')); // B3
+  assert.ok(!argvs('script --log-out -capture.log -c date').includes('sh -c apture.log'));
+  assert.ok(!outsOf('script --command="echo $HOME" -q /dev/null').includes('-q')); // B4
+  assert.ok(outsOf('script --$X -q /dev/null ls').includes('-q'), 'control (#1009): an expansion in the option NAME keeps the BSD candidates');
+  assert.ok(argvs('script -qctsc /dev/null').includes('tsc')); // B5
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'), 'control (#1029)');
+});
+
+// PR #1163 round 2 (R2-B1..B3). Failures caught: (B1) `script -q session.log` (no child: it starts the default shell and opens session.log) recorded no output, so a protected file went unchecked; (B2) an abbreviated
+// `--comm=date` / `--co TEXT` consumed the child text without judging it, and with two -c the FIRST was judged where getopt keeps the LAST; (B3) `script --help` / `--version` exit before opening any file, they must record none.
+test('PR #1163 R2: script outputs for a child-less short-option line, help / version early exits, and a -c child by long-option prefix or as the last -c', () => {
+  assert.deepEqual(outsOf('script -q session.log'), ['session.log']); // B1
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) assert.deepEqual(outsOf(l), [], l); // B3
+  assert.ok(outsOf('script -q').includes('typescript'), 'control: no help option, the default file is written');
+  assert.ok(argvs('script --comm=date /dev/null').includes('sh -c date')); // B2
+  assert.ok(argvs("script --co 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(argvs("script -c true -c 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(!argvs("script -c true -c 'git push origin main' /dev/null").includes('sh -c true'));
+});
+
+// PR #1163 round 3 (R3-B1). Failure caught: a CHILD's help / version flag (`script -q session.log du -h`, `git --version`) looked like script's own early exit, so the BSD transcript file the macOS script writes before
+// running the child was dropped from the record and a protected file went unchecked.
+test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcript file; script\'s own help / version still records none', () => {
+  assert.deepEqual(outsOf('script -q session.log du -h'), ['session.log']);
+  assert.deepEqual(outsOf('script -q x.log git --version'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log df -h'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log python -V'), ['x.log']);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script -h', 'script -V', 'script -qh', 'script -h x.log', 'script -qV x.log']) assert.deepEqual(outsOf(l), [], l);
+  // (R5-B1) a letter inside an expanded variable NAME is no option: `-q"$OPTIONS"` may run as `-q`, the BSD file stays recorded; a literal letter BEFORE the expansion still counts
+  for (const l of ['script -q"$OPTIONS" session.log ls', 'script -q$VERBOSE session.log ls', 'script -q${HOME} session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.deepEqual(outsOf('script -O$X session.log ls'), ['$X']);
+  // (the t / T / c step reading is unchanged by an expansion: a trailing t still takes the next word, so the file is the one after it)
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls');
+  // (R6-B1) a trailing t / T / c after an expansion is an unknown: `$opt` may be a variable named `opt` (unset: BSD runs `-q session.log ls`), so the next word stays a transcript candidate beside the one a t value would leave
+  for (const l of ['script -q$opt session.log ls', 'script -q"$opt" session.log ls', 'script -q${X}T session.log ls', 'script -q$Xc session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0'), 'script -q$Xt 0 session.log ls (the variable-name reading: 0 is the file)');
+  assert.ok(!outsOf('script -qt session.log ls').includes('session.log'), 'a literal trailing t still takes its value');
+  // (R7-B1) the variable-name reading goes on reading options from the next word, so a following -t / -T value cannot hide the file; a chain of such forks reaches the file each reading reaches
+  for (const l of ['script -q"$opt" -t 1 session.log ls', 'script -q"$opt" -t 1 -q"$opt" -T x out.log ls']) assert.ok(outsOf(l).includes(l.includes('out.log') ? 'out.log' : 'session.log'), l); // (R8-S1: the second line forks twice, each trailing t / T after an expansion; an implementation following only the first fork stops at `x`)
+  // (R8-B1) the variable-name reading continues only the BSD option walk: util-linux never sees the suffix, so the full line's -k (util-linux refuses) leaves `-T .env` the child's own option, no write
+  assert.ok(!outsOf('script -k -q"$opt" /dev/null ls -T .env').includes('.env'), 'script -k -q"$opt" /dev/null ls -T .env');
+  assert.ok(outsOf('script -k -q"$opt" /dev/null ls').includes('/dev/null'), 'control: the BSD transcript stays recorded');
+  // (R8-W1 / #1166) the BSD walk reads each word once, however many ambiguous words follow each other (it was Fibonacci in their number)
+  { const line = 'script ' + Array.from({ length: 40 }, () => '-q$opt').join(' ') + ' out.log ls'; const t0 = Date.now(); const o = outsOf(line); assert.ok(Date.now() - t0 < 1000, 'linear'); assert.ok(o.includes('out.log'), 'still reaches the file'); }
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0') && outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls keeps both');
+  // (R9-B1) a literal long option AFTER the file never hides the variable-name reading's file: `-q"$opt"` unset is `-q`, BSD opens `.env` as the transcript and only then fails to run `--help`
+  assert.ok(outsOf('script -q"$opt" .env --help').includes('.env'), 'script -q"$opt" .env --help');
+  // (a literal long option among the leading options is util-linux's alone: no BSD file is added)
+  assert.deepEqual(outsOf('script --quiet out.log'), ['out.log']);
+  assert.deepEqual(outsOf('script --log-out x'), ['x']);
+});
+
+// (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
+test('PR #1163 R3-B2: an explicit out / in log option replaces the default typescript; a timing-only log keeps it', () => {
+  // (R4-B1) an attached -O / -I / -B value: BSD rejects the option (writes nothing), util-linux records only that path, never the default `typescript`
+  for (const [l, want] of [['script -O/tmp/session.log -c true', ['/tmp/session.log']], ['script -I/tmp/in.log -c true', ['/tmp/in.log']], ['script -B/tmp/io.log -c true', ['/tmp/io.log']],
+    ['script -q -t0 x.log ls', ['x.log', '0']], ['script -q x.log', ['x.log']], ['script -q', ['typescript']]]) assert.deepEqual(outsOf(l), want, l);
+  for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
+    ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
 });

@@ -3163,3 +3163,19 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.match(iexBash.reason, /carriage return/, iex);
   }
 });
+
+// #1029: util-linux reads `c` inside a short-option cluster as the command text (`script -qc"..." /dev/null`). Failure caught: the glued text was never judged, so a push to main inside it was allowed.
+test('script -qc"TEXT" (the command glued to its option cluster) is judged like script -c TEXT (#1029)', () => {
+  const push = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  assert.equal(evaluate(`script -qc"${push}" /dev/null`).decision, 'deny');
+  assert.equal(evaluate(`script -qc${push.replaceAll(' ', '\\ ')} /dev/null`).decision, 'deny');
+  assert.equal(evaluate('script -qc"git status" /dev/null').decision, 'allow');
+  assert.equal(evaluate('script -qcgit\\ status /dev/null').decision, 'allow');
+});
+
+// PR #1163 round 2 (R2-B2): the -c child of util-linux script is found through an unambiguous long-option prefix, and the LAST -c / --command wins (getopt). Failure caught: `script --co 'git push origin main' /dev/null`
+// and `script -c true -c 'git push origin main' /dev/null` ran a push the git guard never judged.
+test('PR #1163 R2-B2: a guarded push behind an abbreviated --command, or as the last of several -c, is refused', () => {
+  for (const l of [`script --co '${PUSH_G}' /dev/null`, `script --comm='${PUSH_G}' /dev/null`, `script -q --command '${PUSH_G}' /dev/null`, `script -c true -c '${PUSH_G}' /dev/null`, `script -c true --command='${PUSH_G}' /dev/null`]) assert.equal(evaluate(l).decision, 'deny', l);
+  for (const l of ["script --co 'git status' /dev/null", "script -c true -c 'git status' /dev/null"]) assert.equal(evaluate(l).decision, 'allow', l);
+});

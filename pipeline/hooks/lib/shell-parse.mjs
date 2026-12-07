@@ -11,6 +11,7 @@
 // non-enumerable `feeds`; scriptFeedsOf turns it into script-file records for the callers.
 
 import { sqlShellEscapes, sqlFamilyOf, sqlClientPlan, SQL_CLIENT_NAMES, SQL_RC_MENTION } from './sql-clients.mjs';
+import { posix } from 'node:path';
 const MAX_COMMANDS = 500;
 // (#352 R22-F1: a named-descriptor word `{fd}` before a redirect operator; bash >= 4.3 also takes an array element (`{a[0]}>f` assigns the number to a[0]), any subscript: a nested one too (`{a[b[0]]}`, R23-B1))
 const FD_NAME_WORD = /^\{([A-Za-z_]\w*)(?:\[.*\])?\}$/s; // (s: a subscript may hold a newline, inside a substitution: R24-B1)
@@ -528,16 +529,13 @@ function unwrapTaskset(argv) {
 // (`script -- git push origin main` judged a command named `push`). Both readings are judged: the util-linux one is an `alts` child (see unwrapEnv), the only one when the BSD one has no command left.
 // (#1004) a -c / --command after the first operand (BSD's typescript file) is the child's (`script -q /dev/null git -c k=v push`): the BSD child is the command, util-linux's `sh -c TEXT` an `alts` child; before the file it is util-linux's alone.
 function unwrapScript(argv) {
-  const dash = scriptUtilLinux(argv).dash; // (a -c / --command after script's own `--` is the child's: `script -- git -c k=v push`)
+  const ul = scriptUtilLinux(argv);
+  const dash = ul.dash; // (a -c / --command after script's own `--` is the child's: `script -- git -c k=v push`)
   const file = skipOpts(argv, 1, 't'); // BSD's typescript file
-  let at = -1, text;
-  for (let i = 1; i < (dash >= 0 ? dash : argv.length) && at < 0; i++) {
-    const t = argv[i];
-    if (t === '--command' || /^-[A-Za-z]*c$/.test(t)) { at = i; text = argv[i + 1]; }
-    else if (t.startsWith('--command=')) { at = i; text = t.slice('--command='.length); }
-  }
+  // (#1029 `-qc"git status"`: c in a short-option cluster takes the rest of the word; R1-B3 / B5: the -c is the one util-linux's own walk finds, past the values its options consume: `--log-out -capture.log -c date`, `-qctsc /dev/null`)
+  const at = ul.cmd ? ul.cmd.at : -1, text = ul.cmd?.text;
   if (at >= 0 && at < file) return text === undefined ? null : shellCmd(text);
-  const out = rest(argv, file + 1); // + the typescript file
+  const out = scriptLongOpt(argv) ? null : rest(argv, file + 1); // + the typescript file (#1028: a line with a literal util-linux long option has no BSD reading, as scriptOutputs reads it)
   const alts = [];
   if (at >= 0 && text !== undefined) alts.push(shellCmd(text).argv);
   const afterDashes = scriptCommandAfterDashes(argv);
@@ -703,6 +701,10 @@ function scriptUtilLinux(argv) {
   const ops = [];
   const logs = [];
   let dash = -1;
+  let cmd = null; // (R1-B3 / B5; R2-B2) the LAST -c / --command (getopt keeps the last): { at: the word, text: its value }, found by this walk so the value a preceding option consumed (`--log-out -capture.log`) is never read as one
+  let outLog = false; // (R3-B2) an out / in log option (-O / -I / -B, --log-out / --log-in / --log-io): util-linux then opens no default `typescript`; a timing-only log leaves it
+  let early = false; // (R2-B3) -h / -V / --help / --version (or an unambiguous prefix): util-linux prints and exits before it opens any file
+  let valid = true; // (#1001) false: a short option util-linux does not have (`-lT`): it refuses to run, so this reading writes no file
   for (let i = 1; i < argv.length; i++) {
     const t = argv[i];
     if (t.length < 2 || t[0] !== '-') { ops.push(t); continue; }
@@ -711,44 +713,94 @@ function scriptUtilLinux(argv) {
       const eq = t.indexOf('=');
       const name = eq < 0 ? t.slice(2) : t.slice(2, eq);
       const kinds = Object.hasOwn(SCRIPT_UL_LONG, name) ? [SCRIPT_UL_LONG[name]] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name)).map((n) => SCRIPT_UL_LONG[n]);
+      const names = Object.hasOwn(SCRIPT_UL_LONG, name) ? [name] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name));
+      if (names.length === 1 && (names[0] === 'help' || names[0] === 'version') && valid) early = true;
+      if (names.length === 1 && ['log-io', 'log-in', 'log-out'].includes(names[0])) outLog = true;
       if (kinds.includes(3) && eq >= 0) logs.push(t.slice(eq + 1));
       if (kinds.some((k) => k === 1 || k === 2)) {
+        const at = i;
         const v = eq >= 0 ? t.slice(eq + 1) : argv[++i];
+        if (names.length === 1 && names[0] === 'command') cmd = { at, text: v };
         if (kinds.includes(2) && v !== undefined) logs.push(v);
       }
       continue;
     }
     for (let k = 1; k < t.length; k++) {
       const c = t[k];
-      if ('cEmo'.includes(c)) { if (k === t.length - 1) i++; break; }
+      if ('cEmo'.includes(c)) { if (c === 'c') cmd = { at: i, text: k === t.length - 1 ? argv[i + 1] : t.slice(k + 1) }; if (k === t.length - 1) i++; break; }
+      if ('OIB'.includes(c)) outLog = true;
       if ('OIBT'.includes(c)) { const v = k === t.length - 1 ? argv[++i] : t.slice(k + 1); if (v !== undefined) logs.push(v); break; }
       if (c === 't') { if (k < t.length - 1) logs.push(t.slice(k + 1)); break; }
+      if ((c === 'h' || c === 'V') && valid) early = true;
+      if (!'aefqVh'.includes(c)) { if (hasExpansion(c)) break; valid = false; } // (R1-B2: an expansion in the cluster is an unknown, not a proven bad letter; a literal unknown letter makes util-linux refuse, the rest of the cluster is still read for a -c)
     }
   }
-  return { ops, logs, dash };
+  return { ops, logs: valid ? logs : [], dash, valid, cmd, early, outLog };
+}
+// (#1028) a literal long option among script's leading options: BSD script has none, so the line is util-linux's alone. A `--` word holding an expansion is no literal option (#1009): it may expand to nothing or to a short one.
+function scriptLongOpt(argv) {
+  let i = 1;
+  while (i < argv.length) {
+    const t = argv[i];
+    if (t === '--' || t.length < 2 || t[0] !== '-') return false;
+    if (t[1] === '-') { if (hasExpansion(t.split('=')[0])) { i++; continue; } return true; } // (R1-B4: only the option NAME decides, `--command="echo $HOME"` is a literal option)
+    let step = 1;
+    for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; }
+    i += step;
+  }
+  return false;
 }
 function scriptOutputs(argv) {
   const out = [];
-  { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output)
-    let i = 1;
-    let longOpt = false;
-    while (i < argv.length) {
+  { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output). (BSD script has no long options: each reading ends at a literal one it reaches, so a line with a literal long option among its leading options has no BSD file; R9-B1: no whole-line precheck, the variable-name reading may reach the file before the long option)
+    // A worklist over (word index, help) states, each walked once (#1166: a fork per ambiguous word, each recursing AND continuing, grew with the Fibonacci numbers). Each word is read as an option of a reading; a trailing t / T / c after an expansion has two readings (R6-B1 / R7-B1):
+    // the option's value is the next word (continue at i + 2), or the letter is part of a variable name and the next word is read as an option again (continue at i + 1; that word stays a transcript candidate). A reading ends at the file position.
+    const nodes = new Map();
+    const stack = [[1, false]];
+    const fileWords = (j) => { // (a run-time word may expand to an option or to nothing: the word after it may be the file)
+      if (j >= argv.length) return ['typescript'];
+      const w = [argv[j]];
+      for (let m = j; hasExpansion(argv[m]) && m + 1 < argv.length; m++) w.push(argv[m + 1]);
+      return w;
+    };
+    while (stack.length) {
+      const [i, help] = stack.pop(); // (R3-B1: help is -h / -V among the LEADING options of this reading: BSD has neither (an illegal option, it runs nothing and writes nothing), a -h after the file is the child's own; R4-B1: -O / -I / -B (util-linux log options) are illegal to BSD the same way, so `-O/tmp/session.log` never reaches the default `typescript`)
+      const key = i + ':' + help;
+      if (nodes.has(key)) continue;
+      const node = { i, kids: [], cand: undefined, outs: [] };
+      nodes.set(key, node);
       const t = argv[i];
-      if (t === '--') { i++; break; }
-      if (t.length < 2 || t[0] !== '-') break;
-      if (t[1] === '-') { longOpt = true; break; } // (BSD script has no long options: a line with one is util-linux's, read by the second block only)
+      if (t === '--') { node.outs = help ? [] : fileWords(i + 1); continue; }
+      if (t === undefined || t.length < 2 || t[0] !== '-') { node.outs = help ? [] : fileWords(i); continue; }
+      if (t[1] === '-') { // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value; a literal long option ends a reading that reaches it: BSD has none)
+        if (!hasExpansion(t.split('=')[0])) continue;
+        if (argv[i + 1] !== undefined) node.cand = argv[i + 1];
+        node.kids.push(i + 1 + ':' + help);
+        stack.push([i + 1, help]);
+        continue;
+      }
       let step = 1;
-      for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } // (-c: util-linux's command word, never the file)
-      i += step;
+      let h = help;
+      let fork = false;
+      let seenExp = false; // (R5-B1: the letters after an expansion may be a variable name, no options; the t / T / c step below still reads them)
+      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) h = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) { step = 2; fork = seenExp && argv[i + 1] !== undefined; } break; } } // (-c: util-linux's command word, never the file)
+      if (fork) { node.cand = argv[i + 1]; node.kids.push(i + 1 + ':' + h); stack.push([i + 1, h]); }
+      node.kids.push(i + step + ':' + h);
+      stack.push([i + step, h]); // (popped first: the reading with the option value is walked before the variable-name one)
     }
-    if (longOpt) { /* no BSD reading */ }
-    else if (i >= argv.length) out.push('typescript');
-    else { out.push(argv[i]); while (hasExpansion(argv[i]) && i + 1 < argv.length) { i++; out.push(argv[i]); } } // (a run-time word may expand to an option or to nothing: the word after it may be the file)
+    const live = new Map(); // a state is live when some reading from it reaches the file position without a help letter; the walk only moves right, so the highest index first sees its successors
+    for (const [key, n] of [...nodes].sort((x, y) => y[1].i - x[1].i)) live.set(key, n.kids.length ? n.kids.some((k) => live.get(k)) : n.outs.length > 0);
+    let first = true;
+    for (const [key, n] of nodes) if (!n.kids.length && live.get(key)) { for (const o of n.outs) if (first || !out.includes(o)) out.push(o); first = false; }
+    for (const [key, n] of nodes) if (n.cand !== undefined && live.get(key) && !out.includes(n.cand)) out.push(n.cand);
   }
+
   { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
     const ul = scriptUtilLinux(argv);
-    out.push(...ul.logs);
-    if (ul.ops.length <= 1) out.push(ul.ops[0] ?? 'typescript');
+    if (!ul.early) { // (R2-B3: help / version exit before any file is opened; R3-B1: only this reading, a child's -h is no help)
+      out.push(...ul.logs);
+      if (ul.valid && ul.ops.length <= 1 && (ul.ops.length === 1 || !ul.outLog)) out.push(ul.ops[0] ?? 'typescript'); // (R3-B2: no default name beside an out / in log)
+    }
   }
   return out;
 }
@@ -967,14 +1019,24 @@ export const MAX_WRAPPER_OUTS = 16;
 export const REFUSED_WRAPPER_OUTS = "the command's wrappers name more than 16 possible output files (logs, timing or lock files), too many to check; split the command up";
 // The wrapper outputs of a command that count as writes. nohup.out is written only when stdout is a terminal: it is dropped when the command's stdout is provably not one (a write redirect of stdout, or the command is
 // not the last stage of a pipe), unless a pty-giving wrapper (script, screen, unbuffer, ssh) stood before the nohup: the redirect is then that wrapper's own and nohup still sees the pty.
-const TERMINALISH = /^\/dev\/(?:tty|stdout|stderr|fd\/|pts\/|ttys)/;
+// A stdout target that proves "not a terminal": /dev/null, or a regular file (normalised: `/dev/./tty`, `//dev/tty`, `/dev/null/../tty` are devices; a relative path with a `..` could reach one). Anything under /dev or /proc is no proof.
+function notTerminal(target) {
+  const p = posix.normalize(target);
+  if (p === '/dev/null') return true;
+  if (p === '/dev' || p === '/proc' || p.startsWith('/dev/') || p.startsWith('/proc/')) return false;
+  return p.startsWith('/') || !p.split('/').includes('..');
+}
 export function wrapperTargetsOf(c, next) {
   const outs = c?.wrapperOuts;
   if (!outs || !outs.length) return [];
   if (!outs.some((o) => o.tty && !o.pty)) return outs;
   const piped = next?.sep === '|' || next?.sep === '|&'; // (exactly: `||` is no pipe, stdout stays the terminal)
-  const redirected = (c.redirects ?? []).some((r) => ['>', '>>', '&>', '&>>', '>|', '>&'].includes(r.op) && (r.fd === null || r.fd === undefined || r.fd === 1) && typeof r.target === 'string' && !/^&(?:\d+|-)$/.test(r.target) && !TERMINALISH.test(r.target) && !hasExpansion(r.target)); // (a terminal device or a run-time target is no proof)
-  return piped || redirected ? outs.filter((o) => !o.tty || o.pty) : outs;
+  // (#1009) the LAST redirect that applies to fd 1 decides (a later `> /dev/tty` undoes an earlier `> /dev/null`), and it is proof only when it opens a file the allow-list names: a dup (`>&2`), a run-time target, a device or a /proc path is none
+  const toOne = (c.redirects ?? []).filter((r) => ['>', '>>', '&>', '&>>', '>|', '>&'].includes(r.op) && (r.op.startsWith('&') || r.fd === null || r.fd === undefined || r.fd === 1));
+  const last = toOne[toOne.length - 1];
+  const redirected = last !== undefined && typeof last.target === 'string' && !/^&?(?:\d+|-)$/.test(last.target) && !hasExpansion(last.target) && notTerminal(last.target);
+  // (R1-B6: the pipe is connected first, then the command's own redirects apply: a pipe is proof only when no explicit fd-1 redirect is the last word on fd 1)
+  return (last === undefined ? piped : redirected) ? outs.filter((o) => !o.tty || o.pty) : outs;
 }
 export const WRAPPER_NAMES = Object.keys(WRAPPERS); // (the names the parser unwraps; the #904 tests walk them)
 
@@ -4265,9 +4327,9 @@ class Parser {
         if (dup) { if (ent.tree) dup.tree = true; if (ent.up) dup.up = true; } else wrapperOuts.push(ent); // (R3-S2: the flags of a repeated record are merged onto the first)
       }
       const un = unwrap(a, this.ctx.runnerPlain);
-      if (!un) break;
-      { // (#902) the wrapper's own output words, with the directory as it is BEFORE this wrapper's own -C (where the wrapper starts: `env -C D script -q x.log ls` writes D/x.log, `script -q x.log env -C D ls` writes ./x.log)
-        const tail = un.argv.length <= a.length && un.argv.every((w, k) => w === a[a.length - un.argv.length + k]) ? a.length - un.argv.length : a.length;
+      // (R1-B1 / R2-B1: a script line with no child (`script --log-timing t.log s.log`, `script -q session.log`) starts the default shell and still opens its files; help / version record none, scriptOutputs skips them)
+      const recordOuts = () => { // (#902) the wrapper's own output words, with the directory as it is BEFORE this wrapper's own -C (where the wrapper starts: `env -C D script -q x.log ls` writes D/x.log, `script -q x.log env -C D ls` writes ./x.log)
+        const tail = !un ? a.length : un.argv.length <= a.length && un.argv.every((w, k) => w === a[a.length - un.argv.length + k]) ? a.length - un.argv.length : a.length;
         for (const w of wrapperOutputs(a, tail, env)) {
           const ent = typeof w === 'string' ? { target: w, wrapper: base(a[0]), chdir } : w.dir !== undefined ? { target: w.dir, wrapper: base(a[0]), chdir, dir: true } : { target: w.dyn ?? w.tty, wrapper: base(a[0]), chdir, ...(w.dyn !== undefined ? { dyn: true } : {}), ...(w.tty !== undefined ? { tty: true, pty: ptyGiven } : {}) };
           // (#991: the directory the runner's own words gave above, read again from the unwrapped words: ONE record, marked `strict` so the files guard also asks the unwrap reading's rule of it (the directory itself or a place inside it; null base and climbing included))
@@ -4275,7 +4337,9 @@ class Parser {
           if (!wrapperOuts.some((o) => o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty && o.dir === ent.dir && o.layout === ent.layout)) wrapperOuts.push(ent);
         }
         if (['script', 'screen', 'unbuffer', 'ssh'].includes(base(a[0]))) ptyGiven = true;
-      }
+      };
+      if (!un) { if (base(a[0]) === 'script') recordOuts(); break; }
+      recordOuts();
       if (looksUpOnPath(a[0])) bareRuns.push({ name: a[0], chdir, byName: true, final: false });
       { const pr = pathRunRecord(a); if (pr) pathRuns.push({ rec: pr, chdir }); } // (#904: chdir as it is BEFORE this wrapper's own -C applies: where the wrapper itself is looked up)
       wrapped = true;
