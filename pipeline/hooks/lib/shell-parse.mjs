@@ -707,6 +707,7 @@ function scriptUtilLinux(argv) {
   const ops = [];
   const logs = [];
   let dash = -1;
+  let valid = true; // (#1001) false: a short option util-linux does not have (`-lT`): it refuses to run, so this reading writes no file
   for (let i = 1; i < argv.length; i++) {
     const t = argv[i];
     if (t.length < 2 || t[0] !== '-') { ops.push(t); continue; }
@@ -727,9 +728,10 @@ function scriptUtilLinux(argv) {
       if ('cEmo'.includes(c)) { if (k === t.length - 1) i++; break; }
       if ('OIBT'.includes(c)) { const v = k === t.length - 1 ? argv[++i] : t.slice(k + 1); if (v !== undefined) logs.push(v); break; }
       if (c === 't') { if (k < t.length - 1) logs.push(t.slice(k + 1)); break; }
+      if (!'aefqVh'.includes(c)) { valid = false; break; }
     }
   }
-  return { ops, logs, dash };
+  return { ops, logs: valid ? logs : [], dash, valid };
 }
 // (#1028) a literal long option among script's leading options: BSD script has none, so the line is util-linux's alone. A `--` word holding an expansion is no literal option (#1009): it may expand to nothing or to a short one.
 function scriptLongOpt(argv) {
@@ -765,7 +767,7 @@ function scriptOutputs(argv) {
   { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
     const ul = scriptUtilLinux(argv);
     out.push(...ul.logs);
-    if (ul.ops.length <= 1) out.push(ul.ops[0] ?? 'typescript');
+    if (ul.valid && ul.ops.length <= 1) out.push(ul.ops[0] ?? 'typescript');
   }
   return out;
 }

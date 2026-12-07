@@ -3208,3 +3208,10 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     assert.match(iexBash.reason, /carriage return/, iex);
   }
 });
+
+// #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full
+// timestamps, log to /dev/null) was refused because the child's `T` was read as util-linux's --log-timing option; `l` is no util-linux option, so util-linux refuses to run and writes nothing.
+test('#1001: a BSD child\'s option cluster with a letter util-linux does not know is no util-linux log file; a real util-linux write stays refused', () => {
+  w902([`script -q /dev/null ls -lT ${W_P}`, `script -q /dev/null ls -lO ${W_P}`, `script -q /dev/null ls -xB ${W_P}`], 'allow');
+  w902([`script -T ${W_P}/x -c true /dev/null`, `script -q -T ${W_P}/x -c true`, `script -qT ${W_P}/x -c true`, `script -q /dev/null ls -T ${W_P}`], 'deny');
+});
