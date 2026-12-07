@@ -1783,3 +1783,15 @@ test('PR #1163 R1: script wrapper outputs and -c child across literal long optio
   assert.ok(argvs('script -qctsc /dev/null').includes('tsc')); // B5
   assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'), 'control (#1029)');
 });
+
+// PR #1163 round 2 (R2-B1..B3). Failures caught: (B1) `script -q session.log` (no child: it starts the default shell and opens session.log) recorded no output, so a protected file went unchecked; (B2) an abbreviated
+// `--comm=date` / `--co TEXT` consumed the child text without judging it, and with two -c the FIRST was judged where getopt keeps the LAST; (B3) `script --help` / `--version` exit before opening any file, they must record none.
+test('PR #1163 R2: script outputs for a child-less short-option line, help / version early exits, and a -c child by long-option prefix or as the last -c', () => {
+  assert.deepEqual(outsOf('script -q session.log'), ['session.log']); // B1
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) assert.deepEqual(outsOf(l), [], l); // B3
+  assert.ok(outsOf('script -q').includes('typescript'), 'control: no help option, the default file is written');
+  assert.ok(argvs('script --comm=date /dev/null').includes('sh -c date')); // B2
+  assert.ok(argvs("script --co 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(argvs("script -c true -c 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(!argvs("script -c true -c 'git push origin main' /dev/null").includes('sh -c true'));
+});

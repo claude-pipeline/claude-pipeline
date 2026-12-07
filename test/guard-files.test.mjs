@@ -3253,3 +3253,12 @@ test('PR #1163 R1-B6: a pipe after an explicit terminal redirect keeps the nohup
   w902([`cd ${W_P} && nohup ls > /dev/tty | cat`, `cd ${W_P} && nohup ls > /dev/null > /dev/tty | cat`, `cd ${W_P} && nohup ls >&2 | cat`], 'deny');
   w902([`cd ${W_P} && nohup ls | cat`, `cd ${W_P} && nohup ls 2>&1 | wc -l`, `cd ${W_P} && nohup ls > /dev/tty > /dev/null | cat`], 'allow');
 });
+
+// PR #1163 round 2 (R2-B1 / R2-B3): a `script` line with no child starts the default shell and opens its typescript file in the short-option spelling too, but `--help` / `--version` (and prefixes, -h, -V) exit
+// before opening any. Failure caught: `cd <protected> && script -q session.log` was allowed (file written unseen), and the first fix of it denied `script --help` there.
+test('PR #1163 R2-B1 / R2-B3: a child-less script writes its typescript (short options too); help and version queries write nothing', () => {
+  w902([`cd ${W_P} && script -q session.log`, `script -q ${W_P}/x.log`, `cd ${W_P} && script -q`, `cd ${W_P} && script --log-timing t.log s.log`], 'deny');
+  assert.match(verdictOf('script -q session.log', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) { const v = verdictOf(l, { cwd: W_P }); assert.doesNotMatch(v.reason ?? '', /writes its log file/, l); }
+  w902(['script -q /tmp/x.log'], 'allow');
+});
