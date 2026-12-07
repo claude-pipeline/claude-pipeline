@@ -675,6 +675,67 @@ test('a superseded-only absence is not held by a pre-ready run in progress: fail
   assert.equal(r.output.heldBy, undefined, 'a pre-ready run holds only a MISSING identity');
 });
 
+// ---- a failed STATUS posted by a run a newer run of the same workflow superseded waits for the newer run (#1158) -------------------
+
+// A cancelled guards run's fail-closed step posts `error`; the newer run of the same workflow on the same head posts `pending` about
+// 10 s later and passes. Reading inside that window must not end the wait `failed`.
+const guardRun = (id, status, over = {}) => ({ id, workflow_id: 7, name: 'Pipeline guards', status, created_at: `2026-01-01T12:00:${id === 100 ? '00' : '10'}Z`, ...over });
+const guardStatus = (state, id, runId, createdAt) => st('Test integrity', state, 'github-actions[bot]', { id, created_at: createdAt, target_url: RUN_URL(runId) });
+const supersededGuardWorld = (over = {}) => ({
+  classic: present(pin('Test integrity', ACTIONS)), timeline: readyTimeline,
+  statuses: (t) => [
+    guardStatus('error', 10, 100, '2026-01-01T12:00:05Z'),
+    ...(t >= 15 ? [guardStatus('pending', 11, 101, '2026-01-01T12:00:15Z')] : []),
+    ...(t >= 30 ? [guardStatus('success', 12, 101, '2026-01-01T12:00:30Z')] : []),
+  ],
+  headRuns: [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress')],
+  ...over,
+});
+
+test('a cancelled guards run\'s fail-closed `error` status, with a newer active run of the same workflow, is waited on: the newer run passing ends it ok, not failed (#1158)', async () => {
+  const s = sim(supersededGuardWorld());
+  const r = await s.run();
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.verdict, 'passed');
+  assert.equal(s.elapsed(), 30_000, 'not at t=0 on the superseded error; when the newer run posted success');
+  assert.ok(s.progress.some((l) => /Test integrity=superseded/.test(l)), s.progress.join(' | '));
+});
+
+test('a failed status stays failed at once when no newer ACTIVE run of the SAME workflow exists: other workflow, newer run already done, only an older run, unreadable headRuns (#1158)', async () => {
+  const worlds = {
+    'other workflow': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress', { workflow_id: 8 })],
+    'newer run completed': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'completed', { conclusion: 'success' })],
+    'only an older run active': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(99, 'in_progress')],
+    'run 100 not listed and unreadable': [guardRun(101, 'in_progress')],
+    'no workflow_id on run 100': [guardRun(100, 'completed', { workflow_id: undefined }), guardRun(101, 'in_progress')],
+  };
+  for (const [name, headRuns] of Object.entries(worlds)) {
+    const s = sim(supersededGuardWorld({ headRuns }));
+    const r = await s.run();
+    assert.equal(r.output.verdict, 'failed', `${name}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.elapsed(), 0, name);
+  }
+  const throwing = sim(supersededGuardWorld({ headRuns: () => { throw new Error('HTTP 503'); } }));
+  assert.equal((await throwing.run()).output.verdict, 'failed', 'a headRuns read that throws leaves the failure as is');
+  // a status whose target_url is not an Actions run is never relaxed
+  const external = sim(supersededGuardWorld({ statuses: [st('Test integrity', 'error', 'github-actions[bot]', { created_at: '2026-01-01T12:00:05Z', target_url: 'https://ci.example/build/100' })] }));
+  assert.equal((await external.run()).output.verdict, 'failed');
+  assert.equal(external.elapsed(), 0);
+});
+
+test('a superseded status failure whose newer run never posts is never ok: failed at --appear-timeout once that run ended, timeout while it is still running (#1158)', async () => {
+  const ended = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')], headRuns: (t) => [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, t < 60 ? 'in_progress' : 'completed', t < 60 ? {} : { conclusion: 'cancelled' })] }));
+  const e = await ended.run();
+  assert.equal(e.output.verdict, 'failed', JSON.stringify(e.output));
+  assert.equal(ended.elapsed(), 300_000);
+  assert.match(e.output.message, /Test integrity=fail .*superseded by a newer attempt that never reported/);
+  const running = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')] }), { timeoutMs: 900_000 });
+  const r = await running.run();
+  assert.equal(r.output.verdict, 'timeout', JSON.stringify(r.output));
+  assert.equal(running.elapsed(), 900_000);
+  assert.equal(r.output.heldBy.id, 101);
+});
+
 test('a check run first seen pending and later completed refreshes the suite once: a re-run whose run read lagged is not judged by the stale start (#176, #168 R4-F1)', async () => {
   const s = sim({
     classic: present('ci', 'other'), timeline: readyTimeline,
