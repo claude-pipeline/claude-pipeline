@@ -34,6 +34,7 @@ customer financial data?"). Everything else: decide using the stack recipe.
 git fetch origin <default>
 git worktree add <worktreeDir from `P config`, absolute>/pipeline-setup -b agent/pipeline-setup origin/<default>
 ```
+`worktreeDir` is the one `P config` prints; with no `.claude/pipeline.yml` yet (`P config` exits 2) it is `<main worktree root>/.worktrees`, absolute (the main worktree root is the first line of `git worktree list`).
 Use implementer subagents for the file work; give each the exact template path + values.
 
 ### b. `scripts/verify`
