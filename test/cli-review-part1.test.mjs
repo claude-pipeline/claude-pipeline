@@ -1368,6 +1368,27 @@ test('state mark-implemented (#158): a pre-merge fix that a later merge deleted 
   assert.equal(w.item('R1-B1').implemented, undefined);
 });
 
+// Failure caught (c2, R1-B1): a later merge that REPLACES the pre-merge fix (a hand edit typed into it) kept the credit, because HEAD still differed from the reviewed head
+// there; the credit now needs HEAD to hold the entry the fix left at the conflicting merge's first parent.
+test('state mark-implemented (#158): a pre-merge fix whose content a later merge replaced is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w);
+  w.repo.checkout('main');
+  w.repo.write('src/more-from-main.js', 'export const more = 1;\n');
+  w.repo.commit('main moves on again');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '--no-commit', '-m', 'Merge main into feat/x', 'main']);
+  w.repo.write('src/fix.js', 'export const fix = 2;\n'); // typed into the merge: no ordinary commit wrote it
+  w.repo.git(['add', '-A']);
+  w.repo.git(['commit', '-q', '--no-edit']);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
 // Failure caught (d): a fix in the very file the conflicting merge resolved was credited although the merge replaced it (the resolution is not the PR's fix).
 test('state mark-implemented (#158): a pre-merge fix in a file the conflicting merge itself changed is not credited', (t) => {
   const w = acceptedWorld(t);

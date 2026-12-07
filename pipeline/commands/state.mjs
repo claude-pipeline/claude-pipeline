@@ -563,8 +563,9 @@ function baseAfterConflictMerge({ root, config, toHead, forkPoint }) {
 }
 
 // #158: the PR's own fix commits made BEFORE the conflict-resolving merge `m` (the non-merge commits of the first-parent line `toHead..m^1`) are not in `m..HEAD`, so the
-// measurement from `m` never sees them. A path they changed is credited when its change survived the merge and is still there: the merge did not touch it (same entry in `m`
-// and `m^1`) and HEAD differs from `toHead` there (added, deleted and changed all count; the entry is mode + id, so a symlink or submodule is told apart by git's own record).
+// measurement from `m` never sees them. A path they changed is credited when its change survived to HEAD untouched: it differs from `toHead` at `m^1` and HEAD still holds
+// `m^1`'s entry there (the merge did not touch it and nothing replaced it since; added, deleted and changed all count; the entry is mode + id, so a symlink or submodule is told apart
+// by git's own record). A later ordinary commit is counted by the measurement from `m`.
 // Fails closed: nothing is credited unless `m` is the first default-branch merge after `toHead`, `toHead` is the start of the line, and no commit on the line is a merge; a git
 // error or unreadable output also credits nothing (the caller then measures from `m` alone, as before). -> the credited paths (without the agent log).
 function preMergeFixPaths({ root, config, toHead, merge }) {
@@ -578,13 +579,15 @@ function preMergeFixPaths({ root, config, toHead, merge }) {
     if (chain.some((line) => line.split(' ').length !== 2)) return []; // a merge (or a root) on the line
     // the same `^<default branch>` as ownAuthored: the default branch's own commits are not the PR's work
     const log = git(['log', '--first-parent', '--no-merges', '--no-show-signature', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=', `${anchor}..${mergeParent}`, `^${reviewBaseRef(root, config)}`], o);
-    // "<mode> <type> <id>" of the entry at exactly `p` in `rev`; '' when there is none
-    const entry = (rev, p) => git(['ls-tree', '-z', rev, '--', p], o).split('\0').map((l) => l.split('\t')).filter((f) => f.length === 2 && f[1] === p).map((f) => f[0]).join('');
+    // paths whose entry (mode + id) differs between two revisions
+    const differing = (from, to) => new Set(parseRawZ(git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', `${from}..${to}`], o)).map((c) => c.path));
+    const atMergeParent = differing(anchor, mergeParent); // what the line left different from the reviewed head
+    const sinceMergeParent = differing(mergeParent, 'HEAD'); // what the merge or anything after it changed again
     const credited = [];
     for (const p of new Set(parseRawZ(log).map((c) => c.path))) {
       if (p === config.agent_log) continue;
-      if (entry(merge, p) !== entry(mergeParent, p)) continue; // the merge touched it: its content is the merge's, not the fix's
-      if (entry('HEAD', p) === entry(anchor, p)) continue; // gone again (or never differed from what the round reviewed)
+      if (!atMergeParent.has(p)) continue; // never differed from what the round reviewed (or is gone again before the merge)
+      if (sinceMergeParent.has(p)) continue; // the merge touched it (its content is the merge's, not the fix's) or something replaced it since
       credited.push(p);
     }
     return credited;
