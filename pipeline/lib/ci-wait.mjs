@@ -309,7 +309,11 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const newer = headRunsMemo.filter((w) => w && ACTIVE_WORKFLOW_RUN.has(w.status) && Number(w.id) > Number(id));
       if (newer.length === 0) return false; // nothing newer is running: the run itself is not read
       let workflowId = headRunsMemo.find((w) => String(w?.id) === id)?.workflow_id;
-      if (workflowId === undefined || workflowId === null) workflowId = readers.workflowRun ? (await readers.workflowRun(id))?.workflow_id : undefined;
+      if (workflowId === undefined || workflowId === null) {
+        // the single-run read is repository-wide: only a run of this head counts
+        const run = readers.workflowRun ? await readers.workflowRun(id) : undefined;
+        workflowId = run?.head_sha === pr.head ? run.workflow_id : undefined;
+      }
       if (workflowId === undefined || workflowId === null) return false;
       return newer.some((w) => w.workflow_id === workflowId);
     } catch {
@@ -557,6 +561,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const reread = async () => {
       markerAtMemo = undefined; // a review marker posted since the snapshot must be seen
       runStartMemo = new Map();
+      headRunsMemo = null; // a newer run that started since the snapshot must be seen before a status failure is reported (#1158)
       return { checkRuns: await readers.checkRuns(pr.head), statuses: await readers.statuses(pr.head) };
     };
     const decide = async (obs, confirmed) => {

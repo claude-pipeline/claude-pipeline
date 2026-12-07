@@ -736,6 +736,26 @@ test('a superseded status failure whose newer run never posts is never ok: faile
   assert.equal(r.output.heldBy.id, 101);
 });
 
+test('the confirming pass re-reads the head\'s runs: a newer run that appeared after the first read still holds a superseded status failure (#1158)', async () => {
+  let reads = 0;
+  const s = sim(supersededGuardWorld({ headRuns: () => ((reads += 1) === 1 ? [guardRun(100, 'completed', { conclusion: 'cancelled' })] : [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress')]) }));
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(s.elapsed(), 30_000, 'not failed on the first poll from the stale run list');
+});
+
+test('the single-run fallback for a run missing from the head list only trusts a run of THIS head (#1158)', async () => {
+  const headRuns = [guardRun(101, 'in_progress')];
+  const allow = sim(supersededGuardWorld({ headRuns, workflowRun: (t, id) => ({ id: Number(id), workflow_id: 7, head_sha: HEAD }) }));
+  const a = await allow.run();
+  assert.equal(a.output.verdict, 'passed', JSON.stringify(a.output));
+  assert.equal(allow.elapsed(), 30_000, 'run 100 read by id, its workflow 7 has a newer active run: waited on');
+  const deny = sim(supersededGuardWorld({ headRuns, workflowRun: (t, id) => ({ id: Number(id), workflow_id: 7, head_sha: 'b'.repeat(40) }) }));
+  const d = await deny.run();
+  assert.equal(d.output.verdict, 'failed', JSON.stringify(d.output));
+  assert.equal(deny.elapsed(), 0, 'a run of another head says nothing about this head: the failure stands');
+});
+
 test('a check run first seen pending and later completed refreshes the suite once: a re-run whose run read lagged is not judged by the stale start (#176, #168 R4-F1)', async () => {
   const s = sim({
     classic: present('ci', 'other'), timeline: readyTimeline,
