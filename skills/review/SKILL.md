@@ -21,7 +21,7 @@ number, `R` a review round, `<slug>` 2–5 lowercase words from the request.
 2. No cross-model review, no merge. Codex unavailable (`exitCode: 3`) with `substitute.eligible` ⇒ the substitute path (2.1), not a stop. `reason: model` (Codex refused `review.codex_model`) WITHOUT `substitute.eligible` ⇒ not `awaiting-review` (Codex will not answer until the default branch is fixed and the fork point moves): park `needs-human`, tell the owner the CLI `message`. Otherwise ⇒ `gh pr edit N --add-label awaiting-review`,
    `P comment --pr N --kind awaiting-review --reason "<reason from the JSON>"`, tell the owner, stop (outcome `awaiting-review`). A failed Codex run is never "no findings".
 3. Never pass a `model` parameter (agent files pin it) to `judge`, `implementer`, `substitute-opus`, `substitute-fable` or the arbiter: Fable on round 1 (`arbiter`, `arbiter-fix`), Opus on later ordinary rounds (`arbiter-opus`, `arbiter-opus-fix`).
-4. Lean context: work from `P` JSON, summaries and paths; give subagents paths, not logs/diffs.
+4. Lean context: work from `P` JSON, summaries, paths; give subagents paths, not logs/diffs.
 5. Anything over 2 minutes is a background wait: `P round codex` (2.1) is started with Bash `run_in_background: true` and wakes you once; any other long command runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --until-done` in the background (or in the foreground `--timeout 540`, repeated until `state` is `done`; `replaced`/`lost` ⇒ start it again once). Read `exitCode` and the JSON in `tail` (`job read --full` has the whole stdout). The by-hand flow stays valid: `reference/special-rounds.md`.
 6. CI runs the whole suite: locally only `verify.quick`, on the changed area; never `verify.full`.
 7. **Stop ritual.** Every stop below names its outcome. Once the PR exists, run `P summary --pr N --outcome <outcome> --built "<one line: what was built>"`
@@ -33,14 +33,14 @@ Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the ta
 ## 0. Preflight
 
 `P preflight` (exit 2, no config ⇒ offer pipeline-setup; you may still open a PR but nothing merges), `P config` (note
-`verify.quick`, `default_branch`, `worktree_dir`, `worktreeDir` (the absolute worktree directory, see step 1.1), `review.max_rounds`, `merge.command`), `P labels ensure` (exit 3 ⇒ GitHub unreachable: say so, stop). A `claudeCode` warning (this terminal's build is older than the installed one) ⇒ tell the owner to restart before a Fable round; `clicks off on this build` ⇒ tell the owner clicks are off, they type the closing words meanwhile, and re-record (`node scripts/click-spike.mjs`, own terminal, claude-pipeline checkout); neither blocks.
+`verify.quick`, `default_branch`, `worktreeDir`, `review.max_rounds`, `merge.command`), `P labels ensure` (exit 3 ⇒ GitHub unreachable: say so, stop). A `claudeCode` warning (this terminal's build is older than the installed one) ⇒ tell the owner to restart before a Fable round; `clicks off on this build` ⇒ tell the owner clicks are off, they type the closing words meanwhile, and re-record (`node scripts/click-spike.mjs`, own terminal, claude-pipeline checkout); neither blocks.
 Picking up an existing `awaiting-review` PR (Codex was unavailable): `P state show --pr N`, then continue at section 2 with the round it shows. A PR parked `needs-human` for `reason: model` (no `substitute.eligible`) resumes once the default branch's `review.codex_model` fix is in the branch (`P update-branch`): rerun codex-review.
 
 ## 1. Branch and build
 
 Details of steps 2–5: `reference/build.md`.
 
-1. `git fetch origin <default_branch>` and `git worktree add --no-track -b agent/<slug> <worktreeDir>/agent-<slug> origin/<default_branch>` (`worktreeDir` from `P config`: absolute; a relative `worktree_dir` from inside a worktree nests the new one inside it)
+1. `git fetch origin <default_branch>` and `git worktree add --no-track -b agent/<slug> <worktreeDir>/agent-<slug> origin/<default_branch>`
    (`--no-track`: a branch tracking `origin/main` can make a bare push target main). Work there; give subagents its absolute path.
 2. ONE `implementer` dispatch builds the whole change (tasks in order, tests first, `verify.quick`, the commit trailer, "return immediately when done"); more only if big; continue THE SAME agent before a fresh dispatch (fix round: fresh past ~60 calls); empty leg = `stalled`.
 3. `verify.quick` after each dispatch and before every push; red ⇒ implementer, max 3 fix cycles, then stop (outcome `blocked`).
