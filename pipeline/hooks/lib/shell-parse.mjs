@@ -754,7 +754,7 @@ function scriptOutputs(argv) {
   const out = [];
   { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output)
     let i = 1;
-    let help = false; // (R3-B1) -h / -V among the LEADING options: BSD has neither (an illegal option, it runs nothing and writes nothing); a -h after the file is the child's own
+    let help = false; // (R3-B1) -h / -V among the LEADING options: BSD has neither (an illegal option, it runs nothing and writes nothing); a -h after the file is the child's own; (R4-B1) -O / -I / -B (util-linux log options) are illegal to BSD the same way, so `-O/tmp/session.log` never reaches the default `typescript`
     const longOpt = scriptLongOpt(argv); // (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
     const cands = []; // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value)
     while (i < argv.length) {
@@ -763,7 +763,7 @@ function scriptOutputs(argv) {
       if (t.length < 2 || t[0] !== '-') break;
       if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
       let step = 1;
-      for (let k = 1; k < t.length; k++) { if (t[k] === 'h' || t[k] === 'V') help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
+      for (let k = 1; k < t.length; k++) { if ('hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; } } // (-c: util-linux's command word, never the file)
       i += step;
     }
     if (longOpt || help) { /* no BSD reading */ }

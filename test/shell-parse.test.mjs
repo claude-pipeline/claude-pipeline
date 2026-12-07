@@ -1808,6 +1808,9 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
 
 // (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
 test('PR #1163 R3-B2: an explicit out / in log option replaces the default typescript; a timing-only log keeps it', () => {
+  // (R4-B1) an attached -O / -I / -B value: BSD rejects the option (writes nothing), util-linux records only that path, never the default `typescript`
+  for (const [l, want] of [['script -O/tmp/session.log -c true', ['/tmp/session.log']], ['script -I/tmp/in.log -c true', ['/tmp/in.log']], ['script -B/tmp/io.log -c true', ['/tmp/io.log']],
+    ['script -q -t0 x.log ls', ['x.log', '0']], ['script -q x.log', ['x.log']], ['script -q', ['typescript']]]) assert.deepEqual(outsOf(l), want, l);
   for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
     ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
 });
