@@ -443,7 +443,7 @@ test('testRunEnv points TMPDIR, TMP and TEMP at the run root: otherwise every te
   assert.deepEqual([env.TMPDIR, env.TMP, env.TEMP], [tempRoot, tempRoot, tempRoot]);
 });
 
-test('testRunEnv puts Homebrew git, and only git, first on PATH when it is installed, and leaves PATH alone otherwise (#502)', () => {
+test('testRunEnv puts Homebrew git, and only git, first on PATH when it is installed, and leaves PATH alone otherwise (#502)', { skip: process.platform === 'win32' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-pathenv-'));
   try {
     const base = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/bin'].join(delimiter) };
@@ -572,8 +572,8 @@ test('stopOverdueFiles stops a file past the limit together with the child it st
     const childPid = Number(readFileSync(childPidFile, 'utf8'));
     assert.ok(pidAlive(parent.pid) && pidAlive(childPid));
     const registry = join(dir, 'deadlines.jsonl');
-    writeFileSync(registry, `${JSON.stringify({ file: 'stuck.test.mjs', pid: parent.pid, startedAt: Date.now() - 5000 })}\n`);
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000 });
+    writeFileSync(registry, `${JSON.stringify({ file: 'stuck.test.mjs', pid: parent.pid, startedAt: Date.now() })}\n`);
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: Date.now() + 5000 });
     assert.deepEqual(stopped.map((s) => [s.file, s.pid]), [['stuck.test.mjs', parent.pid]]);
     await parentGone; // reaped: the file's own process is gone
     await waitFor('the file\'s child to be gone', () => !pidAlive(childPid));
@@ -627,16 +627,54 @@ test('stopOverdueFiles never signals a pid it saw gone: a crashed file writes no
   }
 });
 
+test('stopOverdueFiles does not stop a live pid that started after the registered file did: the pid was reused, on any platform (#717)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'crashed.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
+    for (const platform of ['linux', 'win32']) {
+      const run = (startMs, gone = new Set()) => {
+        const killed = [];
+        const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), platform, startMs, gone });
+        return { killed, stopped };
+      };
+      assert.deepEqual(run(() => 30000).killed, [], `${platform}: a process that started long after the file registered is not the file`);
+      assert.deepEqual(run(() => 900).killed, [4242], `${platform}: the file itself (started just before it registered) is stopped`);
+      assert.deepEqual(run(() => null).killed, [4242], `${platform}: a start time that cannot be read falls back to stopping it (the limit must stay a hard limit)`);
+      const gone = new Set();
+      run(() => 30000, gone);
+      assert.deepEqual(run(() => 900, gone).killed, [], `${platform}: once seen to be someone else's it stays unsignalled`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopOverdueFiles still stops an overdue file when the process table cannot be read: a hung file must not hold the run forever (#717)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 1, platform: 'linux', ps: () => '', startMs: () => null });
+    assert.deepEqual(killed, [4242]);
+    assert.deepEqual(stopped.map((x) => x.file), ['hung.test.mjs']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   const sleeper = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   const ours = sleeper();
   try {
     const registry = join(dir, 'deadlines.jsonl');
-    const entry = (file, pid) => JSON.stringify({ file, pid, startedAt: 1000 });
+    const registeredAt = Date.now(); // after the sleeper started, as a real file registers
+    const entry = (file, pid) => JSON.stringify({ file, pid, startedAt: registeredAt });
     writeFileSync(registry, [entry('ours.test.mjs', ours.pid), entry('stranger.test.mjs', process.ppid)].join('\n') + '\n');
     const killed = [];
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 20000, rootPid: process.pid, kill: (pid) => killed.push(pid) });
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: registeredAt + 5000, rootPid: process.pid, kill: (pid) => killed.push(pid) });
     assert.deepEqual(killed, [ours.pid]);
     assert.deepEqual(stopped.map((x) => x.file), ['ours.test.mjs']);
   } finally {
@@ -658,8 +696,7 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
     assert.match(r.stderr, /FAIL: runner-env-probe\.test\.mjs passed the per-file limit of 0\.02 min and was stopped/);
     await waitFor('the hung file to be gone', () => !pidAlive(pid));
   } finally {
-    // Windows keeps a folder busy while a process runs from it, so the hung file is waited for (or killed) before the folder is removed
-    if (Number.isInteger(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    // the hung file is gone (waited for above) before the folder is removed: Windows keeps a folder busy while a process runs from it. The probe ends by itself after 30 s, so no raw-pid kill here (the pid may be another program's by now)
     rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });

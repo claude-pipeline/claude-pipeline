@@ -7,6 +7,8 @@ import { basename } from 'node:path';
 
 export const DEFAULT_FILE_LIMIT_MS = 30 * 60 * 1000;
 export const CHECK_INTERVAL_MS = 5000;
+// A file registers a moment after its process starts, and the start time has second resolution: a process that started more than this after the file registered is not that file.
+export const START_SLACK_MS = 3000;
 
 // CP_TEST_FILE_LIMIT_MS: a positive whole number of milliseconds; anything else is the default.
 export function fileLimitMs(value) {
@@ -54,6 +56,21 @@ export function psTable() {
   return spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? '';
 }
 
+// When pid started, in epoch ms; null when the system cannot say (never throws). POSIX: `ps -o etime=` ([[dd-]hh:]mm:ss, second resolution). Windows: PowerShell's Get-Process.
+export function processStartMs(pid, { platform = process.platform, now = Date.now() } = {}) {
+  try {
+    if (platform === 'win32') {
+      const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${Number(pid)}).StartTime.ToUniversalTime().ToString('o')`], { encoding: 'utf8', timeout: 10000 });
+      const t = Date.parse(String(r.stdout ?? '').trim());
+      return Number.isFinite(t) ? t : null;
+    }
+    const m = /^\s*(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s*$/.exec(spawnSync('ps', ['-p', String(Number(pid)), '-o', 'etime='], { encoding: 'utf8' }).stdout ?? '');
+    if (!m) return null;
+    const [d, h, min, sec] = [m[1], m[2], m[3], m[4]].map((x) => Number(x ?? 0));
+    return now - (((d * 24 + h) * 60 + min) * 60 + sec) * 1000;
+  } catch { return null; }
+}
+
 // Kill pid and everything it started. POSIX: children first, then the file's process (so nothing is re-parented to a live parent that restarts it).
 // Windows: taskkill walks the tree itself.
 export function killTree(pid, { platform = process.platform } = {}) {
@@ -69,19 +86,28 @@ export function killTree(pid, { platform = process.platform } = {}) {
 // One check: stop every registered file that is alive and has run longer than limitMs. Returns the files it stopped: [{ file, pid, ranMs }].
 // A file that crashes or is killed writes no end record, and the OS may give its pid to an unrelated program before the deadline passes, so:
 //  - liveness is looked at on EVERY check, not only once a file is overdue: `gone` remembers each registered file seen dead (by pid + start time) and it is never signalled afterwards;
-//  - with `rootPid` (the runner's `node --test` process; POSIX only) a file must also descend from it, by the process table.
+//  - an overdue file that is alive must not have started after it registered (startMs: the pid now belongs to another program), on every platform;
+//  - with `rootPid` (the runner's `node --test` process; POSIX only) it must also descend from it, by the process table.
+// When the system cannot say (a start time is null, the process table is empty because ps is missing or denied) the file is stopped anyway: the limit stays a hard limit.
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
-export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable }) {
+export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }) }) {
   const stopped = [];
-  let tree; // the runner's descendants, read once per check and only when a file is overdue
+  let tree; // the runner's descendants (null: the process table could not be read), read once per check and only when a file is overdue
+  let treeRead = false;
   for (const f of runningFiles(registryFile)) {
     const id = `${f.pid}:${f.startedAt}`;
     if (gone.has(id) || skip.has(f.pid)) continue;
     if (!alive(f.pid)) { gone.add(id); continue; }
     if (now - f.startedAt <= limitMs) continue;
+    const started = startMs(f.pid);
+    if (started !== null && started !== undefined && started > f.startedAt + START_SLACK_MS) { gone.add(id); continue; }
     if (rootPid !== undefined && platform !== 'win32') {
-      tree ??= new Set(descendantsOf(rootPid, ps()));
-      if (!tree.has(f.pid)) continue;
+      if (!treeRead) {
+        const text = ps();
+        tree = String(text).trim() === '' ? null : new Set(descendantsOf(rootPid, text));
+        treeRead = true;
+      }
+      if (tree && !tree.has(f.pid)) continue;
     }
     const ranMs = now - f.startedAt;
     skip.add(f.pid);
