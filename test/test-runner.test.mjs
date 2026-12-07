@@ -3,12 +3,13 @@
 // same on every call (each CI shard computes its own bin independently).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
+import { fileLimitMs, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { gitVersionWarning, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -488,4 +489,100 @@ test('scripts/test.mjs: what a test file leaves in os.tmpdir() lands in a per-ru
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }
+});
+
+// ---- #717: the per-file hard time limit ---------------------------------------------------------------------------------------------------------
+const deadlinePreload = join(root, 'scripts', 'lib', 'file-deadline-preload.mjs');
+const waitFor = async (what, ok, ms = 10000) => {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+};
+
+test('file-deadline preload registers each file as it starts and as it ends: without it the limit never sees a file and a hung one runs forever (#717)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const lines = join(dir, 'deadlines.jsonl');
+    const quick = join(root, 'test', 'fixtures', 'file-times', 'quick.mjs');
+    const r = spawnSync(process.execPath, ['--test', '--import', pathToFileURL(deadlinePreload).href, quick], { encoding: 'utf8', env: nestedEnv({ CP_TEST_DEADLINE_LINES: lines }), cwd: dir });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const entries = readFileSync(lines, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(entries.length, 2, JSON.stringify(entries));
+    assert.equal(entries[0].file, quick);
+    assert.ok(Number.isFinite(entries[0].startedAt) && Number.isInteger(entries[0].pid));
+    assert.deepEqual([entries[1].file, entries[1].pid], [quick, entries[0].pid]);
+    assert.ok(entries[1].endedAt >= entries[0].startedAt);
+    // and does nothing without the variable
+    const quiet = spawnSync(process.execPath, ['--test', '--import', pathToFileURL(deadlinePreload).href, quick], { encoding: 'utf8', env: nestedEnv(), cwd: dir });
+    assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
+    assert.deepEqual(readdirSync(dir), ['deadlines.jsonl']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stopOverdueFiles stops a file past the limit together with the child it started: a stuck file must not keep a shared machine busy (#717)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  let parent;
+  try {
+    const childPidFile = join(dir, 'child.pid');
+    const script = join(dir, 'stuck.mjs');
+    writeFileSync(script, [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      "const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+      `writeFileSync(${JSON.stringify(childPidFile)}, String(c.pid));`,
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    parent = spawn(process.execPath, [script], { stdio: 'ignore' });
+    const parentGone = new Promise((resolve) => parent.on('exit', resolve));
+    await waitFor('the stuck file to start its child', () => existsSync(childPidFile) && readFileSync(childPidFile, 'utf8') !== '');
+    const childPid = Number(readFileSync(childPidFile, 'utf8'));
+    assert.ok(pidAlive(parent.pid) && pidAlive(childPid));
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'stuck.test.mjs', pid: parent.pid, startedAt: Date.now() - 5000 })}\n`);
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000 });
+    assert.deepEqual(stopped.map((s) => [s.file, s.pid]), [['stuck.test.mjs', parent.pid]]);
+    await parentGone; // reaped: the file's own process is gone
+    await waitFor('the file\'s child to be gone', () => !pidAlive(childPid));
+  } finally {
+    if (parent?.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
+    // Windows keeps a folder busy while a process runs from it: it is gone (waited for above) before the folder is removed
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('stopOverdueFiles leaves a file inside its limit and a file that already ended alone (a finished file\'s pid may belong to another program by now)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    const now = 1_000_000;
+    writeFileSync(registry, [
+      { file: 'young.test.mjs', pid: 101, startedAt: now - 500 },
+      { file: 'done.test.mjs', pid: 102, startedAt: now - 5000 },
+      { file: 'done.test.mjs', pid: 102, endedAt: now - 4000 },
+      { file: 'old.test.mjs', pid: 103, startedAt: now - 5000 },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\nnot json\n');
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid) });
+    assert.deepEqual(killed, [103]);
+    assert.deepEqual(stopped.map((s) => s.file), ['old.test.mjs']);
+    // the next check does not stop (or report) it twice
+    const skip = new Set(killed);
+    assert.deepEqual(stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid), skip }), []);
+    assert.deepEqual(killed, [103]);
+    assert.deepEqual(stopOverdueFiles({ registryFile: join(dir, 'missing.jsonl'), limitMs: 1, now }), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the per-file limit: CP_TEST_FILE_LIMIT_MS overrides the 30 min default, anything but a positive whole number is ignored, and the message names the file and the minutes', () => {
+  assert.equal(fileLimitMs(undefined), 30 * 60 * 1000);
+  assert.equal(fileLimitMs('120000'), 120000);
+  for (const bad of ['', '0', '-5', 'abc', '1.5', 'Infinity']) assert.equal(fileLimitMs(bad), 30 * 60 * 1000, bad);
+  assert.equal(limitMessage('/x/test/slow.test.mjs', 30 * 60 * 1000), 'FAIL: slow.test.mjs passed the per-file limit of 30 min and was stopped');
+  assert.equal(limitMessage('/x/y/slow.test.mjs', 90000), 'FAIL: slow.test.mjs passed the per-file limit of 1.5 min and was stopped');
 });

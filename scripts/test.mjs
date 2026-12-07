@@ -19,6 +19,9 @@
 // and the size and hash of the full unsharded list; CI prints it next to the times so scripts/shard-weights.mjs can check a run's shards add up.
 // CP_TEST_TIMES=<path> also records each file's wall-clock time into <path> as { file: { spanMs } }
 // (scripts/lib/file-times-preload.mjs); CI prints it so scripts/shard-weights.mjs can refresh the weights.
+// Per-file hard time limit (#717, scripts/lib/file-watchdog.mjs): a test file still running after 30 min (CP_TEST_FILE_LIMIT_MS overrides, in ms) is
+// killed with everything it started, the run prints `FAIL: <file> passed the per-file limit of N min and was stopped` and exits non-zero. Every file
+// registers itself through scripts/lib/file-deadline-preload.mjs; the runner checks every 5 s.
 // Run environment (scripts/lib/test-env.mjs): each run makes its own temp root (cp-test-XXXXXX under the real temp dir) and points TMPDIR, TMP
 // and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM); a root a killed run left
 // behind is swept by the next run once it is a day old. PIPELINE_LEASE_HOLDER is dropped from the files' environment (a run started by `job start`
@@ -37,6 +40,7 @@ import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
 import { changedFiles, describeSelection, describeSelectionDetail, parseBudget, parseChangedCap, relatedTests } from './lib/related-tests.mjs';
 import { selectTestFiles } from './lib/select-tests.mjs';
 import { buildManifest, collectFileTimes } from './lib/file-times.mjs';
+import { fileLimitMs, killTree, limitMessage, startWatchdog } from './lib/file-watchdog.mjs';
 import { gitVersionWarning, makeRunRoot, removeRunRoot, sweepStaleRunRoots, testRunEnv } from './lib/test-env.mjs';
 import { realRegistryFile, registryChange, snapshotRegistry } from './lib/registry-snapshot.mjs';
 
@@ -143,10 +147,15 @@ const env = testRunEnv({
 const gitWarning = gitVersionWarning(spawnSync('git', ['--version'], { encoding: 'utf8', env }).stdout);
 if (gitWarning) console.error(gitWarning);
 const timesOut = process.env.CP_TEST_TIMES;
-const nodeArgs = timesOut ? ['--import', pathToFileURL(join(libDir, 'file-times-preload.mjs')).href] : [];
+const nodeArgs = ['--import', pathToFileURL(join(libDir, 'file-deadline-preload.mjs')).href];
+if (timesOut) nodeArgs.push('--import', pathToFileURL(join(libDir, 'file-times-preload.mjs')).href);
 // Children get the private lines path (or none): never CP_TEST_TIMES itself, and never a path inherited from an outer runner.
 delete env.CP_TEST_TIMES;
 delete env.CP_TEST_TIMES_LINES;
+// The same for the deadline registry: this run's own file, never one an outer runner handed down.
+const deadlineFile = join(runRoot, 'deadlines.jsonl');
+env.CP_TEST_DEADLINE_LINES = deadlineFile;
+const limitMs = fileLimitMs(process.env.CP_TEST_FILE_LIMIT_MS);
 const timesDir = timesOut ? join(runRoot, 'times') : null;
 if (timesDir) mkdirSync(timesDir);
 const linesFile = timesDir ? join(timesDir, 'lines.jsonl') : null;
@@ -157,15 +166,22 @@ const registryBefore = snapshotRegistry();
 const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env });
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    child.kill(sig);
+    killTree(child.pid); // the node --test process and every test file it started
     removeRunRoot(runRoot);
     process.exit(sig === 'SIGINT' ? 130 : 143);
   });
 }
+const overdue = [];
+const watchdog = startWatchdog({
+  registryFile: deadlineFile,
+  limitMs,
+  onStopped: (stopped) => { for (const f of stopped) { overdue.push(f); console.error(limitMessage(f.file, limitMs)); } },
+});
 const r = await new Promise((resolve) => {
   child.on('error', () => resolve({ status: 1 }));
   child.on('exit', (status, signal) => resolve({ status: signal ? 1 : status }));
 });
+watchdog.stop();
 const registryProblem = registryChange(registryBefore, snapshotRegistry(), realRegistryFile());
 if (registryProblem) console.error(`FAIL: ${registryProblem}`);
 if (timesOut) {
@@ -174,4 +190,4 @@ if (timesOut) {
   writeFileSync(timesOut, JSON.stringify(collectFileTimes(lines)));
 }
 removeRunRoot(runRoot);
-process.exit(registryProblem ? 1 : (r.status ?? 1));
+process.exit(registryProblem || overdue.length > 0 ? 1 : (r.status ?? 1));
