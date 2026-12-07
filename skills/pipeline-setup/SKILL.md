@@ -32,7 +32,7 @@ customer financial data?"). Everything else: decide using the stack recipe.
 
 ```
 git fetch origin <default>
-git worktree add <worktree_dir>/pipeline-setup -b agent/pipeline-setup origin/<default>
+git worktree add <worktreeDir from `P config`, absolute>/pipeline-setup -b agent/pipeline-setup origin/<default>
 ```
 Use implementer subagents for the file work; give each the exact template path + values.
 

@@ -58,6 +58,30 @@ test('config: a valid repo prints the filled-in config, exit 0', (t) => {
   assert.equal(r.json.path, join(repo.dir, '.claude', 'pipeline.yml'));
 });
 
+// cp #353, #696: a relative worktree_dir resolved from inside a linked worktree nested the new worktree in it (invisible to cleanup).
+test('config: worktreeDir is absolute and rooted in the MAIN worktree, also when run from a linked worktree; an absolute worktree_dir is kept', (t) => {
+  const repo = project();
+  t.after(() => repo.cleanup());
+  const linked = join(repo.dir, '.worktrees', 'foundation');
+  repo.git(['worktree', 'add', '-q', '--no-track', '-b', 'agent/foundation', linked]);
+  const main = cli(repo.dir, ['config']);
+  assertExit(main, 0);
+  assert.equal(realpathSync.native(main.json.worktreeDir), join(repo.dir, '.worktrees'));
+  const fromLinked = cli(linked, ['config']);
+  assertExit(fromLinked, 0, fromLinked.stdout + fromLinked.stderr);
+  assert.equal(realpathSync.native(fromLinked.json.worktreeDir), join(repo.dir, '.worktrees'), 'the main worktree\'s directory, not <linked>/.worktrees');
+  const viaFlag = cli(repo.dir, ['config', '--repo', linked]);
+  assert.equal(realpathSync.native(viaFlag.json.worktreeDir), join(repo.dir, '.worktrees'));
+
+  const elsewhere = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-wtdir-')));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const yml = readFileSync(join(fixtures, 'pipeline-valid.yml'), 'utf8');
+  repo.write('.claude/pipeline.yml', `${yml}${yml.endsWith('\n') ? '' : '\n'}worktree_dir: ${JSON.stringify(elsewhere)}\n`);
+  const abs = cli(repo.dir, ['config']);
+  assertExit(abs, 0, abs.stdout + abs.stderr);
+  assert.equal(abs.json.worktreeDir, elsewhere);
+});
+
 test('config: required_checks that omit the guard contexts print a warning but still exit 0', (t) => {
   const repo = project();
   t.after(() => repo.cleanup());

@@ -33,14 +33,14 @@ Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the ta
 ## 0. Preflight
 
 `P preflight` (exit 2, no config ⇒ offer pipeline-setup; you may still open a PR but nothing merges), `P config` (note
-`verify.quick`, `default_branch`, `worktree_dir`, `review.max_rounds`, `merge.command`), `P labels ensure` (exit 3 ⇒ GitHub unreachable: say so, stop). A `claudeCode` warning (this terminal's build is older than the installed one) ⇒ tell the owner to restart before a Fable round; `clicks off on this build` ⇒ tell the owner clicks are off, they type the closing words meanwhile, and re-record (`node scripts/click-spike.mjs`, own terminal, claude-pipeline checkout); neither blocks.
+`verify.quick`, `default_branch`, `worktree_dir`, `worktreeDir` (the absolute worktree directory, see step 1.1), `review.max_rounds`, `merge.command`), `P labels ensure` (exit 3 ⇒ GitHub unreachable: say so, stop). A `claudeCode` warning (this terminal's build is older than the installed one) ⇒ tell the owner to restart before a Fable round; `clicks off on this build` ⇒ tell the owner clicks are off, they type the closing words meanwhile, and re-record (`node scripts/click-spike.mjs`, own terminal, claude-pipeline checkout); neither blocks.
 Picking up an existing `awaiting-review` PR (Codex was unavailable): `P state show --pr N`, then continue at section 2 with the round it shows. A PR parked `needs-human` for `reason: model` (no `substitute.eligible`) resumes once the default branch's `review.codex_model` fix is in the branch (`P update-branch`): rerun codex-review.
 
 ## 1. Branch and build
 
 Details of steps 2–5: `reference/build.md`.
 
-1. `git fetch origin <default_branch>` and `git worktree add --no-track -b agent/<slug> <worktree_dir>/agent-<slug> origin/<default_branch>`
+1. `git fetch origin <default_branch>` and `git worktree add --no-track -b agent/<slug> <worktreeDir>/agent-<slug> origin/<default_branch>` (`worktreeDir` from `P config`: absolute; a relative `worktree_dir` from inside a worktree nests the new one inside it)
    (`--no-track`: a branch tracking `origin/main` can make a bare push target main). Work there; give subagents its absolute path.
 2. ONE `implementer` dispatch builds the whole change (tasks in order, tests first, `verify.quick`, the commit trailer, "return immediately when done"); more only if big; continue THE SAME agent before a fresh dispatch (fix round: fresh past ~60 calls); empty leg = `stalled`.
 3. `verify.quick` after each dispatch and before every push; red ⇒ implementer, max 3 fix cycles, then stop (outcome `blocked`).
