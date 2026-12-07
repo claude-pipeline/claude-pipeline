@@ -78,8 +78,37 @@ test('classifyEntries: an archive pattern wins over a delete pattern (default *.
   assert.deepEqual(r.blockers, []);
 });
 
+// #1176: the pipeline's own review diffs (.review/round-N/diff.patch) hit the `.patch` always-block, so every reviewed merged worktree was kept forever.
+test('classifyEntries: pipeline-written .review/**/*.patch is archived with the default config, not a blocker (#1176)', () => {
+  const r = classifyEntries([
+    { path: '.review/round-1/diff.patch', kind: 'ignored' },
+    { path: '.review/round-1/fable-diff.patch', kind: 'ignored' },
+  ], DEFAULTS.worktrees);
+  assert.deepEqual(r.arch.sort(), ['.review/round-1/diff.patch', '.review/round-1/fable-diff.patch']);
+  assert.deepEqual(r.blockers, []);
+  assert.deepEqual(r.del, []);
+});
+
+test('classifyEntries: a .review patch still blocks when no archive/delete pattern covers .review/ (exemption never drops unarchived patches)', () => {
+  const r = classifyEntries([{ path: '.review/round-1/diff.patch', kind: 'ignored' }], { delete: ['node_modules/'], archive: ['.verify/'] });
+  assert.deepEqual(r.blockers, ['.review/round-1/diff.patch']);
+  assert.deepEqual(r.arch, []);
+  assert.deepEqual(r.del, []);
+});
+
+test('classifyEntries: the .review patch exemption is narrow (other patches and .review/.env still block)', () => {
+  const r = classifyEntries([
+    { path: 'fix.patch', kind: 'ignored' },
+    { path: 'notes/x.patch', kind: 'ignored' },
+    { path: 'foo/.review/x.patch', kind: 'ignored' },
+    { path: '.review/.env', kind: 'ignored' },
+  ], DEFAULTS.worktrees);
+  assert.deepEqual(r.blockers.sort(), ['.review/.env', 'fix.patch', 'foo/.review/x.patch', 'notes/x.patch']);
+  assert.deepEqual(r.arch, []);
+});
+
 const H = 3600e3;
-const now = Date.parse('2026-10-13T00:00:00Z');
+const now =Date.parse('2026-10-13T00:00:00Z');
 const pr = (o) => ({ number: 1, state: 'MERGED', createdAt: '2026-10-01T00:00:00Z', mergedAt: new Date(now - 30 * H).toISOString(), headRefOid: 'a'.repeat(40), isCrossRepository: false, ...o });
 
 test('selectLifecycle', () => {
