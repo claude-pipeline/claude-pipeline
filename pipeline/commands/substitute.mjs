@@ -389,10 +389,13 @@ async function applyLocked({ root, pr, round, ctx, givenTag, projectsDir, maxAge
   const open = record.attempts.find((a) => a.status === 'prepared');
   if (open === undefined) {
     // cp #525: say why the last attempt was refused, so nobody has to open the attempts file
-    const last = record.attempts.filter((a) => a.status === 'invalid').at(-1);
+    const last = record.attempts.at(-1);
     const proofFile = path.join(adm.dir, PROOF_FILE);
-    if (last !== undefined) {
-      const lastAttempt = { attempt: last.k, status: last.status, why: last.reason ?? 'unproven', proofPath: existsSync(proofFile) ? path.relative(root, proofFile) : null };
+    if (last?.status === 'invalid') {
+      // the proof file is one per round, overwritten by each judged attempt: name it only when it is this attempt's (same tag)
+      let proofTag = null;
+      try { proofTag = JSON.parse(readFileSync(proofFile, 'utf8')).tag ?? null; } catch { /* no proof, or not readable: no path */ }
+      const lastAttempt = { attempt: last.k, status: last.status, why: last.reason ?? 'unproven', proofPath: proofTag !== null && proofTag === last.tag ? path.relative(root, proofFile) : null };
       const next = countedInvalid(record) >= MAX_INVALID_ATTEMPTS ? `the attempt limit (${MAX_INVALID_ATTEMPTS}) is reached: park the round` : 'run `pipeline substitute prepare` for a new attempt';
       throw usageFail('no-prepare', `round ${round} has no open substitute attempt for this evidence: the last attempt (${last.k}) was invalid: ${lastAttempt.why}${lastAttempt.proofPath ? `; see ${lastAttempt.proofPath}` : ''}; ${next}`, { lastAttempt });
     }
