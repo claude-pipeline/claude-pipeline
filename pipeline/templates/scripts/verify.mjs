@@ -5,7 +5,8 @@
 //   node scripts/verify.mjs --quick        only steps marked quick:true (using quickCmd when a step has one)
 //   node scripts/verify.mjs --only a,b     just those steps (report mode "partial"; never a substitute for a full run)
 //   node scripts/verify.mjs --defer a,b    full run, but steps a,b are NOT run: reported skipped with skipKind "ci" (final-gate then needs a
-//                                          GitHub CI proof for them; only steps in verify.deferrable_steps with a verify.ci_proof entry)
+//                                          GitHub CI proof for them; only steps in verify.deferrable_steps with a verify.ci_proof entry).
+//                                          Their skipIf is still asked, once, before any step runs (see skipIf and DEFER_TO_CI_KINDS below).
 //   node scripts/verify.mjs --list         print the steps
 // Writes .verify/report.json (+ .verify/logs/<step>.log). Exit 0 all passed (or skipped), 1 a step failed, 2 refused or usage error.
 // Safety: it refuses to run at all when a database variable (NEXT_PUBLIC_SUPABASE_URL, SUPABASE_URL, DATABASE_URL,
@@ -40,6 +41,14 @@ const PROJECT = 'my-app'; // must match `project:` in .claude/pipeline.yml (name
 //           status 'skipped' + skipKind 'local' + skipReason (final-gate then accepts it only if the step is listed in verify.skippable_steps),
 //           and `log` (default: the reason) is written to .verify/logs/<step>.log. `git` is the report's git block. It must
 //           fail closed: a throw or any other answer runs the step and records `skipCheck: skip check failed: <why>`.
+//           `{ run: true, reason, kind }`: `kind` (an optional string) says WHY the step must run, for --defer. `defaultBranch` is also passed.
+//           A DEFERRED step (--defer) is still asked ONCE, before any step runs, with `deferred: true`: `{ run: false }` is a local skip;
+//           `{ run: true, kind }` with a kind in DEFER_TO_CI_KINDS is deferred to CI (the reason is recorded as `skipCheck`); `{ run: true }`
+//           with any other kind, or none, is refused (exit 2, before any step runs: CI would not run the step, so the deferral could not be proved);
+//           a throw or any other answer leaves the step deferred, with a warning on stderr and `skipCheck: skip check failed: <why>`. Its `env` is never read.
+// DEFER_TO_CI_KINDS  the `kind`s of a `{ run: true, reason, kind }` answer that mean GitHub's CI runs this step too, so deferring it to a CI proof
+//           is sound. Empty by default: a project whose skipIf has such a case lists it here.
+const DEFER_TO_CI_KINDS = new Set([]);
 const STEPS = [
   { name: 'install', cmd: 'npm ci', quick: false },
   { name: 'typecheck', cmd: 'npx tsc --noEmit', quick: true, quickCmd: 'npx tsc --noEmit --incremental --tsBuildInfoFile .verify/tsbuildinfo' },
@@ -366,15 +375,57 @@ export async function runVerify(opts = {}) {
     mkdirSync(logsDir, { recursive: true });
     for (const s of selected) rmSync(join(logsDir, `${s.name}.log`), { force: true }); // a stale log must not pass for this run's
 
+    // A deferred step is never run here (no env function, no command, no db lock work), but its skipIf is still asked, once, BEFORE any
+    // step runs: a step its own rule skips stays a local skip (the gate accepts that for a skippable step), one that must run for a
+    // reason CI shares is deferred to CI, and one that must run for a reason CI would not act on is refused (exit 2) up front, so no
+    // other step's time is wasted and the gate never waits for a CI run that will not start. A skipIf that throws or answers with
+    // junk never skips: the step stays deferred to CI and the problem is a warning. runStep reuses the stored decision.
+    const deferredDecision = new Map(); // step name -> { skip: { reason, log? } | null, runReason: string | null }
+    for (const s of selected) {
+      if (!deferred.has(s.name)) continue;
+      let skip = null;
+      let runReason = null;
+      if (s.skipIf) {
+        try {
+          const d = s.skipIf({ cwd, env, git: report.git, mode, defaultBranch: config?.default_branch ?? 'main', deferred: true });
+          if (d && typeof d.then === 'function') d.then(undefined, () => {}); // consume a later rejection: an async skipIf is an invalid answer
+          if (d !== null && d !== undefined) {
+            const reasoned = typeof d === 'object' && typeof d.reason === 'string' && d.reason.trim() !== '';
+            const kindOk = d.kind === undefined || typeof d.kind === 'string';
+            if (reasoned && kindOk && d.run === true) {
+              runReason = d.reason.trim();
+              if (!DEFER_TO_CI_KINDS.has(d.kind)) {
+                throw new Refused(`cannot defer ${s.name}: ${runReason}${d.kind ? ` (${d.kind})` : ''}; run without --defer`);
+              }
+            } else if (reasoned && d.run === false && (d.log === undefined || typeof d.log === 'string')) skip = d;
+            else throw new Error('skipIf must return null, { run: true, reason, kind? } or { run: false, reason, log? }');
+          }
+        } catch (e) {
+          if (e instanceof Refused) throw e;
+          warn(`verify: ${s.name}: skip check failed, so the step stays deferred to CI: ${e.message}`);
+          runReason = `skip check failed: ${e.message}`;
+        }
+      }
+      deferredDecision.set(s.name, { skip, runReason });
+    }
+
     // One step. Returns true to continue, false to stop (failure).
     async function runStep(s) {
       const r = row(s);
-      if (deferred.has(s.name)) { // not run here at all: not even its env function, skipIf or db lock work
+      if (deferred.has(s.name)) { // not run here at all: not even its env function or db lock work (its skipIf was asked above)
         const t1 = Date.now();
+        const { skip, runReason } = deferredDecision.get(s.name);
         r.status = 'skipped';
-        r.skipKind = 'ci';
-        r.skipReason = deferred.get(s.name);
-        writeFileSync(join(logsDir, `${s.name}.log`), `skipped: ${r.skipReason}\n`);
+        if (skip) {
+          r.skipKind = 'local';
+          r.skipReason = skip.reason.trim();
+          writeFileSync(join(logsDir, `${s.name}.log`), skip.log ?? `skipped: ${r.skipReason}\n`);
+        } else {
+          r.skipKind = 'ci';
+          r.skipReason = deferred.get(s.name);
+          if (runReason !== null) r.skipCheck = runReason;
+          writeFileSync(join(logsDir, `${s.name}.log`), `skipped: ${r.skipReason}\n`);
+        }
         r.durationMs = Date.now() - t1;
         say(`[skip] ${s.name} (${r.skipReason})`);
         return true;
@@ -388,7 +439,7 @@ export async function runVerify(opts = {}) {
       let runReason = null; // why a consulted skipIf let the step run (null = it said nothing, or was not consulted)
       if (mode === 'full' && s.skipIf) {
         try {
-          const d = s.skipIf({ cwd, env, git: report.git, mode });
+          const d = s.skipIf({ cwd, env, git: report.git, mode, defaultBranch: config?.default_branch ?? 'main' });
           // An async skipIf is an invalid answer; consume its eventual rejection so it cannot become an unhandledRejection.
           if (d && typeof d.then === 'function') d.then(undefined, () => {});
           if (d !== null && d !== undefined) {
