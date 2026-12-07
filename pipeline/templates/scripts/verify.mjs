@@ -42,7 +42,7 @@ const PROJECT = 'my-app'; // must match `project:` in .claude/pipeline.yml (name
 //           and `log` (default: the reason) is written to .verify/logs/<step>.log. `git` is the report's git block. It must
 //           fail closed: a throw or any other answer runs the step and records `skipCheck: skip check failed: <why>`.
 //           `{ run: true, reason, kind }`: `kind` (an optional string) says WHY the step must run, for --defer. `defaultBranch` is also passed.
-//           A DEFERRED step (--defer) is still asked ONCE, before any step runs, with `deferred: true`: `{ run: false }` is a local skip;
+//           A DEFERRED step (--defer) is still asked ONCE, before any step runs, with `deferred: true`: `{ run: false }` is a local skip for a step in verify.skippable_steps (the gate refuses one otherwise: that step stays deferred to CI, the reason recorded as `skipCheck`);
 //           `{ run: true, kind }` with a kind in DEFER_TO_CI_KINDS is deferred to CI (the reason is recorded as `skipCheck`); `{ run: true }`
 //           with any other kind, or none, is refused (exit 2, before any step runs: CI would not run the step, so the deferral could not be proved);
 //           a throw or any other answer leaves the step deferred, with a warning on stderr and `skipCheck: skip check failed: <why>`. Its `env` is never read.
@@ -397,7 +397,11 @@ export async function runVerify(opts = {}) {
               if (!DEFER_TO_CI_KINDS.has(d.kind)) {
                 throw new Refused(`cannot defer ${s.name}: ${runReason}${d.kind ? ` (${d.kind})` : ''}; run without --defer`);
               }
-            } else if (reasoned && d.run === false && (d.log === undefined || typeof d.log === 'string')) skip = d;
+            } else if (reasoned && d.run === false && (d.log === undefined || typeof d.log === 'string')) {
+              // final-gate accepts a local skip only for a step in verify.skippable_steps; any other deferred step keeps its CI deferral.
+              if (config?.verify?.skippable_steps?.includes(s.name)) skip = d;
+              else runReason = d.reason.trim();
+            }
             else throw new Error('skipIf must return null, { run: true, reason, kind? } or { run: false, reason, log? }');
           }
         } catch (e) {

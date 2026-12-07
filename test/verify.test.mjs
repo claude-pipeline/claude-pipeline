@@ -743,8 +743,8 @@ test('local skips carry skipKind local; a run that is not skipped (or a skipIf r
 // ---- --defer asks a deferred step's skipIf once, before any step runs (#105) -----------------------------------------------------------------------
 
 // The template keeps DEFER_TO_CI_KINDS empty (a project edits it); a test that needs a kind patches its copy the way pipeline-setup's per-project edit does.
-async function deferSetup(kinds = []) {
-  const repo = await setup({ config: DEFER_CONFIG });
+async function deferSetup(kinds = [], config = DEFER_CONFIG) {
+  const repo = await setup({ config });
   const file = join(repo.dir, 'scripts', 'verify.mjs');
   const src = readFileSync(file, 'utf8');
   assert.ok(src.includes('const DEFER_TO_CI_KINDS = new Set([]);'), 'the template must declare the kinds in the EDIT block');
@@ -754,14 +754,29 @@ async function deferSetup(kinds = []) {
 const deferSteps = (skipIf, extra = {}) => [{ name: 'one', cmd: touch('ran-one'), quick: false }, { name: 'sql-arms', cmd: touch('ran-sql'), quick: false, skipIf, ...extra }, pass('three')];
 const ciRow = { status: 'skipped', skipKind: 'ci', skipReason: 'deferred to CI (.github/workflows/ci.yml#SQL arms)' };
 
+// A step that is also in verify.skippable_steps: final-gate accepts a local skip for it.
+const SKIPPABLE_DEFER_CONFIG = CONFIG(undefined, ['  expected_steps: [one, sql-arms, e2e, three]', '  skippable_steps: [sql-arms]', DEFER_CONFIG.slice(DEFER_CONFIG.indexOf('  deferrable_steps'))].join('\n'));
+
 // Catches: a deferred step whose own rule says "nothing changed" being reported as waiting for a CI run that GitHub will never start (the gate then waits on it).
-test('--defer + skipIf { run: false }: the step is a LOCAL skip with its own reason, not a deferral to CI', async () => {
-  const repo = await deferSetup();
+test('--defer + skipIf { run: false } on a skippable step: the step is a LOCAL skip with its own reason, not a deferral to CI', async () => {
+  const repo = await deferSetup(undefined, SKIPPABLE_DEFER_CONFIG);
   const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => ({ run: false, reason: 'unchanged', log: 'nothing to do\n' })));
   assert.equal(r.exitCode, 0, r.err);
   const row = reportOf(repo).steps[1];
   assert.deepEqual([row.status, row.skipKind, row.skipReason, row.skipCheck], ['skipped', 'local', 'unchanged', undefined]);
   assert.equal(readFileSync(join(repo.dir, '.verify', 'logs', 'sql-arms.log'), 'utf8'), 'nothing to do\n');
+  assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+});
+
+// Catches: verify exiting 0 with a local skip that final-gate then refuses (skipKind "local" is accepted only for a step in verify.skippable_steps): a deferrable-only step
+// keeps its CI deferral, and the skipIf answer is kept as skipCheck.
+test('--defer + skipIf { run: false } on a step that is NOT in verify.skippable_steps: stays deferred to CI, the answer is recorded as skipCheck', async () => {
+  const repo = await deferSetup();
+  const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => ({ run: false, reason: 'unchanged', log: 'nothing to do\n' })));
+  assert.equal(r.exitCode, 0, r.err);
+  const row = reportOf(repo).steps[1];
+  assert.deepEqual([row.status, row.skipKind, row.skipReason, row.skipCheck], ['skipped', 'ci', ciRow.skipReason, 'unchanged']);
+  assert.equal(readFileSync(join(repo.dir, '.verify', 'logs', 'sql-arms.log'), 'utf8'), `skipped: ${ciRow.skipReason}\n`);
   assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
 });
 
