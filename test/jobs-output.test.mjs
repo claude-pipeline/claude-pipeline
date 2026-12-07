@@ -289,7 +289,8 @@ test('an event whose JSON holds U+2028 / U+2029 wakes the wait', async (t) => {
 
 test('job wait --until-done (the CLI) returns running + event, exit 0, and the job is still running; --timeout does not', (t) => {
   const repo = repoWith();
-  t.after(() => repo.cleanup());
+  // the job is still running at the end: wait it out, Windows will not remove a directory that is a live process's cwd
+  t.after(() => { cliSync(repo.dir, ['job', 'wait', 'ev', '--until-done']); repo.cleanup(); });
   repo.write('ev.mjs', `${eventJob(2500, 9000)}\n`); // (a script file: the command guard reads the arrow in -e text as a redirect)
   const st = cliSync(repo.dir, ['job', 'start', 'ev', '--', 'node', 'ev.mjs']);
   assert.equal(st.code, 0, st.stdout + st.stderr);
