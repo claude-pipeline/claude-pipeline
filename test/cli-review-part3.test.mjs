@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, utimesSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, utimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -563,6 +563,45 @@ test('state set-aside: refuses (nothing moved) when .review/archive is a symlink
   assert.equal(r.json.error, 'archive-not-a-directory');
   assert.deepEqual(reviewEntries(w), before);
   assert.deepEqual(readdirSync(outside), []);
+});
+
+// R2-B2: without a recorded repository the comparison with gh's repository cannot happen, so a closed PR of the same number elsewhere must not authorize the move.
+test('state set-aside: refuses (nothing moved) when the state records no repository', (t) => {
+  const w = setAsideWorld(t);
+  editState(w, (s) => { delete s.repo; });
+  const before = reviewEntries(w);
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'state-repo-mismatch');
+  assert.deepEqual(reviewEntries(w), before);
+});
+
+// R2-B4: a linked .review would make set-aside read and move another worktree's review files.
+test('state set-aside: refuses (nothing moved) when .review itself is a symlink', (t) => {
+  const w = setAsideWorld(t);
+  const outside = mkdtempSync(join(tmpdir(), 'set-aside-review-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  renameSync(join(w.repo.dir, '.review'), join(outside, 'review'));
+  symlinkSync(join(outside, 'review'), join(w.repo.dir, '.review'), 'dir');
+  const before = readdirSync(join(outside, 'review')).sort();
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'review-not-a-directory');
+  assert.deepEqual(readdirSync(join(outside, 'review')).sort(), before);
+});
+
+// R2-B5: a run killed between two renames leaves its archive folder without the state file; the retry must finish into that folder, not start a second one.
+test('state set-aside: a retry after an interrupted run resumes into the same archive folder', (t) => {
+  const w = setAsideWorld(t);
+  const half = join(w.repo.dir, '.review', 'archive', 'pr7-20200101T000000Z');
+  mkdirSync(half, { recursive: true });
+  renameSync(join(w.repo.dir, '.review', 'round-1'), join(half, 'round-1'));
+  const r = w.cli(['state', 'set-aside', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.movedTo, '.review/archive/pr7-20200101T000000Z');
+  assert.deepEqual(readdirSync(join(w.repo.dir, '.review', 'archive')), ['pr7-20200101T000000Z']);
+  assert.ok(existsSync(join(half, 'round-1', 'codex.json')));
+  assert.ok(existsSync(join(half, 'state.json')));
 });
 
 // R1-B5: a rename that fails midway used to leave the files split between the review folder and the archive (and, once the state file had moved, a retry answered no-state).

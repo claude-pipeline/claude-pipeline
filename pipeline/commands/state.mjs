@@ -86,8 +86,8 @@ export const meta = {
     'pipeline state set-outcome --outcome TEXT [--repo DIR]',
     'pipeline state set-aside --pr OLD [--repo DIR]',
     '  -> {ok, movedTo, moved}: a worktree reused for a new PR still holds the review files of the merged PR OLD (every command then refuses with state-pr-mismatch): moves everything in .review/ except archive/ into',
-    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless the state belongs to PR OLD (state-pr-mismatch) and to the repository gh resolves now (state-repo-mismatch),',
-    '     GitHub says PR OLD is merged or closed (pr-not-finished), the branch\'s open PR is not OLD (branch-pr-is-old), .review/archive is a real directory (archive-not-a-directory) and no pipeline job in .review/jobs is running or starting (job-running); exit 1 set-aside-failed when a rename fails (what moved is moved back); exit 3 when GitHub cannot be reached. Runs under the review state lock',
+    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless .review is a real directory (review-not-a-directory), the state belongs to PR OLD (state-pr-mismatch) and to the repository gh resolves now (state-repo-mismatch; owner/name only, no host; a state with no repository is refused),',
+    '     GitHub says PR OLD is merged or closed (pr-not-finished), the branch\'s open PR is not OLD (branch-pr-is-old), .review/archive is a real directory (archive-not-a-directory) and no pipeline job in .review/jobs is running or starting (job-running; a start lock left by a crash is removed by hand); a run killed between two renames is resumed into its own archive folder; exit 1 set-aside-failed when a rename fails (what moved is moved back); exit 3 when GitHub cannot be reached. Runs under the review state lock',
     'pipeline state past-round-grant --pr N --round n [--repo DIR]',
     '  -> {ok, round, k, grantId, claimed, saved, published, remaining}: records the owner\'s approval of round n, which ALREADY ran (before owner grants were recorded, so it carries none): the owner typed',
     '     "approve round" (or "extra round", "grant round K", optionally with #N) after a reply ending with the line `triage round-request --pr N --past` printed (`🔂 Approve past review round #N: round K · head <head12> · repo owner/name`;',
@@ -1039,9 +1039,11 @@ async function pastRoundGrant(rest, ctx) {
 
 // #470: a worktree reused for a new PR still holds the review files of the PR that was merged, so every command refuses with state-pr-mismatch. Moves everything in .review/ (except
 // archive/) into .review/archive/pr<old>-<UTC time>/, so the new PR starts clean and nothing is deleted. Refused (exit 2, nothing moved) unless the state belongs to PR <old> (and to the
-// repository gh resolves now), GitHub says <old> is MERGED or CLOSED, the branch's open PR is not <old>, .review/archive is a real directory (not a link), and no pipeline job of this worktree
-// is still running or starting (its output lives in .review/jobs; that scan runs last, right before the move). GitHub unreachable: exit 3, nothing moved. The state file moves last; a rename that
-// fails moves back what already moved (best effort) and exits 1, so a retry finds the review files where they were.
+// repository gh resolves now: a state with no recorded repository is refused; the state records owner/name only, so the GitHub host is not compared), GitHub says <old> is MERGED or CLOSED,
+// the branch's open PR is not <old>, .review and .review/archive are real directories (not links), and no pipeline job of this worktree is still running or starting (its output lives in
+// .review/jobs; that scan runs last, right before the move, and again on the moved folder: a job that slipped in between puts everything back and is refused). GitHub unreachable: exit 3,
+// nothing moved. The state file moves last; a rename that fails moves back what already moved (best effort) and exits 1, so a retry finds the review files where they were. A run killed
+// between two renames leaves .review/archive/pr<old>-<time>/ without a state file: the next run moves the rest into that folder instead of starting a second one.
 async function setAside(rest, ctx) {
   const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
   const old = intOption(values, 'pr', { required: true, min: 1 });
@@ -1050,13 +1052,14 @@ async function setAside(rest, ctx) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   const exists = (file) => { try { lstatSync(file); return true; } catch { return false; } }; // a link counts, even a dangling one
   return guardGh(() => withStateLock(root, ctx, () => {
+    // before anything is read: a linked .review would send the state read, the archive and every rename into another worktree's files
+    if (exists(path.join(root, '.review')) && !lstatSync(path.join(root, '.review')).isDirectory()) throw refuse('review-not-a-directory', '.review is not a real directory (a link or a file): nothing was moved');
     const state = requireState(root);
     if (state.pr !== old) throw refuse('state-pr-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${old}: nothing to set aside for #${old}`);
-    // the GitHub answers below are about a number in the repository gh resolves now: it must be the one the state was made for
-    if (typeof state.repo === 'string' && state.repo !== '') {
-      const slug = gh.repo().slug;
-      if (String(slug).toLowerCase() !== state.repo.toLowerCase()) throw refuse('state-repo-mismatch', `the review state belongs to ${state.repo}, but gh now resolves ${slug}: PR #${old} there says nothing about these files`);
-    }
+    // the GitHub answers below are about a number in the repository gh resolves now: it must be the one the state was made for (owner/name only: the state records no host)
+    if (typeof state.repo !== 'string' || state.repo === '') throw refuse('state-repo-mismatch', `the review state records no repository, so GitHub cannot say whether PR #${old} there is the one these files belong to: nothing was moved`);
+    const slug = gh.repo().slug;
+    if (String(slug).toLowerCase() !== state.repo.toLowerCase()) throw refuse('state-repo-mismatch', `the review state belongs to ${state.repo}, but gh now resolves ${slug}: PR #${old} there says nothing about these files`);
     const view = gh.prView(old, ['state']);
     if (view.state !== 'MERGED' && view.state !== 'CLOSED') throw refuse('pr-not-finished', `PR #${old} is ${view.state ?? 'in an unknown state'} on GitHub, not merged or closed: its review files stay where they are`);
     const branch = currentBranch({ cwd: root });
@@ -1064,19 +1067,31 @@ async function setAside(rest, ctx) {
     const review = path.join(root, '.review');
     const archive = path.join(review, 'archive');
     if (exists(archive) && !lstatSync(archive).isDirectory()) throw refuse('archive-not-a-directory', '.review/archive is not a real directory (a link or a file): nothing was moved');
-    // last before the move: a job that started during the GitHub calls above counts too (its start lock is a <name>.starting entry)
-    const jobsDir = path.join(review, 'jobs');
-    for (const name of existsSync(jobsDir) ? readdirSync(jobsDir) : []) {
-      if (name.endsWith('.starting')) throw refuse('job-running', `a pipeline job is starting in .review/jobs (${name}): wait for it before setting the review files aside (a start lock left by a crash goes away after a minute, or remove it by hand)`);
-      let running = { running: false };
-      try { running = jobMayBeRunning(name, { cwd: root }); } catch { continue; } // not a job name (a stray file)
-      if (running.running) throw refuse('job-running', `the pipeline job "${name}" in .review/jobs may still be running: wait for it (pipeline job wait ${name}) before setting the review files aside`);
+    // a job that started during the GitHub calls above counts too (its start lock is a <name>.starting entry)
+    const jobProblem = (jobsDir) => {
+      const shown = path.relative(root, jobsDir).split(path.sep).join('/');
+      for (const name of existsSync(jobsDir) ? readdirSync(jobsDir) : []) {
+        if (name.endsWith('.starting')) return `a pipeline job is starting in ${shown} (${name}): wait for it before setting the review files aside (a start lock left by a crash stays until it is removed by hand)`;
+        let running = { running: false };
+        try { running = jobMayBeRunning(name, { cwd: root, dir: path.relative(root, jobsDir) }); } catch { continue; } // not a job name (a stray file)
+        if (running.running) return `the pipeline job "${name}" in ${shown} may still be running: wait for it (pipeline job wait ${name}) before setting the review files aside`;
+      }
+      return null;
+    };
+    const problem = jobProblem(path.join(review, 'jobs'));
+    if (problem) throw refuse('job-running', problem);
+    // an earlier run killed between two renames left its folder without the state file: resume into it, so one PR's files never sit in two folders
+    const earlierRe = new RegExp(`^pr${old}-\\d{8}T\\d{6}Z(-\\d+)?$`);
+    const earlier = (existsSync(archive) ? readdirSync(archive) : []).filter((n) => earlierRe.test(n) && !exists(path.join(archive, n, 'state.json'))).sort();
+    let dir;
+    if (earlier.length > 0) dir = path.join(archive, earlier[earlier.length - 1]);
+    else {
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+      dir = path.join(archive, `pr${old}-${stamp}`);
+      for (let k = 2; exists(dir); k += 1) dir = path.join(archive, `pr${old}-${stamp}-${k}`);
+      mkdirSync(archive, { recursive: true });
+      mkdirSync(dir);
     }
-    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    let dir = path.join(archive, `pr${old}-${stamp}`);
-    for (let k = 2; exists(dir); k += 1) dir = path.join(archive, `pr${old}-${stamp}-${k}`);
-    mkdirSync(archive, { recursive: true });
-    mkdirSync(dir);
     const moved = [];
     const names = readdirSync(review).filter((name) => name !== 'archive').sort();
     try {
@@ -1084,6 +1099,10 @@ async function setAside(rest, ctx) {
       for (const name of [...names.filter((n) => n !== 'state.json'), ...names.filter((n) => n === 'state.json')]) {
         renameSync(path.join(review, name), path.join(dir, name));
         moved.push(name);
+        if (name === 'jobs') { // a job that started after the scan above lives in this folder now: nothing may keep it
+          const late = jobProblem(path.join(dir, 'jobs'));
+          if (late) throw Object.assign(new Error(late), { lateJob: true });
+        }
       }
     } catch (err) {
       const stuck = [];
@@ -1094,6 +1113,7 @@ async function setAside(rest, ctx) {
         try { rmdirSync(dir); rmdirSync(archive); } catch { /* leave them */ }
       }
       const where = path.relative(root, dir).split(path.sep).join('/');
+      if (err.lateJob && stuck.length === 0) throw refuse('job-running', `${err.message}; everything that had moved was moved back`);
       throw new Fail(EXIT.FAILED, { ok: false, error: 'set-aside-failed', message: `could not move the review files aside (${err.message}); ${stuck.length === 0 ? 'everything that had moved was moved back, so run it again' : `these could not be moved back and are in ${where}: ${stuck.join(', ')}`}` });
     }
     return { exitCode: EXIT.OK, output: { ok: true, movedTo: path.relative(root, dir).split(path.sep).join('/'), moved: names } };
