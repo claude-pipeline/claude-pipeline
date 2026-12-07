@@ -2350,3 +2350,10 @@ test('#991: the git guard refuses a line with 17 directory records (its truncate
   assert.match(git(dirs(17), fakeFs(GIT_ROOT, {})).reason, /more than 16 possible output files/);
   assert.equal(git(dirs(16), fakeFs(GIT_ROOT, {})).decision, 'allow');
 });
+
+// #900: a descriptor-looking target is a descriptor only for a dup operator. Failure caught: `echo '<push main>' > '&1'; bash '&1'` wrote a FILE named &1 that the write list skipped, so the script was judged on its old (missing) content and allowed.
+test('#900: `> \'&1\'` is a file write (the script it creates is judged); `>&2` and `2>&1` stay descriptors', () => {
+  denyBoth((bad) => `echo '${bad}' > '&1'; bash '&1'`);
+  assert.ok(recs3("echo x > '&1'").map((r) => r.dest).includes('&1'));
+  assert.deepEqual(recs3('echo x >&2; echo y 2>&1; echo z >&-').map((r) => r.dest), []);
+});
