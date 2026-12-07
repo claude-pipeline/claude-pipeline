@@ -1322,6 +1322,63 @@ test('state mark-implemented: a resolved conflicting merge with no later commit 
   assert.equal(w.item('R1-B1').implemented, undefined);
 });
 
+// #158. A fix committed BEFORE the conflict-resolving merge sits on the first-parent line between the reviewed head and the merge (toHead..m^1).
+// Failure caught (a): the mark was refused "only test files changed (nothing)" because the base was the merge commit, so a fix the merge left untouched was never looked at.
+test('state mark-implemented (#158): a non-test fix committed before a conflicting main merge, in a file the merge did not touch, counts', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w); // main edits src/a.js: the conflict is in a different file
+  const r = markA(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.item('R1-B1').implemented, true);
+});
+
+// Failure caught (b): crediting the pre-merge segment must go through the same test-file rule, or a settle-by-test commit made before the merge clears a blocking finding.
+test('state mark-implemented (#158): a test-only fix committed before a conflicting main merge is still refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/a.test.js', 'console.log("test");\n');
+  w.repo.commit('add a test');
+  conflictMerge(w);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.match(refused.json.message, /only test files changed \(src\/a\.test\.js\)/);
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// Failure caught (c): a fix that a later merge deleted again (a hand edit typed into the merge, which ownAuthored drops) was still credited from the pre-merge segment,
+// so a finding whose fix is gone was cleared. (An ordinary commit that reverts the fix is itself counted as a change since the merge: that is the existing rule, not this one.)
+test('state mark-implemented (#158): a pre-merge fix that a later merge deleted again is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w);
+  w.repo.checkout('main');
+  w.repo.write('src/more-from-main.js', 'export const more = 1;\n');
+  w.repo.commit('main moves on again');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '--no-commit', '-m', 'Merge main into feat/x', 'main']);
+  w.repo.rm('src/fix.js');
+  w.repo.git(['add', '-A']);
+  w.repo.git(['commit', '-q', '--no-edit']);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// Failure caught (d): a fix in the very file the conflicting merge resolved was credited although the merge replaced it (the resolution is not the PR's fix).
+test('state mark-implemented (#158): a pre-merge fix in a file the conflicting merge itself changed is not credited', (t) => {
+  const w = acceptedWorld(t);
+  fixA(w); // src/a.js, which main also edits: the merge resolves it back to the round-1 content
+  conflictMerge(w);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
 test('state mark-implemented: files main brings in after the resolving merge do not count as the fix', (t) => {
   const w = acceptedWorld(t);
   conflictMerge(w);
