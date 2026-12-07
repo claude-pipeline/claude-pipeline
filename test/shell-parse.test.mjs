@@ -1814,7 +1814,12 @@ test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcr
   assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0'), 'script -q$Xt 0 session.log ls (the variable-name reading: 0 is the file)');
   assert.ok(!outsOf('script -qt session.log ls').includes('session.log'), 'a literal trailing t still takes its value');
   // (R7-B1) the variable-name reading goes on reading options from the next word, so a following -t / -T value cannot hide the file; a chain of such forks reaches the file each reading reaches
-  for (const l of ['script -q"$opt" -t 1 session.log ls', 'script -q$a -t 1 -q$b -T x out.log ls']) assert.ok(outsOf(l).includes(l.includes('out.log') ? 'out.log' : 'session.log'), l);
+  for (const l of ['script -q"$opt" -t 1 session.log ls', 'script -q"$opt" -t 1 -q"$opt" -T x out.log ls']) assert.ok(outsOf(l).includes(l.includes('out.log') ? 'out.log' : 'session.log'), l); // (R8-S1: the second line forks twice, each trailing t / T after an expansion; an implementation following only the first fork stops at `x`)
+  // (R8-B1) the variable-name reading continues only the BSD option walk: util-linux never sees the suffix, so the full line's -k (util-linux refuses) leaves `-T .env` the child's own option, no write
+  assert.ok(!outsOf('script -k -q"$opt" /dev/null ls -T .env').includes('.env'), 'script -k -q"$opt" /dev/null ls -T .env');
+  assert.ok(outsOf('script -k -q"$opt" /dev/null ls').includes('/dev/null'), 'control: the BSD transcript stays recorded');
+  // (R8-W1 / #1166) the BSD walk reads each word once, however many ambiguous words follow each other (it was Fibonacci in their number)
+  { const line = 'script ' + Array.from({ length: 40 }, () => '-q$opt').join(' ') + ' out.log ls'; const t0 = Date.now(); const o = outsOf(line); assert.ok(Date.now() - t0 < 1000, 'linear'); assert.ok(o.includes('out.log'), 'still reaches the file'); }
   assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0') && outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls keeps both');
 });
 

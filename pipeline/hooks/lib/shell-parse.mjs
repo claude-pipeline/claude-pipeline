@@ -752,26 +752,49 @@ function scriptLongOpt(argv) {
 }
 function scriptOutputs(argv) {
   const out = [];
-  { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output)
-    let i = 1;
-    let help = false; // (R3-B1) -h / -V among the LEADING options: BSD has neither (an illegal option, it runs nothing and writes nothing); a -h after the file is the child's own; (R4-B1) -O / -I / -B (util-linux log options) are illegal to BSD the same way, so `-O/tmp/session.log` never reaches the default `typescript`
-    const longOpt = scriptLongOpt(argv); // (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
-    const cands = []; // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value)
-    while (i < argv.length) {
+  if (!scriptLongOpt(argv)) { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output). (BSD script has no long options: a line with a literal one is util-linux's, read by the second block only)
+    // A worklist over (word index, help) states, each walked once (#1166: a fork per ambiguous word, each recursing AND continuing, grew with the Fibonacci numbers). Each word is read as an option of a reading; a trailing t / T / c after an expansion has two readings (R6-B1 / R7-B1):
+    // the option's value is the next word (continue at i + 2), or the letter is part of a variable name and the next word is read as an option again (continue at i + 1; that word stays a transcript candidate). A reading ends at the file position.
+    const nodes = new Map();
+    const stack = [[1, false]];
+    const fileWords = (j) => { // (a run-time word may expand to an option or to nothing: the word after it may be the file)
+      if (j >= argv.length) return ['typescript'];
+      const w = [argv[j]];
+      for (let m = j; hasExpansion(argv[m]) && m + 1 < argv.length; m++) w.push(argv[m + 1]);
+      return w;
+    };
+    while (stack.length) {
+      const [i, help] = stack.pop(); // (R3-B1: help is -h / -V among the LEADING options of this reading: BSD has neither (an illegal option, it runs nothing and writes nothing), a -h after the file is the child's own; R4-B1: -O / -I / -B (util-linux log options) are illegal to BSD the same way, so `-O/tmp/session.log` never reaches the default `typescript`)
+      const key = i + ':' + help;
+      if (nodes.has(key)) continue;
+      const node = { i, kids: [], cand: undefined, outs: [] };
+      nodes.set(key, node);
       const t = argv[i];
-      if (t === '--') { i++; break; }
-      if (t.length < 2 || t[0] !== '-') break;
-      if (t[1] === '-') { if (longOpt) break; if (argv[i + 1] !== undefined) cands.push(argv[i + 1]); i++; continue; }
+      if (t === '--') { node.outs = help ? [] : fileWords(i + 1); continue; }
+      if (t === undefined || t.length < 2 || t[0] !== '-') { node.outs = help ? [] : fileWords(i); continue; }
+      if (t[1] === '-') { // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value; a literal long option ends a reading that reaches it: BSD has none)
+        if (!hasExpansion(t.split('=')[0])) continue;
+        if (argv[i + 1] !== undefined) node.cand = argv[i + 1];
+        node.kids.push(i + 1 + ':' + help);
+        stack.push([i + 1, help]);
+        continue;
+      }
       let step = 1;
+      let h = help;
+      let fork = false;
       let seenExp = false; // (R5-B1: the letters after an expansion may be a variable name, no options; the t / T / c step below still reads them)
-      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) help = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) { step = 2; if (seenExp && argv[i + 1] !== undefined) { cands.push(argv[i + 1]); for (const o of scriptOutputs([argv[0], ...argv.slice(i + 1)])) cands.push(o); } } break; } } // (-c: util-linux's command word, never the file; R6-B1: after an expansion the letter may be part of a variable name, so the next word is no proven option value and stays a candidate; R7-B1: the variable-name reading goes on from that word, every output of the shorter line is a candidate too)
-      i += step;
+      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) h = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) { step = 2; fork = seenExp && argv[i + 1] !== undefined; } break; } } // (-c: util-linux's command word, never the file)
+      if (fork) { node.cand = argv[i + 1]; node.kids.push(i + 1 + ':' + h); stack.push([i + 1, h]); }
+      node.kids.push(i + step + ':' + h);
+      stack.push([i + step, h]); // (popped first: the reading with the option value is walked before the variable-name one)
     }
-    if (longOpt || help) { /* no BSD reading */ }
-    else if (i >= argv.length) out.push('typescript');
-    else { out.push(argv[i]); while (hasExpansion(argv[i]) && i + 1 < argv.length) { i++; out.push(argv[i]); } } // (a run-time word may expand to an option or to nothing: the word after it may be the file)
-    if (!longOpt && !help) for (const c of cands) if (!out.includes(c)) out.push(c);
+    const live = new Map(); // a state is live when some reading from it reaches the file position without a help letter; the walk only moves right, so the highest index first sees its successors
+    for (const [key, n] of [...nodes].sort((x, y) => y[1].i - x[1].i)) live.set(key, n.kids.length ? n.kids.some((k) => live.get(k)) : n.outs.length > 0);
+    let first = true;
+    for (const [key, n] of nodes) if (!n.kids.length && live.get(key)) { for (const o of n.outs) if (first || !out.includes(o)) out.push(o); first = false; }
+    for (const [key, n] of nodes) if (n.cand !== undefined && live.get(key) && !out.includes(n.cand)) out.push(n.cand);
   }
+
   { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
     const ul = scriptUtilLinux(argv);
     if (!ul.early) { // (R2-B3: help / version exit before any file is opened; R3-B1: only this reading, a child's -h is no help)
