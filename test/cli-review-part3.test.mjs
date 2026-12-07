@@ -543,6 +543,8 @@ test('state set-aside: the state records the host it was made on; another host r
   assertExit(hostless, 2, hostless.stderr + hostless.stdout);
   assert.equal(hostless.json.error, 'state-repo-mismatch');
   assert.match(hostless.json.message, /by hand/);
+  assert.match(hostless.json.message, /job read --repo '[^']+' NAME/); // R7-B1: the worktree root is one quoted argument
+  assert.match(hostless.json.message, /state lost AND a number for elapsedMs/); // R7-B2: a dead runner with no exit record counts as finished
   assert.deepEqual(reviewEntries(w), before);
 
   // R4-B1: an older state (no host) is refused even when gh resolves github.com: the PR number it was made for may be on another server
