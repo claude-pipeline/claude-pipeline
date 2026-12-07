@@ -473,6 +473,47 @@ test('R3-B1: an attempt recorded invalid before a discard still counts after it:
   assert.equal(exhausted.json.error, 'attempts-exhausted');
 });
 
+// cp #525 (review R1-B6): the refusal names the LAST attempt only when that one was recorded invalid. With attempts [1 invalid, 2 applied]
+// and the unpublished round discarded, naming attempt 1 and advising a new attempt would contradict the ledger prepare reopens.
+test('apply with no open attempt after [invalid, applied] and a discard: no "last attempt was invalid" diagnostic (the last entry is the applied one)', (t) => {
+  const w = world(t);
+  const small = smallFixAfterRound1(w);
+  const run2 = () => w.run(2, w.quota(), { from: w.head, to: small });
+  assertExit(run2(), 3);
+  install(w, w.prepare(2).json, { agentId: 'bad1', models: ['claude-sonnet-4-6'] });
+  assertExit(w.apply(w.projects, [], 2), 1);
+  const next = w.prepare(2).json;
+  assert.equal(next.attempt, 2);
+  install(w, next, { agentId: 'good2' });
+  assertExit(w.apply(w.projects, [], 2), 0);
+  assertExit(w.cli(['state', 'discard-round', '--round', '2', '--pr', '7']), 0);
+  assertExit(run2(), 3);
+  const r = w.apply(join(w.scratch, 'no-transcripts'), [], 2);
+  assertExit(r, 2, r.stdout + r.stderr);
+  assert.equal(r.json.lastAttempt, undefined);
+  assert.doesNotMatch(r.json.message, /was invalid/);
+});
+
+// cp #525 (review R1-B7): one substitute-proof.json per round is overwritten by each judged attempt; a refusal must not point at
+// another attempt's proof.
+test('apply refusal after an invalid attempt: proofPath is null when the proof file belongs to another attempt (its tag differs)', (t) => {
+  const w = world(t);
+  const prep = w.ready();
+  install(w, prep, { agentId: 'bad1', models: ['claude-sonnet-4-6'] });
+  const bad = w.apply(w.projects);
+  assertExit(bad, 1, bad.stdout + bad.stderr);
+  const proofFile = join(w.repo.dir, bad.json.proofPath);
+  const proof = JSON.parse(readFileSync(proofFile, 'utf8'));
+  writeFileSync(proofFile, JSON.stringify({ ...proof, tag: 'pipeline-substitute R1 deadbeef', attempt: 1 }));
+  const gone = w.apply(w.projects);
+  assertExit(gone, 2, gone.stdout + gone.stderr);
+  assert.equal(gone.json.lastAttempt.attempt, 1);
+  assert.equal(gone.json.lastAttempt.proofPath, null);
+  const own = JSON.stringify({ ...proof });
+  writeFileSync(proofFile, own);
+  assert.equal(w.apply(w.projects).json.lastAttempt.proofPath, bad.json.proofPath, 'its own proof is still named');
+});
+
 test('R3-B1: a discarded round that had been applied is not a fresh attempt either: prepare reopens the same attempt and apply records the same run', (t) => {
   const w = world(t);
   const small = smallFixAfterRound1(w);
@@ -1196,6 +1237,17 @@ test('#475 / F9: the Evidence map lists the exact categories (so the packet dige
   assertExit(bad, 1, bad.stdout + bad.stderr);
   assert.match(bad.json.errors.join('\n'), new RegExp(`"nonsense" is not one of ${list}`));
   assert.equal(existsSync(join(w.dir(), '..', 'state.json')), false, 'nothing recorded');
+  // cp #525: the refusal says WHY (a findings problem, not an unproven run) and where the proof is
+  assert.equal(bad.json.why, 'invalid-findings');
+  assert.ok(existsSync(join(w.repo.dir, bad.json.proofPath)), 'proofPath names the proof file apply wrote');
+  const gone = w.apply(w.projects);
+  assertExit(gone, 2, gone.stdout + gone.stderr);
+  assert.equal(gone.json.error, 'no-prepare');
+  assert.equal(gone.json.lastAttempt.attempt, 1);
+  assert.equal(gone.json.lastAttempt.status, 'invalid');
+  assert.match(gone.json.lastAttempt.why, /findings: .*nonsense/);
+  assert.equal(gone.json.lastAttempt.proofPath, bad.json.proofPath);
+  assert.match(gone.json.message, /the last attempt \(1\) was invalid: findings: .*; see .*substitute-proof\.json; run `pipeline substitute prepare` for a new attempt/);
 
   const next = w.prepare().json;
   const ok = w.apply(install(w, next, { answer: findingsOf([], [low({ category: 'tests' })]), agentId: 'a2' }));

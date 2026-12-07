@@ -329,6 +329,21 @@ test('keep / unkeep: a pipeline-keep lock keeps the worktree; unkeep releases on
   assert.equal(missing.code, 2);
 });
 
+// cp #353 (review R1-B2): `pipeline config` prints an absolute worktree_dir as it is, so a worktree created there must be
+// found by keep and prune the same way (path.join(root, '/abs') looked under <root>/abs and never saw it).
+test('an absolute worktree_dir outside the repo: keep finds the worktree there and prune lists it', () => {
+  const w = world();
+  const outside = tmp('cp-wtabs-');
+  w.repo.write('.claude/pipeline.yml', `${pipelineYml()}worktree_dir: ${JSON.stringify(outside)}\nworktrees:\n  mode: report\n`);
+  w.repo.git(['worktree', 'add', '-q', '-b', 'feat/abs', join(outside, 'abs'), 'main']);
+  const kept = w.cli(['keep', 'abs', '--reason', 'ship run 3']);
+  assert.equal(kept.code, 0, kept.stdout + kept.stderr);
+  assert.deepEqual([kept.json.slug, kept.json.locked], ['abs', true]);
+  const r = w.cli(['prune', '--dry-run']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(w.keptReason(r.json, 'abs'), 'locked (pipeline-keep: ship run 3)');
+});
+
 test('keep never takes over a ship run\'s keep lock: not by hand, not for another run; the owning run still releases it', () => {
   const w = world();
   const porcelain = () => w.repo.git(['worktree', 'list', '--porcelain']);

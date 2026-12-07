@@ -426,7 +426,7 @@ test('triage round-request --ask: label mode refuses as before (no ask); click o
 });
 
 test('triage ruling-request --ask: item summaries above, then exactly the printed line; every option is an answer for ALL asked ids; the typed line still ends the question', async () => {
-  const s = triageWorld();
+  const s = triageWorld(CHAT(), { final: LOW_CONFIDENCE }); // items waiting for a human: the only kind a ruling can be asked for (cp #708)
   const home = newHome();
   const plain = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1,r1-s3');
   assert.equal(plain.exitCode, 0, JSON.stringify(plain.output));
@@ -436,7 +436,7 @@ test('triage ruling-request --ask: item summaries above, then exactly the printe
   assert.equal(r.exitCode, 0);
   assert.equal(r.output.line, plain.output.line);
   const q = r.output.ask.questions[0];
-  assert.equal(q.question, `Your ruling on #${PR}? (${r.output.ask.askId})\n\nR1-B1 · BLOCKING · security · Missing check · src/app.js:1\nR1-S3 · BLOCKING · security · Another multiline finding · src/app.js:1\n${r.output.line}`);
+  assert.equal(q.question, `Your ruling on #${PR}? (${r.output.ask.askId})\n\nR1-B1 · BLOCKING · security · Missing check · src/app.js:1 · waits: low-confidence\nR1-S3 · BLOCKING · security · Another multiline finding · src/app.js:1 · waits: low-confidence\n${r.output.line}`);
   assert.deepEqual(q.options.map((o) => o.label), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
   assert.deepEqual(presentedRuling(q.question), { pr: PR, repo: 'acme/widgets', ids: ['R1-B1', 'R1-S3'], content: /content ([0-9a-f]{12})/.exec(r.output.line)[1] });
   const file = readAsk(r.output.ask.askId, { home }).ask;
@@ -489,12 +489,14 @@ test('triage ruling-request --ask --recommend: an accepted recommendation puts t
   assert.deepEqual([fu.output.recommend, fu.output.dialogVariant, 'recommendRefused' in fu.output], ['follow-up', 'ruling-v2-follow-up', false], JSON.stringify(fu.output.recommendRefused));
   assert.deepEqual(fu.output.ask.questions[0].options.map((o) => o.label), ['Follow-up all (Recommended)', 'Accept all', 'Reject all', 'Not now']);
   assert.match(fu.output.ask.questions[0].question, /\nClaude recommends Follow-up all \(when asked\): Claude rates these as minor[^\n]*\n⚖️ Owner ruling needed/);
-  // ... and the same for an item the owner-ruling command would refuse (no final: it needs no human decision)
+  // ... and an item the owner-ruling command would refuse (no final: it needs no human decision) is not offered at all (cp #708): no line, no dialog
   const open = triageWorld();
-  const none = await triage(open, newHome(), ...args, '--recommend', 'accept', '--why', 'real-problem');
-  assert.equal(none.exitCode, 0);
-  assert.match(none.output.recommendRefused, /does not need a human decision/);
-  assert.equal(none.output.dialogVariant, 'ruling-v1');
+  const openHome = newHome();
+  const none = await triage(open, openHome, ...args, '--recommend', 'accept', '--why', 'real-problem');
+  assert.equal(none.exitCode, 1);
+  assert.deepEqual(none.output.unaskable.map((u) => u.id), ['R1-B1', 'R1-S3']);
+  assert.match(none.output.reason, /does not need a human decision.*nothing in this request needs a ruling/);
+  assert.deepEqual(asks(openHome), []);
 });
 
 test('triage ruling-request --recommend: the flags go together, only accept|follow-up exist, and a why code of the other decision is a usage error (nothing issued)', async () => {
@@ -509,7 +511,7 @@ test('triage ruling-request --recommend: the flags go together, only accept|foll
 });
 
 test('triage ruling-request --ask: label mode -> ask null (the typed line stays); an unknown id still refuses', async () => {
-  const label = triageWorld(ymlFor());
+  const label = triageWorld(ymlFor(), { final: LOW_CONFIDENCE });
   const r = await triage(label, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask');
   assert.equal(r.exitCode, 0);
   assert.equal(r.output.ask, null);

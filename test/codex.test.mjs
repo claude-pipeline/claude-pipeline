@@ -7,6 +7,7 @@ import {
   normalizeFindingCategories,
   FINDINGS_SCHEMA_PATH,
   buildCodexArgs,
+  withMcpServersDisabled,
   buildReviewPrompt,
   largeBinaryNote,
   validateFindings,
@@ -50,6 +51,17 @@ test('buildCodexArgs returns the exact non-interactive read-only argv', () => {
       '-c', 'model="gpt-5.1-codex"', '-c', 'model_reasoning_effort="high"', '-',
     ],
   );
+});
+
+// cp #684: an MCP server that cannot refresh its token hung a review for 2 h+; only plain-named, enabled servers are switched off, and a name that is not a plain key must never reach the TOML key.
+test('withMcpServersDisabled: one enabled=false flag per enabled plain-named server, before the final -; nothing else changes', () => {
+  const args = ['exec', '-C', '/r', '-c', 'model="m"', '-'];
+  const list = [{ name: 'figma', enabled: true }, { name: 'a.b', enabled: true }, { name: 'off', enabled: false }, { name: 'x"y' }, { name: 'figma', enabled: true }, null, 'z', { name: 42 }, { name: 'plain_2-x' }];
+  assert.deepEqual(withMcpServersDisabled(args, list), ['exec', '-C', '/r', '-c', 'model="m"', '-c', 'mcp_servers.figma.enabled=false', '-c', 'mcp_servers.plain_2-x.enabled=false', '-']);
+  assert.deepEqual(args, ['exec', '-C', '/r', '-c', 'model="m"', '-'], 'the input argv is not mutated');
+  for (const notAList of [null, undefined, {}, 'x', 3]) assert.equal(withMcpServersDisabled(args, notAList), args);
+  assert.deepEqual(withMcpServersDisabled(['exec', '-C', '/r'], list), ['exec', '-C', '/r'], 'no stdin marker: left alone');
+  assert.deepEqual(withMcpServersDisabled(args, []), args);
 });
 
 test('buildCodexArgs accepts every documented effort level', () => {

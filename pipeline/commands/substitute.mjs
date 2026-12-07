@@ -5,7 +5,7 @@
 // (lib/review-round.mjs). Anything unproven or unparseable records the attempt as invalid and records nothing: a review that cannot be shown to come from the
 // pinned model must never read as "nothing found". The model, effort, agent-type, floor and final-answer proofs are the arbiter's (lib/transcript.mjs,
 // lib/floor-proof.mjs), not copies of them.
-import { readFileSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
@@ -51,7 +51,7 @@ export const meta = {
     '  proven: the round is recorded through the shared recorder (round order, base rule, round cap / owner grants, head-moved, resolution proof, prior rulings reused, ids R<n>-B/S/W<k>) with',
     '    firstReviewer substitute and substitute {agent, models, evidence, resetAt, outageAt, attempts, proof: {transcript, models, effort}} (no codexModel), the state saved as version 4, route.json ends',
     '    {evidence none, outcome recorded, via substitute}; -> {ok, round, tag, attempt, transcript, counts, preRuled, ...}',
-    '  unproven or malformed: exit 1 {ok:false, errors, attempt, retry: prepare|park}, the attempt recorded invalid in substitute-attempts.json, no round recorded; no transcript with the tag, of any age: exit 2 not-found (nothing recorded). A transcript that carries the tag is the run of this attempt however old it is (the tag binds it to the round content and the attempt number): it is judged like any other, never answered with not-found, so a session resumed after more than 6 h cannot be sent to start a second agent',
+    '  unproven or malformed: exit 1 {ok:false, errors, why: invalid-findings|unproven, proofPath, attempt, retry: prepare|park}, the attempt recorded invalid in substitute-attempts.json, no round recorded; no transcript with the tag, of any age: exit 2 not-found (nothing recorded). No open attempt: exit 2 no-prepare, with lastAttempt {attempt, status, why, proofPath} when the last attempt was recorded invalid. A transcript that carries the tag is the run of this attempt however old it is (the tag binds it to the round content and the attempt number): it is judged like any other, never answered with not-found, so a session resumed after more than 6 h cannot be sent to start a second agent',
     '  a Fable floor failure (stale-model, model-floor-unreadable, unrecognised-fable, model-floor-busy, model-floor-unwritable) is reported like `arbiter apply` does (restartRequired, floor, advice)',
   ].join('\n'),
 };
@@ -64,7 +64,7 @@ const EVIDENCE_KINDS = ['quota', 'model', 'budget', 'governor'];
 const MAX_INVALID_ATTEMPTS = 2;
 
 const refuse = (error, message, extra = {}) => new Fail(EXIT.FAILED, { ok: false, error, message, ...extra });
-const usageFail = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
+const usageFail = (error, message, extra = {}) => new Fail(EXIT.USAGE, { ok: false, error, message, ...extra });
 
 // A backtick fence longer than any backtick run in the text cannot be closed from inside it.
 function fence(label, text) {
@@ -387,7 +387,20 @@ async function applyLocked({ root, pr, round, ctx, givenTag, projectsDir, maxAge
   // The open attempt is found by the round's content (attempts are kept per content, not per Codex attempt or packet text).
   const record = readAttempts(root, round, identityOf(round, route));
   const open = record.attempts.find((a) => a.status === 'prepared');
-  if (open === undefined) throw usageFail('no-prepare', `round ${round} has no open substitute attempt for this evidence: run \`pipeline substitute prepare\` first`);
+  if (open === undefined) {
+    // cp #525: say why the last attempt was refused, so nobody has to open the attempts file
+    const last = record.attempts.at(-1);
+    const proofFile = path.join(adm.dir, PROOF_FILE);
+    if (last?.status === 'invalid') {
+      // the proof file is one per round, overwritten by each judged attempt: name it only when it is this attempt's (same tag)
+      let proofTag = null;
+      try { proofTag = JSON.parse(readFileSync(proofFile, 'utf8')).tag ?? null; } catch { /* no proof, or not readable: no path */ }
+      const lastAttempt = { attempt: last.k, status: last.status, why: last.reason ?? 'unproven', proofPath: proofTag !== null && proofTag === last.tag ? path.relative(root, proofFile) : null };
+      const next = countedInvalid(record) >= MAX_INVALID_ATTEMPTS ? `the attempt limit (${MAX_INVALID_ATTEMPTS}) is reached: park the round` : 'run `pipeline substitute prepare` for a new attempt';
+      throw usageFail('no-prepare', `round ${round} has no open substitute attempt for this evidence: the last attempt (${last.k}) was invalid: ${lastAttempt.why}${lastAttempt.proofPath ? `; see ${lastAttempt.proofPath}` : ''}; ${next}`, { lastAttempt });
+    }
+    throw usageFail('no-prepare', `round ${round} has no open substitute attempt for this evidence: run \`pipeline substitute prepare\` first`);
+  }
   if (givenTag !== undefined && givenTag !== open.tag) {
     throw usageFail('tag-mismatch', `--tag ${JSON.stringify(givenTag)} is not the open attempt's tag ${JSON.stringify(open.tag)} (an attempt recorded invalid cannot be proven again)`);
   }
@@ -445,7 +458,8 @@ async function applyLocked({ root, pr, round, ctx, givenTag, projectsDir, maxAge
       return {
         exitCode: EXIT.FAILED,
         output: {
-          ok: false, round, tag, attempt: open.k, transcript: found.jsonlPath, errors, ...floorOutput(judged),
+          ok: false, round, tag, attempt: open.k, transcript: found.jsonlPath, errors, why: errors.length > 0 && errors.every((e) => e.startsWith('findings:')) ? 'invalid-findings' : 'unproven',
+          proofPath: path.relative(root, path.join(adm.dir, PROOF_FILE)), ...floorOutput(judged),
           retry: counted >= MAX_INVALID_ATTEMPTS ? 'park' : 'prepare',
         },
       };

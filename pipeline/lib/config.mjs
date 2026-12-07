@@ -778,6 +778,7 @@ export function validateConfig(obj) {
   // Checked on the raw input: the merged default would otherwise hide a missing version.
   if (obj.version !== 1) errors.push('version must be 1');
   if (!isStr(config.project)) errors.push('project is required (a non-empty string)');
+  if (!isStr(config.worktree_dir)) errors.push('worktree_dir must be a non-empty string');
   if (!['github', 'gate'].includes(config.enforcement)) errors.push('enforcement must be github|gate');
   if (!OWNER_APPROVALS.includes(config.owner_approval)) errors.push(`owner_approval must be ${OWNER_APPROVALS.join('|')}`);
 

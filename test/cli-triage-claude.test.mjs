@@ -23,7 +23,7 @@ import { predictNextRound } from '../pipeline/lib/round-status.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { ownerRules, rulingRequest } from './helpers/owner-go.mjs';
 import { ownerGoDir } from '../pipeline/hooks/lib/owner-go.mjs';
-import { applyClaudeRuling, settleSecondReview } from '../pipeline/lib/triage.mjs';
+import { applyClaudeRuling, rulingContentDigest, settleSecondReview } from '../pipeline/lib/triage.mjs';
 import { buildSecondReviewPrompt } from '../pipeline/lib/codex.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { asksDir, readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
@@ -346,6 +346,13 @@ test('codex-review cache: a Claude dismissal of a BLOCKING item is never reused;
 
 // ---- the owner's typed ruling still overrides -------------------------------------------------
 
+// The content digest of the ruling request for `ids`. An id nobody can rule on any more is no longer offered by `ruling-request` (cp #708), but a request issued while it was open (or a forged one) must still be
+// refused by owner-ruling: the digest is then taken from the state, as the CLI would have printed it.
+const askedContent = (w, ids) => {
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
+  return asked.json.ok === true ? / · content ([0-9a-f]{12}) · /.exec(asked.json.line)[1] : rulingContentDigest(ids.map((id) => w.item(id)));
+};
+
 test('owner-ruling: overrides an unimplemented Claude ruling or forced final, refuses an implemented one (CLI layer)', (t) => {
   const w = world(t, { slug: `acme/widgets-${randomUUID()}` });
   assertExit(w.codex(1, findingsOf([finding()], [sugg(), sugg({ title: 'Extract constant', line: 5 })])), 0);
@@ -358,9 +365,8 @@ test('owner-ruling: overrides an unimplemented Claude ruling or forced final, re
     s.rounds[0].items[1] = settleSecondReview(s.rounds[0].items[1], verdict('ACCEPT'));
     s.rounds[0].items[2].implemented = true;
   });
-  const askedContent = (ids) => / · content ([0-9a-f]{12}) · /.exec(w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]).json.line)[1];
   const typed = (id, decision, quote) => {
-    ownerRules(t, quote, rulingRequest(7, [id], w.slug, askedContent([id])));
+    ownerRules(t, quote, rulingRequest(7, [id], w.slug, askedContent(w, [id])));
     return w.cli(['triage', 'owner-ruling', '--round', '1', '--id', id, '--decision', decision, '--reason', 'owner confirmed', '--owner-quote', quote, '--pr', '7']);
   };
 
@@ -1253,8 +1259,7 @@ const arbiterAccepts = (w, id, by = 'arbiter') => w.edit((s) => {
 // The owner's typed answer to a ruling request for `ids` (one prompt that names every id), then the owner-ruling call for `id`.
 // `variant`: the answer is a click on that dialog (a click's record names its dialog in `ask.variant`). The click's own proof (a tool_result entry) is out of scope here, so the record keeps the typed shape and only gains `ask`.
 function typedFor(t, w, ids, quote, variant = undefined) {
-  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
-  const record = ownerRules(t, quote, rulingRequest(7, ids, w.slug, / · content ([0-9a-f]{12}) · /.exec(asked.json.line)[1]));
+  const record = ownerRules(t, quote, rulingRequest(7, ids, w.slug, askedContent(w, ids)));
   if (variant !== undefined) {
     const file = join(ownerGoDir(), `${record.session}.jsonl`);
     writeFileSync(file, `${JSON.stringify({ ...record, ask: { askId: `ask-${randomUUID().replace(/-/g, '').slice(0, 12)}`, toolUseId: 'toolu_x', clickId: randomUUID().slice(0, 16), variant } })}\n`);
@@ -1506,6 +1511,32 @@ test('ruling-request: an ACCEPT the owner may defer is said to be accepted and n
   assertExit(ask, 0, ask.stdout + ask.stderr);
   const question = JSON.stringify(ask.json.ask ?? ask.json);
   assert.match(question, /ACCEPTED by arbiter, NOT fixed/);
+});
+
+// cp #708: nine settled ACCEPT items were offered to the owner (line + dialog) and every owner-ruling refused them.
+test('ruling-request: an id no decision can be recorded for is refused with the askable ids; an item waiting for a human is still asked', (t) => {
+  const w = dWorld(t);
+  assertExit(w.codex(1, findingsOf([finding()], [sugg()])), 0);
+  arbiterAccepts(w, 'R1-B1');
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').implemented = true; }); // settled and fixed: nothing left to rule on
+  w.wait('R1-S1');
+  const before = w.stateText();
+  const alone = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1']);
+  assertExit(alone, 1, alone.stdout + alone.stderr);
+  assert.equal(alone.json.ok, false);
+  assert.deepEqual(alone.json.unaskable.map((u) => u.id), ['R1-B1']);
+  assert.deepEqual(alone.json.askable, []);
+  assert.match(alone.json.reason, /R1-B1 \(R1-B1 does not need a human decision.*nothing in this request needs a ruling/);
+  assert.equal('line' in alone.json, false, 'no closing line is written for an id nobody can rule on');
+  const mixed = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R1-S1', '--ask']);
+  assertExit(mixed, 1, mixed.stdout + mixed.stderr);
+  assert.deepEqual(mixed.json.unaskable.map((u) => u.id), ['R1-B1']);
+  assert.deepEqual(mixed.json.askable, ['R1-S1']);
+  assert.match(mixed.json.reason, /ask again with only the askable ids: R1-S1/);
+  const waiting = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-S1']);
+  assertExit(waiting, 0, waiting.stdout + waiting.stderr);
+  assert.match(waiting.json.line, /^⚖️ Owner ruling needed #7: R1-S1 · content /);
+  assert.equal(w.stateText(), before);
 });
 
 test('state show: a local owner deferral over a published arbiter ACCEPT is kept (local-ahead), publishes later, and stays version 7', (t) => {

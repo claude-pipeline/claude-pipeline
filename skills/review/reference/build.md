@@ -2,6 +2,8 @@
 
 The full text of steps 2-5 of "1. Branch and build"; SKILL.md keeps one line per step.
 
+Step 1 (the worktree): `worktreeDir` from `P config` is absolute (the main worktree's `worktree_dir`); a relative path resolved from inside a worktree nests the new one inside it, where cleanup cannot see it.
+
 2. ONE `implementer` dispatch builds the whole change (task list in order, commits in small steps): hand it the tasks, worktree path, acceptance criteria, the tests to write
    (the implementer's test rules apply: each test names the production failure it catches, no test without one, extend an existing file first; a bug ⇒ the failing test first, its failing output kept; database / permission change ⇒ allow and deny tests), `verify.quick`, and the commit trailer your system context prescribes (pass it verbatim). Tell it: return immediately when done; no background work; quick verify runs as a `job start` job (never a background Bash); waits only via `job wait` (max 3), else `Status: waiting-on-job <name> <runId>`; it hands back once. More dispatches only when the
    change is big: > ~500 changed non-test lines expected, more than one subsystem, or parts on disjoint files worth running in parallel (only on different files). An implementer that
