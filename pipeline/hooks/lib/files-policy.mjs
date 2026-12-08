@@ -4540,7 +4540,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
   checkDeadline(ctx.budget);
-  const text = sf.kind === 'exec' && sf.runsAsScript === true && !sf.candidate && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
+  const text = sf.kind === 'exec' && !sf.candidate && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if (sf.kind === 'shell' || sf.whole) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified`);

@@ -4778,7 +4778,7 @@ export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells 
 export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'. A script file saved with CRLF line ends: save it with LF line ends, or (on Windows) run it directly as ./x.sh with #!/bin/bash (or no shebang).";
 
 // #1112: the one script file read as LF on Windows. Git Bash reads CR-LF as a line end, so a script saved with CRLF (core.autocrlf=true) runs; the guards still refuse it (#1073) unless PATH plays no part in which program runs it:
-// the command word IS the script path (it holds a / or \, no expansion), typed with nothing in front of it (no wrapper, no assignment), and the file's first line names a fixed shell (`#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/bash`,
+// the command word IS the script path (it holds a / or \, no expansion, not a .cmd / .bat file: cmd.exe runs those), typed with nothing in front of it (no wrapper, no assignment, not inside a `bash -c` / `pwsh -Command` text), and the file's first line names a fixed shell (`#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/bash`,
 // `#!/usr/bin/sh`: no option, no other word) or there is no shebang (Git Bash then runs it itself). The line ends must be consistently CR-LF (every LF has a CR before it, no other CR, no backslash before a CR-LF: bash reads
 // that as an escaped CR, so joining the lines would be another text than the one it runs). -> the text with each CR-LF read as LF, else the text as it was (the caller's CARRIAGE_RETURN refusal stands). Never for a
 // typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts; `c` is the command that runs the file, `file` the word the script record names.
@@ -4787,6 +4787,7 @@ export function crlfDirectRunText(text, c, { platform, shell } = {}, file = unde
   if (platform !== 'win32' || shell === 'powershell' || typeof text !== 'string' || !text.includes('\r')) return text;
   const w = c?.argv?.[0];
   if (typeof w !== 'string' || w !== file || !/[\\/]/.test(w) || /[$`*?[\]{}~]/.test(w)) return text;
+  if (/\.(?:cmd|bat)$/i.test(w) || c.up?.some((u) => u.kind === 'text')) return text; // (cmd.exe runs a batch file by its extension, whatever its first line says; a command inside a payload text (`bash -c`, `wsl bash -c`, `pwsh -Command`) is run by the shell that text goes to, not this tool's)
   if (c.wrapped === true || c.spawn === true || c.viaRunner || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
   if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
   const lf = text.replace(/\r\n/g, '\n');
