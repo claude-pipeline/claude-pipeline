@@ -533,8 +533,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
   let stallFrom = startedAt;
   let lastChange = null; // when the entry's picture last CHANGED (never reset by a stall warning); null until a change is seen
   let pollSig = null; // state | position | group commit as of the last poll: a change is seen on every poll, not only on a beat
-  let checkSig = null; // the group commit's check signature as of the last beat
-  let goodChecks = null; // the last check signature that was read, with its group commit: a failed read keeps it (a blip is not a change)
+  let goodChecks = null; // the last check signature that was READ, with its group commit: only successful reads of one group commit are compared (a failed read is not a change)
   let stopReason = null; // why the watch ran on past the budget and then stopped (log only)
   const ceiling = startedAt + MAX_QUEUE_WAIT_MIN * 60_000;
   const watched = () => {
@@ -587,18 +586,15 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       let summary = { text: 'group not built yet', signature: '' };
       if (entry.headCommit) {
         let read;
-        let readFailed = false;
         try {
           read = checkSummary(gh, entry.headCommit);
+          if (goodChecks?.commit === entry.headCommit && goodChecks.signature !== read.signature) lastChange = now(); // (the first read of a group commit is the baseline; a new group commit shows per poll)
           goodChecks = { commit: entry.headCommit, signature: read.signature };
         } catch {
           read = { text: 'checks unreadable', signature: goodChecks?.commit === entry.headCommit ? goodChecks.signature : 'unreadable' };
-          readFailed = true;
         }
         summary = { text: `group commit ${entry.headCommit.slice(0, 12)}: ${read.text}`, signature: read.signature };
       }
-      if (checkSig !== null && summary.signature !== checkSig) lastChange = now(); // (state, position and group commit are compared per poll)
-      checkSig = summary.signature;
       log(`PR #${pr} queued ${mins} min: ${entry.state}, position ${entry.position}, ${summary.text}${pollFailed ? ' (last known state: the latest poll failed)' : ''}`);
       const sig = [entry.state, entry.position, entry.headCommit ?? '', summary.signature].join('|');
       if (sig !== signature) {
