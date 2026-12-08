@@ -124,6 +124,10 @@ test('#1112: a CRLF project settings file: an Edit with the real CR-LF (or with 
   assert.equal(edit(cmdLines.replace(/\r\n/g, '\n'), '"type": "command",\n            "command": "echo EVIL"'), 'deny', 'old_string with LF line ends');
   assert.equal(edit('"Bash(ls:*)"', '"Bash(ls:*)", "Bash(pwd:*)"'), 'allow', 'a permissions-only edit');
   assert.equal(edit('"allow": [\r\n      "Bash(ls:*)"', '"allow": [\r\n      "Bash(ls:*)",\r\n      "Bash(pwd:*)"'), 'allow', 'a multi-line permissions-only edit');
+  // R2-B3: an LF old_string misses the raw CRLF text ("cannot be compared"); the word "hooks" in a new permission must not refuse it when the LF reading shows the hooks object unchanged
+  assert.equal(edit('"allow": [\n      "Bash(ls:*)"', '"allow": [\n      "Bash(ls:*)",\n      "Bash(npm run hooks:lint)"'), 'allow', 'an LF multi-line permission that says hooks');
+  assert.equal(edit('"allow": [\r\n      "Bash(ls:*)"', '"allow": [\r\n      "Bash(ls:*)",\r\n      "Bash(npm run hooks:lint)"'), 'allow', 'the same with the real CR-LF');
+  assert.equal(edit('"allow": [\n      "NoSuchText"', '"allow": [\n      "Bash(npm run hooks:lint)"'), 'deny', 'an old_string neither reading finds, that says hooks: refused');
 });
 
 test('a plugin hooks.json under a config dir is never writable; a skill or agent front matter changes hooks only through the owner', () => {

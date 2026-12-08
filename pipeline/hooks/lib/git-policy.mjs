@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, lineReadsCrlf, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1719,7 +1719,7 @@ function checkScriptFile(sf, dir, ctx, level) {
 }
 
 // #1112: the text of a file that may run as a shell script (kind shell, or exec before its shebang is read), with CR-LF as a line end where crlfShellText allows
-const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.crlfOk, ctx.platform) : text);
+const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.crlfOk === true && sf.crlfRun === true, ctx.platform) : text);
 
 // The text of a script file (as read, or as the line writes it), judged by what kind of file it is.
 function judgeScriptText(text, sf, abs, dir, ctx, level) {
@@ -2470,7 +2470,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
   const seen0 = ctx.budget.unmodelledSeen ?? 0;
   const pending = { verdict: null, branches: new Map(), branchesUnknown: false, cfgDirty: false, git: {}, gh: {}, unsure: [], sens: false, flag };
   memo.set(key, pending); // marked first: a startup file that starts shells itself finds this entry, not itself again
-  const text = crlfShellText(ctx.readText(path.resolve(ctx.home, st.file.replace(/^~\/?/, ''))), ctx.crlfOk, ctx.platform);
+  const text = crlfShellText(ctx.readText(path.resolve(ctx.home, st.file.replace(/^~\/?/, ''))), ctx.crlfOk === true && st.crlfRun === true, ctx.platform);
   fresh.fullText = typeof text === 'string' ? text : '';
   const v = checkScriptFile(rec, dir, fresh, 0);
   const done = {
@@ -3624,6 +3624,7 @@ function cleanChildStart(c, sf, startupList, dir, ctx) {
 }
 
 function evalString(str, startDir, ctx, level, child = false) {
+  const crlfBase = ctx.crlfOk; // (#1112: what this text's own context allows; each command narrows it for itself and for everything beneath it)
   checkDeadline(ctx.budget);
   const cleanFrame = level === 0 || ctx.cleanNext === true; // (#746 E: the top frame of the line, or of a script a fresh shell was started on)
   ctx.cleanNext = false;
@@ -3883,6 +3884,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (i >= cmds.length) break;
     const c = cmds[i];
+    ctx.crlfOk = crlfBase === true && crlfRunOf(c, null); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
     if (chdirBase !== undefined) { dir = chdirBase; chdirBase = undefined; }
     if (dir !== null) lostBySource = false;
     ctx.dirLostBySource = lostBySource && dir === null;
@@ -4047,6 +4049,8 @@ function evalString(str, startDir, ctx, level, child = false) {
       }
       const withPath = (rec) => { if (sourcePathSearch(rec, c.argv, cmds)) { rec.ambiguous = true; rec.words ??= [rec.file]; rec.pathSearch = true; } if (rec.words?.some(isEqualsWord) || rec.pathSearch) rec.pathValues = pathValuesOf(c, cmds, { env: ctx.env, inherited: (n) => knownValues(ctx, n) }); return rec; }; // (zsh `=tool`: the PATH directories to look in)
       if (sf) withPath(sf);
+      ctx.crlfOk = crlfBase === true && crlfRunOf(c, sf);
+      if (sf) sf.crlfRun = ctx.crlfOk;
       // #746 item 5: bash, sh and dash split an unquoted variable on blanks (the guard otherwise reads the line as zsh, which does not): only for a script FILE they run, never a source, a candidate or a `-c` text
       if (sf && sf.kind === 'shell' && !sf.sourced && !sf.candidate && !sf.ambiguous && SPLITTING_SHELLS.has(name)) sf.splits = true;
       // a shell runs its startup files (BASH_ENV, ENV, ZDOTDIR/.zshenv ...) BEFORE the script it was given, so they are judged first, in the
@@ -4254,7 +4258,7 @@ function evaluateGitOnce(command, {
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text, platform, crlfOk: lineReadsCrlf(text, shell, platform), // (crlfOk: #1112, a file run as a shell script is read with CR-LF as a line end only where Git Bash runs it; see crlfShellText)
+    cwd: base, home, shell, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text, platform, crlfOk: gitBashTool(shell, platform), // (crlfOk: #1112, a file run as a shell script is read with CR-LF as a line end only where Git Bash runs it; narrowed per command in evalString, see crlfRunOf)
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };

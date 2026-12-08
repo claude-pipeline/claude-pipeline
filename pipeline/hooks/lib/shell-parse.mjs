@@ -2745,6 +2745,7 @@ export function startupFilesOf(cmd, cmds = [], { env = {}, inherited = () => [],
     if (file === '' || out.some((o) => o.file === file)) return;
     const rec = /[$`]/.test(file) ? { kind: 'shell', file, ambiguous: true, words: [file] } : { kind: 'shell', file };
     if (home) rec.home = true;
+    if (shell && (name === 'bash' || name === 'sh') && crlfRunOf(cmd, null)) rec.crlfRun = true; // (#1112: a startup file of a bare bash / sh that no wrapper started)
     out.push(implicit ? { ...rec, implicit: true } : rec);
   };
   const isHome = (d) => typeof env.HOME === 'string' && env.HOME !== '' && !/[$`~]/.test(d) && d.replace(/\/+$/, '') === env.HOME.replace(/\/+$/, '');
@@ -4779,21 +4780,29 @@ export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash 
 
 // #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends (and a no-shebang `./x.ps1` / `./x.cmd` read as a script is CRLF by convention).
 // The strip below relies on MSYS2 / Git Bash reading a CR-LF in a script FILE as a line end (a real-bash test in guard-files.test.mjs pins it on Windows: `exit` on a CR-LF line is honoured). WSL / Linux bash (`wsl bash x.sh`,
-// and the bare `bash` the PowerShell tool may resolve to C:\Windows\System32\bash.exe, which is WSL) and Cygwin read the CR as part of the word (`exit\r` is no `exit`, `cd build\r` fails), so the stripped text would
-// be another script than the one that runs: crlfShellText strips only when the line comes from the Bash tool on win32 and neither the line nor the file names a WSL runner (WSL_RUNNER); otherwise the text is left as read and
-// CARRIAGE_RETURN refuses it, as before. Only the text of a FILE read as a shell script (never the typed line, never decoded text) is touched, and only when it uses CRLF consistently. Left as read as well when:
-// the platform is not Windows, any LF has no CR before it (mixed line ends), a backslash directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines),
-// or a CR remains that is not directly before an LF.
+// `ubuntu run bash x.sh`, the bare `bash` the PowerShell tool may resolve to C:\Windows\System32\bash.exe, which is WSL) and Cygwin (`C:/cygwin64/bin/bash.exe`) read the CR as part of the word (`exit\r` is no `exit`,
+// `cd build\r` fails), so the stripped text would be another script than the one that runs. Which runner reads a file is decided PER INVOCATION, as an allow-list (crlfRunOf): the Bash tool on win32 (gitBashTool), and a command
+// that is the bare word `bash` / `sh` / `source` / `.` (or a direct path run of the script itself) that no wrapper (wsl, env, sudo, cmd, a distro launcher ...) was unwrapped from, and that is not inside another command's text (a `-c` string, a subshell: its holder may be wrapped, and the parser does not link the two).
+// Anything else keeps the file's text as read (CARRIAGE_RETURN refuses it, as before), and so does everything read beneath it: the guards only ever narrow the allowance as they go into a command's own text and files. Only the text of a FILE
+// read as a shell script (never the typed line, never decoded text) is touched, and only when it uses CRLF consistently. Left as read as well when: the platform is not Windows, any LF has no CR before it (mixed line ends), a backslash
+// directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines), or a CR remains that is not directly before an LF.
 export function crlfFileText(text, platform) {
   if (platform !== 'win32' || typeof text !== 'string' || !text.includes('\r')) return text;
   if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
   const lf = text.replace(/\r\n/g, '\n');
   return lf.includes('\r') ? text : lf;
 }
-export const WSL_RUNNER = /\bwsl(?:\.exe)?\b|system32[\\/]+bash/i;
-// `ok`: the line was typed in the Bash tool on win32 and holds no WSL runner (see lineReadsCrlf); the file's own text must not name one either
-export const lineReadsCrlf = (line, shell, platform) => platform === 'win32' && shell !== 'powershell' && typeof line === 'string' && !WSL_RUNNER.test(line);
-export const crlfShellText = (text, ok, platform) => (ok === true && typeof text === 'string' && !WSL_RUNNER.test(text) ? crlfFileText(text, platform) : text);
+export const gitBashTool = (shell, platform) => platform === 'win32' && shell !== 'powershell';
+// `sf`: the script-file record of this command, when it has one. A command's own words only: a record copied from elsewhere (a feed, a candidate) has no mark and is read as it is
+export function crlfRunOf(cmd, sf) {
+  const argv = cmd?.argv;
+  const typed = cmd?.typed;
+  if (!argv?.length || cmd.wrapped === true || cmd.depth > 0 || !Array.isArray(typed) || typed[0] !== argv[0]) return false;
+  const name = argv[0];
+  if (name === 'bash' || name === 'sh' || name === 'source' || name === '.') return true;
+  return sf?.kind === 'exec' && sf.file === name && name.includes('/') && !/[$`=]/.test(name);
+}
+export const crlfShellText = (text, ok, platform) => (ok === true ? crlfFileText(text, platform) : text);
 
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;

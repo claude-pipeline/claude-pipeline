@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, lineReadsCrlf, crlfShellText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, crlfShellText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -720,15 +720,15 @@ function hooksChangeReason(kind, ti, ctx, candidate, shown) {
   const words = writtenTexts(ti).flatMap(variantsOf).some((x) => /hooks/i.test(x)); // (R31-B2: a JSON / JS escape decoded, as the program-text check does)
   const compare = (before, tool) => {
     const after = textAfter(tool, before);
-    if (after === null) return words ? `${shown}: the change mentions hooks and cannot be compared with the file` : null;
-    return hooksDifference(kind, before, after, shown, words);
+    if (after === null) return { why: words ? `${shown}: the change mentions hooks and cannot be compared with the file` : null, unsure: true };
+    return { why: hooksDifference(kind, before, after, shown, words), unsure: false };
   };
   const raw = compare(read ?? '', ti);
-  if (raw !== null || typeof read !== 'string' || !read.includes('\r\n')) return raw;
+  if ((raw.why !== null && !raw.unsure) || typeof read !== 'string' || !read.includes('\r\n')) return raw.why; // (a confirmed difference ends it; a reading that could not compare yields to the other one)
   // (#1112) a CRLF file is also read with each CR-LF as LF, on every platform: the file tool may hand an old_string with LF line ends to a file that holds CR-LF (or the reverse), and either reading may find the hooks change
   const lf = (s) => (typeof s === 'string' ? s.replace(/\r\n/g, '\n') : s);
   const lfEdit = (e) => (e && typeof e === 'object' ? { ...e, old_string: lf(e.old_string), new_string: lf(e.new_string) } : e);
-  return compare(lf(read), { ...ti, content: lf(ti.content), old_string: lf(ti.old_string), new_string: lf(ti.new_string), ...(Array.isArray(ti.edits) && { edits: ti.edits.map(lfEdit) }) });
+  return compare(lf(read), { ...ti, content: lf(ti.content), old_string: lf(ti.old_string), new_string: lf(ti.new_string), ...(Array.isArray(ti.edits) && { edits: ti.edits.map(lfEdit) }) }).why; // (both readings unable to compare: refused when the change mentions hooks)
 }
 // What a text that REPLACES a hook surface file's text (`before` -> `after`) does to its hooks: a reason, or null. `words`: the change mentions hooks (decides when the result cannot be read as JSON).
 // A settings file is compared by its `hooks` object, a plugin manifest by `hooks` and the component locations (skills, agents, commands), a front matter by the shared recognizer.
@@ -4544,7 +4544,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
   return null;
 }
 // #1112: the text of a file that may run as a shell script (kind shell, or exec before its shebang is read), with CR-LF as a line end where crlfShellText allows
-const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.budget.crlfOk, ctx.platform) : text);
+const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.budget.crlfOk === true && sf.crlfRun === true, ctx.platform) : text);
 // One existing script file (`abs`, found in directory `dir`).
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
@@ -5159,7 +5159,7 @@ function sourcedTexts(rec, dirs, ctx) {
       if (w.unknown || w.pieces || w.authored || w.files.length || w.scans.length || w.programs.length) unknown = true;
       texts.push(...w.texts, ...w.joined);
     }
-    const t = crlfShellText(ctx.readText(abs), ctx.budget.crlfOk, ctx.platform); // (#1112: a sourced file is shell text)
+    const t = crlfShellText(ctx.readText(abs), ctx.budget.crlfOk === true && rec.crlfRun === true, ctx.platform); // (#1112: a sourced file is shell text)
     if (typeof t === 'string') { texts.push(t); return; }
     if (ctx.api.existsSync(abs)) { if (!ctx.readDir(abs)) unknown = true; return; }
     if (w) { if (!w.texts.length && !w.joined.length) unknown = true; }
@@ -5246,8 +5246,9 @@ let evalNesting = 0;
 export const evaluateBashForFiles = (command, opts = {}) => {
   const nested = evalNesting > 0;
   evalNesting++;
+  const crlf = opts._budget?.crlfOk; // (#1112: the narrowing a nested text's commands made is not the caller's)
   let verdict;
-  try { verdict = evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; }
+  try { verdict = evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; if (opts._budget) opts._budget.crlfOk = crlf; }
   return nested ? verdict : withCwdHint(verdict, opts);
 };
 // #874 / #943: wording only. When the session's own working folder (the hook's cwd, not a `cd` target) is inside a protected pipeline folder, or in / directly above one (the config folder,
@@ -5268,18 +5269,20 @@ function withCwdHint(verdict, opts) {
 // 'bash' already inside a nested one). Every nested call this makes still goes through evaluateBashForFiles and is forced to Bash.
 function evaluateSameText(command, opts) {
   evalNesting++;
-  try { return evaluateBashForFilesChecked(command, opts); } finally { evalNesting--; }
+  const crlf = opts._budget?.crlfOk; // (#1112: the narrowing a command made is no one else's)
+  try { return evaluateBashForFilesChecked(command, opts); } finally { evalNesting--; if (opts._budget) opts._budget.crlfOk = crlf; }
 }
 // Why: see evaluateGitCommand: the first (outermost) call owns the BASH rewrite record; a text that binds BASH after another was rewritten makes the verdict stale, so the line is judged again with the rewrite off.
 function evaluateBashForFilesUnchecked(command, opts = {}) {
   if (!opts._bashState) {
     const state = { bound: false, rewrote: false };
     const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0);
-    if (!opts._budget) budget.crlfOk = lineReadsCrlf(command, opts.shell, opts.platform ?? process.platform); // (#1112: the outermost line and its tool's shell, known only here; every script it reads shares the budget, see crlfShellText; a nested call without one reads the raw text)
+    if (!opts._budget) budget.crlfOk = gitBashTool(opts.shell, opts.platform ?? process.platform); // (#1112: the tool's shell, known only here; the budget is shared by every script it reads and narrowed per command, see crlfRunOf; a nested call without one reads the raw text)
+    const crlf0 = budget.crlfOk;
     const first = evaluateBashForFilesUnchecked(command, { ...opts, _budget: budget, _bashState: state });
     if (first.decision === 'deny' || !(state.bound && state.rewrote)) return first;
     // (the second pass spends what the first left, so every cap still ends in a denial; only the startup-file memo starts empty)
-    return evaluateBashForFilesUnchecked(command, { ...opts, _budget: { ...budget, startupOk: new Set() }, _bashState: { bound: true, rewrote: false } });
+    return evaluateBashForFilesUnchecked(command, { ...opts, _budget: { ...budget, startupOk: new Set(), crlfOk: crlf0 }, _bashState: { bound: true, rewrote: false } });
   }
   // Why (#56, a live bypass on main): `for f in settings.json; do cp x ~/.claude/$f; done` wrote a protected file while $f was read as a value from the
   // environment (any name the line does not set). A loop variable takes each word of its list in turn: the text is judged once per word ("readings"; a
@@ -5360,6 +5363,7 @@ function evaluateBashForFilesFrame(command, opts) {
   if (assumedCwd) opts = { ...opts, _assumedCwd: false };
   checkDeadline(opts._budget);
   const ctx = makeCtx(opts);
+  const crlfBase = ctx.budget.crlfOk; // (#1112: what this text's own context allows; each command narrows it for itself and what is beneath it)
   if (opts._assignPins && opts._assignPins.text === command) ctx.assignPins = opts._assignPins.pins; // (this text's assignment readings, see assignReadings)
   if (opts._loopPins && opts._loopPins.text === command) ctx.loopPins = opts._loopPins.pins; // (this text's loop readings; see evaluateBashForFilesUnchecked)
   ctx.lineDefs = definedNames(typeof command === 'string' ? command : '');
@@ -5514,6 +5518,7 @@ function evaluateBashForFilesFrame(command, opts) {
   if ((opts._depth ?? 0) < 4) {
     for (const c of cmds) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
+      ctx.budget.crlfOk = crlfBase === true && crlfRunOf(c, null);
       const inner = jobInner(c);
       if (!inner) continue;
       const r = evaluateBashForFiles(inner, { ...opts, _depth: (opts._depth ?? 0) + 1, _cdpath: opts._cdpath === true || ctx.cdpath === true, _startup: ctx.startup });
@@ -5598,7 +5603,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const seed = { ...opts, _ignoreUnmodelled: true, _depth: 0, _assigned: ctx.assigned, _vars: { ...ctx.vars }, _keptVars: { ...(ctx.keptVars ?? {}) }, _unknown: new Set(unknown), _cdpath: opts._cdpath === true || ctx.cdpath === true }; // (R21: a CDPATH a sourced file set reaches the home startup file)
       let v = null;
       const abs = expandRefs(st.file, ctx);
-      const text = isAbs(abs) ? crlfShellText(ctx.readText(abs), ctx.budget.crlfOk, ctx.platform) : null; // (#1112: a startup file is shell text)
+      const text = isAbs(abs) ? crlfShellText(ctx.readText(abs), ctx.budget.crlfOk === true && st.crlfRun === true, ctx.platform) : null; // (#1112: a startup file is shell text)
       // the line may have written the file itself (echo ... > ~/.zshenv; zsh -c :)
       const w = isAbs(abs) ? writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true }) : null;
       if (w) v = judgeWrittenScript(w, { kind: 'shell', file: st.file, startup: true }, abs, ctx.cwd, ctx, seed, scanRaw); // (the line's text decides the run-time rule, not the startup file's)
@@ -5681,6 +5686,8 @@ function evaluateBashForFilesFrame(command, opts) {
       const own = ownWord && (plain(ownWord.self) ? ownWord.self : plain(ownWord.line) ? ownWord.line : null);
       const cs = own ? { ...c, argv: c.argv.map((w, i) => (i === 1 ? own : w)) } : c;
       const sf = sf0;
+      ctx.budget.crlfOk = crlfBase === true && crlfRunOf(c, sf0); // (#1112: this command's own allowance, for its files and everything beneath it)
+      if (sf0) sf0.crlfRun = ctx.budget.crlfOk;
       if (own && ownWord.self === own) sf.ownPath = own;
       const withPath = (rec) => { if (sourcePathSearch(rec, c.argv, cmds)) { rec.ambiguous = true; rec.words ??= [rec.file]; rec.pathSearch = true; } if (rec.words?.some(isEqualsWord) || rec.pathSearch) rec.pathValues = pathValuesOf(c, cmds, { env: startupEnv, inherited: inheritedStartup }); return rec; }; // (zsh `=tool`: the PATH directories to look in)
       if (sf) withPath(sf);

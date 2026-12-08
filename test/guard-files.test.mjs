@@ -3244,6 +3244,25 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   const psRun = run('bash C:/other/step.sh', `echo one${CR}\n`, { ...WINP, shell: 'powershell' });
   assert.equal(psRun.decision, 'deny');
   assert.match(psRun.reason, /carriage return/);
+  // R2-F1: the runner is judged per invocation, as an allow-list: any other path to a bash, a distro launcher and a wrapper keep the CR (Cygwin and WSL read `exit\r` as another word)
+  for (const command of ['C:/cygwin64/bin/bash.exe C:/other/step.sh', '/c/Windows/Sysnative/bash.exe C:/other/step.sh', 'env bash C:/other/step.sh', 'sudo bash C:/other/step.sh', 'nohup bash C:/other/step.sh']) {
+    const v = run(command, `echo one${CR}\n`, WINP);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R2-B1: an LF script run by Git Bash that itself calls `wsl bash inner.sh` keeps inner.sh's CR (the allowance only narrows below a command), and a package-free `bash -c` under a wrapper does too
+  const nested = (outer, command) => evaluateBashForFiles(command, { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/other/outer.sh': outer, 'C:/other/inner.sh': `echo one${CR}\n`, 'C:/work/x': 'x' }) });
+  for (const [outer, command] of [['wsl bash C:/other/inner.sh\n', 'bash C:/other/outer.sh'], ['bash C:/other/inner.sh\n', 'wsl bash -c "bash C:/other/inner.sh"'], ['bash C:/other/inner.sh\n', 'wsl bash C:/other/outer.sh']]) {
+    const v = nested(outer, command);
+    assert.equal(v.decision, 'deny', command + ' <- ' + outer);
+    assert.match(v.reason, /carriage return/, command + ' <- ' + outer);
+  }
+  assert.equal(nested('bash C:/other/inner.sh\n', 'bash C:/other/outer.sh').decision, 'allow', 'Git Bash all the way down');
+  // R2-B2: a word "wsl" in the script's text or its name is no runner
+  for (const [command, text] of [['bash C:/other/step.sh', `# Also tested on WSL${CR}\necho ok${CR}\n`], ['source C:/other/step.sh', `# wsl.exe is not run here${CR}\necho ok${CR}\n`]]) {
+    const v = run(command, text, WINP);
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
   // R1-B1: a bare `exit` on a CR-LF line is read as the builtin only under Git Bash (pinned by the real-bash test below); a blocked command after it is still judged, not skipped as dead code
   const afterExit = run('bash C:/other/step.sh', `echo one${CR}\nexit${CR}\n${cp}${CR}\n`, WINP);
   assert.equal(afterExit.decision, 'deny');
@@ -3258,11 +3277,11 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
 
 // #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop
 // judging at a line the shell goes on past, and a later blocked command would run unjudged. Runs only on Windows (the sibling tests inject the platform); needs Git for Windows' bash.exe.
-test('#1112: real Git Bash reads a CRLF script file as LF (pins the strip: CR-LF is a line end and `exit` is honoured)', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, (t) => {
+test('#1112: real Git Bash reads a CRLF script file as LF (pins the strip: CR-LF is a line end and `exit` is honoured)', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {
   const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
   const root = git.status === 0 ? path.resolve(git.stdout.trim(), '..', '..', '..') : null; // <root>/mingw64/libexec/git-core -> <root>
   const bash = root ? ['bin/bash.exe', 'usr/bin/bash.exe'].map((r) => path.join(root, r)).find((p) => fs.existsSync(p)) : null;
-  if (!bash) return t.skip('Git for Windows bash.exe not found next to git --exec-path');
+  assert.ok(bash, 'Git for Windows bash.exe not found next to git --exec-path: the proof the CR-LF strip is safe cannot run'); // (fails, never skips: the proof must not vanish silently on CI)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crlf-bash-'));
   try {
     const script = path.join(dir, 'x.sh');

@@ -3198,6 +3198,24 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
   }
+  // R2-F1: any other path to a bash, a distro launcher and a wrapper keep the CR (Cygwin and WSL read `exit\r` as another word)
+  for (const command of ['C:/cygwin64/bin/bash.exe /other/step.sh', '/c/Windows/Sysnative/bash.exe /other/step.sh', 'env bash /other/step.sh', 'sudo bash /other/step.sh']) {
+    const v = evaluate(command, file(`echo one${CR}\n`, 'win32'));
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R2-B1: an LF script run by Git Bash that itself calls `wsl bash inner.sh` keeps inner.sh's CR; a wsl-run `bash -c "bash inner.sh"` too
+  const O = resolve('/other/outer.sh');
+  const nested = (outer, command) => evaluate(command, { platform: 'win32', pathExists: (p) => [P, O].includes(p), readText: (p) => (p === P ? `echo one${CR}\n` : p === O ? outer : null) });
+  for (const [outer, command] of [['wsl bash /other/step.sh\n', 'bash /other/outer.sh'], ['bash /other/step.sh\n', 'wsl bash -c "bash /other/step.sh"']]) {
+    const v = nested(outer, command);
+    assert.equal(v.decision, 'deny', command + ' <- ' + outer);
+    assert.match(v.reason, /carriage return/, command + ' <- ' + outer);
+  }
+  assert.equal(nested('bash /other/step.sh\n', 'bash /other/outer.sh').decision, 'allow', 'Git Bash all the way down');
+  // R2-B2: a word "wsl" in the script's text is no runner
+  const wslWord = evaluate('bash /other/step.sh', file(`# Also tested on WSL${CR}\necho ok${CR}\n`, 'win32'));
+  assert.equal(wslWord.decision, 'allow', wslWord.reason);
   // R1-B1: a bare `exit` on a CR-LF line (Git Bash honours it, see the real-bash test in guard-files) does not hide a push after it
   const afterExit = evaluate('bash /other/step.sh', file(`echo one${CR}\nexit${CR}\n${push}${CR}\n`, 'win32'));
   assert.equal(afterExit.decision, 'deny');
