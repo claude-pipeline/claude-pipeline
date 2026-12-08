@@ -778,6 +778,46 @@ test('watchQueue progress: one stall warning per window while nothing moves, and
   assert.ok(stalls[1].at >= 45 * MIN + 30 * MIN, 'the second needs a whole new window after the move');
 });
 
+// #1154: the budget fits the entry's own build; an entry behind others is still waiting when it ends. eaglewatch #2993 sat at position 5, `P merge` returned
+// `still-queued` after ~40 min and the PR merged by itself 2.5 h later with no wait running.
+const movingQueue = (c, { everyMin = 10, stopMovingAtMin = Infinity, mergedAtMin = Infinity } = {}) => withChecks(stubGh({ states: [() => {
+  const min = (c.t - Date.parse(T0)) / MIN;
+  if (min >= mergedAtMin) return merged;
+  return queuedAt()(100 - Math.floor(Math.min(min, stopMovingAtMin) / everyMin));
+}] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+
+test('#1154 watchQueue: an entry whose position keeps changing past the budget is watched on and ends merged, not still-queued', async () => {
+  const c = clock();
+  const gh = movingQueue(c, { mergedAtMin: 150 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'merged');
+  assert.deepEqual(gh.calls, [], 'watching on never dequeues');
+});
+
+test('#1154 watchQueue: past the budget with nothing changed for stallMs the watch stops still-queued, and says why', async () => {
+  const c = clock();
+  const { lines, log } = logger(c);
+  const gh = movingQueue(c, { stopMovingAtMin: 45, mergedAtMin: 500 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep, log });
+  assert.equal(r.state, 'still-queued');
+  const at = (c.t - Date.parse(T0)) / MIN;
+  assert.ok(at >= 70 && at <= 85, `stops about 30 min after the last change (45 min), got ${at}`);
+  assert.match(lines.at(-1).l, /^PR #7 still queued after \d+ min \(stopped waiting: the queue showed no change for \d+ min\) — re-run P merge to keep watching$/);
+  assert.deepEqual(gh.calls, []);
+});
+
+test('#1154 watchQueue: an entry that keeps moving stops at the 6 h ceiling, still-queued and not dequeued', async () => {
+  const c = clock();
+  const { lines, log } = logger(c);
+  const gh = movingQueue(c, { mergedAtMin: 10_000 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep, log });
+  assert.equal(r.state, 'still-queued');
+  const at = (c.t - Date.parse(T0)) / MIN;
+  assert.ok(at >= 360 && at <= 362, `stops at the ceiling, got ${at}`);
+  assert.match(lines.at(-1).l, /\(stopped waiting: the 6 h ceiling\)/);
+  assert.deepEqual(gh.calls, []);
+});
+
 test('watchQueue progress: a check read that fails says "checks unreadable", keeps the signature stable and the wait goes on to the merge', async () => {
   const c = clock();
   const { lines, log } = logger(c);

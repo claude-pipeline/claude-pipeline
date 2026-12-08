@@ -180,10 +180,11 @@ export function queueRulesOf(rules) {
 
 const MINUTE = 60_000;
 const DEFAULT_QUEUE_WAIT_MIN = 120;
-const MAX_QUEUE_WAIT_MIN = 360;
+const MAX_QUEUE_WAIT_MIN = 360; // also watchQueue's hard ceiling for a queue that keeps moving past the budget
 
-// How long to watch one entry before reporting "still queued": the fill wait, up to three check timeouts (a re-built group or two)
-// and 30 minutes of slack, capped at 6 h. Unknown settings => 2 h.
+// The budget for one entry's own build before watchQueue reports "still queued": the fill wait, up to three check timeouts (a re-built
+// group or two) and 30 minutes of slack, capped at 6 h. Unknown settings => 2 h. It is NOT a cap on the whole wait: an entry whose queue
+// is still moving when the budget ends is watched on (up to MAX_QUEUE_WAIT_MIN), because it is waiting behind other entries.
 export function queueWaitMs(q) {
   if (!q || q.minWaitMinutes === null || q.minWaitMinutes === undefined || q.timeoutMinutes === null || q.timeoutMinutes === undefined) return DEFAULT_QUEUE_WAIT_MIN * MINUTE;
   return Math.min(MAX_QUEUE_WAIT_MIN, q.minWaitMinutes + 3 * q.timeoutMinutes + 30) * MINUTE;
@@ -514,7 +515,9 @@ const CONFIRM_TRIES = 6; // after a dequeue: look this many times (pollMs apart,
 // waitBlockers(gh, { base: null }) — today's stop conditions (needs-human / pipeline-blocked / awaiting-review labels, open pause or
 // rollback issues). NEVER exemptHold: once the entry exists the lifted label is off, so a needs-human on the PR now is a NEW hold.
 // A blocker => gh.dequeue, then confirm the entry left (a merge in that race is reported as merged, with a warning). A poll that throws
-// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore.
+// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore, UNLESS the queue is still moving
+// (#1154): the entry is visible and its picture (the heartbeat's signature) changed within stallMs, so the watch goes on, until the
+// picture is stalled for stallMs or MAX_QUEUE_WAIT_MIN have passed since the start; then `still-queued`, with the reason in the log line.
 // Ends the record only where nothing else is owed: merged, or blocked when no lifted label is left to restore. A removal is noted on the
 // record (once); what to do about it (re-queue, restore) stays with the caller.
 // The head compared with GitHub's is the LIVE record's head when there is one, else `head` (#230): a watch resumed from a worktree at another commit
@@ -528,6 +531,9 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
   let lastBeat = startedAt;
   let signature = null; // what the last beat saw; the stall clock runs while it stays the same
   let stallFrom = startedAt;
+  let lastChange = null; // when the signature last CHANGED (never reset by a stall warning); null until a change is seen
+  let stopReason = null; // why the watch ran on past the budget and then stopped (log only)
+  const ceiling = startedAt + MAX_QUEUE_WAIT_MIN * 60_000;
   const watched = () => {
     const rec = root === undefined ? null : readQueueRecord(root, pr);
     return rec !== null && rec.terminal === null ? rec.head : head;
@@ -546,8 +552,16 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     }
     if (outcome) return finish(outcome);
     heartbeat();
-    const left = deadline - now();
-    if (left <= 0) return finish({ state: 'still-queued', position });
+    let left = deadline - now();
+    if (left <= 0) {
+      // the budget fits the entry's own build, not a wait behind others: go on while the queue moves, up to the ceiling (#1154)
+      const moved = entry !== null && lastChange !== null && now() - lastChange < stallMs;
+      left = ceiling - now();
+      if (!moved || left <= 0) {
+        if (lastChange !== null) stopReason = moved ? `the ${MAX_QUEUE_WAIT_MIN / 60} h ceiling` : `the queue showed no change for ${minutesSince(lastChange)} min`;
+        return finish({ state: 'still-queued', position });
+      }
+    }
     await sleep(Math.min(pollMs, left));
   }
 
@@ -580,6 +594,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       log(`PR #${pr} queued ${mins} min: ${entry.state}, position ${entry.position}, ${summary.text}${pollFailed ? ' (last known state: the latest poll failed)' : ''}`);
       const sig = [entry.state, entry.position, entry.headCommit ?? '', summary.signature].join('|');
       if (sig !== signature) {
+        if (signature !== null) lastChange = now(); // a real change, not the first look
         signature = sig;
         stallFrom = now();
       } else if (now() - stallFrom >= stallMs) {
@@ -648,7 +663,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     }
     if (out.state === 'closed') log(`PR #${pr} was closed`);
     if (out.state === 'head-moved') log(`PR #${pr}: the head moved, so the queued commit is no longer the PR's`);
-    if (out.state === 'still-queued') log(`PR #${pr} still queued after ${minutesSince(startedAt)} min — re-run P merge to keep watching`);
+    if (out.state === 'still-queued') log(`PR #${pr} still queued after ${minutesSince(startedAt)} min${stopReason === null ? '' : ` (stopped waiting: ${stopReason})`} — re-run P merge to keep watching`);
     if (out.state === 'blocked') {
       log(`PR #${pr} blocked (${(out.problems ?? []).join('; ')})${out.dequeued === true ? ', dequeued' : ', still queued: the dequeue is not confirmed'}`);
       const { view, ...result } = out;
