@@ -47,6 +47,7 @@ function evaluate(command, o = {}) {
     ...(o.env && { env: o.env }),
     ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
     ...(o.platform && { platform: o.platform }), // (#1112: win32 reads a CRLF script run directly by its path as LF)
+    ...(o.typedLine !== undefined && { typedLine: o.typedLine }), // (#1112: set by the hook for the Bash tool's own command only)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -3171,9 +3172,9 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
   const CR = '\r';
   const push = `git ${'push'} origin ${'main'}`;
   const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
-  const run = (command, files, platform = 'win32') => {
+  const run = (command, files, platform = 'win32', typedLine = true) => {
     const abs = Object.fromEntries(Object.entries(files).map(([k, v]) => [resolve(k), v]));
-    return evaluate(command, { platform, cwd: '/work', pathExists: (p) => p in abs, readText: (p) => abs[p] ?? null });
+    return evaluate(command, { platform, typedLine, cwd: '/work', pathExists: (p) => p in abs, readText: (p) => abs[p] ?? null });
   };
   const body = crlf('echo one', 'echo two # note');
   // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
@@ -3254,6 +3255,15 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     const v = run(command, plain);
     assert.equal(v.decision, 'deny', JSON.stringify(command));
     assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // deny: a script the shell's own startup file runs, and a script an MCP tool's command value names (no typedLine: only the Bash tool's own command sets it), are not the typed line's command word (R4-B1, R4-F1)
+  const startup = run('bash -l -c true', { '/home/u/.bash_profile': './helper.sh\n', '/work/helper.sh': crlf('#!/bin/bash', 'echo ok') });
+  assert.equal(startup.decision, 'deny');
+  assert.match(startup.reason, /carriage return/);
+  for (const typedLine of [undefined, false]) {
+    const mcp = run('./x.sh', plain, 'win32', typedLine);
+    assert.equal(mcp.decision, 'deny', String(typedLine));
+    assert.match(mcp.reason, /carriage return/, String(typedLine));
   }
 });
 

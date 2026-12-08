@@ -3215,7 +3215,7 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
   const CR = '\r';
   const CFG = 'C:/Users/u/.claude';
   const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
-  const run = (command, files, o = WIN) => evaluateBashForFiles(command, { ...o, cwd: '/work', ...withFiles746(files) });
+  const run = (command, files, o = WIN) => evaluateBashForFiles(command, { ...o, cwd: '/work', typedLine: true, ...withFiles746(files) }); // (typedLine: what the hook sets for the Bash tool's own command only)
   const body = crlf('echo one', 'echo two # note');
   // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
   for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh']) {
@@ -3307,6 +3307,17 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     assert.equal(v.decision, 'deny', JSON.stringify(command));
     assert.match(v.reason, /carriage return/, JSON.stringify(command));
   }
+  // deny: a script the shell's own startup file runs, and a script an MCP tool's command value names, are not the typed line's command word (R4-B1, R4-F1)
+  const startup = run('bash -l -c true', { '/home/u/.bash_profile': './helper.sh\n', '/work/helper.sh': crlf('#!/bin/bash', 'echo ok') }, { ...WIN, home: '/home/u' });
+  assert.equal(startup.decision, 'deny');
+  assert.match(startup.reason, /carriage return/);
+  for (const o of [{}, { typedLine: false }]) {
+    const mcp = evaluateFileTool({ tool_name: 'mcp__runner__exec', tool_input: { command: './x.sh' }, cwd: '/work' }, { ...WIN, ...o, ...withFiles746(plain) });
+    assert.equal(mcp.decision, 'deny', JSON.stringify(o));
+    assert.match(mcp.reason, /carriage return/, JSON.stringify(o));
+  }
+  const unflagged = evaluateBashForFiles('./x.sh', { ...WIN, cwd: '/work', ...withFiles746(plain) });
+  assert.equal(unflagged.decision, 'deny');
 });
 
 // #1112: the proof the read-as-LF is true. If Git Bash did not read CR-LF as a line end, `exit\r` would be no exit, the guard (reading `exit`) would stop judging at a line the shell goes on past, and a later blocked command
