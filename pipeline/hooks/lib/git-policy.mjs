@@ -4071,13 +4071,16 @@ function evalString(str, startDir, ctx, level, child = false) {
         // (a program run by path is judged with the command that runs it: its shebang may name a shell, which reads startup files of its own)
         const outer = ctx.execCmd;
         ctx.execCmd = sf.kind === 'exec' ? { c, cmds } : null;
+        const readBefore = ctx.budget.scripts; // (#1112 SCAN-1: a count that did not move = no text was read)
         try {
           verdict = withPrefixEnv(c, ctx, () => checkScriptFile(sf, dir, ctx, level));
         } finally {
           ctx.execCmd = outer;
           if (!sf.sourced) ctx.budget.pathMoved = movedBefore;
+          else if (sf.ambiguous || sf.joined || ctx.budget.scripts === readBefore) ctx.budget.pathMoved = true; // (a source whose file is unknown or was not read may have moved PATH: fail closed)
         }
       }
+      if (!verdict && !sf && SOURCING.includes(name)) ctx.budget.pathMoved = true; // (a source with no file record: what it runs is unknown)
       // script text that reaches a shell without being named (`bash < f.sh`, `cat f.sh | bash`, `eval "$(cat f.sh)"`): its files are judged like `bash f.sh`
       // Several files feeding one program (review R2-B2): the JOINED record is the program the shell really reads, so it is judged first, from the
       // state the line is in, and its changes carry on; each fragment is then judged on an isolated copy (a fragment's branch switch is commented

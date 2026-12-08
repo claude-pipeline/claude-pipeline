@@ -3371,6 +3371,14 @@ test('#1112 R6-SCAN-1: a wrapped source runs in this shell: its PATH move stays,
   }
   const plain = r6Files('builtin echo hi && command true && bash C:/other/report.sh', env); // (a readable wrapper that runs no source moves nothing)
   assert.equal(plain.decision, 'allow', plain.reason);
+  // a source whose file the guard cannot read (a name only known at run time, a missing file) may move PATH: the flag is set, bare or wrapped
+  for (const command of ['source $F; bash C:/other/report.sh', 'builtin source $F; bash C:/other/report.sh', '. "$F/env.sh"; bash C:/other/report.sh', 'source C:/other/missing.sh; bash C:/other/report.sh']) {
+    const v = r6Files(command, env);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  const readable = r6Files('source C:/other/ok.sh; bash C:/other/report.sh', { 'C:/other/ok.sh': 'echo hi\n' }); // (a file the guard reads, and that moves nothing)
+  assert.equal(readable.decision, 'allow', readable.reason);
 });
 
 // #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop

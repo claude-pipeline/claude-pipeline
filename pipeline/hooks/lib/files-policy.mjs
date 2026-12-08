@@ -5721,16 +5721,19 @@ function evaluateBashForFilesFrame(command, opts) {
         const runsFile = (sf.kind === 'shell' || sf.kind === 'exec') && !sf.candidate && !sf.joined && !['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? '')) && !cs.argv.some((w) => /^-[A-Za-z]*[cs]$/.test(w));
         if (runsFile) { if (sf.ambiguous) sf.firstOperandRuns = true; else { sf.runsAsScript = true; if (cs.argv[1] === sf.file) sf.runShell = baseOf(cs.argv[0]); } } // (runShell: the shell word of a plain `zsh file`; a program run by path takes its shebang's)
         const sfj = sf;
+        const readBefore = ctx.budget.scripts; // (#1112 SCAN-1: a count that did not move = no text was read)
         let v;
         try {
           v = judgeScriptFile(sfj, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); // (R15-F1: the word after the wrappers)
         } finally {
           ctx.execCmd = outer;
           if (!runsInThisShell(c)) ctx.budget.pathMoved = movedBefore; // (a wrapped source / eval, or a wrapper that cannot be read, runs in this shell: its move stays)
+          else if (['source', '.'].includes(baseOf(c.argv[0] ?? '')) && (sf.ambiguous || sf.joined || ctx.budget.scripts === readBefore)) ctx.budget.pathMoved = true; // (a source whose file is unknown or was not read may have moved PATH: fail closed)
         }
         if (v) return v;
         if (sf.kind === 'shell' && sourcesHere(c)) absorbSourced(sf, dirs, ctx, repeats(cmds, idx)); // (a sourced file runs in this shell: what it sets is the line's from here)
       }
+      if (!sf && ['source', '.'].includes(baseOf(c.argv[0] ?? ''))) ctx.budget.pathMoved = true; // (a source with no file record: what it runs is unknown)
       for (const pr of c.pathRuns ?? []) { // (#904: a program run by path whose name the guard reads by name: refused, not read)
         const v = pathRunRefusal(pr, sdirsNow(), ctx, withLineVars(opts, c));
         if (v) return v;
