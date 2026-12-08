@@ -3273,6 +3273,38 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
     assert.equal(v.decision, 'deny', JSON.stringify(command));
     assert.match(v.reason, /carriage return/, JSON.stringify(command));
   }
+  // R3-B1: a line that binds PATH no longer knows which `bash` runs (Cygwin's, first on `/c/cygwin64/bin`, reads the CR as part of a word)
+  for (const command of ['PATH=/c/cygwin64/bin bash C:/other/step.sh', 'export PATH=/c/cygwin64/bin:$PATH; bash C:/other/step.sh']) {
+    const v = run(command, `echo one${CR}\n`, WINP);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R3-B2: a program run by path is read by its shebang's shell: only no shebang or a bash / sh Git Bash maps to its own keeps the allowance, for the program and for what it sources
+  const direct = (outer, command = 'C:/other/outer') => evaluateBashForFiles(command, { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/other/outer': outer, 'C:/other/step.sh': `echo one${CR}\n`, 'C:/work/x': 'x' }) });
+  for (const sh of ['#!/c/cygwin64/bin/bash.exe', '#!/usr/bin/env zsh', '#!/bin/dash', '#!/usr/local/bin/bash']) {
+    for (const outer of [`${sh}\nsource C:/other/step.sh\n`, `${sh}${CR}\necho one${CR}\n`]) {
+      const v = direct(outer);
+      assert.equal(v.decision, 'deny', JSON.stringify(outer));
+      assert.match(v.reason, /carriage return/, JSON.stringify(outer));
+    }
+  }
+  for (const outer of ['#!/bin/bash\nsource C:/other/step.sh\n', '#!/usr/bin/env bash\nsource C:/other/step.sh\n', 'source C:/other/step.sh\n', `#!/bin/sh${CR}\necho one${CR}\n`, `echo one${CR}\n`]) {
+    const v = direct(outer);
+    assert.equal(v.decision, 'allow', `${JSON.stringify(outer)}: ${v.reason}`);
+  }
+  // (the same program under a PATH the line binds: `env` finds another bash)
+  assert.equal(direct('#!/usr/bin/env bash\nsource C:/other/step.sh\n', 'PATH=/c/cygwin64/bin C:/other/outer').decision, 'deny');
+  // R3-B4: a script named through a variable (a candidate record) gets the same allowance as the literal name
+  const viaVar = run('f=C:/other/step.sh; bash "$f"', `echo one${CR}\n`, WINP);
+  assert.equal(viaVar.decision, 'allow', viaVar.reason);
+  assert.equal(run('f=/other/step.sh; bash "$f"', `echo one${CR}\n`, LINUX).decision, 'deny');
+  // R3-B3: the login-shell profile `bash -lc :` reads is shell text too (a CR-LF profile is no refusal under Git Bash, and still one for a wrapped run)
+  const profile = (command) => evaluateBashForFiles(command, { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/Users/u/.bash_profile': `echo hi${CR}\n`, 'C:/work/x': 'x' }) });
+  const login = profile('bash -lc :');
+  assert.equal(login.decision, 'allow', login.reason);
+  const wslLogin = profile('wsl bash -lc :');
+  assert.equal(wslLogin.decision, 'deny');
+  assert.match(wslLogin.reason, /carriage return/);
 });
 
 // #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop

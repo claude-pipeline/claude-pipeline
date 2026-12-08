@@ -2745,7 +2745,7 @@ export function startupFilesOf(cmd, cmds = [], { env = {}, inherited = () => [],
     if (file === '' || out.some((o) => o.file === file)) return;
     const rec = /[$`]/.test(file) ? { kind: 'shell', file, ambiguous: true, words: [file] } : { kind: 'shell', file };
     if (home) rec.home = true;
-    if (shell && (name === 'bash' || name === 'sh') && crlfRunOf(cmd, null)) rec.crlfRun = true; // (#1112: a startup file of a bare bash / sh that no wrapper started)
+    if (shell && (name === 'bash' || name === 'sh') && crlfRunOf(cmd, null, cmds)) rec.crlfRun = true; // (#1112: a startup file of a bare bash / sh that no wrapper started)
     out.push(implicit ? { ...rec, implicit: true } : rec);
   };
   const isHome = (d) => typeof env.HOME === 'string' && env.HOME !== '' && !/[$`~]/.test(d) && d.replace(/\/+$/, '') === env.HOME.replace(/\/+$/, '');
@@ -4794,14 +4794,21 @@ export function crlfFileText(text, platform) {
 }
 export const gitBashTool = (shell, platform) => platform === 'win32' && shell !== 'powershell';
 // `sf`: the script-file record of this command, when it has one. A command's own words only: a record copied from elsewhere (a feed, a candidate) has no mark and is read as it is
-export function crlfRunOf(cmd, sf) {
+// `cmds`: the commands of the line: a line that binds PATH (`PATH=/c/cygwin64/bin bash x`, an earlier `export PATH=...`) no longer knows which `bash` / `sh` (or which `env` shebang shell) runs, so a command that starts one gets no allowance
+export function crlfRunOf(cmd, sf, cmds = []) {
   const argv = cmd?.argv;
   const typed = cmd?.typed;
   if (!argv?.length || cmd.wrapped === true || cmd.depth > 0 || !Array.isArray(typed) || typed[0] !== argv[0]) return false;
   const name = argv[0];
-  if (name === 'bash' || name === 'sh' || name === 'source' || name === '.') return true;
+  if (name === 'source' || name === '.') return true;
+  if (lineBindsPath(cmds)) return false;
+  if (name === 'bash' || name === 'sh') return true;
   return sf?.kind === 'exec' && sf.file === name && name.includes('/') && !/[$`=]/.test(name);
 }
+// #1112: a program run by path is read by the shell its shebang names: only no shebang, or a bash / sh that Git Bash maps to its own (`/bin/bash`, `/usr/bin/bash`, `/bin/sh`, `/usr/bin/sh`, `/usr/bin/env bash|sh`) keeps the allowance;
+// a Windows path (`/c/cygwin64/bin/bash.exe`), zsh, dash, ksh, `env zsh` ... read the CR as part of the word, for the script and for every file it sources
+export const gitBashShebang = (text) => typeof text !== 'string' || !text.startsWith('#!')
+  || /^#![ \t]*(?:\/(?:usr\/)?bin\/(?:ba)?sh|\/usr\/bin\/env[ \t]+(?:ba)?sh)(?:[ \t][^\r\n]*)?\r?(?:\n|$)/.test(text);
 export const crlfShellText = (text, ok, platform) => (ok === true ? crlfFileText(text, platform) : text);
 
 export function simpleCommands(str, opts) {
