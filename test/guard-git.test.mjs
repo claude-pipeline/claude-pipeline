@@ -3185,9 +3185,10 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     const v = run(command, { '/work/x.sh': body, '/work/scripts/x.sh': body, '/other/x.sh': body });
     assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
   }
-  // allow: a script that this one runs directly is read by the same rule (nested)
+  // deny: only the script the typed line itself runs is read as LF; a script that script runs (any depth below the typed line) keeps the refusal
   const nested = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', './y.sh'), '/work/y.sh': crlf('#!/bin/sh', 'echo in') });
-  assert.equal(nested.decision, 'allow', nested.reason);
+  assert.equal(nested.decision, 'deny');
+  assert.match(nested.reason, /carriage return/);
   // judged: the LF text is what is judged (a push inside it is refused, and not as a carriage return)
   const judged = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'echo one', push) });
   assert.equal(judged.decision, 'deny');
@@ -3236,15 +3237,18 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
   }
-  // deny: a script run from outside this tool's Git Bash (wsl, a payload text) reads the scripts it runs there too, so its CRLF inner script keeps the refusal; the same outer script run directly stays allowed (R2-B2)
+  // deny: a script below the typed line's own keeps the refusal, whoever runs the outer one (wsl, a payload text, a feed, dash / zsh, a package script, the PowerShell tool) and when the typed line runs it directly (R2-B2, R3-B1..F1)
   const nestedFiles = { '/work/outer.sh': 'echo hi\n./inner.sh\n', '/work/inner.sh': body };
-  for (const command of ['wsl bash -c ./outer.sh', 'wsl ./outer.sh', "wsl bash -c './outer.sh'"]) {
+  for (const command of ['wsl bash -c ./outer.sh', 'wsl ./outer.sh', "wsl bash -c './outer.sh'", 'wsl bash < outer.sh', 'dash ./outer.sh', 'zsh ./outer.sh', './outer.sh', 'bash ./outer.sh']) {
     const v = run(command, nestedFiles);
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
   }
-  const viaTool = run('./outer.sh', nestedFiles);
-  assert.equal(viaTool.decision, 'allow', viaTool.reason);
+  for (const command of ['npm run build', 'wsl npm run build']) {
+    const v = run(command, { '/work/package.json': JSON.stringify({ scripts: { build: './inner.sh' } }), '/work/inner.sh': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${push}`, String.raw`bash -c $'echo hi\r# ; git push origin main'`]) {
     const v = run(command, plain);
