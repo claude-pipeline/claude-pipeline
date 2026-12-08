@@ -4783,12 +4783,14 @@ export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash 
 // that as an escaped CR, so joining the lines would be another text than the one it runs). -> the text with each CR-LF read as LF, else the text as it was (the caller's CARRIAGE_RETURN refusal stands). Never for a
 // typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts; `c` is the command that runs the file, `file` the word the script record names.
 const CRLF_DIRECT_SHEBANG = /^#!\/(?:usr\/)?bin\/(?:bash|sh)$/;
-export function crlfDirectRunText(text, c, { platform, shell } = {}, file = undefined) {
-  if (platform !== 'win32' || shell === 'powershell' || typeof text !== 'string' || !text.includes('\r')) return text;
+// Whether the shell that runs this command may not be this tool's Git Bash: a wrapper (`wsl`, `sudo`, `ssh`), a spawn or a payload text (`bash -c`, `pwsh -Command`) hands it to another. Every script read below such a command is read the same way (the guards carry it as `outsideGitBash`).
+export const leavesGitBash = (c) => c?.wrapped === true || c?.spawn === true || (c?.up ?? []).some((u) => u.kind === 'text');
+export function crlfDirectRunText(text, c, { platform, shell, outsideGitBash } = {}, file = undefined) {
+  if (platform !== 'win32' || shell === 'powershell' || outsideGitBash === true || typeof text !== 'string' || !text.includes('\r')) return text;
   const w = c?.argv?.[0];
   if (typeof w !== 'string' || w !== file || !/[\\/]/.test(w) || /[$`*?[\]{}~]/.test(w)) return text;
-  if (/\.(?:cmd|bat)$/i.test(w) || c.up?.some((u) => u.kind === 'text')) return text; // (cmd.exe runs a batch file by its extension, whatever its first line says; a command inside a payload text (`bash -c`, `wsl bash -c`, `pwsh -Command`) is run by the shell that text goes to, not this tool's)
-  if (c.wrapped === true || c.spawn === true || c.viaRunner || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
+  if (/\.(?:cmd|bat)$/i.test(w)) return text; // (cmd.exe runs a batch file by its extension, whatever its first line says)
+  if (leavesGitBash(c) || c.viaRunner || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
   if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
   const lf = text.replace(/\r\n/g, '\n');
   if (lf.includes('\r')) return text;
