@@ -4777,7 +4777,9 @@ export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells 
 // #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
 export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'.";
 
-// #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends, and Git Bash there reads them as line ends. The text of a FILE (never the typed line, never decoded
+// #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends (and a no-shebang `./x.ps1` / `./x.cmd` read as a script is CRLF by convention). Whether Git Bash
+// reads such a CR as a line end or as a word character is not checked here; either way, in a consistent-CRLF file it can only end a line's last word, so the stripped text holds the same commands (the shell at worst
+// runs a name or argument with a trailing CR, which is not another command the guard missed). The text of a FILE (never the typed line, never decoded
 // text) that uses CRLF consistently is read with each CR-LF as a plain line end. Left as read (so CARRIAGE_RETURN refuses it, as before) when: the platform is not Windows (bash there reads the CR as a word character),
 // any LF has no CR before it (mixed line ends), a backslash directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines), or a CR remains that is not
 // directly before an LF.
