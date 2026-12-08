@@ -180,7 +180,7 @@ export function queueRulesOf(rules) {
 
 const MINUTE = 60_000;
 const DEFAULT_QUEUE_WAIT_MIN = 120;
-const MAX_QUEUE_WAIT_MIN = 360; // also watchQueue's hard ceiling for a queue that keeps moving past the budget
+export const MAX_QUEUE_WAIT_MIN = 360; // also watchQueue's hard ceiling for a queue that keeps moving past the budget
 
 // The budget for one entry's own build before watchQueue reports "still queued": the fill wait, up to three check timeouts (a re-built
 // group or two) and 30 minutes of slack, capped at 6 h. Unknown settings => 2 h. It is NOT a cap on the whole wait: an entry whose queue

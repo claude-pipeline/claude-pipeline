@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, repeatedFailure, restoreHoldLabel, watchQueue, REASON_GROUP_CHECKS, SAME_FAILURE_MESSAGE } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, MAX_QUEUE_WAIT_MIN, queueWaitMs, readQueueRecord, reconcile, repeatedFailure, restoreHoldLabel, watchQueue, REASON_GROUP_CHECKS, SAME_FAILURE_MESSAGE } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -540,5 +540,5 @@ export function createQueueRoute({
     return confirm(await sendEnqueue());
   }
 
-  return { precheck, checkBranch, enqueueAndWatch, reenqueue, budgetMs, budgetMinutes: Math.ceil(budgetMs / 60_000) };
+  return { precheck, checkBranch, enqueueAndWatch, reenqueue, budgetMs, maxMinutes: Math.max(Math.ceil(budgetMs / 60_000), MAX_QUEUE_WAIT_MIN) }; // maxMinutes: the run record's display bound; the watch goes on past the budget while the queue moves, up to the ceiling (#1154)
 }
