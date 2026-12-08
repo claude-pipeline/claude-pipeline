@@ -46,6 +46,7 @@ function evaluate(command, o = {}) {
     pathExists: o.pathExists ?? (() => false),
     ...(o.env && { env: o.env }),
     ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
+    ...(o.platform && { platform: o.platform }), // (#1112: win32 reads a consistent-CRLF script file as LF)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -3080,7 +3081,7 @@ test('#1059: a child git -c after a package runner\'s command word is git\'s opt
 // #1073: bash and zsh read a CR as part of a word and a backslash before it as an escape (not a continuation); the parser reads it as a blank. The guard refuses the text instead of reading it differently.
 test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
   const CR = '\r';
-  const script = (text) => ({ pathExists: (p) => p === resolve('/other/step.sh'), readText: (p) => (p === resolve('/other/step.sh') ? text : null) });
+  const script = (text) => ({ platform: 'linux', pathExists: (p) => p === resolve('/other/step.sh'), readText: (p) => (p === resolve('/other/step.sh') ? text : null) }); // (#1112: linux: win32 reads a consistent-CRLF file as LF)
   const rows = [
     [`echo hi${CR}# ; git push`, {}],
     [`echo hi${CR}# ; bash /other/step.sh`, script('echo other\n')],
@@ -3161,6 +3162,41 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
     assert.equal(iexBash.decision, 'deny', iex);
     assert.match(iexBash.reason, /carriage return/, iex);
+  }
+});
+
+// #1112: on a Windows checkout with core.autocrlf=true every script has CRLF line ends. Failure caught: every `bash scripts/x.sh` / `source x.sh` was refused with advice to remove a carriage return the typed command does not contain.
+test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stays judged; mixed, backslash-CRLF, lone-CR files and typed CRs stay refused', () => {
+  const CR = '\r';
+  const P = resolve('/other/step.sh');
+  const file = (text, platform) => ({ platform, pathExists: (p) => p === P, readText: (p) => (p === P ? text : null) });
+  const push = `git ${'push'} origin ${'main'}`;
+  // allow: a harmless consistent-CRLF script on win32
+  for (const command of ['bash /other/step.sh', 'source /other/step.sh']) {
+    const v = evaluate(command, file(`echo one${CR}\necho two # note${CR}\n`, 'win32'));
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // judged: the stripped text is what is judged (a push inside it is still refused, and not as a carriage return)
+  const judged = evaluate('bash /other/step.sh', file(`echo one${CR}\n${push}${CR}\n`, 'win32'));
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny: mixed line ends, a backslash before a CR-LF (bash: an escaped CR, no continuation; stripped, the lines would join), a lone CR
+  for (const text of [`echo one${CR}\necho two\n`, `echo one\necho two${CR}\n`, `echo a \\${CR}\n${push}${CR}\n`, `echo one${CR}two${CR}\n`, `echo one${CR}`]) {
+    const v = evaluate('bash /other/step.sh', file(text, 'win32'));
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: off Windows bash reads the CR as a word character
+  for (const platform of ['linux', 'darwin']) {
+    const v = evaluate('bash /other/step.sh', file(`echo one${CR}\necho two${CR}\n`, platform));
+    assert.equal(v.decision, 'deny', platform);
+    assert.match(v.reason, /carriage return/, platform);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${push}`, `echo a \\${CR}\n${push}`, String.raw`bash -c $'echo hi\r# ; ${push}'`]) {
+    const v = evaluate(command, { platform: 'win32' });
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
   }
 });
 

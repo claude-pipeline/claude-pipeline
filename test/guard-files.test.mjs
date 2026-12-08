@@ -3209,6 +3209,42 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
   }
 });
 
+// #1112: on a Windows checkout with core.autocrlf=true every script has CRLF line ends. Failure caught: every `bash scripts/x.sh` / `source x.sh` was refused with advice to remove a carriage return the typed command does not contain.
+test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stays judged; mixed, backslash-CRLF, lone-CR files and typed CRs stay refused', () => {
+  const CR = '\r';
+  const CFG = 'C:/Users/u/.claude';
+  const cp = `cp C:/work/x ${CFG}/settings.json`;
+  const run = (command, text, o) => evaluateBashForFiles(command, { ...o, cwd: o.platform === 'win32' ? 'C:\\work' : '/work', ...withFiles746({ 'C:/other/step.sh': text, '/other/step.sh': text, 'C:/work/x': 'x', '/work/x': 'x' }) });
+  const WINP = { ...WIN, home: 'C:\\Users\\u' };
+  // allow: a harmless consistent-CRLF script on win32 (bash and source)
+  for (const command of ['bash C:/other/step.sh', 'source C:/other/step.sh']) {
+    const v = run(command, `echo one${CR}\necho two # note${CR}\n`, WINP);
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // judged: the stripped text is what is judged (a write to a guarded file inside it is still refused, and not as a carriage return)
+  const judged = run('bash C:/other/step.sh', `echo one${CR}\n${cp}${CR}\n`, WINP);
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny: mixed line ends, a backslash before a CR-LF (bash: an escaped CR, no continuation; stripped, the lines would join), a lone CR
+  for (const text of [`echo one${CR}\necho two\n`, `echo one\necho two${CR}\n`, `echo a \\${CR}\n${cp}${CR}\n`, `echo one${CR}two${CR}\n`, `echo one${CR}`]) {
+    const v = run('bash C:/other/step.sh', text, WINP);
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: off Windows bash reads the CR as a word character
+  for (const o of [LINUX, { ...LINUX, platform: 'darwin' }]) {
+    const v = run('bash /other/step.sh', `echo one${CR}\necho two${CR}\n`, o);
+    assert.equal(v.decision, 'deny', o.platform);
+    assert.match(v.reason, /carriage return/, o.platform);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${cp}`, `echo a \\${CR}\n${cp}`, String.raw`bash -c $'echo hi\r# ; ${cp}'`]) {
+    const v = run(command, 'echo ok\n', WINP);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+});
+
 // #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full
 // timestamps, log to /dev/null) was refused because the child's `T` was read as util-linux's --log-timing option; `l` is no util-linux option, so util-linux refuses to run and writes nothing.
 test('#1001: a BSD child\'s option cluster with a letter util-linux does not know is no util-linux log file; a real util-linux write stays refused', () => {
