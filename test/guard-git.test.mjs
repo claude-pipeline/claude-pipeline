@@ -3260,7 +3260,7 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
   const startup = run('bash -l -c true', { '/home/u/.bash_profile': './helper.sh\n', '/work/helper.sh': crlf('#!/bin/bash', 'echo ok') });
   assert.equal(startup.decision, 'deny');
   assert.match(startup.reason, /carriage return/);
-  for (const typedLine of [undefined, false]) {
+  for (const typedLine of [null, false]) {
     const mcp = run('./x.sh', plain, 'win32', typedLine);
     assert.equal(mcp.decision, 'deny', String(typedLine));
     assert.match(mcp.reason, /carriage return/, String(typedLine));
