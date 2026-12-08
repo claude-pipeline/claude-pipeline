@@ -123,7 +123,7 @@ pipeline worktrees holding [--purge] [--json]        # list holding batches + re
    pushed from another checkout — so the old "HEAD == PR head" rule wrongly blocked them.)
 5. **Nothing unique in the folder.** `git status --porcelain=v1 --ignored --untracked-files=all` plus a full tree walk:
    any tracked change or `??` path ⇒ kept; every ignored path must match `delete` or `archive`; anything else (including
-   `.env*`, `HANDOFF*.md`, `*.patch`, a real `.superpowers/` directory) ⇒ kept. A `.superpowers` **symlink** into
+   `.env*`, `HANDOFF*.md`, `*.patch` (the pipeline's own `.review/round-N/diff.patch`, `fable-diff.patch` and `substitute/diff.patch` excepted: archived like the rest of `.review/`), a real `.superpowers/` directory) ⇒ kept. A `.superpowers` **symlink** into
    `~/claude-notes` is allowed (removal unlinks only). All paths `realpath`-contained in the worktree; symlinks never
    followed.
 6. **Not in use.** Not locked; no process cwd/fd inside (`/proc/*/cwd`, `/proc/*/fd` on Linux; one `lsof -n -P -w -F pfn` on macOS, fail-closed — spawn failure, timeout, exit status other than 0/1, or our own pid missing an absolute cwd (positive control) ⇒ "cannot check" ⇒ kept; Windows stays unavailable); no Claude transcript modified in
