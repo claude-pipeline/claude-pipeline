@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, leavesGitBash, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -422,7 +422,6 @@ function makeCtx(opts) {
   };
   return {
     platform, homeNative, homePosix, cwd, api, roots, lexRoots, ancestors, lexAncestors, ci,
-    outsideGitBash: opts._outsideGitBash === true, // (#1112: below a command another shell may run, see leavesGitBash)
     shell: opts._depth ? 'bash' : opts.shell === 'powershell' ? 'powershell' : 'bash', // the tool's shell (PowerShell only at the top level, see pipelineToolInRaw)
     // (R2-B2) the plugin folders outside a .claude*/plugins folder, from the real installed_plugins.json of each account config dir (read once, when a path is first judged)
     surfaceDirs: (() => {
@@ -4541,7 +4540,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
   checkDeadline(ctx.budget);
-  const text = sf.kind === 'exec' && !sf.candidate && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
+  const text = sf.kind === 'exec' && !sf.candidate && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file, (opts._depth ?? 0) === 0) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if (sf.kind === 'shell' || sf.whole) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified`);
@@ -5701,7 +5700,7 @@ function evaluateBashForFilesFrame(command, opts) {
         const sfj = sf;
         let v;
         try {
-          v = judgeScriptFile(sfj, sdirsNow(), ctx, { ...withLineVars(opts, c), ...(leavesGitBash(c) ? { _outsideGitBash: true } : {}) }, scanRaw); // (R15-F1: the word after the wrappers; #1112: what it runs is read by the shell the wrapper starts)
+          v = judgeScriptFile(sfj, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); // (R15-F1: the word after the wrappers)
         } finally {
           ctx.execCmd = outer;
         }

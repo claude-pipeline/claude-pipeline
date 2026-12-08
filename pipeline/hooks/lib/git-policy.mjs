@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, leavesGitBash, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1703,7 +1703,7 @@ function checkScriptFile(sf, dir, ctx, level) {
       if (v) return v;
     }
   }
-  const text = sf.kind === 'exec' && !sf.candidate && !sf.sourced && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
+  const text = sf.kind === 'exec' && !sf.candidate && !sf.sourced && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file, level === 0) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if ((sf.kind === 'shell' || sf.whole) && ctx.pathExists(abs)) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified.`);
@@ -4058,13 +4058,10 @@ function evalString(str, startDir, ctx, level, child = false) {
         // (a program run by path is judged with the command that runs it: its shebang may name a shell, which reads startup files of its own)
         const outer = ctx.execCmd;
         ctx.execCmd = sf.kind === 'exec' ? { c, cmds } : null;
-        const outsideOuter = ctx.outsideGitBash;
-        if (leavesGitBash(c)) ctx.outsideGitBash = true; // (#1112: what it runs is read by the shell the wrapper starts)
         try {
           verdict = withPrefixEnv(c, ctx, () => checkScriptFile(sf, dir, ctx, level));
         } finally {
           ctx.execCmd = outer;
-          ctx.outsideGitBash = outsideOuter;
         }
       }
       // script text that reaches a shell without being named (`bash < f.sh`, `cat f.sh | bash`, `eval "$(cat f.sh)"`): its files are judged like `bash f.sh`

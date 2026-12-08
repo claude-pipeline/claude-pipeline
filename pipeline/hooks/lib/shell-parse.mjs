@@ -4781,16 +4781,16 @@ export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash 
 // the command word IS the script path (it holds a / or \, no expansion, not a .cmd / .bat file: cmd.exe runs those), typed with nothing in front of it (no wrapper, no assignment, not inside a `bash -c` / `pwsh -Command` text), and the file's first line names a fixed shell (`#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/bash`,
 // `#!/usr/bin/sh`: no option, no other word) or there is no shebang (Git Bash then runs it itself). The line ends must be consistently CR-LF (every LF has a CR before it, no other CR, no backslash before a CR-LF: bash reads
 // that as an escaped CR, so joining the lines would be another text than the one it runs). -> the text with each CR-LF read as LF, else the text as it was (the caller's CARRIAGE_RETURN refusal stands). Never for a
-// typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts; `c` is the command that runs the file, `file` the word the script record names.
+// typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts, and never below the typed line's own script: a script that script runs, a feed, a package script or any other nested
+// evaluation keeps the refusal (another shell may run it: wsl, dash, npm's script shell, and the guard cannot tell which). `c` is the command that runs the file, `file` the word the script record names, `typedLine` whether
+// the file is read for a command of the typed line itself (evaluation depth 0).
 const CRLF_DIRECT_SHEBANG = /^#!\/(?:usr\/)?bin\/(?:bash|sh)$/;
-// Whether the shell that runs this command may not be this tool's Git Bash: a wrapper (`wsl`, `sudo`, `ssh`), a spawn or a payload text (`bash -c`, `pwsh -Command`) hands it to another. Every script read below such a command is read the same way (the guards carry it as `outsideGitBash`).
-export const leavesGitBash = (c) => c?.wrapped === true || c?.spawn === true || (c?.up ?? []).some((u) => u.kind === 'text');
-export function crlfDirectRunText(text, c, { platform, shell, outsideGitBash } = {}, file = undefined) {
-  if (platform !== 'win32' || shell === 'powershell' || outsideGitBash === true || typeof text !== 'string' || !text.includes('\r')) return text;
+export function crlfDirectRunText(text, c, { platform, shell } = {}, file = undefined, typedLine = false) {
+  if (platform !== 'win32' || shell === 'powershell' || typedLine !== true || typeof text !== 'string' || !text.includes('\r')) return text;
   const w = c?.argv?.[0];
   if (typeof w !== 'string' || w !== file || !/[\\/]/.test(w) || /[$`*?[\]{}~]/.test(w)) return text;
   if (/\.(?:cmd|bat)$/i.test(w)) return text; // (cmd.exe runs a batch file by its extension, whatever its first line says)
-  if (leavesGitBash(c) || c.viaRunner || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
+  if (c.wrapped === true || c.spawn === true || c.viaRunner || (c.up ?? []).some((u) => u.kind === 'text') || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
   if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
   const lf = text.replace(/\r\n/g, '\n');
   if (lf.includes('\r')) return text;
