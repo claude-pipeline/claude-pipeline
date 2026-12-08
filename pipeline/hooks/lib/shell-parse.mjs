@@ -4775,7 +4775,25 @@ export function withoutComments(src, maxDepth, expired) {
 export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells read differently (a backslash-newline or a carriage return in its body or delimiter), so it cannot be said what is body text and what is a command. Rewrite it with a plain delimiter and no trailing backslash or carriage return in the body (or write the text to a file first).';
 
 // #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
-export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'.";
+export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'. A script file saved with CRLF line ends: save it with LF line ends, or (on Windows) run it directly as ./x.sh with #!/bin/bash (or no shebang).";
+
+// #1112: the one script file read as LF on Windows. Git Bash reads CR-LF as a line end, so a script saved with CRLF (core.autocrlf=true) runs; the guards still refuse it (#1073) unless PATH plays no part in which program runs it:
+// the command word IS the script path (it holds a / or \, no expansion), typed with nothing in front of it (no wrapper, no assignment), and the file's first line names a fixed shell (`#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/bash`,
+// `#!/usr/bin/sh`: no option, no other word) or there is no shebang (Git Bash then runs it itself). The line ends must be consistently CR-LF (every LF has a CR before it, no other CR, no backslash before a CR-LF: bash reads
+// that as an escaped CR, so joining the lines would be another text than the one it runs). -> the text with each CR-LF read as LF, else the text as it was (the caller's CARRIAGE_RETURN refusal stands). Never for a
+// typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts; `c` is the command that runs the file, `file` the word the script record names.
+const CRLF_DIRECT_SHEBANG = /^#!\/(?:usr\/)?bin\/(?:bash|sh)$/;
+export function crlfDirectRunText(text, c, { platform, shell } = {}, file = undefined) {
+  if (platform !== 'win32' || shell === 'powershell' || typeof text !== 'string' || !text.includes('\r')) return text;
+  const w = c?.argv?.[0];
+  if (typeof w !== 'string' || w !== file || !/[\\/]/.test(w) || /[$`*?[\]{}~]/.test(w)) return text;
+  if (c.wrapped === true || c.spawn === true || c.viaRunner || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
+  if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
+  const lf = text.replace(/\r\n/g, '\n');
+  if (lf.includes('\r')) return text;
+  if (lf.startsWith('#!') && !CRLF_DIRECT_SHEBANG.test(lf.split('\n', 1)[0])) return text;
+  return lf;
+}
 
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;
