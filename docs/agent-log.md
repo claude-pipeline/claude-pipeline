@@ -459,3 +459,4 @@ full record.
 - 2026-12-07 · #1177 · worktrees prune archives the pipeline's own .review patch files instead of keeping the worktree (#1176) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1206 runs (394 high)
 - 2026-12-08 · #1178 · P merge keeps waiting while a queued PR is still moving in GitHub's merge queue (#1154) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1237 runs (408 high)
 - 2026-12-08 · #1180 · Flaky Windows test: give the Codex retry-succeeds cases room to finish (#1108) · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1201 runs (392 high)
+- 2026-12-08 · #1181 · Guards: read a consistent-CRLF script file as LF on Windows (#1112) · risk high · rounds 6 · arbiter 6 (opus 5) · needs-human · Codex 7d: 1203 runs (393 high)
