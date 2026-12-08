@@ -121,7 +121,7 @@ const removalSeams = (env) => ({ notify: defaultNotify({ env, event: 'queue-remo
 // An entry already exists (a re-run, or a restarted job): watch it, with the run record showing it. Nothing is gated again and nothing is enqueued.
 async function watchOnly({ route, gh, pr, head }) {
   const recorder = createRunRecorder({ gh, pr });
-  recorder.update({ step: 'merge', outcome: null, head, inFlight: inFlightSince(recorder, 'merge', route.budgetMinutes + 15) }, { initialStep: 'merge' });
+  recorder.update({ step: 'merge', outcome: null, head, inFlight: inFlightSince(recorder, 'merge', route.maxMinutes + 15) }, { initialStep: 'merge' });
   let result;
   try {
     result = await route.enqueueAndWatch({ watchOnly: true });
@@ -335,7 +335,7 @@ export const run = guarded(async (argv, ctx) => {
     const recorder = createRunRecorder({ gh, pr });
     recorder.update({
       step: 'merge', outcome: null, head: gate.head,
-      inFlight: inFlightSince(recorder, 'merge', queue.on ? route.budgetMinutes + 15 : 2 * config.merge.wait_minutes + 15),
+      inFlight: inFlightSince(recorder, 'merge', queue.on ? route.maxMinutes + 15 : 2 * config.merge.wait_minutes + 15),
     }, { initialStep: 'merge' });
     const attempt = async () => {
       // 3a. The live gate ran slow probes after it read the PR: look at GitHub once more, right before the merge command.
