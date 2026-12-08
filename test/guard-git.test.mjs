@@ -3236,6 +3236,15 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     assert.equal(v.decision, 'deny', command);
     assert.match(v.reason, /carriage return/, command);
   }
+  // deny: a script run from outside this tool's Git Bash (wsl, a payload text) reads the scripts it runs there too, so its CRLF inner script keeps the refusal; the same outer script run directly stays allowed (R2-B2)
+  const nestedFiles = { '/work/outer.sh': 'echo hi\n./inner.sh\n', '/work/inner.sh': body };
+  for (const command of ['wsl bash -c ./outer.sh', 'wsl ./outer.sh', "wsl bash -c './outer.sh'"]) {
+    const v = run(command, nestedFiles);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  const viaTool = run('./outer.sh', nestedFiles);
+  assert.equal(viaTool.decision, 'allow', viaTool.reason);
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${push}`, String.raw`bash -c $'echo hi\r# ; git push origin main'`]) {
     const v = run(command, plain);
