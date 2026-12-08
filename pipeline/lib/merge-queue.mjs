@@ -516,7 +516,7 @@ const CONFIRM_TRIES = 6; // after a dequeue: look this many times (pollMs apart,
 // rollback issues). NEVER exemptHold: once the entry exists the lifted label is off, so a needs-human on the PR now is a NEW hold.
 // A blocker => gh.dequeue, then confirm the entry left (a merge in that race is reported as merged, with a warning). A poll that throws
 // is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore, UNLESS the queue is still moving
-// (#1154): the entry is visible and its picture (the heartbeat's signature) changed within stallMs, so the watch goes on, until the
+// (#1154): the entry is visible and its picture changed within stallMs (state / position / group commit per poll, the check summary per beat; an unreadable check read is not a change), so the watch goes on, until the
 // picture is stalled for stallMs or MAX_QUEUE_WAIT_MIN have passed since the start; then `still-queued`, with the reason in the log line.
 // Ends the record only where nothing else is owed: merged, or blocked when no lifted label is left to restore. A removal is noted on the
 // record (once); what to do about it (re-queue, restore) stays with the caller.
@@ -531,7 +531,10 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
   let lastBeat = startedAt;
   let signature = null; // what the last beat saw; the stall clock runs while it stays the same
   let stallFrom = startedAt;
-  let lastChange = null; // when the signature last CHANGED (never reset by a stall warning); null until a change is seen
+  let lastChange = null; // when the entry's picture last CHANGED (never reset by a stall warning); null until a change is seen
+  let pollSig = null; // state | position | group commit as of the last poll: a change is seen on every poll, not only on a beat
+  let checkSig = null; // the group commit's check signature as of the last beat
+  let goodChecks = null; // the last check signature that was read, with its group commit: a failed read keeps it (a blip is not a change)
   let stopReason = null; // why the watch ran on past the budget and then stopped (log only)
   const ceiling = startedAt + MAX_QUEUE_WAIT_MIN * 60_000;
   const watched = () => {
@@ -558,7 +561,7 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       const moved = entry !== null && lastChange !== null && now() - lastChange < stallMs;
       left = ceiling - now();
       if (!moved || left <= 0) {
-        if (lastChange !== null) stopReason = moved ? `the ${MAX_QUEUE_WAIT_MIN / 60} h ceiling` : `the queue showed no change for ${minutesSince(lastChange)} min`;
+        if (lastChange !== null) stopReason = moved ? `the ${MAX_QUEUE_WAIT_MIN / 60} h ceiling` : entry === null ? 'the entry is not visible in the merge queue' : `the queue showed no change for ${minutesSince(lastChange)} min`;
         return finish({ state: 'still-queued', position });
       }
     }
@@ -584,17 +587,21 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       let summary = { text: 'group not built yet', signature: '' };
       if (entry.headCommit) {
         let read;
+        let readFailed = false;
         try {
           read = checkSummary(gh, entry.headCommit);
+          goodChecks = { commit: entry.headCommit, signature: read.signature };
         } catch {
-          read = { text: 'checks unreadable', signature: 'unreadable' };
+          read = { text: 'checks unreadable', signature: goodChecks?.commit === entry.headCommit ? goodChecks.signature : 'unreadable' };
+          readFailed = true;
         }
         summary = { text: `group commit ${entry.headCommit.slice(0, 12)}: ${read.text}`, signature: read.signature };
       }
+      if (checkSig !== null && summary.signature !== checkSig) lastChange = now(); // (state, position and group commit are compared per poll)
+      checkSig = summary.signature;
       log(`PR #${pr} queued ${mins} min: ${entry.state}, position ${entry.position}, ${summary.text}${pollFailed ? ' (last known state: the latest poll failed)' : ''}`);
       const sig = [entry.state, entry.position, entry.headCommit ?? '', summary.signature].join('|');
       if (sig !== signature) {
-        if (signature !== null) lastChange = now(); // a real change, not the first look
         signature = sig;
         stallFrom = now();
       } else if (now() - stallFrom >= stallMs) {
@@ -621,6 +628,9 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     position = r.entry.position;
     entry = r.entry;
     seen = true;
+    const sig = [entry.state, entry.position, entry.headCommit ?? ''].join('|');
+    if (pollSig !== null && sig !== pollSig) lastChange = now(); // the first look is the baseline, not a change
+    pollSig = sig;
     const view = gh.prView(pr, ['state', 'labels', ...(check.fields ?? [])]);
     const problems = await check(view);
     if (problems.length === 0) return null;
