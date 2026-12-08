@@ -3305,6 +3305,34 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   const wslLogin = profile('wsl bash -lc :');
   assert.equal(wslLogin.decision, 'deny');
   assert.match(wslLogin.reason, /carriage return/);
+  // R4: the PATH move is judged in the order the shell runs the commands, across the texts they run. Failure caught: a PATH exported in a sourced or an outer text (or a bash replaced by an alias / function)
+  // went unseen, so Cygwin's bash read a CR-LF script as Git Bash does and the guard stopped at an `exit` that Cygwin reads as another word
+  const PM = '/c/cygwin64/bin';
+  const pm = (command, files) => evaluateBashForFiles(command, { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/other/step.sh': `echo one${CR}\nexit${CR}\n${cp}${CR}\n`, 'C:/work/x': 'x', ...files }) });
+  for (const [command, files] of [
+    ['source C:/other/env.sh; bash C:/other/step.sh', { 'C:/other/env.sh': `export PATH=${PM}:$PATH\n` }], // R4-F1: the sourced file moves PATH for the line's later command
+    ['bash C:/other/outer.sh', { 'C:/other/outer.sh': `export PATH=${PM}:$PATH\nbash C:/other/step.sh\n` }], // R4-B1: the outer text moved it before the nested script
+    [`export PATH=${PM}:$PATH; source C:/other/outer.sh`, { 'C:/other/outer.sh': 'bash C:/other/step.sh\n' }],
+    [`for i in 1 2; do bash C:/other/step.sh; export PATH=${PM}:$PATH; done`, {}], // a loop body: the second pass runs after the move
+    [`bash() { ${PM}/bash.exe "$@"; }; bash C:/other/step.sh`, {}],
+    [`alias bash=${PM}/bash.exe; bash C:/other/step.sh`, {}],
+  ]) {
+    const v = pm(command, files);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // (source stays the current shell's: a PATH move leaves it allowed. A binding AFTER a bash keeps that bash's allowance: R4-B2)
+  const harmless = { 'C:/other/step.sh': `echo one${CR}\n` };
+  assert.equal(pm(`export PATH=${PM}:$PATH; source C:/other/step.sh`, harmless).decision, 'allow');
+  const later = pm(`bash C:/other/step.sh && export PATH=/x:$PATH`, harmless);
+  assert.equal(later.decision, 'allow', later.reason);
+  // R4-B3: the shebang's own shell reads the login profile of a program run by path; `#!/bin/bash -l` keeps the allowance of the run
+  const shebangLogin = (shebang) => evaluateBashForFiles('C:/other/outer', { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/other/outer': `${shebang}\necho hi\n`, 'C:/Users/u/.bash_profile': `echo hi${CR}\n`, 'C:/work/x': 'x' }) });
+  const shebangOk = shebangLogin('#!/bin/bash -l');
+  assert.equal(shebangOk.decision, 'allow', shebangOk.reason);
+  const shebangCyg = shebangLogin('#!/c/cygwin64/bin/bash.exe -l');
+  assert.equal(shebangCyg.decision, 'deny');
+  assert.match(shebangCyg.reason, /carriage return/);
 });
 
 // #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop

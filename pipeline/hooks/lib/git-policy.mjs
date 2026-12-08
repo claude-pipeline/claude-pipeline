@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, notePathMove, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1737,7 +1737,7 @@ function judgeScriptText(text, sf, abs, dir, ctx, level) {
     const sh = kind === 'shell' && ctx.execCmd ? shebangShell(text) : null;
     if (sh) {
       const { c, cmds } = ctx.execCmd;
-      const v = judgeStartupList(startupFilesOf({ ...c, argv: [...sh, abs] }, cmds, { env: ctx.env, inherited: (n) => knownValues(ctx, n) }), c, dir, ctx, level);
+      const v = judgeStartupList(startupFilesOf({ ...c, argv: [...sh, abs], crlfRun: sf.crlfRun === true && gitBashShebang(text) }, cmds, { env: ctx.env, inherited: (n) => knownValues(ctx, n) }), c, dir, ctx, level);
       if (v) return v;
     }
   }
@@ -2421,7 +2421,7 @@ function judgeStartupList(list, c, dir, ctx, level) {
     const v = withPrefixEnv(c, ctx, () => {
       // a clean verdict is reused only in the very same state (it depends on the variables, branches and config the line has set so far, and on
       // what the line may have written), never for a run-time name
-      const key = st.ambiguous ? null : `${st.file}\u0000${unmodelledBefore(ctx.writeFrames)}\u0000${stateFingerprint(ctx, dir, level)}\u0000${ctx.crlfOk === true && st.crlfRun === true}`;
+      const key = st.ambiguous ? null : `${st.file}\u0000${unmodelledBefore(ctx.writeFrames)}\u0000${stateFingerprint(ctx, dir, level)}\u0000${ctx.crlfOk === true && st.crlfRun === true}\u0000${ctx.budget.pathMoved === true}`;
       if (key !== null) {
         if (ctx.budget.startupOk.has(key)) {
           // Why: a sourced startup file (BASH_ENV=rc) leaves its variables, branch and config behind for the script that follows: a memo hit replays them (same state in, same state out)
@@ -2452,7 +2452,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
     gitAliases: { ...ctx.gitAliases }, ghAliases: { ...ctx.ghAliases }, branches: new Map(ctx.branches),
   };
   // the shell starts where the command runs (`cd sub && NVM_DIR=d bash -l`); an unknown directory (null) makes a relative name in the file unknowable
-  const key = `${st.file}\u0000${stateFingerprint(fresh, dir, 0)}\u0000${ctx.crlfOk === true && st.crlfRun === true}`; // (#1112: the text is read with CR-LF as a line end only for a runner that allows it)
+  const key = `${st.file}\u0000${stateFingerprint(fresh, dir, 0)}\u0000${ctx.crlfOk === true && st.crlfRun === true}\u0000${ctx.budget.pathMoved === true}`; // (#1112: the text is read with CR-LF as a line end only for a runner that allows it)
   const memo = (ctx.budget.implicitStartup ??= new Map());
   // The file runs in the same repository as the line: a branch it switches, config it changes and aliases it defines are real, so what the
   // judgement changed in its copy is carried back into the line's state (the memo keeps it with the verdict: same state in, same state out).
@@ -3887,7 +3887,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (i >= cmds.length) break;
     const c = cmds[i];
-    ctx.crlfOk = crlfBase === true && crlfRunOf(c, null, cmds); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
+    ctx.crlfOk = crlfBase === true && crlfRunOf(c, null, cmds, ctx.budget); notePathMove(c, ctx.budget); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
     if (chdirBase !== undefined) { dir = chdirBase; chdirBase = undefined; }
     if (dir !== null) lostBySource = false;
     ctx.dirLostBySource = lostBySource && dir === null;
@@ -4052,7 +4052,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       }
       const withPath = (rec) => { if (sourcePathSearch(rec, c.argv, cmds)) { rec.ambiguous = true; rec.words ??= [rec.file]; rec.pathSearch = true; } if (rec.words?.some(isEqualsWord) || rec.pathSearch) rec.pathValues = pathValuesOf(c, cmds, { env: ctx.env, inherited: (n) => knownValues(ctx, n) }); return rec; }; // (zsh `=tool`: the PATH directories to look in)
       if (sf) withPath(sf);
-      ctx.crlfOk = crlfBase === true && crlfRunOf(c, sf, cmds);
+      ctx.crlfOk = crlfBase === true && crlfRunOf(c, sf, cmds, ctx.budget);
       if (sf) sf.crlfRun = ctx.crlfOk;
       // #746 item 5: bash, sh and dash split an unquoted variable on blanks (the guard otherwise reads the line as zsh, which does not): only for a script FILE they run, never a source, a candidate or a `-c` text
       if (sf && sf.kind === 'shell' && !sf.sourced && !sf.candidate && !sf.ambiguous && SPLITTING_SHELLS.has(name)) sf.splits = true;

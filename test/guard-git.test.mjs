@@ -3260,6 +3260,34 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   const wslLogin = profile('wsl bash -lc :', 'win32');
   assert.equal(wslLogin.decision, 'deny');
   assert.match(wslLogin.reason, /carriage return/);
+  // R4: the PATH move is judged in the order the shell runs the commands, across the texts they run. Failure caught: a PATH exported in a sourced or an outer text (or a bash replaced by an alias / function)
+  // went unseen, so Cygwin's bash read a CR-LF script as Git Bash does and the guard stopped at an `exit` that Cygwin reads as another word
+  const PM = '/c/cygwin64/bin';
+  const ENV = resolve('/other/env.sh');
+  const pm = (command, files) => evaluate(command, { platform: 'win32', pathExists: (p) => p === P || p in files, readText: (p) => (p === P ? `echo one${CR}\nexit${CR}\n${push}${CR}\n` : files[p] ?? null) });
+  for (const [command, files] of [
+    ['source /other/env.sh; bash /other/step.sh', { [ENV]: `export PATH=${PM}:$PATH\n` }], // R4-F1: the sourced file moves PATH for the line's later command
+    ['bash /other/outer.sh', { [O]: `export PATH=${PM}:$PATH\nbash /other/step.sh\n` }], // R4-B1: the outer text moved it before the nested script
+    [`export PATH=${PM}:$PATH; source /other/outer.sh`, { [O]: 'bash /other/step.sh\n' }],
+    [`for i in 1 2; do bash /other/step.sh; export PATH=${PM}:$PATH; done`, {}], // a loop body: the second pass runs after the move
+    [`alias bash=${PM}/bash.exe; bash /other/step.sh`, {}],
+  ]) {
+    const v = pm(command, files);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // (source stays the current shell's: a PATH move leaves it allowed. A binding AFTER a bash keeps that bash's allowance: R4-B2)
+  const harmlessStep = (command) => evaluate(command, file(`echo one${CR}\n`, 'win32'));
+  assert.equal(harmlessStep(`export PATH=${PM}:$PATH; source /other/step.sh`).decision, 'allow');
+  const later = harmlessStep('bash /other/step.sh && export PATH=/x:$PATH');
+  assert.equal(later.decision, 'allow', later.reason);
+  // R4-B3: the shebang's own shell reads the login profile of a program run by path; `#!/bin/bash -l` keeps the allowance of the run
+  const shebangLogin = (shebang) => evaluate('/other/outer', { platform: 'win32', pathExists: (p) => [OUT, PROFILE].includes(p), readText: (p) => (p === OUT ? `${shebang}\necho hi\n` : p === PROFILE ? `echo hi${CR}\n` : null) });
+  const shebangOk = shebangLogin('#!/bin/bash -l');
+  assert.equal(shebangOk.decision, 'allow', shebangOk.reason);
+  const shebangCyg = shebangLogin('#!/c/cygwin64/bin/bash.exe -l');
+  assert.equal(shebangCyg.decision, 'deny');
+  assert.match(shebangCyg.reason, /carriage return/);
 });
 
 // #1029: util-linux reads `c` inside a short-option cluster as the command text (`script -qc"..." /dev/null`). Failure caught: the glued text was never judged, so a push to main inside it was allowed.

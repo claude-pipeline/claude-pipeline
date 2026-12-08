@@ -2745,7 +2745,7 @@ export function startupFilesOf(cmd, cmds = [], { env = {}, inherited = () => [],
     if (file === '' || out.some((o) => o.file === file)) return;
     const rec = /[$`]/.test(file) ? { kind: 'shell', file, ambiguous: true, words: [file] } : { kind: 'shell', file };
     if (home) rec.home = true;
-    if (shell && (name === 'bash' || name === 'sh') && crlfRunOf(cmd, null, cmds)) rec.crlfRun = true; // (#1112: a startup file of a bare bash / sh that no wrapper started)
+    if (shell && (name === 'bash' || name === 'sh') && (cmd.crlfRun === true || crlfRunOf(cmd, null, cmds))) rec.crlfRun = true; // (#1112: a startup file of a bare bash / sh that no wrapper started, or of the shebang shell of a run the caller marked crlfRun; the PATH state is the caller's ctx.crlfOk)
     out.push(implicit ? { ...rec, implicit: true } : rec);
   };
   const isHome = (d) => typeof env.HOME === 'string' && env.HOME !== '' && !/[$`~]/.test(d) && d.replace(/\/+$/, '') === env.HOME.replace(/\/+$/, '');
@@ -4794,14 +4794,24 @@ export function crlfFileText(text, platform) {
 }
 export const gitBashTool = (shell, platform) => platform === 'win32' && shell !== 'powershell';
 // `sf`: the script-file record of this command, when it has one. A command's own words only: a record copied from elsewhere (a feed, a candidate) has no mark and is read as it is
-// `cmds`: the commands of the line: a line that binds PATH (`PATH=/c/cygwin64/bin bash x`, an earlier `export PATH=...`) no longer knows which `bash` / `sh` (or which `env` shebang shell) runs, so a command that starts one gets no allowance
-export function crlfRunOf(cmd, sf, cmds = []) {
+// `cmds`: the commands of the text; `st`: the state the whole evaluation shares (the budget), whose `pathMoved` the walkers set (notePathMove) at each command they reach. A command that binds PATH (an env prefix, an assignment, `export PATH=...`) or names bash / sh to an alias
+// or a hash no longer lets a bare `bash` / `sh` (or an `env` shebang shell) mean Git Bash's, so a command that starts one AFTER it gets no allowance; one before it keeps it (R4-B2). The mark is sticky and shared, so a binding made in a sourced file or an outer script is seen by
+// the commands that follow it in the other text (R4-B1, R4-F1). Where order cannot be trusted -- a command in a loop, function or trap body, a text with a function definition, an eval or a trap, a cut-short or unmatched parse, a command not in `cmds` -- any such binding in the text counts
+export const movesRunner = (c) => lineBindsPath([c]) || (['alias', 'hash'].includes(base(c.argv?.[0] ?? '')) && c.argv.slice(1).some((a) => /^(?:ba)?sh(?:=|$)/.test(a)));
+export const notePathMove = (c, st) => { if (st && movesRunner(c)) st.pathMoved = true; };
+function runnerMoved(cmd, cmds, st) {
+  if (st?.pathMoved === true) return true;
+  const at = cmds.indexOf(cmd);
+  const unordered = at < 0 || cmds.ctlBroken || cmds.truncated || cmds.fns?.size > 0 || cmd.ctl?.loop || cmd.ctl?.fn || cmd.ctl?.trap || cmds.some((c) => ['eval', 'trap'].includes(base(c.argv?.[0] ?? '')));
+  return (unordered ? cmds : cmds.slice(0, at + 1)).some(movesRunner) || [...(cmds.fns ?? [])].some((n) => n === 'bash' || n === 'sh');
+}
+export function crlfRunOf(cmd, sf, cmds = [], st = null) {
   const argv = cmd?.argv;
   const typed = cmd?.typed;
   if (!argv?.length || cmd.wrapped === true || cmd.depth > 0 || !Array.isArray(typed) || typed[0] !== argv[0]) return false;
   const name = argv[0];
   if (name === 'source' || name === '.') return true;
-  if (lineBindsPath(cmds)) return false;
+  if (runnerMoved(cmd, cmds, st)) return false;
   if (name === 'bash' || name === 'sh') return true;
   return sf?.kind === 'exec' && sf.file === name && name.includes('/') && !/[$`=]/.test(name);
 }
