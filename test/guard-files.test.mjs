@@ -3209,6 +3209,81 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
   }
 });
 
+// #1112: on a Windows checkout with core.autocrlf=true every script FILE has CRLF line ends, and Git Bash reads them as LF. Failure caught: every `./scripts/x.sh` was refused with advice to remove a carriage return the typed
+// command does not hold. Only the form where PATH plays no part is read as LF (the command word is the script path, nothing in front of it, a fixed runner); every other form keeps the #1073 refusal.
+test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) is read as LF and still judged; every other form keeps the carriage-return refusal', () => {
+  const CR = '\r';
+  const CFG = 'C:/Users/u/.claude';
+  const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
+  const run = (command, files, o = WIN) => evaluateBashForFiles(command, { ...o, cwd: '/work', ...withFiles746(files) });
+  const body = crlf('echo one', 'echo two # note');
+  // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
+  for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'allow', `${first}: ${v.reason}`);
+  }
+  for (const command of ['./x.sh', 'scripts/x.sh', '/other/x.sh', './x.sh arg', 'cd /work && ./x.sh']) {
+    const v = run(command, { '/work/x.sh': body, '/work/scripts/x.sh': body, '/other/x.sh': body });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // allow: a script that this one runs directly is read by the same rule (nested)
+  const nested = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', './y.sh'), '/work/y.sh': crlf('#!/bin/sh', 'echo in') });
+  assert.equal(nested.decision, 'allow', nested.reason);
+  // judged: the LF text is what is judged (a write to a guarded file inside it is refused, and not as a carriage return)
+  const judged = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'echo one', `cp /work/x ${CFG}/settings.json`), '/work/x': 'x' });
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny (the CR refusal is unchanged): another way to run it, a wrapper or an assignment in front
+  const plain = { '/work/x.sh': crlf('#!/bin/bash', 'echo one') };
+  for (const command of ['bash ./x.sh', 'sh ./x.sh', 'source ./x.sh', '. ./x.sh', 'env ./x.sh', 'exec ./x.sh', 'nohup ./x.sh', 'coproc ./x.sh', 'command ./x.sh', 'time ./x.sh', 'sudo ./x.sh', 'xargs ./x.sh', 'FOO=1 ./x.sh', 'FOO=1 bash ./x.sh']) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: another shebang (env, options, another shell, other words), mixed / lone CR line ends, a backslash before a CR-LF
+  for (const first of ['#!/usr/bin/env bash', '#!/bin/bash -l', '#!/bin/bash -e', '#!/bin/zsh', '#!/bin/dash', '#!/bin/bash extra', '#! /bin/bash', '#!/usr/local/bin/bash']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'deny', first);
+    assert.match(v.reason, /carriage return/, first);
+  }
+  const cp = `cp /work/x ${CFG}/settings.json`;
+  for (const text of [`#!/bin/bash${CR}\necho one${CR}\necho two\n`, `#!/bin/bash\necho one${CR}\n`, `#!/bin/bash${CR}\necho one${CR}two${CR}\n`, `#!/bin/bash${CR}\necho one${CR}`, `#!/bin/bash${CR}\necho a \\${CR}\n${cp}${CR}\n`]) {
+    const v = run('./x.sh', { '/work/x.sh': text, '/work/x': 'x' });
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: a nested script run any other way, and the allowed form off Windows
+  const viaBash = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'bash ./y.sh'), '/work/y.sh': crlf('echo in') });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  for (const o of [LINUX, { ...LINUX, platform: 'darwin' }]) {
+    const v = run('./x.sh', plain, o);
+    assert.equal(v.decision, 'deny', o.platform);
+    assert.match(v.reason, /carriage return/, o.platform);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${cp}`, String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`]) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+});
+
+// #1112: the proof the read-as-LF is true. If Git Bash did not read CR-LF as a line end, `exit\r` would be no exit, the guard (reading `exit`) would stop judging at a line the shell goes on past, and a later blocked command
+// would run unjudged. Runs only on Windows (the test above injects the platform); it FAILS there when Git for Windows' bash.exe is missing, so the proof cannot vanish silently on CI.
+test('#1112: real Git Bash runs a CRLF script directly by its path (#!/bin/bash) as LF: CR-LF is a line end and exit is honoured', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  const root = git.status === 0 ? path.resolve(git.stdout.trim(), '..', '..', '..') : null; // <root>/mingw64/libexec/git-core -> <root>
+  const bash = root ? ['bin/bash.exe', 'usr/bin/bash.exe'].map((r) => path.join(root, r)).find((p) => fs.existsSync(p)) : null;
+  assert.ok(bash, 'Git for Windows bash.exe not found next to git --exec-path: the proof the CR-LF read is safe cannot run');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crlf-bash-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'x.sh'), '#!/bin/bash\r\necho one\r\nexit\r\necho two\r\n');
+    const r = spawnSync(bash, ['-c', './x.sh'], { encoding: 'utf8', cwd: dir });
+    assert.equal(r.stdout, 'one\n', `stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 // #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full
 // timestamps, log to /dev/null) was refused because the child's `T` was read as util-linux's --log-timing option; `l` is no util-linux option, so util-linux refuses to run and writes nothing.
 test('#1001: a BSD child\'s option cluster with a letter util-linux does not know is no util-linux log file; a real util-linux write stays refused', () => {

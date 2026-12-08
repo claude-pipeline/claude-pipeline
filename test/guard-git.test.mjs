@@ -46,6 +46,7 @@ function evaluate(command, o = {}) {
     pathExists: o.pathExists ?? (() => false),
     ...(o.env && { env: o.env }),
     ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
+    ...(o.platform && { platform: o.platform }), // (#1112: win32 reads a CRLF script run directly by its path as LF)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -3161,6 +3162,68 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
     assert.equal(iexBash.decision, 'deny', iex);
     assert.match(iexBash.reason, /carriage return/, iex);
+  }
+});
+
+// #1112: on a Windows checkout with core.autocrlf=true every script FILE has CRLF line ends, and Git Bash reads them as LF. Failure caught: every `./scripts/x.sh` was refused with advice to remove a carriage return the typed
+// command does not hold. Only the form where PATH plays no part is read as LF (the command word is the script path, nothing in front of it, a fixed runner); every other form keeps the #1073 refusal. (The files guard's twin test has the real Git Bash pin.)
+test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) is read as LF and still judged; every other form keeps the carriage-return refusal', () => {
+  const CR = '\r';
+  const push = `git ${'push'} origin ${'main'}`;
+  const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
+  const run = (command, files, platform = 'win32') => {
+    const abs = Object.fromEntries(Object.entries(files).map(([k, v]) => [resolve(k), v]));
+    return evaluate(command, { platform, cwd: '/work', pathExists: (p) => p in abs, readText: (p) => abs[p] ?? null });
+  };
+  const body = crlf('echo one', 'echo two # note');
+  // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
+  for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'allow', `${first}: ${v.reason}`);
+  }
+  for (const command of ['./x.sh', 'scripts/x.sh', '/other/x.sh', './x.sh arg', 'cd /work && ./x.sh']) {
+    const v = run(command, { '/work/x.sh': body, '/work/scripts/x.sh': body, '/other/x.sh': body });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // allow: a script that this one runs directly is read by the same rule (nested)
+  const nested = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', './y.sh'), '/work/y.sh': crlf('#!/bin/sh', 'echo in') });
+  assert.equal(nested.decision, 'allow', nested.reason);
+  // judged: the LF text is what is judged (a push inside it is refused, and not as a carriage return)
+  const judged = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'echo one', push) });
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny (the CR refusal is unchanged): another way to run it, a wrapper or an assignment in front
+  const plain = { '/work/x.sh': crlf('#!/bin/bash', 'echo one') };
+  for (const command of ['bash ./x.sh', 'sh ./x.sh', 'source ./x.sh', '. ./x.sh', 'env ./x.sh', 'exec ./x.sh', 'nohup ./x.sh', 'coproc ./x.sh', 'command ./x.sh', 'time ./x.sh', 'sudo ./x.sh', 'xargs ./x.sh', 'FOO=1 ./x.sh', 'FOO=1 bash ./x.sh']) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: another shebang (env, options, another shell, other words), mixed / lone CR line ends, a backslash before a CR-LF
+  for (const first of ['#!/usr/bin/env bash', '#!/bin/bash -l', '#!/bin/bash -e', '#!/bin/zsh', '#!/bin/dash', '#!/bin/bash extra', '#! /bin/bash', '#!/usr/local/bin/bash']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'deny', first);
+    assert.match(v.reason, /carriage return/, first);
+  }
+  for (const text of [`#!/bin/bash${CR}\necho one${CR}\necho two\n`, `#!/bin/bash\necho one${CR}\n`, `#!/bin/bash${CR}\necho one${CR}two${CR}\n`, `#!/bin/bash${CR}\necho one${CR}`, `#!/bin/bash${CR}\necho a \\${CR}\n${push}${CR}\n`]) {
+    const v = run('./x.sh', { '/work/x.sh': text });
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: a nested script run any other way, and the allowed form off Windows
+  const viaBash = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'bash ./y.sh'), '/work/y.sh': crlf('echo in') });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  for (const platform of ['linux', 'darwin']) {
+    const v = run('./x.sh', plain, platform);
+    assert.equal(v.decision, 'deny', platform);
+    assert.match(v.reason, /carriage return/, platform);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${push}`, String.raw`bash -c $'echo hi\r# ; git push origin main'`]) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
   }
 });
 
