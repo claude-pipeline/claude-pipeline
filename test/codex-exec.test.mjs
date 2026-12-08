@@ -191,7 +191,8 @@ test('execCodex: when `mcp list` fails once the overrides are added, the review 
 test('execCodex: a timeout is retried once with the same prompt and output path; the second run can succeed', async (t) => {
   const dir = scratch(t);
   const capture = join(dir, 'capture.jsonl');
-  const r = await run(dir, { PIPELINE_CODEX_TIMEOUT_MS: '700', FAKE_CODEX_HANG_ONCE: join(dir, 'hung.flag'), FAKE_CODEX_CAPTURE: capture });
+  // Wide timeout: the successful retry must fit inside it on a loaded Windows runner (#1108).
+  const r = await run(dir, { PIPELINE_CODEX_TIMEOUT_MS: '5000', FAKE_CODEX_HANG_ONCE: join(dir, 'hung.flag'), FAKE_CODEX_CAPTURE: capture });
   assert.equal(r.ok, true);
   assert.deepEqual(r.retried, { reason: 'timeout' });
   assert.equal(readFileSync(join(dir, 'out.json'), 'utf8'), '{"summary":"ok"}', 'the answer file is the second run\'s');

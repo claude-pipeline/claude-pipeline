@@ -133,7 +133,8 @@ test('quota then auth on a later attempt: the later attempt replaces the quota e
 test('a Codex timeout is retried once: timeout then success is ok with retried; two timeouts is exit 3 timedOut and never a substitute', (t) => {
   const w = world(t);
   const hangOnce = join(w.scratch, 'hung-once');
-  const ok = w.run(1, { PIPELINE_CODEX_TIMEOUT_MS: '600', FAKE_CODEX_HANG_ONCE: hangOnce, ...w.ok() });
+  // Wide timeout: the successful retry must fit inside it on a loaded Windows runner (#1108); the hung first attempt still costs one full timeout.
+  const ok = w.run(1, { PIPELINE_CODEX_TIMEOUT_MS: '5000', FAKE_CODEX_HANG_ONCE: hangOnce, ...w.ok() });
   assertExit(ok, 0, ok.stdout + ok.stderr);
   assert.deepEqual(ok.json.retried, { reason: 'timeout' });
   assert.equal(w.state().rounds.length, 1);
