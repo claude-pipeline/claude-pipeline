@@ -3887,7 +3887,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (i >= cmds.length) break;
     const c = cmds[i];
-    ctx.crlfOk = crlfBase === true && crlfRunOf(c, null, cmds, ctx.budget); notePathMove(c, ctx.budget); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
+    ctx.crlfOk = crlfBase === true && crlfRunOf(c, null, cmds, ctx.budget); notePathMove(c, ctx.budget, cmds); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
     if (chdirBase !== undefined) { dir = chdirBase; chdirBase = undefined; }
     if (dir !== null) lostBySource = false;
     ctx.dirLostBySource = lostBySource && dir === null;
@@ -4067,11 +4067,13 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (!verdict && sf) {
         // (a program run by path is judged with the command that runs it: its shebang may name a shell, which reads startup files of its own)
         const outer = ctx.execCmd;
+        const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it; a sourced file's stays)
         ctx.execCmd = sf.kind === 'exec' ? { c, cmds } : null;
         try {
           verdict = withPrefixEnv(c, ctx, () => checkScriptFile(sf, dir, ctx, level));
         } finally {
           ctx.execCmd = outer;
+          if (!sf.sourced) ctx.budget.pathMoved = movedBefore;
         }
       }
       // script text that reaches a shell without being named (`bash < f.sh`, `cat f.sh | bash`, `eval "$(cat f.sh)"`): its files are judged like `bash f.sh`

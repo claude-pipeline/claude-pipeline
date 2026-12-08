@@ -3281,6 +3281,9 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   assert.equal(harmlessStep(`export PATH=${PM}:$PATH; source /other/step.sh`).decision, 'allow');
   const later = harmlessStep('bash /other/step.sh && export PATH=/x:$PATH');
   assert.equal(later.decision, 'allow', later.reason);
+  // R5-B2: what a CHILD shell moves dies with it (Failure caught: a build script's private PATH refused the next script's CR-LF)
+  const child = pm('bash /other/build.sh && bash /other/report.sh', { [resolve('/other/build.sh')]: 'export PATH=/opt/tools/bin:$PATH\n', [resolve('/other/report.sh')]: `echo done${CR}\n` });
+  assert.equal(child.decision, 'allow', child.reason);
   // R4-B3: the shebang's own shell reads the login profile of a program run by path; `#!/bin/bash -l` keeps the allowance of the run
   const shebangLogin = (shebang) => evaluate('/other/outer', { platform: 'win32', pathExists: (p) => [OUT, PROFILE].includes(p), readText: (p) => (p === OUT ? `${shebang}\necho hi\n` : p === PROFILE ? `echo hi${CR}\n` : null) });
   const shebangOk = shebangLogin('#!/bin/bash -l');

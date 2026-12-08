@@ -4798,12 +4798,14 @@ export const gitBashTool = (shell, platform) => platform === 'win32' && shell !=
 // or a hash no longer lets a bare `bash` / `sh` (or an `env` shebang shell) mean Git Bash's, so a command that starts one AFTER it gets no allowance; one before it keeps it (R4-B2). The mark is sticky and shared, so a binding made in a sourced file or an outer script is seen by
 // the commands that follow it in the other text (R4-B1, R4-F1). Where order cannot be trusted -- a command in a loop, function or trap body, a text with a function definition, an eval or a trap, a cut-short or unmatched parse, a command not in `cmds` -- any such binding in the text counts
 export const movesRunner = (c) => lineBindsPath([c]) || (['alias', 'hash'].includes(base(c.argv?.[0] ?? '')) && c.argv.slice(1).some((a) => /^(?:ba)?sh(?:=|$)/.test(a)));
-export const notePathMove = (c, st) => { if (st && movesRunner(c)) st.pathMoved = true; };
+const namesRunner = (cmds) => [...(cmds.fns ?? [])].some((n) => n === 'bash' || n === 'sh');
+// (a function named bash / sh a text defines stays in the shell that runs the text: set with the first command reached, so a sourced file hands it to its caller. A child run's moves are given back by its caller: see the walkers)
+export const notePathMove = (c, st, cmds = []) => { if (st && (movesRunner(c) || namesRunner(cmds))) st.pathMoved = true; };
 function runnerMoved(cmd, cmds, st) {
   if (st?.pathMoved === true) return true;
   const at = cmds.indexOf(cmd);
   const unordered = at < 0 || cmds.ctlBroken || cmds.truncated || cmds.fns?.size > 0 || cmd.ctl?.loop || cmd.ctl?.fn || cmd.ctl?.trap || cmds.some((c) => ['eval', 'trap'].includes(base(c.argv?.[0] ?? '')));
-  return (unordered ? cmds : cmds.slice(0, at + 1)).some(movesRunner) || [...(cmds.fns ?? [])].some((n) => n === 'bash' || n === 'sh');
+  return (unordered ? cmds : cmds.slice(0, at + 1)).some(movesRunner) || namesRunner(cmds);
 }
 export function crlfRunOf(cmd, sf, cmds = [], st = null) {
   const argv = cmd?.argv;

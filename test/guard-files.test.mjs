@@ -3316,6 +3316,7 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
     [`for i in 1 2; do bash C:/other/step.sh; export PATH=${PM}:$PATH; done`, {}], // a loop body: the second pass runs after the move
     [`bash() { ${PM}/bash.exe "$@"; }; bash C:/other/step.sh`, {}],
     [`alias bash=${PM}/bash.exe; bash C:/other/step.sh`, {}],
+    ['source C:/other/fn.sh; bash C:/other/step.sh', { 'C:/other/fn.sh': `bash() { ${PM}/bash.exe "$@"; }\n` }], // R5-B1: a function a sourced file defines stays in the caller's shell
   ]) {
     const v = pm(command, files);
     assert.equal(v.decision, 'deny', command);
@@ -3326,6 +3327,9 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   assert.equal(pm(`export PATH=${PM}:$PATH; source C:/other/step.sh`, harmless).decision, 'allow');
   const later = pm(`bash C:/other/step.sh && export PATH=/x:$PATH`, harmless);
   assert.equal(later.decision, 'allow', later.reason);
+  // R5-B2: what a CHILD shell moves dies with it (Failure caught: a build script's private PATH refused the next script's CR-LF)
+  const child = pm('bash C:/other/build.sh && bash C:/other/report.sh', { 'C:/other/build.sh': 'export PATH=/opt/tools/bin:$PATH\n', 'C:/other/report.sh': `echo done${CR}\n` });
+  assert.equal(child.decision, 'allow', child.reason);
   // R4-B3: the shebang's own shell reads the login profile of a program run by path; `#!/bin/bash -l` keeps the allowance of the run
   const shebangLogin = (shebang) => evaluateBashForFiles('C:/other/outer', { ...WINP, cwd: 'C:\\work', ...withFiles746({ 'C:/other/outer': `${shebang}\necho hi\n`, 'C:/Users/u/.bash_profile': `echo hi${CR}\n`, 'C:/work/x': 'x' }) });
   const shebangOk = shebangLogin('#!/bin/bash -l');

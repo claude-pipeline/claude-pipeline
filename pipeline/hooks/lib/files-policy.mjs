@@ -5689,7 +5689,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const own = ownWord && (plain(ownWord.self) ? ownWord.self : plain(ownWord.line) ? ownWord.line : null);
       const cs = own ? { ...c, argv: c.argv.map((w, i) => (i === 1 ? own : w)) } : c;
       const sf = sf0;
-      ctx.budget.crlfOk = crlfBase === true && crlfRunOf(c, sf0, cmds, ctx.budget); notePathMove(c, ctx.budget); // (#1112: this command's own allowance, for its files and everything beneath it)
+      ctx.budget.crlfOk = crlfBase === true && crlfRunOf(c, sf0, cmds, ctx.budget); notePathMove(c, ctx.budget, cmds); // (#1112: this command's own allowance, for its files and everything beneath it)
       if (sf0) sf0.crlfRun = ctx.budget.crlfOk;
       if (own && ownWord.self === own) sf.ownPath = own;
       const withPath = (rec) => { if (sourcePathSearch(rec, c.argv, cmds)) { rec.ambiguous = true; rec.words ??= [rec.file]; rec.pathSearch = true; } if (rec.words?.some(isEqualsWord) || rec.pathSearch) rec.pathValues = pathValuesOf(c, cmds, { env: startupEnv, inherited: inheritedStartup }); return rec; }; // (zsh `=tool`: the PATH directories to look in)
@@ -5718,11 +5718,13 @@ function evaluateBashForFilesFrame(command, opts) {
         const runsFile = (sf.kind === 'shell' || sf.kind === 'exec') && !sf.candidate && !sf.joined && !['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? '')) && !cs.argv.some((w) => /^-[A-Za-z]*[cs]$/.test(w));
         if (runsFile) { if (sf.ambiguous) sf.firstOperandRuns = true; else { sf.runsAsScript = true; if (cs.argv[1] === sf.file) sf.runShell = baseOf(cs.argv[0]); } } // (runShell: the shell word of a plain `zsh file`; a program run by path takes its shebang's)
         const sfj = sf;
+        const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it; a sourced file's stays)
         let v;
         try {
           v = judgeScriptFile(sfj, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); // (R15-F1: the word after the wrappers)
         } finally {
           ctx.execCmd = outer;
+          if (!['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? ''))) ctx.budget.pathMoved = movedBefore;
         }
         if (v) return v;
         if (sf.kind === 'shell' && sourcesHere(c)) absorbSourced(sf, dirs, ctx, repeats(cmds, idx)); // (a sourced file runs in this shell: what it sets is the line's from here)
