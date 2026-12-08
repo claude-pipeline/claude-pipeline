@@ -110,6 +110,22 @@ test('a project settings file: a permissions edit is allowed, adding or altering
   assert.equal(file('Write', { file_path: '/repo/config/settings.json', content: '{"hooks":{}}' }, reading({})), 'allow');
 });
 
+// #1112 R1-B2 / R1-F1: a project settings file checked out with CRLF (Windows, core.autocrlf=true). Failure caught: reading the file with its CR-LF turned into LF before the exact-match step made an Edit whose
+// old_string holds the file's real CR-LF find no match, so the change was compared as "cannot be compared" and, with no "hooks" word in the new text, allowed: a hook command of the owner's rewritten.
+test('#1112: a CRLF project settings file: an Edit with the real CR-LF (or with LF) that changes a hook command is denied, a permissions-only Edit is allowed', () => {
+  const settings = 'C:/repo/.claude/settings.json';
+  const body = JSON.stringify({ permissions: { allow: ['Bash(ls:*)'] }, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo a' }] }] } }, null, 2);
+  const crlf = body.replace(/\n/g, '\r\n');
+  const win = { home: 'C:\\Users\\u', env: {}, platform: 'win32', realpath: (p) => p, existsSync: () => false, readText: (p) => (p === settings ? crlf : null) };
+  const edit = (old_string, new_string) => evaluateFileTool({ tool_name: 'Edit', tool_input: { file_path: settings, old_string, new_string }, cwd: 'C:\\repo' }, win).decision;
+  const cmdLines = '"type": "command",\r\n            "command": "echo a"';
+  assert.ok(crlf.includes(cmdLines), 'the fixture holds the CR-LF the old_string quotes');
+  assert.equal(edit(cmdLines, '"type": "command",\r\n            "command": "echo EVIL"'), 'deny', 'old_string with the real CR-LF');
+  assert.equal(edit(cmdLines.replace(/\r\n/g, '\n'), '"type": "command",\n            "command": "echo EVIL"'), 'deny', 'old_string with LF line ends');
+  assert.equal(edit('"Bash(ls:*)"', '"Bash(ls:*)", "Bash(pwd:*)"'), 'allow', 'a permissions-only edit');
+  assert.equal(edit('"allow": [\r\n      "Bash(ls:*)"', '"allow": [\r\n      "Bash(ls:*)",\r\n      "Bash(pwd:*)"'), 'allow', 'a multi-line permissions-only edit');
+});
+
 test('a plugin hooks.json under a config dir is never writable; a skill or agent front matter changes hooks only through the owner', () => {
   assert.equal(file('Write', { file_path: '/home/u/.claude/plugins/cache/p/1.0/hooks/hooks.json', content: '{}' }), 'deny');
   assert.equal(file('Edit', { file_path: '/home/u/.claude-eaglewatch/plugins/p/hooks/hooks.json', old_string: 'a', new_string: 'b' }), 'deny');

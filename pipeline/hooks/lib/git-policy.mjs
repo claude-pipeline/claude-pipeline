@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, crlfFileText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, lineReadsCrlf, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1703,7 +1703,7 @@ function checkScriptFile(sf, dir, ctx, level) {
       if (v) return v;
     }
   }
-  const text = ctx.readText(abs);
+  const text = scriptFileText(ctx.readText(abs), sf, ctx);
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if ((sf.kind === 'shell' || sf.whole) && ctx.pathExists(abs)) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified.`);
@@ -1717,6 +1717,9 @@ function checkScriptFile(sf, dir, ctx, level) {
   }
   return judgeScriptText(text, sf, abs, dir, ctx, level);
 }
+
+// #1112: the text of a file that may run as a shell script (kind shell, or exec before its shebang is read), with CR-LF as a line end where crlfShellText allows
+const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.crlfOk, ctx.platform) : text);
 
 // The text of a script file (as read, or as the line writes it), judged by what kind of file it is.
 function judgeScriptText(text, sf, abs, dir, ctx, level) {
@@ -1980,7 +1983,7 @@ function checkJoinedScripts(sf, dir, ctx, level) {
     if (dir === null && sf.kind !== 'scan' && !path.isAbsolute(home)) return deny(`cannot tell which directory this runs in, so which ${w} runs cannot be verified. Use an absolute path, or chain the cd with &&.${sourceDirHint(ctx)}`);
     const abs = path.resolve(dir ?? ctx.cwd, home);
     checkDeadline(ctx.budget);
-    const text = ctx.readText(abs);
+    const text = scriptFileText(ctx.readText(abs), sf, ctx);
     if (typeof text !== 'string') {
       if (sf.kind === 'shell' && ctx.pathExists(abs)) return deny(`cannot read the script ${w} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified.`);
       if (sf.kind === 'scan' || sf.kind === 'sql') {
@@ -2467,7 +2470,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
   const seen0 = ctx.budget.unmodelledSeen ?? 0;
   const pending = { verdict: null, branches: new Map(), branchesUnknown: false, cfgDirty: false, git: {}, gh: {}, unsure: [], sens: false, flag };
   memo.set(key, pending); // marked first: a startup file that starts shells itself finds this entry, not itself again
-  const text = ctx.readText(path.resolve(ctx.home, st.file.replace(/^~\/?/, '')));
+  const text = crlfShellText(ctx.readText(path.resolve(ctx.home, st.file.replace(/^~\/?/, ''))), ctx.crlfOk, ctx.platform);
   fresh.fullText = typeof text === 'string' ? text : '';
   const v = checkScriptFile(rec, dir, fresh, 0);
   const done = {
@@ -4232,7 +4235,7 @@ function evaluateGitOnce(command, {
   currentBranch = () => null,
   pushDestination = () => null,
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
-  readText: readTextRaw = defaultReadText,
+  readText = defaultReadText,
   platform = process.platform, // (#1112: a consistent-CRLF script is read as LF on win32 only; tests inject it)
   readHead = defaultReadHead,
   pathExists = existsSync,
@@ -4248,11 +4251,10 @@ function evaluateGitOnce(command, {
   ownerGo = null, // #58: { mode(dir), mergeTemplates(dir), repoOf(dir), approvedHead(pr, head, repo) } (git-wiring.mjs ownerGoWiring); null = no direct-merge check
 } = {}, bashState) {
   const text = typeof command === 'string' ? command : String(command ?? '');
-  const readText = (f) => crlfFileText(readTextRaw(f), platform);
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
+    cwd: base, home, shell, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text, platform, crlfOk: lineReadsCrlf(text, shell, platform), // (crlfOk: #1112, a file run as a shell script is read with CR-LF as a line end only where Git Bash runs it; see crlfShellText)
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };

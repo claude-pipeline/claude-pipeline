@@ -3192,6 +3192,16 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
     assert.equal(v.decision, 'deny', platform);
     assert.match(v.reason, /carriage return/, platform);
   }
+  // R1-B1: only Git Bash reads a CR-LF as a line end; a WSL-wrapped run and the PowerShell tool's `bash x.sh` (possibly WSL's bash) read `exit\r` as no exit, so the file stays refused
+  for (const [command, o] of [['wsl bash /other/step.sh', file(`echo one${CR}\n`, 'win32')], ['bash /other/step.sh', { ...file(`echo one${CR}\n`, 'win32'), shell: 'powershell' }]]) {
+    const v = evaluate(command, o);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1: a bare `exit` on a CR-LF line (Git Bash honours it, see the real-bash test in guard-files) does not hide a push after it
+  const afterExit = evaluate('bash /other/step.sh', file(`echo one${CR}\nexit${CR}\n${push}${CR}\n`, 'win32'));
+  assert.equal(afterExit.decision, 'deny');
+  assert.doesNotMatch(afterExit.reason, /carriage return/);
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${push}`, `echo a \\${CR}\n${push}`, String.raw`bash -c $'echo hi\r# ; ${push}'`]) {
     const v = evaluate(command, { platform: 'win32' });

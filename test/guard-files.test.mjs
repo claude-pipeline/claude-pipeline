@@ -3237,12 +3237,39 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
     assert.equal(v.decision, 'deny', o.platform);
     assert.match(v.reason, /carriage return/, o.platform);
   }
+  // R1-B1: only Git Bash reads a CR-LF as a line end. A WSL-wrapped run (`wsl bash x.sh`) and the PowerShell tool's `bash x.sh` (it may be WSL's bash) read the CR as part of a word (`exit\r` is no exit), so the file stays refused
+  const wslRun = run('wsl bash C:/other/step.sh', `echo one${CR}\n`, WINP);
+  assert.equal(wslRun.decision, 'deny');
+  assert.match(wslRun.reason, /carriage return/);
+  const psRun = run('bash C:/other/step.sh', `echo one${CR}\n`, { ...WINP, shell: 'powershell' });
+  assert.equal(psRun.decision, 'deny');
+  assert.match(psRun.reason, /carriage return/);
+  // R1-B1: a bare `exit` on a CR-LF line is read as the builtin only under Git Bash (pinned by the real-bash test below); a blocked command after it is still judged, not skipped as dead code
+  const afterExit = run('bash C:/other/step.sh', `echo one${CR}\nexit${CR}\n${cp}${CR}\n`, WINP);
+  assert.equal(afterExit.decision, 'deny');
+  assert.doesNotMatch(afterExit.reason, /carriage return/);
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${cp}`, `echo a \\${CR}\n${cp}`, String.raw`bash -c $'echo hi\r# ; ${cp}'`]) {
     const v = run(command, 'echo ok\n', WINP);
     assert.equal(v.decision, 'deny', JSON.stringify(command));
     assert.match(v.reason, /carriage return/, JSON.stringify(command));
   }
+});
+
+// #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop
+// judging at a line the shell goes on past, and a later blocked command would run unjudged. Runs only on Windows (the sibling tests inject the platform); needs Git for Windows' bash.exe.
+test('#1112: real Git Bash reads a CRLF script file as LF (pins the strip: CR-LF is a line end and `exit` is honoured)', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, (t) => {
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  const root = git.status === 0 ? path.resolve(git.stdout.trim(), '..', '..', '..') : null; // <root>/mingw64/libexec/git-core -> <root>
+  const bash = root ? ['bin/bash.exe', 'usr/bin/bash.exe'].map((r) => path.join(root, r)).find((p) => fs.existsSync(p)) : null;
+  if (!bash) return t.skip('Git for Windows bash.exe not found next to git --exec-path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crlf-bash-'));
+  try {
+    const script = path.join(dir, 'x.sh');
+    fs.writeFileSync(script, 'echo one\r\nexit\r\necho two\r\n');
+    const r = spawnSync(bash, [script], { encoding: 'utf8' });
+    assert.equal(r.stdout, 'one\n', `stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 // #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full

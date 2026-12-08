@@ -4777,18 +4777,23 @@ export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells 
 // #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
 export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'.";
 
-// #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends (and a no-shebang `./x.ps1` / `./x.cmd` read as a script is CRLF by convention). Whether Git Bash
-// reads such a CR as a line end or as a word character is not checked here; either way, in a consistent-CRLF file it can only end a line's last word, so the stripped text holds the same commands (the shell at worst
-// runs a name or argument with a trailing CR, which is not another command the guard missed). The text of a FILE (never the typed line, never decoded
-// text) that uses CRLF consistently is read with each CR-LF as a plain line end. Left as read (so CARRIAGE_RETURN refuses it, as before) when: the platform is not Windows (bash there reads the CR as a word character),
-// any LF has no CR before it (mixed line ends), a backslash directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines), or a CR remains that is not
-// directly before an LF.
+// #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends (and a no-shebang `./x.ps1` / `./x.cmd` read as a script is CRLF by convention).
+// The strip below relies on MSYS2 / Git Bash reading a CR-LF in a script FILE as a line end (a real-bash test in guard-files.test.mjs pins it on Windows: `exit` on a CR-LF line is honoured). WSL / Linux bash (`wsl bash x.sh`,
+// and the bare `bash` the PowerShell tool may resolve to C:\Windows\System32\bash.exe, which is WSL) and Cygwin read the CR as part of the word (`exit\r` is no `exit`, `cd build\r` fails), so the stripped text would
+// be another script than the one that runs: crlfShellText strips only when the line comes from the Bash tool on win32 and neither the line nor the file names a WSL runner (WSL_RUNNER); otherwise the text is left as read and
+// CARRIAGE_RETURN refuses it, as before. Only the text of a FILE read as a shell script (never the typed line, never decoded text) is touched, and only when it uses CRLF consistently. Left as read as well when:
+// the platform is not Windows, any LF has no CR before it (mixed line ends), a backslash directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines),
+// or a CR remains that is not directly before an LF.
 export function crlfFileText(text, platform) {
   if (platform !== 'win32' || typeof text !== 'string' || !text.includes('\r')) return text;
   if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
   const lf = text.replace(/\r\n/g, '\n');
   return lf.includes('\r') ? text : lf;
 }
+export const WSL_RUNNER = /\bwsl(?:\.exe)?\b|system32[\\/]+bash/i;
+// `ok`: the line was typed in the Bash tool on win32 and holds no WSL runner (see lineReadsCrlf); the file's own text must not name one either
+export const lineReadsCrlf = (line, shell, platform) => platform === 'win32' && shell !== 'powershell' && typeof line === 'string' && !WSL_RUNNER.test(line);
+export const crlfShellText = (text, ok, platform) => (ok === true && typeof text === 'string' && !WSL_RUNNER.test(text) ? crlfFileText(text, platform) : text);
 
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;

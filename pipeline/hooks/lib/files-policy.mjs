@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, crlfFileText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, lineReadsCrlf, crlfShellText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -434,7 +434,7 @@ function makeCtx(opts) {
     parentFsChanged: opts._fsChanged === true, // (the calling line ran something before this script that may have changed which paths exist)
     vars: {}, // same-line shell assignments (D=$HOME/.claude), filled in once the line is parsed
     dynamic: false, // set when a scan had to be skipped for size; callers fail closed
-    readText: ((read) => (f) => crlfFileText(read(f), platform))(opts.readText ?? defaultReadText), // (#1112: a consistent-CRLF file is read as LF on Windows only)
+    readText: opts.readText ?? defaultReadText,
     readHead: opts.readHead ?? defaultReadHead, // the first bytes of a file readText refused (over the cap)
     ignoreUnmodelled: opts._ignoreUnmodelled === true, // inside a real-home startup file's judgment: see judgeStartupFile
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
@@ -717,11 +717,18 @@ function hooksChangeReason(kind, ti, ctx, candidate, shown) {
   const read = ctx.readText(candidate);
   // (R31-F2: a file that is there but unread (over 1 MB, no access) is no empty file: an Edit cannot be compared with it; a full Write is compared in full, an absent file is empty)
   if (read === null && typeof ti.content !== 'string' && ctx.api.existsSync(candidate)) return `${shown} exists but the guard cannot read it (over 1 MB or unreadable), so the change cannot be compared with the file`;
-  const before = read ?? '';
-  const after = textAfter(ti, before);
   const words = writtenTexts(ti).flatMap(variantsOf).some((x) => /hooks/i.test(x)); // (R31-B2: a JSON / JS escape decoded, as the program-text check does)
-  if (after === null) return words ? `${shown}: the change mentions hooks and cannot be compared with the file` : null;
-  return hooksDifference(kind, before, after, shown, words);
+  const compare = (before, tool) => {
+    const after = textAfter(tool, before);
+    if (after === null) return words ? `${shown}: the change mentions hooks and cannot be compared with the file` : null;
+    return hooksDifference(kind, before, after, shown, words);
+  };
+  const raw = compare(read ?? '', ti);
+  if (raw !== null || typeof read !== 'string' || !read.includes('\r\n')) return raw;
+  // (#1112) a CRLF file is also read with each CR-LF as LF, on every platform: the file tool may hand an old_string with LF line ends to a file that holds CR-LF (or the reverse), and either reading may find the hooks change
+  const lf = (s) => (typeof s === 'string' ? s.replace(/\r\n/g, '\n') : s);
+  const lfEdit = (e) => (e && typeof e === 'object' ? { ...e, old_string: lf(e.old_string), new_string: lf(e.new_string) } : e);
+  return compare(lf(read), { ...ti, content: lf(ti.content), old_string: lf(ti.old_string), new_string: lf(ti.new_string), ...(Array.isArray(ti.edits) && { edits: ti.edits.map(lfEdit) }) });
 }
 // What a text that REPLACES a hook surface file's text (`before` -> `after`) does to its hooks: a reason, or null. `words`: the change mentions hooks (decides when the result cannot be read as JSON).
 // A settings file is compared by its `hooks` object, a plugin manifest by `hooks` and the component locations (skills, agents, commands), a front matter by the shared recognizer.
@@ -4389,7 +4396,7 @@ function judgeJoinedScripts(sf, dirs, ctx, opts, scanRaw = '') {
         if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) continue;
         checkDeadline(ctx.budget);
         const exists = ctx.api.existsSync(abs);
-        const text = exists ? ctx.readText(abs) : null;
+        const text = exists ? scriptFileText(ctx.readText(abs), sf, ctx) : null;
         if (exists && typeof text !== 'string') {
           if (sf.kind === 'shell') return deny(`cannot read the script ${abs} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified`);
           const head = ctx.readHead(abs);
@@ -4536,11 +4543,13 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
   if (unknown && makeMatchers(ctx).rawHit(scanRaw, dirs)) return deny(`a directory this line sets PATH to is only known at run time ($VAR / $(...)) and the line refers to a protected pipeline file, so which program \`${entries.at(-1).name}\` runs cannot be verified. Write the PATH directories out, or run the program by its path.`);
   return null;
 }
+// #1112: the text of a file that may run as a shell script (kind shell, or exec before its shebang is read), with CR-LF as a line end where crlfShellText allows
+const scriptFileText = (text, sf, ctx) => (sf.kind === 'shell' || sf.kind === 'exec' ? crlfShellText(text, ctx.budget.crlfOk, ctx.platform) : text);
 // One existing script file (`abs`, found in directory `dir`).
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
   checkDeadline(ctx.budget);
-  const text = ctx.readText(abs);
+  const text = scriptFileText(ctx.readText(abs), sf, ctx);
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if (sf.kind === 'shell' || sf.whole) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified`);
@@ -5150,7 +5159,7 @@ function sourcedTexts(rec, dirs, ctx) {
       if (w.unknown || w.pieces || w.authored || w.files.length || w.scans.length || w.programs.length) unknown = true;
       texts.push(...w.texts, ...w.joined);
     }
-    const t = ctx.readText(abs);
+    const t = crlfShellText(ctx.readText(abs), ctx.budget.crlfOk, ctx.platform); // (#1112: a sourced file is shell text)
     if (typeof t === 'string') { texts.push(t); return; }
     if (ctx.api.existsSync(abs)) { if (!ctx.readDir(abs)) unknown = true; return; }
     if (w) { if (!w.texts.length && !w.joined.length) unknown = true; }
@@ -5266,6 +5275,7 @@ function evaluateBashForFilesUnchecked(command, opts = {}) {
   if (!opts._bashState) {
     const state = { bound: false, rewrote: false };
     const budget = opts._budget ?? newEvalBudget(opts.now, opts.cpu, opts.wall0);
+    if (!opts._budget) budget.crlfOk = lineReadsCrlf(command, opts.shell, opts.platform ?? process.platform); // (#1112: the outermost line and its tool's shell, known only here; every script it reads shares the budget, see crlfShellText; a nested call without one reads the raw text)
     const first = evaluateBashForFilesUnchecked(command, { ...opts, _budget: budget, _bashState: state });
     if (first.decision === 'deny' || !(state.bound && state.rewrote)) return first;
     // (the second pass spends what the first left, so every cap still ends in a denial; only the startup-file memo starts empty)
@@ -5588,7 +5598,7 @@ function evaluateBashForFilesFrame(command, opts) {
       const seed = { ...opts, _ignoreUnmodelled: true, _depth: 0, _assigned: ctx.assigned, _vars: { ...ctx.vars }, _keptVars: { ...(ctx.keptVars ?? {}) }, _unknown: new Set(unknown), _cdpath: opts._cdpath === true || ctx.cdpath === true }; // (R21: a CDPATH a sourced file set reaches the home startup file)
       let v = null;
       const abs = expandRefs(st.file, ctx);
-      const text = isAbs(abs) ? ctx.readText(abs) : null;
+      const text = isAbs(abs) ? crlfShellText(ctx.readText(abs), ctx.budget.crlfOk, ctx.platform) : null; // (#1112: a startup file is shell text)
       // the line may have written the file itself (echo ... > ~/.zshenv; zsh -c :)
       const w = isAbs(abs) ? writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true }) : null;
       if (w) v = judgeWrittenScript(w, { kind: 'shell', file: st.file, startup: true }, abs, ctx.cwd, ctx, seed, scanRaw); // (the line's text decides the run-time rule, not the startup file's)
