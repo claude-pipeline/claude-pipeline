@@ -4777,6 +4777,17 @@ export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells 
 // #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
 export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'.";
 
+// #1112: on Windows a checkout with core.autocrlf=true gives every script, sourced file and startup file CRLF line ends, and Git Bash there reads them as line ends. The text of a FILE (never the typed line, never decoded
+// text) that uses CRLF consistently is read with each CR-LF as a plain line end. Left as read (so CARRIAGE_RETURN refuses it, as before) when: the platform is not Windows (bash there reads the CR as a word character),
+// any LF has no CR before it (mixed line ends), a backslash directly precedes a CR-LF (bash reads backslash-CR as an escaped CR, not a continuation; the stripped text would join the lines), or a CR remains that is not
+// directly before an LF.
+export function crlfFileText(text, platform) {
+  if (platform !== 'win32' || typeof text !== 'string' || !text.includes('\r')) return text;
+  if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
+  const lf = text.replace(/\r\n/g, '\n');
+  return lf.includes('\r') ? text : lf;
+}
+
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;
   // opts.expired: () => true once the evaluation's deadline (CPU limit or hard wall cap, see budgetExpired) has passed; scans that can run long poll it and give up (truncated)
