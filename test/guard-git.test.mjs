@@ -3219,6 +3219,23 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     assert.equal(v.decision, 'deny', platform);
     assert.match(v.reason, /carriage return/, platform);
   }
+  // allow: the script's own -c / -s are its arguments, not a shell option (R1-B3)
+  const argv = run('./x.sh -c debug', { '/work/x.sh': crlf('#!/bin/bash', 'echo one') });
+  assert.equal(argv.decision, 'allow', argv.reason);
+  // deny: a batch file runs by its extension (cmd.exe), whatever its first line says (R1-B1)
+  for (const [command, file] of [['./release.cmd', '/work/release.cmd'], ['./X.BAT', '/work/X.BAT'], ['./a.Bat', '/work/a.Bat']]) {
+    for (const text of [crlf('@echo off', 'echo one'), crlf('#!/bin/bash', 'echo one')]) {
+      const v = run(command, { [file]: text });
+      assert.equal(v.decision, 'deny', command + JSON.stringify(text));
+      assert.match(v.reason, /carriage return/, command);
+    }
+  }
+  // deny: a script another shell or a wrapper's shell runs from a payload text (pwsh, wsl, sudo, bash -c) keeps the refusal (R1-B2, R1-F1)
+  for (const command of ["pwsh -Command './report.ps1'", 'powershell ./report.ps1', "wsl bash -c './x.sh'", "sudo bash -c './x.sh'", "bash -c './x.sh'"]) {
+    const v = run(command, { '/work/x.sh': body, '/work/report.ps1': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${push}`, String.raw`bash -c $'echo hi\r# ; git push origin main'`]) {
     const v = run(command, plain);

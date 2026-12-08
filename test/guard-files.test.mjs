@@ -3261,6 +3261,23 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
     assert.equal(v.decision, 'deny', o.platform);
     assert.match(v.reason, /carriage return/, o.platform);
   }
+  // allow: the script's own -c / -s are its arguments, not a shell option (R1-B3)
+  const argv = run('./x.sh -c debug', { '/work/x.sh': crlf('#!/bin/bash', 'echo one') });
+  assert.equal(argv.decision, 'allow', argv.reason);
+  // deny: a batch file runs by its extension (cmd.exe), whatever its first line says (R1-B1)
+  for (const [command, file] of [['./release.cmd', '/work/release.cmd'], ['./X.BAT', '/work/X.BAT'], ['./a.Bat', '/work/a.Bat']]) {
+    for (const text of [crlf('@echo off', 'echo one'), crlf('#!/bin/bash', 'echo one')]) {
+      const v = run(command, { [file]: text });
+      assert.equal(v.decision, 'deny', command + JSON.stringify(text));
+      assert.match(v.reason, /carriage return/, command);
+    }
+  }
+  // deny: a script another shell or a wrapper's shell runs from a payload text (pwsh, wsl, sudo, bash -c) keeps the refusal (R1-B2, R1-F1)
+  for (const command of ["pwsh -Command './report.ps1'", 'powershell ./report.ps1', "wsl bash -c './x.sh'", "sudo bash -c './x.sh'", "bash -c './x.sh'"]) {
+    const v = run(command, { '/work/x.sh': body, '/work/report.ps1': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
   // deny: the typed line and decoded text keep their CR on win32
   for (const command of [`echo hi${CR}# ; ${cp}`, String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`]) {
     const v = run(command, plain);
@@ -3271,16 +3288,19 @@ test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) i
 
 // #1112: the proof the read-as-LF is true. If Git Bash did not read CR-LF as a line end, `exit\r` would be no exit, the guard (reading `exit`) would stop judging at a line the shell goes on past, and a later blocked command
 // would run unjudged. Runs only on Windows (the test above injects the platform); it FAILS there when Git for Windows' bash.exe is missing, so the proof cannot vanish silently on CI.
-test('#1112: real Git Bash runs a CRLF script directly by its path (#!/bin/bash) as LF: CR-LF is a line end and exit is honoured', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {
+test('#1112: real Git Bash runs a CRLF script directly by its path (each fixed shebang, or none) as LF: CR-LF is a line end and exit is honoured', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {
   const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
   const root = git.status === 0 ? path.resolve(git.stdout.trim(), '..', '..', '..') : null; // <root>/mingw64/libexec/git-core -> <root>
   const bash = root ? ['bin/bash.exe', 'usr/bin/bash.exe'].map((r) => path.join(root, r)).find((p) => fs.existsSync(p)) : null;
   assert.ok(bash, 'Git for Windows bash.exe not found next to git --exec-path: the proof the CR-LF read is safe cannot run');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crlf-bash-'));
   try {
-    fs.writeFileSync(path.join(dir, 'x.sh'), '#!/bin/bash\r\necho one\r\nexit\r\necho two\r\n');
-    const r = spawnSync(bash, ['-c', './x.sh'], { encoding: 'utf8', cwd: dir });
-    assert.equal(r.stdout, 'one\n', `stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+    for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh', null]) { // (every runner form the exception accepts, and no shebang)
+      fs.writeFileSync(path.join(dir, 'x.sh'), `${first === null ? '' : `${first}\r\n`}echo one\r\nexit\r\necho two\r\n`);
+      const r = spawnSync(bash, ['-c', './x.sh'], { encoding: 'utf8', cwd: dir });
+      assert.equal(r.status, 0, `${first}: exit ${r.status}, stderr ${JSON.stringify(r.stderr)}`);
+      assert.equal(r.stdout, 'one\n', `${first}: stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
