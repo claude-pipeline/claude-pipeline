@@ -3339,6 +3339,40 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   assert.match(shebangCyg.reason, /carriage return/);
 });
 
+// #1112 R6: what the runner state (a PATH / bash move) keeps after a child shell, a subshell or a wrapped source. The report script is a harmless CRLF file; `step` is the CRLF file whose `exit` Cygwin's bash would not honour.
+const r6Files = (command, files) => {
+  const CR = '\r';
+  const cp = 'cp C:/work/x C:/Users/u/.claude/settings.json';
+  return evaluateBashForFiles(command, { ...WIN, home: 'C:\\Users\\u', cwd: 'C:\\work', ...withFiles746({ 'C:/other/step.sh': `echo one${CR}\nexit${CR}\n${cp}${CR}\n`, 'C:/other/report.sh': `echo done${CR}\n`, 'C:/work/x': 'x', ...files }) });
+};
+// Failure caught: the child's own startup file (BASH_ENV) moved PATH before the parent's state was saved, so what it moved outlived the child and a harmless CRLF report script after it was refused.
+test('#1112 R6-B1: what a child shell\'s startup file moves dies with the child', () => {
+  const v = r6Files('BASH_ENV=C:/other/env.sh bash C:/other/build.sh && bash C:/other/report.sh', { 'C:/other/env.sh': 'export PATH=/opt/tools/bin:$PATH\n', 'C:/other/build.sh': 'echo build\n' });
+  assert.equal(v.decision, 'allow', v.reason);
+});
+// Failure caught: a `bash` function a file sourced inside `( )` outlived the subshell, so the next harmless CRLF script was refused; inside the subshell (or after a plain source) it must still count.
+test('#1112 R6-B2: what a file sourced inside a subshell moves dies with the subshell, and not before', () => {
+  const helpers = { 'C:/other/h.sh': 'bash() { /c/cygwin64/bin/bash.exe "$@"; }\n' };
+  const sub = r6Files('( . C:/other/h.sh ); bash C:/other/report.sh', helpers);
+  assert.equal(sub.decision, 'allow', sub.reason);
+  for (const command of ['( . C:/other/h.sh; bash C:/other/step.sh )', '. C:/other/h.sh; bash C:/other/step.sh', '( . C:/other/h.sh ); . C:/other/h.sh; bash C:/other/step.sh', '( . C:/other/h.sh; ( : ); bash C:/other/step.sh )']) {
+    const v = r6Files(command, helpers);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+});
+// Failure caught: a wrapped source (`builtin source`, `command .`) was taken for a child run, its PATH move was given back, and a later CRLF script was read as LF while Cygwin's bash was first on the PATH.
+test('#1112 R6-SCAN-1: a wrapped source runs in this shell: its PATH move stays, and a wrapper that cannot be read keeps the flag', () => {
+  const env = { 'C:/other/env.sh': 'export PATH=/c/cygwin64/bin:$PATH\n' };
+  for (const command of ['builtin source C:/other/env.sh && bash C:/other/report.sh', 'command . C:/other/env.sh && bash C:/other/report.sh', 'S=source; builtin $S C:/other/env.sh; bash C:/other/report.sh', 'S=source; command $S C:/other/env.sh; bash C:/other/report.sh']) {
+    const v = r6Files(command, env);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  const plain = r6Files('builtin echo hi && command true && bash C:/other/report.sh', env); // (a readable wrapper that runs no source moves nothing)
+  assert.equal(plain.decision, 'allow', plain.reason);
+});
+
 // #1112 R1-B1: the proof the CR-LF strip is safe. crlfShellText reads a CR-LF script as LF only because Git Bash's own bash reads it as a line end: if it did not, `exit\r` would be no exit, the guard (reading `exit`) would stop
 // judging at a line the shell goes on past, and a later blocked command would run unjudged. Runs only on Windows (the sibling tests inject the platform); needs Git for Windows' bash.exe.
 test('#1112: real Git Bash reads a CRLF script file as LF (pins the strip: CR-LF is a line end and `exit` is honoured)', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {

@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, notePathMove, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { leaveSubshells, pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, notePathMove, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -5663,10 +5663,12 @@ function evaluateBashForFilesFrame(command, opts) {
   const cwdsNow = () => (unknownCwd() ? unique([...cwdDirs, ...assumedCwds(ctx)]) : cwdDirs); // (where the shell itself can be: a package manager starts there, not in a git -C directory)
   const sdirsNow = () => (unknownCwd() ? unique([...dirs, ...assumedCwds(ctx)]) : dirs); // (a sourced file may make the directory unknown part-way through the line)
   const spanAdded = new Set();
+  const subSaved = new Map(); // (#1112 R6-B2: subshell id -> pathMoved when it was entered, see leaveSubshells)
   if ((opts._depth ?? 0) < 4) {
     for (const [idx, c] of cmds.entries()) {
       checkDeadline(ctx.budget); // (the evaluation deadline)
       frame.i = idx;
+      leaveSubshells(c.grp, ctx.budget, subSaved);
       for (const [k, from] of ctx.spanUnknown ?? []) if (from === idx && !ctx.unknownVars.has(k)) { ctx.unknownVars.add(k); spanAdded.add(k); } // (R1-B5: a name a `&>` span assigned is unknown from the first command past the span; the per-command snapshots carry it, the end state does not)
       if (ctx.srcChanged.size || ctx.unknownVars.size) snaps[idx] = { changed: new Set(ctx.srcChanged), unknownV: new Set(ctx.unknownVars) }; // (what is true when this command runs: a later plain assignment must not clean it)
       opts._fsChanged = ctx.parentFsChanged || mayChangeListing(cmds, idx, ctx); // (a script or -c text this command runs sees the listing after the earlier commands)
@@ -5698,6 +5700,7 @@ function evaluateBashForFilesFrame(command, opts) {
       // order the shell reads them: judged like `bash FILE`
       // Why: a startup file runs in the CHILD shell, so what it sets is the script's, not the rest of this line's: the effects are taken back once the child is judged (only `source` / `.` change this shell)
       let undo = null;
+      const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it, its startup files' moves too (R6-B1): taken before they are judged; a sourced file's stays)
       const sts = startupFilesOf(cs, cmds, { env: startupEnv, inherited: inheritedStartup, exec: sf?.kind === 'exec' });
       // Why: bash sets BASH to its own path when it starts, whatever its parent exported (zsh and dash keep the parent's): in a script run by plain bash, only the script
       // and what it sources can bind BASH, not words elsewhere on this line (`grep "export type X\|..."` once made `"${BASH:-bash}"` in superpowers' task-brief unknown).
@@ -5718,13 +5721,12 @@ function evaluateBashForFilesFrame(command, opts) {
         const runsFile = (sf.kind === 'shell' || sf.kind === 'exec') && !sf.candidate && !sf.joined && !['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? '')) && !cs.argv.some((w) => /^-[A-Za-z]*[cs]$/.test(w));
         if (runsFile) { if (sf.ambiguous) sf.firstOperandRuns = true; else { sf.runsAsScript = true; if (cs.argv[1] === sf.file) sf.runShell = baseOf(cs.argv[0]); } } // (runShell: the shell word of a plain `zsh file`; a program run by path takes its shebang's)
         const sfj = sf;
-        const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it; a sourced file's stays)
         let v;
         try {
           v = judgeScriptFile(sfj, sdirsNow(), ctx, withLineVars(opts, c), scanRaw); // (R15-F1: the word after the wrappers)
         } finally {
           ctx.execCmd = outer;
-          if (!['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? ''))) ctx.budget.pathMoved = movedBefore;
+          if (!runsInThisShell(c)) ctx.budget.pathMoved = movedBefore; // (a wrapped source / eval, or a wrapper that cannot be read, runs in this shell: its move stays)
         }
         if (v) return v;
         if (sf.kind === 'shell' && sourcesHere(c)) absorbSourced(sf, dirs, ctx, repeats(cmds, idx)); // (a sourced file runs in this shell: what it sets is the line's from here)
@@ -5776,6 +5778,7 @@ function evaluateBashForFilesFrame(command, opts) {
       markPackageState(ctx.budget, [c.argv], { dirs: cwdsNow(), expand: (w) => expandRefs(w, ctx), home: ctx.homePosix, p: pathsFor() }); // (what this command may change, for the package scripts after it)
       undo?.();
     }
+    leaveSubshells([], ctx.budget, subSaved);
     // R17-F7: the commands are judged in text order, but a loop, a function or a trap runs the earlier ones again after the later ones. A file sourced LATER that moved the shell (a cd into a new directory, a cd or a
     // file the guard cannot follow, HOME set) changes where the earlier files run the next time round: the frame is judged once more, starting with those directories (or with the directory and the names unknown).
     // Only frames that can repeat or reorder (a loop, a branch, a function, a trap); at most two passes more per frame, counted across the evaluation (MAX_RERUNS).

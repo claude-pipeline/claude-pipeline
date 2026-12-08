@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, notePathMove, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { leaveSubshells, pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, gitBashTool, crlfRunOf, notePathMove, gitBashShebang, crlfShellText, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -3741,6 +3741,7 @@ function evalString(str, startDir, ctx, level, child = false) {
   // changed is "ran here" in one shell and "ran in a child" in the other: UNKNOWN (settleSpan), never reverted, never certain. Kept apart from the trackers: an unconditional tracker is dropped at the next `;` without forgetting
   // anything, and the list is no part of snap / restore, so a level that closes does not drop it.)
   const spans = [];
+  const subSaved = new Map(); // (#1112 R6-B2: subshell id -> pathMoved when it was entered, see leaveSubshells)
   const settleSpan = (sp) => {
     if (sp.changed) {
       if (sp.moved) dir = null; // (R1-B4: only a span that moved the directory loses it: one that switched a branch or assigned a name keeps it)
@@ -3887,6 +3888,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (i >= cmds.length) break;
     const c = cmds[i];
+    leaveSubshells(c.grp, ctx.budget, subSaved);
     ctx.crlfOk = crlfBase === true && crlfRunOf(c, null, cmds, ctx.budget); notePathMove(c, ctx.budget, cmds); // (#1112: from the first look at the command: a `-c` text or a script beneath a wrapper is read as that wrapper's shell reads it)
     if (chdirBase !== undefined) { dir = chdirBase; chdirBase = undefined; }
     if (dir !== null) lostBySource = false;
@@ -4062,12 +4064,12 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (sf && cleanChildStart(c, sf, startupList, dir, ctx)) sf.cleanChild = true;
       // Why: BASH_ENV / ENV are sourced by the shell that then runs the script, so the variables they set are in the script's environment (judged as sourced, inside
       // withStartupScope: the prefix first, then the file, then the script); the line itself keeps none of it
+      const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it, its startup files' moves too (R6-B1): taken before they are judged; a sourced file's stays)
       const judgeRest = () => {
       if (!verdict) verdict = judgeStartupList(startupList.map((st) => (st.implicit ? st : { ...st, sourced: true })), c, dir, ctx, level);
       if (!verdict && sf) {
         // (a program run by path is judged with the command that runs it: its shebang may name a shell, which reads startup files of its own)
         const outer = ctx.execCmd;
-        const movedBefore = ctx.budget.pathMoved; // (#1112: what a child shell moves dies with it; a sourced file's stays)
         ctx.execCmd = sf.kind === 'exec' ? { c, cmds } : null;
         try {
           verdict = withPrefixEnv(c, ctx, () => checkScriptFile(sf, dir, ctx, level));
@@ -4140,6 +4142,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (unsure !== null) return deny(`$${unsure} may be reassigned by the file ${name === '.' ? '.' : 'source'} runs, so its value at run time cannot be verified. Use it before sourcing, or write the value out.${plain ? '' : SOURCE_PLAIN_HINT}`);
     }
   }
+  leaveSubshells([], ctx.budget, subSaved);
   // #482: a group whose exit ends the text is restored here too (ctx.branches is shared with the caller of a nested text: it must not keep every branch name forgotten)
   // (#491 R2-F1: an allow-list: only a group opened by a directory change in which every command is inert (a bare data command word: echo / printf / : / true / false / exit; NEVER a git command, whatever its subcommand), so no script, feed, source, eval, shell, gh or package runner
   // that could switch the caller's branch where the walk cannot see it; R2-B1: otherwise every branch name is forgotten, including one the group itself recorded through an absolute -C directory)

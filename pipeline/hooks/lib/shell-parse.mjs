@@ -4800,7 +4800,19 @@ export const gitBashTool = (shell, platform) => platform === 'win32' && shell !=
 export const movesRunner = (c) => lineBindsPath([c]) || (['alias', 'hash'].includes(base(c.argv?.[0] ?? '')) && c.argv.slice(1).some((a) => /^(?:ba)?sh(?:=|$)/.test(a)));
 const namesRunner = (cmds) => [...(cmds.fns ?? [])].some((n) => n === 'bash' || n === 'sh');
 // (a function named bash / sh a text defines stays in the shell that runs the text: set with the first command reached, so a sourced file hands it to its caller. A child run's moves are given back by its caller: see the walkers)
-export const notePathMove = (c, st, cmds = []) => { if (st && (movesRunner(c) || namesRunner(cmds))) st.pathMoved = true; };
+// (SCAN-1: a wrapper whose next word is only known at run time (`builtin $S f`, `command $S f`) may be a source: it keeps what it moves, so the flag is set when the command is reached)
+const blindWrapped = (c) => c.wrapped === true && /[$`]/.test(c.argv?.[0] ?? '');
+export const notePathMove = (c, st, cmds = []) => { if (st && (movesRunner(c) || namesRunner(cmds) || blindWrapped(c))) st.pathMoved = true; };
+// (#1112 R6-B2: a subshell `( )`, `$( )` or backticks ends with what it moved: the walkers call this at each command with that command's subshell ids (`grp`) and an id -> pathMoved Map of their own, and once more with [] at the end of the text.
+// A subshell that ended hands pathMoved back as it was when its first command was reached; one that cannot be told (no list) leaves the flag set)
+export function leaveSubshells(grp, st, saved) {
+  if (!st || !Array.isArray(grp)) return;
+  let was;
+  let ended = false;
+  for (const [id, v] of saved) if (!grp.includes(id)) { if (!ended) was = v; ended = true; saved.delete(id); }
+  if (ended) st.pathMoved = was;
+  for (const id of grp) if (!saved.has(id)) saved.set(id, st.pathMoved);
+}
 function runnerMoved(cmd, cmds, st) {
   if (st?.pathMoved === true) return true;
   const at = cmds.indexOf(cmd);

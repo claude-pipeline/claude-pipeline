@@ -3293,6 +3293,40 @@ test('#1112: a consistent-CRLF script FILE is read as LF on win32 only, and stay
   assert.match(shebangCyg.reason, /carriage return/);
 });
 
+// #1112 R6: what the runner state (a PATH / bash move) keeps after a child shell, a subshell or a wrapped source. The report script is a harmless CRLF file; `step` is the CRLF file whose `exit` Cygwin's bash would not honour.
+const r6Git = (command, files) => {
+  const CR = '\r';
+  const all = Object.fromEntries(Object.entries({ '/other/step.sh': `echo one${CR}\nexit${CR}\ngit ${'push'} origin ${'main'}${CR}\n`, '/other/report.sh': `echo done${CR}\n`, ...files }).map(([k, v]) => [resolve(k), v]));
+  return evaluate(command, { platform: 'win32', pathExists: (p) => p in all, readText: (p) => all[p] ?? null });
+};
+// Failure caught: the child's own startup file (BASH_ENV) moved PATH before the parent's state was saved, so what it moved outlived the child and a harmless CRLF report script after it was refused.
+test('#1112 R6-B1: what a child shell\'s startup file moves dies with the child', () => {
+  const v = r6Git('BASH_ENV=/other/env.sh bash /other/build.sh && bash /other/report.sh', { '/other/env.sh': 'export PATH=/opt/tools/bin:$PATH\n', '/other/build.sh': 'echo build\n' });
+  assert.equal(v.decision, 'allow', v.reason);
+});
+// Failure caught: a `bash` function a file sourced inside `( )` outlived the subshell, so the next harmless CRLF script was refused; inside the subshell (or after a plain source) it must still count.
+test('#1112 R6-B2: what a file sourced inside a subshell moves dies with the subshell, and not before', () => {
+  const helpers = { '/other/h.sh': 'bash() { echo "$@"; }\n' };
+  const sub = r6Git('( . /other/h.sh ); bash /other/report.sh', helpers);
+  assert.equal(sub.decision, 'allow', sub.reason);
+  for (const command of ['( . /other/h.sh; bash /other/step.sh )', '. /other/h.sh; bash /other/step.sh', '( . /other/h.sh ); . /other/h.sh; bash /other/step.sh', '( . /other/h.sh; ( : ); bash /other/step.sh )']) {
+    const v = r6Git(command, helpers);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+});
+// Failure caught: a wrapped source (`builtin source`, `command .`) was taken for a child run, its PATH move was given back, and a later CRLF script was read as LF while Cygwin's bash was first on the PATH.
+test('#1112 R6-SCAN-1: a wrapped source runs in this shell: its PATH move stays, and a wrapper that cannot be read keeps the flag', () => {
+  const env = { '/other/env.sh': 'export PATH=/c/cygwin64/bin:$PATH\n' };
+  for (const command of ['builtin source /other/env.sh && bash /other/report.sh', 'command . /other/env.sh && bash /other/report.sh', 'S=source; builtin $S /other/env.sh; bash /other/report.sh', 'S=source; command $S /other/env.sh; bash /other/report.sh']) {
+    const v = r6Git(command, env);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  const plain = r6Git('builtin echo hi && command true && bash /other/report.sh', env); // (a readable wrapper that runs no source moves nothing)
+  assert.equal(plain.decision, 'allow', plain.reason);
+});
+
 // #1029: util-linux reads `c` inside a short-option cluster as the command text (`script -qc"..." /dev/null`). Failure caught: the glued text was never judged, so a push to main inside it was allowed.
 test('script -qc"TEXT" (the command glued to its option cluster) is judged like script -c TEXT (#1029)', () => {
   const push = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
