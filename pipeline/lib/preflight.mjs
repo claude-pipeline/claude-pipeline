@@ -157,7 +157,7 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   if (config.ok && typeof cfg?.verify?.quick === 'string') {
     try {
       const home = env.HOME || env.USERPROFILE || undefined;
-      const verdict = evaluateBashForFiles(cfg.verify.quick, { cwd: root, env, ...(home ? { home } : {}) });
+      const verdict = evaluateBashForFiles(cfg.verify.quick, { cwd: root, env, typedLine: true, ...(home ? { home } : {}) });
       if (verdict.decision === 'deny') warnings.push(`verify.quick (\`${cfg.verify.quick}\`) would be refused by the guard when an agent runs it: ${verdict.reason}`);
     } catch { /* the guard could not judge it: nothing to warn about */ }
   }
