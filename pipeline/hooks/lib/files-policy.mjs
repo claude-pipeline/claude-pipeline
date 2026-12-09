@@ -2544,6 +2544,25 @@ const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s
 // program with no `$` and no backtick in it (so no expansion can run) a `((` is none. Only those two spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
 // unquoted part and every other match of ARITH_CONTEXT are read as written.
 const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--print)\s+(?:'([^']*)'|"((?:[^"\\$`]|\\[^$`])*)")(?=\s|$|[;&|)])/g;
+// #685: `ls -lt DIR` is an option cluster of ls, not the test operator `-lt`: a run of option words (short `-lt`, long `--color=auto`) right after an ls word at command position (the same lookbehind as the node word above) has any bare operator word in it
+// renamed (`-lt` -> `-Xlt`), unless the text before the ls word holds a quote, `#`, `$`, backslash, backtick, `<` or `>`, or an unclosed `[` / `[[` (an ls inside `[[ ]]` or after a redirect is an operand, not a command; a closed test before it is not). `[`, `[[`, `test` and every other head keep the operator gate; a run that does not end at a blank, `;`, `&`, `|`, `)` or the end of the line matches nothing.
+const LS_OPTION_RUN = /(?<=^|[;&|(\n]\s*)ls(?:\s+(?:-[A-Za-z]+|--[A-Za-z][\w-]*(?:=[^\s'"$`\\#\[<>;&|()]*)?))+(?=\s|$|[;&|)])/g;
+// (an `ls` word is an operand, not a command, inside a test that is still open: a `[` / `[[` word with no `]` / `]]` word of its own kind after it, or a stray or glued bracket, fails closed; a CLOSED test before it is just an earlier command)
+const openTest = (before) => {
+  const stack = [];
+  for (const word of before.split(/\s+/)) { // (R3-B1: a `]` that STARTS a word closes the test even with an operator glued after it; R4-F2: a bracket piece after an operator inside the same word (`b|]]`) closes nothing and fails closed; the caller has already bailed on a quote or a redirect)
+    const pieces = word.split(/(&&|\|\||[;|&])/);
+    for (let k = 0; k < pieces.length; k += 2) {
+      const w = pieces[k];
+      if (w === '') continue;
+      if (k > 0) { if (/[\[\]]/.test(w)) return true; continue; }
+      if (w === '['|| w === '[[') stack.push(w);
+      else if (w === ']' || w === ']]') { if (stack.pop() !== (w === ']' ? '[' : '[[')) return true; }
+      else if (/[\[\]]/.test(w)) return true;
+    }
+  }
+  return stack.length > 0;
+};
 function arithView(raw) {
   return raw.replace(INLINE_NODE_WORD, (all, single, double, at) => {
     const before = raw.slice(0, at);
@@ -2552,7 +2571,7 @@ function arithView(raw) {
     if (single !== undefined) return `${head}'${single.replace(/\((?=\()/g, '( ').replace(/(?<!\w)let(?=\s)/g, 'lXt')}'`;
     if (double.includes('\\')) return all;
     return `${head}"${double.replace(/\((?=\()/g, '( ')}"`;
-  });
+  }).replace(LS_OPTION_RUN, (all, at, whole) => (/['"#$\\`<>]/.test(whole.slice(0, at)) || openTest(whole.slice(0, at)) ? all : all.replace(/(\s-)(?=(?:eq|ne|lt|gt|le|ge)(?:\s|$))/g, '$1X')));
 }
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
@@ -4098,12 +4117,27 @@ const PROTECT_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bprotect\b[^;&|\
 const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b)/i;
 
 function findDbRefsWrite(cmds, raw) {
+  // (R3-B2: a brace in a pipe stage AFTER the one db-refs word cannot change db-refs' argv: the line is read up to that first plain `|`. Any second db-refs word, a `||` / `>|`, or a quote, backslash, backtick, `$` or parenthesis before the pipe (it might not be a top-level pipe) reads the whole line.)
+  // (R4-F1: the cut applies only to a command whose OWN text holds that one literal word and ends before the pipe, and never when another parsed command also names pipeline db-refs: a decoy `echo db-refs |` before a quoted `'db'-refs` reads the whole line)
+  const isDbRefs = (c) => c.argv.some((a, k) => PIPELINE_BIN_NAMES.has(baseOf(a)) && c.argv.slice(k + 1).includes('db-refs'));
+  const braceTextFor = (c) => {
+    const words = [...raw.matchAll(/db-refs/g)];
+    if (words.length !== 1 || !c.raw.includes('db-refs') || cmds.some((o) => o !== c && isDbRefs(o))) return raw;
+    const p = raw.indexOf('|', words[0].index);
+    if (p < 0 || raw[p + 1] === '|' || raw[p - 1] === '>') return raw;
+    const start = raw.indexOf(c.raw);
+    if (start < 0 || p < start + c.raw.length) return raw;
+    const head = raw.slice(0, p);
+    return /['"`\\$()]/.test(head) ? raw : head;
+  };
   for (const c of cmds) {
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
-      if (at >= 0 && rest[at + 1] !== 'show') return true;
+      // (brace expansion can put a `--help` in argv that the CLI gets as one literal word: a `{` anywhere in the WHOLE line (up to the db-refs command's own pipe, braceText) gives no help exception: an eval / watch / tmux text is sub-parsed with its braces already expanded) (#649: pipeline.mjs prints usage and exits for a `--help` / `-h` word before any `--` when the command name comes first, before the command module runs)
+      const helpOnly = at === 0 && !braceTextFor(c).includes('{') && rest.slice(1, rest.includes('--') ? rest.indexOf('--') : undefined).some((a) => a === '--help' || a === '-h');
+      if (at >= 0 && rest[at + 1] !== 'show' && !helpOnly) return true;
     } else if (c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
