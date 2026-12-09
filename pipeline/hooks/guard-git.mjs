@@ -33,6 +33,7 @@ async function evaluate(input) {
   const opts = {
     cwd: typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd(),
     env: process.env,
+    typedLine: input.tool_name === 'Bash', // (#1112: only the Bash tool's own command is a typed line; an MCP tool's command value, PowerShell and Monitor text are not)
     shell: input.tool_name === 'PowerShell' ? 'powershell' : 'bash', // (#1073: a carriage return is a line end to PowerShell; only its outermost text is let through)
     ...HOOK_CLOCK, // one wall cap for the whole process, counted from its start: the loop below runs one evaluation per text and the host allows a hook past its timeout
     ...realGitWiring(),

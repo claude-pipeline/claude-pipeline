@@ -46,6 +46,8 @@ function evaluate(command, o = {}) {
     pathExists: o.pathExists ?? (() => false),
     ...(o.env && { env: o.env }),
     ...(o.shell && { shell: o.shell }), // (the tool's shell: 'powershell' for the PowerShell tool)
+    ...(o.platform && { platform: o.platform }), // (#1112: win32 reads a CRLF script run directly by its path as LF)
+    ...(o.typedLine !== undefined && { typedLine: o.typedLine }), // (#1112: set by the hook for the Bash tool's own command only)
     ...(o.readHead && { readHead: o.readHead }), ...(o.readDir && { readDir: o.readDir }), ...(o.realpath && { realpath: o.realpath }), // (a fake file system's head / directory / link answers, when a test needs them)
   });
   return Object.assign(verdict, { calls });
@@ -3161,6 +3163,107 @@ test('#1073: a command (or a script it runs) holding a carriage return is refuse
     const iexBash = evaluate(`${iex} "bash -c 'echo hi${CR}# ; git ${'push'} origin main'"`, { shell: 'powershell' });
     assert.equal(iexBash.decision, 'deny', iex);
     assert.match(iexBash.reason, /carriage return/, iex);
+  }
+});
+
+// #1112: on a Windows checkout with core.autocrlf=true every script FILE has CRLF line ends, and Git Bash reads them as LF. Failure caught: every `./scripts/x.sh` was refused with advice to remove a carriage return the typed
+// command does not hold. Only the form where PATH plays no part is read as LF (the command word is the script path, nothing in front of it, a fixed runner); every other form keeps the #1073 refusal. (The files guard's twin test has the real Git Bash pin.)
+test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) is read as LF and still judged; every other form keeps the carriage-return refusal', () => {
+  const CR = '\r';
+  const push = `git ${'push'} origin ${'main'}`;
+  const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
+  const run = (command, files, platform = 'win32', typedLine = true) => {
+    const abs = Object.fromEntries(Object.entries(files).map(([k, v]) => [resolve(k), v]));
+    return evaluate(command, { platform, typedLine, cwd: '/work', pathExists: (p) => p in abs, readText: (p) => abs[p] ?? null });
+  };
+  const body = crlf('echo one', 'echo two # note');
+  // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
+  for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'allow', `${first}: ${v.reason}`);
+  }
+  for (const command of ['./x.sh', 'scripts/x.sh', '/other/x.sh', './x.sh arg', 'cd /work && ./x.sh']) {
+    const v = run(command, { '/work/x.sh': body, '/work/scripts/x.sh': body, '/other/x.sh': body });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // deny: only the script the typed line itself runs is read as LF; a script that script runs (any depth below the typed line) keeps the refusal
+  const nested = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', './y.sh'), '/work/y.sh': crlf('#!/bin/sh', 'echo in') });
+  assert.equal(nested.decision, 'deny');
+  assert.match(nested.reason, /carriage return/);
+  // judged: the LF text is what is judged (a push inside it is refused, and not as a carriage return)
+  const judged = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'echo one', push) });
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny (the CR refusal is unchanged): another way to run it, a wrapper or an assignment in front
+  const plain = { '/work/x.sh': crlf('#!/bin/bash', 'echo one') };
+  for (const command of ['bash ./x.sh', 'sh ./x.sh', 'source ./x.sh', '. ./x.sh', 'env ./x.sh', 'exec ./x.sh', 'nohup ./x.sh', 'coproc ./x.sh', 'command ./x.sh', 'time ./x.sh', 'sudo ./x.sh', 'xargs ./x.sh', 'FOO=1 ./x.sh', 'FOO=1 bash ./x.sh']) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: another shebang (env, options, another shell, other words), mixed / lone CR line ends, a backslash before a CR-LF
+  for (const first of ['#!/usr/bin/env bash', '#!/bin/bash -l', '#!/bin/bash -e', '#!/bin/zsh', '#!/bin/dash', '#!/bin/bash extra', '#! /bin/bash', '#!/usr/local/bin/bash']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'deny', first);
+    assert.match(v.reason, /carriage return/, first);
+  }
+  for (const text of [`#!/bin/bash${CR}\necho one${CR}\necho two\n`, `#!/bin/bash\necho one${CR}\n`, `#!/bin/bash${CR}\necho one${CR}two${CR}\n`, `#!/bin/bash${CR}\necho one${CR}`, `#!/bin/bash${CR}\necho a \\${CR}\n${push}${CR}\n`]) {
+    const v = run('./x.sh', { '/work/x.sh': text });
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: a nested script run any other way, and the allowed form off Windows
+  const viaBash = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'bash ./y.sh'), '/work/y.sh': crlf('echo in') });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  for (const platform of ['linux', 'darwin']) {
+    const v = run('./x.sh', plain, platform);
+    assert.equal(v.decision, 'deny', platform);
+    assert.match(v.reason, /carriage return/, platform);
+  }
+  // allow: the script's own -c / -s are its arguments, not a shell option (R1-B3)
+  const argv = run('./x.sh -c debug', { '/work/x.sh': crlf('#!/bin/bash', 'echo one') });
+  assert.equal(argv.decision, 'allow', argv.reason);
+  // deny: a batch file runs by its extension (cmd.exe), whatever its first line says (R1-B1)
+  for (const [command, file] of [['./release.cmd', '/work/release.cmd'], ['./X.BAT', '/work/X.BAT'], ['./a.Bat', '/work/a.Bat']]) {
+    for (const text of [crlf('@echo off', 'echo one'), crlf('#!/bin/bash', 'echo one')]) {
+      const v = run(command, { [file]: text });
+      assert.equal(v.decision, 'deny', command + JSON.stringify(text));
+      assert.match(v.reason, /carriage return/, command);
+    }
+  }
+  // deny: a script another shell or a wrapper's shell runs from a payload text (pwsh, wsl, sudo, bash -c) keeps the refusal (R1-B2, R1-F1)
+  for (const command of ["pwsh -Command './report.ps1'", 'powershell ./report.ps1', "wsl bash -c './x.sh'", "sudo bash -c './x.sh'", "bash -c './x.sh'"]) {
+    const v = run(command, { '/work/x.sh': body, '/work/report.ps1': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: a script below the typed line's own keeps the refusal, whoever runs the outer one (wsl, a payload text, a feed, dash / zsh, a package script, the PowerShell tool) and when the typed line runs it directly (R2-B2, R3-B1..F1)
+  const nestedFiles = { '/work/outer.sh': 'echo hi\n./inner.sh\n', '/work/inner.sh': body };
+  for (const command of ['wsl bash -c ./outer.sh', 'wsl ./outer.sh', "wsl bash -c './outer.sh'", 'wsl bash < outer.sh', 'dash ./outer.sh', 'zsh ./outer.sh', './outer.sh', 'bash ./outer.sh']) {
+    const v = run(command, nestedFiles);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  for (const command of ['npm run build', 'wsl npm run build']) {
+    const v = run(command, { '/work/package.json': JSON.stringify({ scripts: { build: './inner.sh' } }), '/work/inner.sh': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${push}`, String.raw`bash -c $'echo hi\r# ; git push origin main'`]) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // deny: a script the shell's own startup file runs, and a script an MCP tool's command value names (no typedLine: only the Bash tool's own command sets it), are not the typed line's command word (R4-B1, R4-F1)
+  const startup = run('bash -l -c true', { '/home/u/.bash_profile': './helper.sh\n', '/work/helper.sh': crlf('#!/bin/bash', 'echo ok') });
+  assert.equal(startup.decision, 'deny');
+  assert.match(startup.reason, /carriage return/);
+  for (const typedLine of [null, false]) {
+    const mcp = run('./x.sh', plain, 'win32', typedLine);
+    assert.equal(mcp.decision, 'deny', String(typedLine));
+    assert.match(mcp.reason, /carriage return/, String(typedLine));
   }
 });
 

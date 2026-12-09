@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -1703,7 +1703,7 @@ function checkScriptFile(sf, dir, ctx, level) {
       if (v) return v;
     }
   }
-  const text = ctx.readText(abs);
+  const text = sf.kind === 'exec' && !sf.candidate && !sf.sourced && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file, level === 0 && ctx.typedLine === true) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32)
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if ((sf.kind === 'shell' || sf.whole) && ctx.pathExists(abs)) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified.`);
@@ -2442,7 +2442,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
   }
   const rec = { kind: 'shell', file: st.file, startup: true };
   const fresh = {
-    ...ctx, ignoreUnmodelled: true, fullText: '', vars, unsureVars: unsure, tainted: new Set(ctx.tainted), aliasUnsure: new Set(ctx.aliasUnsure),
+    ...ctx, typedLine: false, ignoreUnmodelled: true, fullText: '', vars, unsureVars: unsure, tainted: new Set(ctx.tainted), aliasUnsure: new Set(ctx.aliasUnsure),
     gitAliases: { ...ctx.gitAliases }, ghAliases: { ...ctx.ghAliases }, branches: new Map(ctx.branches),
   };
   // the shell starts where the command runs (`cd sub && NVM_DIR=d bash -l`); an unknown directory (null) makes a relative name in the file unknowable
@@ -4233,6 +4233,7 @@ function evaluateGitOnce(command, {
   pushDestination = () => null,
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
   readText = defaultReadText,
+  platform = process.platform, // (#1112: win32 reads a CRLF script run directly by its path as LF; tests inject it)
   readHead = defaultReadHead,
   pathExists = existsSync,
   lexists = pathExists === existsSync ? defaultLexists : () => false, // (a caller that fakes pathExists gets no real-disk lstat)
@@ -4243,6 +4244,7 @@ function evaluateGitOnce(command, {
   wall0, // the `now` time the hard wall cap counts from (the hooks pass HOOK_CLOCK: process start); undefined: the start of this evaluation
   env = {}, // the hook process's environment (BASH_ENV / ENV / ZDOTDIR name startup files the shells run); {} keeps tests hermetic
   nodePrefix, // #89 t3: where this node binary's npm keeps its global configuration (<nodePrefix>/etc/npmrc); undefined: from process.execPath, null: none (tests)
+  typedLine = false, // #1112: true only for the Bash tool's own command (the hook sets it); an MCP tool's command value is not the typed line
   shell, // 'powershell' for the PowerShell tool's text (its outermost text only: a carriage return is a line end there, #1073 R1-B1); anything else reads as bash
   ownerGo = null, // #58: { mode(dir), mergeTemplates(dir), repoOf(dir), approvedHead(pr, head, repo) } (git-wiring.mjs ownerGoWiring); null = no direct-merge check
 } = {}, bashState) {
@@ -4250,7 +4252,7 @@ function evaluateGitOnce(command, {
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
+    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };

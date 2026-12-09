@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -997,7 +997,7 @@ function evaluateMcpGeneric(tool, ti, input, opts) {
   for (const [key, s] of f.values) {
     if (typeof s !== 'string' || !s) continue;
     if (MCP_COMMAND_KEYS.has(key)) {
-      const r = evaluateBashForFiles(s, { ...opts, cwd: input?.cwd });
+      const r = evaluateBashForFiles(s, { ...opts, cwd: input?.cwd, typedLine: false }); // (an MCP server, not the Bash tool's Git Bash, runs this text)
       if (r.decision === 'deny') return deny(`${tool} would run: ${r.reason}`);
       continue; // the Bash rules are the whole verdict for a command (a read of a protected file is fine)
     }
@@ -4540,7 +4540,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
 function judgeFoundScript(sf, abs, dir, ctx, opts) {
   if (ctx.trusted(abs) || ctx.trusted(realResolve(abs, ctx.api)) || inNodeModules(abs, opts)) return null;
   checkDeadline(ctx.budget);
-  const text = ctx.readText(abs);
+  const text = sf.kind === 'exec' && !sf.candidate && ctx.execCmd ? crlfDirectRunText(ctx.readText(abs), ctx.execCmd.c, ctx, sf.file, opts.typedLine === true) : ctx.readText(abs); // (#1112: a CRLF script run directly by its path is read as LF on win32, only when the Bash tool's own typed line runs it: opts.typedLine, see evaluateBashForFiles)
   if (typeof text !== 'string') {
     if (sf.candidate && ctx.readDir(abs)) return null; // a shell cannot run a directory
     if (sf.kind === 'shell' || sf.whole) return deny(`cannot read the script ${sf.file} (missing permission, a directory or larger than 1 MB), so what it runs cannot be verified`);
@@ -5231,6 +5231,7 @@ function snapshotShell(ctx) {
 const evaluateBashForFilesChecked = failClosed(evaluateBashForFilesUnchecked);
 // The `shell` option names the TOOL's shell and belongs to the outermost call only. Every re-entry that judges TEXT FROM ANOTHER SOURCE (a script, a startup file, a sourced file, a `bash -c` string ...) is a
 // call made while another is running, so it is forced to Bash here, once, instead of at each call site (one of which, the implicit startup file, spreads the caller's options with `_depth: 0`).
+// The same goes for `typedLine` (#1112: the hook sets it for the Bash tool's own command, and nothing else): a re-entry never carries it, so a startup file, a script, a feed, a payload text and an MCP tool's command value are not "the typed line".
 // Synchronous code, so a plain counter is exact. A re-run of the SAME top-level text with another working directory (the unknown-cd run) is no such source: it goes through evaluateSameText
 // below, which keeps the tool's shell (R9-B1); the retries in evaluateBashForFilesUnchecked call it directly and keep it too.
 let evalNesting = 0;
@@ -5238,7 +5239,7 @@ export const evaluateBashForFiles = (command, opts = {}) => {
   const nested = evalNesting > 0;
   evalNesting++;
   let verdict;
-  try { verdict = evaluateBashForFilesChecked(command, nested && opts.shell !== 'bash' ? { ...opts, shell: 'bash' } : opts); } finally { evalNesting--; }
+  try { verdict = evaluateBashForFilesChecked(command, nested ? { ...opts, shell: 'bash', typedLine: false } : opts); } finally { evalNesting--; }
   return nested ? verdict : withCwdHint(verdict, opts);
 };
 // #874 / #943: wording only. When the session's own working folder (the hook's cwd, not a `cd` target) is inside a protected pipeline folder, or in / directly above one (the config folder,
@@ -5374,7 +5375,7 @@ function evaluateBashForFilesFrame(command, opts) {
     // Why (#84): too long to scan in the time budget, so refused whatever it says (a padded `bash w.sh` names no protected file itself); the same cap judges script texts
     return deny(`the command line is too long to check (${raw.length} characters; the limit is ${MAX_LINE_CHARS}); split it into simpler commands, or write long text to a file with the Write tool`);
   }
-  // #1073: a carriage return is a word character to bash and zsh, a line end to PowerShell; the line and every script, sourced or startup file read to judge it (each comes through this frame) is refused for it
+  // #1073: a carriage return is a word character to bash and zsh, a line end to PowerShell; the line and every script, sourced or startup file read to judge it (each comes through this frame) is refused for it (#1112: but a CRLF script run directly by its path on win32 reaches this frame as LF, see crlfDirectRunText)
   if (ctx.shell !== 'powershell' && raw.includes('\r')) return deny(CARRIAGE_RETURN);
 
   // 1 and 2: the admin switch and the hook switch, however the words are quoted or escaped
@@ -5695,7 +5696,7 @@ function evaluateBashForFilesFrame(command, opts) {
         const outer = ctx.execCmd;
         ctx.execCmd = sf.kind === 'exec' ? { c: cs, cmds, env: startupEnv, inherited: inheritedStartup } : null;
         // (only a file the command runs as a script has a $0 and BASH_SOURCE of its own path: not a sourced one, a fed one, a glob / candidate record or a -c text; a variable-named first operand is marked for the candidate judgment)
-        const runsFile = (sf.kind === 'shell' || sf.kind === 'exec') && !sf.candidate && !sf.joined && !['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? '')) && !cs.argv.some((w) => /^-[A-Za-z]*[cs]$/.test(w));
+        const runsFile = (sf.kind === 'shell' || sf.kind === 'exec') && !sf.candidate && !sf.joined && !['source', '.', 'eval'].includes(baseOf(cs.argv[0] ?? '')) && (cs.argv[0] === sf.file || !cs.argv.some((w) => /^-[A-Za-z]*[cs]$/.test(w))); // (#1112: a script run by its own path: its -c / -s are its arguments)
         if (runsFile) { if (sf.ambiguous) sf.firstOperandRuns = true; else { sf.runsAsScript = true; if (cs.argv[1] === sf.file) sf.runShell = baseOf(cs.argv[0]); } } // (runShell: the shell word of a plain `zsh file`; a program run by path takes its shebang's)
         const sfj = sf;
         let v;
