@@ -268,7 +268,9 @@ test('S2: a file descriptor opened from a file earlier on the line feeds the she
     'exec 3< f.sh; bash <&3', 'exec 3< f.sh; bash /dev/fd/3', 'exec 3< f.sh; source /dev/fd/3', 'exec 3< f.sh; . /dev/fd/3', 'exec 3< f.sh; cat <&3 | bash', 'bash /dev/fd/3 3< f.sh',
     'exec 4< f.sh; bash 0<&4', 'exec 3<> f.sh; bash <&3', 'exec 3< f.sh; bash /proc/self/fd/3', 'exec 3< f.sh && bash <&3', 'exec 3< f.sh; node <&3', 'exec 5< ok.sh; exec 3< f.sh; bash <&3',
   ]) denyBoth(c, FEED);
-  for (const c of ['exec 3< x.sh; bash <&3', 'exec 3< f.sh; echo hi >&3', 'exec 3< f.sh; cat <&3', 'exec 3< x.sh; bash /dev/fd/3', 'exec 3< f.sh; exec 3<&-; bash x.sh']) allowBoth(c, FEED);
+  for (const c of ['exec 3< f.sh; echo hi >&3', 'exec 3< f.sh; cat <&3', 'exec 3< x.sh; bash /dev/fd/3', 'exec 3< f.sh; exec 3<&-; bash x.sh']) allowBoth(c, FEED);
+  // refused since the #807 visible-program rule (R13-F1): a shell reading a descriptor reads text the line does not hold
+  refusedBy807('exec 3< x.sh; bash <&3', FEED);
 });
 
 test('S2: a process substitution that runs a shell receives the stream of the command it is an operand of', () => {

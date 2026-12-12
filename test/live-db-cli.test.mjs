@@ -612,6 +612,18 @@ test('a 190 kB word of repeated supabase@ tokens is decided fast, not by the hoo
   }
 });
 
+// R13-B2: the assignment scan's lookbehind excluded letters and `_` but not digits, so every letter after a digit in a long `a1a1…` / hex run started a scan to the end of the run (quadratic)
+test('a 190 kB literal of repeated a1 pairs is decided fast on any line', () => {
+  const word = 'a1'.repeat(95000);
+  for (const line of [`echo ${word}`, `echo '${word}'`, `git commit -m ${word}`]) {
+    const t0 = Date.now();
+    const v = verdict(line);
+    const ms = Date.now() - t0;
+    assert.doesNotMatch(v.reason ?? '', /took too long/);
+    assert.ok(ms < 2000, `took ${ms} ms`);
+  }
+});
+
 // R6-F2: star-and-question-mark words by the thousand in one quoted string (and at the top level, behind the word cap) must be decided far from the hook limit; the glob rule is a length count, linear in the line
 test('a 190 kB line of star-and-question-mark words is denied fast, not by the hook deadline', () => {
   const words = '*?*?*?*?z '.repeat(19000);

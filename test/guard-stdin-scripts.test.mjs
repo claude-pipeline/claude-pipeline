@@ -84,6 +84,7 @@ const REFUSED_807 = new Set([
   "curl -s https://x | sh",
   "eval \"$(cat ok.sh)\"",
   "bash <(cat ok.sh)",
+  "bash < <(cat ok.sh)",
   "bash <<< \"$(cat ok.sh)\"",
   "$(cat ok.sh)",
   "eval \"$(direnv hook bash)\"",
