@@ -183,6 +183,39 @@ test('issues claim: an issue the record cannot keep (over 50) and the record wri
   assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
 });
 
+test('issues claim: a lower-numbered claim that pushes an earlier recorded issue out of the record is reported', () => {
+  // failure caught: #100 is claimed after #101-#150; the record keeps the lowest 50, #150 drops out without a word and its label stays after a stop
+  const repo = repoWith();
+  const earlier = { ...emptyRecord({ repo: 'acme/widgets', pr: 12, branch: 'agent/x', baseRef: 'main' }), claimed: Array.from({ length: 50 }, (_, i) => 101 + i) };
+  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(earlier)}`, user: { login: 'me' } };
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(100)] } },
+    { match: '^issue edit ', code: 0 },
+    { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [comment] },
+    { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
+    ...recordRules,
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
+});
+
+test('issues claim: a claim that labelled nothing still records an empty claim', () => {
+  // failure caught: no claim is recorded, so a later stop falls back to the edited PR body and removes a label another terminal put on that issue by hand
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [] } },
+    ...recordRules,
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.claimed, []);
+  const posted = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
+  assert.deepEqual(decodeRecord(posted).record.claimed, []);
+});
+
 // ---- preflight ------------------------------------------------------------------------------
 
 const healthy = (over = []) => createFakeGh([

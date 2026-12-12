@@ -33,21 +33,21 @@ function heldByOtherPr(gh, issue, pr) {
 
 // `recorded`: the issues the claim labelled (the run record's `claimed`). A release takes exactly that list, even an empty one; only without a record
 // (undefined) it falls back to the issues the PR body names now. A release skips an issue another open PR closes and keeps the label when that cannot be read.
-// -> { issues: [labels changed], warnings, settled: [issues the release is finished with: changed or held by another PR; a failed one is not] }
+// -> { issues: [labels changed], warnings, settled: [issues the release is finished with: changed or held by another PR; a failed one is not],
+//      targets: the list worked on (undefined when the PR body could not be read) }
 function relabel(gh, pr, verb, edit, { recorded, release = false, restore } = {}) {
   const done = [];
   const settled = [];
   const warnings = [];
   let targets = recorded;
   if (targets === undefined) {
-    targets = [];
     try {
       targets = ownIssues(gh, pr);
     } catch (err) {
       warnings.push(`${CLAIM_LABEL}: could not read the issues PR #${pr} closes: ${clip(err)}`);
     }
   }
-  for (const n of new Set(targets)) {
+  for (const n of new Set(targets ?? [])) {
     try {
       if (release && heldByOtherPr(gh, n, pr)) {
         settled.push(n);
@@ -66,8 +66,15 @@ function relabel(gh, pr, verb, edit, { recorded, release = false, restore } = {}
       warnings.push(`${CLAIM_LABEL}: could not ${verb} issue #${n}: ${clip(err)}${/not found/i.test(String(err?.stderr)) ? ' (run `P labels ensure`)' : ''}`);
     }
   }
-  return { issues: done, warnings, settled };
+  return { issues: done, warnings, settled, targets };
 }
 
 export const claimIssues = (gh, pr) => relabel(gh, pr, 'add the label to', (n, l) => gh.addIssueLabel(n, l));
 export const releaseIssues = (gh, pr, recorded) => relabel(gh, pr, 'remove the label from', (n, l) => gh.removeIssueLabel(n, l), { recorded, release: true, restore: (n, l) => gh.addIssueLabel(n, l) });
+
+// Puts the label back on issues a release took it from, when the record write that was to say so failed (best effort: a failure is ignored, the stop already reports its error).
+export function restoreClaims(gh, issues) {
+  for (const n of issues) {
+    try { gh.addIssueLabel(n, CLAIM_LABEL); } catch { /* best effort */ }
+  }
+}

@@ -104,7 +104,7 @@ function recordedClaim(claimed, over = {}) {
   const view = { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feature', baseRefName: 'main', headRefOid: 'a'.repeat(40), id: 'PR_1' } };
   return { comment, view };
 }
-const postedClaimed = (fake) => decodeRecord(JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH')).stdin).body).record.claimed;
+const postedClaimed = (fake) => decodeRecord(JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH') || c.argv.includes('POST')).stdin).body).record.claimed;
 
 test('summary: release removes only what the PR\'s own record claimed, never what a copied record or an edited body names', () => {
   // failure caught: a record copied from another PR (or `Closes #170` added to the body without a claim) takes the label off an issue some other terminal is building
@@ -144,6 +144,25 @@ test('summary: a release empties the record\'s claim (a failed removal stays), a
   const again = releaseRun('closed', [done.view], [done.comment]);
   assertExit(again.r, 0, again.r.stderr);
   assert.deepEqual(again.edits(), [], 'a present but empty claim holds nothing, whatever the body names');
+});
+
+test('summary: a release with no recorded claim records what the body fallback left (a failed removal, or an empty list)', () => {
+  // failure caught: a half-failed fallback release saves an empty claim and never retries the failed issue; an empty fallback saves nothing, so a retry acts on a body edited since
+  const body = { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(169), ref(170)] } };
+  const half = releaseRun('needs-human', [body, closedBy(169), closedBy(170), { match: '^issue edit 170 ', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(half.r, 0, half.r.stderr);
+  assert.deepEqual(postedClaimed(half.fake), [170]);
+  const none = releaseRun('needs-human', [{ match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [] } }]);
+  assertExit(none.r, 0, none.r.stderr);
+  assert.deepEqual(postedClaimed(none.fake), []);
+});
+
+test('summary: a stop whose record write fails puts the removed labels back', () => {
+  // failure caught: the comment PATCH is refused after the label came off, so the record still claims an issue that any terminal can now pick
+  const { comment, view } = recordedClaim([170]);
+  const { r, edits } = releaseRun('stopped', [view, closedBy(170), { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', code: 1, stderr: 'HTTP 403' }], [comment]);
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(edits(), ['issue edit 170 --remove-label in-progress', 'issue edit 170 --add-label in-progress']);
 });
 
 test('summary: a failed label removal is a warning, the summary is still written (exit 0)', () => {
