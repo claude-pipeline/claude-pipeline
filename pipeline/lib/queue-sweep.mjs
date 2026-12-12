@@ -4,6 +4,7 @@
 // A record with nothing live is found by reading a directory: no GitHub call at all.
 // Re-queueing is the one thing here that is not a plain settle, and it only ever happens from the worktree the owner approved (Fable F11).
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { loadConfig } from './config.mjs';
 import { headSha } from './git.mjs';
 import { createGitHub } from './github.mjs';
 import { withMergeLock } from './hold.mjs';
+import { sweepClaims } from './issue-claim.mjs';
 import { defaultLockDir } from './locks.mjs';
 import { liveRecords, recordIsFor, recordedHold, settleRecord } from './merge-queue.mjs';
 import { canon, createQueueRoute, isDir, recheckGatedRecorded, recheckOwnerGo, recordedWorktreeProblem, restoreHoldOnTerminal } from './queue-route.mjs';
@@ -217,9 +219,35 @@ export async function sweepRepo({
   return out;
 }
 
+// ---- stranded in-progress marks (#1229) ------------------------------------------------------------------------------------------------------
+// The LaunchAgent is the one periodic run the machine already has, so it also releases `in-progress` marks whose PR closed unmerged
+// (lib/issue-claim.mjs sweepClaims). Trade-off: it costs a GitHub call even when no merge-queue record is live, so it is throttled to once per
+// CLAIM_SWEEP_MS per repo with a stamp file beside the repo registry; every other 10-minute run still makes no GitHub call. The stamp is written
+// BEFORE the attempt: a repo whose GitHub read keeps failing is retried in 6 h, not every 10 minutes. Best effort: nothing here throws or
+// changes the queue result; what it did or could not do is reported as `claims`.
+export const CLAIM_SWEEP_MS = 6 * 60 * 60 * 1000;
+const claimStampFile = (root, env) => path.join(env?.PIPELINE_LOCK_DIR || defaultLockDir(), `claim-sweep-${createHash('sha1').update(stableRoot(root)).digest('hex').slice(0, 16)}.stamp`);
+
+// -> null (throttled) or { released, kept, warnings }. Never throws.
+export function throttledClaimSweep({ root, env = process.env, now = Date.now, makeGh = (r) => createGitHub({ cwd: r, env }), sweep = sweepClaims }) {
+  try {
+    const file = claimStampFile(root, env);
+    let last = 0;
+    try { last = Number(readFileSync(file, 'utf8').trim()) || 0; } catch { /* no stamp: never swept */ }
+    const t = now();
+    if (last > 0 && t >= last && t - last < CLAIM_SWEEP_MS) return null;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${t}\n`);
+    return sweep(makeGh(root));
+  } catch (err) {
+    return { released: [], kept: [], warnings: [`in-progress sweep: ${msg(err)}`] };
+  }
+}
+
 // ---- one repo or all of them ----------------------------------------------------------------------------------------------------------------------
-// `repo` (a root) sweeps that repo only and remembers it; null sweeps every known repo.
-export async function sweepAll({ repo = null, env = process.env, home = os.homedir(), ...rest }) {
+// `repo` (a root) sweeps that repo only and remembers it; null sweeps every known repo. `claimSweep: true` (the `P queue-sweep` command only,
+// never the `P merge` / `P final-gate` sweep) adds the throttled in-progress sweep as `claims` on a repo's result, when it ran.
+export async function sweepAll({ repo = null, env = process.env, home = os.homedir(), claimSweep = false, claimSweepFn, ...rest }) {
   let roots;
   if (repo !== null) {
     registerRepo({ root: repo, env });
@@ -228,7 +256,14 @@ export async function sweepAll({ repo = null, env = process.env, home = os.homed
     roots = knownRepos({ home, env });
   }
   const repos = [];
-  for (const root of roots) repos.push(await sweepRepo({ root, env, ...rest }));
+  for (const root of roots) {
+    const res = await sweepRepo({ root, env, ...rest });
+    if (claimSweep) {
+      const claims = throttledClaimSweep({ root, env, ...(rest.now ? { now: rest.now } : {}), ...(rest.makeGh ? { makeGh: rest.makeGh } : {}), ...(claimSweepFn ? { sweep: claimSweepFn } : {}) });
+      if (claims) res.claims = claims;
+    }
+    repos.push(res);
+  }
   return { repos };
 }
 
