@@ -95,7 +95,7 @@ test('crash recovery: a session killed mid-review leaves a lease that is void at
   const commandClosed = new Promise((resolve) => command.on('close', resolve));
   const file = join(dir, 'sess-crash.json');
   const rec = JSON.parse(readFileSync(file, 'utf8'));
-  Object.assign(rec.leases[wt], { commandPid: command.pid, commandPidStart: psStarts([command.pid]).get(command.pid) });
+  Object.assign(rec.leases[wt], { commands: [{ pid: command.pid, start: psStarts([command.pid]).get(command.pid) }], commandsAt: rec.leases[wt].renewedAt });
   writeFileSync(file, JSON.stringify(rec));
 
   assert.equal(blocking(scanLeases(opts)).length, 1, 'while the session lives its lease is live');

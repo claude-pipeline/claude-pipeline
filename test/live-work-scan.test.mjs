@@ -355,22 +355,22 @@ test('the command is running but ps cannot answer, or no start was recorded: a s
   const noPs = w.scan({ leaseOpts: { ...base, starts: () => null } }); // the real kill(pid, 0) probe finds this very process alive
   assert.deepEqual(kinds(noPs), ['scan-error']);
   assert.match(noPs[0].detail, /cannot confirm that command process \d+ \(pipeline verify\) has ended: ps unavailable/);
-  assert.equal(noPs[0].hint, `delete ${file} if no pipeline command is running in a terminal`);
+  assert.match(noPs[0].hint, new RegExp(`delete ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} only if no pipeline command is running in any session`));
   const rec = JSON.parse(readFileSync(file, 'utf8'));
-  rec.leases[Object.keys(rec.leases)[0]].commandPidStart = null;
+  rec.leases[Object.keys(rec.leases)[0]].commands[0].start = null;
   writeFileSync(file, JSON.stringify(rec));
   const noStart = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START], [process.pid, CMD_START]) } });
   assert.deepEqual(kinds(noStart), ['scan-error']);
   assert.match(noStart[0].detail, /no start time was recorded/);
 });
 
-test('a lease written by an older install (no commandPid) is judged by the old rule: a live session blocks', async () => {
+test('a lease written by an older install (no command evidence) is judged by the old rule: a live session blocks', async () => {
   const w = world();
   const { base, file } = await sessionLease(w);
   const rec = JSON.parse(readFileSync(file, 'utf8'));
   const lease = rec.leases[Object.keys(rec.leases)[0]];
-  delete lease.commandPid;
-  delete lease.commandPidStart;
+  delete lease.commands;
+  delete lease.commandsAt;
   writeFileSync(file, JSON.stringify(rec));
   const live = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START]) } });
   assert.deepEqual(kinds(live), ['lease']);
