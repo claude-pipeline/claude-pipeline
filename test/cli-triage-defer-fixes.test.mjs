@@ -854,7 +854,7 @@ test('owner-ruling (#1146): an item whose fix is still in the tree, or any decis
   const quote = ownerWord(t, w, ['R2-B1']);
   const stillIn = ruleOne(w, 1, 'R1-B1', quote);
   assert.equal(stillIn.code, 1, stillIn.stdout);
-  assert.match(stillIn.json.reason, /R1-B1 is marked implemented before round 2.*may still be in the tree/);
+  assert.match(stillIn.json.reason, /R1-B1 is already implemented.*marked implemented before round 2.*may still be in the tree/);
   for (const decision of ['ACCEPT', 'REJECT']) {
     const r = w.cli(['triage', 'owner-ruling', '--round', '2', '--id', 'R2-B1', '--decision', decision, '--reason', 'x', '--owner-quote', quote, '--pr', '7']);
     assert.equal(r.code, 1, decision);

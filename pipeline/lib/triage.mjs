@@ -828,7 +828,7 @@ export const isBuiltDeferrableAccept = (item) => item?.final?.decision === 'ACCE
 // The mark must come after that round (implementedAfterRound >= n: the fix was made after the content was reviewed, so reverting to that content took it out); a mark without a round number proves nothing.
 export function builtFixRestoredRefusal(item, id, restored) {
   if (!Number.isInteger(item.implementedAfterRound) || item.implementedAfterRound < restored.n) {
-    return `${id} is marked implemented before round ${restored.n}, whose content the branch holds now, so its fix may still be in the tree (or the state does not say when it was marked): it cannot be deferred`;
+    return `${id} is already implemented (an owner ruling cannot reopen it): it is marked implemented before round ${restored.n}, whose content the branch holds now, so its fix may still be in the tree (or the state does not say when it was marked)`;
   }
   return null;
 }
