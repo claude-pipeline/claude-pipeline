@@ -1272,17 +1272,34 @@ const closesFd = (r) => /^[<>]&$/.test(String(r.op)) && /^&?-$/.test(String(r.ta
 const opensDescriptor = (r) => /^<\(/.test(String(r.target ?? '')) || r.op === '<>'
   || (/^[<>]&$/.test(String(r.op)) && !closesFd(r) && (r.op === '<&' || stdinFd(r)))
   || (!['<<', '<<<'].includes(r.op) && stdinDescriptorTarget(String(r.target ?? '')));
-// (R16 / R17: a redirect on ANY command, in any direction, whose target holds an expansion (`$`, a backtick, or a leading unquoted `~`) opens a descriptor the line does not show: no variable is resolved. A command passes it down to what it runs
-// (`exec`, `eval`, a function call, a group, a shell), so none is listed: the line-level rule refuses a shell, `source` or `.` on such a line, and a line that runs none is unaffected)
+// (R16 / R17: a redirect whose target holds an expansion (`$`, a backtick, or a leading unquoted `~`) opens a descriptor the line does not show: no variable is resolved. It counts only where it can reach code the guard judges:
+// on a command that passes its descriptors down (`exec`, `eval`, a shell / `source` / `.`, a group / subshell / loop closer with no argv, a call to a function the line defines, also through `builtin` / `command` / `time` / `nohup` / `env`),
+// or on ANY command when it opens fd 0 or an fd of 3 or more, in either direction. A plain fd 1 / fd 2 redirect on an ordinary command (`awk ... > "$out"`, `2> "$err"`, `&> "$log"`) is only an output file)
 const expandedTarget = (r) => !['<<', '<<<'].includes(r.op) && !closesFd(r) && /^~|[$`]/.test(String(r.target ?? ''));
-const cmdOpensHiddenFd = (c) => (c.redirects ?? []).some((r) => opensDescriptor(r)
-  || expandedTarget(r)
+const WRAPPERS = new Set(['builtin', 'command', 'time', 'nohup', 'env', 'nice']);
+const passesDescriptors = (c, fns) => {
+  if (!skipAssignments(c.argv ?? []).length) return true;
+  return [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
+    let at = 0;
+    for (let i = 0; i < 8 && at < argv.length; i += 1) {
+      const n = commandName(argv[at]);
+      if (!WRAPPERS.has(n)) break;
+      at += 1;
+      while (at < argv.length && (/^-/.test(argv[at]) || (n === 'env' && /^[A-Za-z_]\w*=/.test(argv[at])))) at += 1;
+    }
+    const n = commandName(argv[at] ?? '');
+    return n === 'exec' || n === 'eval' || n === 'source' || n === '.' || SHELLS.has(n) || (fns instanceof Set && fns.has(n)) || launchesShell(c);
+  });
+};
+const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || passesDescriptors(c, fns));
+const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensDescriptor(r)
+  || reachesHiddenFd(r, c, fns)
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
 const hiddenFdCache = new WeakMap();
 const lineOpensHiddenFd = (cmds) => {
   let v = hiddenFdCache.get(cmds);
-  if (v === undefined) { v = cmds.some((c) => cmdOpensHiddenFd(c)); hiddenFdCache.set(cmds, v); }
+  if (v === undefined) { v = cmds.some((c) => cmdOpensHiddenFd(c, cmds.fns)); hiddenFdCache.set(cmds, v); }
   return v;
 };
 // a command that runs a shell or a `source` / `.` (also after `builtin` / `command` / `exec`, or typed through a wrapper the parser unwrapped)
@@ -1300,12 +1317,13 @@ function hiddenFdWithShell(cmds, reparse) {
   let total = 0;
   const shells = []; // [hidden descriptors opened inside the shell's own -c text]
   let seen = 0;
-  const walk = (list, depth) => {
+  const walk = (list, depth, outer) => {
     let inside = 0;
+    const fns = new Set([...(outer ?? []), ...(list.fns ?? [])]);
     for (const c of list) {
       seen += 1;
       let own = 0;
-      if (cmdOpensHiddenFd(c)) { if (depth === 0) total += 1; inside += 1; }
+      if (cmdOpensHiddenFd(c, fns)) { if (depth === 0) total += 1; inside += 1; }
       if (c.argv?.length && seen < 400) {
         const argv = skipAssignments(c.argv);
         const name = commandName(argv[0]);
@@ -1315,7 +1333,7 @@ function hiddenFdWithShell(cmds, reparse) {
         for (const t of texts) {
           const inner = reparse && depth < 3 ? reparse(String(t)) : null;
           if (!inner || inner.truncated || inner.undecidable) { if (/\bexec\b/.test(t) && String(t).includes('<')) total += 1; continue; }
-          own += walk(inner, depth + 1);
+          own += walk(inner, depth + 1, fns);
         }
         inside += own;
       }
@@ -1323,7 +1341,7 @@ function hiddenFdWithShell(cmds, reparse) {
     }
     return inside;
   };
-  walk(cmds, 0);
+  walk(cmds, 0, null);
   return shells.some((own) => total - own > 0);
 }
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
