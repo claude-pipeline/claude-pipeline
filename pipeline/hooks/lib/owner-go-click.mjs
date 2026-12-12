@@ -29,7 +29,7 @@ import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
   MAX_AGE_MS, SESSION_RE, accountHome, appendRecord, approvalBinding, grantIdOf, markCoveredGrant, ownerGoDir, readGrantMarker, readRecords, realDirChain, repoKey, roundBinding, rulingBinding, rulingsIn, scanBackwards,
 } from './owner-go.mjs';
-import { LIVE_DB_KIND, parseGo, verifyBlock } from './live-db-go.mjs';
+import { LIVE_DB_KIND, SQL_NOT_SHOWN, parseGo, verifyBlock } from './live-db-go.mjs';
 import { readRepoMoves, sameRepo } from './repo-moves.mjs';
 
 // The Claude Code builds whose click transcripts were recorded and checked. Each build needs its fixture set under test/fixtures/click/<build>/, recorded by scripts/click-spike.mjs (the tests
@@ -227,10 +227,15 @@ export function liveDbAsk({ repo, pr = null, block, op, arg, label, ref }) {
   const where = `${label} (${ref})`;
   const yes = migration ? `Yes, apply ${arg}` : `Yes, run ${arg}`;
   const go = `go ${op} ${arg}`;
+  // (#1190) a migration over the display limit is shown as a summary block (no SQL; the line after the statements is the link): the Yes option says it applies the linked file. Read from the block text, so installedParts
+  // rebuilds the same dialog; the full layout keeps its text, so a dialog already issued still matches.
+  const linked = migration && String(block).split('\n')[3]?.startsWith(SQL_NOT_SHOWN) === true;
   return {
     kind: 'live-db', repo, prs: migration ? [pr] : [], header: 'Live DB', title: migration ? `Apply migration ${arg} (#${pr}) to ${where}?` : `Run data SQL ${arg} on ${where}?`, block,
     options: [
-      { label: yes, description: `Apply exactly the SQL shown above to ${where}${migration ? ` for #${pr}` : ''}, the same as typing "${go}". One go, used once.` },
+      { label: yes, description: linked
+        ? `Apply exactly the file linked above (its hash is in the block) to ${where} for #${pr}, the same as typing "${go}". One go, used once.`
+        : `Apply exactly the SQL shown above to ${where}${migration ? ` for #${pr}` : ''}, the same as typing "${go}". One go, used once.` },
       { label: 'Not yet', description: 'Do not apply now. Nothing is recorded; I will ask again when it is ready.' },
     ],
     actions: { [yes]: go, 'Not yet': null },
