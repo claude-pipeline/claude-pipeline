@@ -484,3 +484,4 @@ full record.
 - 2026-12-12 · #1232 · Summary lists shrink to the room left beside the run record · risk high · rounds 8 · arbiter 8 (fix-verify 3, opus 5) · awaiting-owner-merge · Codex 7d: 1192 runs (397 high)
 - 2026-12-12 · #1225 · Test runner: stop a hung test's whole process tree when ps is missing, by reading /proc (#1195) · risk medium · rounds 4 · arbiter 4 (fix-verify 2, opus 2) · merged · Codex 7d: 1194 runs (397 high)
 - 2026-12-12 · #1237 · Auto-update installs between steps: an idle open review no longer holds it back · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1194 runs (397 high)
+- 2026-12-12 · #1246 · Approving dialog hooks from one project keeps other projects' approvals (#1223) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1205 runs (400 high)
