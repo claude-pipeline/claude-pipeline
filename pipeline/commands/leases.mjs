@@ -1,5 +1,5 @@
 // Shows what the review-lease folder says is running: the open leases (live; `blocksUpdate` says whether the installer waits for one: a session sitting between
-// commands is live but does not), the files nobody can read (they count as live too), and with --all the dead leases the next sweep will remove. Read only: it takes no lease of its own (it is not a leased command), writes nothing and sweeps
+// commands is live but does not; each command it runs shows as its own `process` entry, with that command's name and start time), the files nobody can read (they count as live too), and with --all the dead leases the next sweep will remove. Read only: it takes no lease of its own (it is not a leased command), writes nothing and sweeps
 // nothing. The judgement is scanLeases'; `blocksUpdate` and, for a lease that blocks, its `why`, `unchecked` and `hint` are the installer's own verdict (a second scan with
 // inFlightOnly). A lease marked `unchecked` could not be proven alive or dead and carries a `hint` (the file to delete, and when that is safe). `--repo DIR` keeps only the leases inside that repository's worktrees (git worktree list); unreadable files stay,
 // because their worktree is unknown. Exit 0 scanned, 1 the scan itself failed, 2 usage.

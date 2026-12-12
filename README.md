@@ -170,12 +170,12 @@ working exactly as before.
   - a *review lease*: while you are in a Claude session, every pipeline command that touches a
     worktree's review (`codex-review`, `merge`, `verify`, `summary` and so on; the list is in
     `docs/cli.md`) records that the session is working on it. `summary` (the stop ritual) or an
-    ended run closes it. For the installer a session's lease counts only while the pipeline command that last renewed it is still running (its process is recorded in the lease), or a detached
-    `P job` is still running in the worktree (whatever its age); a session sitting between commands counts for nothing (since 2026-12-13). A lease written by an older install has no recorded command, so it counts until it is gone or 6 hours old, as before. A lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
+    ended run closes it. For the installer a session's lease does not count by itself (since 2026-12-13): every pipeline command running in the session takes a small `proc-<pid>-…` lease of its own for as long as it runs, and those count, as does a detached
+    `P job` still running in the worktree (whatever its age); a session sitting between commands counts for nothing. A lease written or renewed by an older install has no such marker, so it counts until it is gone or 6 hours old, as before. A lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
     `proc-<pid>-…` file that is removed when the command ends, fails, is interrupted (Ctrl-C) or is terminated. Such a lease counts as dead only when the process is
     proven gone (`ps` shows no such pid, or another process started under it, or the pid no longer exists); if that cannot be checked (no `ps`, a lease from
     another machine) it counts as live, never as "old", so a stuck one needs you: the 24-hour message names the file to delete once you know no pipeline command is running
-    in a terminal, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
+    in a terminal or a session, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
     swapping waits up to 20 seconds, then stops with "retry in a minute"; one that started across the swap stops with `updated-while-starting`; a read-only home stops
     leased commands with `review-lease-unwritable`. Rolling back to an older pipeline makes these files unreadable to it, which counts as live (it waits until the
     command ends or you delete the file). Programs a command started (Codex, a verify step) are not tracked: they load nothing from the install;
