@@ -8,8 +8,8 @@
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
+import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
-import { carriedLine } from './ready-line.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
 // (`id`, the PR's node id, is LAST so a scripted gh that matches the field list as a prefix still matches: it is what cost bookings are bound to)
@@ -147,7 +147,7 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     // A record-only write (sections kept from the comment) that only those kept sections push over the limit is written with less of them, not refused: a proof or a heartbeat added
     // after the lists were fitted must still be stored (`P merge` stops when it cannot, #1202). Tiers, each only when the one before does not fit: the bodies of the three lists become a note
     // (the `--built` text and a hand-written summary are not re-rendered by a later `P summary`, so they stay while they can), then the whole summary becomes a note, then it is empty.
-    // The generated ready-PR push line `P summary` reads back from the END of the sections (ready-line.mjs) is kept through the note and line-only tiers when the summary ends with it, and goes only in the empty one.
+    // The generated ready-PR push line `P summary` reads back from the END of the sections is kept through the note and line-only tiers when the summary ends with it, and goes only in the empty one.
     // The caller is warned of what was dropped. When the record does not fit even with empty sections, the refusal below stands.
     if (sections === undefined && fresh.sections?.trim()) {
       const pushLine = carriedLine(fresh.sections);

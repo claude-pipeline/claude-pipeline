@@ -58,12 +58,11 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { createGitHub } from '../pipeline/lib/github.mjs';
-import { MARKERS, summarySections } from '../pipeline/lib/render.mjs';
+import { MARKERS, carriedLine, readyLine, summarySections } from '../pipeline/lib/render.mjs';
 import { addRound, emptyState } from '../pipeline/lib/state.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, sectionsOf, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
-import { carriedLine, readyLine } from '../pipeline/lib/ready-line.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 

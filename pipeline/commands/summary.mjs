@@ -9,7 +9,7 @@ import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { emptyState, loadState } from '../lib/state.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { summarySections } from '../lib/render.mjs';
+import { carriedLine, headsOfLine, readyLine, summarySections } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
 import { postCostBooking } from '../lib/cost-booking.mjs';
 import { costReport, guardLogFile, readGuardLog } from '../lib/run-cost.mjs';
@@ -22,7 +22,6 @@ import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
 import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
-import { carriedLine, headsOfLine, readyLine } from '../lib/ready-line.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
