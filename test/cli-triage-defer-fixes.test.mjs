@@ -13,6 +13,7 @@ import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
+import { rulingContentDigest } from '../pipeline/lib/triage.mjs';
 import { asksDir, issueAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const defer = (w, ids, fixHead, { reason = 'minor, file it', extra = [] } = {}) =>
@@ -862,4 +863,92 @@ test('owner-ruling (#1146): an item whose fix is still in the tree, or any decis
   }
   assert.equal(w.stateText(), before, 'state untouched');
   assert.ok(h1);
+});
+
+// cp #1146 review round 1: the content hash proves only that the tree equals an earlier reviewed round's content. It does not prove, item by item, that a fix is out of it.
+const askRefused = (w, ids, re, label) => {
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
+  assert.equal(asked.code, 1, `${label}: ${asked.stdout}${asked.stderr}`);
+  assert.match(asked.json.reason, re, label);
+  assert.equal(w.stateText(), before, `${label}: state untouched`);
+};
+
+test('owner-ruling (#1146): a reverted fix of an item no ruling can defer (a test ACCEPT) next to a deferrable one keeps the review from reading clean, and the ruling is refused (R1-F1)', (t) => {
+  // Failure caught: R1-B1 (settled by a test, built, reverted) stays `implemented: true` while the owner defers only R2-B1; the covering round is written and a test-confirmed BLOCKING bug merges unfixed, recorded as fixed.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.edit((s) => { s.rounds[0].items[0].final = { decision: 'ACCEPT', by: 'test', evidence: 'test', needsHuman: false, reason: 'test confirmed: it fails' }; });
+  askRefused(w, ['R2-B1'], /no owner ruling can be recorded for R2-B1 \(R2-B1 cannot be deferred yet: R1-B1 \(not an arbiter or judge accept/, 'the test accept is left marked');
+  const before = w.stateText();
+  const ruled = ruleOne(w, 2, 'R2-B1', 'R2-B1: follow-up');
+  assert.equal(ruled.code, 1, ruled.stdout);
+  assert.match(ruled.json.reason, /R1-B1/);
+  assert.equal(w.stateText(), before, 'untouched');
+  assert.equal(w.cli(['state', 'outcome']).json.clean, false);
+});
+
+test('owner-ruling (#1146): a mark the content check cannot vouch for refuses: a base merge, a carried copy, a mark written after the restored round for an earlier round\'s item (R1-B4, R1-B5)', (t) => {
+  // Failure caught: a clean base merge (the hash ignores it), a carried cached copy, or a LATE mark whose fix is inside the reviewed content passes for "built, then reverted": the owner is told the fix was reverted, and the mark is dropped with the fix still in the tree.
+  const base = roundWorld(t);
+  blockingLoop(base);
+  base.edit((s) => { Object.assign(s.rounds[1].items[0], { implementedVia: 'base-merge', baseMergeSha: 'a'.repeat(40) }); });
+  askRefused(base, ['R2-B1'], /R2-B1 is already implemented.*merge/, 'base merge mark');
+  const carried = roundWorld(t);
+  blockingLoop(carried);
+  carried.edit((s) => { s.rounds[1].items[0].final.by = 'cache'; });
+  askRefused(carried, ['R2-B1'], /R2-B1 is already implemented.*carried copy/, 'carried cached copy');
+  // only round 2's fix is reverted (round 2's content, which holds round 1's fix); R1-B1 was marked "after round 2" although its fix is in that content
+  const late = roundWorld(t);
+  const { h2 } = blockingLoop(late);
+  late.repo.git(['revert', '--no-edit', 'HEAD~1', 'HEAD']); // back to the fixed content
+  late.revert(h2);
+  late.edit((s) => { s.rounds[0].items[0].implementedAfterRound = 2; });
+  askRefused(late, ['R2-B1'], /R2-B1 cannot be deferred yet: R1-B1 \(its fix is not proven to be out of that content\)/, 'late mark of an earlier round\'s item');
+  askRefused(late, ['R1-B1'], /R1-B1 is already implemented.*found in a round before round 2/, 'the late item itself');
+});
+
+test('owner-ruling (#1146): an owner answer recorded while the same text waited for a human cannot rule the deferral of a built fix (R1-B2)', (t) => {
+  // Failure caught: a typed follow-up given for a finding waiting for a human (digest without a marker) authorizes the split of a later built ACCEPT of the same text, because both produced the same digest.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const waiting = ['R1-B1', 'R2-B1'].map((id) => ({ ...w.item(id), final: { decision: 'REJECT', by: 'judge', needsHuman: true, reason: 'unsure' } }));
+  const quote = 'R1-B1: follow-up, R2-B1: follow-up';
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R1-B1', 'R2-B1'], w.slug, rulingContentDigest(waiting))), 'the owner answered while they waited');
+  const before = w.stateText();
+  const ruled = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(ruled.code, 1, ruled.stdout);
+  assert.match(ruled.json.reason, /changed since the owner was asked/);
+  assert.equal(w.stateText(), before, 'untouched');
+  const fresh = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  assertExit(ruleOne(w, 2, 'R2-B1', fresh), 0);
+});
+
+test('owner-ruling (#1146): a deferral whose built mark was only ever local survives `state show --pr` (R1-B7)', (t) => {
+  // Failure caught: the ACCEPT was published before its fix was built; the mark and its removal both happen between publications (local `implemented: false`, published: no key), and `state show` restores the published ACCEPT over the owner's deferral.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // published as an unbuilt ACCEPT
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.revert(fixed);
+  const quote = ownerWord(t, w, ['R1-B1']);
+  const ruled = ruleOne(w, 1, 'R1-B1', quote);
+  assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  assert.deepEqual([w.item('R1-B1').final.decision, w.item('R1-B1').implemented, w.state().rounds.length], ['FOLLOW-UP', false, 1], 'state show kept the deferral');
+});
+
+test('owner-ruling (#1146): the restored content is measured with the TRUSTED agent_log, so an uncommitted config edit cannot make a fix that is still committed look reverted (R1-B6)', (t) => {
+  // Failure caught: a local edit naming the fix's one added file as `agent_log` leaves it out of the hash, reproduces the pre-fix hash, and the committed fix is "reverted" away on paper.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.config({ yml: 'agent_log: src/fix1.js\n' }); // the fix stays committed
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the working-tree config hides the fix');
 });
