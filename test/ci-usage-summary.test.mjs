@@ -56,7 +56,9 @@ test('an unlinked run on this PR\'s branch is not counted as a push (only runs w
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
-  assert.deepEqual(r.json.warnings, []);
+  // head b is in the commit list and every run of it came back unlinked: it is never named, and the check says it could not look at it (head f is not in the commit list: not counted)
+  assert.match(r.json.warnings.join('\n'), /1 head \(b{12}\) only has pull_request runs GitHub did not link to a PR, so it could not be checked/);
+  assert.equal(r.json.warnings.length, 1, r.json.warnings.join('\n'));
   assert.doesNotMatch(body(fake), /Pushed to the ready PR/);
 });
 
@@ -325,4 +327,35 @@ test('R5 never-drop (b): the line is the union of the heads an earlier summary n
   const r2 = summary(true, again);
   assertExit(r2, 0, r2.stderr + r2.stdout);
   assert.ok(body(again).includes(EARLIER_LINE), body(again));
+});
+
+test('R6-B1: with no earlier line, a head whose runs all came back unlinked is counted as unchecked in a warning (first 5 sha12s), while the other heads are still judged', () => {
+  // failure caught: a close and reopen during the reads unlinked head d's only run, d never reached the classifier, and a first summary reported a clean check with no trace of d
+  const c = sha('c').slice(0, 12);
+  const d = sha('d');
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('c'), T('10:30')), run(3, d, T('10:40'), { pull_requests: [] })], commits: [commitOf('a'), commitOf('c'), commitOf('d')], pullSeq: ['open', 'open'] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.pushedWhileReady, { count: 1, heads: [c] });
+  assert.ok(r.json.warnings.includes(`pushed-while-ready check: 1 head (${d.slice(0, 12)}) only has pull_request runs GitHub did not link to a PR, so it could not be checked`), r.json.warnings.join('\n'));
+  assert.match(body(fake), new RegExp(`first once: ${c} \\(a push`));
+  // seven such heads: the count, and only the first five sha12s
+  const many = ['1', '2', '3', '4', '5', '6', '7'].map((x) => sha(x));
+  const fake2 = gh({ runs: many.map((h, i) => run(i + 1, h, T('10:30', i), { pull_requests: [] })), commits: many.map((h) => commitOf(h[0])), pullSeq: ['open', 'open'] });
+  const r2 = summary(true, fake2);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  const text = r2.json.warnings.join('\n');
+  assert.match(text, /7 heads \(1{12}, 2{12}, 3{12}, 4{12}, 5{12}, \.\.\.\) only have pull_request runs GitHub did not link to a PR, so they could not be checked/);
+  assert.doesNotMatch(text, /6{12}/);
+});
+
+test('R6-B2: two proven heads that share a 12-character prefix stay two in the rewritten line', () => {
+  // failure caught: the union compared sha12 strings, so a second summary read the one earlier entry as both heads and wrote "once" while the JSON said two
+  const h1 = `${'b'.repeat(12)}${'1'.repeat(28)}`;
+  const h2 = `${'b'.repeat(12)}${'2'.repeat(28)}`;
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, h1, T('10:30')), run(3, h2, T('10:40'))], commits: [commitOf('a'), { ...commitOf('b'), sha: h1 }, { ...commitOf('b'), sha: h2 }], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.pushedWhileReady.count, 2);
+  assert.ok(body(fake).includes(`first 2 times: ${'b'.repeat(12)}, ${'b'.repeat(12)} (a push`), body(fake));
 });

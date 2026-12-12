@@ -31,13 +31,19 @@ export const meta = {
 // These stops never reach a review round (verify red three times, Codex out in round 1) or happen after the run's state
 // is no longer the point (a stop on a gate, the owner closing the PR, an outside merge), so there may be no state.json to
 // render from. They still get a comment and a log line: rounds are empty, the verify report (if any) names where it stopped.
-// The generated note render.mjs#summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs): `once|N times: <sha12 list>`. Read back only from the END of the comment, in that exact shape.
-const READY_PUSH_LINE = /^Pushed to the ready PR without `pipeline redraft` first (?:once|\d+ times): [0-9a-f]{12}(?:, [0-9a-f]{12})* \(a push to a ready PR starts the full CI suite\)\.$/;
-const carriedLine = (sections) => { const last = String(sections).trimEnd().split('\n').at(-1); return READY_PUSH_LINE.test(last) ? last : undefined; };
-// the sha12 heads an earlier line names (the text between the first ": " and the closing " (a push")
-const headsOfLine = (line) => line.slice(line.indexOf(': ') + 2, line.lastIndexOf(' (a push')).split(', ');
-// the same line ci-usage-pr.mjs writes, for the union of the heads
-const readyLine = (heads) => `Pushed to the ready PR without \`pipeline redraft\` first ${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).`;
+// The generated line summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`. ONE formatter writes it, and the carry
+// reads it back only from the END of the comment, and only when the formatter would write that very line again (so the reader cannot drift from the writer).
+const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
+const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';
+const readyLine = (heads) => `${READY_LEAD}${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')}${READY_TAIL}`;
+// the sha12 heads an earlier line names
+const headsOfLine = (line) => line.slice(line.indexOf(': ', READY_LEAD.length) + 2, line.length - READY_TAIL.length).split(', ');
+const carriedLine = (sections) => {
+  const last = String(sections).trimEnd().split('\n').at(-1);
+  if (!last.startsWith(READY_LEAD) || !last.endsWith(READY_TAIL)) return undefined;
+  const heads = headsOfLine(last);
+  return heads.every((h) => /^[0-9a-f]{12}$/.test(h)) && readyLine(heads) === last ? last : undefined;
+};
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
@@ -168,10 +174,13 @@ export const run = guarded(async (argv, ctx) => {
     let carried;
     const sections = (fresh) => {
       const earlierLine = carriedLine(fresh.sections);
-      const found = ciUsage.field?.heads ?? [];
-      const heads = earlierLine === undefined ? found : [...new Set([...headsOfLine(earlierLine), ...found])];
-      carried = earlierLine !== undefined && ciUsage.noVerdict === true && ciUsage.note === undefined ? earlierLine : undefined;
-      const ciNote = earlierLine === undefined ? ciUsage.note : readyLine(heads);
+      // an earlier sha12 and a found head are the same head only when the found whole sha starts with it, each earlier entry matching at most one found head (two heads that share a prefix stay two)
+      const foundNew = [...(ciUsage.heads ?? [])];
+      const earlierHeads = earlierLine === undefined ? [] : headsOfLine(earlierLine);
+      for (const e of earlierHeads) { const i = foundNew.findIndex((f) => f.startsWith(e)); if (i >= 0) foundNew.splice(i, 1); }
+      const heads = [...earlierHeads, ...foundNew.map((f) => f.slice(0, 12))];
+      carried = earlierLine !== undefined && ciUsage.noVerdict === true ? earlierLine : undefined;
+      const ciNote = heads.length > 0 ? readyLine(heads) : undefined;
       return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
