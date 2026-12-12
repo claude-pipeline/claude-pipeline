@@ -5,7 +5,7 @@
 //   🗄️ LIVE database change — <label> (<ref>)
 //   Migration <name> · <file> @ <head12>        |   Data fix
 //   Statements: <kinds>   ⚠ <destructive>        (the ⚠ part only when there is one)
-//   ```sql  <the WHOLE sql, always: no hidden lines>  ```
+//   ```sql  <the WHOLE sql: no hidden lines>  ```      (a migration over 300 lines: ONE line `SQL not shown (<N> lines, <B> bytes; over 300 lines): <GitHub link to the file at the bound head>`, no fence; the 'summary' layout)
 //   Claude's summary: <one line>
 //   Live-DB <migration|data> · project <ref> · sql <sha256> · head <head40|-> · file <path|-> · repo <owner/name|-> · dir <abs top-level|->
 //   🗄️ Apply to LIVE <label> — say "go migration <name>"      (data: say "go data <sha12>")
@@ -32,7 +32,8 @@ export { parseGo };
 
 export const LIVE_DB_KIND = 'live-db-go';
 export const LIVE_DB_MAX_AGE_MS = 2 * 60 * 60 * 1000; // a go is used right after it is typed; a day-old one is more likely a mistake
-export const MIGRATION_MAX_LINES = 300;
+export const MIGRATION_MAX_LINES = 300; // the most lines a migration block shows in full; a longer file gets the summary layout (#1190)
+export const MIGRATION_MAX_BYTES = 1024 * 1024; // a bigger file is refused: bounds the hook's work (hashing, statement classification)
 export const DATA_MAX_LINES = 60;
 export const DATA_MAX_CHARS = 4000;
 export const SUMMARY_MAX = 300;
@@ -77,15 +78,26 @@ export function sqlCharProblem(sql) {
   return null;
 }
 
-// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, has a line starting
-// with three backticks, indented or not (it would close the block's fence early), is empty or is longer than MIGRATION_MAX_LINES lines (the owner sees every line).
-export function migrationSqlProblem(sql) {
+// The rules of a migration file's bytes whatever the layout (`pipeline live-db apply` checks these and nothing about display): the character rules and the size cap. -> a reason | null
+export function migrationBytesProblem(sql) {
   const chars = sqlCharProblem(sql);
   if (chars !== null) return chars;
-  if (sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
-  if (displayLines(sql).length > MIGRATION_MAX_LINES) return `the file is over ${MIGRATION_MAX_LINES} lines: too long to show in full; the owner applies it`;
+  if (Buffer.byteLength(sql, 'utf8') > MIGRATION_MAX_BYTES) return `the file is over ${MIGRATION_MAX_BYTES} bytes (1 MiB): too big to approve here; the owner applies it`;
   return null;
 }
+
+// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, is empty, or is over MIGRATION_MAX_BYTES,
+// and, for a file shown in full (at most MIGRATION_MAX_LINES lines), has a line starting with three backticks, indented or not (it would close the block's fence early). A longer file is shown as a
+// summary block (no SQL, so no fence to close): `migrationLayout` says which.
+export function migrationSqlProblem(sql) {
+  const bytes = migrationBytesProblem(sql);
+  if (bytes !== null) return bytes;
+  if (migrationLayout(sql) === 'full' && sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
+  return null;
+}
+
+// How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines, else 'summary' (one "SQL not shown" line with a link). Decided by the file alone.
+export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES ? 'summary' : 'full');
 
 // Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped. Returns { sql } or { problem }.
 export function canonicalDataSql(text) {
@@ -139,16 +151,23 @@ export function statementsLine(sql) {
   return `Statements: ${d.kinds.join(', ')}${d.destructive.length ? `   ⚠ ${d.destructive.join(', ')}` : ''}`;
 }
 
-// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines.
+// The line a summary block shows in place of the SQL: its size and a link to the exact file at the bound head (the owner can open it; the hash binds the bytes).
+export const SQL_NOT_SHOWN = 'SQL not shown (';
+export function sqlNotShownLine({ sql, repo, head, file }) {
+  return `${SQL_NOT_SHOWN}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes; over ${MIGRATION_MAX_LINES} lines): https://github.com/${repo}/blob/${head}/${file.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines. A migration over MIGRATION_MAX_LINES lines is built in the summary layout, which needs a repo
+// (the link); callers check `migrationLayout` and the repo first, so a missing one here is a programming error.
 export function buildBlock({ op, ref, label, name = null, file = null, head = null, repo = null, dir = null, sql, summary }) {
   const sha = sha256Of(sql);
+  const long = op === 'migration' && migrationLayout(sql) === 'summary';
+  if (long && repo === null) throw new Error('a migration over the display limit needs the repository (origin remote) for its link');
   return [
     `${MARK} LIVE database change — ${label} (${ref})`,
     op === 'migration' ? `Migration ${name} · ${file} @ ${head.slice(0, 12)}` : 'Data fix',
     statementsLine(sql),
-    '```sql',
-    ...displayLines(sql),
-    '```',
+    ...(long ? [sqlNotShownLine({ sql, repo, head, file })] : ['```sql', ...displayLines(sql), '```']),
     `Claude's summary: ${summary}`,
     `Live-DB ${op} · project ${ref} · sql ${sha} · head ${head ?? '-'} · file ${file ?? '-'} · repo ${repo ?? '-'} · dir ${dir ?? '-'}`,
     op === 'migration' ? `${MARK} Apply to LIVE ${label} — say "go migration ${name}"` : `${MARK} Apply to LIVE ${label} — say "go data ${sha.slice(0, 12)}"`,
@@ -218,7 +237,9 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const fail = (reason) => ({ ok: false, reason });
   const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  if (lines.length < 9) return fail(NO_BLOCK_REASON);
+  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines: one "SQL not shown" line instead of the fence, 7 lines)
+  const summaryLayout = lines.length >= 7 && lines[lines.length - 4].startsWith(SQL_NOT_SHOWN);
+  if (lines.length < (summaryLayout ? 7 : 9)) return fail(NO_BLOCK_REASON);
   const n = lines.length;
   const bind = BINDING.exec(right(lines[n - 2]));
   if (!bind) return fail('the line before the closing line is not a Live-DB binding line');
@@ -226,11 +247,14 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   if (!sm) return fail('the line before the binding line is not "Claude\'s summary: …"');
   const summary = sm[1];
   if (summaryProblem(summary)) return fail(summaryProblem(summary));
-  if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
   let open = -1;
-  for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
-  if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
-  const shown = lines.slice(open + 1, n - 4);
+  let shown = [];
+  if (!summaryLayout) {
+    if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
+    for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
+    if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
+    shown = lines.slice(open + 1, n - 4);
+  }
   const [, op, ref, sha, headRaw, fileRaw, repoRaw, dirRaw] = bind;
 
   const state = readDbRefs(home);
@@ -261,7 +285,9 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
     const problem = migrationSqlProblem(sql);
     if (problem) return fail(problem);
     if (sha256Of(sql) !== sha) return fail('the bound hash is not the hash of the file at that commit');
+    if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit and the checkout has no origin remote, so the owner could not open it from a link');
   } else {
+    if (summaryLayout) return fail('a data block shows its SQL in full');
     if (headRaw !== '-' || fileRaw !== '-') return fail('a data block names no head and no file');
     sql = shown.join('\n');
     const canon = canonicalDataSql(sql);
@@ -271,13 +297,14 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   }
 
   const built = buildBlock({ op, ref, label, name, file, head, repo, dir, sql, summary });
-  const got = lines.slice(open - 3);
+  const start = summaryLayout ? n - 7 : open - 3; // (the layout the text claims; the rebuild below decides whether the file at that head really has it)
+  const got = lines.slice(start);
   if (got.length !== built.length) return fail('the block is not the block the pipeline builds (a different number of lines)');
   for (let i = 0; i < built.length; i++) {
     if (right(got[i]) !== right(built[i])) return fail(`block line ${i + 1} is not what the pipeline builds ("${right(got[i]).slice(0, 80)}")`);
   }
   // `leading`: the lines before the block (a reply may open with prose); `blockLines`: the block's own line count. A caller that needs the text to BE the block (a dialog's question body) requires leading 0.
-  return { ok: true, leading: open - 3, blockLines: got.length, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
+  return { ok: true, leading: start, blockLines: got.length, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
 }
 
 // ---- the recorder -------------------------------------------------------------------------------------------------------------------

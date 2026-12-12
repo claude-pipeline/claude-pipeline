@@ -24,7 +24,8 @@ const REF = 'abcdefghij0123456789';
 const OTHER = 'klmnopqrst0123456789';
 const NAME = '20261117000000_add_col';
 const FILE = `supabase/migrations/${NAME}.sql`;
-const SQL = 'alter table t add column c int;\n';
+const DEFAULT_SQL = 'alter table t add column c int;\n';
+const SQL = DEFAULT_SQL;
 const LABEL = 'EagleWatch prod';
 const TOOL = 'mcp__plugin_supabase_supabase__';
 const OK = () => ({ ok: true, hookLayersSha256: null });
@@ -38,7 +39,7 @@ const text = (es) => `${es.map((e) => JSON.stringify(e)).join('\n')}\n`;
 // these content blocks), `{ result }` (a tool_result user entry) or `{ prompt }` (another owner prompt); `own: false` keeps it out of the dialog's own chain, `uuid` / `parent` set its place in the chain.
 // `promptOver`: fields written over the fixture's prompt entry (its provenance).
 const dir0 = (repo) => repo.dir;
-async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, dataText = 'update t set a = 1 where id = 7' } = {}) {
+async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cp-live-db-click-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -431,6 +432,19 @@ test('R1-B2: a dialog question with prose or other SQL before the block is never
   const issued = issueAsk({ ...forged, home: w.home, now: () => w.answeredAt - 20000 });
   assert.equal(issued.askId, undefined, JSON.stringify(issued));
   assert.ok(issued.error);
+});
+
+test('#1190 a click on a summary-layout dialog (a migration over 300 lines) records the go and the guard claims it; its Yes option names the linked file', async (t) => {
+  // Failure caught: a long migration whose dialog could not be issued, matched or claimed (no click path for it), or a summary dialog still saying the SQL is "shown above".
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { flush: true, sql: big });
+  assert.equal(w.block.split('\n').length, 7);
+  assert.match(w.block, /SQL not shown \(321 lines, \d+ bytes; over 300 lines\): https:\/\/github\.com\/acme\/widgets\/blob\/[0-9a-f]{40}\//);
+  assert.match(w.dialog.options[0].description, /Apply exactly the file linked above/);
+  assert.ok(matchesInstalledDialog(readAsk(w.askId, { home: w.home }).ask, w.home), 'the installed builder rebuilds the same dialog');
+  const r = await w.hook();
+  assert.equal(r.recorded?.via, 'ask', JSON.stringify(r));
+  assert.equal(w.claim({ sqlSha256: sha256Of(big) }).status, 'claimed');
 });
 
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {

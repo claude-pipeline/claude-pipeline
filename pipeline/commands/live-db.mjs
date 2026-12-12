@@ -1,37 +1,141 @@
-// `pipeline live-db present | catalog`: the Claude side of the live-database guard (#262; the rules are in hooks/lib/live-db-guard.mjs, the block and the recorder in hooks/lib/live-db-go.mjs).
+// `pipeline live-db present | apply | catalog | auto-log`: the Claude side of the live-database guard (#262; the rules are in hooks/lib/live-db-guard.mjs, the block and the recorder in hooks/lib/live-db-go.mjs).
 // `present` builds the block the owner must be shown before a live Supabase change (a migration file, or a data fix); the owner's typed go is recorded only when the reply ends with exactly that block.
 // `--ask` (click-to-approve, #261): also prints the choice dialog the owner may answer with a click instead of typing the go (the typed go stays as the fallback).
+// `apply` (#1190) runs the committed migration file itself once the owner's go (click or typed) or auto-apply admits it: the bytes come from the git object, so no SQL is ever retyped into a tool call.
 // `auto-log` lists the migration attempts the guard recorded for projects whose owner switched auto-apply on (read-only).
 // `catalog` prints the fixed catalog look-up SQL that execute_sql may run on a live project without a go (hooks/lib/live-db-catalog.mjs). Both only read: neither applies anything.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { git } from '../lib/git.mjs';
+import { GH_FALLBACK_DIRS, createResolver, findOnPosixPath, run as runProcess } from '../lib/proc.mjs';
+import { makePrivateTmpDir, removeTree } from '../lib/private-tmp.mjs';
 import { createGitHub } from '../lib/github.mjs';
 import { requireConfig } from '../lib/cmd-common.mjs';
 import { askFields, clickGate } from '../lib/click-ask.mjs';
 import { accountHome } from '../lib/paths.mjs';
 import { CATALOG_TEMPLATES, GUC_NAMES, buildCatalogQuery } from '../hooks/lib/live-db-catalog.mjs';
 import { readDbRefs } from '../hooks/lib/db-refs.mjs';
+import { SESSION_RE } from '../hooks/lib/owner-go.mjs';
+import { authorizeMigration } from '../hooks/lib/live-db-guard.mjs';
 import { liveDbAsk } from '../hooks/lib/owner-go-click.mjs';
 import { readAttemptLog } from '../hooks/lib/live-db-auto.mjs';
-import { blobAt, buildBlock, canonicalDataSql, liveLabel, migrationSqlProblem, migrationVersionOf, numberedMigrationReason, repoOf, sha256Of, summaryProblem } from '../hooks/lib/live-db-go.mjs';
+import { blobAt, buildBlock, canonicalDataSql, liveLabel, migrationBytesProblem, migrationLayout, migrationSqlProblem, migrationVersionOf, numberedMigrationReason, repoOf, sha256Of, summaryProblem, withGitDeadline } from '../hooks/lib/live-db-go.mjs';
 
 export const meta = {
-  summary: 'live-database guard: build the block the owner is shown before a live Supabase change (present), print the catalog look-up SQL that needs no go (catalog), list the recorded migration attempts (auto-log)',
+  summary: 'live-database guard: build the block the owner is shown before a live Supabase change (present), run the committed migration file once the owner\'s go admits it (apply), print the catalog look-up SQL that needs no go (catalog), list the recorded migration attempts (auto-log)',
   usage: [
     'pipeline live-db present --op migration --pr <N> --file supabase/migrations/<f>.sql --project <ref> --summary "<one line>"',
-    '  -> {ok, block, sqlSha256, name} : refuses a numbered migration (`0261_x.sql`: anything but a 14-digit date-time version; reason numbered-migration: the owner runs `supabase db push` by hand, no go can be asked for it) and refuses unless the working-tree file equals HEAD:<file>, HEAD is the PR head on GitHub, the bytes are valid (UTF-8, no CR/NUL, no fence line, at most 300 lines) and the project is live.',
-    '     End your reply with `block` (its last line is the ask) and wait for the owner to type `go migration <name>`; then call apply_migration with name = <name> and query = the file text, unchanged.',
+    '  -> {ok, block, sqlSha256, name, label, layout} : refuses a numbered migration (`0261_x.sql`: anything but a 14-digit date-time version; reason numbered-migration: the owner runs `supabase db push` by hand, no go can be asked for it) and refuses unless the working-tree file equals HEAD:<file>, HEAD is the PR head on GitHub, the bytes are valid (UTF-8, no CR/NUL, at most 1 MiB; a file of up to 300 lines also has no fence line) and the project is live. {…, layout}: `full` (every line of the SQL in the block) or `summary` (a file over 300 lines: the block shows the statement kinds, the size and a GitHub link to the file instead of its SQL, still bound to the file\'s sha256; the checkout must have an origin remote for the link).',
+    '     End your reply with `block` (its last line is the ask) and wait for the owner to type `go migration <name>`; then run `pipeline live-db apply` (below) in this checkout: it applies the committed file itself (apply_migration with the file text stays a fallback for a short file).',
     '  -> --ask (click-to-approve): also {ask: {askId, questions}}: a choice question (Yes, apply <name> | Not yet) whose text is the title and then exactly `block`, written as an ask file (one-time use, expires after 24 h); after the block, pass `ask.questions` to AskUserQuestion verbatim and the owner-go hook records a human click on Yes as the same go the typed `go migration <name>` records; otherwise ask: null and askSkipped (owner_approval is not chat | owner_go.click is off | Claude Code build unknown or not allowlisted for clicks | dialog hooks not approved: the owner runs `pipeline owner-go approve-dialog-hooks` once | the ask could not be issued): the owner types the go as before',
     'pipeline live-db present --op data --project <ref> --sql-file <path> --summary "<one line>"',
     '  -> {ok, block, sqlSha256, sql, sqlBytes} : the SQL is canonicalised (BOM and trailing whitespace stripped; CR, NUL, a fence line, a line with trailing spaces, over 60 lines or 4000 characters are refused: make it a migration). Pass `sql` verbatim as execute_sql query; the owner types `go data <sha12>`.',
     '  -> --ask on a data fix: the same dialog (Yes, run <sha12> | Not yet), when the checkout has an origin remote; otherwise ask: null and askSkipped.',
+    'pipeline live-db apply --project <ref> --file supabase/migrations/<f>.sql [--commit <40-hex sha>]',
+    '  -> {ok, applied, attempted, via (go | auto), name, ref, label, sqlSha256, commit, exitCode, timedOut, stderrTail} : runs `supabase db query --remote=<ref> --yes -f <file>` on the bytes of <commit>:<f> (default HEAD, never the working tree), wrapped in BEGIN; … COMMIT;, once the owner\'s go for exactly these bytes, this project and this name is claimed (a typed go or a click of THIS session\'s main conversation: CLAUDE_CODE_SESSION_ID), else auto-apply when the project has it on (use --commit <merge sha> there, after `git fetch origin <sha>`). Run it inside the repository, after the go. Every refusal (no session id, a dev or unknown project, a numbered file, a missing or invalid file, no supabase binary: exit 3) comes BEFORE the go is claimed, so it spends nothing. A claimed go is used even if supabase then fails (exit 1): check the live state read-only before asking for a new go. Exit 0 only when supabase exited 0.',
     `pipeline live-db catalog <kind> [args…]   -> {ok, sql} : the only execute_sql text a live project takes without a go; pass sql verbatim. kinds: ${Object.entries(CATALOG_TEMPLATES).map(([k, t]) => [k, ...t.args.map((a) => `<${a}>`)].join(' ')).join(' · ')}`,
     'pipeline live-db auto-log [--days N]   -> {ok, events: [{at, via (auto | go | go-import), outcome, ref, label, name, file, pr, commit, repo, session, generation, afterDeploy, deployEnv, deployedAt}], unreadable: [path]} : the migration attempts recorded on this machine for projects whose owner switched auto-apply on, newest first, the last N days (default 30). Read-only; runs anywhere. outcome `attempted` = both of its records exist: the call was allowed, or it was denied after the second record was written (making it durable failed, time ran out, a consumed-go record could not be read, or a go was consumed meanwhile), so it counts as an attempt and the live state is checked (attempted, not necessarily applied: the session\'s effect check says whether it applied), `reserved` = only one of its two records exists (a lost race or a failed write: nothing was allowed), `imported` = a go the owner\'s auto-migrations switch-on imported (nothing was allowed by it).',
     `  arguments are lower-case names (a-z 0-9 _, up to 63 characters); setting takes one of: ${GUC_NAMES.join(' ')}`,
   ].join('\n'),
 };
+
+// ---- apply (#1190) ----------------------------------------------------------------------------------------------------------------
+
+const APPLY_TIMEOUT_MS = 15 * 60 * 1000; // a long migration may take minutes; past this the child is killed and the go stays used
+const APPLY_CLAIM_MS = 60 * 1000; // the claim's time budget (the guard gives its hook 15 s; this runs in a plain command)
+const APPLY_MAX_BUFFER = 4 * 1024 * 1024;
+const STDERR_TAIL = 2000;
+const COMMIT_RE = /^[0-9a-f]{40}$/;
+const FILE_RE = /^supabase\/migrations\/[^/\u0000\n]+\.sql$/;
+const resolveWindows = createResolver();
+
+// The supabase binary and how it is run: the one seam of the command (tests pass their own). resolve -> an absolute path | null (PATH, then the usual install dirs; Windows: `where`); run -> the proc.run result.
+const defaultSupabase = {
+  resolve(env) {
+    if (process.platform === 'win32') return resolveWindows('supabase');
+    const userHome = os.homedir();
+    return findOnPosixPath('supabase', env?.PATH ?? process.env.PATH, [...GH_FALLBACK_DIRS, path.join(userHome, '.local', 'bin'), path.join(userHome, '.npm-global', 'bin'), path.join(userHome, '.bun', 'bin')]);
+  },
+  run: (file, args, opts) => runProcess(file, args, opts),
+};
+
+// What `supabase db query -f` is given: a transaction around the file (the file's own bytes stay as they are; a file with no final newline gets one so COMMIT is never part of its last comment line).
+const wrapMigration = (sql) => `BEGIN;\n${sql}${sql.endsWith('\n') ? '' : '\n'}COMMIT;\n`;
+
+async function applyMigration(values, positionals, ctx, { env, home }) {
+  for (const k of ['ask', 'days', 'op', 'pr', 'summary', 'sql-file']) if (values[k] !== undefined) throw new UsageError(`apply takes no --${k}`);
+  if (positionals.length > 1) throw new UsageError('usage: pipeline live-db apply --project <ref> --file supabase/migrations/<f>.sql [--commit <40-hex sha>]');
+  if (!values.project) throw new UsageError('missing --project <20-character project ref>');
+  if (!values.file) throw new UsageError('missing --file supabase/migrations/<name>.sql');
+  const file = values.file.replaceAll('\\', '/');
+  if (!FILE_RE.test(file)) throw new UsageError('--file must be supabase/migrations/<name>.sql, relative to the repository root');
+  if (values.commit !== undefined && !COMMIT_RE.test(values.commit)) throw new UsageError('--commit must be a full 40-character lower-case commit sha');
+  // Every refusal below happens before the go or the auto-apply attempt is claimed: a refusal never spends one.
+  const refuse = (message, extra = {}) => FAIL(message, { applied: false, attempted: false, ...extra });
+  const session = env.CLAUDE_CODE_SESSION_ID;
+  if (typeof session !== 'string' || !SESSION_RE.test(session)) return refuse('no CLAUDE_CODE_SESSION_ID: run this from the Claude Code session that holds the owner\'s go (the go is looked up by that session)', { reason: 'no-session' });
+  const state = readDbRefs(home);
+  if (!state.ok) return refuse(`the owner's database registry is ${state.reason}; the owner fixes it with \`pipeline db-refs …\``);
+  const label = liveLabel(values.project, state);
+  if (label === null) return refuse(`project ${values.project} is not a live project (a dev project needs no go and this command is only for a live one; a malformed ref is no project)`);
+  const name = path.posix.basename(file, '.sql');
+  if (migrationVersionOf(path.posix.basename(file)).kind === 'numbered') return refuse(numberedMigrationReason(file), { reason: 'numbered-migration' });
+
+  const cwd = ctx.cwd ?? process.cwd();
+  let dir;
+  try { dir = git(['rev-parse', '--show-toplevel'], { cwd }).trim(); } catch { return refuse('run this inside the repository that holds the migration'); }
+  let commit = values.commit;
+  if (commit === undefined) {
+    try { commit = git(['rev-parse', '--verify', 'HEAD'], { cwd: dir }).trim(); } catch { return refuse('cannot read HEAD'); }
+  }
+  // the bytes are the git object, never the working tree: what is applied is what a commit holds
+  const sql = blobAt(dir, commit, file);
+  if (sql === null) return refuse(`${file} is not committed at ${commit.slice(0, 12)} in this repository (after a merge: \`git fetch origin <sha>\` first)`);
+  const problem = migrationBytesProblem(sql);
+  if (problem) return refuse(problem);
+  const sqlSha256 = sha256Of(sql);
+
+  const sb = ctx.supabase ?? defaultSupabase;
+  let bin = null;
+  try { bin = sb.resolve(env); } catch { /* not found */ }
+  if (!bin) return { exitCode: EXIT.UNAVAILABLE, output: { ok: false, error: 'unavailable', applied: false, attempted: false, message: 'the supabase CLI was not found (PATH, /opt/homebrew/bin, /usr/local/bin, the user bin folders): install it, then run this again; nothing was claimed and the go is still unused' } };
+
+  let tmp = null;
+  try {
+    let wrapped;
+    try {
+      tmp = makePrivateTmpDir(path.join(home, '.claude'), 'claude-pipeline-apply-');
+      wrapped = path.join(tmp, 'apply.sql');
+      writeFileSync(wrapped, wrapMigration(sql), { mode: 0o600 });
+    } catch (err) {
+      return refuse(`the file to run could not be written to a private temp directory (${String(err?.message ?? err).split('\n')[0]}); nothing was claimed`);
+    }
+
+    // The claim: the owner's go first, then auto-apply, through the one function the MCP guard uses; the CLI's transcript binding is the session's main conversation only.
+    const now = ctx.now ?? Date.now;
+    const deadline = Date.now() + APPLY_CLAIM_MS;
+    const leftMs = () => deadline - Date.now();
+    const z = withGitDeadline(leftMs, () => authorizeMigration({
+      home, state, projectRef: values.project, name, query: sql, sessionId: session, transcript: { mode: 'session-main', sessionId: session }, carrier: 'cli', now, io: ctx.io, leftMs, env,
+    }));
+    if (!z.allowed) {
+      const used = z.claim.status === 'spent' || z.claim.status === 'error' ? ' A used go is never reused: check the live state read-only before asking for a new one.' : '';
+      return refuse(`no owner go or auto-apply admits ${name} (sha256 ${sqlSha256}, ${Buffer.byteLength(sql, 'utf8')} bytes) on ${label} (${values.project}): ${z.claim.reason}.${z.autoNote}${used} Run \`pipeline live-db present --op migration … --ask\` for the owner's go first, then this again.`, { reason: `go-${z.claim.status}`, name, ref: values.project, label, sqlSha256, commit });
+    }
+
+    // From here the go (or the auto attempt) is used, whatever supabase says.
+    const r = sb.run(bin, ['db', 'query', `--remote=${values.project}`, '--yes', '-f', wrapped], { cwd: tmp, timeoutMs: APPLY_TIMEOUT_MS, maxBuffer: APPLY_MAX_BUFFER });
+    const ok = r.code === 0 && r.timedOut !== true && r.overBuffer !== true;
+    const out = { ok, applied: ok, attempted: true, via: z.via, name, ref: values.project, label, sqlSha256, commit, exitCode: r.code ?? null, timedOut: r.timedOut === true, stderrTail: String(r.stderr ?? '').slice(-STDERR_TAIL) };
+    if (ok) return { exitCode: EXIT.OK, output: out };
+    const what = r.timedOut ? `did not finish in ${APPLY_TIMEOUT_MS / 60000} minutes and was stopped` : r.overBuffer ? 'printed more than this command keeps' : `exited ${r.code}`;
+    return { exitCode: EXIT.FAILED, output: { ...out, error: 'apply-failed', message: `supabase ${what}. The ${z.via === 'go' ? 'owner\'s go' : 'auto-apply attempt'} is used: check the live state read-only (list_migrations or a catalog query) before asking for a new go; do not run this again blindly.` } };
+  } finally {
+    if (tmp !== null) removeTree(tmp);
+  }
+}
 
 const FAIL = (message, extra = {}) => ({ exitCode: EXIT.FAILED, output: { ok: false, error: 'refused', message, ...extra } });
 
@@ -39,7 +143,7 @@ export async function run(argv, ctx = {}) {
   const env = ctx.env ?? process.env;
   const home = ctx.home ?? accountHome();
   const { values, positionals } = parseCommandArgs(argv, {
-    ask: { type: 'boolean' }, days: { type: 'string' }, op: { type: 'string' }, pr: { type: 'string' }, file: { type: 'string' }, project: { type: 'string' }, summary: { type: 'string' }, 'sql-file': { type: 'string' },
+    ask: { type: 'boolean' }, commit: { type: 'string' }, days: { type: 'string' }, op: { type: 'string' }, pr: { type: 'string' }, file: { type: 'string' }, project: { type: 'string' }, summary: { type: 'string' }, 'sql-file': { type: 'string' },
   });
   const sub = positionals[0];
 
@@ -53,6 +157,9 @@ export async function run(argv, ctx = {}) {
     }
   }
 
+  if (sub === 'apply') return applyMigration(values, positionals, ctx, { env, home });
+  if (values.commit !== undefined) throw new UsageError('--commit belongs to `live-db apply`');
+
   if (sub === 'auto-log') {
     for (const k of Object.keys(values)) if (k !== 'days') throw new UsageError(`auto-log takes no --${k}`);
     if (positionals.length > 1) throw new UsageError('usage: pipeline live-db auto-log [--days N]');
@@ -61,7 +168,7 @@ export async function run(argv, ctx = {}) {
     return { exitCode: EXIT.OK, output: { ok: true, events, unreadable } };
   }
 
-  if (sub !== 'present' || positionals.length > 1) throw new UsageError('usage: pipeline live-db present … | catalog <kind> [args…] | auto-log [--days N]');
+  if (sub !== 'present' || positionals.length > 1) throw new UsageError('usage: pipeline live-db present … | apply … | catalog <kind> [args…] | auto-log [--days N]');
   const op = values.op;
   if (op !== 'migration' && op !== 'data') throw new UsageError('--op must be migration or data');
   if (!values.project) throw new UsageError('missing --project <20-character project ref>');
@@ -120,6 +227,8 @@ export async function run(argv, ctx = {}) {
   if (working !== committed) return FAIL(`${file} in the working tree differs from HEAD:${file}: commit it (or restore it) so what the owner approves is what is committed`);
   const problem = migrationSqlProblem(committed);
   if (problem) return FAIL(problem);
+  const layout = migrationLayout(committed);
+  if (layout === 'summary' && repo === null) return FAIL(`${file} is over 300 lines, so its block shows a link to it, and this checkout has no origin remote to link to (the owner could not open it): the owner applies it`);
   let prHead;
   try {
     const gh = ctx.gh ?? createGitHub({ cwd: dir, env });
@@ -131,5 +240,5 @@ export async function run(argv, ctx = {}) {
   const name = path.posix.basename(file, '.sql');
   const block = buildBlock({ op, ref: values.project, label, name, file, head, repo, dir, sql: committed, summary: values.summary });
   const parts = repo === null ? null : liveDbAsk({ repo, pr, block: block.join('\n'), op, arg: name, label, ref: values.project });
-  return { exitCode: EXIT.OK, output: { ok: true, block: block.join('\n'), sqlSha256: sha256Of(committed), name, label, ...await asked(parts, 'the block names no repository (no origin remote here), so a click cannot be bound: the owner types the go') } };
+  return { exitCode: EXIT.OK, output: { ok: true, block: block.join('\n'), sqlSha256: sha256Of(committed), name, label, layout, ...await asked(parts, 'the block names no repository (no origin remote here), so a click cannot be bound: the owner types the go') } };
 }

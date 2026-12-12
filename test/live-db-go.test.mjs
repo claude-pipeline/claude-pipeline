@@ -133,6 +133,59 @@ test('a 301-line migration: present refuses and a hand-written block records not
   assert.match(r.output.message, /too long to show in full/);
 });
 
+test('#1190 a 301-line migration: present builds a summary block the recorder accepts; an all-lines block for it is not what the pipeline builds', async (t) => {
+  // Failure caught: a long migration with no click or go path at all, or a hand-written block that shows other SQL than the file for a long file being accepted.
+  const big = `${Array.from({ length: 301 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
+  const w = world(t, { sql: big });
+  await setup(w);
+  const gh = { prView: () => ({ headRefOid: w.head }) };
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.equal(lines[3], `SQL not shown (302 lines, ${Buffer.byteLength(big)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${w.head}/${FILE}`);
+  assert.ok(!r.output.block.includes('-- line 5'), 'no SQL line is in the block');
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  const full = [...lines.slice(0, 3), '```sql', ...big.trimEnd().split('\n'), '```', ...lines.slice(4)];
+  assert.equal(say(w, t, GO, full).record, undefined);
+});
+
+test('#1190 summary layout: a short file dressed as a summary, a hash that is not the file at its head, a data block and a 1 MiB+ file all record nothing', async (t) => {
+  // Failure caught: hiding a short file's SQL behind the summary layout; approving one file and applying another (a byte changed after the go); a data fix with no SQL shown; an unbounded file.
+  const big = `${Array.from({ length: 305 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
+  const w = world(t, { sql: big });
+  await setup(w);
+  assert.ok(say(w, t, GO, migBlock(w, { sql: big })).record);
+  const short = world(t, { sql: SQL });
+  await setup(short);
+  const hidden = migBlock(short).filter((l) => l !== '```sql' && l !== SQL.trimEnd() && l !== '```');
+  hidden.splice(3, 0, `SQL not shown (1 lines, ${Buffer.byteLength(SQL)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${short.head}/${FILE}`);
+  assert.equal(hidden.length, 7);
+  assert.equal(say(short, t, GO, hidden).record, undefined);
+  const b = world(t, { sql: `${big}-- one more byte\n` });
+  await setup(b);
+  assert.equal(say(b, t, GO, migBlock(b, { sql: big })).record, undefined, 'the block binds file A, the file at that head is B');
+  const data = dataBlock(w);
+  const dataSummary = [...data.slice(0, 3), 'SQL not shown (1 lines, 30 bytes; over 300 lines): https://github.com/acme/widgets/blob/x', ...data.slice(6)];
+  assert.equal(say(w, t, `go data ${sha256Of(dataSql).slice(0, 12)}`, dataSummary).record, undefined);
+  const huge = `${'-- padding line of text\n'.repeat(45000)}select 1;\n`;
+  assert.ok(Buffer.byteLength(huge) > 1024 * 1024);
+  assert.match(migrationSqlProblem(huge), /1 MiB/);
+  const h = world(t, { sql: huge });
+  await setup(h);
+  assert.equal(say(h, t, GO, migBlock(h, { sql: huge })).record, undefined);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'huge'], { ...h.ownerCtx, cwd: h.repo.dir, gh: { prView: () => ({ headRefOid: h.head }) } });
+  assert.equal(r.exitCode, 1);
+  assert.match(r.output.message, /1 MiB/);
+  const noOrigin = world(t, { sql: big });
+  noOrigin.repo.git(['remote', 'remove', 'origin']);
+  await setup(noOrigin);
+  const r2 = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...noOrigin.ownerCtx, cwd: noOrigin.repo.dir, gh: { prView: () => ({ headRefOid: noOrigin.head }) } });
+  assert.equal(r2.exitCode, 1);
+  assert.match(r2.output.message, /no origin remote/);
+});
+
 test('not the owner: a subagent, a queued prompt (with its nudge), a synthetic entry, a prompt over the cap', async (t) => {
   const w = world(t);
   await setup(w);
