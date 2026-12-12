@@ -768,6 +768,28 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
   }
 });
 
+// Catches: scripts/test.mjs losing the run-wide stop for an unverified file (no `detached` child, no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the hung file survives or the run waits for the file to end by itself (#1162).
+test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line, exits non-zero and ends the hung file well before it ends by itself (#1162)', { skip: process.platform === 'win32' }, async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
+  const emptyBin = mkdtempSync(join(tmpdir(), 'cp-nops-'));
+  let pid;
+  try {
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, PATH: emptyBin, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
+    const t0 = Date.now();
+    const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env, timeout: 90000 });
+    const took = Date.now() - t0;
+    pid = Number(/PROBE hang pid=(\d+)/.exec(r.stdout)?.[1]);
+    assert.ok(Number.isInteger(pid), r.stdout + r.stderr);
+    assert.notEqual(r.status, 0, r.stdout + r.stderr);
+    assert.ok(r.stderr.includes(limitMessage('runner-env-probe.test.mjs', 1000, { unverified: true })), r.stderr);
+    assert.ok(took < 25000, `the run took ${took} ms: it waited for the probe's own 30 s end`);
+    await waitFor('the hung file to be gone', () => !pidAlive(pid));
+  } finally {
+    rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    rmSync(emptyBin, { recursive: true, force: true });
+  }
+});
+
 test('the per-file limit: CP_TEST_FILE_LIMIT_MS overrides the 30 min default, anything but a positive whole number is ignored, and the message names the file and the minutes', () => {
   assert.equal(fileLimitMs(undefined), 30 * 60 * 1000);
   assert.equal(fileLimitMs('120000'), 120000);
