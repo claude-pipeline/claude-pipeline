@@ -404,8 +404,9 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
           if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
           const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
           if (enabledByAccount.has(name)) cur.layer = 'account';
-          // a project-scoped install belongs to its own project: it is tagged only with that project's folder (every install is still inventoried; one tagged with no folder is kept from no other project)
-          for (const d of enabledByProject.get(name) ?? []) if (e.projectPath === undefined || e.projectPath === null || (typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && sameFolder(path.dirname(d), e.projectPath))) cur.dirs.add(d);
+          // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is a user-scoped entry with no projectPath (every install is still inventoried; a project / local-scoped one with no usable projectPath is tagged with no folder, so no project keeps it)
+          const userScoped = (e.scope === undefined || e.scope === 'user') && (e.projectPath === undefined || e.projectPath === null);
+          for (const d of enabledByProject.get(name) ?? []) if (userScoped || (typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && sameFolder(path.dirname(d), e.projectPath))) cur.dirs.add(d);
           installs.set(e.installPath, cur);
         }
       }
@@ -413,7 +414,7 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
     for (const installPath of [...installs.keys()].sort()) {
       const { layer, dirs } = installs.get(installPath);
       // a plugin only projects enable records which folders (#1247), so an approval made from one project can be kept from another
-      const tagPlugin = (list) => list.map((h) => ({ ...h, layer, ...(layer === 'project' ? { enabledIn: [...dirs].sort() } : {}) }));
+      const tagPlugin = (list) => list.map((h) => ({ ...h, plugin: true, layer, ...(layer === 'project' ? { enabledIn: [...dirs].sort() } : {}) }));
       const hooksFile = path.join(installPath, 'hooks', 'hooks.json');
       const r = readJson(hooksFile);
       if (r.state === 'bad') errors.push({ source: hooksFile, why: r.why });
@@ -603,8 +604,8 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
     if (!there.ok) continue;
     for (const e of oldProject) {
       if (entryDirOf(e) !== dir) continue;
-      // a plugin entry also needs the rescanned plugin to be enabled in that same folder (a plugin the folder stopped enabling is not kept)
-      const enabledThere = (h) => enabledInOf(e) === null || (Array.isArray(h.enabledIn) && h.enabledIn.some((x) => sameFolder(x, dir)));
+      // a plugin-sourced hook (marked by the scan, never inferred from its path) is kept only through its validated enabledIn, and the rescanned plugin must be enabled in that same folder; an untagged plugin entry is kept by no folder, and a plugin hook never stands in for a project's own hook
+      const enabledThere = (h) => (h.plugin === true ? enabledInOf(e) !== null && Array.isArray(h.enabledIn) && h.enabledIn.some((x) => sameFolder(x, dir)) : enabledInOf(e) === null);
       const stillThere = there.handlers.some((h) => !h.trusted && h.layer === 'project' && enabledThere(h) && h.source === e.source && h.command === e.command && h.scriptPath === e.scriptPath && sameArgs(h.args, e.args) && h.scriptSha256 === e.sha256);
       // one digest per hook: an entry rebuilt now for the same command, script and arguments outranks a kept one with other bytes
       if (stillThere && !hooks.some((x) => x.command === e.command && x.scriptPath === e.scriptPath && sameArgs(x.args, e.args) && x.sha256 !== e.sha256)) kept.push(e);

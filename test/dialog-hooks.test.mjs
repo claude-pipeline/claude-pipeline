@@ -885,7 +885,7 @@ function projectPlugin(installRel = '.claude/plugins/cache/mk/pl/1.0.0') {
   const root = join(w.home, ...installRel.split('/'));
   const script = w.script(`${installRel}/hooks/ask.mjs`, '// v1\n');
   w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
-  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0' }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0', projectPath: w.cwd }] } });
   w.json(fileA, { enabledPlugins: { 'pl@mk': true } });
   const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
   return { w, projectB, fileA, script, approveIn, checkIn, listed };
@@ -955,4 +955,30 @@ test('an entry whose enabledIn is not an absolute .claude folder keeps nothing, 
     writeFileSync(file, JSON.stringify(copy));
     assert.equal(t.approveIn(t.projectB).kept, 0, String(bad));
   }
+});
+
+test('two project-scoped installs with no projectPath belong to no project: approving A then B keeps neither (#1247 R2-B3)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { scope: 'project', installPath: v1, version: '1.0.0' },
+    { scope: 'project', installPath: v2, version: '2.0.0', projectPath: null },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'an install that names no project is not A\'s: B keeps none of it');
+});
+
+test('a plugin of another project installed under A/.claude/skills is not kept through A (#1247 R2-B2)', () => {
+  const { w, projectB, approveIn } = projectPlugin('project/.claude/skills/pl');
+  const root = join(w.home, 'project', '.claude', 'skills', 'pl');
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0', projectPath: join(w.home, 'projectC') }] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'the install location must not make the hook A\'s');
 });
