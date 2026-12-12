@@ -122,6 +122,30 @@ export function migrationTxControlProblem(sql) {
   return null;
 }
 
+// #1199: `live-db apply` runs the file inside its own BEGIN … COMMIT, and Postgres always rejects some statements in a transaction block: CREATE / DROP INDEX CONCURRENTLY, REINDEX … CONCURRENTLY, VACUUM, ALTER SYSTEM,
+// CREATE / DROP DATABASE, CREATE / DROP TABLESPACE and a bare CLUSTER. Such a file would fail only after the owner's go was claimed, so it is refused before. Matched at the start of a statement, on the tokenizer's words, so the text in
+// a comment, a string or a dollar-quoted body never counts. (REFRESH MATERIALIZED VIEW CONCURRENTLY, ALTER TYPE … ADD VALUE and CLUSTER <table> are fine in a transaction.) Text the tokenizer does not understand is left to
+// migrationTxControlProblem, which refuses it. -> a reason | null
+export function migrationNoTxProblem(sql) {
+  const tok = tokenizeSql(sql);
+  if (!tok.ok) return null;
+  const stmts = tok.statements;
+  for (const [i, st] of stmts.entries()) {
+    const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
+    const [w0, w1, w2, w3] = words;
+    let kind = null;
+    if (w0 === 'CREATE' && (w1 === 'INDEX' || (w1 === 'UNIQUE' && w2 === 'INDEX')) && words.slice(2, 6).includes('CONCURRENTLY')) kind = w1 === 'UNIQUE' ? 'CREATE UNIQUE INDEX CONCURRENTLY' : 'CREATE INDEX CONCURRENTLY';
+    else if (w0 === 'DROP' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'DROP INDEX CONCURRENTLY';
+    else if (w0 === 'REINDEX' && words.slice(1, 8).includes('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
+    else if (w0 === 'VACUUM') kind = 'VACUUM';
+    else if (w0 === 'ALTER' && w1 === 'SYSTEM') kind = 'ALTER SYSTEM';
+    else if ((w0 === 'CREATE' || w0 === 'DROP') && (w1 === 'DATABASE' || w1 === 'TABLESPACE')) kind = `${w0} ${w1}`;
+    else if (w0 === 'CLUSTER' && st.length === 1) kind = 'CLUSTER (without a table)';
+    if (kind !== null) return `statement ${i + 1} of ${stmts.length} (${kind}) cannot run inside a transaction block, and the apply wrapper runs the file in one: the owner applies this file, or it goes through the apply_migration fallback, which does not wrap it`;
+  }
+  return null;
+}
+
 // How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines, else 'summary' (one "SQL not shown" line with a link). Decided by the file alone.
 export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES ? 'summary' : 'full');
 

@@ -289,6 +289,24 @@ test('present: refuses a migration with transaction control in the middle (R1-B5
   assert.equal((await present(FILE, SQL, 'win32')).exitCode, 0, 'a short file is applied by apply_migration, not apply');
 });
 
+test('#1199: present refuses a migration with a statement that cannot run in a transaction block, in either layout, so no go is asked that apply would refuse; the same word in a function body is not refused', async (t) => {
+  // Failure caught: the owner asked for (and typing) a go on a CREATE INDEX CONCURRENTLY file that `live-db apply` then refuses, or a long file of the same kind that only apply can run.
+  const present = async (sql) => {
+    const w = world(t, { file: FILE, sql });
+    await setup(w);
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, platform: 'linux', gh: { prView: () => ({ headRefOid: w.head }) } });
+  };
+  const idx = await present('create index concurrently i on t (c);\n');
+  assert.equal(idx.exitCode, 1);
+  assert.match(idx.output.message, /CREATE INDEX CONCURRENTLY/);
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\nvacuum t;\n`;
+  const summary = await present(long);
+  assert.equal(summary.exitCode, 1);
+  assert.match(summary.output.message, /VACUUM/);
+  const fine = await present('create function f() returns void language plpgsql as $$ begin execute \'VACUUM t\'; end $$;\n');
+  assert.equal(fine.exitCode, 0, JSON.stringify(fine.output));
+});
+
 test('SQL the block could not show in full is refused: an indented closing fence, control characters, bidi controls', () => {
   const bad = ['a;\n  ```\n[x]: <> (hidden)\nb;', 'a;\n```\nb;', 'a;\n\t```sql\nb;', 'a;\u001b[2Kb;', 'a;\u0008b;', 'a;\u007fb;', 'a;\u0085b;', 'a;\u009bb;', 'a;\u202eb;', 'a;\u2066b;', 'a;\u2069b;', 'a;\u000cb;'];
   for (const q of bad) {
