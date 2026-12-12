@@ -3,7 +3,7 @@
 // like `pipeline update`, refuses inside Claude Code (an agent must not approve its own hooks) unless the owner's admin switch is on.
 import { EXIT, parseCommandArgs, UsageError } from '../lib/cli.mjs';
 import { insideClaudeCode } from '../lib/owner-only.mjs';
-import { approveDialogHooks, checkDialogHooks, dialogHooksFile } from '../hooks/lib/dialog-hooks.mjs';
+import { APPROVE_DIALOG_HOOKS_STEP, approveDialogHooks, checkDialogHooks, dialogHooksFile } from '../hooks/lib/dialog-hooks.mjs';
 
 export const meta = {
   summary: 'click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, run in your own terminal)',
@@ -15,7 +15,7 @@ export const meta = {
     'pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, approvedAt}',
     '  Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not',
     '  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks.',
-    '  Refuses inside Claude Code (run it in your own terminal) unless the owner launched Claude Code with the admin switch.',
+    '  Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.',
   ].join('\n'),
 };
 
@@ -39,7 +39,7 @@ export async function run(argv, ctx = {}) {
   if (sub === 'approve-dialog-hooks') {
     const inside = insideClaudeCode(env, ctx);
     if (inside) {
-      const message = `pipeline owner-go approve-dialog-hooks refuses to run inside a Claude Code session (${inside}): it decides which hooks may sit on the approval dialog. Run it in your own terminal (\`node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks\`).`;
+      const message = `pipeline owner-go approve-dialog-hooks refuses to run inside a Claude Code session (${inside}): it decides which hooks may sit on the approval dialog. A terminal opened from VS Code or from Claude counts as inside Claude Code too, so it refuses there. Instead: ${APPROVE_DIALOG_HOOKS_STEP}.`;
       process.stderr.write(`${message}\n`);
       return { exitCode: EXIT.USAGE, output: { ok: false, error: 'refused', message } };
     }

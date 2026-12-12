@@ -2,7 +2,7 @@
 // block exactly as before; with `--ask` it also issues the matching ask (hooks/lib/owner-go-click.mjs) and prints `ask: { askId, questions }` for the review skill to hand to AskUserQuestion
 // VERBATIM, or `ask: null, askSkipped: <reason>` when a click cannot count here (the owner then types, as before). Nothing here decides what the owner may approve: the question text is the
 // typed block and the recorder reads the click through the typed parsers.
-import { checkDialogHooks } from '../hooks/lib/dialog-hooks.mjs';
+import { APPROVE_DIALOG_HOOKS_STEP, checkDialogHooks } from '../hooks/lib/dialog-hooks.mjs';
 import { CLICK_BUILDS, issueAsk } from '../hooks/lib/owner-go-click.mjs';
 import { runningVersion } from './claude-code-version.mjs';
 
@@ -29,7 +29,7 @@ export function clickGate({ config, root, ctx = {} }) {
   } catch (err) {
     return { ok: false, reason: `the dialog hooks could not be checked (${String(err?.message ?? err).slice(0, 200)})` };
   }
-  if (!hooks.ok) return { ok: false, reason: `dialog hooks not approved: ${hooks.reason} (the owner runs \`pipeline owner-go approve-dialog-hooks\` in their own terminal)` };
+  if (!hooks.ok) return { ok: false, reason: `dialog hooks not approved: ${hooks.reason} (the owner approves them again: ${APPROVE_DIALOG_HOOKS_STEP})` };
   return { ok: true, hookLayersSha256: hooks.hookLayersSha256 };
 }
 

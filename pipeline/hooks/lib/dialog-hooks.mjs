@@ -17,6 +17,10 @@ import { ownerGoDir, realDirChain } from './owner-go.mjs';
 import { readFrontmatter } from './frontmatter.mjs';
 
 export const DIALOG_HOOKS_FILE = 'dialog-hooks.json';
+// The owner step that re-approves the dialog hooks, worded once for every message that names it (click-ask askSkipped, preflight warning, the owner-go refusal). The launcher comes first because a
+// terminal opened from VS Code or Claude counts as inside Claude Code, where the command refuses; a double-click starts a fresh Terminal window outside it (#1219).
+export const APPROVE_LAUNCHER_REL = '~/.claude/pipeline/bin/approve-dialog-hooks.command';
+export const APPROVE_DIALOG_HOOKS_STEP = `double-click ${APPROVE_LAUNCHER_REL} (or run \`node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks\` in a Terminal window not opened from VS Code or Claude)`;
 export const OWNER_GO_STATE_REL = '.claude/pipeline-state/owner-go';
 const DIALOG_TOOL = 'AskUserQuestion';
 const DIALOG_EVENTS = Object.freeze(['PreToolUse', 'PermissionRequest']);

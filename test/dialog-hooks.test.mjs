@@ -411,6 +411,8 @@ test('owner-go approve-dialog-hooks: refused inside Claude Code without the admi
     const r = await go(['approve-dialog-hooks'], w, { env, ancestor });
     assert.equal(r.exitCode, 2);
     assert.equal(r.output.error, 'refused');
+    // #1219: the owner runs this from a VS Code / Claude terminal, which counts as inside; the refusal must say so and point at the launcher.
+    assert.match(r.output.message, /terminal opened from VS Code or from Claude counts as inside Claude Code[\s\S]*double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command/);
     assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/, 'nothing written');
   }
   const ok = await go(['approve-dialog-hooks'], w, { env: { CLAUDECODE: '1', ...ADMIN }, ancestor: true });
