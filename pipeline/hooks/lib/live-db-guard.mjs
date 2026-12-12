@@ -1247,17 +1247,56 @@ const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/
 // the index of the program in an argv after `builtin` / `command` (with their options)
 const afterBuiltins = (argv) => { let at = 0; while (at < argv.length - 1 && ['builtin', 'command'].includes(commandName(argv[at]))) { at += 1; while (/^-/.test(argv[at] ?? '') && at < argv.length - 1) at += 1; } return at; };
 const execCommand = (c) => { const argv = skipAssignments(c.argv ?? []); return argv.length > 0 && commandName(argv[afterBuiltins(argv)]) === 'exec'; };
+const closesFd = (r) => r.op === '<&' && /^&?-$/.test(String(r.target ?? ''));
+const cmdOpensHiddenFd = (c) => (c.redirects ?? []).some((r) => /^<\(/.test(String(r.target ?? '')) || (r.op === '<&' && !closesFd(r)) || r.op === '<>' // (`<&-` only closes a descriptor)
+  || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && r.fd >= 3 && stdinRedirectReadable(r))) // (`exec 3< x.sh` opens a plain file the line names; fd 0 or anything else is rewired text)
+  || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
 const hiddenFdCache = new WeakMap();
 const lineOpensHiddenFd = (cmds) => {
   let v = hiddenFdCache.get(cmds);
-  if (v === undefined) {
-    v = cmds.some((c) => (c.redirects ?? []).some((r) => /^<\(/.test(String(r.target ?? '')) || r.op === '<&' || r.op === '<>'
-      || (execCommand(c) && String(r.op).startsWith('<'))
-      || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r))));
-    hiddenFdCache.set(cmds, v);
-  }
+  if (v === undefined) { v = cmds.some(cmdOpensHiddenFd); hiddenFdCache.set(cmds, v); }
   return v;
 };
+// a command that runs a shell or a `source` / `.` (also after `builtin` / `command` / `exec`, or typed through a wrapper the parser unwrapped)
+const launchesShell = (c) => [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
+  if (!argv.length) return false;
+  let at = afterBuiltins(argv);
+  if (commandName(argv[at]) === 'exec') { at += 1; while (/^-/.test(argv[at] ?? '')) at += argv[at] === '-a' ? 2 : 1; }
+  const n = commandName(argv[at] ?? '');
+  return SHELLS.has(n) || n === 'source' || n === '.';
+});
+// R14 (controller): once the line opens a hidden descriptor ANYWHERE (also in the commands the guard reparses from literal `eval` / `-c` text), any shell, `source` or `.` on the line may reach it through a path
+// (a symlink to /dev/fd): refused whatever its operand. A shell is judged by the descriptors opened outside its own `-c` text. Where a text cannot be reparsed, `exec` together with a `<` in it counts as hidden (and outside).
+function hiddenFdWithShell(cmds, reparse) {
+  let total = 0;
+  const shells = []; // [hidden descriptors opened inside the shell's own -c text]
+  let seen = 0;
+  const walk = (list, depth) => {
+    let inside = 0;
+    for (const c of list) {
+      seen += 1;
+      let own = 0;
+      if (cmdOpensHiddenFd(c)) { total += 1; inside += 1; }
+      if (c.argv?.length && seen < 400) {
+        const argv = skipAssignments(c.argv);
+        const name = commandName(argv[0]);
+        const texts = [];
+        if (name === 'eval') texts.push(argv.slice(1).join(' '));
+        else if (SHELLS.has(name)) { const r = shellInvocation(argv); for (const q of [r, ...(r.alt ? [r.alt] : [])]) if (q.kind === 'script') texts.push(q.text); }
+        for (const t of texts) {
+          const inner = reparse && depth < 3 ? reparse(String(t)) : null;
+          if (!inner || inner.truncated || inner.undecidable) { if (/\bexec\b/.test(t) && String(t).includes('<')) total += 1; continue; }
+          own += walk(inner, depth + 1);
+        }
+        inside += own;
+      }
+      if (launchesShell(c)) shells.push(own);
+    }
+    return inside;
+  };
+  walk(cmds, 0);
+  return shells.some((own) => total - own > 0);
+}
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
   if (lineOpensHiddenFd(cmds)) return true;
@@ -1355,6 +1394,7 @@ function envPipedShell(cmds, c) {
 // the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
+  if (hiddenFdWithShell(cmds, reparse)) return UNREADABLE;
   const written = writtenNames(cmds, lineText);
   const raw = String(scanRaw ?? '');
   const regions = arithRegions(raw);
