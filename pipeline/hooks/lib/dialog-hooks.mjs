@@ -404,7 +404,8 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
           if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
           const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
           if (enabledByAccount.has(name)) cur.layer = 'account';
-          for (const d of enabledByProject.get(name) ?? []) cur.dirs.add(d);
+          // a project-scoped install belongs to its own project: it is tagged only with that project's folder (every install is still inventoried; one tagged with no folder is kept from no other project)
+          for (const d of enabledByProject.get(name) ?? []) if (e.projectPath === undefined || e.projectPath === null || (typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && sameFolder(path.dirname(d), e.projectPath))) cur.dirs.add(d);
           installs.set(e.installPath, cur);
         }
       }

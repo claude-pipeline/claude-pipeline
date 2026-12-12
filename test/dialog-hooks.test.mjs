@@ -911,6 +911,25 @@ test('a plugin installed under a .claude/skills folder is kept by the project th
   assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
 });
 
+test('another project\'s install of the same plugin is not kept through project A (#1247 R1-B2)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  const v1Script = join(v1, 'hooks', 'ask.mjs');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  const projectC = join(w.home, 'projectC');
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { scope: 'project', installPath: v1, version: '1.0.0', projectPath: projectC },
+    { scope: 'project', installPath: v2, version: '2.0.0', projectPath: w.cwd },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.hooks.some((h) => h.scriptPath === v1Script && h.enabledIn !== undefined), false, 'C\'s v1 is not tied to A');
+  assert.equal(second.kept, 1, 'only A\'s v2 install is kept');
+});
+
 test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {
   const t = projectPlugin();
   assert.equal(t.approveIn(t.w.cwd).ok, true);
