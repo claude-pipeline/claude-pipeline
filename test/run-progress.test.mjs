@@ -735,7 +735,7 @@ test('writeRunRecord: sections given as a function of the room shrink the lists 
   // pre-rendered, as \`P summary\` did before: over the limit
   assert.throws(() => writeRunRecord(memoryGh(), PR, { record, sections: summarySections(state, opts), host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
   const gh = memoryGh();
-  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { ...opts, room }), host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { ...opts, room }), host: 'pc-1', now: NOW });
   assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
   assert.match(mineBody(gh).split('### Rejected ideas')[1].split('### Outcome')[0], /(left out|shortened), to fit GitHub's comment size limit/);
 });
@@ -746,7 +746,7 @@ test('summary fitted beside a ~58,000-character record leaves room for the next 
   const record = bigRecord(58000);
   const state = rejectedState();
   const gh = memoryGh();
-  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
   assert.equal(readSummaryComment(gh, PR).status, 'ok', 'the posted record decodes');
   const recorder = recorderFor(gh);
   // `P merge` first sets inFlight (and the merge step), then stores the proofs: the most a supported config allows is 20 steps of 64 characters (MAX_PROOFS / MAX_PROOF_STEP)
@@ -766,7 +766,7 @@ test('a record-only write that only the kept lists push over the limit replaces 
   const state = rejectedState();
   const gh = memoryGh();
   const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
-  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built, room }), host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { outcome: 'merged', built, room }), host: 'pc-1', now: NOW });
   assert.match(mineBody(gh), /not a bug/, 'the lists were written first');
   const recorder = recorderFor(gh);
   const word = (n) => randomBytes(Math.ceil(n * 0.75)).toString('base64').replace(/[+/=]/g, 'x').slice(0, n);
@@ -794,7 +794,7 @@ test('a record-only write whose record fits only with empty sections writes them
   let emptied = 0;
   for (let target = 64880; target <= 65000; target += 2) {
     const gh = memoryGh();
-    writeRunRecord(gh, PR, { record: plain(), sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built: 'x', room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
     const big = bigRecord(target);
     if (bareLength(big) > 64980) continue; // the record alone (plus the heartbeat and history entry this write adds) would not fit: the refusal stands
     const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
@@ -812,7 +812,7 @@ test('tier 1 replaces only the generated list sections, and only bodies longer t
   let kept = 0;
   for (let target = 64600; target <= 64900; target += 2) {
     const gh = memoryGh();
-    writeRunRecord(gh, PR, { record: plain(), sections: (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
     const big = bigRecord(target);
     if (bareLength(big) > 64980) continue;
     const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });

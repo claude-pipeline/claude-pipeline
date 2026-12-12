@@ -67,7 +67,7 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //    leave the run unmarked and without an event.
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
-// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
+// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased. `sections` may likewise be a function of the fresh read (P summary carries a line over from it), returning the sections or a function of the room left for them (summary-comment.mjs, #1202).
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // A retry re-runs the READ and the build (re-read, build, resumed stamp), so a wait of up to a minute never leaves a body built on a comment another writer has since changed (#276).
 // A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
@@ -86,7 +86,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
   for (let attempt = 1; ; attempt += 1) {
     const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
     try {
-      return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent: skip, retry });
+      return writeBuilt(gh, pr, { fresh, out, warnings, record, sections: typeof sections === 'function' ? sections(fresh) : sections, host, now, skipResumedEvent: skip, retry });
     } catch (err) {
       if (err?.code !== 'summary-changed' || attempt >= 3 || typeof record !== 'function') throw err;
       skip ||= Boolean(out.resumed);

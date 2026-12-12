@@ -82,7 +82,7 @@ const round4 = (v) => Math.round(v * 1e4) / 1e4;
 test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and the cost quantities of a private repository', () => {
   const r = usage(world(), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.classifierVersion, 3);
+  assert.equal(r.json.classifierVersion, 4);
   assert.equal(r.json.since, '2026-11-05T00:00:00Z');
   const [repo] = r.json.repos;
   assert.deepEqual([repo.slug, repo.private, repo.billing, repo.draftWhileIterating, repo.partial], ['acme/widgets', true, 'estimate-private', true, false]);
@@ -346,7 +346,7 @@ test('ci-usage: without --json it prints a plain-text table with the warnings; G
   const r = usage(world({ flag: null }), ['--since', '2026-11-05']);
   assertExit(r, 0, r.stderr);
   assert.equal(r.json, null);
-  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v3\)/);
+  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v4\)/);
   assert.match(r.stdout, /#7 +2 +1 +1 +1 +1 +4 /);
   assert.match(r.stdout, /Pushed while ready 1 · missed redrafts unknown/);
   assert.match(r.stdout, /Warnings:\n- acme\/widgets: \.claude\/pipeline\.yml could not be read/);
@@ -604,6 +604,22 @@ test('R7-B1: a run shared by #7 and another PR, earlier on the head than the rea
   const p = repo.prs.find((x) => x.pr === 7);
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
   assert.equal(repo.totals.pushesWhileReady, 0);
+});
+
+test('#1125: a run shared by #7 and #8 that started after #7\'s own run on the head does not hide the push that own run proves', () => {
+  // failure caught: recording only the SHA of the shared run turned a confirmed push while ready (#7\'s own run on the head at 10:30) into an unchecked head because another workflow joined it at 10:40 linked to both PRs
+  const shared = run(3501, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('10:40'), run_started_at: T('10:40'), updated_at: plus(T('10:40'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3501/jobs', stdoutJson: { total_count: 1, jobs: [job(T('10:40'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [1, [sha('3').slice(0, 12)], 0]);
 });
 
 test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no heavy run), still leaves its head out of the count', () => {
