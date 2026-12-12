@@ -331,6 +331,8 @@ export async function run(argv, ctx = {}) {
   // a file over 300 lines (the summary layout) can only be applied by `live-db apply` (apply_migration refuses its go), which needs a recordable name
   if (layout === 'summary' && !recordableName(migrationVersionOf(path.posix.basename(file)))) return FAIL(nameReason(file), { reason: 'migration-name' });
   if (layout === 'summary' && repo === null) return FAIL(`${file} is over 300 lines, so its block shows a link to it, and this checkout has no origin remote to link to (the owner could not open it): the owner applies it`);
+  // R3-F1: and apply refuses it on Windows (the CLI can only read a file there), so a go asked for it could never be spent
+  if (layout === 'summary' && (ctx.platform ?? process.platform) === 'win32') return FAIL(`${file} is over 300 lines and cannot be applied from Windows (the supabase CLI can only read the SQL from a file there): the owner applies it`, { reason: 'windows' });
   let prHead;
   try {
     const gh = ctx.gh ?? createGitHub({ cwd: dir, env });

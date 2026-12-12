@@ -264,10 +264,10 @@ test('present: refuses a dirty file, a CRLF file, a 61-line data fix, trailing w
 
 test('present: refuses a migration with transaction control in the middle (R1-B5 check at presentation), and a file over 300 lines whose name apply cannot record (R2-B8)', async (t) => {
   // Failure caught: the owner asked for a go on a file whose mid-file COMMIT keeps half the change, or on a long file named with a hyphen that no apply path accepts (a go that can never be spent).
-  const present = async (file, sql) => {
+  const present = async (file, sql, platform = 'linux') => {
     const w = world(t, { file, sql });
     await setup(w);
-    return run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, platform, gh: { prView: () => ({ headRefOid: w.head }) } });
   };
   const mid = await present(FILE, 'update t set a = 1;\ncommit;\nalter table t add column c int;\n');
   assert.equal(mid.exitCode, 1);
@@ -281,6 +281,11 @@ test('present: refuses a migration with transaction control in the middle (R1-B5
   assert.equal(fine.output.layout, 'summary');
   const shortHyphen = await present('supabase/migrations/20261117000000_add-index.sql', SQL);
   assert.equal(shortHyphen.exitCode, 0, 'a short file keeps the apply_migration fallback');
+  // R3-F1: on Windows apply refuses a long file, so no go is asked for it; a short one still is
+  const win = await present(FILE, long, 'win32');
+  assert.equal(win.exitCode, 1);
+  assert.equal(win.output.reason, 'windows');
+  assert.equal((await present(FILE, SQL, 'win32')).exitCode, 0, 'a short file is applied by apply_migration, not apply');
 });
 
 test('SQL the block could not show in full is refused: an indented closing fence, control characters, bidi controls', () => {
