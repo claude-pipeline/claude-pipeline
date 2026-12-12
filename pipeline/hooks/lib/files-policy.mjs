@@ -3872,14 +3872,15 @@ function assignReadings(command, opts) {
   // those values, whatever the pin of the name it reads (`$F` is written out as every value of F): the readings then cover each pair of values the copy and its source can hold at a use.
   // A name read with an operator (`${F%x}`) is left as it was (the pin of F).
   // A single loop is not written out (round 2): loopReadings pins its variable per word, and the copies follow the pin as on main (two copies of a 5-word loop would be 25 readings, a 17-word loop 17).
-  // A name with a case, width or integer attribute is not written out either: its value at the use is not the text it was given (`declare -l j=BUILD; s=$j.sh` runs build.sh), so the copy keeps the pin.
+  // A name with a case attribute is written out with the transform applied (`declare -l j=BUILD; s=$j.sh` runs build.sh, and `p=$j; j=TEST; $p-$j.sh` runs build-test.sh); one with a width or integer
+  // attribute is not (its value is not worked out: collectVars lists it, and so every copy of it, as only known at run time).
   const loopWords = new Map();
   const loopCount = new Map();
-  const attrNames = new Set();
+  const attrNames = new Map(); // name -> 'lower' | 'upper' | null (null: an attribute not worked out)
   for (const c of cmds) {
     if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) {
       const d = declAttrs(c.argv);
-      if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.add(k);
+      if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.set(k, d.unknown || attrNames.get(k) === null ? null : d.transform);
     }
     if (c.argv[0] !== 'for' || !/^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
     loopCount.set(c.argv[1], (loopCount.get(c.argv[1]) ?? 0) + 1);
@@ -3889,8 +3890,11 @@ function assignReadings(command, opts) {
   for (let pass = 0; pass < 4; pass++) {
     const prev = vals;
     const many = (n) => {
-      if (attrNames.has(n)) return null;
-      const u = [...new Set([...(prev.get(n) ?? []), ...((loopCount.get(n) ?? 0) > 1 || prev.has(n) ? loopWords.get(n) ?? [] : [])])];
+      const t = attrNames.get(n);
+      if (t === null) return null;
+      let u = [...(prev.get(n) ?? []), ...((loopCount.get(n) ?? 0) > 1 || prev.has(n) ? loopWords.get(n) ?? [] : [])];
+      if (t) { if (u.some((x) => /[$`]/.test(x))) return null; u = u.map((x) => applyTransform(x, t)); } // (a value that reads a name cannot be cased as text: the copy keeps the pin)
+      u = [...new Set(u)];
       return u.length > 1 ? u : null;
     };
     const next = new Map();

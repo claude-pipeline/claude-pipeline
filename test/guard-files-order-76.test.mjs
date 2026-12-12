@@ -173,3 +173,5 @@ deny(`for f in settings safe; do g=$f; cp /work/x ~/${CL}/$g.json; done`);
 const CASE_SCRIPTS = { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' };
 deny('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', CASE_SCRIPTS);
 allow('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', { 'build.sh': 'echo hi', 'BUILD.sh': BAD, 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+// Failure caught (round 3): a copy of a `declare -l` name read beside the name's later value was judged only as build-build / test-test (the base diagonal); build-test.sh is the script bash runs.
+deny('declare -l stage=BUILD; previous=$stage; stage=TEST; bash "$previous-$stage.sh"', { 'build-test.sh': BAD, 'build-build.sh': 'echo hi', 'test-test.sh': 'echo hi', 'test-build.sh': 'echo hi' });
