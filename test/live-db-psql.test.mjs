@@ -469,6 +469,7 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "git ls-files | sed 's/a/b/' | xargs node x.mjs", 'parallel gzip {}.log ::: a b',
     // R14-F2: a plain `<` from a literal file feeds a shell the file the parser reads; an `exec` that leaves fd 0 alone changes nothing
     'bash < x.sh', 'bash -s < x.sh', 'exec 2>/dev/null; bash ok.sh',
+    'X=ok.sh; bash < $X', 'bash < ./dev/x.sh', 'bash < dev.sh',
     // R13-B3: the launched program's own -I / -i options are not xargs replace tokens
     'git ls-files -z | xargs -0 grep -I grep', 'git ls-files | xargs grep -ir foo', 'git ls-files | xargs sed -ie s/a/b/', 'git ls-files | xargs rm -ir', 'git ls-files | xargs mv -iv', 'git ls-files | xargs cp -ip',
     "bash -c 'for f in *.md; do n=$(echo \"$f\" | cut -d. -f1); mv \"$f\" \"$n.txt\"; done'", "sh -c 'echo \"count: $(printf %s \"$x\" | wc -c)\"'", '$(which node) x.js', "git commit -m \"$(printf 'a\\nb')\"",
@@ -523,6 +524,11 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
     // R14-F1: a long option that supplies grep's pattern makes the next word a file; a long option off the list is refused
     'brew shellenv | grep --regexp=. x.sh | bash', 'brew shellenv | grep --regexp . x.sh | bash', 'brew shellenv | grep --file=p.txt x.sh | bash', 'eval "$(brew shellenv | grep --regexp=. x.sh)"', 'source <(brew shellenv | grep --regexp . x.sh)', '. <(brew shellenv | grep --file=p.txt x.sh)',
     'brew shellenv | grep --regex . x.sh | bash', 'brew shellenv | head --lines=1 x.sh | bash', 'brew shellenv | head --lines 1 x.sh | bash', 'brew shellenv | head --foo | bash', 'brew shellenv | grep --recursive X | bash', 'brew shellenv | cut --fields=1 x.sh | bash', 'brew shellenv | tail --bogus=1 | bash',
+    // R15-F1/F2: a filter option that inserts caller text into the output (grep --label with -H / --with-filename, cut --output-delimiter) is refused
+    "brew shellenv | grep -H --label='x;' . | bash", "brew shellenv | grep --with-filename --label='x;' . | bash", "brew shellenv | grep --label='x;' -H . | bash", "brew shellenv | grep -iH --label=x . | bash", "brew shellenv | grep --label=x . | bash", "brew shellenv | grep -H . | bash",
+    "eval \"$(brew shellenv | grep -H --label='x;' .)\"", "source <(brew shellenv | grep --with-filename --label='x;' .)", "brew shellenv | cut --output-delimiter='; id; ' -f1,2 | bash", "eval \"$(brew shellenv | cut -d= -f1,2 --output-delimiter=';id;')\"", "source <(brew shellenv | cut --output-delimiter=x -c1-3,5)",
+    // R15-F3: a shell's stdin from a `<` target under /dev/ or /proc/ (a descriptor that holds text the line does not)
+    'exec 3< <(cat x.sh); bash < /dev/fd/3', 'exec 3< <(cat x.sh); bash < /dev/stdin', 'bash < /proc/self/fd/3', 'bash < /proc/1234/fd/0', 'bash < /dev/fd/0', 'bash < //dev/fd/3', 'bash < /tmp/../dev/fd/3', 'bash < "/dev/fd/3"', 'exec 3< <(cat x.sh); sh -s < /dev/fd/3', 'exec 3< <(cat x.sh) && bash < /dev/fd/3 | cat',
     'brew shellenv | bash -s', 'brew shellenv | sudo bash', 'brew shellenv > f | bash', 'X=1 brew shellenv | bash', 'brew shellenv | grep $X | bash',
     // a family name anywhere on the line (the tool's output can set PGHOST), also as a lookalike
     'eval "$(brew shellenv)"; psql -X -c \'select 1\'', 'eval "$(supabase status -o env)"; psql -h db.example.org', 'supabase status -o env; psql -h db.example.org', 'brew shellenv | psql', 'eval "$(brew shellenv | psql)"', 'eval "$(supabase status -o env | grep psql)"',
