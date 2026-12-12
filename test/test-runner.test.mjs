@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, startWatchdog, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
+import { descendantsOf, fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, procTable, psTable, startWatchdog, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -832,27 +832,60 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
   }
 });
 
+// Catches: with ps missing the process table was empty, so killTree stopped only the `node --test` root and left the test workers and their children running (#1195). The /proc reader must survive a comm with spaces and ')' in it.
+test('procTable and psTable build the pid/ppid table from /proc when ps cannot run, so descendantsOf still finds the tree (#1195)', () => {
+  const procRoot = mkdtempSync(join(tmpdir(), 'cp-fakeproc-'));
+  try {
+    const put = (pid, comm, ppid) => { mkdirSync(join(procRoot, String(pid))); writeFileSync(join(procRoot, String(pid), 'stat'), `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 0\n`); };
+    put(100, 'node', 1);
+    put(200, 'node (worker) x', 100); // spaces and parentheses in comm
+    put(300, 'a) S 999 b', 200); // a comm that imitates the state and ppid fields
+    put(400, 'sh', 1);
+    mkdirSync(join(procRoot, 'self')); // not a pid
+    mkdirSync(join(procRoot, '500')); // exited while being read: no stat file
+    assert.deepEqual(descendantsOf(100, procTable(procRoot)), [300, 200]);
+    assert.equal(procTable(join(procRoot, 'missing')), '');
+    const noPs = () => ({ error: new Error('spawn ps ENOENT'), stdout: null });
+    assert.deepEqual(descendantsOf(100, psTable({ spawn: noPs, platform: 'linux', procRoot })), [300, 200]);
+    const throwing = () => { throw new Error('boom'); };
+    assert.deepEqual(descendantsOf(100, psTable({ spawn: throwing, platform: 'linux', procRoot })), [300, 200]);
+    assert.equal(psTable({ spawn: noPs, platform: 'darwin', procRoot }), '', 'no /proc fallback off Linux: the table stays unreadable');
+    assert.equal(psTable({ spawn: () => ({ stdout: '  7  1\n' }), platform: 'linux', procRoot }), '  7  1\n', 'a working ps wins');
+  } finally {
+    rmSync(procRoot, { recursive: true, force: true });
+  }
+});
+
 // Catches: scripts/test.mjs losing the run stop for an unverified file (no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the run waits for the hung file to end by itself (#1162).
 // On Windows the empty PATH makes powershell and taskkill unresolvable, so the run can only end through the runner-owned child fallback (#1189): dropping `fallback` in scripts/test.mjs restores the hang.
-test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line and exits non-zero well before the hung file ends by itself (#1162, #1189)', async () => {
+// Where /proc exists (Linux) the tree is read from it instead of ps (#1195): the file is then confirmed and stopped with its child, and a root-only stop (the hung file and its child still running after the run says it stopped) fails this test.
+const hasProc = process.platform === 'linux' && existsSync('/proc/self/stat');
+test('scripts/test.mjs with no ps on PATH still ends the hung file: it fails the run well before the file ends by itself, and on Linux nothing is left running (#1162, #1189, #1195)', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
   const emptyBin = mkdtempSync(join(tmpdir(), 'cp-nops-'));
   let pid;
+  let childPid;
   try {
-    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_HANG: '1', CP_PROBE_HANG_CHILD: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
     for (const k of Object.keys(env)) if (k.toLowerCase() === 'path') delete env[k]; // Windows names it `Path`: a second key must not win over the override
     env.PATH = emptyBin;
     const t0 = Date.now();
     const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env, timeout: 90000 });
     const took = Date.now() - t0;
     pid = Number(/PROBE hang pid=(\d+)/.exec(r.stdout)?.[1]);
-    assert.ok(Number.isInteger(pid), r.stdout + r.stderr);
+    childPid = Number(/PROBE hang child=(\d+)/.exec(r.stdout)?.[1]);
+    assert.ok(Number.isInteger(pid) && Number.isInteger(childPid), r.stdout + r.stderr);
     assert.notEqual(r.status, 0, r.stdout + r.stderr);
-    assert.ok(r.stderr.includes(limitMessage('runner-env-probe.test.mjs', 1000, { unverified: true })), r.stderr);
+    // with /proc the file is identified by the tree and stopped as an ordinary overdue file; without it the run is stopped through the runner's own child
+    assert.ok(r.stderr.includes(limitMessage('runner-env-probe.test.mjs', 1000, { unverified: !hasProc })), r.stderr);
     assert.ok(took < 25000, `the run took ${took} ms: it waited for the probe's own 30 s end`);
+    if (hasProc) {
+      // the hung file and its child are gone shortly after the runner exits (a SIGKILLed process stays visible until its parent reaps it)
+      await waitFor('the hung file and its child to be gone', () => !pidAlive(pid) && !pidAlive(childPid), 5000);
+    }
   } finally {
-    // with ps missing there is no tree walk (and on Windows the fallback ends only the node --test root), so the probe may outlive the run: end it here. It was read from this run's own output and has only been dead for the moment since, so reuse of its pid is not a practical risk
-    if (Number.isInteger(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); await waitFor('the hung file to be gone', () => !pidAlive(pid)); } catch { /* already gone */ } }
+    // without ps and /proc there is no tree walk (and on Windows the fallback ends only the node --test root), so the probe may outlive the run: end it here. It was read from this run's own output and has only been dead for the moment since, so reuse of its pid is not a practical risk
+    for (const p of [pid, childPid]) if (Number.isInteger(p) && pidAlive(p)) { try { process.kill(p, 'SIGKILL'); await waitFor('the hung file to be gone', () => !pidAlive(p)); } catch { /* already gone */ } }
     rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     rmSync(emptyBin, { recursive: true, force: true });
   }

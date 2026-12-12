@@ -2,7 +2,7 @@
 // With CP_PROBE_NEST=1 it also plays a test that runs a nested scripts/test.mjs with the environment it was given (as test-runner.test.mjs does), after a pause that lets
 // the other files of the outer run finish first, so the runner test can check that the nested run leaves the outer run's timing data alone.
 import { test } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,5 +35,10 @@ test('CP_PROBE_LEAK=1: reports os.tmpdir() and leaves a folder in it', () => {
 test('CP_PROBE_HANG=1: prints its pid and hangs', async () => {
   if (process.env.CP_PROBE_HANG !== '1') return;
   console.log(`PROBE hang pid=${process.pid}`);
+  // CP_PROBE_HANG_CHILD=1 (#1195): the hung file also has a child of its own, which ends by itself after 30 s
+  if (process.env.CP_PROBE_HANG_CHILD === '1') {
+    const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    console.log(`PROBE hang child=${c.pid}`);
+  }
   await sleep(30000);
 });
