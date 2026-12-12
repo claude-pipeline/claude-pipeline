@@ -8,6 +8,7 @@
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
+import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
@@ -122,7 +123,11 @@ const KEPT_SUMMARY_NOTE = '_(Summary removed to make room for the run record; ru
 // no longer than the note (`_None_`) stays, so the result is never larger than needed.
 const withoutListBodies = (text) => {
   const end = text.lastIndexOf('\n### Outcome');
-  const start = end < 0 ? -1 : text.lastIndexOf('### Suggestions implemented', end);
+  // the heading is a whole line (the renderer writes it after a newline and a body line never starts with `###`), so a reason that quotes it does not count;
+  // the first line of the text counts too (sections trimmed to start at it)
+  const head = end < 0 ? '' : text.slice(0, end);
+  const found = head.lastIndexOf('\n### Suggestions implemented\n\n');
+  const start = end < 0 ? -1 : found >= 0 ? found + 1 : head.startsWith('### Suggestions implemented\n\n') ? 0 : -1;
   if (start < 0) return text;
   const lists = text.slice(start, end).replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)([\s\S]*?)(?=\n### |$)/g, (whole, heading, body) => (body.trim().length > KEPT_LISTS_NOTE.length ? `${heading}${KEPT_LISTS_NOTE}\n` : whole));
   return text.slice(0, start) + lists + text.slice(end);
@@ -145,12 +150,18 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     // A record-only write (sections kept from the comment) that only those kept sections push over the limit is written with less of them, not refused: a proof or a heartbeat added
     // after the lists were fitted must still be stored (`P merge` stops when it cannot, #1202). Tiers, each only when the one before does not fit: the bodies of the three lists become a note
     // (the `--built` text and a hand-written summary are not re-rendered by a later `P summary`, so they stay while they can), then the whole summary becomes a note, then it is empty.
+    // The generated ready-PR push line `P summary` reads back from the END of the sections is kept through the note and line-only tiers when the summary ends with it, and goes only in the empty one.
     // The caller is warned of what was dropped. When the record does not fit even with empty sections, the refusal below stands.
     if (sections === undefined && fresh.sections?.trim()) {
+      const pushLine = carriedLine(fresh.sections);
+      const again = 'run `P summary --built ...` again';
       const tiers = [
         [withoutListBodies(fresh.sections), 'the lists of the summary comment were replaced by a note to make room for the run record'],
-        [KEPT_SUMMARY_NOTE, 'the whole summary of the summary comment was replaced by a note to make room for the run record: run `P summary --built ...` again'],
-        ['', 'the whole summary of the summary comment was removed to make room for the run record: run `P summary --built ...` again'],
+        ...(pushLine === undefined ? [[KEPT_SUMMARY_NOTE, `the whole summary of the summary comment was replaced by a note to make room for the run record: ${again}`]] : [
+          [`${KEPT_SUMMARY_NOTE}\n\n${pushLine}`, `the whole summary of the summary comment was replaced by a note (its push line was kept) to make room for the run record: ${again}`],
+          [pushLine, `the whole summary of the summary comment was removed, except its push line, to make room for the run record: ${again}`],
+        ]),
+        ['', `the whole summary of the summary comment was removed to make room for the run record: ${again}`],
       ];
       for (const [kept, warning] of tiers) {
         try {

@@ -9,7 +9,7 @@ import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { emptyState, loadState } from '../lib/state.mjs';
 import { loadConfig } from '../lib/config.mjs';
-import { summarySections } from '../lib/render.mjs';
+import { carriedLine, headsOfLine, readyLine, summarySections } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
 import { postCostBooking } from '../lib/cost-booking.mjs';
 import { costReport, guardLogFile, readGuardLog } from '../lib/run-cost.mjs';
@@ -31,19 +31,6 @@ export const meta = {
 // These stops never reach a review round (verify red three times, Codex out in round 1) or happen after the run's state
 // is no longer the point (a stop on a gate, the owner closing the PR, an outside merge), so there may be no state.json to
 // render from. They still get a comment and a log line: rounds are empty, the verify report (if any) names where it stopped.
-// The generated line summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`. ONE formatter writes it, and the carry
-// reads it back only from the END of the comment, and only when the formatter would write that very line again (so the reader cannot drift from the writer).
-const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
-const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';
-const readyLine = (heads) => `${READY_LEAD}${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')}${READY_TAIL}`;
-// the sha12 heads an earlier line names
-const headsOfLine = (line) => line.slice(line.indexOf(': ', READY_LEAD.length) + 2, line.length - READY_TAIL.length).split(', ');
-const carriedLine = (sections) => {
-  const last = String(sections).trimEnd().split('\n').at(-1);
-  if (!last.startsWith(READY_LEAD) || !last.endsWith(READY_TAIL)) return undefined;
-  const heads = headsOfLine(last);
-  return heads.every((h) => /^[0-9a-f]{12}$/.test(h)) && readyLine(heads) === last ? last : undefined;
-};
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
