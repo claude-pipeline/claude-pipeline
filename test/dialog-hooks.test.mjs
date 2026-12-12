@@ -973,6 +973,22 @@ test('two project-scoped installs with no projectPath belong to no project: appr
   assert.equal(second.kept, 0, 'an install that names no project is not A\'s: B keeps none of it');
 });
 
+test('two installs with no scope and no projectPath are not proven user-wide: approving A then B keeps neither (#1247 R3-B1)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { installPath: v1, version: '1.0.0' },
+    { installPath: v2, version: '2.0.0' },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'an omitted scope is not proof of a user-wide install: B keeps none of it');
+});
+
 test('a plugin of another project installed under A/.claude/skills is not kept through A (#1247 R2-B2)', () => {
   const { w, projectB, approveIn } = projectPlugin('project/.claude/skills/pl');
   const root = join(w.home, 'project', '.claude', 'skills', 'pl');

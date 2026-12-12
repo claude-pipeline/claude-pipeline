@@ -404,8 +404,8 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
           if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
           const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
           if (enabledByAccount.has(name)) cur.layer = 'account';
-          // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is a user-scoped entry with no projectPath (every install is still inventoried; a project / local-scoped one with no usable projectPath is tagged with no folder, so no project keeps it)
-          const userScoped = (e.scope === undefined || e.scope === 'user') && (e.projectPath === undefined || e.projectPath === null);
+          // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is an explicitly user-scoped entry with no projectPath (an omitted scope proves nothing; every install is still inventoried; any other entry with no usable projectPath is tagged with no folder, so no project keeps it)
+          const userScoped = e.scope === 'user' && (e.projectPath === undefined || e.projectPath === null);
           for (const d of enabledByProject.get(name) ?? []) if (userScoped || (typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && sameFolder(path.dirname(d), e.projectPath))) cur.dirs.add(d);
           installs.set(e.installPath, cur);
         }
