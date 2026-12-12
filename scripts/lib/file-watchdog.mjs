@@ -144,12 +144,12 @@ export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = ki
   if (stopped.some((f) => f.unverified)) stopRun(rootPid);
 }
 
-// The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
-export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped, fallback }) {
+// The runner's timer (checkOptions: stopOverdueFiles' test seams, passed through; rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
+export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped, fallback, ...checkOptions }) {
   const skip = new Set();
   const gone = new Set();
   const timer = setInterval(() => {
-    const stopped = stopOverdueFiles({ registryFile, limitMs, rootPid, skip, gone, fallback });
+    const stopped = stopOverdueFiles({ ...checkOptions, registryFile, limitMs, rootPid, skip, gone, fallback });
     if (stopped.length > 0) onStopped(stopped);
   }, intervalMs);
   timer.unref?.();

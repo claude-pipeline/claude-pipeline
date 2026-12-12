@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
+import { fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, startWatchdog, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -765,6 +765,29 @@ test('stopOverdueFiles: a failed stop of a confirmed overdue file calls the runn
     assert.equal(run({ status: 1 }), 1, 'taskkill failed');
     assert.equal(run({ status: 0 }), 0, 'taskkill succeeded');
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Catches: startWatchdog (what scripts/test.mjs really calls) not handing its fallback on to stopOverdueFiles: the unit test above stays green while a failed taskkill of a confirmed file still hangs the run (#1189).
+test('startWatchdog hands its fallback to the stop of a confirmed overdue file (#1189)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  let dog;
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 }) + '\n');
+    let fallbacks = 0;
+    const stopped = await new Promise((resolve) => {
+      dog = startWatchdog({
+        registryFile: registry, limitMs: 1000, intervalMs: 5, rootPid: 1, fallback: () => { fallbacks += 1; }, onStopped: resolve,
+        now: 61000, platform: 'win32', alive: () => true, startMs: () => 1000,
+        kill: (pid, opts) => killTree(pid, { ...opts, platform: 'win32', spawn: () => ({ status: 1 }), alive: () => true }),
+      });
+    });
+    assert.deepEqual(stopped.map((x) => x.pid), [4242]);
+    assert.equal(fallbacks, 1);
+  } finally {
+    dog?.stop();
     rmSync(dir, { recursive: true, force: true });
   }
 });
