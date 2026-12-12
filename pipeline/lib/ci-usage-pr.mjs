@@ -6,9 +6,6 @@ import { MAX_PAGES, PAGE, pages } from './gh-pages.mjs';
 import { headProvable, pushedWhileReady } from './ci-usage.mjs';
 import { asciiLine } from './triage.mjs';
 
-// the summary comment's line for the heads pushed to the ready PR (`pipeline summary` writes it from the union of the earlier line's heads and this check's)
-export const readyPushNote = (heads) => `Pushed to the ready PR without \`pipeline redraft\` first ${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).`;
-
 // -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string, noVerdict?: true }. Nothing is read from GitHub unless the config says true.
 // `noVerdict`: the check was made (config true) but reached no conclusion (PR closed, read error, cut list, or only unprovable heads): its warnings are dropped when the caller holds an earlier line. The caller never drops a head of an earlier line, whatever the verdict.
 export async function pushedWhileReadyOf({ root, gh, pr }) {
@@ -62,8 +59,9 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     if (checked.length === 0) return warnings.length > 0 ? { warnings, noVerdict: true } : { warnings };
     const count = checked.length;
     const heads = checked.map((h) => h.sha.slice(0, 12));
+    const times = count === 1 ? 'once' : `${count} times`;
     warnings.push(`pushed to the ready PR without \`P redraft\` first ${count} time(s): ${heads.join(', ')}; a push to a ready PR starts the full CI suite`);
-    return { warnings, field: { count, heads }, note: readyPushNote(heads) };
+    return { warnings, field: { count, heads }, note: `Pushed to the ready PR without \`pipeline redraft\` first ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
   } catch (err) {
     warnings.push(`pushed-while-ready check skipped: GitHub could not be read (${asciiLine(err?.message, 120)})`);
     return { warnings, noVerdict: true };

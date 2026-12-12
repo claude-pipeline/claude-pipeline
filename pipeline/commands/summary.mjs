@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { pushedWhileReadyOf, readyPushNote } from '../lib/ci-usage-pr.mjs';
+import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -36,6 +36,8 @@ const READY_PUSH_LINE = /^Pushed to the ready PR without `pipeline redraft` firs
 const carriedLine = (sections) => { const last = String(sections).trimEnd().split('\n').at(-1); return READY_PUSH_LINE.test(last) ? last : undefined; };
 // the sha12 heads an earlier line names (the text between the first ": " and the closing " (a push")
 const headsOfLine = (line) => line.slice(line.indexOf(': ') + 2, line.lastIndexOf(' (a push')).split(', ');
+// the same line ci-usage-pr.mjs writes, for the union of the heads
+const readyLine = (heads) => `Pushed to the ready PR without \`pipeline redraft\` first ${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).`;
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
@@ -169,7 +171,7 @@ export const run = guarded(async (argv, ctx) => {
       const found = ciUsage.field?.heads ?? [];
       const heads = earlierLine === undefined ? found : [...new Set([...headsOfLine(earlierLine), ...found])];
       carried = earlierLine !== undefined && ciUsage.noVerdict === true && ciUsage.note === undefined ? earlierLine : undefined;
-      const ciNote = earlierLine === undefined ? ciUsage.note : readyPushNote(heads);
+      const ciNote = earlierLine === undefined ? ciUsage.note : readyLine(heads);
       return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
