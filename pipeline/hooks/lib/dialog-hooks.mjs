@@ -504,7 +504,7 @@ export function checkDialogHooks({ home = accountHome(), cwd = null, projectDirs
       continue;
     }
     if (holdsHiddenChars(h)) {
-      offenders.push({ kind: 'hidden', ...h, text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+      offenders.push({ kind: 'hidden', ...h, text: `${showSafe(h.command)} in ${showSafe(tilde(h.source, home))} holds a hidden or non-printing character in its command, path or arguments: remove it` });
       continue;
     }
     const listed = list.ok ? list.hooks.filter((x) => x.command === h.command && x.scriptPath === h.scriptPath && sameArgs(x.args, h.args)) : [];
@@ -538,7 +538,7 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
       .map((h) => ({ kind: 'unresolvable', text: `${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)} does not resolve to one script` })),
   ];
   for (const h of found.handlers) {
-    if (!h.trusted && holdsHiddenChars(h)) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+    if (!h.trusted && holdsHiddenChars(h)) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${showSafe(tilde(h.source, home))} holds a hidden or non-printing character in its command, path or arguments: remove it` });
   }
   if (bad.length > 0) return { ok: false, reason: `not listed: ${bad.map((b) => b.text).join('; ')}`, offenders: bad };
   const hooks = [];

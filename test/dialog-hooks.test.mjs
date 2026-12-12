@@ -628,7 +628,7 @@ test('approve: the confirmation shows command and arguments (R2-B1); a hidden or
   } finally { process.stderr.write = realWrite; }
   assert.match(lines.join(''), /command: node [^\n]*a\.mjs --mode respond/, 'the command the owner approves is on screen');
   assert.equal(shown.length, 1);
-  w.settings(hookEntry(`node ${posix(f)} --mode‮ respond`));
+  w.settings(hookEntry(`node ${posix(f)} --mode\u202e respond`));
   const bad = w.approve({ confirm: () => assert.fail('must be refused before asking') });
   assert.equal(bad.ok, false);
   assert.match(bad.reason, /hidden or non-printing character/);
@@ -659,7 +659,7 @@ test('hidden characters (R3-B1, R3-B2): the check refuses a saved entry that hol
   assert.equal(w.approve().ok, true);
   const listFile = dialogHooksFile(w.home);
   const saved = JSON.parse(readFileSync(listFile, 'utf8'));
-  for (const [name, ch] of [['bidi override', '‮'], ['variation selector', '️'], ['Mongolian free variation selector', '᠋'], ['combining grapheme joiner', '͏']]) {
+  for (const [name, ch] of [['bidi override', '\u202e'], ['variation selector', '\ufe0f'], ['Mongolian free variation selector', '\u180b'], ['combining grapheme joiner', '\u034f']]) {
     const dirty = `node ${posix(f)} --mode${ch} respond`;
     w.settings(hookEntry(dirty));
     writeFileSync(listFile, JSON.stringify({ ...saved, hooks: [{ ...saved.hooks[0], command: dirty }] }));
