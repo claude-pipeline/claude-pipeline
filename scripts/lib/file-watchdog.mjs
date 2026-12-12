@@ -98,8 +98,9 @@ export function killTree(pid, { platform = process.platform, spawn = spawnSync, 
 // process it spawned itself (its pid cannot be reused while the runner has not reaped it), so the limit stays a hard limit. With ps unusable on POSIX that
 // stops the root only (no tree walk); what the root started stays in the runner's process group, so an outer group stop (verify's step timeout, a closed
 // terminal) still reaches it. On Windows taskkill /T walks the tree from that root.
+// `fallback` (the runner's own way to end its `node --test` root) is handed to `kill`: a failed Windows taskkill of a confirmed file then ends the run instead of leaving it waiting (#1189).
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
-export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }) }) {
+export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }), fallback }) {
   const stopped = [];
   let tree; // the runner's descendants (null: the process table could not be read), read once per check and only when a file is overdue
   let treeRead = false;
@@ -124,7 +125,7 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
     const ranMs = now - f.startedAt;
     skip.add(f.pid);
     if (!startConfirmed && !treeConfirmed) { stopped.push({ file: f.file, pid: f.pid, ranMs, unverified: true }); continue; }
-    kill(f.pid);
+    kill(f.pid, { fallback });
     stopped.push({ file: f.file, pid: f.pid, ranMs });
   }
   return stopped;
@@ -144,11 +145,11 @@ export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = ki
 }
 
 // The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
-export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
+export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped, fallback }) {
   const skip = new Set();
   const gone = new Set();
   const timer = setInterval(() => {
-    const stopped = stopOverdueFiles({ registryFile, limitMs, rootPid, skip, gone });
+    const stopped = stopOverdueFiles({ registryFile, limitMs, rootPid, skip, gone, fallback });
     if (stopped.length > 0) onStopped(stopped);
   }, intervalMs);
   timer.unref?.();

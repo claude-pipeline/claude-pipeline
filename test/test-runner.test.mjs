@@ -746,6 +746,29 @@ test('killTree on win32: a taskkill that succeeds and leaves the root dead does 
   assert.equal(fallbacks, 0, 'POSIX does not use the fallback');
 });
 
+// Catches: a failed taskkill on a CONFIRMED overdue file (start time readable) leaving the run waiting on the hung file: the file's stop must reach the runner-owned fallback too (#1189).
+test('stopOverdueFiles: a failed stop of a confirmed overdue file calls the runner-owned fallback; a good stop does not (#1189)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 }) + '\n');
+    const run = (taskkill) => {
+      let fallbacks = 0;
+      const stopped = stopOverdueFiles({
+        registryFile: registry, limitMs: 1000, now: 61000, platform: 'win32', alive: () => true, startMs: () => 1000, skip: new Set(),
+        fallback: () => { fallbacks += 1; },
+        kill: (pid, opts) => killTree(pid, { ...opts, platform: 'win32', spawn: () => taskkill, alive: () => taskkill.status !== 0 }),
+      });
+      assert.deepEqual(stopped.map((x) => x.pid), [4242]);
+      return fallbacks;
+    };
+    assert.equal(run({ status: 1 }), 1, 'taskkill failed');
+    assert.equal(run({ status: 0 }), 0, 'taskkill succeeded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   const sleeper = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -784,12 +807,15 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
 });
 
 // Catches: scripts/test.mjs losing the run stop for an unverified file (no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the run waits for the hung file to end by itself (#1162).
-test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line and exits non-zero well before the hung file ends by itself (#1162)', { skip: process.platform === 'win32' }, async () => {
+// On Windows the empty PATH makes powershell and taskkill unresolvable, so the run can only end through the runner-owned child fallback (#1189): dropping `fallback` in scripts/test.mjs restores the hang.
+test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line and exits non-zero well before the hung file ends by itself (#1162, #1189)', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
   const emptyBin = mkdtempSync(join(tmpdir(), 'cp-nops-'));
   let pid;
   try {
-    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, PATH: emptyBin, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '1000' });
+    for (const k of Object.keys(env)) if (k.toLowerCase() === 'path') delete env[k]; // Windows names it `Path`: a second key must not win over the override
+    env.PATH = emptyBin;
     const t0 = Date.now();
     const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env, timeout: 90000 });
     const took = Date.now() - t0;
@@ -799,7 +825,7 @@ test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it p
     assert.ok(r.stderr.includes(limitMessage('runner-env-probe.test.mjs', 1000, { unverified: true })), r.stderr);
     assert.ok(took < 25000, `the run took ${took} ms: it waited for the probe's own 30 s end`);
   } finally {
-    // with ps missing there is no tree walk, so the probe may outlive the run: end it here. It was read from this run's own output and has only been dead for the moment since, so reuse of its pid is not a practical risk
+    // with ps missing there is no tree walk (and on Windows the fallback ends only the node --test root), so the probe may outlive the run: end it here. It was read from this run's own output and has only been dead for the moment since, so reuse of its pid is not a practical risk
     if (Number.isInteger(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); await waitFor('the hung file to be gone', () => !pidAlive(pid)); } catch { /* already gone */ } }
     rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     rmSync(emptyBin, { recursive: true, force: true });
