@@ -1278,23 +1278,23 @@ const opensDescriptor = (r) => /^<\(/.test(String(r.target ?? '')) || r.op === '
 const expandedTarget = (r) => !['<<', '<<<'].includes(r.op) && !closesFd(r) && /^~|[$`]/.test(String(r.target ?? ''));
 const WRAPPERS = new Set(['builtin', 'command', 'time', 'nohup', 'env', 'nice']);
 // (R18: a function is looked up by the word as written: `commandName` lowercases, `fns` holds the raw name, and a function named like a wrapper (`nice() {...}; nice > "$X"`) is the function, not the wrapper.
-// Once the line defines any function, a command word holding an expansion (`$g`, a backtick, a leading `~`) may name it: it counts as passing descriptors down)
+// A command word holding an expansion (`$g`, a backtick, a leading `~`) may name a function the line defines, or be exec / eval / source / a shell: it counts as passing descriptors down, whether or not the line defines a function)
 const rawWord = (w) => String(w ?? '').replace(/^(['"])(.*)\1$/, '$2');
 const calledFn = (w, fns) => fns instanceof Set && fns.size > 0 && (fns.has(rawWord(w)) || fns.has(rawWord(w).split(/[\\/]/).pop()));
-const expandedWord = (w, fns) => fns instanceof Set && fns.size > 0 && /^~|[$`]/.test(String(w ?? ''));
+const expandedWord = (w) => /^~|[$`]/.test(String(w ?? ''));
 const passesDescriptors = (c, fns) => {
   if (!skipAssignments(c.argv ?? []).length) return true;
   return [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
     let at = 0;
     for (let i = 0; i < 8 && at < argv.length; i += 1) {
-      if (calledFn(argv[at], fns) || expandedWord(argv[at], fns)) return true;
+      if (calledFn(argv[at], fns) || expandedWord(argv[at])) return true;
       const n = commandName(argv[at]);
       if (!WRAPPERS.has(n)) break;
       at += 1;
       while (at < argv.length && (/^-/.test(argv[at]) || (n === 'env' && /^[A-Za-z_]\w*=/.test(argv[at])))) at += 1;
     }
     const n = commandName(argv[at] ?? '');
-    return n === 'exec' || n === 'eval' || n === 'source' || n === '.' || SHELLS.has(n) || calledFn(argv[at], fns) || expandedWord(argv[at], fns) || launchesShell(c);
+    return n === 'exec' || n === 'eval' || n === 'source' || n === '.' || SHELLS.has(n) || calledFn(argv[at], fns) || expandedWord(argv[at]) || launchesShell(c);
   });
 };
 const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || passesDescriptors(c, fns));
@@ -1335,6 +1335,7 @@ function hiddenFdWithShell(cmds, reparse) {
         const name = commandName(argv[0]);
         const texts = [];
         if (name === 'eval') texts.push(argv.slice(1).join(' '));
+        else if (expandedWord(argv[0])) texts.push(argv.slice(1).join(' '), ...argv.slice(1)); // (a command word that is an expansion may be `eval` or a shell given `-c` text: its words are read like eval text)
         else if (SHELLS.has(name)) { const r = shellInvocation(argv); for (const q of [r, ...(r.alt ? [r.alt] : [])]) if (q.kind === 'script') texts.push(q.text); }
         for (const t of texts) {
           const inner = reparse && depth < 3 ? reparse(String(t)) : null;
