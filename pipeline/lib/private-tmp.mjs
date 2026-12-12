@@ -28,8 +28,9 @@ import path from 'node:path';
 
 export const TMP_ROOT_REL = path.join('pipeline-state', 'tmp');
 // Leftovers older than this, with one of our prefixes, owned by this user, are removed whenever the root is opened.
-// Our two kinds of directory: the git config/hooks one (upstream.mjs ISO_DIR_PREFIX) and the download (update.mjs).
-export const SWEEP_PREFIXES = ['claude-pipeline-git-', 'claude-pipeline-update-'];
+// Our three kinds of directory: the git config/hooks one (upstream.mjs ISO_DIR_PREFIX), the download (update.mjs) and
+// the wrapped migration file of `live-db apply` (commands/live-db.mjs).
+export const SWEEP_PREFIXES = ['claude-pipeline-git-', 'claude-pipeline-update-', 'claude-pipeline-apply-'];
 export const STALE_MS = 24 * 60 * 60 * 1000;
 
 const posix = () => process.platform !== 'win32';
