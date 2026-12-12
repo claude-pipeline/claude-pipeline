@@ -22,13 +22,16 @@ const SQL = 'alter table t add column c int;\n';
 const GO = `go migration ${NAME}`;
 const OK_RUN = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
 
-// A fake supabase: records every run (with the content of the file it was given, read before the command returns) and answers `answer`.
-function fakeSupabase(answer = OK_RUN) {
+// A fake supabase: records every apply run (with the content of the file it was given, read before the command returns) and answers `answer`; the read-only probe that comes before the claim is recorded apart in `probes` and answers `probe`.
+function fakeSupabase(answer = OK_RUN, probe = OK_RUN) {
   const calls = [];
+  const probes = [];
   return {
     calls,
+    probes,
     resolve: () => '/fake/bin/supabase',
     run: (file, args, opts) => {
+      if (args.includes('--read-only')) { probes.push({ file, args, opts, content: readFileSync(args[5], 'utf8') }); return probe; }
       calls.push({ file, args, opts, content: readFileSync(args[5], 'utf8'), mode: statSync(args[5]).mode & 0o777 });
       return typeof answer === 'function' ? answer() : answer;
     },
@@ -79,7 +82,7 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   const [c] = s.supabase.calls;
   assert.equal(c.file, '/fake/bin/supabase');
   assert.deepEqual(c.args.slice(0, 5), ['db', 'query', `--remote=${REF}`, '--yes', '-f']);
-  assert.equal(c.content, `BEGIN;\n${SQL}COMMIT;\n`);
+  assert.equal(c.content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
   assert.equal(c.opts.cwd, dirname(c.args[5]), 'run from the temp dir: no repo config is read');
   assert.equal(c.opts.timeoutMs, 15 * 60 * 1000);
   if (process.platform !== 'win32') assert.equal(c.mode, 0o600);
@@ -88,7 +91,21 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   // a file with no final newline: COMMIT is never on the file's last line
   const bare = scene(t, { sql: 'select 1;' });
   assert.equal((await apply(bare)).exitCode, 0);
-  assert.equal(bare.supabase.calls[0].content, 'BEGIN;\nselect 1;\nCOMMIT;\n');
+  assert.equal(bare.supabase.calls[0].content, 'BEGIN;\nselect 1;\n;\nCOMMIT;\n');
+  // the probe ran first, read-only, against the same project from the same temp dir, before the one apply
+  assert.equal(s.supabase.probes.length, 1);
+  assert.deepEqual(s.supabase.probes[0].args.slice(0, 5), ['db', 'query', '--read-only', `--remote=${REF}`, '-f']);
+  assert.equal(s.supabase.probes[0].opts.cwd, c.opts.cwd);
+});
+
+test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
+  // Failure caught: `... WHERE id = 7\nCOMMIT;` reaching the database as one unterminated statement, a syntax error after the go is spent.
+  const open = scene(t, { sql: 'update t set c = 1 where id = 7' });
+  assert.equal((await apply(open)).exitCode, 0);
+  assert.equal(open.supabase.calls[0].content, 'BEGIN;\nupdate t set c = 1 where id = 7\n;\nCOMMIT;\n');
+  const comment = scene(t, { sql: 'update t set c = 1 where id = 7 -- done;\n' });
+  assert.equal((await apply(comment)).exitCode, 0);
+  assert.equal(comment.supabase.calls[0].content, 'BEGIN;\nupdate t set c = 1 where id = 7 -- done;\n;\nCOMMIT;\n');
 });
 
 test('deny: a changed byte after the go, a second use, another project, another session, a subagent transcript: supabase is never run; the go survives the refusals that come before the claim', async (t) => {
@@ -160,6 +177,19 @@ test('supabase not found: exit 3, nothing claimed, a later apply with a binary s
   assert.equal(none.output.attempted, false);
   assert.equal((await apply(s)).exitCode, 0, 'the go was never claimed');
 
+  // a CLI that is there but cannot run a read-only query on the project (too old, logged out, offline): exit 3, the go is still unused
+  const broken = scene(t);
+  const real = broken.supabase;
+  broken.supabase = fakeSupabase(OK_RUN, { ...OK_RUN, code: 1, stderr: `${'y'.repeat(3000)}not logged in` });
+  const probed = await apply(broken);
+  assert.equal(probed.exitCode, 3);
+  assert.equal(probed.output.error, 'unavailable');
+  assert.equal(probed.output.attempted, false);
+  assert.ok(probed.output.stderrTail.endsWith('not logged in') && probed.output.stderrTail.length === 2000);
+  assert.equal(broken.supabase.calls.length, 0);
+  broken.supabase = real;
+  assert.equal((await apply(broken)).exitCode, 0, 'the failed probe claimed nothing: the go still applies');
+
   const failed = scene(t);
   failed.supabase = fakeSupabase({ ...OK_RUN, code: 1, stderr: `${'x'.repeat(3000)}ERROR boom` });
   const f = await apply(failed);
@@ -195,7 +225,7 @@ test('auto path: auto-apply on and a merged-PR stub runs the committed file with
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.via, 'auto');
   assert.equal(s.supabase.calls.length, 1);
-  assert.equal(s.supabase.calls[0].content, `BEGIN;\n${SQL}COMMIT;\n`);
+  assert.equal(s.supabase.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
   const again = await apply(s, ['--commit', s.head], { now: () => NOW, io });
   assert.equal(again.exitCode, 1);
   assert.match(again.output.message, /already attempted/);
