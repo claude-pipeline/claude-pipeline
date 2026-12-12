@@ -15,7 +15,7 @@ export const meta = {
     '  ok is true only when none is an offender; a click on a choice dialog counts as your approval only then, otherwise the typed words are needed.',
     'pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, kept, approvedAt}',
     '  Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not',
-    '  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks. Hooks an earlier approval listed from another project folder stay listed while the settings file they came from exists (each entry records its layer and source file); the rest is rebuilt each time.',
+    '  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks. Hooks an earlier approval listed from another project folder stay listed while that folder still declares them with the same bytes, a plugin only that folder enables included (each entry records its layer, source file and, for such a plugin, the enabling folder); the rest is rebuilt each time.',
     '  Shows the hooks it would list and writes only after you type `approve` at a terminal (no terminal, an empty answer or anything else writes nothing).',
     '  Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.',
   ].join('\n'),

@@ -866,3 +866,53 @@ test('a malformed argument in another project\'s hook never aborts an approval: 
   assert.equal(again.ok, true);
   assert.equal(again.kept, 0);
 });
+
+// #1247: a plugin that only project A enables has its approval entry source in the plugin's own files, so it records the enabling folder (`enabledIn`) to be kept when approving from B.
+function projectPlugin() {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  const root = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const script = w.script('.claude/plugins/cache/mk/pl/1.0.0/hooks/ask.mjs', '// v1\n');
+  w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0' }] } });
+  w.json(fileA, { enabledPlugins: { 'pl@mk': true } });
+  const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
+  return { w, projectB, fileA, script, approveIn, checkIn, listed };
+}
+
+test('approving from project B keeps the approval of a plugin only project A enables (#1247)', () => {
+  const { w, projectB, script, approveIn, checkIn, listed } = projectPlugin();
+  assert.equal(approveIn(w.cwd).ok, true);
+  assert.equal(listed().find((h) => h.scriptPath === script).enabledIn, join(w.cwd, '.claude'));
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1);
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {
+  const t = projectPlugin();
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  writeFileSync(t.script, '// v2\n');
+  assert.equal(t.approveIn(t.projectB).kept, 0, 'new bytes: not kept');
+  writeFileSync(t.script, '// v1\n');
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  t.w.json(t.fileA, {});
+  const r = t.approveIn(t.projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0, 'plugin no longer enabled in A: not kept');
+  assert.equal(t.listed().some((h) => h.scriptPath === t.script), false);
+});
+
+test('an entry whose enabledIn is not an absolute .claude folder keeps nothing, and an old plugin entry without it is not kept (#1247)', () => {
+  const t = projectPlugin();
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  const file = dialogHooksFile(t.w.home);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  for (const bad of [undefined, 'relative/.claude', join(t.w.cwd, 'elsewhere'), 7]) {
+    const copy = structuredClone(saved);
+    for (const h of copy.hooks) if (h.scriptPath === t.script) { if (bad === undefined) delete h.enabledIn; else h.enabledIn = bad; }
+    writeFileSync(file, JSON.stringify(copy));
+    assert.equal(t.approveIn(t.projectB).kept, 0, String(bad));
+  }
+});
