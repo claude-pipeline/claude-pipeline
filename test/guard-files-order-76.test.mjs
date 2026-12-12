@@ -134,3 +134,23 @@ deny('n=1; : $(( n += 6 ; bash s$n.sh', SCRIPTS);
 deny('n=1; echo "$[ n += 6 "; bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) , (2) , n += 6 )); bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) + (2) + (n += 6) )); bash s$n.sh', SCRIPTS);
+
+// ---- 4. a name copied from a name with more than one value (#1076) ---------------------------------------------------------
+// Failure caught: `G=$F` took the one value of F the reading pinned, so only "diagonal" readings were judged and `F=settings; G=$F; F=.json; cp x ~/.claude/$G$F`
+// (really the protected settings file) was allowed. The copy of a name that holds more than one value is only known at run time.
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/\${G}\${F}`);
+deny(`F=settings; G=$F; F=.json; cp /work/x "$HOME/${CL}/$G$F"`);
+deny(`F=settings; G=$F; F=.json; cat /work/x > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi | tee ~/${CL}/$G$F`);
+deny(`F=pipe; G=$F; F=line; rm -rf ~/${CL}/$G$F`);
+deny(`F=judge; G=$F; F=.md; cp /work/x ~/${CL}/agents/$G$F`);
+deny(`F=re; G=$F; F=view; rm -rf ~/${CL}/skills/$G$F`);
+deny(`F=owner; G=$F; F=-go; cp /work/x ~/${CL}/pipeline-state/$G$F`);
+// two loops over the same name: the copy keeps the first loop's word, the use sees the second's
+deny(`for v in a pipe; do X=$v; done; for v in line d; do rm -rf ~/${CL}/$X$v; done`);
+// still allowed: the copy is not used in a write, or the name has one value
+allow('F=a; G=$F; F=b; cp /work/x /work/out');
+allow('F=a; G=$F; cp /work/x /work/$G');
+allow('F=a; G=$F; cp /work/x /work/$G$F');

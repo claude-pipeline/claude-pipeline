@@ -3824,6 +3824,14 @@ function collectVars(cmds, ctx) {
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);
   if (ctx.arith?.dynamic) for (const k of [...given.keys(), ...Object.keys(ctx.inheritedVars ?? {})]) unknown.add(k);
+  // Why (#1076): `F=settings; G=$F; F=.json; cp x ~/.claude/$G$F` pinned G to the same value of F in every reading, so only the diagonal (`settingssettings`, `.json.json`) was judged and
+  // the real `settings.json` was allowed. A name whose value reads a name that holds more than one value (two plain assignments, or a loop variable of more than one loop) is only
+  // known at run time (the closure below carries it to every name built from it).
+  const loopsOf = new Map();
+  for (const c of cmds) if (c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '')) loopsOf.set(c.argv[1], (loopsOf.get(c.argv[1]) ?? 0) + 1);
+  for (const [k, vs] of raws) {
+    for (const v of vs) for (const m of v.matchAll(/\$\{?(\w+)/g)) if (m[1] !== k && ((raws.get(m[1])?.size ?? 0) > 1 || (loopsOf.get(m[1]) ?? 0) > 1)) unknown.add(k);
+  }
   for (let changed = true; changed;) {
     changed = false;
     for (const [k, g] of given) {
