@@ -1081,7 +1081,7 @@ async function rulingRequest(rest, ctx) {
     const restored = !items.some(isBuiltDeferrableAccept) ? null : restoredRound({ root, config, state });
     const unaskable = items.flatMap((i) => {
       const round = (state.rounds ?? []).find((r) => (r.items ?? []).includes(i))?.n ?? null;
-      const refusals = ['FOLLOW-UP', 'ACCEPT', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d, restored)); // (FOLLOW-UP first: the only decision a built accept may get, so its refusal is the informative one)
+      const refusals = ['ACCEPT', 'FOLLOW-UP', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d, restored));
       return refusals.every((x) => x !== null) ? [{ id: i.id, why: refusals[0] }] : [];
     });
     if (unaskable.length > 0) {

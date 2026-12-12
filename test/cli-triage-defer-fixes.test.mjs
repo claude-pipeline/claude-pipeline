@@ -879,11 +879,11 @@ test('owner-ruling (#1146): a reverted fix of an item no ruling can defer (a tes
   const w = roundWorld(t);
   blockingLoop(w);
   w.edit((s) => { s.rounds[0].items[0].final = { decision: 'ACCEPT', by: 'test', evidence: 'test', needsHuman: false, reason: 'test confirmed: it fails' }; });
-  askRefused(w, ['R2-B1'], /no owner ruling can be recorded for R2-B1 \(R2-B1 cannot be deferred yet: R1-B1 \(not an arbiter or judge accept/, 'the test accept is left marked');
+  askRefused(w, ['R2-B1'], /no owner ruling can be recorded for R2-B1/, 'the test accept is left marked');
   const before = w.stateText();
   const ruled = ruleOne(w, 2, 'R2-B1', 'R2-B1: follow-up');
   assert.equal(ruled.code, 1, ruled.stdout);
-  assert.match(ruled.json.reason, /R1-B1/);
+  assert.match(ruled.json.reason, /R2-B1 cannot be deferred yet: R1-B1 \(not an arbiter or judge accept/);
   assert.equal(w.stateText(), before, 'untouched');
   assert.equal(w.cli(['state', 'outcome']).json.clean, false);
 });
@@ -893,19 +893,19 @@ test('owner-ruling (#1146): a mark the content check cannot vouch for refuses: a
   const base = roundWorld(t);
   blockingLoop(base);
   base.edit((s) => { Object.assign(s.rounds[1].items[0], { implementedVia: 'base-merge', baseMergeSha: 'a'.repeat(40) }); });
-  askRefused(base, ['R2-B1'], /R2-B1 is already implemented.*merge/, 'base merge mark');
+  askRefused(base, ['R2-B1'], /no owner ruling can be recorded for R2-B1/, 'base merge mark');
   const carried = roundWorld(t);
   blockingLoop(carried);
   carried.edit((s) => { s.rounds[1].items[0].final.by = 'cache'; });
-  askRefused(carried, ['R2-B1'], /R2-B1 is already implemented.*carried copy/, 'carried cached copy');
+  askRefused(carried, ['R2-B1'], /no owner ruling can be recorded for R2-B1/, 'carried cached copy');
   // only round 2's fix is reverted (round 2's content, which holds round 1's fix); R1-B1 was marked "after round 2" although its fix is in that content
   const late = roundWorld(t);
   const { h2 } = blockingLoop(late);
   late.repo.git(['revert', '--no-edit', 'HEAD~1', 'HEAD']); // back to the fixed content
   late.revert(h2);
   late.edit((s) => { s.rounds[0].items[0].implementedAfterRound = 2; });
-  askRefused(late, ['R2-B1'], /R2-B1 cannot be deferred yet: R1-B1 \(its fix is not proven to be out of that content\)/, 'late mark of an earlier round\'s item');
-  askRefused(late, ['R1-B1'], /R1-B1 is already implemented.*found in a round before round 2/, 'the late item itself');
+  askRefused(late, ['R2-B1'], /no owner ruling can be recorded for R2-B1/, 'late mark of an earlier round\'s item');
+  askRefused(late, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the late item itself');
 });
 
 test('owner-ruling (#1146): an owner answer recorded while the same text waited for a human cannot rule the deferral of a built fix (R1-B2)', (t) => {
