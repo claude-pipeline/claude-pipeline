@@ -158,7 +158,7 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
     try {
       const where = { home: env.HOME || env.USERPROFILE || undefined, cwd: root, projectDirs: [env.CLAUDE_PROJECT_DIR] };
       const hooks = checkDialogHooks(where);
-      if (!hooks.ok) warnings.push(`clicks off: dialog hooks not approved: ${hooks.reason}; the owner types the closing words meanwhile. The owner approves them again: ${approveStepFor(hooks.offenders, where)}`);
+      if (!hooks.ok) warnings.push(`clicks off: dialog hooks not approved: ${hooks.reason}; the owner types the closing words meanwhile. The owner approves them again: ${approveStepFor(hooks.offenders, { handlers: hooks.handlers })}`);
     } catch { /* the hooks could not be checked: nothing to warn about */ }
   }
 

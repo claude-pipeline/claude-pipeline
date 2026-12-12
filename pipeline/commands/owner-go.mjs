@@ -4,7 +4,7 @@
 import { readSync } from 'node:fs';
 import { EXIT, parseCommandArgs, UsageError } from '../lib/cli.mjs';
 import { insideClaudeCode } from '../lib/owner-only.mjs';
-import { APPROVE_DIALOG_HOOKS_STEP, approveDialogHooks, checkDialogHooks, dialogHooksFile } from '../hooks/lib/dialog-hooks.mjs';
+import { APPROVE_DIALOG_HOOKS_STEP, approveDialogHooks, checkDialogHooks, dialogHooksFile, showSafe } from '../hooks/lib/dialog-hooks.mjs';
 
 export const meta = {
   summary: 'click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, owner only: the usage says how)',
@@ -37,10 +37,13 @@ function readTypedLine() {
   return null;
 }
 
+// One hook as the owner sees it: the script and its digest, then the command and the arguments that will run (hidden characters spelled out).
+const hookLines = (h) => `  ${showSafe(h.scriptPath)}  ${h.sha256.slice(0, 12)}\n      command: ${showSafe(h.command)}\n      args: ${JSON.stringify((h.args ?? []).map(showSafe))}`;
+
 // #1219: show what would be listed and take the owner's typed `approve` (ctx.confirmAnswer(hooks) is the test seam: it returns the typed text). Only that exact word counts.
 function confirmFromOwner(ctx) {
   return (hooks) => {
-    process.stderr.write(hooks.length === 0 ? 'No dialog hooks need approval: the list will be empty.\n' : `These dialog hooks would be listed as approved:\n${hooks.map((h) => `  ${h.scriptPath}  ${h.sha256.slice(0, 12)}`).join('\n')}\n`);
+    process.stderr.write(hooks.length === 0 ? 'No dialog hooks need approval: the list will be empty.\n' : `These dialog hooks would be listed as approved:\n${hooks.map(hookLines).join('\n')}\n`);
     process.stderr.write('Only your account-wide hooks are listed when this runs from the home folder; a hook that lives in a project folder is approved by running this command from that folder.\n');
     process.stderr.write('Type approve and press Enter to list them (anything else cancels): ');
     const typed = ctx.confirmAnswer ? ctx.confirmAnswer(hooks) : readTypedLine();
@@ -82,7 +85,7 @@ export async function run(argv, ctx = {}) {
       process.stderr.write(`not approved: ${r.reason}\n`);
       return { exitCode: EXIT.FAILED, output: { ok: false, error: 'not-approved', message: r.reason, offenders: r.offenders } };
     }
-    process.stderr.write(r.hooks.length === 0 ? `recorded: no dialog hooks need approval (${r.file})\n` : `recorded ${r.hooks.length} dialog hook(s) in ${r.file}:\n${r.hooks.map((h) => `  ${h.scriptPath}  ${h.sha256.slice(0, 12)}`).join('\n')}\n`);
+    process.stderr.write(r.hooks.length === 0 ? `recorded: no dialog hooks need approval (${r.file})\n` : `recorded ${r.hooks.length} dialog hook(s) in ${r.file}:\n${r.hooks.map(hookLines).join('\n')}\n`);
     return { exitCode: EXIT.OK, output: { ok: true, file: r.file, hooks: r.hooks, approvedAt: r.approvedAt } };
   }
 

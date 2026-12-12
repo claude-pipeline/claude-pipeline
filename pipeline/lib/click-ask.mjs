@@ -30,7 +30,7 @@ export function clickGate({ config, root, ctx = {} }) {
   } catch (err) {
     return { ok: false, reason: `the dialog hooks could not be checked (${String(err?.message ?? err).slice(0, 200)})` };
   }
-  if (!hooks.ok) return { ok: false, reason: `dialog hooks not approved: ${hooks.reason} (the owner approves them again: ${approveStepFor(hooks.offenders, where)})` };
+  if (!hooks.ok) return { ok: false, reason: `dialog hooks not approved: ${hooks.reason} (the owner approves them again: ${approveStepFor(hooks.offenders, { handlers: hooks.handlers })})` };
   return { ok: true, hookLayersSha256: hooks.hookLayersSha256 };
 }
 

@@ -614,3 +614,58 @@ test('approveStepFor: a hook approval refuses is not sent to the launcher; a pro
   assert.match(approveStepFor(project, here), /lives in a project folder[\s\S]*cd to that project folder/);
   assert.doesNotMatch(approveStepFor(project, here), /double-click/);
 });
+
+test('approve: the confirmation shows command and arguments (R2-B1); a hidden or bidirectional character in them refuses the approval', async () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  w.settings(hookEntry(`node ${posix(f)} --mode respond`));
+  let shown = null;
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: (hooks) => { shown = hooks; return 'no'; } });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /command: node [^\n]*a\.mjs --mode respond/, 'the command the owner approves is on screen');
+  assert.equal(shown.length, 1);
+  w.settings(hookEntry(`node ${posix(f)} --mode‮ respond`));
+  const bad = w.approve({ confirm: () => assert.fail('must be refused before asking') });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /hidden or non-printing character/);
+  assert.match(bad.reason, /\\u\{202e\}/, 'the character is spelled out, not rendered');
+  assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/);
+});
+
+test('approveStepFor (R2-B2/B3/B4): a plugin only a project enables goes to the project folder; an approved project hook stays in the list; an unreadable file is told to be fixed', () => {
+  const w = world();
+  const userSettings = join(w.home, '.claude', 'settings.json');
+  const projectSettings = join(w.cwd, '.claude', 'settings.json');
+  const step = (r) => approveStepFor(r.offenders, { handlers: r.handlers });
+  // R2-B2: installed under the account's plugin folder but enabled only by the project layer
+  const root = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  w.script('.claude/plugins/cache/mk/pl/1.0.0/hooks/ask.mjs');
+  w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  const installed = join(w.home, '.claude', 'plugins', 'installed_plugins.json');
+  w.json(installed, { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0' }] } });
+  w.json(projectSettings, { enabledPlugins: { 'pl@mk': true } });
+  const plugin = w.check();
+  assert.equal(plugin.offenders.length, 1);
+  assert.match(step(plugin), /lives in a project folder[\s\S]*cd to that project folder/);
+  assert.doesNotMatch(step(plugin), /double-click/);
+  // R2-B3: a project hook is approved, then only an account hook changes: the launcher (home folder) would drop the project hook from the list
+  w.json(installed, { version: 2, plugins: {} });
+  const projScript = w.script('.claude/hooks/proj.mjs');
+  const acctScript = w.script('.claude/hooks/acct.mjs');
+  w.json(projectSettings, hookEntry(`node ${posix(projScript)}`));
+  w.json(userSettings, hookEntry(`node ${posix(acctScript)}`));
+  assert.equal(w.approve().ok, true);
+  writeFileSync(acctScript, 'process.exit(1)\n');
+  const both = w.check();
+  assert.deepEqual(both.offenders.map((o) => o.kind), ['changed']);
+  assert.match(step(both), /lives in a project folder[\s\S]*cd to that project folder/);
+  // R2-B4: a settings file that is not valid JSON cannot be repaired by "one plain script"
+  w.json(userSettings, '{ broken');
+  const broken = w.check();
+  assert.match(step(broken), /fix or restore the settings or plugin file/);
+  assert.doesNotMatch(step(broken), /replace it with one plain script/);
+});
