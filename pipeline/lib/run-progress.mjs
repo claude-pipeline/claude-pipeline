@@ -91,6 +91,7 @@ export function writeRunRecord(gh, pr, { record, sections, host = hostname(), no
       if (err?.code !== 'summary-changed' || attempt >= 3 || typeof record !== 'function') throw err;
       skip ||= Boolean(out.resumed);
       const found = err.found;
+      if (found?.status === 'unsupported') throw new Error(UNSUPPORTED); // a newer-version record the last lookup saw is refused like one the read saw
       if (found?.status === 'invalid' || (found?.status === 'ok' && found.record?.resumed)) seen = found;
     }
   }

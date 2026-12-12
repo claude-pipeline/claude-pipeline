@@ -236,20 +236,23 @@ test('writeSummaryComment: a summary comment another writer created after the fi
 // Failure caught (#1200 R2-B1): the conflict above must end in a rebuild on the comment that is there now, so the other writer's sections survive and this writer's record is added.
 test('writeRunRecord: a summary comment another writer created after the read is re-read and rebuilt on, its sections kept', () => {
   const gh = memoryGh();
+  const theirs = applyCheckpoint(emptyRecord(ID), { step: 'review', head: 'b'.repeat(40), tasks: [{ id: 't1', title: 'their task' }] }, CTX);
   const list = gh.listComments;
   let reads = 0;
   gh.listComments = (...a) => {
     reads += 1;
     const out = list(...a);
-    if (reads === 1) gh.comments.push({ id: 50, body: `${MARKERS.summary}\n\n${SECTIONS}`, user: { login: 'me' }, html_url: 'https://x/50' }); // lands after the first (absent) read
+    if (reads === 1) gh.comments.push({ id: 50, body: `${MARKERS.summary}\n\n${encodeRecord(theirs)}\n\n${SECTIONS}`, user: { login: 'me' }, html_url: 'https://x/50' }); // lands after the first (absent) read
     return out;
   };
-  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
-  const r = writeRunRecord(gh, 4, { record: () => rec, host: 'pc-1', now: CTX.now });
+  // the builder applies its checkpoint to the record it is GIVEN: a retry that reused the first attempt's output would lose the winner's task
+  const build = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  const r = writeRunRecord(gh, 4, { record: build, host: 'pc-1', now: CTX.now });
   assert.deepEqual([r.id, r.action], [50, 'updated']);
   assert.equal(mine(gh).length, 1);
   assert.ok(mine(gh)[0].body.includes(SECTIONS), 'the other writer\'s sections are kept');
   assert.deepEqual(decodeRecord(mine(gh)[0].body).record.step, 'verify');
+  assert.deepEqual(decodeRecord(mine(gh)[0].body).record.tasks.map((t) => t.id), ['t1'], 'the other writer\'s task is kept');
 });
 
 // Failure caught (#1200 R3-B2): a ready-made record object was reused by the conflict retry and PATCHed onto the winner's comment, dropping the tasks and history the winner had recorded.
@@ -288,6 +291,26 @@ test('writeRunRecord: an invalid record seen by the last lookup still marks the 
   writeRunRecord(gh, 4, { record: () => rec, host: 'pc-1', now: CTX.now });
   assert.ok(decodeRecord(mine(gh)[0].body).record.resumed, 'the written record is marked resumed');
   assert.equal(gh.comments.filter((c) => parseEvent(c.body)?.kind === 'run-resumed').length, 1, 'exactly one run-resumed event');
+});
+
+// Failure caught (#1200 R4-B1): the conflict retry kept an invalid or resumed record the last lookup saw but dropped an UNSUPPORTED (newer-version) one, so whether the newer record was refused
+// depended on which lookup saw it: a re-read of a supported comment was then PATCHed and reported success.
+test('writeRunRecord: a newer-version record seen by the last lookup is refused even when the retry re-reads a supported one', () => {
+  const gh = memoryGh();
+  const list = gh.listComments;
+  const ordinary = applyCheckpoint(emptyRecord(ID), { step: 'review', head: 'b'.repeat(40) }, CTX);
+  const ordinaryBody = `${MARKERS.summary}\n\n${encodeRecord(ordinary)}`;
+  const newerBody = `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRecord(ID), v: 999 })}`;
+  let reads = 0;
+  gh.listComments = (...a) => {
+    reads += 1;
+    if (reads === 2) gh.comments.push({ id: 50, body: newerBody, user: { login: 'me' }, html_url: 'https://x/50' });
+    if (reads === 3) gh.comments.find((c) => c.id === 50).body = ordinaryBody;
+    return list(...a);
+  };
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  assert.throws(() => writeRunRecord(gh, 4, { record: () => rec, host: 'pc-1', now: CTX.now }), /newer pipeline version/);
+  assert.equal(mine(gh)[0].body, newerBody, 'the newer-version record was not written over');
 });
 
 // Failure caught (#1200 R2-F1): the last lookup was always wrapped in gh.retrying, so the run recorder (merge, update-branch, cost: no `retry`) could sleep on a rate limit. Only a caller that opted in waits.
