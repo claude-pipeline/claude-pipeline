@@ -158,35 +158,43 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
 
 // ---- issues sweep (#1229) -----------------------------------------------------------------
 
-const prNode = (number, state, closedAt = null) => ({ number, state, merged: state === 'MERGED', closedAt });
-const issueNode = (number, prs, labelledAt) => ({
+const prNode = (number, state, closedAt = null, authorAssociation = 'OWNER') => ({ number, state, merged: state === 'MERGED', closedAt, authorAssociation });
+const issueNode = (number, prs, labelledAt, labelName = 'in-progress') => ({
   number,
+  state: 'OPEN',
   closedByPullRequestsReferences: { totalCount: prs.length, nodes: prs },
-  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, label: { name: 'in-progress' } }] : [] },
+  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, label: { name: labelName } }] : [] },
 });
-const sweepWith = (nodes, extra = []) => {
+// `fresh` maps an issue number to the node the per-issue re-read (right before the removal) answers; default: the node as listed.
+const sweepWith = (nodes, { fresh = {} } = {}) => {
   const repo = repoWith();
-  const fake = createFakeGh([REPO, { match: '^api graphql', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } }, { match: '^issue edit ', code: 0 }, ...extra]);
+  const fake = createFakeGh([
+    REPO,
+    ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJson: { data: { repository: { issue: fresh[n.number] ?? n } } } })),
+    { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } },
+    { match: '^issue edit ', code: 0 },
+  ]);
   const r = cli(['issues', 'sweep'], { repo, fake });
   return { r, edits: fake.lines().filter((l) => l.startsWith('issue edit')) };
 };
+const CLOSED = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
+const OLD = '2026-11-20T09:00:00Z';
 
-test('issues sweep: releases an issue whose only PR closed unmerged AFTER the label was added', () => {
-  // failure caught: a closed-unmerged PR leaves in-progress on the issue forever, so every pick skips it
-  const { r, edits } = sweepWith([issueNode(10, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z')], '2026-11-20T09:00:00Z')]);
+test('issues sweep: releases an issue whose only PR closed unmerged AFTER the label was added (a collaborator\'s PR, a differently capitalised label)', () => {
+  // failure caught: a closed-unmerged PR leaves in-progress on the issue forever, so every pick skips it (or a repo whose label is spelled In-Progress is never swept)
+  const { r, edits } = sweepWith([issueNode(10, [CLOSED], OLD), issueNode(11, [prNode(51, 'CLOSED', '2026-12-01T10:00:00Z', 'COLLABORATOR')], OLD, 'In-Progress')]);
   assertExit(r, 0);
-  assert.deepEqual(r.json, { ok: true, released: [10], kept: [], warnings: [] });
-  assert.deepEqual(edits, ['issue edit 10 --remove-label in-progress']);
+  assert.deepEqual(r.json, { ok: true, released: [10, 11], kept: [], warnings: [] });
+  assert.deepEqual(edits, ['issue edit 10 --remove-label in-progress', 'issue edit 11 --remove-label in-progress']);
 });
 
-test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed after the close, one with no PR, and one with a merged PR', () => {
+test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed after the close, one with no PR, one with a merged PR', () => {
   // failure caught: the sweep steals a live claim (open sibling PR; a fresh hand claim made after the close; a hand claim before any PR)
-  const closed = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
   const { r, edits } = sweepWith([
-    issueNode(11, [closed, prNode(51, 'OPEN')], '2026-11-20T09:00:00Z'),
-    issueNode(12, [closed], '2026-12-05T09:00:00Z'),
-    issueNode(13, [], '2026-11-20T09:00:00Z'),
-    issueNode(14, [closed, prNode(52, 'MERGED', '2026-12-02T10:00:00Z')], '2026-11-20T09:00:00Z'),
+    issueNode(11, [CLOSED, prNode(51, 'OPEN')], OLD),
+    issueNode(12, [CLOSED], '2026-12-05T09:00:00Z'),
+    issueNode(13, [], OLD),
+    issueNode(14, [CLOSED, prNode(52, 'MERGED', '2026-12-02T10:00:00Z')], OLD),
   ]);
   assertExit(r, 0);
   assert.deepEqual(r.json.released, []);
@@ -197,19 +205,47 @@ test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed a
   assert.deepEqual(edits, []);
 });
 
+test('issues sweep: an outside author\'s closed PR never releases a claim (R1-B2/F1); an unreadable closing reference keeps it (R1-B3)', () => {
+  // failure caught: any GitHub user opens a PR with `Closes #N` and closes it, and the unattended sweep strips the owner's hand claim; a null reference hides an open PR
+  const { r, edits } = sweepWith([
+    issueNode(30, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'NONE')], OLD),
+    issueNode(31, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'FIRST_TIME_CONTRIBUTOR'), prNode(51, 'OPEN', null, 'NONE')], OLD),
+    { ...issueNode(32, [CLOSED, null], OLD), closedByPullRequestsReferences: { totalCount: 2, nodes: [CLOSED, null] } },
+    issueNode(33, [CLOSED, { ...prNode(53, 'CLOSED'), state: 'DRAFT_UNKNOWN' }], OLD),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.match(r.json.kept[0].why, /owner, a member or a collaborator/);
+  assert.match(r.json.kept[2].why, /cannot be read/);
+  assert.match(r.json.kept[3].why, /cannot be read/);
+  assert.deepEqual(edits, []);
+});
+
+test('issues sweep: the issue is read again right before its removal; a replacement PR opened since the listing keeps the claim (R1-B1)', () => {
+  // failure caught: a session opens a replacement PR and claims the issue while the sweep works down its list, then the stale listing strips the new claim
+  const { r, edits } = sweepWith(
+    [issueNode(40, [CLOSED], OLD), issueNode(41, [CLOSED], OLD)],
+    { fresh: { 40: issueNode(40, [CLOSED, prNode(60, 'OPEN')], OLD) } },
+  );
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [41]);
+  assert.equal(r.json.kept[0].issue, 40);
+  assert.match(r.json.kept[0].why, /changed since it was listed.*open pull request/);
+  assert.deepEqual(edits, ['issue edit 41 --remove-label in-progress']);
+});
+
 test('issues sweep: a GitHub error is a warning and exit 0; a failed removal does not stop the next issue', () => {
   // failure caught: a rate limit or a missing label makes the sweep (and the LaunchAgent run that calls it) fail instead of warn
-  const down = cli(['issues', 'sweep'], { repo: repoWith(), fake: createFakeGh([REPO, { match: '^api graphql', code: 1, stderr: 'HTTP 502' }]) });
+  const down = cli(['issues', 'sweep'], { repo: repoWith(), fake: createFakeGh([REPO, { match: 'ClaimSweep', code: 1, stderr: 'HTTP 502' }]) });
   assertExit(down, 0);
   assert.deepEqual(down.json.released, []);
   assert.match(down.json.warnings[0], /could not list the claimed issues/);
-  const closed = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
-  const { r } = sweepWith([issueNode(20, [closed], '2026-11-20T09:00:00Z'), issueNode(21, [closed], '2026-11-20T09:00:00Z')], []);
-  assert.deepEqual(r.json.released, [20, 21]);
+  const nodes = [issueNode(20, [CLOSED], OLD), issueNode(21, [CLOSED], OLD)];
   const partial = cli(['issues', 'sweep'], {
     repo: repoWith(),
     fake: createFakeGh([REPO, { match: '^issue edit 20 ', code: 1, stderr: 'HTTP 403' }, { match: '^issue edit 21 ', code: 0 },
-      { match: '^api graphql', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [issueNode(20, [closed], '2026-11-20T09:00:00Z'), issueNode(21, [closed], '2026-11-20T09:00:00Z')] } } } } }]),
+      ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJson: { data: { repository: { issue: n } } } })),
+      { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes } } } } }]),
   });
   assertExit(partial, 0);
   assert.deepEqual(partial.json.released, [21]);

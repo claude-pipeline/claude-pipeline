@@ -13,7 +13,7 @@ export const meta = {
     '  a GitHub error is a warning, never an exit 3',
     'pipeline issues sweep [--repo DIR]   -> {ok, released:[issue numbers], kept:[{issue, why}], warnings}',
     '  removes in-progress from an OPEN issue only when no open PR closes it, at least one closed unmerged PR does, and the label was last added',
-    '  BEFORE that PR closed (a hand claim with no PR, or a claim made after the close, stays); a GitHub error is a warning, never an exit 3',
+    '  BEFORE that PR closed (a hand claim with no PR, or a claim whose label was removed and added again after the close, stays; only a PR by the owner, a member or a collaborator counts); a GitHub error is a warning, never an exit 3',
   ].join('\n'),
 };
 

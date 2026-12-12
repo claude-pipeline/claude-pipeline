@@ -13,7 +13,7 @@ import {
   beginAttempt, confirmAttempt, openRecord, queueRecordPath, readQueueRecord, setHold,
 } from '../pipeline/lib/merge-queue.mjs';
 import { run as runQueueSweep } from '../pipeline/commands/queue-sweep.mjs';
-import { sweepRepo, sweepAll, bestEffortSweep, knownRepos, CLAIM_SWEEP_MS } from '../pipeline/lib/queue-sweep.mjs';
+import { sweepRepo, sweepAll, bestEffortSweep, knownRepos, registerRepo, CLAIM_SWEEP_MS } from '../pipeline/lib/queue-sweep.mjs';
 import { recheckGatedRecorded } from '../pipeline/lib/queue-route.mjs';
 import { CANONICAL_CHECKS } from '../pipeline/lib/finalgate.mjs';
 import {
@@ -157,6 +157,23 @@ test('#1229: the in-progress claim sweep runs at most once per 6 h per repo, onl
   t += 2000;
   assert.equal((await go({ claimSweep: true })).repos[0].claims.released[0], 10, 'after 6 h it runs again');
   assert.equal(calls, 2);
+});
+
+test('R1-B8: every repo\'s queue records settle BEFORE any repo\'s claim sweep runs (a slow label sweep of repo A never delays repo B\'s record)', async () => {
+  // failure caught: repo A's label sweep (many 60 s GitHub edits) runs first and repo B's merged queue entry waits behind it
+  const rootA = repoDir();
+  const rootB = repoDir();
+  const w = world();
+  const home = mkdtempSync(join(tmpdir(), 'cp-qsweep-home-'));
+  registerRepo({ root: rootA, env: w.env });
+  registerRepo({ root: rootB, env: w.env });
+  entryRecord(rootB);
+  const seen = [];
+  const claimSweepFn = () => { seen.push(readQueueRecord(rootB, 7).terminal); return { released: [], kept: [], warnings: [] }; };
+  const gh = stub({ states: [st({ state: 'MERGED', mergeSha: 'c'.repeat(40) })] });
+  const out = await sweepAll({ env: w.env, home, notify: w.notify, makeGh: () => gh, sleep, claimSweep: true, claimSweepFn, loadCfg: async () => config(), headOf: () => HEAD, recheckFn: async () => ({ ok: true }) });
+  assert.equal(out.repos.length, 2);
+  assert.deepEqual(seen, ['merged', 'merged'], 'both claim sweeps ran after repo B\'s record ended');
 });
 
 test('#1229: a claim sweep that throws or cannot reach GitHub is a reported warning: the queue-sweep command still exits 0 with ok true', async () => {

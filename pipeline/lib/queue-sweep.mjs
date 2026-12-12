@@ -1,7 +1,7 @@
 // The renewable observer of queue mode: carries every live merge-queue record to its end, whoever is (or is not) running a `P merge`.
 // `sweepRepo` runs lib/merge-queue.mjs settleRecord over the live records of ONE repo (per record, under the same per-repo-and-PR merge lock a
 // `P merge` of that PR takes, so a running merge is never raced: Fable F1). `sweepAll` does it for one repo or for every repo the machine knows.
-// A record with nothing live is found by reading a directory: no GitHub call at all.
+// A record with nothing live is found by reading a directory: no GitHub call at all (except the 6-hourly in-progress claim sweep, see below).
 // Re-queueing is the one thing here that is not a plain settle, and it only ever happens from the worktree the owner approved (Fable F11).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -256,13 +256,13 @@ export async function sweepAll({ repo = null, env = process.env, home = os.homed
     roots = knownRepos({ home, env });
   }
   const repos = [];
-  for (const root of roots) {
-    const res = await sweepRepo({ root, env, ...rest });
-    if (claimSweep) {
-      const claims = throttledClaimSweep({ root, env, ...(rest.now ? { now: rest.now } : {}), ...(rest.makeGh ? { makeGh: rest.makeGh } : {}), ...(claimSweepFn ? { sweep: claimSweepFn } : {}) });
+  for (const root of roots) repos.push(await sweepRepo({ root, env, ...rest }));
+  // The label sweep runs AFTER every repo's queue records are settled: it can wait on slow GitHub edits, and no repo's record may queue behind it.
+  if (claimSweep) {
+    for (const res of repos) {
+      const claims = throttledClaimSweep({ root: res.root, env, ...(rest.now ? { now: rest.now } : {}), ...(rest.makeGh ? { makeGh: rest.makeGh } : {}), ...(claimSweepFn ? { sweep: claimSweepFn } : {}) });
       if (claims) res.claims = claims;
     }
-    repos.push(res);
   }
   return { repos };
 }

@@ -2,7 +2,9 @@
 // an issue being built carries the label so picks skip it. `P issues claim --pr N` adds it right after the draft PR exists. It is only
 // a mark: a merge closes the issue, and a PR parked still open keeps it. A PR closed UNMERGED strands it, so `sweepClaims` (`P issues sweep`,
 // also run from the queue-sweep LaunchAgent at most every 6 h per repo, #1229) removes a mark whose only PRs closed unmerged after the label
-// was last added; a mark added by hand before any PR exists, or re-added after the close, is never touched.
+// was last added, and only for closed PRs written by the repository's OWNER, MEMBER or COLLABORATOR. A mark added by hand before any PR
+// exists is never touched. A hand re-claim after a close needs a NEW label event: GitHub records none when the label is already on the issue,
+// so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
 
 export const CLAIM_LABEL = 'in-progress';
@@ -45,7 +47,13 @@ const MAX_PAGES = 4; // 200 open claimed issues per run; more is a warning, the 
 const EVENTS = 50; // newest label events read per issue; a mark older than that is kept, never guessed at
 const REFS = 20;
 
-const SWEEP_QUERY = `query ClaimSweep($owner:String!,$name:String!,$label:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){issues(first:$first,after:$after,states:OPEN,labels:[$label]){pageInfo{hasNextPage endCursor}nodes{number closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt}}timelineItems(last:${EVENTS},itemTypes:[LABELED_EVENT]){pageInfo{hasPreviousPage}nodes{... on LabeledEvent{createdAt label{name}}}}}}}}`;
+const ISSUE_FIELDS = `closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt authorAssociation}}timelineItems(last:${EVENTS},itemTypes:[LABELED_EVENT]){pageInfo{hasPreviousPage}nodes{... on LabeledEvent{createdAt label{name}}}}`;
+const SWEEP_QUERY = `query ClaimSweep($owner:String!,$name:String!,$label:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){issues(first:$first,after:$after,states:OPEN,labels:[$label]){pageInfo{hasNextPage endCursor}nodes{number ${ISSUE_FIELDS}}}}}`;
+// The single-issue read right before a removal.
+const ISSUE_QUERY = `query ClaimIssue($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){number state ${ISSUE_FIELDS}}}}`;
+// A closed PR counts toward a release only when its author belongs to the repository: on a public repo anyone can open a PR with `Closes #N` and close it.
+const TRUSTED_AUTHORS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const PR_STATES = new Set(['OPEN', 'CLOSED', 'MERGED']);
 
 const ms = (t) => { const v = Date.parse(t); return Number.isFinite(v) ? v : null; };
 
@@ -55,12 +63,14 @@ export function claimVerdict(node) {
   const prs = refs?.nodes ?? [];
   if (!refs || (refs.totalCount ?? prs.length) > prs.length) return { release: false, why: 'too many closing pull requests to read' };
   if (prs.length === 0) return { release: false, why: 'no pull request closes it (a hand claim)' };
-  if (prs.some((p) => p?.state === 'OPEN')) return { release: false, why: 'an open pull request closes it' };
-  if (prs.some((p) => p?.state === 'MERGED' || p?.merged === true)) return { release: false, why: 'a merged pull request closes it' };
-  const closed = prs.filter((p) => p?.state === 'CLOSED').map((p) => ms(p.closedAt));
-  if (closed.length === 0 || closed.includes(null)) return { release: false, why: 'no readable closed unmerged pull request' };
+  if (prs.some((p) => p === null || typeof p !== 'object' || !PR_STATES.has(p.state))) return { release: false, why: 'a closing pull request cannot be read' };
+  if (prs.some((p) => p.state === 'OPEN')) return { release: false, why: 'an open pull request closes it' };
+  if (prs.some((p) => p.state === 'MERGED' || p.merged === true)) return { release: false, why: 'a merged pull request closes it' };
+  const closed = prs.filter((p) => TRUSTED_AUTHORS.has(p.authorAssociation)).map((p) => ms(p.closedAt));
+  if (closed.length === 0) return { release: false, why: 'no closed unmerged pull request by the owner, a member or a collaborator' };
+  if (closed.includes(null)) return { release: false, why: 'a closed pull request has no readable close time' };
   const events = node?.timelineItems?.nodes ?? [];
-  const labelled = events.filter((e) => e?.label?.name === CLAIM_LABEL).map((e) => ms(e.createdAt));
+  const labelled = events.filter((e) => String(e?.label?.name).toLowerCase() === CLAIM_LABEL).map((e) => ms(e.createdAt));
   if (labelled.length === 0 || labelled.includes(null)) {
     return { release: false, why: node?.timelineItems?.pageInfo?.hasPreviousPage ? `the ${CLAIM_LABEL} label event is older than the last ${EVENTS} label events` : `no ${CLAIM_LABEL} label event found` };
   }
@@ -74,8 +84,10 @@ export function sweepClaims(gh) {
   const kept = [];
   const warnings = [];
   const nodes = [];
+  let owner;
+  let name;
   try {
-    const { owner, name } = gh.repo();
+    ({ owner, name } = gh.repo());
     let after = null;
     for (let page = 0; ; page += 1) {
       if (page >= MAX_PAGES) {
@@ -102,7 +114,15 @@ export function sweepClaims(gh) {
       kept.push({ issue: n, why: v.why });
       continue;
     }
+    // GitHub has no compare-and-remove for a label, so the page read above can be stale (a replacement PR opened, the label re-added): read THIS
+    // issue again right before the edit and release only if the fresh read still says so. That narrows the window to one round trip; it cannot close it.
     try {
+      const fresh = gh.graphql(ISSUE_QUERY, { owner, name, number: n })?.repository?.issue;
+      const again = fresh?.state === 'OPEN' ? claimVerdict(fresh) : { release: false, why: 'the issue changed since it was listed' };
+      if (!again.release) {
+        kept.push({ issue: n, why: `changed since it was listed: ${again.why}` });
+        continue;
+      }
       gh.removeIssueLabel(n, CLAIM_LABEL);
       released.push(n);
     } catch (err) {
