@@ -857,4 +857,12 @@ test('a malformed argument in another project\'s hook never aborts an approval: 
   const r = approveIn(projectB);
   assert.equal(r.ok, true);
   assert.equal(r.kept, 0);
+  // a hook type whose conversion to text throws makes A's own scan throw: B's approval still goes through and keeps nothing from A
+  w.json(fileA, hookEntry(`node ${posix(w.script('hooks-a/a.mjs'))}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":{"toString":null},"command":"node"}]}]}}');
+  assert.throws(() => w.handlers(), TypeError);
+  const again = approveIn(projectB);
+  assert.equal(again.ok, true);
+  assert.equal(again.kept, 0);
 });
