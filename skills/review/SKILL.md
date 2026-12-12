@@ -25,7 +25,7 @@ number, `R` a review round, `<slug>` 2–5 lowercase words from the request.
 5. Anything over 2 minutes is a background wait: `P round codex` (2.1) is started with Bash `run_in_background: true` and wakes you once; any other long command runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --until-done` in the background (or in the foreground `--timeout 540`, repeated until `state` is `done`; `replaced`/`lost` ⇒ start it again once). Read `exitCode` and the JSON in `tail` (`job read --full` has the whole stdout). The by-hand flow stays valid: `reference/special-rounds.md`.
 6. CI runs the whole suite: locally only `verify.quick`, on the changed area; never `verify.full`.
 7. **Stop ritual.** Every stop below names its outcome. Once the PR exists, run `P summary --pr N --outcome <outcome> --built "<one line: what was built>"`
-   (it renders the cost bookings in the PR comment; for `blocked`, `needs-human`, `stopped`, `closed` it also removes `in-progress` from the issues), then `P agent-log publish --line "<agentLogLine from the summary JSON>"`, then tell the owner.
+   (it renders the cost bookings in the PR comment), then `P agent-log publish --line "<agentLogLine from the summary JSON>"`, then tell the owner.
 8. Before ANY `git push` to a READY PR (fix, settle test, owner override build, docs-exempt row, conflict resolution, owner-requested change): `P redraft --pr N` first (`--reason ci-failed` for a CI-red fix); it releases the merge hold and turns the PR to draft so CI waits; 3.2 marks it ready again. `not-open` / `merge-in-progress` / `autoMergeDisabled` / `stage:read|convert` outcomes, and the exceptions, are in `reference/redraft.md` (the full Rule 8): read it before the first such push.
 
 Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the task normally (still never push to main).
@@ -44,8 +44,8 @@ Details of steps 2–5: `reference/build.md`.
    (`--no-track`: a branch tracking `origin/main` can make a bare push target main). Work there; give subagents its absolute path.
 2. ONE `implementer` dispatch builds the whole change (tasks in order, tests first, `verify.quick`, the commit trailer, "return immediately when done"); more only if big; continue THE SAME agent before a fresh dispatch (fix round: fresh past ~60 calls); empty leg = `stalled`.
 3. `verify.quick` after each dispatch and before every push; red ⇒ implementer, max 3 fix cycles, then stop (outcome `blocked`).
-4. Draft PR: `git push -u origin agent/<slug>`, `gh pr create --draft`; body opens with `## In plain English`; one keyword per issue (`Closes #170. Closes #171.`). Then `P issues claim --pr N` (marks those issues `in-progress`; an error is only a warning). Then book every call made before the PR existed, e.g. the build implementer (`reference/cost-booking.md`).
-5. `mkdir -p .review`, then `P risk`, `P hardstops` (`> .review/hardstops.json`) and `P integrity`, each with `--base origin/<default_branch> --head HEAD`; note any `blocking` / `ownerMerge` item or integrity violation (3.3 depends on it). Review runs either way.
+4. Draft PR: `git push -u origin agent/<slug>`, `gh pr create --draft`; body opens with `## In plain English`; one keyword per issue (`Closes #170. Closes #171.`). Then `P issues claim --pr N`, then book every call made before the PR existed, e.g. the build implementer (`reference/cost-booking.md`).
+5. `mkdir -p .review`, then `P risk`, `P hardstops` (`> .review/hardstops.json`) and `P integrity`, each with `--base origin/<default_branch> --head HEAD`; note any `blocking` / `ownerMerge` item or integrity violation (3.3 depends on it).
 
 ## 2. Review rounds (max `review.max_rounds`, plus the one extra round `P state outcome` calls `extraRound`, plus one per owner `extra round`)
 
