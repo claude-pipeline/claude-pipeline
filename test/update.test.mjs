@@ -993,11 +993,13 @@ test('scheduled, real installer: a live review lease defers (exit 0), names the 
   const { r, notices, status } = await scheduledOver(w);
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.action, 'deferred');
-  assert.match(r.output.message, /acme\/app #7/);
+  // a host without `ps` (Windows) cannot confirm the marker's process, so the blocker is a `scan-error` whose message names the lease, not the PR: repo and PR are read from the status record
+  assert.ok(status.deferredBy.some((b) => b.repo === 'acme/app' && b.pr === 7), JSON.stringify(status.deferredBy));
   assert.equal(readFileSync(w.manifestFile, 'utf8'), before, 'nothing was installed');
   assert.equal(notices.length, 0);
   assert.equal(status.state, 'deferred-by-review');
   assert.equal(status.deferredBy[0].repo, 'acme/app');
+  assert.equal(status.deferredBy[0].pr, 7);
 });
 
 // R2-F4: on Windows an environment name is case-insensitive, so a mixed-case spelling reaches the child's PIPELINE_TEST_MODE lookup all the same.
