@@ -1228,7 +1228,9 @@ const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$
 // stdin text that is not on the line: a pipe, a here-string with an expansion, a process substitution or a descriptor (`< <(…)`, `<&3`, `<> <(…)`, `<>&3`), or a descriptor an earlier `exec` on the line gave fd 0
 // (only a plain `<` from a literal file, a here-doc and a literal here-string are read by the parser; any other stdin redirect is text the line does not hold)
 const stdinFd = (r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0);
-const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !/^<\(/.test(String(r.target ?? '')));
+// a plain `<` target under /dev/ or /proc/ (`/dev/fd/3`, `/dev/stdin`, `/proc/self/fd/0`) is a descriptor that can hold text the line does not
+const stdinDescriptorTarget = (t) => !/[$`]/.test(t) && /^\/(?:dev|proc)\//.test(path.posix.normalize(t.replace(/^(['"])(.*)\1$/, '$2')));
+const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !/^<\(/.test(String(r.target ?? '')) && !stdinDescriptorTarget(String(r.target ?? '')));
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
   const into = (c.redirects ?? []).filter(stdinFd);
@@ -1271,8 +1273,8 @@ const FILTER_VALUE = { grep: 'efmABC', cut: 'dfcb', head: 'nc', tail: 'nc' };
 // the long options a filter may carry (exact names; GNU abbreviations and every other long option are refused): `flag` takes no value, `value` takes one (`--opt=V` or the next word), `pattern` is a value that is grep's pattern
 // (the next word is then a file), `opt` takes a value only in the `=` form
 const FILTER_LONG = {
-  grep: { flag: 'extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case word-regexp line-regexp invert-match count only-matching quiet silent no-messages line-number no-filename with-filename null text initial-tab byte-offset line-buffered null-data', value: 'max-count after-context before-context context label binary-files', pattern: 'regexp file', opt: 'color colour' },
-  cut: { flag: 'complement only-delimited zero-terminated', value: 'bytes characters fields delimiter output-delimiter', pattern: '', opt: '' },
+  grep: { flag: 'extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case word-regexp line-regexp invert-match count only-matching quiet silent no-messages line-number no-filename null text initial-tab byte-offset line-buffered null-data', value: 'max-count after-context before-context context binary-files', pattern: 'regexp file', opt: 'color colour' },
+  cut: { flag: 'complement only-delimited zero-terminated', value: 'bytes characters fields delimiter', pattern: '', opt: '' },
   head: { flag: 'quiet silent verbose zero-terminated', value: 'lines bytes', pattern: '', opt: '' },
   tail: { flag: 'quiet silent verbose zero-terminated retry', value: 'lines bytes pid sleep-interval max-unchanged-stats', pattern: '', opt: 'follow' },
 };
@@ -1295,7 +1297,7 @@ function filterReadsStdin(s) {
     }
     if (w.startsWith('-')) {
       for (let k = 1; k < w.length; k += 1) {
-        if (s[0] === 'grep' && /[rR]/.test(w[k])) return false;
+        if (s[0] === 'grep' && /[rRH]/.test(w[k])) return false; // (-r / -R read files; -H prefixes a file name, which --label would let the caller choose)
         if (!values.includes(w[k])) continue;
         if (w[k] === 'e' || w[k] === 'f') patterns = 0; // (the pattern is the option's value)
         if (k === w.length - 1) i += 1; // (a separate value word)
