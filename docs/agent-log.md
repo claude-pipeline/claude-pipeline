@@ -467,3 +467,4 @@ full record.
 - 2026-12-12 · #1198 · fix(worktrees prune): an identical root .env* copy no longer blocks removal (#1157) · risk low · rounds 2 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1059 runs (353 high)
 - 2026-12-12 · #1201 · Merge and ruling dialogs can show a truthful (Recommended) option (#1172) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1070 runs (359 high)
 - 2026-12-12 · #1208 · Guard: a script that opens a protected file with openSync counts as a write (#1141) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1084 runs (365 high)
+- 2026-12-12 · #1206 · Test runner: end a stuck Windows run through its own child when the tree stop fails (#1189) · risk low · rounds 4 · arbiter 2 · awaiting-owner-merge · Codex 7d: 1084 runs (365 high)
