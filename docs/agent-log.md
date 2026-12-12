@@ -474,3 +474,4 @@ full record.
 - 2026-12-12 · #1194 · Summary keeps the pushed-while-ready line when the check reaches no verdict; a later shared run no longer hides a proven push (#832 #863 #1125) · risk high · rounds 9 · arbiter 9 (fix-verify 5, opus 5) · substitute 2 · awaiting-owner-merge · Codex 7d: 1111 runs (374 high)
 - 2026-12-12 · #1197 · One-click approval for long database changes, and a pipeline step that runs the exact committed file (#1190) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 3) · blocked · Codex 7d: 1114 runs (374 high)
 - 2026-12-12 · #1224 · Review skill offers the merge click; guard test no longer depends on /tmp/x · risk low · rounds 2 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1128 runs (380 high)
+- 2026-12-12 · #1227 · Guard: a script that hard-links onto a protected file (linkSync / link( / os.link) counts as a write (#1142) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1135 runs (381 high)
