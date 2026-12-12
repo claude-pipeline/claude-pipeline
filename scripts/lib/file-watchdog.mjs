@@ -74,9 +74,8 @@ export function procTable(procRoot = '/proc') {
   return rows.join('\n');
 }
 
-// True when the table cannot say where a LIVE pid sits: it has no row for pid (hidepid=2 hides the /proc entry), or walking up from pid through the parent links
-// reaches a `<pid> ?` row (an unreadable /proc entry). The caller has just seen the pid alive, so a missing row is not an exit. A pid whose chain is listed and readable
-// is known, even when it ends outside the runner.
+// True when the table cannot say where a LIVE pid sits: walking up from pid through the parent links reaches a pid with no row (hidepid=2 hides the /proc entry) or a `<pid> ?` row (an unreadable /proc entry). The caller has just seen the pid alive, so a missing row is not an exit. A pid whose chain is listed and readable
+// up to 0 or init is known, even when it ends outside the runner.
 export function ancestryUnknown(pid, psText) {
   const parent = new Map();
   const unreadable = new Set();
@@ -87,7 +86,7 @@ export function ancestryUnknown(pid, psText) {
   }
   for (let p = pid, hops = 0; hops < 4096; hops++) {
     if (unreadable.has(p)) return true;
-    if (!parent.has(p)) return p === pid;
+    if (!parent.has(p)) return p > 1; // a parent with no row (hidden or unlisted) leaves the chain unknown; 0 and init (1) end a listed chain
     p = parent.get(p);
   }
   return false;

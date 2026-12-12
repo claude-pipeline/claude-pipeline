@@ -917,6 +917,21 @@ test('stopOverdueFiles reports a live overdue file unverified when the process t
   }
 });
 
+// Catches: a live overdue test file whose parent chain runs through a process the table does not list (hidepid=2 hides a middle process between the runner and the worker) being skipped as "outside the runner" on every check (#1195).
+test('stopOverdueFiles reports an overdue file unverified when a parent in its chain has no row, and still skips a fully listed chain that ends at init (#1195)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, [{ file: 'worker.test.mjs', pid: 300, startedAt: 0 }, { file: 'other.test.mjs', pid: 500, startedAt: 0 }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 100, platform: 'linux', ps: () => '1 0\n100 1\n300 200\n400 1\n500 400\n', startMs: () => null });
+    assert.deepEqual(stopped, [{ file: 'worker.test.mjs', pid: 300, ranMs: 60000, unverified: true }]);
+    assert.deepEqual(killed, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Catches: scripts/test.mjs losing the run stop for an unverified file (no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the run waits for the hung file to end by itself (#1162).
 // On Windows the empty PATH makes powershell and taskkill unresolvable, so the run can only end through the runner-owned child fallback (#1189): dropping `fallback` in scripts/test.mjs restores the hang.
 // Where /proc exists (Linux) the tree is read from it instead of ps (#1195): the file is then confirmed and stopped with its child, and a root-only stop (the hung file and its child still running after the run says it stopped) fails this test.
