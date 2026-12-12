@@ -134,24 +134,21 @@ test('R1-B1/R2-B7: the apply and the probe get the SQL on stdin and no file hold
   assert.equal((await apply(win, [], { platform: 'linux' })).exitCode, 0, 'the refusal burnt nothing');
 });
 
-test('R2-B4: the default runner hands the SQL to a real child as a regular file that /dev/stdin reopens (a socket stdin cannot be reopened on Linux), leaving no file behind', { skip: process.platform === 'win32' }, (t) => {
-  // Failure caught: `supabase db query -f /dev/stdin` failing with ENXIO on Linux because the child's stdin was Node's socketpair, so the read-only probe refused every apply there.
+test('R2-B4 / R5-B2: the default runner gives a real child the exact SQL as /dev/stdin (macOS: piped, no file; Linux: a read-only unlinked file the child cannot reopen for writing)', { skip: process.platform === 'win32' }, (t) => {
+  // Failure caught: `supabase db query -f /dev/stdin` failing with ENXIO on Linux because the child's stdin was Node's socketpair, so the read-only probe refused every apply there; and (R5-B2) the SQL held by a descriptor or file that a same-user process can still rewrite after the byte check.
   const dir = mkdtempSync(join(tmpdir(), 'cp-live-db-stdin-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const text = `select 'ä';\n${'x'.repeat(200_000)}\n`;
-  // the child reads the way the CLI does: it OPENS the path /dev/stdin
-  const reader = "process.stdout.write(String(require('fs').readFileSync('/dev/stdin', 'utf8').length));";
-  const r = defaultSupabase.run(process.execPath, ['-e', reader], { cwd: dir, env: process.env, replaceEnv: true, input: text, timeoutMs: 20_000, maxBuffer: 1 << 20 });
+  // the child reads the way the CLI does: it OPENS the path /dev/stdin; it also reports what its working directory (the private run directory) holds while it runs, and whether /dev/stdin reopens for writing
+  const probe = "const fs = require('fs'); const body = fs.readFileSync('/dev/stdin', 'utf8'); let w = 'opened'; try { fs.closeSync(fs.openSync('/dev/stdin', 'r+')); } catch (e) { w = e.code; } process.stdout.write(JSON.stringify({ body, entries: fs.readdirSync('.'), w }));";
+  const r = defaultSupabase.run(process.execPath, ['-e', probe], { cwd: dir, env: process.env, replaceEnv: true, input: text, timeoutMs: 20_000, maxBuffer: 1 << 20 });
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout, String(text.length));
-  assert.deepEqual(readdirSync(dir), [], 'the SQL file is unlinked before the child runs');
-  // R3-B2 / R4-B1 (failure caught: a same-user process opening the file, for reading too, before the unlink and later changing its mode and rewriting the SQL after the byte check): the name is created with mode 0000 so no other open can succeed, unlinked at once, and set to 0400 only after the check, so a reopen for writing is refused (Linux reopens through /proc/self/fd and honours the mode; macOS /dev/stdin is a dup of the descriptor)
-  if (process.getuid?.() !== 0) {
-    const writer = "let c = 'opened'; try { require('fs').closeSync(require('fs').openSync('/dev/stdin', 'r+')); } catch (e) { c = e.code; } process.stdout.write(c);";
-    const w = defaultSupabase.run(process.execPath, ['-e', writer], { cwd: dir, env: process.env, replaceEnv: true, input: 'select 1;\n', timeoutMs: 20_000, maxBuffer: 1 << 20 });
-    assert.equal(w.code, 0, w.stderr);
-    assert.equal(w.stdout, 'EACCES');
-  }
+  const got = JSON.parse(r.stdout);
+  assert.equal(got.body, text, 'the child reads the exact bytes');
+  assert.deepEqual(got.entries, [], 'no file holds the SQL in the private directory, while the child runs or after');
+  assert.deepEqual(readdirSync(dir), []);
+  // the write reopen is refused on Linux (/proc/self/fd/0 of a read-only description on a 0400 inode); macOS has no file at all, and root bypasses modes
+  if (process.platform === 'linux' && process.getuid?.() !== 0) assert.equal(got.w, 'EACCES');
 });
 
 test('R1-B5: transaction control inside the file is refused before the claim (mid-file COMMIT, ROLLBACK, BEGIN not first, PREPARE TRANSACTION); a self-wrapped file and savepoints run', async (t) => {
