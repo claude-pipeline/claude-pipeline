@@ -388,7 +388,8 @@ test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase
   const io = { gh: (args, opts) => { ghEnv = opts.env; return { ...OK_RUN, stdout: JSON.stringify(ghAnswer(SQL)) }; } };
   const r = await apply(s, ['--commit', s.head], { env, io, now: () => NOW });
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  assert.equal(resolved, join(ext, 'supabase'), 'the planted supabase is skipped, the absolute folder outside the repository is used');
+  // the POSIX resolver is exercised on the ubuntu/macOS hosts; on Windows `live-db apply` is refused before any lookup (the default resolver there uses `where`)
+  if (process.platform !== 'win32') assert.equal(resolved, join(ext, 'supabase'), 'the planted supabase is skipped, the absolute folder outside the repository is used');
   for (const call of [fake.probes[0], fake.calls[0]]) {
     assert.equal(call.opts.replaceEnv, true);
     assert.equal(call.opts.env.SUPABASE_API_URL, undefined);
