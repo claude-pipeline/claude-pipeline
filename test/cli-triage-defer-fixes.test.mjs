@@ -3,7 +3,7 @@
 // review that reads as clean, whose Rulings rows carry each deferral for the owner's "merge" to bind. Real CLI, real git, fake gh and codex (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { grantIdOf, markerPath } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -951,4 +951,37 @@ test('owner-ruling (#1146): the restored content is measured with the TRUSTED ag
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
   w.config({ yml: 'agent_log: src/fix1.js\n' }); // the fix stays committed
   askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the working-tree config hides the fix');
+});
+
+test('owner-ruling (#1146): a stacked PR\'s fork-point config cannot pick the agent_log: the exclusion comes from the recorded trusted config, so a fix that is still committed is not "reverted" (R2-B2)', (t) => {
+  // Failure caught: the round's fork point is a commit on the PR's own base branch when the PR is stacked; reading the exclusion from there lets that branch name the fix's file as the log and reproduce the pre-fix hash.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  const featHead = w.repo.git(['rev-parse', 'HEAD']).trim();
+  w.repo.branch('stack-base'); // the stacked PR's base branch: its config names the fix's file as the agent log
+  w.repo.write('.claude/pipeline.yml', `${readFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), 'utf8')}agent_log: src/fix1.js\n`);
+  const stackSha = w.repo.commit('stack base config');
+  w.repo.checkout(featHead);
+  w.edit((s) => { for (const r of s.rounds) r.forkPoint = stackSha; });
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the stacked base config hides the fix');
+});
+
+test('owner-ruling (#1146): a file left out of the stored hash at admission (the working-tree agent_log) and deleted together with the reverted fix is refused: both sides are hashed with the same exclusion (R2-B3)', (t) => {
+  // Failure caught: the stored round hash left out src/big.js (the working-tree config named it as the log); deleting it with the revert makes the trusted-exclusion hash equal the stored one, and the deletion is recorded as reviewed coverage.
+  const w = roundWorld(t);
+  w.config({ yml: 'agent_log: src/big.js\n' });
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.revert(fixed);
+  w.repo.git(['rm', '-q', 'src/big.js']);
+  w.repo.commit('drop big.js with the revert');
+  w.config({}); // the trusted config has no agent log
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the deleted admission-time log file');
 });

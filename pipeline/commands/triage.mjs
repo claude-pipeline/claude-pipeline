@@ -139,7 +139,7 @@ export const meta = {
     '  -> {ok, round, id, final, published: false, next}; records the OWNER\'s decision (final.by owner, needsHuman false, the exact quote and time, the overruled final kept) for an item that needs a human',
     '  -> only with owner_approval: chat; exit 1 for label mode, an item that is not waiting for a human and has no unimplemented Claude ruling (settled items are not reopened), a missing item, an empty reason or quote, or a --pr that is not the review state\'s',
     '  -> an UNIMPLEMENTED ACCEPT of the arbiter, the judge or a cached copy of theirs (not a test result, not Claude\'s or a forced final, not already the owner\'s) may also be ruled on, with FOLLOW-UP only: the owner defers the accepted fix to an issue (a typed REJECT or ACCEPT of it is refused, exit 1). The final records ownerDeferral {accepted, ruledAt} and keeps the ACCEPT as overruled; the state is written at format version 7; the item is listed in the Rulings block (`by owner deferral (accepted by arbiter)`) and counted at the final gate (the owner\'s "merge" is still needed); `review-complete` refuses until `followups create` has filed its issue; `state show` keeps the local deferral over the published ACCEPT (local-ahead). The ruling request for such an item says it is ACCEPTED, NOT fixed (`notes` in the output, and the row of the --ask dialog); only ask when the OWNER raised the deferral, and it cannot be undone through the CLI',
-    '  -> a BUILT ACCEPT (implemented) of the arbiter, the judge or a cached copy of theirs may be deferred with FOLLOW-UP too (cp #1146, the owner\'s "split the PR" once BLOCKING fixes are marked implemented), only when the caller has reverted the fix(es) so the branch content is EXACTLY the content an earlier REVIEWED round saw (the content hash is the proof, never the caller\'s word) and the item was marked implemented after that round; the item is un-marked (implemented false) and deferred like an unbuilt accept (ownerDeferral also records restoredRound), and one uncounted base-only round (restoredFrom: that round) records the restored content as covered, so no counted round is spent. Bound to the owner exactly as above (ruling-request, then the owner\'s click or typed follow-up); ACCEPT and REJECT of a built fix stay refused; Per item the content hash proves little, so a built accept is deferred only when its mark came from an ordinary fix commit (not a base merge or a carried copy) and its own round is the restored round or later, and ONLY while no other item of any kind (a test, Claude, forced or owner ACCEPT included) is still marked implemented at or after the restored round: the covering round is written by the ruling that leaves none, and the request is refused (nothing is askable) while one cannot be taken out. The deferral of a built fix carries its own digest marker (an answer given while the same text waited for a human does not rule it). The content is measured with the agent_log of the config at the round\'s fork point (never the working tree\'s), and HEAD is pinned: a ruling is refused when HEAD moved while it was recorded',
+    '  -> a BUILT ACCEPT (implemented) of the arbiter, the judge or a cached copy of theirs may be deferred with FOLLOW-UP too (cp #1146, the owner\'s "split the PR" once BLOCKING fixes are marked implemented), only when the caller has reverted the fix(es) so the branch content is EXACTLY the content an earlier REVIEWED round saw (the content hash is the proof, never the caller\'s word) and the item was marked implemented after that round; the item is un-marked (implemented false) and deferred like an unbuilt accept (ownerDeferral also records restoredRound), and one uncounted base-only round (restoredFrom: that round) records the restored content as covered, so no counted round is spent. Bound to the owner exactly as above (ruling-request, then the owner\'s click or typed follow-up); ACCEPT and REJECT of a built fix stay refused; Per item the content hash proves little, so a built accept is deferred only when its mark came from an ordinary fix commit (not a base merge or a carried copy) and its own round is the restored round or later, and ONLY while no other item of any kind (a test, Claude, forced or owner ACCEPT included) is still marked implemented at or after the restored round: the covering round is written by the ruling that leaves none, and the request is refused (nothing is askable) while one cannot be taken out. The deferral of a built fix carries its own digest marker (an answer given while the same text waited for a human does not rule it). The content is measured with the agent_log of the round\'s recorded trusted config (never the working tree\'s or the fork point\'s), the reviewed rounds are re-measured the same way, and HEAD is pinned: a ruling is refused when HEAD moved while it was recorded',
     '  -> works on an already published round. ACCEPT still needs the fix and a later review round; FOLLOW-UP is filed by `followups create`; the quote is published in the triage comment and the final gate counts it as ownerMerge (the owner\'s "merge" is still needed)',
     '  -> the quote must be the WHOLE owner prompt that answered a reply ENDING with the line `triage ruling-request` printed (`⚖️ Owner ruling needed #N: ID[, ID…] · content <digest12> · repo owner/name`; the owner-go hook records it; any session, last 24 h; white space and case aside), and that answer must be nothing but decisions, `ID: accept|follow-up|reject` per asked id, the id always written (any other word decides nothing; over 1000 characters is not recorded); exit 1 otherwise, or when gh resolves the repository off github.com',
     '  -> the request is bound to the findings\' text: the digest is recomputed over ALL the ids of the request from the current review state and must equal the recorded one, so a rebuilt review that reuses an id for a changed finding (or a request in the old line shape, with no digest) cannot reuse the ruling; ask again with ruling-request',
@@ -394,18 +394,25 @@ const CLAIMS = Object.freeze({
 // cp #1146: the newest REVIEWED round (a base-only round reviewed nothing) whose content the branch holds now, as { n, hash, stuck }, or null (also when the content cannot be measured: an untrusted anchor, an unreadable base,
 // or no trusted config to take the agent-log exclusion from). `stuck` = the items marked implemented at or after that round that no deferral can take out (lib/triage.mjs#restoredFixStuck).
 // The proof that reverted fixes are out of the tree is this content check, never the caller's word. R1-B6: the hash leaves out the configured agent log, and the working-tree config is the PR's own (an uncommitted edit naming
-// a fix's new file as the log would reproduce the pre-fix hash), so the exclusion is read from the config at the round's fork point (the trusted default branch) and the proof is null when that cannot be read.
-function restoredRound({ root, config, state }) {
+// a fix's new file as the log would reproduce the pre-fix hash), so the exclusion is read from the round's recorded trusted config (trustedConfigSha, never the fork point: a stacked PR's fork point is on its own base branch)
+// and the proof is null when that cannot be read. R2-B1: the hash is taken at `head` (the caller's pinned commit), not at whatever HEAD is now. R2-B3: each candidate round's toHead is hashed with that SAME exclusion (the stored
+// hash used the working-tree one at admission), and a commit that cannot be read refuses the proof.
+function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
   if (config === null || untrustedAnchorRefusal(root, config, 'no content can be compared') !== null) return null;
   try {
-    const fork = (state.rounds ?? []).findLast((r) => typeof r.forkPoint === 'string');
-    const trusted = fork === undefined ? { ok: false } : baseConfigAt(fork.forkPoint, root);
+    const trustedSha = (state.rounds ?? []).findLast((r) => typeof r.trustedConfigSha === 'string')?.trustedConfigSha;
+    const trusted = trustedSha === undefined ? { ok: false } : baseConfigAt(trustedSha, root);
     if (!trusted.ok) return null;
     refreshBaseRef(root, config);
-    const hash = currentContentHash(root, { ...config, agent_log: trusted.config.agent_log });
+    const hashAt = (at) => reviewContentHash({ branch: hashBranch(root, config), agentLog: trusted.config.agent_log, head: at }, { cwd: root });
+    const hash = hashAt(head);
     if (typeof hash !== 'string' || hash === '') return null;
-    const round = [...(state.rounds ?? [])].reverse().find((r) => r.baseOnly !== true && r.contentHashAtToHead === hash);
-    return round === undefined ? null : { n: round.n, hash, stuck: restoredFixStuck(state, round.n) };
+    for (const r of [...(state.rounds ?? [])].reverse()) {
+      if (r.baseOnly === true) continue;
+      if (typeof r.toHead !== 'string' || r.toHead === '') return null;
+      if (hashAt(r.toHead) === hash) return { n: r.n, hash, stuck: restoredFixStuck(state, r.n) };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -458,7 +465,7 @@ async function ownerRuling(rest, ctx) {
     // R1-B3: HEAD is pinned once here: the content proof and the covering round's toHead are this commit, and the ruling is refused if HEAD moved before it is saved (the state lock does not lock git).
     const pinnedHead = headSha({ cwd: root });
     // cp #1146: a built accept is deferred only with the content proof (the branch is back at an earlier reviewed round's content).
-    const restored = decision === 'FOLLOW-UP' && isBuiltDeferrableAccept(item) ? restoredRound({ root, config, state }) : null;
+    const restored = decision === 'FOLLOW-UP' && isBuiltDeferrableAccept(item) ? restoredRound({ root, config, state, head: pinnedHead }) : null;
     const why = ownerRulingRefusal(item, id, n, decision, restored);
     if (why) return refuse(why);
     // Phase 3b: the quote must be the owner's words, as the owner-go recorder wrote them down after a reply that asked for this ruling
