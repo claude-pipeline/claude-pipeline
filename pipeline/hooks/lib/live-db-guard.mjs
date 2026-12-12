@@ -121,7 +121,8 @@ const plain = (t) => String(t ?? '').replace(/\r\n/g, '\n').trim();
 // an attempt at this name or this exact SQL recorded after the go blocks it, and the claim creates the next generation of both keys (live-db-auto.mjs). Any other call is judged as before.
 // the session's main transcript: a file named <session>.jsonl that is not a subagent's
 const isMainTranscript = (file, sessionId) => typeof file === 'string' && file !== '' && !file.split(/[\\/]/).includes('subagents') && file.split(/[\\/]/).pop() === `${sessionId}.jsonl`;
-export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op, projectRef, name = null, sqlSha256, now = Date.now, io = {}, leftMs }) {
+// `links` (optional, R2-B3): only a record whose block link (repo, head, file) is one of these counts: the command has verified that GitHub serves the file at them.
+export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op, projectRef, name = null, sqlSha256, now = Date.now, io = {}, leftMs, links = null }) {
   if (typeof sessionId !== 'string' || sessionId === '') return { status: 'none', reason: 'the call carries no session id' };
   const mainOnly = transcript?.mode === 'session-main' && transcript.sessionId === sessionId;
   const flagged = op === 'migration' ? flaggedEntry(home, projectRef) : null;
@@ -132,7 +133,7 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op,
   if (settled.problems.includes('no-time')) return noTime;
   const waiting = settled.outcomes.some((o) => (o.outcome === 'waiting' || o.outcome === 'retry') && readAsk(o.askId, { home }).ask?.kind === 'live-db');
   const records = liveDbRecords({ home, session: sessionId, now })
-    .filter((r) => r.op === op && r.projectRef === projectRef && r.sqlSha256 === sqlSha256 && (op !== 'migration' || r.name === name))
+    .filter((r) => r.op === op && r.projectRef === projectRef && r.sqlSha256 === sqlSha256 && (op !== 'migration' || r.name === name) && (links === null || links.some((l) => l.repo === r.repo && l.head === r.head && l.file === r.file)))
     .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
   if (records.length === 0 && waiting) return { status: 'unverified', reason: 'the owner\'s click on the live-database dialog is received but cannot be verified yet (Claude Code writes the answer to the transcript a moment later): try the call again in a moment, and if it is still refused ask the owner to type the go instead' };
   if (records.length === 0) return { status: 'none', reason: 'no go from the owner is recorded for this exact SQL, project and name in this session' };
@@ -253,11 +254,11 @@ function flaggedEntry(home, ref) {
 // and the `pipeline live-db apply` command (#1190), so the two cannot drift. A claimed go or auto attempt is spent here; the caller then applies exactly `query`.
 // `server` / `carrier`: the hook's call came through an MCP server the owner trusts (`server`; re-checked under the registry lock); the command has no server, its target is the explicit project (`carrier: 'cli'`).
 // `transcript`: see claimLiveDbGo. -> { allowed: true, via: 'go' | 'auto' } | { allowed: false, claim, autoNote }
-export function authorizeMigration({ home, state, projectRef, name, query, sessionId, transcriptPath, transcript, server = null, carrier = 'mcp', now = Date.now, io, leftMs, env }) {
+export function authorizeMigration({ home, state, projectRef, name, query, sessionId, transcriptPath, transcript, server = null, carrier = 'mcp', now = Date.now, io, leftMs, env, links = null }) {
   // R1-B9: a file over 300 lines is shown to the owner as a summary with a link; only `live-db apply` checks that the link opens (GitHub serves this blob), so a go for such a file is never spent through apply_migration (auto-apply is unchanged)
   const c = carrier === 'mcp' && migrationLayout(query) === 'summary'
     ? { status: 'summary-mcp', reason: `this file is over 300 lines, so the owner's block shows a link instead of its SQL, and apply_migration cannot check that the link opens: apply it with \`${CLI} live-db apply --project ${projectRef} --file supabase/migrations/<file>.sql\` in the PR's checkout (it checks the link first)` }
-    : claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op: 'migration', projectRef, name, sqlSha256: sha256Of(query), now, io, leftMs });
+    : claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op: 'migration', projectRef, name, sqlSha256: sha256Of(query), now, io, leftMs, links });
   if (c.status === 'claimed') return { allowed: true, via: 'go' };
   // the owner's go failed to apply: a migration of a project whose owner switched auto-apply on may still be applied with no go when a merged PR added exactly this file (live-db-auto.mjs). Not after an
   // error (the go was consumed or the history unreadable) or when time ran out: those deny as before.

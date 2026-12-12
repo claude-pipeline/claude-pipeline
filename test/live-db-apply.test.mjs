@@ -430,3 +430,22 @@ test('R1-B9: a summary-layout file applies only when GitHub serves its blob at t
   const short = scene(t);
   assert.equal((await apply(short, [], { io: { gh: () => assert.fail('no GitHub call for a short file') } })).exitCode, 0);
 });
+
+test('R2-B3: the link checked is the one in the owner\'s go (repository, commit, path), so a published later commit holding the same file cannot spend a go whose own link does not open', async (t) => {
+  // Failure caught: the go shown with a link to commit A (not published) spent after GitHub served the same blob at commit B of the checkout, though the owner could not open what they approved.
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const s = scene(t, { sql: long });
+  const blob = String(s.repo.git(['rev-parse', `${s.head}:${FILE}`])).trim();
+  s.repo.write('README.md', 'later\n');
+  const later = s.repo.commit('a later commit with the same migration');
+  const asked = [];
+  const serves = (published) => ({ gh: (args) => { const ref = args.at(-1).split('?ref=')[1]; asked.push(ref); return published.includes(ref) ? { ...OK_RUN, stdout: JSON.stringify({ sha: blob }) } : { ...OK_RUN, code: 1, stderr: 'gh: Not Found (HTTP 404)' }; } });
+  const refused = await apply(s, [], { io: serves([later]) });
+  assert.equal(refused.exitCode, 1);
+  assert.equal(refused.output.reason, 'link-unverified');
+  assert.deepEqual(asked, [s.head], 'the link of the go\'s own block was asked, not the checkout\'s HEAD');
+  assert.equal(s.supabase.calls.length + s.supabase.probes.length, 0);
+  const ok = await apply(s, [], { io: serves([s.head]) });
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(s.supabase.calls.length, 1, 'the refusal burnt nothing');
+});
