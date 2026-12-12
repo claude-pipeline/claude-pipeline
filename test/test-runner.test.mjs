@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -833,7 +833,7 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
 });
 
 // Catches: with ps missing the process table was empty, so killTree stopped only the `node --test` root and left the test workers and their children running (#1195). The /proc reader must survive a comm with spaces and ')' in it.
-test('procTable and psTable build the pid/ppid table from /proc when ps cannot run, so descendantsOf still finds the tree (#1195)', () => {
+test('procTable and psTable build the pid/ppid table from /proc when ps cannot run, so descendantsOf still finds the tree (#1195)', { skip: process.platform === 'win32' }, () => {
   const procRoot = mkdtempSync(join(tmpdir(), 'cp-fakeproc-'));
   try {
     const put = (pid, comm, ppid) => { mkdirSync(join(procRoot, String(pid))); writeFileSync(join(procRoot, String(pid), 'stat'), `${pid} (${comm}) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 0\n`); };
@@ -841,7 +841,7 @@ test('procTable and psTable build the pid/ppid table from /proc when ps cannot r
     put(200, 'node (worker) x', 100); // spaces and parentheses in comm
     put(300, 'a) S 999 b', 200); // a comm that imitates the state and ppid fields
     put(400, 'sh', 1);
-    mkdirSync(join(procRoot, 'self')); // not a pid
+    symlinkSync(String(process.pid), join(procRoot, 'self')); // this process's own /proc, as a real one has it; also not a pid entry
     mkdirSync(join(procRoot, '500')); // exited while being read: no stat file
     assert.deepEqual(descendantsOf(100, procTable(procRoot)), [300, 200]);
     assert.equal(procTable(join(procRoot, 'missing')), '');
@@ -851,6 +851,52 @@ test('procTable and psTable build the pid/ppid table from /proc when ps cannot r
     assert.deepEqual(descendantsOf(100, psTable({ spawn: throwing, platform: 'linux', procRoot })), [300, 200]);
     assert.equal(psTable({ spawn: noPs, platform: 'darwin', procRoot }), '', 'no /proc fallback off Linux: the table stays unreadable');
     assert.equal(psTable({ spawn: () => ({ stdout: '  7  1\n' }), platform: 'linux', procRoot }), '  7  1\n', 'a working ps wins');
+  } finally {
+    rmSync(procRoot, { recursive: true, force: true });
+  }
+});
+
+// Catches: a /proc inherited from another PID namespace (a container that kept the host's procfs) being trusted: its pids mean other processes to process.kill, so the tree walk could kill an unrelated program or miss the hung file (#1195).
+test('procTable returns an empty table when /proc/self is not this process: the /proc of another PID namespace is not trusted (#1195)', { skip: process.platform === 'win32' }, () => {
+  const procRoot = mkdtempSync(join(tmpdir(), 'cp-fakeproc-'));
+  try {
+    mkdirSync(join(procRoot, '100'));
+    writeFileSync(join(procRoot, '100', 'stat'), '100 (node) S 1 100 100 0 -1 0\n');
+    symlinkSync(String(process.pid + 1), join(procRoot, 'self'));
+    assert.equal(procTable(procRoot), '');
+    rmSync(join(procRoot, 'self'));
+    assert.equal(procTable(procRoot), '', 'no self link at all: not a procfs we can vouch for');
+  } finally {
+    rmSync(procRoot, { recursive: true, force: true });
+  }
+});
+
+// Catches: a live overdue test file whose /proc row (or its ancestor's) cannot be read (EACCES under hidepid, EIO) being skipped on every check: the table is non-empty so it counted as "not under the runner" and the hard limit never fired (#1195).
+// The unreadable row is marked `<pid> ?`; a pid confirmed outside the runner by a table that shows its whole ancestry is still skipped (pid reuse).
+test('stopOverdueFiles reports an overdue file unverified when its ancestry has an unreadable /proc row, and still skips a pid the table shows outside the runner (#1195)', { skip: process.platform === 'win32' }, () => {
+  const procRoot = mkdtempSync(join(tmpdir(), 'cp-fakeproc-'));
+  try {
+    symlinkSync(String(process.pid), join(procRoot, 'self'));
+    const put = (pid, ppid) => { mkdirSync(join(procRoot, String(pid))); writeFileSync(join(procRoot, String(pid), 'stat'), `${pid} (node) S ${ppid} ${pid} ${pid} 0 -1 0\n`); };
+    put(100, 1); // the runner's node --test
+    put(200, 100); // the hung file's parent... unreadable below
+    put(500, 1); // an unrelated program: fully readable, not under the runner
+    put(300, 200); // the hung file
+    rmSync(join(procRoot, '200', 'stat'));
+    mkdirSync(join(procRoot, '200', 'stat')); // a read error that is not ENOENT/ESRCH (EISDIR)
+    const table = procTable(procRoot);
+    assert.match(table, /^200 \?$/m);
+    const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+    try {
+      const registry = join(dir, 'deadlines.jsonl');
+      writeFileSync(registry, [{ file: 'hung.test.mjs', pid: 300, startedAt: 0 }, { file: 'other.test.mjs', pid: 500, startedAt: 0 }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+      const killed = [];
+      const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 100, platform: 'linux', ps: () => table, startMs: () => null });
+      assert.deepEqual(stopped, [{ file: 'hung.test.mjs', pid: 300, ranMs: 60000, unverified: true }]);
+      assert.deepEqual(killed, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(procRoot, { recursive: true, force: true });
   }
