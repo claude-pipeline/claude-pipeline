@@ -63,7 +63,7 @@ test('merge --ask: a say-merge issues the ask; the question is the title and EXA
   assert.equal(q.question, `Merge #${PR}? (${ask.askId})\n\n${ownerStep.closing}`);
   assert.equal(q.multiSelect, false);
   assert.deepEqual(q.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet'], 'a dry run that says wouldMerge gets the recommended dialog (cp #1172)');
-  assert.match(q.options[0].description, /^Recommended: the review is clean, the required checks are green and the dry run found nothing blocking\. /);
+  assert.match(q.options[0].description, /^Recommended: the merge dry run found nothing blocking this head \(the PR is open, its CI checks are passing, it has no blocking label, and no pipeline pause or rollback issue is open\)\. /);
   assert.ok(q.options.every((o) => !('preview' in o)));
   // what the owner-go hook reads from the question is the request this dry run printed
   const { requests } = presentedRequests(q.question);

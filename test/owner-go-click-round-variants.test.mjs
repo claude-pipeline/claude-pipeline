@@ -717,7 +717,7 @@ const mergeParts = (variant) => mergeAsk({ repo: REPO, pr: 58, closing: mergeReq
 const mergeShape = (p) => sha(JSON.stringify({ header: p.header, options: p.options, actions: p.actions }));
 const MERGE_PINNED = {
   'merge-v1': '2a32b8bb8709e6d685927df05e86ea3778ddd61bb843b4f2a75cd7f928d0dc27', // (hashed from the literal text of the dialog as shipped before the variants, never from the builder's output)
-  'merge-v2-recommended': 'f2fcb0b978fbe1c93afbff35a711e4c365fc1ee11a934abdc4c7a8494bfe8337',
+  'merge-v2-recommended': 'd148c9de0534d4ca61529a4aeef51de30bd057158751f2078010db30c543811a',
 };
 
 test('the merge variants are immutable: a pinned sha256 per id, the legacy dialog keeps Not yet first with no variant key, the recommended one has Merge (Recommended) first with its fixed why', () => {
@@ -728,7 +728,7 @@ test('the merge variants are immutable: a pinned sha256 per id, the legacy dialo
   assert.equal(Object.hasOwn(mergeParts(undefined), 'variant'), false);
   const rec = mergeParts('merge-v2-recommended');
   assert.deepEqual(rec.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet']);
-  assert.match(rec.options[0].description, /^Recommended: the review is clean, the required checks are green and the dry run found nothing blocking\. Approve exactly what is shown above for #58/);
+  assert.match(rec.options[0].description, /^Recommended: the merge dry run found nothing blocking this head \(the PR is open, its CI checks are passing, it has no blocking label, and no pipeline pause or rollback issue is open\)\. Approve exactly what is shown above for #58/);
   assert.equal(mergeAsk({ repo: REPO, pr: 58, closing: 'x', variant: 'merge-v3' }), null);
 });
 

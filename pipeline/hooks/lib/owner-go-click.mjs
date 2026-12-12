@@ -81,7 +81,7 @@ export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === 
 // file names its variant and the verifier REBUILDS the dialog from this table. `merge-v1` is the legacy dialog byte for byte (Not yet first, no recommendation; an ask file with no `variant` key, v 1: asks
 // already issued on other machines). `merge-v2-recommended` is issued only when the dry run said wouldMerge with no blocker: "Merge (Recommended)" first, its description opening with the fixed why, then "Not yet".
 // The recommended option's answer is the same text the plain Merge maps to, so a click records the same approval either way; "Not yet" records nothing in both.
-const MERGE_WHY = 'Recommended: the review is clean, the required checks are green and the dry run found nothing blocking.';
+const MERGE_WHY = 'Recommended: the merge dry run found nothing blocking this head (the PR is open, its CI checks are passing, it has no blocking label, and no pipeline pause or rollback issue is open).';
 const MERGE_NOT_YET = { label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' };
 const mergeApprove = (pr) => `Approve exactly what is shown above for #${pr}, the same as typing "merge".`;
 const MERGE_VARIANTS = Object.freeze({
