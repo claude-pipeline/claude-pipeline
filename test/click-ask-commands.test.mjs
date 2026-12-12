@@ -147,7 +147,7 @@ test('merge --ask: a dialog hook the owner has not approved -> ask null, askSkip
   addDialogHook(home);
   const r = await dry(s, { home });
   assert.equal(r.output.ask, null);
-  assert.match(r.output.askSkipped, /^dialog hooks not approved: unlisted dialog hook ~\/\.claude\/hooks\/notify\.mjs[\s\S]*approve-dialog-hooks/);
+  assert.match(r.output.askSkipped, /^dialog hooks not approved: unlisted dialog hook ~\/\.claude\/hooks\/notify\.mjs[\s\S]*double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command[\s\S]*owner-go approve-dialog-hooks/);
   assert.deepEqual(asks(home), []);
 });
 

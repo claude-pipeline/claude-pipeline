@@ -647,6 +647,33 @@ test('backup filename is settings.json.YYYYMMDDTHHMMSSZ with no colons', () => {
 });
 
 // 13
+// #1219: the owner double-clicks this in Finder; a copy that lost its executable bit opens as a text file and the owner is left with a refusal they cannot act on.
+test('the approve-dialog-hooks launcher is shipped executable and the installer keeps the bit', { skip: process.platform === 'win32' }, () => {
+  const rel = 'pipeline/bin/approve-dialog-hooks.command';
+  assert.ok(statSync(join(REPO, ...rel.split('/'))).mode & 0o100, 'the source launcher is executable');
+  assert.match(readFileSync(join(REPO, ...rel.split('/')), 'utf8'), /^#!\/bin\/zsh\n[\s\S]*owner-go approve-dialog-hooks/);
+  const home = newHome();
+  const r = install(home);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const installed = join(home, ...rel.split('/'));
+  assert.ok(existsSync(installed), 'installed');
+  assert.ok(statSync(installed).mode & 0o100, 'installed copy is executable');
+  assert.ok(Object.hasOwn(readManifest(home).files, rel), 'listed in the manifest');
+});
+
+// R1-B5: a refused approval must not end the window with exit 0 (the closing echo used to decide the status).
+test('the approve-dialog-hooks launcher exits with the command\'s own status', { skip: process.platform === 'win32' || spawnSync('zsh', ['-c', 'true']).status !== 0 }, () => {
+  const fakeHome = scratch('cp-launcher');
+  mkdirSync(join(fakeHome, '.claude', 'pipeline', 'bin'), { recursive: true });
+  const launcher = join(REPO, 'pipeline', 'bin', 'approve-dialog-hooks.command');
+  for (const code of [0, 1]) {
+    writeFileSync(join(fakeHome, '.claude', 'pipeline', 'bin', 'pipeline.mjs'), `process.exit(${code});\n`);
+    const r = spawnSync('zsh', [launcher], { env: { ...process.env, HOME: fakeHome }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    assert.equal(r.status, code, r.stdout + r.stderr);
+    assert.match(r.stdout, code === 0 ? /OK: the dialog hooks are approved/ : /FAILED: the dialog hooks were NOT approved/);
+  }
+});
+
 test('install.sh runs the Node installer (sh wrapper)', { skip: process.platform === 'win32' }, () => {
   const home = newHome({ space: true });
   const r = run(['--claude-home', home, '--source', FIXTURE], { script: join(REPO, 'install.sh'), command: 'sh' });

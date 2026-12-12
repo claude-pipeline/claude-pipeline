@@ -635,7 +635,7 @@ Exit: 0 proven · 1 mismatch · 2 transcript not found / usage.
 
 ## owner-go
 
-click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, run in your own terminal)
+click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, owner only: the usage says how)
 
 ```
 pipeline owner-go dialog-hooks   -> {ok, reason, hookLayersSha256, handlers, offenders, approvedAt, file}
@@ -645,7 +645,8 @@ pipeline owner-go dialog-hooks   -> {ok, reason, hookLayersSha256, handlers, off
 pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, approvedAt}
   Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not
   one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks.
-  Refuses inside Claude Code (run it in your own terminal) unless the owner launched Claude Code with the admin switch.
+  Shows the hooks it would list and writes only after you type `approve` at a terminal (no terminal, an empty answer or anything else writes nothing).
+  Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.
 ```
 
 Exit: 0 ok · 1 `dialog-hooks` found an offender / `approve-dialog-hooks` refused to write the list · 2 usage, or `approve-dialog-hooks` run inside Claude Code without the owner's admin switch.
@@ -672,7 +673,7 @@ report whether the pipeline may merge (config, gh, protection, pause, Codex).
 
 ```
 pipeline preflight [--repo DIR]   (exit 0 can merge, 1 cannot, 2 config missing/invalid)
-  warnings (informational, never change canMerge): the guard would refuse verify.quick as an agent runs it (the reason names the script line to reword); a stale terminal; one-click answers off because the running Claude Code build is not in CLICK_BUILDS (chat repos with owner_go.click on); an owner allowance (model-floor reset --allow-id) or a hold below MIN_FABLE still in force in the model floor registry; an allowed id the parser can read now (the allowance is no longer needed)
+  warnings (informational, never change canMerge): the guard would refuse verify.quick as an agent runs it (the reason names the script line to reword); a stale terminal; one-click answers off because the running Claude Code build is not in CLICK_BUILDS (chat repos with owner_go.click on); a dialog hook that changed or was never approved, so clicks are off (same repos; names the launcher the owner double-clicks); an owner allowance (model-floor reset --allow-id) or a hold below MIN_FABLE still in force in the model floor registry; an allowed id the parser can read now (the allowance is no longer needed)
 ```
 
 Exit: 0 pipeline may merge · 1 it may not (`reasons`) · 2 config missing or invalid.
