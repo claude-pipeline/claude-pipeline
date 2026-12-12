@@ -767,7 +767,7 @@ export function applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt, 
   // override is the one path that may loosen what Claude settled. A third case (#559): an UNIMPLEMENTED ACCEPT of the arbiter, the judge or the cache may be
   // deferred, FOLLOW-UP only (the fix goes to an issue and the item is bound to the owner's merge); the owner cannot reject or re-accept it here.
   // cp #1146: a fourth case, a BUILT accept whose fix the caller reverted (the branch holds the content of an earlier reviewed head): the same deferral, and the item goes back to unimplemented.
-  const built = decision === 'FOLLOW-UP' && isBuiltDeferrableAccept(item);
+  const built = decision === 'FOLLOW-UP' && restored !== null && isBuiltDeferrableAccept(item); // (no content proof given: the item is as settled as before and falls through to the refusal below)
   if (built) {
     const refusal = builtFixRestoredRefusal(item, item.id, restored);
     if (refusal !== null) throw new Error(refusal);
