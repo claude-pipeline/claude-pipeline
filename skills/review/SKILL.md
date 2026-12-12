@@ -25,7 +25,7 @@ number, `R` a review round, `<slug>` 2–5 lowercase words from the request.
 5. Anything over 2 minutes is a background wait: `P round codex` (2.1) is started with Bash `run_in_background: true` and wakes you once; any other long command runs as `P job start <name> -- <command>`, then `P job wait <name> --run-id <runId> --until-done` in the background (or in the foreground `--timeout 540`, repeated until `state` is `done`; `replaced`/`lost` ⇒ start it again once). Read `exitCode` and the JSON in `tail` (`job read --full` has the whole stdout). The by-hand flow stays valid: `reference/special-rounds.md`.
 6. CI runs the whole suite: locally only `verify.quick`, on the changed area; never `verify.full`.
 7. **Stop ritual.** Every stop below names its outcome. Once the PR exists, run `P summary --pr N --outcome <outcome> --built "<one line: what was built>"`
-   (it renders the cost bookings in the PR comment), then `P agent-log publish --line "<agentLogLine from the summary JSON>"`, then tell the owner.
+   (it renders the cost bookings), then `P agent-log publish --line "<agentLogLine from the summary JSON>"`, then tell the owner.
 8. Before ANY `git push` to a READY PR (fix, settle test, owner override build, docs-exempt row, conflict resolution, owner-requested change): `P redraft --pr N` first (`--reason ci-failed` for a CI-red fix); it releases the merge hold and turns the PR to draft so CI waits; 3.2 marks it ready again. `not-open` / `merge-in-progress` / `autoMergeDisabled` / `stage:read|convert` outcomes, and the exceptions, are in `reference/redraft.md` (the full Rule 8): read it before the first such push.
 
 Opt-out: `PIPELINE_OFF=1` or the user says not to use the pipeline ⇒ do the task normally (still never push to main).
@@ -65,6 +65,6 @@ Full text: `reference/ready-and-handoff.md`: read it before step 1 (the verdicts
 
 1. `P review-complete --pr N` (HEAD pushed). Exit 1 ⇒ read `reason` and go back to the round it names.
 2. Only after exit 0: if the head changed since 1.5 ran (any review fix), re-run 1.5 (`P risk`, `P hardstops`, `P integrity`) on it first; high risk (1.5's `P risk`) ⇒ `gh pr edit N --add-label <ci.e2e_label>` (if configured); then `gh pr ready N`, then CI via `P job start ci -- node ~/.claude/pipeline/bin/pipeline.mjs ci-wait --pr N` (never `gh pr checks --watch`); verdicts, `update-branch`, queue mode, merge holds: the reference.
-3. **STOP** (outcome `awaiting-owner-merge`): stop ritual, tell the owner in plain English what changed, the PR link, the review outcome and follow-ups; read `reference/owner-merge.md` (3.3): with `owner_approval: chat` run its dry run with `--ask` (several PRs: the merge-many form) and pass `ask.questions` to AskUserQuestion unchanged, never two `Head` blocks per reply; end the reply exactly as it says. Closing lines:
+3. **STOP** (outcome `awaiting-owner-merge`): stop ritual, tell the owner in plain English what changed, the PR link, review outcome, follow-ups; read `reference/owner-merge.md` (3.3): with `owner_approval: chat` run its dry run with `--ask` (several PRs: merge-many form) and pass `ask.questions` to AskUserQuestion unchanged (`ask: null` ⇒ typed only), never two `Head` blocks per reply; end the reply exactly as it says. Closing lines:
    `Head <sha12> · items <digest> · repo <owner/name>`
    `🔀 Ready to merge #N — say "merge"`
