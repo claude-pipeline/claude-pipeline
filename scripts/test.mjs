@@ -179,7 +179,7 @@ const watchdog = startWatchdog({
   registryFile: deadlineFile,
   limitMs,
   rootPid: child.pid,
-  onStopped: (stopped) => handleStopped(stopped, { limitMs, rootPid: child.pid, overdue }),
+  onStopped: (stopped) => handleStopped(stopped, { limitMs, rootPid: child.pid, overdue, stopRun: (pid) => killTree(pid, { fallback: () => child.kill('SIGKILL') }) }),
 });
 const r = await new Promise((resolve) => {
   child.on('error', () => resolve({ status: 1 }));

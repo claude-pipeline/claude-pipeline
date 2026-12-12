@@ -73,10 +73,12 @@ export function processStartMs(pid, { platform = process.platform, now = Date.no
 }
 
 // Kill pid and everything it started. POSIX: children first, then the file's process (so nothing is re-parented to a live parent that restarts it).
-// Windows: taskkill walks the tree itself.
-export function killTree(pid, { platform = process.platform } = {}) {
+// Windows: taskkill walks the tree itself. When taskkill is missing or fails, or the root is still alive after it, `fallback` (the runner's own handle on that root,
+// e.g. () => child.kill('SIGKILL')) ends the root instead, so a run is never left waiting on a root that was reported stopped (#1189).
+export function killTree(pid, { platform = process.platform, spawn = spawnSync, alive = pidAlive, fallback } = {}) {
   if (platform === 'win32') {
-    spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
+    const r = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
+    if (fallback && (r?.error || r?.status !== 0 || alive(pid))) fallback();
     return;
   }
   for (const p of [...descendantsOf(pid, psTable()), pid]) {
