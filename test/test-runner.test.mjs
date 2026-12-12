@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, limitMessage, pidAlive, stopOverdueFiles, stopRunTree } from '../scripts/lib/file-watchdog.mjs';
+import { fileLimitMs, handleStopped, limitMessage, pidAlive, stopOverdueFiles, stopRunTree } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -709,6 +709,26 @@ test('stopRunTree ends the tree and then the whole process group on POSIX, only 
   stopRunTree(77, { platform: 'win32', ...fns });
   assert.deepEqual(calls, [['tree', 77]]);
   assert.doesNotThrow(() => stopRunTree(77, { platform: 'linux', killTree: () => {}, killGroup: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } }));
+});
+
+// Catches: the runner dropping its run-wide stop for an unverified file (the helper tests above stay green), so a hung file whose pid cannot be confirmed holds the run forever (#1162).
+test('handleStopped prints the unverified FAIL line and stops the whole run once; a confirmed file gets the plain line and no run-wide stop (#1162)', () => {
+  const run = (stopped) => {
+    const lines = [];
+    const stops = [];
+    const overdue = [];
+    handleStopped(stopped, { limitMs: 60000, rootPid: 321, overdue, stopRun: (pid) => stops.push(pid), log: (l) => lines.push(l) });
+    return { lines, stops, overdue };
+  };
+  const bad = run([{ file: 'a/hung.test.mjs', pid: 9, ranMs: 70000, unverified: true }, { file: 'b/other.test.mjs', pid: 10, ranMs: 70000, unverified: true }]);
+  assert.deepEqual(bad.lines, [limitMessage('hung.test.mjs', 60000, { unverified: true }), limitMessage('other.test.mjs', 60000, { unverified: true })]);
+  assert.match(bad.lines[0], /could not be identified safely, so the whole run was stopped/);
+  assert.deepEqual(bad.stops, [321]);
+  assert.equal(bad.overdue.length, 2);
+  const ok = run([{ file: 'a/hung.test.mjs', pid: 9, ranMs: 70000 }]);
+  assert.deepEqual(ok.lines, ['FAIL: hung.test.mjs passed the per-file limit of 1 min and was stopped']);
+  assert.deepEqual(ok.stops, []);
+  assert.equal(ok.overdue.length, 1);
 });
 
 test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {

@@ -141,6 +141,13 @@ export function limitMessage(file, limitMs, { unverified = false } = {}) {
   return unverified ? `FAIL: ${what}; its process could not be identified safely, so the whole run was stopped` : `FAIL: ${what} and was stopped`;
 }
 
+// What the runner does with a check's result: records each entry in `overdue`, prints its FAIL line, and, when any entry is unverified, stops the whole run
+// through the runner's own child (rootPid), the one process it knows is its own.
+export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = stopRunTree, log = console.error }) {
+  for (const f of stopped) { overdue.push(f); log(limitMessage(f.file, limitMs, { unverified: f.unverified })); }
+  if (stopped.some((f) => f.unverified)) stopRun(rootPid);
+}
+
 // The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
 export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
   const skip = new Set();
