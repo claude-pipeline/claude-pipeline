@@ -1225,10 +1225,17 @@ const unreadableWord = (w, written) => {
 };
 // the text a runner runs (eval, a shell's -c script): literal, or with plain readable $NAME expansions only, none of them first (`bash -c "$X"` is a whole command line from outside)
 const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$`]/.test(w) && !/[$`]/.test(String(w).replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/g, (m, x, y) => (readableVar(x ?? y, written) ? '' : m))));
-// stdin text that is not on the line: a pipe, a here-string with an expansion, a process substitution or a descriptor (`< <(…)`, `<&3`) (a file or a literal here-string / here-doc is read by the parser)
-const stdinTextUnreadable = (c) => {
-  const into = (c.redirects ?? []).filter((r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0));
-  return into.length ? into.some((r) => (r.op === '<<<' && /[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && /^<\(/.test(String(r.target ?? ''))) || (r.op === '<&' && String(r.target ?? '') !== '-')) : /^\|/.test(c.sep ?? '');
+// stdin text that is not on the line: a pipe, a here-string with an expansion, a process substitution or a descriptor (`< <(…)`, `<&3`, `<> <(…)`, `<>&3`), or a descriptor an earlier `exec` on the line gave fd 0
+// (only a plain `<` from a literal file, a here-doc and a literal here-string are read by the parser; any other stdin redirect is text the line does not hold)
+const stdinFd = (r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0);
+const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !/^<\(/.test(String(r.target ?? '')));
+const stdinTextUnreadable = (c, cmds = [], raw = '') => {
+  if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
+  const into = (c.redirects ?? []).filter(stdinFd);
+  if (into.length) return !into.every(stdinRedirectReadable);
+  if (/^\|/.test(c.sep ?? '')) return true;
+  const at = cmds.indexOf(c);
+  return cmds.slice(0, Math.max(at, 0)).some((p) => commandName(p.argv?.[0] ?? '') === 'exec' && (p.redirects ?? []).some((r) => stdinFd(r) && (r.op === '<>' || r.op === '<&' || (r.op === '<' && /^<\(/.test(String(r.target ?? ''))))));
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
@@ -1261,6 +1268,14 @@ function literalStages(text) {
 }
 // a filter reads the tool's output only when its words are options (and grep's one pattern): a file operand makes it read that file (`head -n 1 f.txt`), and `grep -r` with none reads the folder
 const FILTER_VALUE = { grep: 'efmABC', cut: 'dfcb', head: 'nc', tail: 'nc' };
+// the long options a filter may carry (exact names; GNU abbreviations and every other long option are refused): `flag` takes no value, `value` takes one (`--opt=V` or the next word), `pattern` is a value that is grep's pattern
+// (the next word is then a file), `opt` takes a value only in the `=` form
+const FILTER_LONG = {
+  grep: { flag: 'extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case word-regexp line-regexp invert-match count only-matching quiet silent no-messages line-number no-filename with-filename null text initial-tab byte-offset line-buffered null-data', value: 'max-count after-context before-context context label binary-files', pattern: 'regexp file', opt: 'color colour' },
+  cut: { flag: 'complement only-delimited zero-terminated', value: 'bytes characters fields delimiter output-delimiter', pattern: '', opt: '' },
+  head: { flag: 'quiet silent verbose zero-terminated', value: 'lines bytes', pattern: '', opt: '' },
+  tail: { flag: 'quiet silent verbose zero-terminated retry', value: 'lines bytes pid sleep-interval max-unchanged-stats', pattern: '', opt: 'follow' },
+};
 function filterReadsStdin(s) {
   const values = FILTER_VALUE[s[0]];
   let operands = 0;
@@ -1269,7 +1284,15 @@ function filterReadsStdin(s) {
     const w = s[i];
     if (w === '-') continue;
     if (w === '--') return false;
-    if (w.startsWith('--')) { if (/^--(?:recursive|dereference-recursive)\b/.test(w)) return false; continue; }
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq < 0 ? w.slice(2) : w.slice(2, eq);
+      const t = FILTER_LONG[s[0]];
+      const has = (kind) => t[kind].split(' ').includes(name);
+      if (has('pattern')) patterns = 0;
+      if (has('pattern') || has('value')) { if (eq < 0) i += 1; } else if (!(has('opt') || (has('flag') && eq < 0))) return false;
+      continue;
+    }
     if (w.startsWith('-')) {
       for (let k = 1; k < w.length; k += 1) {
         if (s[0] === 'grep' && /[rR]/.test(w[k])) return false;
@@ -1322,13 +1345,13 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
-    if (deferred(c) && stdinTextUnreadable(c)) return UNREADABLE;
+    if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
       for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
         if (q.kind === 'script' && !text(c, q.text)) return UNREADABLE;
-        if (q.kind === 'stdin' && stdinTextUnreadable(c) && !(!family && envPipedShell(cmds, c))) return UNREADABLE;
+        if (q.kind === 'stdin' && stdinTextUnreadable(c, cmds, raw) && !(!family && envPipedShell(cmds, c))) return UNREADABLE;
       }
     }
     if (c.fan !== true) continue;
