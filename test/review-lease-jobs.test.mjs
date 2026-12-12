@@ -307,8 +307,9 @@ test('R2-F1: a job holder naming another PR or repo for the worktree leaves the 
   for (const extra of [{ pr: 99999 }, { repoId: 'evil/other' }, { pr: undefined, branch: 'other-branch' }]) {
     const r = await open(w.inJob(handed), wt, extra);
     assert.equal(r.generation, lease.generation, JSON.stringify(extra));
-    const { renewedAt, commandsAt, ...rest } = leaseOf(w, 'sess-b', wt); // a renewal is all a job may do
-    const { renewedAt: was, commandsAt: wasAt, ...restBefore } = before;
+    const { renewedAt, markersAt, ...rest } = leaseOf(w, 'sess-b', wt); // a renewal (and its stamp) is all a job may do
+    const { renewedAt: was, markersAt: wasStamp, ...restBefore } = before;
+    assert.equal(markersAt, renewedAt);
     assert.deepEqual(rest, restBefore, `${JSON.stringify(extra)}: B's lease is exactly as it was`);
     assert.ok(Date.parse(renewedAt) >= Date.parse(was));
   }
@@ -402,24 +403,4 @@ test('R3-F1: a job holder opening where the session file is unreadable leaves th
   // the session's own command may still replace its own corrupt file
   assert.equal((await open(w.as(700), wt)).action, 'opened');
   assert.equal(leaseOf(w, 'sess-b', wt).jobOnly, undefined);
-});
-
-test('R1-B3: a leased command run inside a job records its own process, so the install still waits for it after the job runner died', async (t) => {
-  const w = world(t);
-  w.session(500, 'sess-one');
-  const wt = w.wt('a');
-  await open(w.as(500), wt); // `job start` in the session
-  const file = path.join(w.dir, 'sess-one.json');
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
-  Object.assign(rec.leases[wt], { commands: [{ pid: 424243, start: START }], commandsAt: rec.leases[wt].renewedAt }); // the session's `job start` process, long gone
-  fs.writeFileSync(file, JSON.stringify(rec));
-  const handed = holderHandoff({ worktree: wt, ...w.as(500) });
-  w.procs.set(process.pid, 'Wed Nov 11 03:10:00 2026'); // the job's command: this process
-  w.now = T0 + 60_000;
-  await open(w.inJob(handed), wt);
-  const cmds = JSON.parse(fs.readFileSync(file, 'utf8')).leases[wt].commands;
-  assert.deepEqual(cmds.map((c) => c.pid), [process.pid]);
-  const live = blocking(w.scan({ inFlightOnly: true, now: w.now })); // no job record is running: the runner is gone
-  assert.equal(live.length, 1, 'catches: a job command invisible to the installer once its runner is gone');
-  assert.match(live[0].why, /command process \d+/);
 });

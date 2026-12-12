@@ -132,7 +132,6 @@ test('readSessionRecord reads <config>/sessions/<pid>.json from every ~/.claude*
 test('open, renew and close one lease; the file has the documented shape', async (t) => {
   const w = world(t);
   w.session(500, 'sess-one');
-  w.procs.set(process.pid, START_B); // this command's own process, as ps would list it
   const wt = w.wt('wt1');
   const a = await open(w, 500, wt);
   assert.equal(a.action, 'opened');
@@ -140,14 +139,8 @@ test('open, renew and close one lease; the file has the documented shape', async
   const rec = readFile(w.dir, 'sess-one');
   assert.deepEqual({ ...rec, leases: undefined }, { version: 1, sessionId: 'sess-one', pid: 500, pidStart: START_A, leases: undefined });
   const lease = rec.leases[wt];
-  assert.deepEqual(Object.keys(lease).sort(), ['commands', 'commandsAt', 'generation', 'openedAt', 'pr', 'renewedAt', 'repoId']);
-  // The running command's own process is recorded (the installer's in-flight-only scan reads it), stamped with the renewal; a renew refreshes it, null when ps cannot say.
-  assert.deepEqual(lease.commands, [{ pid: process.pid, start: START_B }]);
-  assert.equal(lease.commandsAt, lease.renewedAt);
-  w.procs.delete(process.pid);
-  await open(w, 500, wt);
-  assert.deepEqual(readFile(w.dir, 'sess-one').leases[wt].commands, [{ pid: process.pid, start: null }]);
-  w.procs.set(process.pid, START_B);
+  assert.deepEqual(Object.keys(lease).sort(), ['generation', 'markersAt', 'openedAt', 'pr', 'renewedAt', 'repoId']);
+  assert.equal(lease.markersAt, lease.renewedAt, 'a session lease carries the marker stamp: its running commands hold their own process leases');
   assert.equal(lease.generation, a.generation);
   assert.equal(lease.renewedAt, new Date(T0).toISOString());
 
@@ -218,7 +211,7 @@ test('a branch lease becomes a PR lease on the first call that knows the PR, kee
   const wt = w.wt('wt');
   const a = await open(w, 500, wt, { pr: undefined, branch: 'agent/feature' });
   assert.equal(a.action, 'opened');
-  assert.deepEqual(Object.keys(readFile(w.dir, 'sess-one').leases[wt]).sort(), ['branch', 'commands', 'commandsAt', 'generation', 'openedAt', 'renewedAt', 'repoId']);
+  assert.deepEqual(Object.keys(readFile(w.dir, 'sess-one').leases[wt]).sort(), ['branch', 'generation', 'markersAt', 'openedAt', 'renewedAt', 'repoId']);
   const again = await open(w, 500, wt, { pr: undefined, branch: 'agent/feature' });
   assert.equal(again.action, 'renewed');
   const m = await open(w, 500, wt, { pr: 42, branch: 'agent/feature' });
@@ -365,8 +358,7 @@ test('ps that cannot answer, or a missing session record for a running pid, keep
   const noPs = w.scan({ starts: () => null });
   assert.equal(noPs.live.length, 1);
   assert.match(noPs.live[0].why, /ps unavailable/);
-  // (the command that opened the lease is this test process: say it has ended, as it has by the time a lease is that old)
-  assert.equal(w.scan({ starts: () => null, now: T0 + 7 * HOUR, kill: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } }).live.length, 0, 'but not past the TTL');
+  assert.equal(w.scan({ starts: () => null, now: T0 + 7 * HOUR }).live.length, 0, 'but not past the TTL');
   w.records.delete(500);
   const noRecord = w.scan();
   assert.equal(noRecord.live.length, 1);
@@ -531,96 +523,148 @@ test('on the account home the folder and the holder file are created with real d
   assert.equal(scanLeases({ ...o }).live.length, 1);
 });
 
-// ---- in-flight-only judging (the installer's scan; owner decision 2026-12-13) --------------------------------------------------------------
+// ---- in-flight-only judging (the installer's scan; owner decisions 2026-12-13) ---------------------------------------------------------------
+// A leased command of a session also holds its own PROCESS lease (opts.asProcess: this process's holder, whatever its session). The installer's scan (inFlightOnly) blocks
+// on those markers, not on the session's entry, which is stamped (markersAt === renewedAt) and only says "this review is open".
 
-test('inFlightOnly is the installer\'s judge alone: an idle session lease (its command exited) is live for every other scan and the sweep, not live for the installer', async (t) => {
+// The process marker of the command with pid `pid` (ps start START_B), opened through the same call the wiring makes.
+const marker = (w, pid, wt, extra = {}) => openOrRenewLease({
+  worktree: wt, repoId: 'acme/app', pr: 7, command: 'verify', ...w.as(500, { asProcess: true, processHolder: { sessionId: `proc-${pid}-0123abcd`, pid, pidStart: START_B } }), ...extra,
+});
+const installer = (w, extra = {}) => blocking(w.scan({ inFlightOnly: true, ...extra }));
+
+test('an idle session lease (stamped, its commands ended) does not block the installer\'s scan; the default scan and the sweep keep judging it as before', async (t) => {
   const w = world(t);
   w.session(500, 'sess-one');
-  w.procs.set(process.pid, START_B);
   const wt = w.wt('wt1');
   await open(w, 500, wt);
-  w.procs.delete(process.pid); // the command ended; the session (pid 500) is still there
-  assert.equal(w.scan().live.length, 1, 'the default scan (leases command, admission, sweep) still counts the live session');
+  // Catches: every open review holding back the unattended update for as long as the session lives (up to the 6 h TTL).
+  assert.deepEqual(installer(w), []);
+  assert.equal(w.scan().live.length, 1, 'main\'s judge: the session is running, the lease is live (leases command, admission, closing)');
   assert.deepEqual((await sweepDeadLeases(w.as(null))).removed, [], 'the sweep keeps it');
-  assert.deepEqual(blocking(w.scan({ inFlightOnly: true })), [], 'the installer does not wait for a session between commands');
-});
-
-// The lease's `commands` as an earlier writer left them: [{ pid, start }] stamped with the lease's own renewal (or not: `stamped: false` = an older install renewed it).
-const OTHER_CMD = 424242;
-const GONE_CMD = 424243;
-function setCommands(w, id, wt, commands, { stamped = true } = {}) {
-  const file = path.join(w.dir, `${id}.json`);
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
-  rec.leases[wt].commands = commands;
-  rec.leases[wt].commandsAt = stamped ? rec.leases[wt].renewedAt : new Date(T0 - HOUR).toISOString();
-  fs.writeFileSync(file, JSON.stringify(rec));
-}
-
-test('R1-B1: a later command in the same session keeps an earlier command that still runs (and drops one that ended); the installer waits for it', async (t) => {
-  const w = world(t);
-  w.session(500, 'sess-one');
-  w.procs.set(process.pid, START_B);
-  const wt = w.wt('wt1');
-  await open(w, 500, wt);
-  setCommands(w, 'sess-one', wt, [{ pid: OTHER_CMD, start: START_A }, { pid: GONE_CMD, start: START_A }]);
-  w.procs.set(OTHER_CMD, START_A); // the first command is still running; GONE_CMD is not in ps
-  w.now = T0 + 60_000;
-  await open(w, 500, wt); // e.g. `verify --status` while `verify --run` runs
-  assert.deepEqual(readFile(w.dir, 'sess-one').leases[wt].commands, [{ pid: OTHER_CMD, start: START_A }, { pid: process.pid, start: START_B }]);
-  w.procs.delete(process.pid); // the status command exits, the long one runs on
-  const live = blocking(w.scan({ inFlightOnly: true, now: w.now }));
-  assert.equal(live.length, 1, 'catches: the second command replacing the first command\'s pid and the installer swapping files under it');
-  assert.match(live[0].why, new RegExp(`command process ${OTHER_CMD}`));
-  w.procs.delete(OTHER_CMD);
-  assert.deepEqual(blocking(w.scan({ inFlightOnly: true, now: w.now })), []);
-});
-
-test('R1-B2: the sweep keeps a lease whose session is gone or past the TTL while its command still runs, and removes it once the command ended', async (t) => {
-  const w = world(t);
-  w.session(500, 'sess-one');
-  w.procs.set(process.pid, START_B);
-  const wt = w.wt('wt1');
-  await open(w, 500, wt);
-  setCommands(w, 'sess-one', wt, [{ pid: OTHER_CMD, start: START_A }]);
-  w.procs.delete(process.pid);
-  w.procs.set(OTHER_CMD, START_A);
-  w.procs.delete(500); // the session died (or was cleared); its command survived
-  assert.deepEqual((await sweepDeadLeases(w.as(null))).removed, [], 'catches: the installer\'s sweep erasing the only record of a running command');
-  assert.equal(blocking(w.scan({ inFlightOnly: true })).length, 1);
-  assert.equal(w.scan().live.length, 1, 'the leases command shows it too');
-  w.now = T0 + 7 * HOUR; // past the TTL: still kept
-  assert.deepEqual((await sweepDeadLeases(w.as(null))).removed, []);
-  w.procs.delete(OTHER_CMD);
-  assert.equal((await sweepDeadLeases(w.as(null))).removed.length, 1);
-  assert.deepEqual(files(w.dir), []);
-});
-
-test('R1-B4: command evidence that the lease\'s own renewal did not write (an older install renewed it) is ignored: the old rule decides', async (t) => {
-  const w = world(t);
-  w.session(500, 'sess-one');
-  const wt = w.wt('wt1');
-  await open(w, 500, wt);
-  setCommands(w, 'sess-one', wt, [{ pid: GONE_CMD, start: START_A }], { stamped: true });
-  assert.deepEqual(blocking(w.scan({ inFlightOnly: true })), [], 'stamped with this renewal: the command ended, the session is idle');
-  setCommands(w, 'sess-one', wt, [{ pid: GONE_CMD, start: START_A }], { stamped: false });
-  const live = blocking(w.scan({ inFlightOnly: true }));
-  assert.equal(live.length, 1, 'catches: an older writer\'s renewal keeping a dead pid and the installer reading its running command as idle');
-  assert.match(live[0].why, /session sess-one running/);
-});
-
-test('R1-F2: a pid ps was not asked about is unknown, never "gone": a verdict for a second pid asks ps again', async (t) => {
-  const w = world(t);
-  w.session(500, 'sess-one');
-  w.procs.set(process.pid, START_B);
-  const wt = w.wt('wt1');
-  await open(w, 500, wt);
-  setCommands(w, 'sess-one', wt, [{ pid: OTHER_CMD, start: START_A }]);
-  w.procs.delete(process.pid);
-  w.procs.set(OTHER_CMD, START_A);
-  const asked = [];
-  // ps answers only for what it is asked: the sweep's per-file re-judge asks about the session pid first, the command pid on demand.
-  const starts = (pids) => { asked.push([...pids]); return new Map(pids.filter((p) => w.procs.has(p)).map((p) => [p, w.procs.get(p)])); };
   w.procs.delete(500);
-  assert.deepEqual((await sweepDeadLeases({ ...w.as(null), starts })).removed, [], 'catches: a running command judged gone because the one-shot ps call never listed it');
-  assert.ok(asked.flat().includes(OTHER_CMD));
+  assert.equal(w.scan().dead.length, 1, 'and calls it dead once the session is gone, as before');
+});
+
+test('a command running inside the session holds a process marker that blocks the installer, and stops blocking once it exited or its pid is gone', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  await open(w, 500, wt);
+  w.procs.set(9001, START_B);
+  const m = await marker(w, 9001, wt);
+  assert.equal(m.sessionId, 'proc-9001-0123abcd');
+  const live = installer(w);
+  assert.equal(live.length, 1, 'catches: an install swapped under a running command');
+  assert.deepEqual([live[0].holder, live[0].command, live[0].sessionId], ['process', 'verify', 'proc-9001-0123abcd']);
+  assert.match(live[0].why, /process 9001 running pipeline verify since 2026-11-11T12:00:00.000Z/);
+  // the command ends normally: its marker is closed through the same call, the session's entry stays (the review is open) and does not block
+  const closed = await closeLease({ worktree: wt, ...w.as(500, { asProcess: true, processHolder: { sessionId: 'proc-9001-0123abcd', pid: 9001, pidStart: START_B } }) });
+  assert.equal(closed.closed, true);
+  assert.deepEqual(files(w.dir), ['sess-one.json']);
+  assert.deepEqual(installer(w), []);
+  // a command that was killed leaves its marker behind: the pid is gone, so it is dead evidence, not a blocker
+  await marker(w, 9002, wt);
+  assert.equal(installer(w).length, 0, 'ps lists no pid 9002 (never started here): gone');
+  w.procs.set(9002, START_B);
+  assert.equal(installer(w).length, 1);
+  w.procs.set(9002, 'Thu Nov 12 09:00:00 2026');
+  assert.deepEqual(installer(w), [], 'pid 9002 reused by another process: not the command');
+});
+
+test('two commands of one session and worktree: the first keeps blocking after the second exited, and the session\'s close does not hide a running one', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  w.procs.set(9001, START_B);
+  w.procs.set(9002, START_B);
+  await marker(w, 9001, wt); // the long command (e.g. verify --run, or vendor)
+  await open(w, 500, wt);
+  await marker(w, 9002, wt, { command: 'state' }); // a short one, which renews the same session lease
+  await open(w, 500, wt, { command: 'state' });
+  await closeLease({ worktree: wt, ...w.as(500, { asProcess: true, processHolder: { sessionId: 'proc-9002-0123abcd', pid: 9002, pidStart: START_B } }) });
+  w.procs.delete(9002);
+  // Catches: the second command's exit (or renewal) erasing the evidence of the first, the class a shared per-lease list could not rule out.
+  const live = installer(w);
+  assert.deepEqual(live.map((e) => e.sessionId), ['proc-9001-0123abcd']);
+  // `summary` ends the review while the long command still runs: the session's lease goes, the command's marker stays
+  assert.equal((await closeLease({ worktree: wt, ...w.as(500) })).closed, true);
+  assert.deepEqual(installer(w).map((e) => e.sessionId), ['proc-9001-0123abcd']);
+  w.procs.delete(9001);
+  assert.deepEqual(installer(w), []);
+});
+
+test('an entry an older writer renewed (stamp absent or different from renewedAt) is judged by the old rule: a live session blocks the installer, a gone one does not', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  await open(w, 500, wt);
+  const file = path.join(w.dir, 'sess-one.json');
+  const edit = (fn) => { const rec = JSON.parse(fs.readFileSync(file, 'utf8')); fn(rec.leases[wt]); fs.writeFileSync(file, JSON.stringify(rec)); };
+  edit((l) => { l.renewedAt = new Date(T0 + 60_000).toISOString(); }); // an older install renewed it: bumps renewedAt, keeps the stamp
+  const mismatch = installer(w, { now: T0 + 120_000 });
+  assert.equal(mismatch.length, 1, 'catches: a running command of an older install (no marker) swapped under by the update');
+  assert.match(mismatch[0].why, /session sess-one running/);
+  edit((l) => { delete l.markersAt; }); // written before this change at all
+  assert.equal(installer(w, { now: T0 + 120_000 }).length, 1);
+  w.procs.delete(500);
+  assert.deepEqual(installer(w, { now: T0 + 120_000 }), [], 'the old rule: a gone session does not block');
+  w.procs.set(500, START_A);
+  assert.deepEqual(installer(w, { now: T0 + 7 * HOUR }), [], 'nor does one past the TTL');
+});
+
+test('a running detached job in the worktree blocks the installer even when the session entry is stamped; a jobOnly lease blocks while the job runs only', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  await open(w, 500, wt);
+  assert.deepEqual(installer(w), []);
+  w.jobs.add(wt);
+  const live = installer(w);
+  assert.equal(live.length, 1, 'catches: the install swapped under a detached job (codex-review ...) because its session sits between commands');
+  assert.match(live[0].why, /a detached job is still running/);
+  const closed = await closeLease({ worktree: wt, ...w.as(500) }); // the session ends its review while the job runs
+  assert.equal(closed.jobRunning, true);
+  assert.equal(readFile(w.dir, 'sess-one').leases[wt].jobOnly, true);
+  assert.equal(installer(w).length, 1, 'a jobOnly lease blocks while the job runs');
+  w.jobs.delete(wt);
+  assert.deepEqual(installer(w), [], 'and not after');
+});
+
+test('the stamp is written on every open / renew of a session or TTL-only holder and never on a process lease; the marker\'s lease is its own file', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  const stamped = () => { const l = readFile(w.dir, 'sess-one').leases[wt]; return l.markersAt === l.renewedAt; };
+  await open(w, 500, wt, { pr: undefined, branch: 'agent/x' });
+  assert.equal(stamped(), true, 'opened');
+  w.now = T0 + 1000;
+  await open(w, 500, wt, { pr: undefined, branch: 'agent/x' });
+  assert.equal(stamped(), true, 'renewed');
+  w.now = T0 + 2000;
+  await open(w, 500, wt);
+  assert.equal(stamped(), true, 'migrated to a PR lease');
+  w.now = T0 + 3000;
+  await open(w, 500, wt, { pr: 8 });
+  assert.equal(stamped(), true, 'reopened for another PR');
+  const ttl = { ...w.as(null), ancestorPid: null, sessionRecord: () => null };
+  await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...ttl });
+  const ttlRec = JSON.parse(fs.readFileSync(path.join(w.dir, fs.readdirSync(w.dir).find((n) => n.startsWith('ttl-'))), 'utf8'));
+  assert.equal(ttlRec.leases[wt].markersAt, ttlRec.leases[wt].renewedAt, 'TTL-only holder too');
+  w.procs.set(9001, START_B);
+  await marker(w, 9001, wt);
+  const proc = readFile(w.dir, 'proc-9001-0123abcd');
+  assert.deepEqual([proc.version, proc.holder, proc.pid], [2, 'process', 9001]);
+  assert.equal(proc.leases[wt].markersAt, undefined);
+});
+
+test('a marker whose pid ps cannot confirm is uncertain (live, unchecked, with the delete hint), never dead by age', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('wt1');
+  await open(w, 500, wt);
+  await marker(w, 9001, wt);
+  const live = installer(w, { starts: () => null, kill: () => true, now: T0 + 12 * HOUR });
+  assert.deepEqual([live.length, live[0].unchecked], [1, true]);
+  assert.match(live[0].hint, /^delete .*proc-9001-0123abcd\.json if no pipeline command is running/);
 });

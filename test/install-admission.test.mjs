@@ -14,6 +14,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release } from '../pipeline/lib/locks.mjs';
 import { acquireAdmission, openOrRenewLease, releaseAdmission } from '../pipeline/lib/review-lease.mjs';
+import { psStarts } from '../pipeline/lib/worktree-prune/live-sessions.mjs';
 import { registerRepo } from '../pipeline/lib/queue-sweep.mjs';
 import { openRecord } from '../pipeline/lib/merge-queue.mjs';
 import { GUARD_FILES_MATCHER, HOOK_LOADER, installLockName, mergeSettings, ourHookGroups, dropSeamsWithoutTestMode } from '../pipeline/lib/installer.mjs';
@@ -113,7 +114,14 @@ const holdLock = (name) => (w, t) => {
 };
 
 const SIGNALS = {
-  'a live review lease': { kind: 'lease', async arm(w) { await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, ...w.lease }); } },
+  'a live review lease': {
+    kind: 'lease',
+    async arm(w) {
+      await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, ...w.lease });
+      // the session's running command: this very test process, as its own process lease (what the installer waits for; an idle session's entry does not block)
+      await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...w.lease, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
+    },
+  },
   'an unreadable lease file (counts as live)': { kind: 'lease', arm(w) { mkdirSync(w.leases, { recursive: true }); writeFileSync(join(w.leases, 'broken.json'), '{ not json'); } },
   'a running P job in a worktree of a known repo': {
     kind: 'job',

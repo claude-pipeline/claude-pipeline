@@ -835,7 +835,7 @@ test('R4-1: an uncertain process lease with a real lease path in a long worktree
   const lease = await uncertainLease(dir, worktree);
   const live = lease.scan();
   assert.equal(live[0].kind, 'scan-error', JSON.stringify(live));
-  const hint = `delete ${lease.file} if no pipeline command is running in a terminal`;
+  const hint = `delete ${lease.file} if no pipeline command is running in a terminal or a session`;
   assert.equal(live[0].hint, hint);
   const rec = recordingNotify(dir);
   const statusFile = paddedStatusFile(dir); // a status path of 200+ characters, whatever the tmpdir: the whole pointer cannot fit

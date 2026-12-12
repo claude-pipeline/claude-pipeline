@@ -139,20 +139,25 @@ test('leases rejects unknown flags and positionals (exit 2)', async () => {
   assert.equal((await leases(w, ['extra'])).code, 2);
 });
 
-test('leases tells the installer\'s verdict: an idle session is live but does not block, a running command blocks, an uncertain one blocks with the session-file hint', async () => {
+test('leases tells the installer\'s verdict: an idle (stamped) session is live but does not block; each running command is its own process entry, named and timed, and blocks', async () => {
   const w = world();
-  const cmdPid = 7001;
-  const withCommand = (start) => ({ version: 1, sessionId: 'sess-1', pid: 111, pidStart: START, leases: { '/work/live': { ...LEASE, commands: [{ pid: cmdPid, start }], commandsAt: NOW } } });
+  const wt = '/work/stamped';
+  const later = new Date(Date.parse(NOW) + 5000).toISOString();
+  const file = JSON.parse(readFileSync(join(w.dir, 'sess-1.json'), 'utf8'));
+  put(w.dir, 'sess-1', { ...file, leases: { ...file.leases, [wt]: { ...LEASE, command: 'state', renewedAt: later, markersAt: later } } });
+  put(w.dir, 'proc-7001-0a0b0c0d', procBody(7001, wt, { pidStart: START }));
   const run = (extra = {}) => leases(w, [], { leaseOpts: { ...w.leaseOpts, ...extra } });
-  const sess = async (extra) => (await run(extra)).json.live.find((e) => e.worktree === '/work/live');
-  // Catches: the diagnostic command listing an idle session as something the update waits for (or showing nothing to act on for a lease the installer cannot judge).
-  put(w.dir, 'sess-1', withCommand(START));
-  assert.equal((await sess()).blocksUpdate, false, 'its command ended: live, not blocking');
-  const running = await sess({ starts: (pids) => new Map(pids.map((p) => [p, START])) });
-  assert.equal(running.blocksUpdate, true);
-  assert.match(running.why, /command process 7001 \(pipeline codex-review\) running/);
-  put(w.dir, 'sess-1', withCommand(null));
-  const noStart = await sess({ starts: (pids) => new Map(pids.map((p) => [p, START])), kill: () => true });
-  assert.deepEqual([noStart.blocksUpdate, noStart.unchecked], [true, true]);
-  assert.match(noStart.hint, /only if no pipeline command is running in any session/);
+  const at = (json) => json.live.filter((e) => e.worktree === wt);
+  // Catches: the diagnostic command listing an idle session as something the update waits for, or naming the session's last command as the running one.
+  const idle = at((await run({ starts: (pids) => new Map(pids.filter((p) => p === 111).map((p) => [p, START])) })).json);
+  assert.deepEqual(idle.map((e) => e.holder), ['session'], 'the command ended: only the idle session is left');
+  assert.equal(idle[0].blocksUpdate, false);
+  const running = at((await run({ starts: (pids) => new Map(pids.map((p) => [p, START])) })).json);
+  const proc = running.find((e) => e.holder === 'process');
+  assert.deepEqual([proc.blocksUpdate, proc.command, proc.openedAt], [true, 'codex-review', NOW], 'the running command is its own entry with its own name and time');
+  assert.equal(running.find((e) => e.holder === 'session').blocksUpdate, false, 'and the session beside it still does not block');
+  assert.match(proc.why, /process 7001 running pipeline codex-review/);
+  const noPs = at((await run({ starts: () => null, kill: () => true })).json).find((e) => e.holder === 'process');
+  assert.deepEqual([noPs.blocksUpdate, noPs.unchecked], [true, true]);
+  assert.match(noPs.hint, /if no pipeline command is running/);
 });

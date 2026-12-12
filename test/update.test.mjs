@@ -984,7 +984,11 @@ test('scheduled, real installer: a different version installed during the downlo
 test('scheduled, real installer: a live review lease defers (exit 0), names the holder, writes nothing and tells nobody', async () => {
   const w = await scheduledWorld();
   const { openOrRenewLease } = await import('../pipeline/lib/review-lease.mjs');
-  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 });
+  const leaseOpts = { dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 };
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, ...leaseOpts });
+  const { psStarts } = await import('../pipeline/lib/worktree-prune/live-sessions.mjs');
+  // the session's running command: this very test process, as its own process lease (what the installer waits for; an idle session's entry does not block)
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...leaseOpts, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
   const before = readFileSync(w.manifestFile, 'utf8');
   const { r, notices, status } = await scheduledOver(w);
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));

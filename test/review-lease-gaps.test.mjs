@@ -89,28 +89,27 @@ test('crash recovery: a session killed mid-review leaves a lease that is void at
   assert.ok(started?.get(session.pid), 'ps answers for the running process');
   const opts = { dir, home, env: { CLAUDECODE: '1' }, ancestorPid: session.pid, sessionRecord: () => ({ sessionId: 'sess-crash', procStart: started.get(session.pid) }), jobLive: () => false };
   await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...opts });
-  // The leased command of a real session is the session's child and dies with it; stand in a real child for this test process as the lease's command.
+  // The session's leased command: a real child process with its own process lease (the marker the wiring takes beside the session's lease).
   const command = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
   t.after(() => { try { command.kill('SIGKILL'); } catch { /* gone */ } });
   const commandClosed = new Promise((resolve) => command.on('close', resolve));
-  const file = join(dir, 'sess-crash.json');
-  const rec = JSON.parse(readFileSync(file, 'utf8'));
-  Object.assign(rec.leases[wt], { commands: [{ pid: command.pid, start: psStarts([command.pid]).get(command.pid) }], commandsAt: rec.leases[wt].renewedAt });
-  writeFileSync(file, JSON.stringify(rec));
+  const commandStart = psStarts([command.pid])?.get(command.pid);
+  assert.ok(commandStart, 'ps answers for the command too');
+  await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, command: 'verify', ...opts, asProcess: true, processHolder: { sessionId: `proc-${command.pid}-0123abcd`, pid: command.pid, pidStart: commandStart } });
 
-  assert.equal(blocking(scanLeases(opts)).length, 1, 'while the session lives its lease is live');
+  assert.equal(blocking(scanLeases(opts)).length, 2, 'while the session lives its lease is live (and so is its command\'s)');
   const during = scanLiveWork({ env: { PIPELINE_LOCK_DIR: locks }, home, repos: [], leaseOpts: opts });
-  assert.deepEqual(during.map((e) => e.kind), ['lease']);
+  assert.deepEqual(during.map((e) => e.kind), ['lease'], 'the installer waits for the running command (its process lease), not for the idle session');
 
   session.kill('SIGKILL'); // no handler runs: nothing closes the lease
   command.kill('SIGKILL');
   await Promise.all([closed, commandClosed]);
   const scan = scanLeases(opts);
-  assert.deepEqual(blocking(scan), [], 'the lease is void at the next scan');
-  assert.match(scan.dead[0].why, /gone/);
+  assert.deepEqual(blocking(scan), [], 'the leases are void at the next scan');
+  assert.match(scan.dead.find((e) => e.sessionId === 'sess-crash').why, /gone/);
   assert.deepEqual(scanLiveWork({ env: { PIPELINE_LOCK_DIR: locks }, home, repos: [], leaseOpts: opts }), [], 'nothing defers the update any more');
   const swept = await sweepDeadLeases(opts);
-  assert.deepEqual(swept.removed.map((e) => e.sessionId), ['sess-crash']);
+  assert.deepEqual(swept.removed.map((e) => e.sessionId).sort(), [`proc-${command.pid}-0123abcd`, 'sess-crash']);
   assert.equal(existsSync(join(dir, 'sess-crash.json')), false);
 });
 
