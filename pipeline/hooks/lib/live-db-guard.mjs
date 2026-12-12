@@ -1164,7 +1164,7 @@ const WRITES_NAMES = new Set(['read', 'declare', 'typeset', 'local', 'export', '
 function writtenNames(cmds, text) {
   const blocked = new Set();
   const once = new Map();
-  const scoped = new Set(); // (names a command's own `NAME=v cmd` prefix sets: a redirect target of that command is expanded before the prefix applies)
+  const scoped = new Set(); // (names a command's own `NAME=v cmd` prefix sets: a `source $NAME` of that command is expanded before the prefix applies)
   let all = false;
   let scanAll = false; // (the text scans below: a name they cannot read is any name)
   const allCmds = []; // (the eval / source / trap commands that write any name)
@@ -1240,28 +1240,29 @@ const stdinDescriptorTarget = (t) => {
   const segs = path.posix.normalize(String(t).replace(/^(['"])(.*)\1$/, '$2')).split('/');
   return segs.some((g, i) => (g === 'dev' && DEV_DESCRIPTORS.has(segs[i + 1])) || (g === 'proc' && /^(?:\d+|self|thread-self)$/.test(segs[i + 1] ?? '') && (segs[i + 2] === 'fd' || (segs[i + 2] === 'task' && segs[i + 4] === 'fd'))));
 };
-// a lone `$NAME` / `${NAME}` is the path ONE plain literal assignment of the line gives it (R15-F2): a string; null when it cannot be read that way (unset on the line, written another way, set twice or by a command's own prefix); undefined when the word is no lone name
+// a `source` operand that is a lone `$NAME` / `${NAME}` the line writes (the operand is read before the sourced file runs, in the line's own order of assignments: R16 only the source operand still reads a value, a stdin target never does):
+// the path ONE plain literal assignment gives it, a string; null when it cannot be read that way (written another way, set twice, by a command's own prefix or by eval / source / trap); undefined when the name is not written on the line (the environment's, like a program name)
 const LONE_VAR = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
-const loneVarValue = (t, written, self = null, onlyAssigned = false) => {
-  const m = LONE_VAR.exec(String(t ?? '').replace(/^(['"])(.*)\1$/, '$2'));
-  if (!m) return undefined;
+const sourceVarValue = (w, written, self) => {
+  const m = LONE_VAR.exec(w);
+  if (!m || !written) return undefined;
   const n = m[1] ?? m[2];
-  if (onlyAssigned && !written?.once.has(n) && !written?.blocked.has(n)) return undefined; // (a `source $X` of a name the line never writes is the environment's, like a program name)
-  const v = written?.once.get(n);
-  const anyName = written && (written.scanAll || written.allCmds.some((c) => c !== self)); // (a `source $X` operand is read before the sourced file runs: that command alone does not write it)
-  return written && !anyName && !written.blocked.has(n) && !written.scoped.has(n) && typeof v === 'string' ? v : null;
+  if (!written.once.has(n) && !written.blocked.has(n)) return undefined;
+  const v = written.once.get(n);
+  const anyName = written.scanAll || written.allCmds.some((c) => c !== self); // (that `source` command alone does not write the name before it is read)
+  return !anyName && !written.blocked.has(n) && !written.scoped.has(n) && typeof v === 'string' ? v : null;
 };
 // a file a shell reads (a `< path` target, a `source` operand) is a plain literal path: no descriptor segment, no glob, brace, backslash or quote game, no process substitution, no expansion
-// (a lone `$NAME` is its one plain assignment, judged whole; a `source` operand may hold an expansion, or a glob (`source s*.sh`), while nothing on the line can hand it a descriptor (`hidden`); `stdin`: a `< path` target is always judged whole)
+// (R16: no variable is resolved. A `< path` target (`stdin`) is judged whole: any expansion makes it unreadable; a `source` operand may hold an expansion, or a glob (`source s*.sh`), while nothing on the line can hand it a descriptor (`hidden`))
 const readFileUnreadable = (t, hidden, stdin = true, written = undefined, self = null) => {
   const w = String(t ?? '').replace(/^(['"])(.*)\1$/, '$2');
   if (/^<\(/.test(w) || stdinDescriptorTarget(w)) return true;
-  const v = loneVarValue(w, written, self, !stdin);
-  if (v !== undefined) return v === null || /[$`]/.test(v) || readFileUnreadable(v, false, stdin);
+  const v = stdin ? undefined : sourceVarValue(w, written, self);
+  if (v !== undefined) return v === null || /[$`]/.test(v) || readFileUnreadable(v, false, false);
   if (/[*?[\]\\'"]|\{/.test(w.replace(/\$\{(?=[A-Za-z_]\w*\})/g, '$').replace(/(\$[A-Za-z_]\w*)\}/g, '$1'))) return stdin || hidden;
   return (stdin || hidden) && /[$`]/.test(w);
 };
-const stdinRedirectReadable = (r, written) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !readFileUnreadable(r.target, false, true, written));
+const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !readFileUnreadable(r.target, false, true));
 // the index of the program in an argv after `builtin` / `command` (with their options)
 const afterBuiltins = (argv) => { let at = 0; while (at < argv.length - 1 && ['builtin', 'command'].includes(commandName(argv[at]))) { at += 1; while (/^-/.test(argv[at] ?? '') && at < argv.length - 1) at += 1; } return at; };
 const execCommand = (c) => { const argv = skipAssignments(c.argv ?? []); return argv.length > 0 && commandName(argv[afterBuiltins(argv)]) === 'exec'; };
@@ -1271,13 +1272,16 @@ const closesFd = (r) => /^[<>]&$/.test(String(r.op)) && /^&?-$/.test(String(r.ta
 const opensDescriptor = (r) => /^<\(/.test(String(r.target ?? '')) || r.op === '<>'
   || (/^[<>]&$/.test(String(r.op)) && !closesFd(r) && (r.op === '<&' || stdinFd(r)))
   || (!['<<', '<<<'].includes(r.op) && stdinDescriptorTarget(String(r.target ?? '')));
-const cmdOpensHiddenFd = (c, written) => (c.redirects ?? []).some((r) => opensDescriptor(r)
-  || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r, written))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
-  || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r, written)));
+// (R16: an `exec` redirect in any direction, or a redirect on a shell / source / dot command itself, whose target holds an expansion opens a descriptor the line does not show: no variable is resolved)
+const expandedTarget = (r) => !['<<', '<<<'].includes(r.op) && !closesFd(r) && /[$`]/.test(String(r.target ?? ''));
+const cmdOpensHiddenFd = (c) => (c.redirects ?? []).some((r) => opensDescriptor(r)
+  || ((execCommand(c) || launchesShell(c)) && expandedTarget(r))
+  || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
+  || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
 const hiddenFdCache = new WeakMap();
-const lineOpensHiddenFd = (cmds, written) => {
+const lineOpensHiddenFd = (cmds) => {
   let v = hiddenFdCache.get(cmds);
-  if (v === undefined) { v = cmds.some((c) => cmdOpensHiddenFd(c, written)); hiddenFdCache.set(cmds, v); }
+  if (v === undefined) { v = cmds.some((c) => cmdOpensHiddenFd(c)); hiddenFdCache.set(cmds, v); }
   return v;
 };
 // a command that runs a shell or a `source` / `.` (also after `builtin` / `command` / `exec`, or typed through a wrapper the parser unwrapped)
@@ -1291,7 +1295,7 @@ const launchesShell = (c) => [skipAssignments(c.argv ?? []), typedWords(c)].some
 // R14 (controller): once the line opens a hidden descriptor ANYWHERE (also in the commands the guard reparses from literal `eval` / `-c` text), any shell, `source` or `.` on the line may reach it through a path
 // (a symlink to /dev/fd): refused whatever its operand. A shell is judged by the descriptors opened outside its own `-c` text. The parser already lists the commands of a literal `-c` / eval text in `cmds`: each is counted
 // once there (`total`); the reparse only tells how many of them a shell's own text holds (`own`). Where a text cannot be reparsed, `exec` together with a `<` in it counts as hidden (and outside).
-function hiddenFdWithShell(cmds, reparse, written) {
+function hiddenFdWithShell(cmds, reparse) {
   let total = 0;
   const shells = []; // [hidden descriptors opened inside the shell's own -c text]
   let seen = 0;
@@ -1300,7 +1304,7 @@ function hiddenFdWithShell(cmds, reparse, written) {
     for (const c of list) {
       seen += 1;
       let own = 0;
-      if (cmdOpensHiddenFd(c, written)) { if (depth === 0) total += 1; inside += 1; }
+      if (cmdOpensHiddenFd(c)) { if (depth === 0) total += 1; inside += 1; }
       if (c.argv?.length && seen < 400) {
         const argv = skipAssignments(c.argv);
         const name = commandName(argv[0]);
@@ -1321,11 +1325,11 @@ function hiddenFdWithShell(cmds, reparse, written) {
   walk(cmds, 0);
   return shells.some((own) => total - own > 0);
 }
-const stdinTextUnreadable = (c, cmds = [], raw = '', written = undefined) => {
+const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
-  if (lineOpensHiddenFd(cmds, written)) return true;
+  if (lineOpensHiddenFd(cmds)) return true;
   const into = (c.redirects ?? []).filter(stdinFd);
-  if (into.length) return !into.every((r) => stdinRedirectReadable(r, written));
+  if (into.length) return !into.every((r) => stdinRedirectReadable(r));
   return /^\|/.test(c.sep ?? '');
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
@@ -1419,7 +1423,7 @@ function envPipedShell(cmds, c) {
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   const written = writtenNames(cmds, lineText);
-  if (hiddenFdWithShell(cmds, reparse, written)) return UNREADABLE;
+  if (hiddenFdWithShell(cmds, reparse)) return UNREADABLE;
   const raw = String(scanRaw ?? '');
   const regions = arithRegions(raw);
   const lit = (c, w) => c.litWords?.has(w) === true;
@@ -1437,23 +1441,23 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
-    if (deferred(c) && stdinTextUnreadable(c, cmds, raw, written)) return UNREADABLE;
+    if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
       const files = argv.slice(at + 1);
       const first = files[0] === '--' ? files[1] : files[0];
-      const stdinOk = () => !stdinTextUnreadable(c, cmds, raw, written);
+      const stdinOk = () => !stdinTextUnreadable(c, cmds, raw);
       const isStdin = (w) => /^\/dev\/stdin$/.test(path.posix.normalize(String(w))); // (`/dev/stdin` is the line's own stdin: seen when a plain `< file` feeds it)
       if (files.some((w) => stdinDescriptorTarget(w) && !(isStdin(w) && stdinOk()))) return UNREADABLE;
-      if (first !== undefined && !/^[<=]\(/.test(first) && !isStdin(first) && readFileUnreadable(first, lineOpensHiddenFd(cmds, written), false, written, c)) return UNREADABLE;
+      if (first !== undefined && !/^[<=]\(/.test(first) && !isStdin(first) && readFileUnreadable(first, lineOpensHiddenFd(cmds), false, written, c)) return UNREADABLE;
     }
     if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
       for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
         if (q.kind === 'script' && !text(c, q.text)) return UNREADABLE;
-        if (q.kind === 'stdin' && stdinTextUnreadable(c, cmds, raw, written) && !(!family && envPipedShell(cmds, c))) return UNREADABLE;
+        if (q.kind === 'stdin' && stdinTextUnreadable(c, cmds, raw) && !(!family && envPipedShell(cmds, c))) return UNREADABLE;
       }
     }
     if (c.fan !== true) continue;
