@@ -259,7 +259,7 @@ function fromHooksObject(hooksObj, source, ctx, errors, pluginRoot = null) {
         }
         if (typeof h.command !== 'string') { errors.push({ source, why: `a "hooks.${event}" handler has no command` }); continue; }
         const noArgs = h.args === undefined || h.args === null || (Array.isArray(h.args) && h.args.length === 0);
-        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => String(a)) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
+        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
         const scriptPath = resolveHandler(h, { home: ctx.home, pluginRoot });
         let scriptSha256 = null;
         let real = null;
@@ -576,7 +576,8 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
   const kept = [];
   for (const dir of new Set(oldProject.map((e) => projectClaudeDirOf(e.source)))) {
     if (found.projectClaudeDirs.some((d) => sameFolder(d, dir))) continue;
-    const there = dialogHandlers({ home, cwd: path.dirname(dir), ...(managedPaths ? { managedPaths } : {}) });
+    let there;
+    try { there = dialogHandlers({ home, cwd: path.dirname(dir), ...(managedPaths ? { managedPaths } : {}) }); } catch { continue; } // another folder's trouble never aborts this approval: it keeps nothing
     if (!there.ok) continue;
     for (const e of oldProject) {
       if (projectClaudeDirOf(e.source) !== dir) continue;

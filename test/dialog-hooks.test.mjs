@@ -846,3 +846,15 @@ test('a list that changed while the owner was confirming is refused and left as 
   assert.match(r.reason, /changed while you were confirming/);
   assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1, "B's approval is still the list");
 });
+
+test('a malformed argument in another project\'s hook never aborts an approval: nothing is kept from it and A\'s own scan does not throw (R2-B2)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":[{"toString":null}]}]}]}}');
+  assert.doesNotThrow(() => w.handlers());
+  assert.doesNotThrow(() => checkIn(w.cwd));
+  assert.equal(checkIn(w.cwd).ok, false);
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+});
