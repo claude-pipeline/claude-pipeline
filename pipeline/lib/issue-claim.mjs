@@ -66,15 +66,14 @@ function relabel(gh, pr, verb, edit, { recorded, release = false, restore } = {}
       warnings.push(`${CLAIM_LABEL}: could not ${verb} issue #${n}: ${clip(err)}${/not found/i.test(String(err?.stderr)) ? ' (run `P labels ensure`)' : ''}`);
     }
   }
-  return { issues: done, warnings, settled, targets };
+  // restore(): puts the label back on the issues this release took it from, for when the record write that was to say so fails (best effort, never throws).
+  const restoreAll = () => {
+    for (const n of done) {
+      try { restore?.(n, CLAIM_LABEL); } catch { /* best effort */ }
+    }
+  };
+  return { issues: done, warnings, settled, targets, restore: restoreAll };
 }
 
 export const claimIssues = (gh, pr) => relabel(gh, pr, 'add the label to', (n, l) => gh.addIssueLabel(n, l));
 export const releaseIssues = (gh, pr, recorded) => relabel(gh, pr, 'remove the label from', (n, l) => gh.removeIssueLabel(n, l), { recorded, release: true, restore: (n, l) => gh.addIssueLabel(n, l) });
-
-// Puts the label back on issues a release took it from, when the record write that was to say so failed (best effort: a failure is ignored, the stop already reports its error).
-export function restoreClaims(gh, issues) {
-  for (const n of issues) {
-    try { gh.addIssueLabel(n, CLAIM_LABEL); } catch { /* best effort */ }
-  }
-}

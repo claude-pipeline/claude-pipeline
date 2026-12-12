@@ -22,7 +22,7 @@ import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
 import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
-import { RELEASE_OUTCOMES, releaseIssues, restoreClaims } from '../lib/issue-claim.mjs';
+import { RELEASE_OUTCOMES, releaseIssues } from '../lib/issue-claim.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -172,7 +172,7 @@ export const run = guarded(async (argv, ctx) => {
     try {
       posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     } catch (err) {
-      if (release) restoreClaims(gh, release.issues);
+      release?.restore();
       throw err;
     }
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
