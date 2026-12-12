@@ -31,11 +31,13 @@ export function approveStepFor(offenders, { handlers = [] } = {}) {
   const list = Array.isArray(offenders) ? offenders : [];
   const unreadable = list.some((o) => o.kind === 'unreadable');
   const unresolvable = list.some((o) => o.kind === 'unresolvable');
-  if (unreadable || unresolvable) {
+  const hidden = list.some((o) => o.kind === 'hidden');
+  if (unreadable || unresolvable || hidden) {
     const fixes = [];
     if (unreadable) fixes.push('fix or restore the settings or plugin file named above (invalid JSON, or no read access)');
     if (unresolvable) fixes.push('a hook that is not one script (sh -c, npx, inline code, pipes): replace it with one plain script');
-    return `approving cannot list a hook that is not one script or a file that cannot be read: ${fixes.join(' and ')}, or keep typing the closing words`;
+    if (hidden) fixes.push('a hook whose command, path or arguments hold a hidden or non-printing character: remove that hook or character');
+    return `approving cannot list a hook that is not one script, holds a hidden character, or a file that cannot be read: ${fixes.join(' and ')}, or keep typing the closing words`;
   }
   const needsList = (h) => h?.layer === 'project' && h.trusted !== true && h.scriptPath !== null && h.scriptPath !== undefined;
   if (list.some((o) => o.layer === 'project') || (Array.isArray(handlers) && handlers.some(needsList))) {
@@ -43,11 +45,14 @@ export function approveStepFor(offenders, { handlers = [] } = {}) {
   }
   return APPROVE_DIALOG_HOOKS_STEP;
 }
-// Characters that hide or reorder text on screen: control, bidirectional-text and zero-width (format) characters, line and paragraph separators (the class live-db-guard's ODD_SPACE uses).
-const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+// Characters that hide or reorder text on screen: control, bidirectional-text and zero-width (format) characters, line and paragraph separators (the class live-db-guard's ODD_SPACE uses),
+// and the default-ignorable ones that draw nothing (variation selectors, combining grapheme joiner, Mongolian free variation selectors).
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
 export const hasHiddenChars = (v) => HIDDEN_CHARS.test(typeof v === 'string' ? v : JSON.stringify(v ?? ''));
 // What the owner is shown for a hook field: the hidden characters spelled out as \u{...} so they cannot hide or reorder anything.
-export const showSafe = (text) => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+export const showSafe = (text) => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+// A listable hook whose command, script path or arguments hold a hidden character: the check and the approval both refuse it (one predicate), and only removing it repairs it.
+const holdsHiddenChars = (h) => h.scriptPath !== null && [h.command, h.scriptPath, ...(h.args ?? [])].some((v) => hasHiddenChars(v));
 export const OWNER_GO_STATE_REL = '.claude/pipeline-state/owner-go';
 const DIALOG_TOOL = 'AskUserQuestion';
 const DIALOG_EVENTS = Object.freeze(['PreToolUse', 'PermissionRequest']);
@@ -498,6 +503,10 @@ export function checkDialogHooks({ home = accountHome(), cwd = null, projectDirs
       offenders.push({ kind: 'unresolvable', ...h, text: `unresolvable dialog hook ${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)}` });
       continue;
     }
+    if (holdsHiddenChars(h)) {
+      offenders.push({ kind: 'hidden', ...h, text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+      continue;
+    }
     const listed = list.ok ? list.hooks.filter((x) => x.command === h.command && x.scriptPath === h.scriptPath && sameArgs(x.args, h.args)) : [];
     if (listed.length === 0) offenders.push({ kind: 'unlisted', ...h, text: `unlisted dialog hook ${describe(h, home)}` });
     else if (!listed.some((x) => x.sha256 === h.scriptSha256)) offenders.push({ kind: 'changed', ...h, text: `changed dialog hook ${describe(h, home)}: its bytes differ from the approved list` });
@@ -529,7 +538,7 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
       .map((h) => ({ kind: 'unresolvable', text: `${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)} does not resolve to one script` })),
   ];
   for (const h of found.handlers) {
-    if (!h.trusted && h.scriptPath !== null && [h.command, h.scriptPath, ...(h.args ?? [])].some((v) => hasHiddenChars(v))) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+    if (!h.trusted && holdsHiddenChars(h)) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
   }
   if (bad.length > 0) return { ok: false, reason: `not listed: ${bad.map((b) => b.text).join('; ')}`, offenders: bad };
   const hooks = [];
