@@ -3820,23 +3820,21 @@ function collectVars(cmds, ctx) {
   if (cmds.ctlBroken) for (const k of given.keys()) unknown.add(k);
   if (ctx.assigned?.has('*')) for (const k of given.keys()) unknown.add(k); // (more assignments than the scan follows: every name the line gives is only known at run time)
   if (aPins === null) for (const [k, r] of raws) if (r.size > 1) unknown.add(k);
+  // (#1076: with too many readings a name copied from a loop variable would hold the loop's own pin at the use, see assignReadings)
+  if (aPins === null) {
+    const loopNames = new Set(cmds.filter((c) => c.argv[0] === 'for').map((c) => c.argv[1]));
+    for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1])))) unknown.add(k);
+  }
   // Why (#76 / #81 t7 and the security follow-up): a name an arithmetic assigns (or appends to) holds a value the text does not give (see arithAssignedNames), whether or not the line gave it one
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);
   if (ctx.arith?.dynamic) for (const k of [...given.keys(), ...Object.keys(ctx.inheritedVars ?? {})]) unknown.add(k);
-  // Why (#1076): `F=settings; G=$F; F=.json; cp x ~/.claude/$G$F` pinned G to the same value of F in every reading, so only the diagonal (`settingssettings`, `.json.json`) was judged and
-  // the real `settings.json` was allowed. A name whose value reads a name that holds more than one value (two plain assignments, or a loop variable of more than one loop) is only
-  // known at run time (the closure below carries it to every name built from it).
-  const loopsOf = new Map();
-  for (const c of cmds) if (c.argv[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(c.argv[1] ?? '')) loopsOf.set(c.argv[1], (loopsOf.get(c.argv[1]) ?? 0) + 1);
-  for (const [k, vs] of raws) {
-    for (const v of vs) for (const m of v.matchAll(/\$\{?(\w+)/g)) if (m[1] !== k && ((raws.get(m[1])?.size ?? 0) > 1 || (loopsOf.get(m[1]) ?? 0) > 1)) unknown.add(k);
-  }
   for (let changed = true; changed;) {
     changed = false;
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
-      const srcs = [...g.v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]);
+      // (#1076: a reading pins the name to a value with the names it read already written out: the names it reads are those of its raw values)
+      const srcs = [g.v, ...(raws.get(k) ?? [])].flatMap((t) => [...t.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]));
       if (srcs.some((n) => unknown.has(n))) { unknown.add(k); changed = true; continue; }
       // (R2-B1: a name built from a span name is unknown from where its source is, not for the whole line: the writes inside the span use both)
       const from = Math.min(...srcs.map((n) => spanFrom.get(n) ?? Infinity));
@@ -3857,11 +3855,11 @@ function collectVars(cmds, ctx) {
 // More than MAX_ASSIGN_READINGS readings in all: each such name is only known at run time (a script or a writer it picks is refused).
 const MAX_ASSIGN_READINGS = 16;
 function assignReadings(command, opts) {
-  // (cheap test first, so a text with no name assigned twice is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse)
+  // (cheap test first, so a text with no name assigned twice, and no loop with a name read in an assignment, is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse)
   const seen = new Set();
   let twice = false;
   for (const m of command.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) { if (seen.has(m[1])) { twice = true; break; } seen.add(m[1]); }
-  if (!twice) return null;
+  if (!twice && !(/(?:^|[\s;&|(){])(?:for|foreach)\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=\S*\$/.test(command))) return null;
   const cmds = simpleCommands(command, { env: opts.env ?? process.env });
   const values = new Map();
   const add = (k, v) => { if (!SKIP_READING.has(k)) values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); };
@@ -3869,15 +3867,46 @@ function assignReadings(command, opts) {
     for (const [k, v] of Object.entries(c.env ?? {})) add(k, v);
     if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0] ?? ''))) for (const [k, v] of declAttrs(c.argv).assigns) add(k, v);
   }
-  const names = [...values.keys()].filter((k) => values.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
+  // Why (#1076): `F=settings; G=$F; F=.json; cp x <the protected folder>/$G$F` pinned G to the same value of F in every reading, so only the diagonal (`settingssettings`, `.json.json`) was judged
+  // and the real `settings.json` was allowed. A name whose value reads a name that holds more than one value (several plain assignments, or the words of a loop variable's loops) is judged with EACH of
+  // those values, whatever the pin of the name it reads (`$F` is written out as every value of F): the readings then cover each pair of values the copy and its source can hold at a use.
+  // A name read with an operator (`${F%x}`) is left as it was (the pin of F).
+  const loopWords = new Map();
+  for (const c of cmds) {
+    if (c.argv[0] !== 'for' || !/^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
+    loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...(c.argv[2] === 'in' ? c.argv.slice(3) : ['$@'])])]);
+  }
+  let vals = values;
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = vals;
+    const many = (n) => { const u = [...new Set([...(prev.get(n) ?? []), ...(loopWords.get(n) ?? [])])]; return u.length > 1 ? u : null; };
+    const next = new Map();
+    for (const [k, rs] of values) {
+      const outs = [];
+      for (const raw of rs) {
+        const ns = [...new Set([...raw.matchAll(/\$(?:\{(\w+)\}|(\w+))/g)].map((m) => m[1] ?? m[2]))].filter((n) => n !== k && many(n) && !new RegExp(`\\$\\{${n}(?![\\w}])`).test(raw));
+        let ws = [raw];
+        for (const n of ns) {
+          const re = new RegExp(`\\$\\{${n}\\}|\\$${n}(?!\\w)`, 'g');
+          ws = [...new Set(ws.flatMap((w) => many(n).map((x) => w.replace(re, () => x))))];
+          if (ws.length > MAX_ASSIGN_READINGS) return [null];
+        }
+        outs.push(...ws);
+      }
+      next.set(k, [...new Set(outs)]);
+    }
+    vals = next;
+    if ([...next].every(([k, v]) => v.length === prev.get(k).length && v.every((x, i) => x === prev.get(k)[i]))) break;
+  }
+  const names = [...vals.keys()].filter((k) => vals.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
   if (!names.length) return null;
-  const total = names.reduce((n, k) => n * values.get(k).length, 1);
+  const total = names.reduce((n, k) => n * vals.get(k).length, 1);
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
     let rest = r;
-    for (const k of names) { const ws = values.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
+    for (const k of names) { const ws = vals.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
     out.push(pins);
   }
   return out;

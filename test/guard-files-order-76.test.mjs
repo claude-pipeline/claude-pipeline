@@ -154,3 +154,11 @@ deny(`for v in a pipe; do X=$v; done; for v in line d; do rm -rf ~/${CL}/$X$v; d
 allow('F=a; G=$F; F=b; cp /work/x /work/out');
 allow('F=a; G=$F; cp /work/x /work/$G');
 allow('F=a; G=$F; cp /work/x /work/$G$F');
+// Failure caught (round 1): a copy of a multi-valued name must not be refused outright. Every value of the source is judged for the copy, so harmless values stay allowed.
+allow('if test -d dist; then dir=dist; else dir=build; fi; out="$dir/results.txt"; echo done > "$out"');
+allow('for name in api web; do log="logs/$name.log"; touch "$log"; done; for name in api web; do echo "$name"; done');
+allow('PORT=4000; URL=http://localhost:$PORT; curl $URL; PORT=4001; URL=http://localhost:$PORT; curl $URL');
+allow('dir=build; src="$dir/report.txt"; dir=archive; cp "$src" archive/report.txt');
+// ...and the combination of two values is still judged: a copy of one value next to another value of its source
+deny(`for v in a settings; do X=$v; done; for v in .json d; do cp /work/x ~/${CL}/$X$v; done`);
+deny(`if true; then F=settings; else F=safe; fi; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
