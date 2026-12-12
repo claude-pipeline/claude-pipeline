@@ -158,19 +158,19 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
 
 // ---- issues sweep (#1229) -----------------------------------------------------------------
 
-const prNode = (number, state, closedAt = null, authorAssociation = 'OWNER') => ({ number, state, merged: state === 'MERGED', closedAt, authorAssociation });
-const issueNode = (number, prs, labelledAt, labelName = 'in-progress') => ({
+const prNode = (number, state, closedAt = null, authorAssociation = 'OWNER', over = {}) => ({ number, state, merged: state === 'MERGED', closedAt, authorAssociation, repository: { nameWithOwner: 'acme/widgets' }, author: { login: 'alice' }, ...over });
+const issueNode = (number, prs, labelledAt, labelName = 'in-progress', actor = 'alice') => ({
   number,
   state: 'OPEN',
   closedByPullRequestsReferences: { totalCount: prs.length, nodes: prs },
-  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, label: { name: labelName } }] : [] },
+  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, actor: { login: actor }, label: { name: labelName } }] : [] },
 });
-// `fresh` maps an issue number to the node the per-issue re-read (right before the removal) answers; default: the node as listed.
-const sweepWith = (nodes, { fresh = {} } = {}) => {
+// `fresh` maps an issue number to the node the per-issue re-read (right before the removal) answers, `after` the one after the removal; default: the node as listed.
+const sweepWith = (nodes, { fresh = {}, after = {} } = {}) => {
   const repo = repoWith();
   const fake = createFakeGh([
     REPO,
-    ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJson: { data: { repository: { issue: fresh[n.number] ?? n } } } })),
+    ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJsonSeq: [].concat(fresh[n.number] ?? n, after[n.number] ?? n).map((issue) => ({ data: { repository: { issue } } })) })),
     { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } },
     { match: '^issue edit ', code: 0 },
   ]);
@@ -232,6 +232,32 @@ test('issues sweep: the issue is read again right before its removal; a replacem
   assert.equal(r.json.kept[0].issue, 40);
   assert.match(r.json.kept[0].why, /changed since it was listed.*open pull request/);
   assert.deepEqual(edits, ['issue edit 41 --remove-label in-progress']);
+});
+
+test('issues sweep: a PR of another repository, or a label added by someone other than the closed PR\'s author, keeps the claim (R2-B1/B2)', () => {
+  // failure caught: an owner of some OTHER repo, or a collaborator closing an unrelated PR, makes the sweep strip a hand claim made by a different person
+  const { r, edits } = sweepWith([
+    issueNode(50, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'OWNER', { repository: { nameWithOwner: 'other/elsewhere' } })], OLD),
+    issueNode(51, [CLOSED], OLD, 'in-progress', 'bob'),
+    issueNode(52, [CLOSED], OLD, 'in-progress', null),
+    issueNode(53, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'COLLABORATOR', { author: { login: 'Bob' } })], OLD, 'in-progress', 'bob'),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [53], 'same person (case-insensitively) claimed and closed: released');
+  assert.match(r.json.kept[0].why, /of this repository/);
+  assert.match(r.json.kept[1].why, /someone other than the author/);
+  assert.match(r.json.kept[2].why, /someone other than the author/);
+  assert.deepEqual(edits, ['issue edit 53 --remove-label in-progress']);
+});
+
+test('issues sweep: an open PR showing in the read AFTER the removal puts the label back (R2-B3)', () => {
+  // failure caught: a replacement claim lands on the still-labelled issue between the last re-read and the removal, and the sweep leaves the active issue open to picks
+  const open = issueNode(70, [CLOSED, prNode(61, 'OPEN')], OLD);
+  const { r, edits } = sweepWith([issueNode(70, [CLOSED], OLD), issueNode(71, [CLOSED], OLD)], { after: { 70: open } });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [71]);
+  assert.deepEqual(r.json.kept, [{ issue: 70, why: 're-added: an open PR appeared during removal' }]);
+  assert.deepEqual(edits, ['issue edit 70 --remove-label in-progress', 'issue edit 70 --add-label in-progress', 'issue edit 71 --remove-label in-progress']);
 });
 
 test('issues sweep: a GitHub error is a warning and exit 0; a failed removal does not stop the next issue', () => {
