@@ -175,11 +175,13 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   });
 }
 const overdue = [];
+const stopOwnChild = () => child.kill('SIGKILL'); // when taskkill cannot end a root (Windows), the runner ends its own `node --test` child (#1189)
 const watchdog = startWatchdog({
   registryFile: deadlineFile,
   limitMs,
   rootPid: child.pid,
-  onStopped: (stopped) => handleStopped(stopped, { limitMs, rootPid: child.pid, overdue }),
+  fallback: stopOwnChild,
+  onStopped: (stopped) => handleStopped(stopped, { limitMs, rootPid: child.pid, overdue, stopRun: (pid) => killTree(pid, { fallback: stopOwnChild }) }),
 });
 const r = await new Promise((resolve) => {
   child.on('error', () => resolve({ status: 1 }));

@@ -73,10 +73,12 @@ export function processStartMs(pid, { platform = process.platform, now = Date.no
 }
 
 // Kill pid and everything it started. POSIX: children first, then the file's process (so nothing is re-parented to a live parent that restarts it).
-// Windows: taskkill walks the tree itself.
-export function killTree(pid, { platform = process.platform } = {}) {
+// Windows: taskkill walks the tree itself. When taskkill is missing or fails, or the root is still alive after it, `fallback` (the runner's own handle on that root,
+// e.g. () => child.kill('SIGKILL')) ends the root instead, so a run is never left waiting on a root that was reported stopped (#1189).
+export function killTree(pid, { platform = process.platform, spawn = spawnSync, alive = pidAlive, fallback } = {}) {
   if (platform === 'win32') {
-    spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
+    const r = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
+    if (fallback && (r?.error || r?.status !== 0 || alive(pid))) fallback();
     return;
   }
   for (const p of [...descendantsOf(pid, psTable()), pid]) {
@@ -96,8 +98,9 @@ export function killTree(pid, { platform = process.platform } = {}) {
 // process it spawned itself (its pid cannot be reused while the runner has not reaped it), so the limit stays a hard limit. With ps unusable on POSIX that
 // stops the root only (no tree walk); what the root started stays in the runner's process group, so an outer group stop (verify's step timeout, a closed
 // terminal) still reaches it. On Windows taskkill /T walks the tree from that root.
+// `fallback` (the runner's own way to end its `node --test` root) is handed to `kill`: a failed Windows taskkill of a confirmed file then ends the run instead of leaving it waiting (#1189).
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
-export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }) }) {
+export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }), fallback }) {
   const stopped = [];
   let tree; // the runner's descendants (null: the process table could not be read), read once per check and only when a file is overdue
   let treeRead = false;
@@ -122,7 +125,7 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
     const ranMs = now - f.startedAt;
     skip.add(f.pid);
     if (!startConfirmed && !treeConfirmed) { stopped.push({ file: f.file, pid: f.pid, ranMs, unverified: true }); continue; }
-    kill(f.pid);
+    kill(f.pid, { fallback });
     stopped.push({ file: f.file, pid: f.pid, ranMs });
   }
   return stopped;
@@ -141,12 +144,12 @@ export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = ki
   if (stopped.some((f) => f.unverified)) stopRun(rootPid);
 }
 
-// The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
-export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
+// The runner's timer (checkOptions: stopOverdueFiles' test seams, passed through; rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
+export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped, fallback, ...checkOptions }) {
   const skip = new Set();
   const gone = new Set();
   const timer = setInterval(() => {
-    const stopped = stopOverdueFiles({ registryFile, limitMs, rootPid, skip, gone });
+    const stopped = stopOverdueFiles({ ...checkOptions, registryFile, limitMs, rootPid, skip, gone, fallback });
     if (stopped.length > 0) onStopped(stopped);
   }, intervalMs);
   timer.unref?.();
