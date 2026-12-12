@@ -26,7 +26,8 @@ const SQL = 'alter table t add column c int;\n';
 function world(t, { sql = SQL, file = FILE } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-go-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false };
+  // R4-B3: the platform is fixed (a summary layout is refused from Windows), so the file runs the same on every CI job
+  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false, platform: 'linux' };
   const repo = createTmpRepo();
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
   repo.write(file, sql);
