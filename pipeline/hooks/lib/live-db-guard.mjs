@@ -1277,18 +1277,24 @@ const opensDescriptor = (r) => /^<\(/.test(String(r.target ?? '')) || r.op === '
 // or on ANY command when it opens fd 0 or an fd of 3 or more, in either direction. A plain fd 1 / fd 2 redirect on an ordinary command (`awk ... > "$out"`, `2> "$err"`, `&> "$log"`) is only an output file)
 const expandedTarget = (r) => !['<<', '<<<'].includes(r.op) && !closesFd(r) && /^~|[$`]/.test(String(r.target ?? ''));
 const WRAPPERS = new Set(['builtin', 'command', 'time', 'nohup', 'env', 'nice']);
+// (R18: a function is looked up by the word as written: `commandName` lowercases, `fns` holds the raw name, and a function named like a wrapper (`nice() {...}; nice > "$X"`) is the function, not the wrapper.
+// Once the line defines any function, a command word holding an expansion (`$g`, a backtick, a leading `~`) may name it: it counts as passing descriptors down)
+const rawWord = (w) => String(w ?? '').replace(/^(['"])(.*)\1$/, '$2');
+const calledFn = (w, fns) => fns instanceof Set && fns.size > 0 && (fns.has(rawWord(w)) || fns.has(rawWord(w).split(/[\\/]/).pop()));
+const expandedWord = (w, fns) => fns instanceof Set && fns.size > 0 && /^~|[$`]/.test(String(w ?? ''));
 const passesDescriptors = (c, fns) => {
   if (!skipAssignments(c.argv ?? []).length) return true;
   return [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
     let at = 0;
     for (let i = 0; i < 8 && at < argv.length; i += 1) {
+      if (calledFn(argv[at], fns) || expandedWord(argv[at], fns)) return true;
       const n = commandName(argv[at]);
       if (!WRAPPERS.has(n)) break;
       at += 1;
       while (at < argv.length && (/^-/.test(argv[at]) || (n === 'env' && /^[A-Za-z_]\w*=/.test(argv[at])))) at += 1;
     }
     const n = commandName(argv[at] ?? '');
-    return n === 'exec' || n === 'eval' || n === 'source' || n === '.' || SHELLS.has(n) || (fns instanceof Set && fns.has(n)) || launchesShell(c);
+    return n === 'exec' || n === 'eval' || n === 'source' || n === '.' || SHELLS.has(n) || calledFn(argv[at], fns) || expandedWord(argv[at], fns) || launchesShell(c);
   });
 };
 const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || passesDescriptors(c, fns));
