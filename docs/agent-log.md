@@ -461,3 +461,4 @@ full record.
 - 2026-12-08 · #1180 · Flaky Windows test: give the Codex retry-succeeds cases room to finish (#1108) · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1201 runs (392 high)
 - 2026-12-08 · #1181 · Guards: read a consistent-CRLF script file as LF on Windows (#1112) · risk high · rounds 6 · arbiter 6 (opus 5) · needs-human · Codex 7d: 1203 runs (393 high)
 - 2026-12-09 · #1183 · Guards: read a CRLF script run directly by its path (fixed bash/sh shebang) as LF on Windows (#1112) · risk high · rounds 6 · arbiter 6 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1184 runs (381 high)
+- 2026-12-12 · #1191 · fix(ci-usage): read the timeline's convert_to_draft so a redraft ends the ready phase (#1101) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1050 runs (350 high)
