@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
@@ -383,12 +383,12 @@ test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase
   let resolved = null;
   const fake = fakeSupabase();
   s.supabase = { ...fake, resolve: (e) => { resolved = defaultSupabase.resolve(e); return '/fake/bin/supabase'; } };
-  const env = { CLAUDE_CODE_SESSION_ID: s.session, Path: planted, PATH: [dotted, planted, 'bin', '', ext].join(':'), SUPABASE_API_URL: 'https://elsewhere.invalid', SUPABASE_DB_PASSWORD: 'x', SUPABASE_ACCESS_TOKEN: 'tok', HOME: '/h' };
+  const env = { CLAUDE_CODE_SESSION_ID: s.session, Path: planted, PATH: [dotted, planted, 'bin', '', ext].join(delimiter), SUPABASE_API_URL: 'https://elsewhere.invalid', SUPABASE_DB_PASSWORD: 'x', SUPABASE_ACCESS_TOKEN: 'tok', HOME: '/h' };
   let ghEnv = null;
   const io = { gh: (args, opts) => { ghEnv = opts.env; return { ...OK_RUN, stdout: JSON.stringify(ghAnswer(SQL)) }; } };
   const r = await apply(s, ['--commit', s.head], { env, io, now: () => NOW });
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  // the POSIX resolver is exercised on the ubuntu/macOS hosts; on Windows `live-db apply` is refused before any lookup (the default resolver there uses `where`)
+  // the POSIX resolver is exercised on the ubuntu/macOS hosts; on a win32 host defaultSupabase.resolve uses `where`, not the PATH search (this test passes platform 'linux', so the apply itself still runs)
   if (process.platform !== 'win32') assert.equal(resolved, join(ext, 'supabase'), 'the planted supabase is skipped, the absolute folder outside the repository is used');
   for (const call of [fake.probes[0], fake.calls[0]]) {
     assert.equal(call.opts.replaceEnv, true);
