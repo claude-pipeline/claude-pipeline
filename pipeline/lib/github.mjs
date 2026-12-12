@@ -555,7 +555,7 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       if (!data?.dequeuePullRequest || typeof data.dequeuePullRequest !== 'object') throw queueError('dequeuePullRequest returned no answer');
     },
 
-    // The timeline events of an issue or PR (ready_for_review, converted_to_draft, ...).
+    // The timeline events of an issue or PR (ready_for_review, convert_to_draft, ...).
     timelineOf: (n) => pagedList(`repos/${self.repo().slug}/issues/${prNumber(n)}/timeline?per_page=100`),
     // The workflow runs of one check suite (their created_at tells a draft-era run from a ready-era one).
     workflowRunsOfSuite: (suiteId) => pagedList(`repos/${self.repo().slug}/actions/runs?check_suite_id=${encodeURIComponent(suiteId)}&per_page=100`, '.workflow_runs'),

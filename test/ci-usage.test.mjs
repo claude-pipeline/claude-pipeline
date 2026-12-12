@@ -9,6 +9,7 @@ import { createFakeGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { makeBudget } from '../pipeline/lib/ci-usage-read.mjs';
 import { parseRates, parseSince } from '../pipeline/commands/ci-usage.mjs';
+import { costOfJobs } from '../pipeline/lib/ci-usage.mjs';
 import { pages, MAX_PAGES } from '../pipeline/lib/gh-pages.mjs';
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -21,7 +22,7 @@ const PIPELINE_YML = (flag) => `version: 1\nproject: demo\nenforcement: github\n
 
 // one PR (#7): opened as a draft 09:00, ready 10:00, back to draft 11:00 (by me), ready again 12:00
 const PR7 = { number: 7, created_at: T('09:00'), draft: false };
-const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
+const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
 const COMMITS7 = [
   { sha: sha('1'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } },
   { sha: sha('3'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work', committer: { date: T('10:25') } } }, // the head pushed while ready (dated inside the period)
@@ -148,6 +149,23 @@ test('ci-usage --rate: a runner label or self-hosted key prices provider jobs (#
   assert.equal(byLabel.totals.estimatedUsd, round4(base.totals.estimatedUsd + 2 * 0.0008), 'the 2-minute job carrying the label is priced by it (ceil 2 min x rate)');
   const other = usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'ubicloud-standard-4=0.5']).json.repos[0];
   assert.equal(other.totals.estimatedUsd, base.totals.estimatedUsd, 'a label no job carries changes nothing');
+});
+
+test('ci-usage --rate (#850): a runner label holding = or / is split at the last = and prices a job carrying that exact label', () => {
+  // failure caught: `--rate runner=2cpu-linux-x64=0.01` exited 2, so a provider runner labelled like that could never be priced (its jobs stayed at 0)
+  const rates = parseRates(['runner=2cpu-linux-x64=0.01', 'Org/Fast-Runner=0.02']);
+  assert.deepEqual(rates.labels, { 'runner=2cpu-linux-x64': 0.01, 'org/fast-runner': 0.02 });
+  const priced = (label) => costOfJobs([job(T('10:00'), 2, [label])], rates).usd;
+  assert.equal(priced('runner=2cpu-linux-x64'), 0.02, 'the 2-minute job carrying the exact label is priced by it');
+  assert.equal(priced('org/fast-runner'), 0.04);
+  assert.equal(priced('runner=2cpu-linux-x64-big'), 0, 'whole-label match only: a longer label is not priced by a prefix');
+  assert.equal(priced('runner'), 0);
+  // the command accepts it end to end (exit 0, not the usage error)
+  assertExit(usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'runner=2cpu-linux-x64=0.01']), 0, 'label with =');
+  // deny: genuinely bad input still exits 2
+  for (const bad of ['runner=2cpu=', 'runner=2cpu=abc', 'a=b=-1', '=0.1', '/x=1', 'a/=', 'bad label=1', 'a=b', '\u212A=0.01']) assertExit(usage(world(), ['--json', '--rate', bad]), 2, bad);
+  // failure caught: lowercasing before the charset test turned the Kelvin sign (U+212A) into ASCII k, so it priced runner label k
+  assert.throws(() => parseRates(['\u212A=0.01']), /--rate/);
 });
 
 test('ci-usage --since: YYYY-MM-DD, Nd and invalid values (exit 2)', () => {
@@ -473,7 +491,7 @@ test('#794 (no own run left): a PR whose only heavy run predates it gets no row 
     { match: '^api repos/acme/widgets/actions/runs/2201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
     { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
     { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
-    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('converted_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('convert_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
   ];
   const r = usage(world({ runs: [earlier], extra }), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
