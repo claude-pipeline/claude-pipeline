@@ -122,17 +122,6 @@ test('dir must be an absolute real top-level directory: relative, a subfolder, a
   }
 });
 
-test('a 301-line migration: present refuses and a hand-written block records nothing', async (t) => {
-  const big = `${Array.from({ length: 301 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
-  const w = world(t, { sql: big });
-  await setup(w);
-  assert.equal(say(w, t, GO, migBlock(w, { sql: big })).record, undefined);
-  const gh = { prView: () => ({ headRefOid: w.head }) };
-  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
-  assert.equal(r.exitCode, 1);
-  assert.match(r.output.message, /too long to show in full/);
-});
-
 test('#1190 a 301-line migration: present builds a summary block the recorder accepts; an all-lines block for it is not what the pipeline builds', async (t) => {
   // Failure caught: a long migration with no click or go path at all, or a hand-written block that shows other SQL than the file for a long file being accepted.
   const big = `${Array.from({ length: 301 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
