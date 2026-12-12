@@ -58,7 +58,7 @@ test('labels ensure: creates missing labels, edits mismatched ones, leaves corre
   assert.equal(r.json.ok, true);
   assert.deepEqual(r.json.unchanged.sort(), ['needs-human', 'pipeline-pause']);
   assert.deepEqual(r.json.updated.sort(), ['agent-build', 'awaiting-review']);
-  assert.deepEqual(r.json.created.sort(), ['agent-suggestion', 'human-approved', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
+  assert.deepEqual(r.json.created.sort(), ['agent-suggestion', 'human-approved', 'in-progress', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
   const lines = fake.lines();
   assert.ok(lines.includes('label create pipeline-blocked --color d93f0b --description Verify could not be made green'));
   assert.ok(lines.includes('label edit awaiting-review --color fbca04 --description Cross-model review pending (Codex unavailable)'));
@@ -78,13 +78,14 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
     ['agent-build', '1d76db', 'Ask the pipeline to build this'],
     ['human-approved', '0e8a16', 'Owner approved this head (hard-stop)'],
     ['test-change-approved', '0e8a16', 'Owner approved a test change'],
+    ['in-progress', 'fef2c0', 'Being built: picks skip it (added by the review skill, removed by hand)'],
     ['pipeline-recheck', 'c5def5', 'Added and removed by review-complete to re-run the guards'],
   ].map(([name, color, description]) => ({ name, color, description }));
   const fake = createFakeGh([{ match: '^label list', stdoutJson: all }]);
   const r = cli(['labels', 'ensure'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual([r.json.created, r.json.updated], [[], []]);
-  assert.equal(r.json.unchanged.length, 10);
+  assert.equal(r.json.unchanged.length, 11);
   assert.ok(r.json.unchanged.includes('pipeline-recheck'));
   assert.equal(fake.calls().length, 1);
 });
@@ -115,6 +116,44 @@ test('labels: anything other than "ensure" is a usage error; a gh failure is exi
   const r = cli(['labels', 'ensure'], { repo, fake: createFakeGh([{ match: '.', code: 1, stderr: 'HTTP 401' }]) });
   assertExit(r, 3);
   assert.equal(r.json.ok, false);
+});
+
+// ---- issues claim -----------------------------------------------------------------------------
+
+const ref = (number, repo = 'widgets', owner = 'acme') => ({ number, repository: { name: repo, owner: { login: owner } } });
+
+test('issues claim: labels each issue the PR closes in-progress, skips another repository\'s issue', () => {
+  // failure caught: two terminals build the same issue because the claim never reached it (or a cross-repo reference got the label on the wrong repo)
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171), ref(5, 'other')] } },
+    { match: '^issue edit ', code: 0 },
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
+  assert.deepEqual(fake.lines().filter((l) => l.startsWith('issue edit')), ['issue edit 170 --add-label in-progress', 'issue edit 171 --add-label in-progress']);
+});
+
+test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
+  // failure caught: a missing label or a GitHub hiccup fails the build step that runs right after the PR is created
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171)] } },
+    { match: '^issue edit 170 ', code: 1, stderr: "'in-progress' not found" },
+    { match: '^issue edit 171 ', code: 0 },
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.claimed, [171]);
+  assert.equal(r.json.warnings.length, 1);
+  assert.match(r.json.warnings[0], /issue #170.*labels ensure/);
+  const unreadable = cli(['issues', 'claim', '--pr', '12'], { repo, fake: createFakeGh([REPO, { match: '^pr view', code: 1, stderr: 'HTTP 502' }]) });
+  assertExit(unreadable, 0);
+  assert.deepEqual(unreadable.json.claimed, []);
+  assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
 });
 
 // ---- preflight ------------------------------------------------------------------------------

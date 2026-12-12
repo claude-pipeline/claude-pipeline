@@ -17,7 +17,7 @@ Step 1 (the worktree): `worktreeDir` from `P config` is absolute (the main workt
 4. Draft PR: `git push -u origin agent/<slug>`, `gh pr create --draft --title "<title>" --body-file <file>`. The body opens
    with `## In plain English` (2–4 jargon-free sentences: what changes for users and why), then what and why, tests added, the quick check
    and its head sha, risk. Issues it closes: one keyword per issue, `Closes #170. Closes #171.` (GitHub closes only the first number of
-   `Closes #170, #171`). UI change ⇒ `P artifacts push --pr N --dir .verify/screenshots`, put the returned image links in the body.
+   `Closes #170, #171`). Right after the PR exists, `P issues claim --pr N` adds `in-progress` to those issues (same repository only; a GitHub error is a warning, never a stop). Only a mark: a merge closes the issue, and for a parked or closed PR remove it by hand (`gh issue edit N --remove-label in-progress`), and when work resumes on such a PR (an extra round, a restart) rerun `P issues claim --pr N` (safe to repeat). UI change ⇒ `P artifacts push --pr N --dir .verify/screenshots`, put the returned image links in the body.
 5. `mkdir -p .review`, then on the real diff: `P risk --base origin/<default_branch> --head HEAD`,
    `P hardstops --base origin/<default_branch> --head HEAD > .review/hardstops.json` (kept: 3.3 names its hits) and `P integrity --base origin/<default_branch> --head HEAD`.
    Note whether ANY item is `blocking` or `ownerMerge` (hard-stop) or a test-integrity `violations` / `ownerMerge` entry; 3.3 depends on it. The review below runs either way.

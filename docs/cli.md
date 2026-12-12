@@ -435,6 +435,18 @@ With `owner_approval: chat` in pipeline.yml violations never fail the check: the
 
 Exit: 0 ok or overridden by `test-change-approved` · 1 violations · 2 usage / config.
 
+## issues
+
+label the issues a PR closes as in-progress.
+
+```
+pipeline issues claim --pr N [--repo DIR]   -> {ok, claimed:[issue numbers], warnings}
+  adds the in-progress label to each issue GitHub lists as closed by the PR (closing references in the PR's own repository only);
+  a GitHub error is a warning, never an exit 3
+```
+
+Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. It is only a mark: a merge closes the issue, and for a parked or closed PR remove it by hand (`gh issue edit N --remove-label in-progress`); nothing in the pipeline releases it. When work resumes on such a PR, run the claim again (it is safe to repeat).
+
 ## job
 
 run a long command detached (start), poll it (wait), or read its state (read).

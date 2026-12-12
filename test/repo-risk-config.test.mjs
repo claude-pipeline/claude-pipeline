@@ -401,6 +401,7 @@ const COMMANDS_EXEMPT = new Map([
   ['ci-usage.mjs', 'read-only display of CI cost per PR and class of run (reads workflow runs, jobs, PR timelines and commits; prints a table or JSON); writes nothing and no gate reads it; the pushedWhileReady line of summary.mjs (listed) uses lib/ci-usage.mjs, not this command'],
   ['config.mjs', 'read-only display: prints the validated config; the validation and defaults are lib/config.mjs (listed) through requireConfig in lib/cmd-common.mjs (listed)'],
   ['guard-log.mjs', 'read-only: counts the guard deny log per day and reason code; writes nothing and no decision reads it'],
+  ['issues.mjs', 'adds the in-progress label to the issues the PR closes (a mark only; nothing removes it); the label grants nothing, no gate, merge, hold or review proof reads it, and every GitHub error is a warning; it writes no review state or run record'],
   ['labels.mjs', 'creates or realigns the label names, colours and descriptions on GitHub (idempotent); it applies and removes no label on any PR and grants nothing, and no gate reads a label\'s colour or description; it writes GitHub labels but no review state or run record'],
   ['leases.mjs', 'read-only: shows what the review-lease folder says; takes no lease and sweeps nothing, the live-or-dead judgement is scanLeases in lib/review-lease.mjs (listed)'],
   ['stats.mjs', 'read-only display of review rounds of merged PRs (reads PR comments, prints a table or JSON); writes nothing and no gate reads it'],
