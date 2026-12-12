@@ -1814,3 +1814,62 @@ test('#642 R1-B1: a passing status created after ready by an Actions run that st
   const none = await sim(world({ workflowRun: undefined })).run();
   assert.equal(none.output.checks.some((c) => c.predatesReady !== undefined), false);
 });
+
+// ---- a red NON-required check of the head ends the wait `failed` (#1186) ------------------------------------------------------------
+// EW's `Embed probe` is required only by the repo's merge script, so neither protection nor ci.merge_checks names it. ci-wait returned
+// `passed` over it and the owner's "merge" was spent on an enqueue the merge script refused.
+
+test('#1186: required checks green + a CURRENT failed non-required check run or status on the head => failed, each failure marked source unrequired', async () => {
+  const s = sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Embed probe', 'failure', { id: 2, html_url: 'https://github.example/runs/probe', check_suite: { id: 7 } })],
+    statuses: [st('deploy/preview', 'error', 'x', { id: 3, created_at: '2026-01-01T12:01:00Z', target_url: 'https://github.example/s/3' })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  });
+  const r = await s.run();
+  assert.equal(r.exitCode, 1, JSON.stringify(r.output));
+  assert.equal(r.output.verdict, 'failed');
+  assert.deepEqual(r.output.failures.map((f) => ({ name: f.name, state: f.state, url: f.url, source: f.source })), [
+    { name: 'Embed probe', state: 'fail', url: 'https://github.example/runs/probe', source: 'unrequired' },
+    { name: 'deploy/preview', state: 'fail', url: 'https://github.example/s/3', source: 'unrequired' },
+  ]);
+  assert.match(r.output.message, /Embed probe/);
+  assert.equal(s.elapsed(), 0, 'reported at once');
+  assert.deepEqual(r.output.checks.map((c) => c.name), ['A'], 'checks still lists the required set only');
+});
+
+test('#1186: a non-required failure that predates ready, or that a newer green run of the same name superseded, does not block `passed`', async () => {
+  const draftEra = await sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Embed probe', 'failure', { id: 2, check_suite: { id: 7 } })],
+    statuses: [st('deploy/preview', 'failure', 'x', { id: 3, created_at: '2026-01-01T11:00:00Z' })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z' }],
+  }).run();
+  assert.equal(draftEra.output.verdict, 'passed', JSON.stringify(draftEra.output));
+  const rerun = await sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Embed probe', 'failure', { id: 2, check_suite: { id: 7 } }), cr('Embed probe', 'success', { id: 9, check_suite: { id: 8 } })],
+    statuses: [st('deploy/preview', 'failure', 'x', { id: 3, created_at: '2026-01-01T12:01:00Z' }), st('deploy/preview', 'success', 'x', { id: 4, created_at: '2026-01-01T12:02:00Z' })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  }).run();
+  assert.equal(rerun.output.verdict, 'passed', JSON.stringify(rerun.output));
+  // a failed status posted by a run a newer ACTIVE run of the same workflow superseded is the cancelled-run `error` of #1158: not current
+  const superseded = await sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 })],
+    statuses: [st('guard', 'error', 'github-actions[bot]', { id: 3, created_at: '2026-01-01T12:01:00Z', target_url: 'https://github.example/o/r/actions/runs/10' })],
+    headRuns: [{ id: 10, workflow_id: 5, status: 'completed' }, { id: 11, workflow_id: 5, status: 'in_progress' }],
+  }).run();
+  assert.equal(superseded.output.verdict, 'passed', JSON.stringify(superseded.output));
+});
+
+test('#1186: a pending, cancelled or skipped non-required check never changes the verdict (no waiting forever on optional jobs)', async () => {
+  const s = sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional slow job', null, { id: 2 }), cr('Cancelled job', 'cancelled', { id: 3 }), cr('Path-gated job', 'skipped', { id: 4 }), cr('Neutral job', 'neutral', { id: 5 })],
+    statuses: [st('deploy/preview', 'pending', 'x', { id: 6, created_at: '2026-01-01T12:01:00Z' })],
+  });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(s.elapsed(), 0);
+});
