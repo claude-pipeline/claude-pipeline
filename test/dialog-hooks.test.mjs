@@ -782,6 +782,67 @@ test('the approval preview names the hooks kept from other project folders (#122
     await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: projectB, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'approve' });
   } finally { process.stderr.write = realWrite; }
   const text = lines.join('');
-  assert.match(text, /Still listed from other project folders:\n[^\n]*hooks-a\/a\.mjs[\s\S]*from: ~\/project\/\.claude\/settings\.json/);
+  assert.match(text, /Still listed from other project folders:\n[^\n]*hooks-a[\\/]a\.mjs[\s\S]*from: ~\/project\/\.claude\/settings\.json/);
   assert.match(text, /Approvals you made from other project folders are kept/);
+});
+
+// #1223 round 1: a kept entry is re-checked against its own folder today, so it never outlives the hook or the bytes the owner approved there.
+test('a shared script: v1 approved in A, v2 approved in B, v1 restored is NOT ok in B or A (R1-B2)', () => {
+  const w = world();
+  const projectB = join(w.home, 'projectB');
+  mkdirSync(join(projectB, '.claude'), { recursive: true });
+  const shared = w.script('shared/hook.mjs', '// v1\n');
+  for (const dir of [w.cwd, projectB]) w.settings(hookEntry(`node ${posix(shared)}`), join(dir, '.claude'));
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(shared, '// v2\n');
+  assert.equal(w.approve({ cwd: projectB }).ok, true);
+  writeFileSync(shared, '// v1\n');
+  assert.equal(w.check({ cwd: projectB }).offenders[0]?.kind, 'changed');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a hook removed from project A is not kept when approving from B (R1-B2 follow-up)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, {});
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  assert.equal(r.hooks.length, 1);
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('the same hook in the account settings and in project A: A stays listed after the account copy goes (R1-B3)', () => {
+  const { w, projectB, approveIn, checkIn } = twoProjects();
+  const script = w.script('hooks-a/a.mjs');
+  const userSettings = w.settings(hookEntry(`node ${posix(script)}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(userSettings, {});
+  assert.equal(approveIn(projectB).ok, true);
+  assert.equal(checkIn(w.cwd).ok, true);
+});
+
+test('another spelling of the scanned folder is the same folder: no old digest is kept beside the new one (R1-B4)', () => {
+  const w = world();
+  const script = w.script('hooks-a/a.mjs', '// v1\n');
+  w.settings(hookEntry(`node ${posix(script)}`), join(w.cwd, '.claude'));
+  const alias = join(w.home, 'alias');
+  symlinkSync(w.cwd, alias);
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(script, '// v2\n');
+  const r = w.approve({ cwd: alias });
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  writeFileSync(script, '// v1\n');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a list that changed while the owner was confirming is refused and left as the other approval wrote it (R1-B1)', () => {
+  const { w, projectB, approveIn } = twoProjects();
+  let inner = null;
+  const r = approveIn(w.cwd, { confirm: () => { inner = approveIn(projectB); return true; } });
+  assert.equal(inner.ok, true);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /changed while you were confirming/);
+  assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1, "B's approval is still the list");
 });
