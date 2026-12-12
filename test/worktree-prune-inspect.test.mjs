@@ -587,3 +587,11 @@ test('entriesFor without a mainRoot never waives an env copy (the default stays 
   writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
   assert.deepEqual(classifyEntries(entriesFor(wt), { delete: [], archive: [] }).blockers, ['.env.local']);
 });
+
+test('a root env name holding U+FFFD never gets the waiver (catches a non-UTF-8 name aliasing a matching one and its unique data being deleted)', { skip: process.platform === 'win32' && 'file names with U+FFFD are not portable on Windows' }, () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  const name = '.env.bad�'; // git status decodes a non-UTF-8 byte to this same text, so the compared path may not be the listed file
+  writeFileSync(join(repo.dir, name), 'KEY=1\n'); writeFileSync(join(wt, name), 'KEY=1\n');
+  assert.deepEqual(envBlockers(repo, wt), [name]);
+});

@@ -131,9 +131,9 @@ export function walkTree(wtPath) {
 
 // #1157: is `rel` (a `.env*` file directly at the worktree root) a regular file whose bytes equal the main checkout's regular
 // file of the same name? Both are lstat-ed (a symlink on either side is not equal); any doubt (missing, unreadable, size or
-// byte mismatch, an error) is false: it keeps blocking. Compare only: the removal that follows deletes the copy (no holding).
+// byte mismatch, an error, a name with U+FFFD: Git's text output may have decoded a non-UTF-8 name lossily) is false: it keeps blocking. Compare only: the removal that follows deletes the copy (no holding).
 function sameEnvAsMain(wtPath, rel, mainRoot) {
-  if (rel.includes('/') || !/^\.env/.test(rel) || !mainRoot || samePath(wtPath, mainRoot)) return false;
+  if (rel.includes('/') || rel.includes('\uFFFD') || !/^\.env/.test(rel) || !mainRoot || samePath(wtPath, mainRoot)) return false;
   try {
     const mine = path.join(wtPath, rel);
     const main = path.join(mainRoot, rel);
