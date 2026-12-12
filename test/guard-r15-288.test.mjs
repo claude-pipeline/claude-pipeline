@@ -22,6 +22,10 @@ const REFUSED_807 = new Set([
   "set -T; export proj=/home/u; source <(cat ./a.sh)",
   "set -T; export proj=/home/u; command . <(cat ./a.sh)",
   "set -T; export proj=/home/u; eval \"$(cat ./a.sh)\"",
+  // Refused since the #807 descriptor rule: `source /dev/stdin` fed by a pipe reads text the line does not hold.
+  "setopt cdablevars; export proj=/home/u; cat ./a.sh | source /dev/stdin",
+  "set -T; export proj=/home/u; cat ./a.sh | . /dev/stdin",
+  "export proj=/home/u; cat ./a.sh | source /dev/stdin",
   "export proj=/home/u; . <(cat ./a.sh)",
   "set -T; export proj=/home/u; cat ./a.sh | bash",
 ]);
