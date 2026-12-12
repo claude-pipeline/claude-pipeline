@@ -1976,3 +1976,29 @@ test('#1186 R2-B3: an older failing status from a non-pinned creator replaced by
   }).run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
 });
+
+// R3-B1: a CANCELLED attempt-1 run is 'superseded' by the era rules too, but a cancelled non-required check never changes the verdict
+test('#1186 R3-B1: a cancelled non-required check of an earlier attempt neither fails nor holds the wait, whether the later attempt runs or has finished', async () => {
+  for (const status of ['in_progress', 'completed']) {
+    const s = sim({
+      classic: present('A'), timeline: readyTimeline,
+      checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional job', 'cancelled', { id: 2, check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' })],
+      suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status }],
+    }, { timeoutMs: 60_000 });
+    const r = await s.run();
+    assert.equal(r.output.verdict, 'passed', `${status}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.elapsed(), 0, status);
+  }
+});
+
+// R3-B2: the failure is read from the poll's snapshot but the suite is read fresh; a re-run that posts a higher-id success and finishes
+// in between would make the old failure look current. A promoted failure is confirmed by one more read of the head's check runs first.
+test('#1186 R3-B2: a superseded failure replaced by a re-run success that landed after the snapshot is not reported', async () => {
+  const probe = cr('Embed probe', 'failure', { id: 2, check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' });
+  const r = await sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: (t, n) => [cr('A', 'success', { id: 1 }), probe, ...(n >= 2 ? [cr('Embed probe', 'success', { id: 5, check_suite: { id: 4 }, started_at: '2026-01-01T12:05:10Z', completed_at: '2026-01-01T12:06:00Z' })] : [])],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status: 'completed' }],
+  }).run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+});
