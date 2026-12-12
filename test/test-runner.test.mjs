@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
+import { fileLimitMs, limitMessage, pidAlive, stopOverdueFiles, stopRunTree } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -596,7 +596,7 @@ test('stopOverdueFiles leaves a file inside its limit and a file that already en
       { file: 'old.test.mjs', pid: 103, startedAt: now - 5000 },
     ].map((e) => JSON.stringify(e)).join('\n') + '\nnot json\n');
     const killed = [];
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid), startMs: () => null });
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now, alive: () => true, kill: (pid) => killed.push(pid), startMs: () => now - 6000 });
     assert.deepEqual(killed, [103]);
     assert.deepEqual(stopped.map((s) => s.file), ['old.test.mjs']);
     // the next check does not stop (or report) it twice
@@ -641,7 +641,7 @@ test('stopOverdueFiles does not stop a live pid that started after the registere
       assert.deepEqual(run(() => 30000).killed, [], `${platform}: a process that started long after the file registered is not the file`);
       assert.deepEqual(run(() => 3000).killed, platform === 'win32' ? [] : [4242], `${platform}: a start 2 s after registering is a reused pid on Windows (absolute creation time) but within the whole-second rounding of POSIX etime`);
       assert.deepEqual(run(() => 900).killed, [4242], `${platform}: the file itself (started just before it registered) is stopped`);
-      assert.deepEqual(run(() => null).killed, [4242], `${platform}: a start time that cannot be read falls back to stopping it (the limit must stay a hard limit)`);
+      assert.deepEqual(run(() => null).killed, [], `${platform}: a start time that cannot be read is not a confirmed identity: the pid is left alone (#1162)`);
       const gone = new Set();
       run(() => 30000, gone);
       assert.deepEqual(run(() => 900, gone).killed, [], `${platform}: once seen to be someone else's it stays unsignalled`);
@@ -651,18 +651,64 @@ test('stopOverdueFiles does not stop a live pid that started after the registere
   }
 });
 
-test('stopOverdueFiles still stops an overdue file when the process table cannot be read: a hung file must not hold the run forever (#717)', () => {
+// Catches: an unrelated program that was handed a dead test file's pid being killed by the deadline when ps is missing or denied (#1162).
+test('stopOverdueFiles does not signal an overdue file whose identity cannot be confirmed (ps unreadable): it is returned as unverified, once (#1162)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   try {
     const registry = join(dir, 'deadlines.jsonl');
     writeFileSync(registry, `${JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
     const killed = [];
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 1, platform: 'linux', ps: () => '', startMs: () => null });
-    assert.deepEqual(killed, [4242]);
-    assert.deepEqual(stopped.map((x) => x.file), ['hung.test.mjs']);
+    const skip = new Set();
+    const check = () => stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 1, platform: 'linux', ps: () => '', startMs: () => null, skip });
+    assert.deepEqual(check(), [{ file: 'hung.test.mjs', pid: 4242, ranMs: 59000, unverified: true }]);
+    assert.deepEqual(killed, []);
+    assert.deepEqual(check(), [], 'reported once: the second check says nothing');
+    assert.deepEqual(killed, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Catches: Windows killing a reused pid when PowerShell cannot read its start time (there is no ancestry check there).
+test('stopOverdueFiles on Windows does not signal an overdue file whose start time cannot be read: returned as unverified (#1162)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), platform: 'win32', startMs: () => null });
+    assert.deepEqual(killed, []);
+    assert.deepEqual(stopped.map((s) => [s.file, s.unverified]), [['hung.test.mjs', true]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Catches: the fix over-reaching, so that a real hung file escapes the limit whenever the start time is unreadable but the process table proves the file descends from the runner.
+test('stopOverdueFiles still stops an overdue file that the process table shows under the runner, even when its start time cannot be read (#1162)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, `${JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 })}\n`);
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 100, platform: 'linux', ps: () => '  100     1\n  4242   100\n', startMs: () => null });
+    assert.deepEqual(killed, [4242]);
+    assert.deepEqual(stopped, [{ file: 'hung.test.mjs', pid: 4242, ranMs: 59000 }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Catches: the run-wide stop needing ps (a missing ps leaves the hung file and its grandchildren alive) or, on Windows, signalling a process group that does not exist.
+test('stopRunTree ends the tree and then the whole process group on POSIX, only the tree on Windows (#1162)', () => {
+  const calls = [];
+  const fns = { killTree: (pid) => calls.push(['tree', pid]), killGroup: (pid) => calls.push(['group', pid]) };
+  stopRunTree(77, { platform: 'linux', ...fns });
+  assert.deepEqual(calls, [['tree', 77], ['group', 77]]);
+  calls.length = 0;
+  stopRunTree(77, { platform: 'win32', ...fns });
+  assert.deepEqual(calls, [['tree', 77]]);
+  assert.doesNotThrow(() => stopRunTree(77, { platform: 'linux', killTree: () => {}, killGroup: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } }));
 });
 
 test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {

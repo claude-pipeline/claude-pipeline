@@ -84,12 +84,25 @@ export function killTree(pid, { platform = process.platform } = {}) {
   }
 }
 
-// One check: stop every registered file that is alive and has run longer than limitMs. Returns the files it stopped: [{ file, pid, ranMs }].
+// Stop the whole run: the `node --test` process the runner spawned (pid) and everything under it. The runner owns that child and has not reaped it, so its
+// pid cannot belong to anyone else. POSIX: the tree by the process table first (it also finds grandchildren that left the group), then the child's own
+// process group (the runner spawns it detached), which needs no `ps`. Windows: taskkill /T walks the tree itself.
+export function stopRunTree(pid, { platform = process.platform, killTree: tree = killTree, killGroup = (p) => process.kill(-p, 'SIGKILL') } = {}) {
+  tree(pid);
+  if (platform === 'win32') return;
+  try { killGroup(pid); } catch { /* the group is already gone */ }
+}
+
+// One check: stop every registered file that is alive and has run longer than limitMs. Returns what it found: [{ file, pid, ranMs }] for a file it stopped,
+// [{ file, pid, ranMs, unverified: true }] for an overdue file it did NOT signal because it could not confirm the pid still belongs to that file.
 // A file that crashes or is killed writes no end record, and the OS may give its pid to an unrelated program before the deadline passes, so:
 //  - liveness is looked at on EVERY check, not only once a file is overdue: `gone` remembers each registered file seen dead (by pid + start time) and it is never signalled afterwards;
 //  - an overdue file that is alive must not have started after it registered (startMs: the pid now belongs to another program), on every platform;
 //  - with `rootPid` (the runner's `node --test` process; POSIX only) it must also descend from it, by the process table.
-// When the system cannot say (a start time is null, the process table is empty because ps is missing or denied) the file is stopped anyway: the limit stays a hard limit.
+// A file is stopped only when its identity is confirmed: a readable start time that is not later than its registration, or (POSIX with rootPid) a readable
+// process table that shows the pid under the runner. When neither can be had (ps or PowerShell missing or denied) the pid is NOT signalled, since it may be an
+// unrelated program that was handed a dead file's pid: the file is returned as `unverified` (once) and the runner stops the whole run through its own child
+// handle instead (stopRunTree), so the limit stays a hard limit.
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
 export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }) }) {
   const stopped = [];
@@ -102,6 +115,8 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
     if (now - f.startedAt <= limitMs) continue;
     const started = startMs(f.pid);
     if (started !== null && started !== undefined && started > f.startedAt + startSlackMs(platform)) { gone.add(id); continue; }
+    const startConfirmed = typeof started === 'number';
+    let treeConfirmed = false;
     if (rootPid !== undefined && platform !== 'win32') {
       if (!treeRead) {
         const text = ps();
@@ -109,21 +124,24 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
         treeRead = true;
       }
       if (tree && !tree.has(f.pid)) continue;
+      treeConfirmed = Boolean(tree);
     }
     const ranMs = now - f.startedAt;
     skip.add(f.pid);
+    if (!startConfirmed && !treeConfirmed) { stopped.push({ file: f.file, pid: f.pid, ranMs, unverified: true }); continue; }
     kill(f.pid);
     stopped.push({ file: f.file, pid: f.pid, ranMs });
   }
   return stopped;
 }
 
-export function limitMessage(file, limitMs) {
+export function limitMessage(file, limitMs, { unverified = false } = {}) {
   const min = limitMs / 60000;
-  return `FAIL: ${basename(file)} passed the per-file limit of ${Number.isInteger(min) ? min : Number(min.toFixed(2))} min and was stopped`;
+  const what = `${basename(file)} passed the per-file limit of ${Number.isInteger(min) ? min : Number(min.toFixed(2))} min`;
+  return unverified ? `FAIL: ${what}; its process could not be identified safely, so the whole run was stopped` : `FAIL: ${what} and was stopped`;
 }
 
-// The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs }]) for what it stopped. stop() ends it.
+// The runner's timer (rootPid: the `node --test` process the test files descend from): checks every intervalMs, calls onStopped([{ file, pid, ranMs, unverified? }]) for what it stopped or could not safely identify. stop() ends it.
 export function startWatchdog({ registryFile, limitMs, rootPid, intervalMs = CHECK_INTERVAL_MS, onStopped }) {
   const skip = new Set();
   const gone = new Set();

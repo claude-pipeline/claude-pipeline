@@ -21,7 +21,9 @@
 // (scripts/lib/file-times-preload.mjs); CI prints it so scripts/shard-weights.mjs can refresh the weights.
 // Per-file hard time limit (#717, scripts/lib/file-watchdog.mjs): a test file still running after 30 min (CP_TEST_FILE_LIMIT_MS overrides, in ms) is
 // killed with everything it started, the run prints `FAIL: <file> passed the per-file limit of N min and was stopped` and exits non-zero. Every file
-// registers itself through scripts/lib/file-deadline-preload.mjs; the runner checks every 5 s.
+// registers itself through scripts/lib/file-deadline-preload.mjs; the runner checks every 5 s. When the runner cannot confirm that the overdue file's pid
+// still belongs to that file (ps or PowerShell unavailable), it does not signal that pid (it may be an unrelated program); it prints a FAIL line saying so
+// and stops the whole run through its own `node --test` child instead (spawned in its own process group on POSIX, so `ps` is not needed).
 // Run environment (scripts/lib/test-env.mjs): each run makes its own temp root (cp-test-XXXXXX under the real temp dir) and points TMPDIR, TMP
 // and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM); a root a killed run left
 // behind is swept by the next run once it is a day old. PIPELINE_LEASE_HOLDER is dropped from the files' environment (a run started by `job start`
@@ -40,7 +42,7 @@ import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
 import { changedFiles, describeSelection, describeSelectionDetail, parseBudget, parseChangedCap, relatedTests } from './lib/related-tests.mjs';
 import { selectTestFiles } from './lib/select-tests.mjs';
 import { buildManifest, collectFileTimes } from './lib/file-times.mjs';
-import { fileLimitMs, killTree, limitMessage, startWatchdog } from './lib/file-watchdog.mjs';
+import { fileLimitMs, limitMessage, startWatchdog, stopRunTree } from './lib/file-watchdog.mjs';
 import { gitVersionWarning, makeRunRoot, removeRunRoot, sweepStaleRunRoots, testRunEnv } from './lib/test-env.mjs';
 import { realRegistryFile, registryChange, snapshotRegistry } from './lib/registry-snapshot.mjs';
 
@@ -163,10 +165,10 @@ if (linesFile) env.CP_TEST_TIMES_LINES = linesFile;
 if (timesOut) writeFileSync(`${timesOut}.manifest`, JSON.stringify(buildManifest({ shard: shard ? `${shard.i}/${shard.n}` : null, files: names, full: fullNames })));
 // The suite must not touch the account's real Fable floor registry (tests use a scratch PIPELINE_MODEL_FLOOR_DIR): compare before and after.
 const registryBefore = snapshotRegistry();
-const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env });
+const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env, detached: process.platform !== 'win32' }); // POSIX: its own process group, so stopRunTree can end it without `ps`; Ctrl-C then reaches it only through the handler below
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    killTree(child.pid); // the node --test process and every test file it started
+    stopRunTree(child.pid); // the node --test process and every test file it started
     removeRunRoot(runRoot);
     process.exit(sig === 'SIGINT' ? 130 : 143);
   });
@@ -176,7 +178,10 @@ const watchdog = startWatchdog({
   registryFile: deadlineFile,
   limitMs,
   rootPid: child.pid,
-  onStopped: (stopped) => { for (const f of stopped) { overdue.push(f); console.error(limitMessage(f.file, limitMs)); } },
+  onStopped: (stopped) => {
+    for (const f of stopped) { overdue.push(f); console.error(limitMessage(f.file, limitMs, { unverified: f.unverified })); }
+    if (stopped.some((f) => f.unverified)) stopRunTree(child.pid); // the one process the runner knows is its own
+  },
 });
 const r = await new Promise((resolve) => {
   child.on('error', () => resolve({ status: 1 }));
