@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, utimesSync, mkdtempSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, utimesSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
@@ -523,4 +523,67 @@ test('entriesFor: a failing `git ls-files -v` is an error, never "clean" (caller
   }
   assert.ok(entriesFor(wt), 'the real git still works afterwards');
   void repo;
+});
+
+// #1157 (owner decision D2): a root .env* byte-identical to the main checkout's holds nothing unique and stops blocking.
+const envBlockers = (repo, wt) => classifyEntries(entriesFor(wt, { mainRoot: repo.dir }), { delete: [], archive: [] }).blockers;
+
+test('identical root env copy: not a blocker (catches a finished worktree kept forever over a copy of the main .env.local)', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
+  assert.deepEqual(envBlockers(repo, wt), []);
+});
+
+test('differing root env copy still blocks (catches losing a value that exists only in the worktree)', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); writeFileSync(join(wt, '.env.local'), 'KEY=2\n');
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local']);
+  writeFileSync(join(wt, '.env.local'), 'KEY=1\nEXTRA=1\n'); // size mismatch
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local']);
+});
+
+test('identical nested sub/.env still blocks (only a ROOT env file may be waived)', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  mkdirSync(join(repo.dir, 'sub')); mkdirSync(join(wt, 'sub'));
+  writeFileSync(join(repo.dir, 'sub', '.env'), 'K=1\n'); writeFileSync(join(wt, 'sub', '.env'), 'K=1\n');
+  writeFileSync(join(repo.dir, '.env'), 'K=1\n');
+  assert.deepEqual(envBlockers(repo, wt), ['sub/.env']);
+});
+
+test('root env copy with no main counterpart still blocks (catches deleting the only copy)', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local']);
+});
+
+test('root env that is a symlink, or whose main copy is a symlink or a directory, still blocks', { skip: process.platform === 'win32' && 'symlinks need privileges on Windows CI' }, () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  const real = join(mkdtempSync(join(tmpdir(), 'env-')), 'real'); writeFileSync(real, 'KEY=1\n');
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); symlinkSync(real, join(wt, '.env.local'));
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local'], 'worktree copy is a symlink');
+  rmSync(join(wt, '.env.local')); writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
+  rmSync(join(repo.dir, '.env.local')); symlinkSync(real, join(repo.dir, '.env.local'));
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local'], 'main copy is a symlink');
+  rmSync(join(repo.dir, '.env.local')); mkdirSync(join(repo.dir, '.env.local'));
+  assert.deepEqual(envBlockers(repo, wt), ['.env.local'], 'main copy is a directory');
+});
+
+test('an unreadable main env copy still blocks (fail closed)', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'chmod 000 does not stop root / Windows' }, () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
+  chmodSync(join(repo.dir, '.env.local'), 0);
+  try { assert.deepEqual(envBlockers(repo, wt), ['.env.local']); } finally { chmodSync(join(repo.dir, '.env.local'), 0o600); }
+});
+
+test('entriesFor without a mainRoot never waives an env copy (the default stays fail-closed)', () => {
+  const { repo, add } = world();
+  const wt = add('agent-x', 'agent/x');
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n'); writeFileSync(join(wt, '.env.local'), 'KEY=1\n');
+  assert.deepEqual(classifyEntries(entriesFor(wt), { delete: [], archive: [] }).blockers, ['.env.local']);
 });
