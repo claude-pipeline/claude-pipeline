@@ -3404,3 +3404,14 @@ test('PR #1163 R3-B1 / R3-B2: a child\'s help flag does not hide the transcript 
   // (R5-B1) a letter of a variable name is no option: the BSD log write of `script -q"$OPTIONS" session.log ls` is still judged
   assert.match(verdictOf('script -q"$OPTIONS" session.log ls', { cwd: W_P }).reason, /writes its log file to session\.log/);
 });
+
+// #1141 (from #1072 R8-B1): `fs.openSync(p, 'w')` truncates a file as `open(` does; a script whose only call is that open must still read as a write
+test('#1141: a node script file whose only call is closeSync(openSync(<protected file>, "w")) is refused; the same call on an unprotected file is allowed', () => {
+  const call = (p) => `const fs=require('fs');fs.closeSync(fs.openSync('${p}','w'))`;
+  const o = withFiles746({ '/repo/trunc.cjs': call('/home/u/.claude/pipeline-state/owner-go/state.json'), '/repo/plain.cjs': call('/repo/out.log') });
+  const deny = verdictOf('node trunc.cjs', { ...o, cwd: '/repo' });
+  assert.equal(deny.decision, 'deny');
+  assert.match(deny.reason, /refers to a protected pipeline file and writes/);
+  const allow = verdictOf('node plain.cjs', { ...o, cwd: '/repo' });
+  assert.equal(allow.decision, 'allow', allow.reason ?? '');
+});

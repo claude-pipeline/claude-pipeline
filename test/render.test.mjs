@@ -7,8 +7,11 @@ import {
   blockedComment,
   awaitingReviewComment,
   agentLogLine,
+  summarySections,
 } from '../pipeline/lib/render.mjs';
 import { emptyState, addRound, decodeFromComment } from '../pipeline/lib/state.mjs';
+import { applyCheckpoint, decodeRecord, emptyRecord } from '../pipeline/lib/run-record.mjs';
+import { summaryBody } from '../pipeline/lib/summary-comment.mjs';
 
 // ---- fixtures -------------------------------------------------------------------------------
 
@@ -778,4 +781,64 @@ test('summaryComment: the soft Tests added line sits under What was built, and i
   const withLine = summaryComment(richState(), { ...richOpts(), testsAdded: 'Tests added: 2 files, 5 cases; changed source lines : test lines = 40 : 90' });
   assert.ok(section(withLine, '### What was built').includes('\n\nTests added: 2 files, 5 cases; changed source lines : test lines = 40 : 90'));
   assert.doesNotMatch(section(summaryComment(richState(), richOpts()), '### What was built'), /Tests added/);
+});
+
+// Failure caught (#1185): on a PR with many review rounds the generated per-round sections grew past GitHub's 65000-character comment limit, `P summary` refused with
+// record-unwritable and the PR got no summary comment and no agent-log line for the rest of its life. The human-readable lists are shortened; the run record is never touched.
+test('summarySections: a PR with 16 long review rounds still fits one comment, newest entries in full, the record unchanged', () => {
+  const long = (tag) => `${tag} ${'because the reviewer traced the call through several modules. '.repeat(16)}`;
+  const rounds = Array.from({ length: 16 }, (_, r) => Array.from({ length: 3 }, (_, k) => item({
+    id: `R${r + 1}-B${k + 1}`, title: `Finding ${r + 1}.${k + 1}`, judge: judge('REJECT', 'high', long('judge')),
+    arbiter: { ruling: 'ACCEPT', confidence: 'high', reasoning: long('arbiter'), transcript: '/t/arb.jsonl' },
+    final: final('ACCEPT', 'arbiter', long('final')), implemented: true,
+  })));
+  const state = stateWith(rounds);
+  // `P summary` passes one model proof per reviewed round: they must not take the kept-in-full places of the newest rulings (R1-B3)
+  const modelProofs = Array.from({ length: 16 }, (_, i) => ({ round: i + 1, transcript: `/t/arb-${i + 1}.jsonl`, models: { 'claude-fable-5-2': 1 }, effort: 'high' }));
+  const sections = summarySections(state, { outcome: 'blocked', built: 'process-review', modelProofs });
+  const record = applyCheckpoint(emptyRecord({ repo: 'o/r', pr: 123, branch: 'agent/x', baseRef: 'main' }), { step: 'review', round: 16, head: 'a'.repeat(40) }, { host: 'pc-1', now: Date.UTC(2026, 11, 10) });
+  const { body } = summaryBody({ status: 'absent', sections: '' }, { record, sections });
+  assert.ok(body.length <= 65000, `body is ${body.length} characters`);
+  assert.deepEqual(decodeRecord(body).record, record, 'the encoded record is not shortened');
+  const outliers = section(body, '### Outliers');
+  assert.match(outliers, /(shortened|left out), to fit GitHub's comment size limit/);
+  assert.ok(outliers.includes('**R16-B3**') && outliers.includes('arbiter because the reviewer'), 'the newest ruling is still shown in full');
+});
+
+// Failure caught (#1185 review, R1-B2): the budget cut a follow-up entry mid-line, so a long non-GitHub URL lost the closing backtick of its code span (the rest became live markdown
+// and autolinked) and a long GitHub link lost its closing parenthesis. An entry is bounded inside its code span and, when the list is over budget, left out whole.
+test('summarySections: follow-up entries are never cut mid-line, a long URL stays inside its code span', () => {
+  const state = stateWith([[item()]]);
+  const long = summarySections(state, { outcome: 'merged', built: 'x', followups: [{ id: 'R1-S3', title: 'Later', url: `https://evil.example/${'a'.repeat(12000)}` }] });
+  const fu = section(long, '### Follow-up issues');
+  const urlLine = fu.split('\n').find((l) => l.includes('Later'));
+  assert.equal(urlLine.split('`').length - 1, 2, 'the code span is still closed');
+  assert.ok(urlLine.length < 1000, 'the URL is bounded');
+  const many = Array.from({ length: 150 }, (_, i) => ({ id: `R1-S${i}`, title: `Follow-up ${i} ${'t'.repeat(90)}`, url: `https://github.com/o/r/issues/${i + 1}` }));
+  const lines = section(summarySections(state, { outcome: 'merged', built: 'x', followups: many }), '### Follow-up issues').split('\n').filter((l) => l.startsWith('- '));
+  assert.ok(lines.length > 0 && lines.length < 150, 'over budget: some entries are left out');
+  for (const l of lines) assert.match(l, /^- \*\*R1-S\d+\*\* \[[^\]]+\]\(https:\/\/github\.com\/o\/r\/issues\/\d+\)$/, 'every shown entry is whole');
+  assert.ok(lines.at(-1).includes('R1-S149'), 'the newest entry is kept');
+});
+
+// Failure caught (#1200 R2-B5): a GitHub follow-up URL of any length was rendered whole; with `cut: false` the newest entry alone over the budget made the fitter drop every follow-up, the normal ones too.
+test('summaryComment: one follow-up with a huge GitHub URL is bounded and does not remove the other follow-ups', () => {
+  const s = stateWith([[]]);
+  const out = summaryComment(s, { outcome: 'merged', built: 'x', followups: [
+    { id: 'R1-S1', title: 'Normal', url: 'https://github.com/o/r/issues/1', number: 1 },
+    { id: 'R1-S2', title: 'Huge', url: `https://github.com/o/r/${'a'.repeat(10001)}` },
+  ] });
+  const fu = section(out, '### Follow-up issues');
+  assert.ok(fu.includes('[Normal](https://github.com/o/r/issues/1)'), fu);
+  assert.ok(fu.includes('Huge'), fu);
+  assert.ok(fu.length < 2000, fu.length);
+});
+
+// Failure caught (#1200 R2-B6): the owner rulings were listed before the model proofs and the side budget drops from the front, so many proof lines hid the newest owner ruling.
+test('summaryComment: over the side budget the model proofs go before an owner ruling', () => {
+  const owned = item({ id: 'R16-B1', round: 16, final: { ...final('ACCEPT', 'owner', 'owner said so'), ownerQuote: `keep this owner quote ${'q'.repeat(250)}` } });
+  const s = stateWith([[owned]]);
+  const modelProofs = Array.from({ length: 30 }, (_, i) => ({ transcript: `/t/${i}-${'p'.repeat(250)}.jsonl`, models: { 'claude-fable-5-1': 3 } }));
+  const out = section(summaryComment(s, { outcome: 'merged', built: 'x', modelProofs }), '### Outliers');
+  assert.ok(out.includes('q'.repeat(250)), 'the owner ruling is kept in full');
 });
