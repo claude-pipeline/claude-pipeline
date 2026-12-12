@@ -21,7 +21,7 @@ const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'),
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feat', baseRefName: 'main', headRefOid: sha('b') } },
   ME, REPO,
   { match: '^api repos/acme/widgets/pulls/12/commits', stdoutJson: commits },
-  { match: '^api repos/acme/widgets/pulls/12\\b', ...(pullSeq === undefined ? {} : { stdoutJsonSeq: pullSeq.map((st) => ({ number: PR, created_at: T('09:00'), draft: false, state: st, head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } })) }), stdoutJson: { number: PR, created_at: T('09:00'), draft: false, ...(state === undefined ? {} : { state }), ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } } },
+  { match: '^api repos/acme/widgets/pulls/12\\b', ...(pullSeq === undefined ? {} : { stdoutJsonSeq: pullSeq.map((st) => ({ number: PR, created_at: T('09:00'), draft: false, state: st, head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } })) }), stdoutJson: { number: PR, created_at: T('09:00'), draft: false, state: state ?? 'open', ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } } },
   timelineFail ? { match: '^api repos/acme/widgets/issues/12/timeline', code: 1, stderr: 'gh: HTTP 502' } : { match: '^api repos/acme/widgets/issues/12/timeline', stdoutJson: TIMELINE },
   { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: runsReply ?? { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
   { match: '^api repos/acme/widgets/issues/12/comments --paginate', ...(commentsSeq === undefined ? { stdoutJson: comments } : { stdoutJsonSeq: commentsSeq }) },
@@ -247,4 +247,24 @@ test('R1-F2: a rebase that drops the pushed head from the commit list (only unpr
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R2-B1: a PR re-read that answers no state (an empty reply) is no verdict: the earlier line is kept', () => {
+  // failure caught: the re-read after the run listing passed on a null reply, the now-unlinked runs gave a clean empty result, and the earlier line was erased
+  const fake = gh({ runs: unlinked, pullSeq: ['open', undefined], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R2-B2: runs since the PR was created that GitHub linked to no PR at all (closed and reopened during the reads) are no verdict: the earlier line is kept', () => {
+  // failure caught: both state reads said open, but every listed run was unlinked (read while the PR was closed), so the clean empty result erased the earlier line
+  const fake = gh({ runs: unlinked, pullSeq: ['open', 'open'], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+  const bare = gh({ runs: unlinked, comments: [] });
+  const r2 = summary(true, bare);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.match(r2.json.warnings.join('\n'), /none of the workflow runs since the PR was created/);
 });
