@@ -588,6 +588,22 @@ test('R7-B1: a run shared by #7 and another PR, earlier on the head than the rea
   assert.equal(repo.totals.pushesWhileReady, 0);
 });
 
+test('#1125: a run shared by #7 and #8 that started after #7\'s own run on the head does not hide the push that own run proves', () => {
+  // failure caught: recording only the SHA of the shared run turned a confirmed push while ready (#7\'s own run on the head at 10:30) into an unchecked head because another workflow joined it at 10:40 linked to both PRs
+  const shared = run(3501, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('10:40'), run_started_at: T('10:40'), updated_at: plus(T('10:40'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3501/jobs', stdoutJson: { total_count: 1, jobs: [job(T('10:40'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [1, [sha('3').slice(0, 12)], 0]);
+});
+
 test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no heavy run), still leaves its head out of the count', () => {
   // failure caught: a run linked to a PR that was never read (#8 has no heavy run) was skipped before its head was recorded for #7, so a later ready-time run on that head was reported as a push made without redrafting
   const shared = run(3301, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('09:45'), run_started_at: T('09:45'), updated_at: plus(T('09:45'), 0.5) });
