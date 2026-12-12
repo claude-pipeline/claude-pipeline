@@ -168,6 +168,7 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
   const ownerOf = new Map(); // run -> PR number
   const sharedHeads = new Map(); // PR number -> heads of the runs it was linked to that no PR owns (shared, or tied to an unreadable PR): possibly the first run of the head
   const sharedRunsOf = new Map(); // PR number -> those runs themselves (with their times): evidence that a new head ran in a draft interval, never cost or class
+  const unowned = []; // runs with no single owner, handled once every owned run is known (see below)
   for (const run of listed) {
     if (run.event !== 'pull_request') continue;
     const links = linksOf(run);
@@ -180,8 +181,25 @@ export function readRepoUsage({ gh, slug, sinceMs, workflows = [], maxCalls, rat
     }
     if (!blocked && accepting.length === 1) { ownerOf.set(run, accepting[0]); if (kept.has(run)) prOfRun.set(run.id, accepting[0]); continue; }
     // no single owner: the run is charged to none, yet it may be the first run of its head on every read PR that existed when it started (a PR that was not read does not stop that)
-    if (run.head_sha) for (const n of accepting) { if (!sharedHeads.has(n)) sharedHeads.set(n, []); sharedHeads.get(n).push(run.head_sha); if (!sharedRunsOf.has(n)) sharedRunsOf.set(n, []); sharedRunsOf.get(n).push(run); }
+    if (run.head_sha) unowned.push({ run, accepting });
     if (!blocked && kept.has(run) && links.length > 0) { if (accepting.length === 0) predating += 1; else shared += 1; }
+  }
+  // a shared run that started AFTER the first run already attributed solely to that PR on that head cannot be the head's first run there: the head stays judged (a push that run proved stays a push)
+  const firstOwned = new Map(); // `${PR}:${head}` -> start of the earliest run charged solely to that PR on that head
+  for (const [run, n] of ownerOf) {
+    const at = Date.parse(run.created_at);
+    if (!run.head_sha || !Number.isFinite(at)) continue;
+    const key = `${n}:${run.head_sha}`;
+    if (!(firstOwned.get(key) <= at)) firstOwned.set(key, at);
+  }
+  for (const { run, accepting } of unowned) {
+    for (const n of accepting) {
+      if (!sharedRunsOf.has(n)) sharedRunsOf.set(n, []);
+      sharedRunsOf.get(n).push(run);
+      if (firstOwned.get(`${n}:${run.head_sha}`) < Date.parse(run.created_at)) continue;
+      if (!sharedHeads.has(n)) sharedHeads.set(n, []);
+      sharedHeads.get(n).push(run.head_sha);
+    }
   }
   // a head that also has a pull_request run GitHub did not link to any PR: which run came first on it cannot be proven, so it is not judged (see analysePrUsage)
   const unlinkedPrRuns = listed.filter((r) => r.event === 'pull_request' && (r.pull_requests ?? []).length === 0 && r.head_sha);
