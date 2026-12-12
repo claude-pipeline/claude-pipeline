@@ -305,7 +305,9 @@ test('ci-wait (R1-B2): a pipeline.yml that exists but is invalid is a config err
   none.write('README.md', 'x');
   none.commit('init');
   const ok = await go(none);
-  assert.equal(ok.output.verdict, 'passed', JSON.stringify(ok.output));
+  // no config: ran without a config error; the red non-required check is still caught (#1186), so the verdict is `failed`, not a silent pass
+  assert.equal(ok.output.verdict, 'failed', JSON.stringify(ok.output));
+  assert.equal(ok.output.failures[0].source, 'unrequired');
 });
 
 test('meta: the usage names the new output fields and verdict', () => {
