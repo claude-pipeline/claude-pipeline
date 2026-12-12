@@ -636,6 +636,47 @@ test('approve: the confirmation shows command and arguments (R2-B1); a hidden or
   assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/);
 });
 
+// R3-S1: the vector form ({ command: 'node', args: [script, ...] }) keeps its trailing arguments off the command string, so dropping the args line from the confirmation would hide them.
+test('approve: the confirmation shows the argument vector of an args-form hook (R3-S1)', async () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  w.settings({ hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'node', args: [f, '--mode', 'respond'] }] }] } });
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'no' });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /command: node\n\s+args: \["[^"\n]*a\.mjs","--mode","respond"\]/);
+});
+
+// R3-B1 / R3-B2: a hook approved before the hidden-character rule must not keep the clicks on, and a character that draws nothing (variation selector) is as hidden as a bidi override.
+test('hidden characters (R3-B1, R3-B2): the check refuses a saved entry that holds one, names the removal step, and invisible variation selectors count', () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  const clean = `node ${posix(f)} --mode respond`;
+  w.settings(hookEntry(clean));
+  assert.equal(w.approve().ok, true);
+  const listFile = dialogHooksFile(w.home);
+  const saved = JSON.parse(readFileSync(listFile, 'utf8'));
+  for (const [name, ch] of [['bidi override', '‮'], ['variation selector', '️'], ['Mongolian free variation selector', '᠋'], ['combining grapheme joiner', '͏']]) {
+    const dirty = `node ${posix(f)} --mode${ch} respond`;
+    w.settings(hookEntry(dirty));
+    writeFileSync(listFile, JSON.stringify({ ...saved, hooks: [{ ...saved.hooks[0], command: dirty }] }));
+    const r = w.check();
+    assert.equal(r.ok, false, name + ': a saved entry does not excuse a hidden character');
+    assert.deepEqual(r.offenders.map((o) => o.kind), ['hidden'], name);
+    assert.match(approveStepFor(r.offenders, { handlers: r.handlers }), /hidden or non-printing character[\s\S]*remove/, name);
+    assert.doesNotMatch(approveStepFor(r.offenders, { handlers: r.handlers }), /double-click/, name);
+    const refused = w.approve({ confirm: () => assert.fail('must be refused before asking') });
+    assert.equal(refused.ok, false, name);
+    assert.match(refused.reason, new RegExp('\\\\u\\{' + ch.codePointAt(0).toString(16) + '\\}'), name + ': spelled out, not rendered');
+  }
+  w.settings(hookEntry(clean));
+  writeFileSync(listFile, JSON.stringify(saved));
+  assert.equal(w.check().ok, true, 'the clean command is still accepted');
+});
+
 test('approveStepFor (R2-B2/B3/B4): a plugin only a project enables goes to the project folder; an approved project hook stays in the list; an unreadable file is told to be fixed', () => {
   const w = world();
   const userSettings = join(w.home, '.claude', 'settings.json');
