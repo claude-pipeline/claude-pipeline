@@ -278,7 +278,8 @@ function fitList(lines, { budget = LIST_BUDGET, cut = true } = {}) {
   const kept = shown.slice(dropped);
   const changed = kept.filter((l, i) => l !== original[dropped + i]).length;
   const what = [dropped > 0 ? `${dropped} older ${dropped === 1 ? 'entry' : 'entries'} left out` : null, changed > 0 ? `${entriesText(changed)} shortened` : null].filter(Boolean);
-  return [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
+  const fitted = [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
+  return listSize(fitted) < listSize(original) ? fitted : original; // never longer than the list itself (a note can outweigh a short list)
 }
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
