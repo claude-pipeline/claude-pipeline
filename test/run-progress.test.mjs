@@ -448,7 +448,7 @@ test('writeRunRecord: a stored record whose bare body fits but whose empty check
   // tips over can still fit with this slightly different growth (#1269: seen once on CI): the bisection asks for both, so the write below always meets a record that is too big.
   const written = (record) => buildOn(readSummaryComment(memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(record)}`, user: { login: 'me' } }]), PR));
   const tips = (n) => tooBig(grown(withLast(n))) && tooBig(written(withLast(n)));
-  // The first length at which both tip the record over: a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
+  // A length at which both tip the record over and one character less does not (gzip sizes are not monotonic, so not necessarily the first): a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
   assert.ok(tips(big.length), 'the longest fixture tips over with the empty checkpoint and with the write');
   assert.ok(!tips(0), 'the shortest fixture does not');
   let lo = 0;
