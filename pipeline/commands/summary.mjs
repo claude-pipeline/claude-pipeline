@@ -22,6 +22,7 @@ import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
 import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { carriedLine, headsOfLine, readyLine } from '../lib/ready-line.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -31,19 +32,6 @@ export const meta = {
 // These stops never reach a review round (verify red three times, Codex out in round 1) or happen after the run's state
 // is no longer the point (a stop on a gate, the owner closing the PR, an outside merge), so there may be no state.json to
 // render from. They still get a comment and a log line: rounds are empty, the verify report (if any) names where it stopped.
-// The generated line summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`. ONE formatter writes it, and the carry
-// reads it back only from the END of the comment, and only when the formatter would write that very line again (so the reader cannot drift from the writer).
-const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
-const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';
-const readyLine = (heads) => `${READY_LEAD}${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')}${READY_TAIL}`;
-// the sha12 heads an earlier line names
-const headsOfLine = (line) => line.slice(line.indexOf(': ', READY_LEAD.length) + 2, line.length - READY_TAIL.length).split(', ');
-const carriedLine = (sections) => {
-  const last = String(sections).trimEnd().split('\n').at(-1);
-  if (!last.startsWith(READY_LEAD) || !last.endsWith(READY_TAIL)) return undefined;
-  const heads = headsOfLine(last);
-  return heads.every((h) => /^[0-9a-f]{12}$/.test(h)) && readyLine(heads) === last ? last : undefined;
-};
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {

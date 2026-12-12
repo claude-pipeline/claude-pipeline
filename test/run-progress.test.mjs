@@ -18,6 +18,37 @@ test('tier 1 finds the real "### Suggestions implemented" heading when a rejecte
   }
   assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
 });
+// Failure caught (#1245): tiers 2 and 3 replaced the kept summary with a note or nothing, which erased the generated ready-PR push line `P summary` writes last and reads back from the end of the sections:
+// a later check that found fewer heads (or none) lost the heads this one had recorded.
+test('the record-only fallback keeps a valid ready-PR push line as the last line in the note and line-only tiers (#1245)', () => {
+  const state = rejectedState();
+  const ciNote = readyLine(['0123456789ab', 'fedcba987654']);
+  const built = 'Hand-written paragraph. '.repeat(25);
+  const seen = { note: 0, lineOnly: 0, empty: 0 };
+  for (let target = 64300; target <= 65000; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, ciNote, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    assert.equal(carriedLine(sectionsOf(mineBody(gh))), ciNote, 'the first write ends with the line');
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    const sections = sectionsOf(mineBody(gh));
+    if (warnings.some((w) => /replaced by a note \(its push line was kept\)/.test(w))) {
+      seen.note += 1;
+      assert.match(sections, /^_\(Summary removed to make room/);
+      assert.ok(sections.endsWith(`\n\n${ciNote}`), 'the note is followed by a blank line and the push line');
+    } else if (warnings.some((w) => /removed, except its push line/.test(w))) {
+      seen.lineOnly += 1;
+      assert.equal(sections, ciNote);
+    } else if (warnings.some((w) => /was removed to make room/.test(w))) {
+      seen.empty += 1;
+      assert.equal(sections, '');
+    } else continue;
+    if (sections !== '') assert.equal(carriedLine(sections), ciNote, 'a later `P summary` reads the line back');
+  }
+  assert.ok(seen.note > 0 && seen.lineOnly > 0 && seen.empty > 0, JSON.stringify(seen));
+});
+
 // R8-F4 / R9: replacing the run record must not drop the merge gate's fail-closed state. An unreadable (invalid) record is replaced by one
 // marked `resumed` (so `P merge` still needs the owner's word), a record from a newer CLI that is seen is not overwritten, and a write whose re-read
 // sees a `resumed` mark carries it over. The re-read is NOT atomic (GitHub has no conditional edit): the durable evidence is the append-only
@@ -32,6 +63,7 @@ import { addRound, emptyState } from '../pipeline/lib/state.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, sectionsOf, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { carriedLine, readyLine } from '../pipeline/lib/ready-line.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
