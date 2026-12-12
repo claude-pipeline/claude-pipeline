@@ -1586,6 +1586,36 @@ test('R1-B4: through the real hook entry, `pipeline live-db apply` is refused fr
   assert.equal(wrapped.decision, 'deny');
 });
 
+test('#1217: the subagent live-db-apply refusal judges the program, not any word that spells pipeline', async (t) => {
+  // Failure caught: a subagent's read-only search that names pipeline / live-db / apply as arguments (`git grep -e pipeline -e live-db -e apply`) refused as if it were `pipeline live-db apply`.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-program-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply']) {
+    assert.equal(verdict(command).decision, 'allow', command);
+  }
+  for (const command of [
+    `pipeline live-db apply --project ${REF} --file ${FILE}`,
+    `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
+    'node --no-warnings /abs/path/pipeline.mjs live-db apply --pr 3',
+    'cd /repo && pipeline live-db apply --pr 3',
+    'env X=1 pipeline live-db apply --pr 3',
+    `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live-db apply|job start would run/, command);
+  }
+});
+
 test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refused with a pointer to `live-db apply`, and the owner\'s go is not spent', async (t) => {
   // Failure caught: a go approved by a link nobody checked (a local-only commit gives a 404) being spent through apply_migration, which cannot check that the link opens.
   const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
