@@ -202,6 +202,12 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'REINDEX DATABASE with options': ['reindex (verbose) database d;\n', /REINDEX DATABASE/],
     'REINDEX SYSTEM CONCURRENTLY': ['reindex system concurrently d;\n', /REINDEX SYSTEM/],
     'ALTER TABLE DETACH PARTITION CONCURRENTLY': ['alter table t detach partition p concurrently;\n', /DETACH PARTITION/],
+    'REINDEX with a long option list, CONCURRENTLY after TABLE': ['reindex (verbose, tablespace pg_default) table concurrently t;\n', /REINDEX/],
+    'REINDEX with the CONCURRENTLY option': ['reindex (concurrently true) table t;\n', /REINDEX/],
+    'CLUSTER VERBOSE': ['cluster verbose;\n', /CLUSTER/],
+    'CLUSTER (VERBOSE)': ['cluster (verbose);\n', /CLUSTER/],
+    'DISCARD ALL': ['discard all;\n', /DISCARD ALL/],
+    'ALTER DATABASE SET TABLESPACE': ['alter database appdb set tablespace appspace;\n', /SET TABLESPACE/],
     'VACUUM': ['vacuum (analyze) t;\n', /VACUUM/],
     'ALTER SYSTEM': ["alter system set work_mem = '64MB';\n", /ALTER SYSTEM/],
     'CREATE DATABASE': ['create database d;\n', /CREATE DATABASE/],
@@ -217,6 +223,7 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     assert.equal(r.output.reason, 'no-transaction', what);
     assert.match(r.output.message, kind, what);
     assert.match(r.output.message, /owner applies/, what);
+    assert.doesNotMatch(r.output.message, /apply_migration/, `${what}: no unwrapped-fallback promise`);
     assert.equal(s.supabase.calls.length + s.supabase.probes.length, 0, `${what}: supabase never ran, the go was not claimed`);
   }
   // allowed: the words in a comment, a string, an identifier, a dollar-quoted body; statements that are fine in a transaction (CLUSTER t, REFRESH … CONCURRENTLY, ALTER TYPE … ADD VALUE, a plain REINDEX TABLE)
@@ -228,6 +235,7 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'create table vacuum_log (c int);\ncomment on table vacuum_log is \'cluster\';\n',
     "select 'reindex database d; alter table t detach partition p concurrently';\n-- reindex schema public;\n",
     'alter table t detach partition p;\nreindex index i;\nreindex (verbose) table t;\n',
+    'reindex (concurrently false) table t;\ncreate index on app.concurrently (c);\nalter table parent detach partition app.concurrently;\ndiscard plans;\ncluster verbose t;\ncluster (verbose) t using i;\n',
     'cluster t using i;\nrefresh materialized view concurrently m;\nalter type e add value \'x\';\nreindex table t;\n',
   ];
   for (const sql of fine) {

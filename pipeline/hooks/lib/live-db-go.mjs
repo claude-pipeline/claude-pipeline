@@ -122,10 +122,11 @@ export function migrationTxControlProblem(sql) {
   return null;
 }
 
-// #1199: `live-db apply` runs the file inside its own BEGIN … COMMIT, and Postgres always rejects some statements in a transaction block: CREATE / DROP INDEX CONCURRENTLY, REINDEX … CONCURRENTLY, VACUUM, ALTER SYSTEM,
-// REINDEX SCHEMA / DATABASE / SYSTEM, ALTER TABLE … DETACH PARTITION … CONCURRENTLY, CREATE / DROP DATABASE, CREATE / DROP TABLESPACE and a bare CLUSTER. Such a file would fail only after the owner's go was claimed, so it is refused before. Matched at the start of a statement, on the tokenizer's words, so the text in
-// a comment, a string or a dollar-quoted body never counts. (REFRESH MATERIALIZED VIEW CONCURRENTLY, ALTER TYPE … ADD VALUE and CLUSTER <table> are fine in a transaction.) Text the tokenizer does not understand is left to
-// migrationTxControlProblem, which refuses it. -> a reason | null
+// #1199: `live-db apply` runs the file inside its own BEGIN … COMMIT, and Postgres always rejects some statements in a transaction block: CREATE / DROP INDEX CONCURRENTLY, REINDEX … CONCURRENTLY, REINDEX SCHEMA /
+// DATABASE / SYSTEM, ALTER TABLE … DETACH PARTITION … CONCURRENTLY, VACUUM, ALTER SYSTEM, ALTER DATABASE … SET TABLESPACE, CREATE / DROP DATABASE, CREATE / DROP TABLESPACE, DISCARD ALL and a CLUSTER without a table.
+// Such a file would fail only after the owner's go was claimed, so it is refused before. Matched on the tokenizer's words at fixed positions of a statement, so the text in a comment, a string or a dollar-quoted body never
+// counts. Forms Postgres refuses only under some conditions (a subscription's slot options, a COMMIT inside a DO block) are not checked. (REFRESH MATERIALIZED VIEW CONCURRENTLY, ALTER TYPE … ADD VALUE and CLUSTER <table>
+// are fine in a transaction.) Text the tokenizer does not understand is left to migrationTxControlProblem, which refuses it. The only route named is the owner applying the file. -> a reason | null
 export function migrationNoTxProblem(sql) {
   const tok = tokenizeSql(sql);
   if (!tok.ok) return null;
@@ -133,22 +134,48 @@ export function migrationNoTxProblem(sql) {
   for (const [i, st] of stmts.entries()) {
     const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
     const [w0, w1, w2] = words;
+    // an optional `( option [value], … )` list right after the first word: its tokens, and the index of the first token after it
+    let opts = [];
+    let after = 1;
+    if (st[1]?.v === '(' && st[1].t === 'punct') {
+      let close = 2;
+      while (close < st.length && st[close].v !== ')') close += 1;
+      opts = st.slice(2, close);
+      after = close + 1;
+    }
+    // is the boolean option NAME turned on in the list? (no value, or anything but false / off / 0)
+    const optionOn = (name) => {
+      const at = opts.findIndex((t, j) => t.t === 'word' && t.v.toUpperCase() === name && (j === 0 || opts[j - 1].v === ','));
+      if (at < 0) return false;
+      const v = opts[at + 1];
+      if (!v || v.v === ',') return true;
+      return !['FALSE', 'OFF', '0', "'FALSE'", "'OFF'", "'0'"].includes(v.v.toUpperCase());
+    };
     let kind = null;
-    if (w0 === 'CREATE' && (w1 === 'INDEX' || (w1 === 'UNIQUE' && w2 === 'INDEX')) && words.slice(2, 6).includes('CONCURRENTLY')) kind = w1 === 'UNIQUE' ? 'CREATE UNIQUE INDEX CONCURRENTLY' : 'CREATE INDEX CONCURRENTLY';
+    if (w0 === 'CREATE' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'CREATE INDEX CONCURRENTLY';
+    else if (w0 === 'CREATE' && w1 === 'UNIQUE' && w2 === 'INDEX' && words[3] === 'CONCURRENTLY') kind = 'CREATE UNIQUE INDEX CONCURRENTLY';
     else if (w0 === 'DROP' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'DROP INDEX CONCURRENTLY';
     else if (w0 === 'REINDEX') {
-      // the target keyword follows the optional ( option, … ) list; SCHEMA / DATABASE / SYSTEM are refused in a transaction block with or without CONCURRENTLY
-      let j = 1;
-      if (st[1]?.v === '(') { while (j < st.length && st[j].v !== ')') j += 1; j += 1; }
-      if (['SCHEMA', 'DATABASE', 'SYSTEM'].includes(words[j])) kind = `REINDEX ${words[j]}`;
-      else if (words.slice(1, 8).includes('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
-    }
-    else if (w0 === 'ALTER' && w1 === 'TABLE' && words.some((w, j) => w === 'DETACH' && words[j + 1] === 'PARTITION' && words.slice(j + 3).includes('CONCURRENTLY'))) kind = 'ALTER TABLE … DETACH PARTITION … CONCURRENTLY';
-    else if (w0 === 'VACUUM') kind = 'VACUUM';
+      // REINDEX [( options )] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] name: SCHEMA / DATABASE / SYSTEM are refused in a transaction block with or without CONCURRENTLY
+      const target = words[after];
+      if (['SCHEMA', 'DATABASE', 'SYSTEM'].includes(target)) kind = `REINDEX ${target}`;
+      else if (words[after + 1] === 'CONCURRENTLY' || optionOn('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
+    } else if (w0 === 'ALTER' && w1 === 'TABLE') {
+      // … DETACH PARTITION <name> CONCURRENTLY: the keyword is the statement's last word and is not the name's last part (`app.concurrently`)
+      const d = words.findIndex((w, j) => w === 'DETACH' && words[j + 1] === 'PARTITION');
+      const last = st.length - 1;
+      if (d >= 0 && last >= d + 3 && words[last] === 'CONCURRENTLY' && st[last - 1].v !== '.') kind = 'ALTER TABLE … DETACH PARTITION … CONCURRENTLY';
+    } else if (w0 === 'VACUUM') kind = 'VACUUM';
     else if (w0 === 'ALTER' && w1 === 'SYSTEM') kind = 'ALTER SYSTEM';
+    else if (w0 === 'ALTER' && w1 === 'DATABASE' && words.some((w, j) => w === 'SET' && words[j + 1] === 'TABLESPACE')) kind = 'ALTER DATABASE … SET TABLESPACE';
+    else if (w0 === 'DISCARD' && w1 === 'ALL') kind = 'DISCARD ALL';
     else if ((w0 === 'CREATE' || w0 === 'DROP') && (w1 === 'DATABASE' || w1 === 'TABLESPACE')) kind = `${w0} ${w1}`;
-    else if (w0 === 'CLUSTER' && st.length === 1) kind = 'CLUSTER (without a table)';
-    if (kind !== null) return `statement ${i + 1} of ${stmts.length} (${kind}) cannot run inside a transaction block, and the apply wrapper runs the file in one: the owner applies this file, or it goes through the apply_migration fallback, which does not wrap it`;
+    else if (w0 === 'CLUSTER') {
+      // CLUSTER [VERBOSE | ( options )] [table [USING index]]: nothing after the options is the database-wide form
+      const rest = words[after] === 'VERBOSE' && after === 1 ? 2 : after;
+      if (st.length === rest) kind = 'CLUSTER (without a table)';
+    }
+    if (kind !== null) return `statement ${i + 1} of ${stmts.length} (${kind}) cannot run inside a transaction block, and the apply wrapper runs the file in one: the owner applies this file`;
   }
   return null;
 }
