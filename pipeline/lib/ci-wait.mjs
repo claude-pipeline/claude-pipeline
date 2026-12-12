@@ -54,7 +54,7 @@
 // A check nobody requires can still be required by the repo's own merge script (EW's path-gated `Embed probe`, #1186). So before
 // `passed`, a CURRENT failed non-required check run or status of the head (same bad set as a required one, judged by the same era
 // helpers: the latest non-skipped run per name; a failure that predates ready or was superseded by a run still active is not current;
-// one superseded by an attempt that has finished without re-running it stands) ends the wait `failed`, its `failures` entry marked
+// one superseded by an attempt that has finished without re-running it stands; while that attempt still runs the wait goes on, bounded by --timeout) ends the wait `failed`, its `failures` entry marked
 // source: 'unrequired'. A pinned required identity covers only its own app's producers: another app's failure of that name counts.
 // Pending, cancelled, skipped and neutral ones never change the verdict.
 // Freshness of a check run = its workflow run's created_at (else the run's own completed_at / started_at); of a status = its
@@ -362,10 +362,11 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   const passStatuses = new WeakMap(); // evaluate() result -> its passing commit statuses (their Actions run is read lazily, see markStatusRuns)
   const passUnresolved = new WeakSet(); // evaluate() results with a passing status whose Actions run could not be read (predatesReady: null)
   const statusBasis = new WeakMap(); // evaluate() result -> the commit status it rests on (for the status re-read and its evidence)
-  const evaluate = async (identity, obs, pr) => {
+  const evaluate = async (identity, obs, pr, promote = null) => {
     const producers = [];
     for (const run of latestRuns(obs.checkRuns, identity.name, identity.appId)) {
-      const state = await runState(run, pr);
+      let state = await runState(run, pr);
+      if (state === 'superseded' && promote !== null) state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
       producers.push({ state, url: run.html_url ?? null, ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
     }
     const status = latestStatus(obs.statuses, identity.name);
@@ -494,37 +495,45 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   };
 
   // The head's non-required checks whose latest result is a CURRENT failure, judged by evaluate() like a required one: state 'fail'
-  // counts (stale-fail = predates ready, cancelled, pending and skips do not), and so does a check run's 'superseded' failure once the
-  // workflow run of its suite is no longer active (a later attempt that finished without re-running it never replaces it; while it still
-  // runs it may, as for a status, whose supersession already requires an active newer run). Only producers an identity does not cover are
-  // judged: an unpinned identity covers its name, a pin only that app's check runs and its known bot's statuses (as evaluate reads them),
-  // so another app's failure of a pinned name is unrequired. Skipped runs are left out before the latest run per name is taken, as in
+  // counts (stale-fail = predates ready, cancelled, pending and skips do not). A check run's 'superseded' failure (a later attempt of its
+  // workflow run began after it) counts once that attempt has finished without re-running it (turned into 'fail' before evaluate picks the
+  // worst producer, so a pending status of the same name cannot hide it); while the attempt still runs it may yet replace it, so the name
+  // is `holding` and the wait goes on (a status's supersession already requires an active newer run). The suite's workflow runs are read
+  // fresh here, once per suite per call: the cached snapshot may predate the attempt finishing. Only producers an identity does not cover
+  // are judged: an unpinned identity covers its name, a pin only that app's check runs and its known bot's statuses (as evaluate reads
+  // them; the latest status per context is taken first, so a covered newer success still replaces another creator's older failure), so
+  // another app's failure of a pinned name is unrequired. Skipped runs are left out before the latest run per name is taken, as in
   // otherChecks: a later no-op run must not hide a red one.
   const unrequiredFailures = async (obs, identities, pr) => {
     const covers = (name, appId, bot) => identities.some((i) => i.name === name && (i.appId === null || (appId !== undefined && i.appId === appId) || (bot !== undefined && KNOWN_APP_BOTS[i.appId] === bot)));
+    const contexts = [...new Set(obs.statuses.map((x) => x?.context))].filter((c) => typeof c === 'string');
     const judged = {
       checkRuns: obs.checkRuns.filter((r) => !(r?.status === 'completed' && r.conclusion === 'skipped') && !covers(r?.name, r?.app?.id ?? null)),
-      statuses: obs.statuses.filter((x) => !covers(x?.context, undefined, x?.creator?.login)),
+      statuses: contexts.map((c) => latestStatus(obs.statuses, c)).filter((x) => !covers(x.context, undefined, x.creator?.login)),
     };
     const names = [...new Set([...judged.checkRuns.map((r) => r?.name), ...judged.statuses.map((x) => x?.context)])].filter((n) => typeof n === 'string');
-    const finishedLater = async (name) => {
-      for (const run of latestRuns(judged.checkRuns, name, null)) {
-        if (run.status !== 'completed' || !BAD.has(run.conclusion) || (await failureEra(run, pr)) !== 'superseded') continue;
+    const fresh = new Map(); // suite id -> is any workflow run of it still active (read fresh)
+    const holding = new Set();
+    const promote = async (run) => {
+      const suite = run.check_suite?.id;
+      if (suite === undefined || suite === null) return 'superseded';
+      if (!fresh.has(suite)) {
         try {
-          await suiteCreated(run); // fills the cache
+          fresh.set(suite, (await readers.suiteRuns(suite)).some((w) => ACTIVE_WORKFLOW_RUN.has(w?.status)));
         } catch {
-          return true; // unreadable: the failure is reported rather than waited on, as failureEra does
+          fresh.set(suite, false); // unreadable: the failure is reported rather than waited on, as failureEra does
         }
-        if (!suiteCache.get(run.check_suite.id).workflowRuns.some((w) => ACTIVE_WORKFLOW_RUN.has(w?.status))) return true;
       }
-      return false;
+      if (!fresh.get(suite)) return 'fail';
+      holding.add(run.name);
+      return 'superseded';
     };
-    const out = [];
+    const failures = [];
     for (const name of names) {
-      const s = await evaluate({ name, appId: null, source: 'unrequired' }, judged, pr);
-      if (s.state === 'fail' || (s.state === 'superseded' && !statusBasis.has(s) && (await finishedLater(name)))) out.push(s.state === 'fail' ? s : { ...s, state: 'fail' });
+      const s = await evaluate({ name, appId: null, source: 'unrequired' }, judged, pr, promote);
+      if (s.state === 'fail') failures.push(s);
     }
-    return out;
+    return { failures, holding: [...holding].filter((n) => !failures.some((f) => f.name === n)) };
   };
 
   const statusEvidenceOf = (failures) => failures.map((f) => statusBasis.get(f)).filter(Boolean).map((x) => ({ context: x.context, id: x.id ?? null, state: x.state, createdAt: x.created_at ?? null }));
@@ -735,11 +744,16 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (again.isDraft) return result(EXIT.FAILED, 'draft', { message: 'the PR went back to draft' });
     if ((again.base ?? null) !== base) return baseChanged(again.base);
     if (unverified) return unverifiedResult();
-    const unrequired = await unrequiredFailures(obs, identities, pr);
+    const { failures: unrequired, holding } = await unrequiredFailures(obs, identities, pr);
     if (unrequired.length > 0) {
       const rechecked = await confirmStatusFailures(unrequired);
       if (rechecked !== undefined) return rechecked;
       return failedResult(`failed: ${unrequired.map((s) => `${s.name}=${s.state}${s.url ? ` (${s.url})` : ''}`).join('; ')} (not a required check on this branch: a check the repo's own merge command may require)`, unrequired);
+    }
+    // a superseded non-required failure whose later attempt still runs: it may yet be replaced, so keep waiting (bounded by --timeout like a required superseded state)
+    if (holding.length > 0) {
+      if (elapsed() >= timeoutMs) return result(EXIT.FAILED, 'timeout', { message: `still waiting after ${Math.round(elapsed() / 1000)}s: a later attempt of the workflow run is still running and the failed non-required check(s) it superseded may yet be replaced: ${holding.join(', ')}` });
+      return null;
     }
     const others = await otherChecks(obs, identities);
     const owedNote = notOwed.length > 0 ? { notOwed } : {};
