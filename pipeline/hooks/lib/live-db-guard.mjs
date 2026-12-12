@@ -1272,10 +1272,10 @@ const closesFd = (r) => /^[<>]&$/.test(String(r.op)) && /^&?-$/.test(String(r.ta
 const opensDescriptor = (r) => /^<\(/.test(String(r.target ?? '')) || r.op === '<>'
   || (/^[<>]&$/.test(String(r.op)) && !closesFd(r) && (r.op === '<&' || stdinFd(r)))
   || (!['<<', '<<<'].includes(r.op) && stdinDescriptorTarget(String(r.target ?? '')));
-// (R16: an `exec` redirect in any direction, or a redirect on a shell / source / dot command itself, whose target holds an expansion opens a descriptor the line does not show: no variable is resolved)
+// (R16 / R17: an `exec` redirect in any direction, or a redirect on a shell / source / dot command itself or on a group, subshell or loop closer (no argv), whose target holds an expansion opens a descriptor the line does not show: no variable is resolved)
 const expandedTarget = (r) => !['<<', '<<<'].includes(r.op) && !closesFd(r) && /[$`]/.test(String(r.target ?? ''));
 const cmdOpensHiddenFd = (c) => (c.redirects ?? []).some((r) => opensDescriptor(r)
-  || ((execCommand(c) || launchesShell(c)) && expandedTarget(r))
+  || ((execCommand(c) || launchesShell(c) || !c.argv?.length) && expandedTarget(r))
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
 const hiddenFdCache = new WeakMap();
