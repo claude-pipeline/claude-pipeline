@@ -22,6 +22,7 @@ import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
 import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { RELEASE_OUTCOMES, releaseIssues } from '../lib/issue-claim.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -160,6 +161,8 @@ export const run = guarded(async (argv, ctx) => {
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
+    // A run that stopped without a merge gives its issues back (the in-progress claim of `P issues claim`); a failure here is only a warning.
+    if (RELEASE_OUTCOMES.includes(outcome)) warnings.push(...releaseIssues(gh, pr).warnings);
     const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;
     const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: shown === null ? null : costReport(shown), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
     if (ciUsage.field) output.pushedWhileReady = ciUsage.field;

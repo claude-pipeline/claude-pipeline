@@ -37,13 +37,47 @@ function summaryState() {
   return addRound(s, { n: 2, fromHead: 'b', toHead: 'c', contentHashAtToHead: 'h2', items: [] });
 }
 
-const summaryGh = (existing = []) => createFakeGh([
+const summaryGh = (existing = [], before = []) => createFakeGh([
+  ...before,
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget' } },
   ME, REPO,
   { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: existing },
   { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
 ]);
+
+const closingRefs = { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [{ number: 170, repository: { name: 'widgets', owner: { login: 'acme' } } }] } };
+function releaseRun(outcome, extra = []) {
+  const repo = createTmpRepo();
+  repo.write('.claude/pipeline.yml', pipelineYml());
+  repo.write('.gitignore', '.review/\n');
+  repo.commit('init');
+  saveState(repo.dir, summaryState());
+  const fake = summaryGh([], [...extra, closingRefs, { match: '^issue edit ', code: 0 }]);
+  return { r: cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake }), edits: () => fake.lines().filter((l) => l.startsWith('issue edit')) };
+}
+
+test('summary: a parked / stopped / closed outcome removes in-progress from the closed issues; awaiting-owner-merge does not', () => {
+  // failure caught: a parked PR keeps the claim forever (picks skip an issue nobody builds), or a PR waiting for the owner loses it
+  for (const outcome of ['needs-human', 'blocked', 'stopped', 'closed']) {
+    const { r, edits } = releaseRun(outcome);
+    assertExit(r, 0, `${outcome}: ${r.stderr}`);
+    assert.deepEqual(edits(), ['issue edit 170 --remove-label in-progress'], outcome);
+  }
+  for (const outcome of ['awaiting-owner-merge', 'awaiting-review', 'merged']) {
+    const { r, edits } = releaseRun(outcome);
+    assertExit(r, 0, `${outcome}: ${r.stderr}`);
+    assert.deepEqual(edits(), [], outcome);
+  }
+});
+
+test('summary: a failed label removal is a warning, the summary is still written (exit 0)', () => {
+  // failure caught: a GitHub error on the issue turns the stop ritual into exit 3 and the agent-log line is never printed
+  const { r } = releaseRun('needs-human', [{ match: '^issue edit 170 ', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(r, 0, r.stderr);
+  assert.equal(r.json.ok, true);
+  assert.ok(r.json.warnings.some((w) => /could not remove the label from issue #170/.test(w)), r.json.warnings.join('\n'));
+});
 
 test('summary: upserts the marker comment from the state and prints the agent-log line', () => {
   const repo = createTmpRepo();
