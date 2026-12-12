@@ -1,7 +1,7 @@
 // The per-file hard time limit of scripts/test.mjs (#717). A test file that hangs (a wait nobody ends, a child that never exits) would hold a shared
 // machine for hours, so the runner checks the files registered by scripts/lib/file-deadline-preload.mjs every few seconds and stops one that has
 // run past the limit, together with everything it started.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename } from 'node:path';
 
@@ -52,9 +52,53 @@ export function descendantsOf(pid, psText) {
   return order;
 }
 
-// The process table as `ps -A -o pid=,ppid=` prints it ('' when ps cannot run).
-export function psTable() {
-  return spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? '';
+// The process table from a Linux /proc folder, in `ps -A -o pid=,ppid=` form ('' when it cannot be read or is not this process's own: /proc/self must point at
+// process.pid, since a procfs inherited from another PID namespace holds pids that mean other processes to process.kill). /proc/<pid>/stat is
+// `pid (comm) state ppid ...` and comm may hold spaces and parentheses, so the fields are read after the LAST ')'. A process that exits mid-read (ENOENT, ESRCH)
+// is skipped; a row that cannot be read for another reason (EACCES under hidepid, EIO) is written as `<pid> ?`: descendantsOf ignores it, and
+// ancestryUnknown tells a pid whose parent chain runs through it from one the table shows outside the runner.
+export function procTable(procRoot = '/proc') {
+  let names;
+  try {
+    if (readlinkSync(`${procRoot}/self`) !== String(process.pid)) return '';
+    names = readdirSync(procRoot);
+  } catch { return ''; }
+  const rows = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try { stat = readFileSync(`${procRoot}/${name}/stat`, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT' && e?.code !== 'ESRCH') rows.push(`${name} ?`); continue; }
+    const m = /^\s*\S+\s+(\d+)\b/.exec(stat.slice(stat.lastIndexOf(')') + 1));
+    if (m) rows.push(`${name} ${m[1]}`);
+  }
+  return rows.join('\n');
+}
+
+// True when the table cannot say where a LIVE pid sits: walking up from pid through the parent links reaches a pid with no row (hidepid=2 hides the /proc entry) or a `<pid> ?` row (an unreadable /proc entry). The caller has just seen the pid alive, so a missing row is not an exit. A pid whose chain is listed and readable
+// up to 0 or init is known, even when it ends outside the runner.
+export function ancestryUnknown(pid, psText) {
+  const parent = new Map();
+  const unreadable = new Set();
+  for (const line of String(psText).split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+|\?)\s*$/.exec(line);
+    if (!m) continue;
+    if (m[2] === '?') unreadable.add(Number(m[1])); else parent.set(Number(m[1]), Number(m[2]));
+  }
+  for (let p = pid, hops = 0; hops < 4096; hops++) {
+    if (unreadable.has(p)) return true;
+    if (!parent.has(p)) return p > 1; // a parent with no row (hidden or unlisted) leaves the chain unknown; 0 and init (1) end a listed chain
+    p = parent.get(p);
+  }
+  return false;
+}
+
+// The process table as `ps -A -o pid=,ppid=` prints it. When ps cannot run (missing, denied, empty output) Linux's /proc stands in for it; '' when neither can be read
+// (macOS with no ps), and callers then treat the table as unreadable. `spawn`, `platform` and `procRoot` are test seams.
+export function psTable({ spawn = spawnSync, platform = process.platform, procRoot = '/proc' } = {}) {
+  let text = '';
+  try { text = spawn('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? ''; } catch { /* no ps */ }
+  if (String(text).trim() === '' && platform === 'linux') return procTable(procRoot);
+  return text;
 }
 
 // When pid started, in epoch ms; null when the system cannot say (never throws). POSIX: `ps -o etime=` ([[dd-]hh:]mm:ss, second resolution). Windows: PowerShell's Get-Process.
@@ -75,13 +119,13 @@ export function processStartMs(pid, { platform = process.platform, now = Date.no
 // Kill pid and everything it started. POSIX: children first, then the file's process (so nothing is re-parented to a live parent that restarts it).
 // Windows: taskkill walks the tree itself. When taskkill is missing or fails, or the root is still alive after it, `fallback` (the runner's own handle on that root,
 // e.g. () => child.kill('SIGKILL')) ends the root instead, so a run is never left waiting on a root that was reported stopped (#1189).
-export function killTree(pid, { platform = process.platform, spawn = spawnSync, alive = pidAlive, fallback } = {}) {
+export function killTree(pid, { platform = process.platform, spawn = spawnSync, alive = pidAlive, fallback, ps = () => psTable({ platform }) } = {}) {
   if (platform === 'win32') {
     const r = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' });
     if (fallback && (r?.error || r?.status !== 0 || alive(pid))) fallback();
     return;
   }
-  for (const p of [...descendantsOf(pid, psTable()), pid]) {
+  for (const p of [...descendantsOf(pid, ps()), pid]) {
     try { process.kill(p, 'SIGKILL'); } catch { /* already gone */ }
   }
 }
@@ -93,16 +137,17 @@ export function killTree(pid, { platform = process.platform, spawn = spawnSync, 
 //  - an overdue file that is alive must not have started after it registered (startMs: the pid now belongs to another program), on every platform;
 //  - with `rootPid` (the runner's `node --test` process; POSIX only) it must also descend from it, by the process table.
 // A file is stopped only when its identity is confirmed: a readable start time that is not later than its registration, or (POSIX with rootPid) a readable
-// process table that shows the pid under the runner. When neither can be had (ps or PowerShell missing or denied) the pid is NOT signalled, since it may be an
+// process table (ps, or /proc on Linux when ps cannot run) that shows the pid under the runner; a pid the table shows outside the runner is skipped, unless the table does not list it or an unreadable /proc row sits in its parent chain (then it is unverified). When neither can be had (ps and /proc, or PowerShell, missing or denied) the pid is NOT signalled, since it may be an
 // unrelated program that was handed a dead file's pid: the file is returned as `unverified` (once) and the runner fails the run through the `node --test`
 // process it spawned itself (its pid cannot be reused while the runner has not reaped it), so the limit stays a hard limit. With ps unusable on POSIX that
 // stops the root only (no tree walk); what the root started stays in the runner's process group, so an outer group stop (verify's step timeout, a closed
-// terminal) still reaches it. On Windows taskkill /T walks the tree from that root.
+// terminal) still reaches it. That happens only where neither ps nor /proc can be read (e.g. macOS with no ps); on Linux /proc makes the tree walk work without ps. On Windows taskkill /T walks the tree from that root.
 // `fallback` (the runner's own way to end its `node --test` root) is handed to `kill`: a failed Windows taskkill of a confirmed file then ends the run instead of leaving it waiting (#1189).
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
-export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }), fallback }) {
+export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = () => psTable({ platform }), startMs = (pid) => processStartMs(pid, { platform }), fallback }) {
   const stopped = [];
   let tree; // the runner's descendants (null: the process table could not be read), read once per check and only when a file is overdue
+  let tableText = '';
   let treeRead = false;
   for (const f of runningFiles(registryFile)) {
     const id = `${f.pid}:${f.startedAt}`;
@@ -116,11 +161,13 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
     if (rootPid !== undefined && platform !== 'win32') {
       if (!treeRead) {
         const text = ps();
-        tree = String(text).trim() === '' ? null : new Set(descendantsOf(rootPid, text));
+        tableText = String(text);
+        tree = tableText.trim() === '' ? null : new Set(descendantsOf(rootPid, text));
         treeRead = true;
       }
-      if (tree && !tree.has(f.pid)) continue;
-      treeConfirmed = Boolean(tree);
+      // not under the runner: another program holds the pid now. Unless the table does not list the pid or could not read a link of its parent chain: then it proves nothing either way (unverified below)
+      if (tree && !tree.has(f.pid) && !ancestryUnknown(f.pid, tableText)) continue;
+      treeConfirmed = Boolean(tree) && tree.has(f.pid);
     }
     const ranMs = now - f.startedAt;
     skip.add(f.pid);
