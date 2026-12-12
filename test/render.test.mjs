@@ -7,8 +7,11 @@ import {
   blockedComment,
   awaitingReviewComment,
   agentLogLine,
+  summarySections,
 } from '../pipeline/lib/render.mjs';
 import { emptyState, addRound, decodeFromComment } from '../pipeline/lib/state.mjs';
+import { applyCheckpoint, decodeRecord, emptyRecord } from '../pipeline/lib/run-record.mjs';
+import { summaryBody } from '../pipeline/lib/summary-comment.mjs';
 
 // ---- fixtures -------------------------------------------------------------------------------
 
@@ -778,4 +781,24 @@ test('summaryComment: the soft Tests added line sits under What was built, and i
   const withLine = summaryComment(richState(), { ...richOpts(), testsAdded: 'Tests added: 2 files, 5 cases; changed source lines : test lines = 40 : 90' });
   assert.ok(section(withLine, '### What was built').includes('\n\nTests added: 2 files, 5 cases; changed source lines : test lines = 40 : 90'));
   assert.doesNotMatch(section(summaryComment(richState(), richOpts()), '### What was built'), /Tests added/);
+});
+
+// Failure caught (#1185): on a PR with many review rounds the generated per-round sections grew past GitHub's 65000-character comment limit, `P summary` refused with
+// record-unwritable and the PR got no summary comment and no agent-log line for the rest of its life. The human-readable lists are shortened; the run record is never touched.
+test('summarySections: a PR with 16 long review rounds still fits one comment, newest entries in full, the record unchanged', () => {
+  const long = (tag) => `${tag} ${'because the reviewer traced the call through several modules. '.repeat(16)}`;
+  const rounds = Array.from({ length: 16 }, (_, r) => Array.from({ length: 3 }, (_, k) => item({
+    id: `R${r + 1}-B${k + 1}`, title: `Finding ${r + 1}.${k + 1}`, judge: judge('REJECT', 'high', long('judge')),
+    arbiter: { ruling: 'ACCEPT', confidence: 'high', reasoning: long('arbiter'), transcript: '/t/arb.jsonl' },
+    final: final('ACCEPT', 'arbiter', long('final')), implemented: true,
+  })));
+  const state = stateWith(rounds);
+  const sections = summarySections(state, { outcome: 'blocked', built: 'process-review' });
+  const record = applyCheckpoint(emptyRecord({ repo: 'o/r', pr: 123, branch: 'agent/x', baseRef: 'main' }), { step: 'review', round: 16, head: 'a'.repeat(40) }, { host: 'pc-1', now: Date.UTC(2026, 11, 10) });
+  const { body } = summaryBody({ status: 'absent', sections: '' }, { record, sections });
+  assert.ok(body.length <= 65000, `body is ${body.length} characters`);
+  assert.deepEqual(decodeRecord(body).record, record, 'the encoded record is not shortened');
+  const outliers = section(body, '### Outliers');
+  assert.match(outliers, /older entries? (shortened|left out)/);
+  assert.ok(outliers.includes('**R16-B3**') && outliers.includes('arbiter because the reviewer'), 'the newest ruling is still shown in full');
 });

@@ -211,7 +211,7 @@ function outliersSection(entries, modelProofs, state) {
   for (const p of modelProofs) {
     out.push(`- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
   }
-  return out.length ? out.join('\n') : '_None_';
+  return out.length ? fitList(out).join('\n') : '_None_';
 }
 
 // A follow-up becomes a link only when the URL is plainly a github.com one (no spaces, brackets,
@@ -241,7 +241,33 @@ function followupsSection(entries, followups) {
     );
   }
   if (lines.length === 0) return '_None_';
-  return [...lines, '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+  return [...fitList(lines), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+}
+
+// The summary comment must fit GitHub's 65,536 characters beside the status block and the encoded run record, and the generated lists grow with every review round (#1185).
+// Each list gets a budget: when its entries (oldest first) do not fit, the newest few stay (cut at a generous length), the older ones are cut to one short line, and when even
+// the short lines do not fit the oldest are left out, with a visible note. Only these human-readable lists are shortened; the record marker is never touched.
+const LIST_BUDGET = 10000;
+const KEEP_FULL = 3;
+const KEEP_MAX = 2500;
+const SHORT_ENTRY = 200;
+
+function fitList(lines, noun = 'entries') {
+  const size = (ls) => ls.reduce((n, l) => n + l.length + 1, 0);
+  if (size(lines) <= LIST_BUDGET) return lines;
+  const older = lines.slice(0, Math.max(0, lines.length - KEEP_FULL));
+  const newest = lines.slice(older.length).map((l) => clip(l, KEEP_MAX));
+  let shortened = 0;
+  while (shortened < older.length && size([...older, ...newest]) > LIST_BUDGET) {
+    older[shortened] = clip(older[shortened], SHORT_ENTRY);
+    shortened += 1;
+  }
+  let dropped = 0;
+  while (dropped < older.length && size([...older.slice(dropped), ...newest]) > LIST_BUDGET) dropped += 1;
+  const note = dropped > 0
+    ? `_(${dropped} older ${noun} left out and ${older.length - dropped} shortened, to fit GitHub's comment size limit)_`
+    : `_(${shortened} older ${noun} shortened to fit GitHub's comment size limit)_`;
+  return [note, ...older.slice(dropped), ...newest];
 }
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
@@ -261,11 +287,11 @@ export function summarySections(state, { outcome, built, followups = [], modelPr
     '',
     section('### What was built', (built ? defuse(String(built).trim()) : '_Not provided_') + (typeof testsAdded === 'string' && testsAdded !== '' ? `\n\n${line(testsAdded)}` : '')),
     '',
-    section('### Suggestions implemented', implemented.length ? implemented.join('\n') : '_None_'),
+    section('### Suggestions implemented', implemented.length ? fitList(implemented).join('\n') : '_None_'),
     '',
     section('### Follow-up issues', followupsSection(entries, followups)),
     '',
-    section('### Rejected ideas', rejected.length ? rejected.join('\n') : '_None_'),
+    section('### Rejected ideas', rejected.length ? fitList(rejected).join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
     ...(ciNote ? ['', line(ciNote)] : []),
