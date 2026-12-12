@@ -1,54 +1,3 @@
-// Failure caught (#1244): a rejected finding whose reason quotes the heading put the tier-1 lookup inside that reason (it sits after the real heading), so the list bodies were not replaced,
-// tier 1 did not fit and the write fell to the whole-summary tier, deleting `--built` prose that would have fit.
-test('tier 1 finds the real "### Suggestions implemented" heading when a rejected reason quotes it (#1244)', () => {
-  const state = rejectedState('Keep the ### Suggestions implemented section');
-  const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
-  let kept = 0;
-  for (let target = 64600; target <= 64900; target += 2) {
-    const gh = memoryGh();
-    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
-    assert.match(mineBody(gh), /Keep the ### Suggestions implemented section/, 'the reason is in the first write');
-    const big = bigRecord(target);
-    if (bareLength(big) > 64980) continue;
-    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
-    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
-    kept += 1;
-    assert.match(mineBody(gh), /### What was built\n\nA distinctive hand-written paragraph/, 'the --built text survives');
-    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated lists were replaced');
-  }
-  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
-});
-// Failure caught (#1245): tiers 2 and 3 replaced the kept summary with a note or nothing, which erased the generated ready-PR push line `P summary` writes last and reads back from the end of the sections:
-// a later check that found fewer heads (or none) lost the heads this one had recorded.
-test('the record-only fallback keeps a valid ready-PR push line as the last line in the note and line-only tiers (#1245)', () => {
-  const state = rejectedState();
-  const ciNote = readyLine(['0123456789ab', 'fedcba987654']);
-  const built = 'Hand-written paragraph. '.repeat(25);
-  const seen = { note: 0, lineOnly: 0, empty: 0 };
-  for (let target = 64300; target <= 65000; target += 2) {
-    const gh = memoryGh();
-    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, ciNote, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
-    assert.equal(carriedLine(sectionsOf(mineBody(gh))), ciNote, 'the first write ends with the line');
-    const big = bigRecord(target);
-    if (bareLength(big) > 64980) continue;
-    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
-    const sections = sectionsOf(mineBody(gh));
-    if (warnings.some((w) => /replaced by a note \(its push line was kept\)/.test(w))) {
-      seen.note += 1;
-      assert.match(sections, /^_\(Summary removed to make room/);
-      assert.ok(sections.endsWith(`\n\n${ciNote}`), 'the note is followed by a blank line and the push line');
-    } else if (warnings.some((w) => /removed, except its push line/.test(w))) {
-      seen.lineOnly += 1;
-      assert.equal(sections, ciNote);
-    } else if (warnings.some((w) => /was removed to make room/.test(w))) {
-      seen.empty += 1;
-      assert.equal(sections, '');
-    } else continue;
-    if (sections !== '') assert.equal(carriedLine(sections), ciNote, 'a later `P summary` reads the line back');
-  }
-  assert.ok(seen.note > 0 && seen.lineOnly > 0 && seen.empty > 0, JSON.stringify(seen));
-});
-
 // R8-F4 / R9: replacing the run record must not drop the merge gate's fail-closed state. An unreadable (invalid) record is replaced by one
 // marked `resumed` (so `P merge` still needs the owner's word), a record from a newer CLI that is seen is not overwritten, and a write whose re-read
 // sees a `resumed` mark carries it over. The re-read is NOT atomic (GitHub has no conditional edit): the durable evidence is the append-only
@@ -874,4 +823,78 @@ test('tier 1 replaces only the generated list sections, and only bodies longer t
     assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated Rejected ideas list was replaced');
   }
   assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
+});
+
+// Failure caught (#1244): a rejected finding whose reason quotes the heading put the tier-1 lookup inside that reason (it sits after the real heading), so the list bodies were not replaced,
+// tier 1 did not fit and the write fell to the whole-summary tier, deleting `--built` prose that would have fit.
+test('tier 1 finds the real "### Suggestions implemented" heading when a rejected reason quotes it (#1244)', () => {
+  const state = rejectedState('Keep the ### Suggestions implemented section');
+  const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
+  let kept = 0;
+  for (let target = 64600; target <= 64900; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    assert.match(mineBody(gh), /Keep the ### Suggestions implemented section/, 'the reason is in the first write');
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
+    kept += 1;
+    assert.match(mineBody(gh), /### What was built\n\nA distinctive hand-written paragraph/, 'the --built text survives');
+    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated lists were replaced');
+  }
+  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
+});
+// Failure caught (R1-B1 of #1244): after an author removes Outliers and What was built, the kept sections start with the heading at offset 0; a lookup that needs a preceding newline skipped tier 1
+// and the write fell to the whole-summary tier, deleting the Outcome.
+test('tier 1 still replaces the lists when the kept sections start with the "### Suggestions implemented" heading (#1244)', () => {
+  const state = rejectedState();
+  let kept = 0;
+  for (let target = 64600; target <= 64900; target += 2) {
+    const gh = memoryGh();
+    const trimmed = (room) => {
+      const all = summarySections(state, { outcome: 'merged', built: 'x', room: Math.min(room, 3000) });
+      return all.slice(all.indexOf('### Suggestions implemented'));
+    };
+    writeRunRecord(gh, PR, { record: plain(), sections: () => trimmed, host: 'pc-1', now: NOW });
+    assert.match(sectionsOf(mineBody(gh)), /^### Suggestions implemented/, 'the first write starts with the heading');
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
+    kept += 1;
+    assert.match(mineBody(gh), /### Outcome\n\n\*\*merged\*\*/, 'the Outcome survives');
+    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated lists were replaced');
+  }
+  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
+});
+// Failure caught (#1245): tiers 2 and 3 replaced the kept summary with a note or nothing, which erased the generated ready-PR push line `P summary` writes last and reads back from the end of the sections:
+// a later check that found fewer heads (or none) lost the heads this one had recorded.
+test('the record-only fallback keeps a valid ready-PR push line as the last line in the note and line-only tiers (#1245)', () => {
+  const state = rejectedState();
+  const ciNote = readyLine(['0123456789ab', 'fedcba987654']);
+  const built = 'Hand-written paragraph. '.repeat(25);
+  const seen = { note: 0, lineOnly: 0, empty: 0 };
+  for (let target = 64300; target <= 65000; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, ciNote, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    assert.equal(carriedLine(sectionsOf(mineBody(gh))), ciNote, 'the first write ends with the line');
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    const sections = sectionsOf(mineBody(gh));
+    if (warnings.some((w) => /replaced by a note \(its push line was kept\)/.test(w))) {
+      seen.note += 1;
+      assert.match(sections, /^_\(Summary removed to make room/);
+      assert.ok(sections.endsWith(`\n\n${ciNote}`), 'the note is followed by a blank line and the push line');
+    } else if (warnings.some((w) => /removed, except its push line/.test(w))) {
+      seen.lineOnly += 1;
+      assert.equal(sections, ciNote);
+    } else if (warnings.some((w) => /was removed to make room/.test(w))) {
+      seen.empty += 1;
+      assert.equal(sections, '');
+    } else continue;
+    if (sections !== '') assert.equal(carriedLine(sections), ciNote, 'a later `P summary` reads the line back');
+  }
+  assert.ok(seen.note > 0 && seen.lineOnly > 0 && seen.empty > 0, JSON.stringify(seen));
 });

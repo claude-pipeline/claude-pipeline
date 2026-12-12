@@ -123,9 +123,12 @@ const KEPT_SUMMARY_NOTE = '_(Summary removed to make room for the run record; ru
 // no longer than the note (`_None_`) stays, so the result is never larger than needed.
 const withoutListBodies = (text) => {
   const end = text.lastIndexOf('\n### Outcome');
-  // the heading is a whole line (the renderer writes it after a newline and a body line never starts with `###`), so a reason that quotes it does not count
-  const start = end < 0 ? -1 : text.slice(0, end).lastIndexOf('\n### Suggestions implemented\n\n') + 1;
-  if (start <= 0) return text;
+  // the heading is a whole line (the renderer writes it after a newline and a body line never starts with `###`), so a reason that quotes it does not count;
+  // the first line of the text counts too (sections trimmed to start at it)
+  const head = end < 0 ? '' : text.slice(0, end);
+  const found = head.lastIndexOf('\n### Suggestions implemented\n\n');
+  const start = end < 0 ? -1 : found >= 0 ? found + 1 : head.startsWith('### Suggestions implemented\n\n') ? 0 : -1;
+  if (start < 0) return text;
   const lists = text.slice(start, end).replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)([\s\S]*?)(?=\n### |$)/g, (whole, heading, body) => (body.trim().length > KEPT_LISTS_NOTE.length ? `${heading}${KEPT_LISTS_NOTE}\n` : whole));
   return text.slice(0, start) + lists + text.slice(end);
 };
