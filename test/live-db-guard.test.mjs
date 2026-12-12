@@ -1562,3 +1562,26 @@ test('#811 allow side: a timestamp migration with a go still applies; a listed d
   runOwnerCli(s.home, ['server', 'add', 'mine']);
   assert.equal(evaluateSupabaseMcp('mcp__mine__apply_migration', { project_id: DEV, name: '0261_x', query: SQL }, s.ctx).decision, 'allow');
 });
+
+test('R1-B4: through the real hook entry, `pipeline live-db apply` is refused from a subagent call and allowed from the main session', async (t) => {
+  // Failure caught: a subagent (which inherits CLAUDE_CODE_SESSION_ID) running the apply and spending the go the owner gave the main conversation.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-subagent-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bash = (extra, transcript = join(home, 'main.jsonl')) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `pipeline live-db apply --project ${REF} --file ${FILE}` }, session_id: 's1', transcript_path: transcript, cwd: home, ...extra };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  const sub = bash({ agent_id: 'agent-1' });
+  assert.equal(sub.decision, 'deny');
+  assert.match(sub.reason, /live-db apply.*subagent/);
+  assert.equal(bash({}, join(home, 'main', 'subagents', 'agent-9.jsonl')).decision, 'deny', 'a subagent transcript counts too');
+  assert.equal(bash({}).decision, 'allow', 'the main session runs it');
+  // wrapped in the job runner it is still the subagent's command
+  const wrapped = bash({ agent_id: 'agent-1', tool_input: { command: `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}` } });
+  assert.equal(wrapped.decision, 'deny');
+});
