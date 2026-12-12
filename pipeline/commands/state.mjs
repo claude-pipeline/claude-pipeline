@@ -163,7 +163,8 @@ const rest = (i) => itemKey({ ...i, final: undefined, secondReview: undefined })
 // cp #1146: the owner's deferral of a BUILT accept (its fix was reverted) also un-marks it, so the mark fields are not part of "the rest" for that one step.
 const unbuilt = (i) => itemKey({ ...i, final: undefined, secondReview: undefined, implemented: undefined, implementedVia: undefined, implementedAfterRound: undefined, baseMergeSha: undefined });
 function savedRulingIsAhead(i, before) {
-  const builtDeferral = isBuiltDeferrableAccept(before) && isOwnerDeferral(i) && i.implemented === false && Number.isInteger(i.final.ownerDeferral.restoredRound);
+  // (R1-B7: the published ACCEPT may be unbuilt, when the mark and its removal both happened between publications: `implemented: false` locally against no key published)
+  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && Number.isInteger(i.final.ownerDeferral.restoredRound);
   if ((builtDeferral ? unbuilt(i) !== unbuilt(before) : rest(i) !== rest(before))) return false;
   const verdictAdded = i.secondReview !== undefined && before.secondReview === undefined;
   if (!verdictAdded && canonicalJson(i.secondReview) !== canonicalJson(before.secondReview)) return false;
