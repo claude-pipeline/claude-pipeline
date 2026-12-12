@@ -1,0 +1,211 @@
+// #1190: `pipeline live-db apply` runs the committed migration file once the owner's go (typed here; the click path shares the claim) or auto-apply admits it. The supabase binary is a seam (ctx.supabase),
+// so nothing here depends on a real CLI or a POSIX shell: the seam records what it was asked to run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createTmpRepo } from './helpers/tmprepo.mjs';
+import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
+import { seedRegistry } from './helpers/db-refs-owner.mjs';
+import { buildBlock, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { run } from '../pipeline/commands/live-db.mjs';
+import { UsageError } from '../pipeline/lib/cli.mjs';
+
+const REF = 'abcdefghij0123456789';
+const OTHER = 'klmnopqrst0123456789';
+const DEV = 'zyxwvutsrq9876543210';
+const NAME = '20261117000000_add_col';
+const FILE = `supabase/migrations/${NAME}.sql`;
+const SQL = 'alter table t add column c int;\n';
+const GO = `go migration ${NAME}`;
+const OK_RUN = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
+
+// A fake supabase: records every run (with the content of the file it was given, read before the command returns) and answers `answer`.
+function fakeSupabase(answer = OK_RUN) {
+  const calls = [];
+  return {
+    calls,
+    resolve: () => '/fake/bin/supabase',
+    run: (file, args, opts) => {
+      calls.push({ file, args, opts, content: readFileSync(args[5], 'utf8'), mode: statSync(args[5]).mode & 0o777 });
+      return typeof answer === 'function' ? answer() : answer;
+    },
+  };
+}
+
+// One session: registry (REF live, OTHER live, DEV dev), a repo with the migration committed, the block shown and the owner's go typed in the session's MAIN transcript (<session>.jsonl).
+// `transcriptName`: another file name or a subagent folder for the go's transcript; `typed`: false = no go at all.
+function scene(t, { sql = SQL, file = FILE, transcriptName = null, typed = true, flag = false } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-apply-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  seedRegistry(home, { refs: [
+    { ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', ...(flag ? { autoMigrations: true, autoSince: '2026-11-01T00:00:00Z' } : {}) },
+    { ref: OTHER, name: 'Other live', repo: 'acme/widgets', kind: 'live' },
+    { ref: DEV, name: 'Scratch', repo: 'acme/widgets', kind: 'dev' },
+  ] });
+  const repo = createTmpRepo();
+  repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
+  repo.write(file, sql);
+  const head = repo.commit('init');
+  const session = `sess-${randomUUID()}`;
+  const folder = join(home, '.claude-t', 'projects', '-repo', ...(transcriptName?.includes('/') ? [dirname(transcriptName)] : []));
+  mkdirSync(folder, { recursive: true });
+  const transcript = join(folder, transcriptName?.split('/').pop() ?? `${session}.jsonl`);
+  const s = { home, repo, head, session, transcript, supabase: fakeSupabase() };
+  if (typed) {
+    const at = Date.now() - 60_000;
+    const block = buildBlock({ op: 'migration', ref: REF, label: 'EagleWatch prod', name: NAME, file, head, repo: 'acme/widgets', dir: repo.dir, sql, summary: 'adds c' }).join('\n');
+    const promptId = `pid-${randomUUID()}`;
+    writeFileSync(transcript, linesOf([
+      { type: 'user', message: { content: 'apply' }, promptId: `pid-${randomUUID()}`, ...OWNER_ENTRY, timestamp: new Date(at - 5000).toISOString() },
+      { type: 'assistant', message: { content: [{ type: 'text', text: block }] } },
+      { type: 'user', message: { content: GO }, promptId, ...OWNER_ENTRY, timestamp: new Date(at).toISOString() },
+    ]));
+    const out = liveDbGoOutcome({ hook_event_name: 'UserPromptSubmit', session_id: session, transcript_path: transcript, cwd: repo.dir, prompt: GO, prompt_id: promptId }, { home, now: () => at });
+    assert.ok(out?.record, JSON.stringify(out));
+  }
+  return s;
+}
+const apply = (s, over = [], ctx = {}) => run(['apply', '--project', REF, '--file', FILE, ...over], { home: s.home, cwd: s.repo.dir, env: { CLAUDE_CODE_SESSION_ID: s.session }, supabase: s.supabase, ...ctx });
+
+test('a typed go of this session: supabase runs once with the exact args and a file holding BEGIN + the committed bytes + COMMIT, then the temp dir is gone', async (t) => {
+  // Failure caught: the apply running different bytes than the owner approved (a retyped or trimmed file), without the transaction, or leaving the SQL in a temp folder.
+  const s = scene(t);
+  const r = await apply(s);
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(s.supabase.calls.length, 1);
+  const [c] = s.supabase.calls;
+  assert.equal(c.file, '/fake/bin/supabase');
+  assert.deepEqual(c.args.slice(0, 5), ['db', 'query', `--remote=${REF}`, '--yes', '-f']);
+  assert.equal(c.content, `BEGIN;\n${SQL}COMMIT;\n`);
+  assert.equal(c.opts.cwd, dirname(c.args[5]), 'run from the temp dir: no repo config is read');
+  assert.equal(c.opts.timeoutMs, 15 * 60 * 1000);
+  if (process.platform !== 'win32') assert.equal(c.mode, 0o600);
+  assert.equal(existsSync(dirname(c.args[5])), false, 'the temp dir is removed');
+  assert.deepEqual({ ok: r.output.ok, applied: r.output.applied, attempted: r.output.attempted, via: r.output.via, name: r.output.name, ref: r.output.ref, label: r.output.label, sqlSha256: r.output.sqlSha256, commit: r.output.commit, exitCode: r.output.exitCode, timedOut: r.output.timedOut }, { ok: true, applied: true, attempted: true, via: 'go', name: NAME, ref: REF, label: 'EagleWatch prod', sqlSha256: sha256Of(SQL), commit: s.head, exitCode: 0, timedOut: false });
+  // a file with no final newline: COMMIT is never on the file's last line
+  const bare = scene(t, { sql: 'select 1;' });
+  assert.equal((await apply(bare)).exitCode, 0);
+  assert.equal(bare.supabase.calls[0].content, 'BEGIN;\nselect 1;\nCOMMIT;\n');
+});
+
+test('deny: a changed byte after the go, a second use, another project, another session, a subagent transcript: supabase is never run; the go survives the refusals that come before the claim', async (t) => {
+  // Failure caught: applying a file that is not the one approved, a go used twice, a go of another project or another conversation (or a subagent's) used here.
+  const changed = scene(t);
+  changed.repo.write(FILE, `${SQL}-- one more byte\n`);
+  changed.repo.commit('edit after the go');
+  const r1 = await apply(changed);
+  assert.equal(r1.exitCode, 1);
+  assert.match(r1.output.message, /no go from the owner is recorded for this exact SQL/);
+  assert.equal(changed.supabase.calls.length, 0);
+  assert.equal((await apply(changed, ['--commit', changed.head])).exitCode, 0, 'the refusal burnt nothing: the committed bytes the owner approved still apply');
+  assert.equal(changed.supabase.calls.length, 1);
+
+  const twice = scene(t);
+  assert.equal((await apply(twice)).exitCode, 0);
+  const again = await apply(twice);
+  assert.equal(again.exitCode, 1);
+  assert.match(again.output.message, /already used/);
+  assert.equal(twice.supabase.calls.length, 1);
+
+  const other = scene(t);
+  const r3 = await run(['apply', '--project', OTHER, '--file', FILE], { home: other.home, cwd: other.repo.dir, env: { CLAUDE_CODE_SESSION_ID: other.session }, supabase: other.supabase });
+  assert.equal(r3.exitCode, 1);
+  assert.equal(other.supabase.calls.length, 0);
+  assert.equal((await apply(other)).exitCode, 0, 'the go is for REF only and the other project\'s refusal burnt nothing');
+
+  const elsewhere = scene(t);
+  const r4 = await run(['apply', '--project', REF, '--file', FILE], { home: elsewhere.home, cwd: elsewhere.repo.dir, env: { CLAUDE_CODE_SESSION_ID: `sess-${randomUUID()}` }, supabase: elsewhere.supabase });
+  assert.equal(r4.exitCode, 1);
+  assert.equal(elsewhere.supabase.calls.length, 0);
+
+  for (const name of ['not-this-session.jsonl', 'sub/agent-1.jsonl']) {
+    const wrong = scene(t, { transcriptName: name });
+    const r5 = await apply(wrong);
+    assert.equal(r5.exitCode, 1, name);
+    assert.equal(wrong.supabase.calls.length, 0, name);
+  }
+});
+
+test('refusals before the claim: no session id, a numbered file, a dev project, a missing file, bad arguments, and the go is still unused afterwards', async (t) => {
+  // Failure caught: a refusal that is only noticed after the go was claimed (the owner's one go burnt by a typo or a missing tool).
+  const s = scene(t);
+  const noSession = await run(['apply', '--project', REF, '--file', FILE], { home: s.home, cwd: s.repo.dir, env: {}, supabase: s.supabase });
+  assert.equal(noSession.exitCode, 1);
+  assert.equal(noSession.output.reason, 'no-session');
+  assert.equal(s.supabase.calls.length, 0);
+  const f = s;
+  const devRun = await run(['apply', '--project', DEV, '--file', FILE], { home: f.home, cwd: f.repo.dir, env: { CLAUDE_CODE_SESSION_ID: f.session }, supabase: f.supabase });
+  assert.equal(devRun.exitCode, 1);
+  assert.match(devRun.output.message, /not a live project/);
+  const numbered = await run(['apply', '--project', REF, '--file', 'supabase/migrations/0261_x.sql'], { home: f.home, cwd: f.repo.dir, env: { CLAUDE_CODE_SESSION_ID: f.session }, supabase: f.supabase });
+  assert.equal(numbered.output.reason, 'numbered-migration');
+  const missing = await run(['apply', '--project', REF, '--file', 'supabase/migrations/20261117000009_nope.sql'], { home: f.home, cwd: f.repo.dir, env: { CLAUDE_CODE_SESSION_ID: f.session }, supabase: f.supabase });
+  assert.match(missing.output.message, /is not committed at/);
+  await assert.rejects(() => run(['apply', '--project', REF, '--file', '../x.sql'], { home: f.home, cwd: f.repo.dir, env: {}, supabase: f.supabase }), UsageError);
+  await assert.rejects(() => run(['apply', '--project', REF, '--file', FILE, '--commit', 'HEAD'], { home: f.home, cwd: f.repo.dir, env: {}, supabase: f.supabase }), UsageError);
+  await assert.rejects(() => run(['apply', '--project', REF, '--file', FILE, '--pr', '3'], { home: f.home, cwd: f.repo.dir, env: {}, supabase: f.supabase }), UsageError);
+  assert.equal(f.supabase.calls.length, 0);
+  assert.equal((await apply(f)).exitCode, 0, 'after all those refusals the go still applies');
+  assert.equal(f.supabase.calls.length, 1);
+});
+
+test('supabase not found: exit 3, nothing claimed, a later apply with a binary still succeeds; a failed or timed-out run is exit 1 and says the go is used', async (t) => {
+  // Failure caught: a missing CLI burning the owner's go; a failed apply reported as success; a retry that would re-run a used go.
+  const s = scene(t);
+  const none = await apply(s, [], { supabase: { resolve: () => null, run: () => assert.fail('must not run') } });
+  assert.equal(none.exitCode, 3);
+  assert.equal(none.output.attempted, false);
+  assert.equal((await apply(s)).exitCode, 0, 'the go was never claimed');
+
+  const failed = scene(t);
+  failed.supabase = fakeSupabase({ ...OK_RUN, code: 1, stderr: `${'x'.repeat(3000)}ERROR boom` });
+  const f = await apply(failed);
+  assert.equal(f.exitCode, 1);
+  assert.equal(f.output.applied, false);
+  assert.equal(f.output.attempted, true);
+  assert.equal(f.output.exitCode, 1);
+  assert.equal(f.output.stderrTail.length, 2000);
+  assert.ok(f.output.stderrTail.endsWith('ERROR boom'));
+  assert.match(f.output.message, /go is used.*check the live state read-only/);
+  assert.equal((await apply(failed)).exitCode, 1, 'the used go is not reused');
+  assert.equal(failed.supabase.calls.length, 1);
+
+  const slow = scene(t);
+  slow.supabase = fakeSupabase({ ...OK_RUN, code: 124, timedOut: true });
+  const w = await apply(slow);
+  assert.equal(w.exitCode, 1);
+  assert.equal(w.output.timedOut, true);
+});
+
+// ---- auto-apply: a merged PR added exactly these bytes; no go at all -----------------------------------------------------------------------------------------------------------------
+
+const NOW = Date.parse('2026-11-17T12:00:00Z');
+const COMMIT = 'a'.repeat(40);
+const ghAnswer = (text) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40), file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: new Date(NOW - 3_600_000).toISOString(), associatedPullRequests: { nodes: [{ number: 42, merged: true, baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ path: FILE, changeType: 'ADDED' }] } }] } }] } } } } } });
+
+test('auto path: auto-apply on and a merged-PR stub runs the committed file with no go (via auto); a second run is refused and supabase is not run again', async (t) => {
+  // Failure caught: the post-merge apply still needing a retyped query (no way to run a long file), or an auto apply that can run twice.
+  const s = scene(t, { typed: false, flag: true });
+  let asked = 0;
+  const io = { gh: () => { asked += 1; return { ...OK_RUN, stdout: JSON.stringify(ghAnswer(SQL)) }; } };
+  const r = await apply(s, ['--commit', s.head], { now: () => NOW, io });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.via, 'auto');
+  assert.equal(s.supabase.calls.length, 1);
+  assert.equal(s.supabase.calls[0].content, `BEGIN;\n${SQL}COMMIT;\n`);
+  const again = await apply(s, ['--commit', s.head], { now: () => NOW, io });
+  assert.equal(again.exitCode, 1);
+  assert.match(again.output.message, /already attempted/);
+  assert.equal(s.supabase.calls.length, 1);
+  assert.ok(asked >= 1);
+  // other bytes than the merged file's: not eligible, nothing run
+  const edited = scene(t, { typed: false, flag: true });
+  const r2 = await apply(edited, [], { now: () => NOW, io: { gh: () => ({ ...OK_RUN, stdout: JSON.stringify(ghAnswer(`${SQL}-- other\n`)) }) } });
+  assert.equal(r2.exitCode, 1);
+  assert.match(r2.output.message, /not byte for byte the file/);
+  assert.equal(edited.supabase.calls.length, 0);
+  assert.deepEqual(readdirSync(join(edited.home, '.claude', 'pipeline-state')).includes('tmp') ? readdirSync(join(edited.home, '.claude', 'pipeline-state', 'tmp')) : [], [], 'no temp dir is left behind');
+});

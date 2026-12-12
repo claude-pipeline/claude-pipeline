@@ -447,6 +447,18 @@ test('#1190 a click on a summary-layout dialog (a migration over 300 lines) reco
   assert.equal(w.claim({ sqlSha256: sha256Of(big) }).status, 'claimed');
 });
 
+test('#1190 the command-line binding claims a click from the session\'s main transcript; the hook-style claim with no transcript of its own still refuses it', async (t) => {
+  // Failure caught: the apply command unable to use a click (the dialog's transcript is not "this call's"), or the explicit option weakening the hook's same-transcript rule when a caller leaves transcriptPath out.
+  const hook = await world(t, { flush: true });
+  assert.ok((await hook.hook()).recorded);
+  assert.equal(hook.claim({ transcriptPath: undefined }).status, 'unverified', 'no option, no transcript: the strict rule holds');
+  const cli = await world(t, { flush: true });
+  assert.ok((await cli.hook()).recorded);
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: 'another-session' } }).status, 'error', 'a binding for another session is no binding');
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: cli.session } }).status, 'claimed');
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: cli.session } }).status, 'spent');
+});
+
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {
   // Failure caught: a long block (up to the line cap) approved on a dialog that may clip a tall question, so the owner never read all of the SQL.
   const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
