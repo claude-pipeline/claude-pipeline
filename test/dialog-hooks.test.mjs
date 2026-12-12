@@ -786,6 +786,18 @@ test('the approval preview names the hooks kept from other project folders (#122
   assert.match(text, /Approvals you made from other project folders are kept/);
 });
 
+test('the approval preview names the enabling folder of a kept plugin hook (#1247 R1-F1)', async () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: projectB, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'approve' });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /Still listed from other project folders:[\s\S]*enabled in: ~\/project\/\.claude\n/);
+});
+
 // #1223 round 1: a kept entry is re-checked against its own folder today, so it never outlives the hook or the bytes the owner approved there.
 test('a shared script: v1 approved in A, v2 approved in B, v1 restored is NOT ok in B or A (R1-B2)', () => {
   const w = world();
@@ -868,10 +880,10 @@ test('a malformed argument in another project\'s hook never aborts an approval: 
 });
 
 // #1247: a plugin that only project A enables has its approval entry source in the plugin's own files, so it records the enabling folder (`enabledIn`) to be kept when approving from B.
-function projectPlugin() {
+function projectPlugin(installRel = '.claude/plugins/cache/mk/pl/1.0.0') {
   const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
-  const root = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
-  const script = w.script('.claude/plugins/cache/mk/pl/1.0.0/hooks/ask.mjs', '// v1\n');
+  const root = join(w.home, ...installRel.split('/'));
+  const script = w.script(`${installRel}/hooks/ask.mjs`, '// v1\n');
   w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
   w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0' }] } });
   w.json(fileA, { enabledPlugins: { 'pl@mk': true } });
@@ -888,6 +900,15 @@ test('approving from project B keeps the approval of a plugin only project A ena
   assert.equal(second.kept, 1);
   assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
   assert.equal(checkIn(projectB).ok, true);
+});
+
+test('a plugin installed under a .claude/skills folder is kept by the project that enables it, not by where it sits (#1247 R1-B1)', () => {
+  const { w, projectB, approveIn, checkIn } = projectPlugin('shared/.claude/skills/pl');
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1, 'the install location must not decide whose approval it is');
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
 });
 
 test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {

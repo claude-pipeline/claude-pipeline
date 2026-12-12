@@ -549,7 +549,7 @@ const enabledInOf = (e) => {
   const d = e.enabledIn;
   return typeof d === 'string' && path.isAbsolute(d) && /(^|[\\/])\.claude$/.test(d) ? d : null;
 };
-const entryDirOf = (e) => projectClaudeDirOf(e.source) ?? enabledInOf(e);
+const entryDirOf = (e) => enabledInOf(e) ?? projectClaudeDirOf(e.source); // a plugin entry is bucketed by its enabling folder, never by where the plugin is installed
 // The same folder: by device and inode where both exist (a case-only rename or another spelling of one folder counts), else by spelling.
 const sameFolder = (a, b, platform = process.platform) => {
   try {
@@ -603,7 +603,7 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
     for (const e of oldProject) {
       if (entryDirOf(e) !== dir) continue;
       // a plugin entry also needs the rescanned plugin to be enabled in that same folder (a plugin the folder stopped enabling is not kept)
-      const enabledThere = (h) => projectClaudeDirOf(e.source) !== null || (Array.isArray(h.enabledIn) && h.enabledIn.some((x) => sameFolder(x, dir)));
+      const enabledThere = (h) => enabledInOf(e) === null || (Array.isArray(h.enabledIn) && h.enabledIn.some((x) => sameFolder(x, dir)));
       const stillThere = there.handlers.some((h) => !h.trusted && h.layer === 'project' && enabledThere(h) && h.source === e.source && h.command === e.command && h.scriptPath === e.scriptPath && sameArgs(h.args, e.args) && h.scriptSha256 === e.sha256);
       // one digest per hook: an entry rebuilt now for the same command, script and arguments outranks a kept one with other bytes
       if (stillThere && !hooks.some((x) => x.command === e.command && x.scriptPath === e.scriptPath && sameArgs(x.args, e.args) && x.sha256 !== e.sha256)) kept.push(e);

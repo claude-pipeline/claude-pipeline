@@ -45,7 +45,7 @@ function confirmFromOwner(ctx) {
   return (hooks, kept = []) => {
     process.stderr.write(hooks.length === 0 ? `No dialog hooks need approval from here${kept.length === 0 ? ': the list will be empty' : ''}.\n` : `These dialog hooks would be listed as approved:\n${hooks.map(hookLines).join('\n')}\n`);
     // #1223: approvals made from other project folders stay listed (their files must still exist); shown here so the owner sees what the list keeps
-    if (kept.length > 0) process.stderr.write(`Still listed from other project folders:\n${kept.map((h) => `${hookLines(h)}\n      from: ${showSafe(tilde(h.source, ctx.home))}`).join('\n')}\n`);
+    if (kept.length > 0) process.stderr.write(`Still listed from other project folders:\n${kept.map((h) => `${hookLines(h)}\n      from: ${showSafe(tilde(h.source, ctx.home))}${typeof h.enabledIn === 'string' ? `\n      enabled in: ${showSafe(tilde(h.enabledIn, ctx.home))}` : ''}`).join('\n')}\n`);
     process.stderr.write('Only your account-wide hooks are listed when this runs from the home folder; a hook that lives in a project folder is approved by running this command from that folder. Approvals you made from other project folders are kept.\n');
     process.stderr.write('Type approve and press Enter to list them (anything else cancels): ');
     const typed = ctx.confirmAnswer ? ctx.confirmAnswer(hooks) : readTypedLine();
