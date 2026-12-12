@@ -3,14 +3,15 @@
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { MARKERS } from './render.mjs';
 import { prCost } from './cost-booking.mjs';
-import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
+import { MAX_PROOFS, MAX_PROOF_STEP, STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 // GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
 const MAX_BODY = 65000;
 // GitHub's real limit: a stored record that fits it was written by someone, so only one over THIS is proven unwritable (the margin above is for posting, not proof).
 export const GITHUB_MAX_BODY = 65536;
-// What a record-only write adds after the sections were fitted: measured at about 1,000 characters for a full history, mergeSha, inFlight and six merge proofs; doubled for the cost lines and tasks.
-const RECORD_GROWTH_RESERVE = 2000;
+// What a record-only write may add after the sections were fitted, worst case a config allows: MAX_PROOFS proofs, each a status line ("- <step> proof: GitHub run <id> attempt <n>": the step name + 45
+// characters) and about 160 characters of the encoded record (measured ~100 with 64-character step names, plus margin), and 1,500 for the inFlight / mergeSha / history / heartbeat / cost lines (measured ~400).
+const RECORD_GROWTH_RESERVE = MAX_PROOFS * (MAX_PROOF_STEP + 45 + 160) + 1500;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
 
 const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });

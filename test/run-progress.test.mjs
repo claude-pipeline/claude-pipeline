@@ -741,7 +741,7 @@ test('writeRunRecord: sections given as a function of the room shrink the lists 
 });
 
 // Failure caught (#1202 review, R1-F1): the fitted summary filled the comment to the limit, so the next record-only write (a checkpoint, or `P merge` setting inFlight / mergeSha / proofs, each adding a
-// history entry and a heartbeat) pushed the body over 65,000: record-unwritable, and a merge that must store proofs was refused.
+// history entry and a heartbeat) pushed the body over 65,000: record-unwritable, and a merge that must store proofs was refused (R2-B1: 20 proofs of 64-character steps, the most a config may name, outgrew a flat reserve of 2,000).
 test('summary fitted beside a ~58,000-character record leaves room for the next record-only update (#1202)', () => {
   const record = bigRecord(58000);
   const state = rejectedState();
@@ -749,8 +749,12 @@ test('summary fitted beside a ~58,000-character record leaves room for the next 
   writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
   assert.equal(readSummaryComment(gh, PR).status, 'ok', 'the posted record decodes');
   const recorder = recorderFor(gh);
-  const proofs = Array.from({ length: 6 }, (_, i) => ({ step: `e2e-${i}`, source: 'ci', run: { id: 1234567890 + i, attempt: 1, jobId: 9876543210 + i, workflow: 'ci.yml', job: 'e2e', url: `https://github.com/acme/widgets/actions/runs/${1234567890 + i}/job/${9876543210 + i}` } }));
-  const updated = recorder.update({ step: 'merge', mergeSha: 'a1b2c3d4'.repeat(5), inFlight: { kind: 'merge', host: 'pc-1', startedAt: '2026-11-13T09:00:00.000Z', maxMinutes: 30 }, proofs });
+  // `P merge` first sets inFlight (and the merge step), then stores the proofs: the most a supported config allows is 20 steps of 64 characters (MAX_PROOFS / MAX_PROOF_STEP)
+  const stepName = (i) => `${randomBytes(48).toString('base64').replace(/[+/=]/g, 'x').slice(0, 60)}-${String(i).padStart(3, '0')}`;
+  const proofs = Array.from({ length: 20 }, (_, i) => ({ step: stepName(i), source: 'ci', run: { id: 1234567890 + i * 7, attempt: 1 + (i % 3), jobId: 9876543210 + i * 13, workflow: 'ci.yml', job: `e2e-${i}`, url: `https://github.com/acme/widgets/actions/runs/${1234567890 + i * 7}/job/${9876543210 + i * 13}` } }));
+  assert.ok(proofs.every((p) => p.step.length === 64));
+  assert.notEqual(recorder.update({ step: 'merge', mergeSha: 'a1b2c3d4'.repeat(5), inFlight: { kind: 'merge', host: 'pc-1', startedAt: '2026-11-13T09:00:00.000Z', maxMinutes: 30 } }), null, recorder.warnings.join('; '));
+  const updated = recorder.update({ proofs });
   assert.notEqual(updated, null, recorder.warnings.join('; '));
   assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
 });
