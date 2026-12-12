@@ -838,7 +838,7 @@ test('owner-ruling (#1146): refused without the owner\'s recorded word, and when
   w.repo.commit('something else');
   const moved = ruleOne(w, 2, 'R2-B1', quote);
   assert.equal(moved.code, 1, moved.stdout);
-  assert.match(moved.json.reason, /R2-B1 is already implemented.*not that of any reviewed round/);
+  assert.match(moved.json.reason, /R2-B1 does not need a human decision/);
   assert.equal(w.stateText(), before, 'moved content: untouched');
   const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1']);
   assert.equal(asked.code, 1, 'the request is not offered either (#708)');
@@ -858,7 +858,7 @@ test('owner-ruling (#1146): an item whose fix is still in the tree, or any decis
   for (const decision of ['ACCEPT', 'REJECT']) {
     const r = w.cli(['triage', 'owner-ruling', '--round', '2', '--id', 'R2-B1', '--decision', decision, '--reason', 'x', '--owner-quote', quote, '--pr', '7']);
     assert.equal(r.code, 1, decision);
-    assert.match(r.json.reason, /R2-B1 is already implemented \(an owner ruling cannot reopen it\)/, decision);
+    assert.match(r.json.reason, /R2-B1 does not need a human decision/, decision);
   }
   assert.equal(w.stateText(), before, 'state untouched');
   assert.ok(h1);

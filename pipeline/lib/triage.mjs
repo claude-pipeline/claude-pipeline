@@ -798,7 +798,8 @@ export function rulingContentDigest(items) {
     .map((i) => [String(i.id).toUpperCase(), i.source, i.bucket, i.category, i.title, i.file, i.line, i.detail, i.codexReasoning, i.arbiter?.reasoning].map((v) => v ?? null)
       // An ACCEPTED fix the owner is asked to defer (or already deferred) is a different question from the same text waiting for a human: an answer recorded for the one cannot
       // rule the other. Only these items carry the marker, so every other digest is byte-identical, and it holds once one id of a multi-id request is applied.
-      .concat(isDeferrableAccept(i) || isBuiltDeferrableAccept(i) || isOwnerDeferral(i) ? [DEFERS_ACCEPTED_FIX] : []))
+      // (A BUILT accept deferred through its reverted fix, cp #1146, carries none: it is the same text before and after, as when it became built after the ask.)
+      .concat(isDeferrableAccept(i) || (isOwnerDeferral(i) && !Number.isInteger(i.final.ownerDeferral.restoredRound)) ? [DEFERS_ACCEPTED_FIX] : []))
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return createHash('sha256').update(JSON.stringify(tuples)).digest('hex').slice(0, 12);
 }
@@ -826,8 +827,6 @@ export const isBuiltDeferrableAccept = (item) => item?.final?.decision === 'ACCE
 // Why a built accept may not be deferred, or null. `restored` = { n } (commands/triage.mjs#restoredRound): the newest REVIEWED round whose content the branch holds now, or null when it holds none.
 // The mark must come after that round (implementedAfterRound >= n: the fix was made after the content was reviewed, so reverting to that content took it out); a mark without a round number proves nothing.
 export function builtFixRestoredRefusal(item, id, restored) {
-  const hint = 'only after the fix is reverted so the branch content is exactly an earlier reviewed round\'s can the owner defer it (follow-up)';
-  if (restored === null || restored === undefined) return `${id} is already implemented (an owner ruling cannot reopen it); ${hint}, and the branch content is not that of any reviewed round`;
   if (!Number.isInteger(item.implementedAfterRound) || item.implementedAfterRound < restored.n) {
     return `${id} is marked implemented before round ${restored.n}, whose content the branch holds now, so its fix may still be in the tree (or the state does not say when it was marked): it cannot be deferred`;
   }
@@ -838,10 +837,8 @@ export function builtFixRestoredRefusal(item, id, restored) {
 // item somebody already settled. Shared by `owner-ruling` and by rulingRecommendationRefusal (a recommendation is shown only for a ruling the click could record).
 export function ownerRulingRefusal(item, id, round, decision, restored = null) {
   if (item === undefined) return `no item ${id} in round ${round}`;
-  // cp #1146: a built accept may only be deferred (FOLLOW-UP), and only once its fix is out of the tree; the others stay as they were.
-  if (isBuiltDeferrableAccept(item)) {
-    return decision === 'FOLLOW-UP' ? builtFixRestoredRefusal(item, id, restored) : `${id} is already implemented (an owner ruling cannot reopen it)`;
-  }
+  // cp #1146: a built accept may be deferred (FOLLOW-UP) once its fix is out of the tree (the content proof `restored` is given); with no proof, or for any other decision, it is as settled as before.
+  if (decision === 'FOLLOW-UP' && restored !== null && restored !== undefined && isBuiltDeferrableAccept(item)) return builtFixRestoredRefusal(item, id, restored);
   // #559: an unimplemented ACCEPT of the arbiter, the judge or the cache is not waiting for a human; the owner may only DEFER it (FOLLOW-UP: the fix goes to an issue). REJECT and ACCEPT stay refused.
   if (isDeferrableAccept(item)) {
     return decision === 'FOLLOW-UP' ? null : `${id} does not need a human decision (an owner ruling cannot reopen a settled item); an arbiter/judge ACCEPT that is not fixed yet may only be deferred (FOLLOW-UP) by an owner ruling, not ${decision === 'ACCEPT' ? 're-accepted' : 'rejected'}`;
