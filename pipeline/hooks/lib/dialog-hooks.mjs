@@ -259,7 +259,7 @@ function fromHooksObject(hooksObj, source, ctx, errors, pluginRoot = null) {
         }
         if (typeof h.command !== 'string') { errors.push({ source, why: `a "hooks.${event}" handler has no command` }); continue; }
         const noArgs = h.args === undefined || h.args === null || (Array.isArray(h.args) && h.args.length === 0);
-        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => String(a)) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
+        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
         const scriptPath = resolveHandler(h, { home: ctx.home, pluginRoot });
         let scriptSha256 = null;
         let real = null;
@@ -429,7 +429,7 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
     for (const file of componentFiles(dir, errors)) handlers.push(...tag(fromFrontmatter(file, errors), layer));
   }
 
-  return { ok: errors.length === 0, handlers, errors };
+  return { ok: errors.length === 0, handlers, errors, projectClaudeDirs: projectDirList };
 }
 
 // ---- the approved list ------------------------------------------------------------------------------------------------------------------
@@ -461,7 +461,8 @@ export function readApprovedList({ home = accountHome() } = {}) {
   const hooks = [];
   for (const h of v.hooks) {
     if (!isObj(h) || typeof h.command !== 'string' || typeof h.scriptPath !== 'string' || !/^[0-9a-f]{64}$/.test(h.sha256 ?? '') || (h.args !== undefined && !(Array.isArray(h.args) && h.args.every((a) => typeof a === 'string')))) return { ok: false, why: `${file} has a malformed entry` };
-    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.sha256, ...(h.args === undefined ? {} : { args: h.args }) });
+    // layer / source (#1223: where an entry came from, so approving in another project folder can keep it) are optional strings; an older list has none
+    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.sha256, ...(h.args === undefined ? {} : { args: h.args }), ...(typeof h.layer === 'string' ? { layer: h.layer } : {}), ...(typeof h.source === 'string' ? { source: h.source } : {}) });
   }
   return { ok: true, hooks, approvedAt: typeof v.approvedAt === 'string' ? v.approvedAt : null };
 }
@@ -523,10 +524,30 @@ export const hookCheck = ({ home, input, env = process.env } = {}) => {
 
 // ---- approving --------------------------------------------------------------------------------------------------------------------------
 
+// The project .claude folder a handler's source file sits in (its settings file, or a skill / agent / command file directly under it); null for anything else (a plugin's own files, an account folder).
+const projectClaudeDirOf = (source) => {
+  if (typeof source !== 'string') return null;
+  const fwd = source.replaceAll('\\', '/');
+  const m = /^(.*\/\.claude)\/(?:settings(?:\.local)?\.json$|(?:skills|agents|commands)\/)/.exec(fwd);
+  return m ? source.slice(0, m[1].length) : null;
+};
+// The same folder: by device and inode where both exist (a case-only rename or another spelling of one folder counts), else by spelling.
+const sameFolder = (a, b, platform = process.platform) => {
+  try {
+    const x = statSync(a, { bigint: true });
+    const y = statSync(b, { bigint: true });
+    if (x.ino !== 0n && y.ino !== 0n) return x.dev === y.dev && x.ino === y.ino;
+  } catch { /* one of them is gone: compare the spelling */ }
+  return isWin(platform) ? a.replaceAll('\\', '/').toLowerCase() === b.replaceAll('\\', '/').toLowerCase() : a === b;
+};
+
 // Writes the list from what is installed now. Refuses (nothing written) when any source cannot be read or any untrusted handler does not resolve to one script.
 // Also refuses (nothing written, `refused: true`) inside Claude Code: an agent must not approve its own hooks (#273; the owner's admin switch lifts it). `ctx.hasClaudeCodeAncestor` is the process-tree test seam.
-// -> { ok: true, file, hooks, approvedAt } | { ok: false, reason, offenders, refused? }
-// `confirm(hooks)` (the command passes it; a library caller may omit it): called with the list about to be written, after every refusal and before the write; anything but `true` writes nothing
+// #1223: entries an earlier approval wrote from ANOTHER project folder stay listed while that folder, scanned now, still declares the same hook with today's bytes (a removed or changed hook is not kept,
+// a folder that cannot be read keeps nothing); everything else is rebuilt from what is installed now. An unreadable old list keeps nothing.
+// A list that changed while the owner was confirming is refused (nothing written): another approval would otherwise be overwritten.
+// -> { ok: true, file, hooks, kept, approvedAt } | { ok: false, reason, offenders, refused? }
+// `confirm(hooks, kept)` (the command passes it; a library caller may omit it): called with the entries rebuilt now and the kept ones from other project folders, after every refusal and before the write; anything but `true` writes nothing
 // and returns { ok: false, declined: true } (#1219: a launch the owner did not start must not approve blind).
 export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {}, confirm = null } = {}) {
   const inside = insideClaudeCode(env, ctx);
@@ -545,21 +566,41 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
   const seen = new Set();
   for (const h of found.handlers) {
     if (h.trusted) continue;
-    const key = `${h.command}\n${h.scriptPath}\n${h.scriptSha256}\n${JSON.stringify(h.args ?? null)}`;
+    const key = `${h.command}\n${h.scriptPath}\n${h.scriptSha256}\n${JSON.stringify(h.args ?? null)}\n${h.layer}\n${h.source}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.scriptSha256, ...(h.args ? { args: h.args } : {}) });
+    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.scriptSha256, ...(h.args ? { args: h.args } : {}), layer: h.layer, source: h.source });
+  }
+  const previous = readApprovedList({ home });
+  const oldProject = (previous.ok ? previous.hooks : []).filter((e) => e.layer === 'project' && projectClaudeDirOf(e.source) !== null);
+  const kept = [];
+  for (const dir of new Set(oldProject.map((e) => projectClaudeDirOf(e.source)))) {
+    if (found.projectClaudeDirs.some((d) => sameFolder(d, dir))) continue;
+    let there;
+    try { there = dialogHandlers({ home, cwd: path.dirname(dir), ...(managedPaths ? { managedPaths } : {}) }); } catch { continue; } // another folder's trouble never aborts this approval: it keeps nothing
+    if (!there.ok) continue;
+    for (const e of oldProject) {
+      if (projectClaudeDirOf(e.source) !== dir) continue;
+      const stillThere = there.handlers.some((h) => !h.trusted && h.layer === 'project' && h.source === e.source && h.command === e.command && h.scriptPath === e.scriptPath && sameArgs(h.args, e.args) && h.scriptSha256 === e.sha256);
+      // one digest per hook: an entry rebuilt now for the same command, script and arguments outranks a kept one with other bytes
+      if (stillThere && !hooks.some((x) => x.command === e.command && x.scriptPath === e.scriptPath && sameArgs(x.args, e.args) && x.sha256 !== e.sha256)) kept.push(e);
+    }
   }
   hooks.sort(byJson);
+  kept.sort(byJson);
+  const all = [...hooks, ...kept].sort(byJson);
   if (!realDirChain(home, OWNER_GO_STATE_REL)) return { ok: false, reason: `${path.join(home, ...OWNER_GO_STATE_REL.split('/'))} is not a real folder`, offenders: [] };
-  if (confirm !== null && confirm(hooks) !== true) return { ok: false, reason: 'not confirmed: nothing was written', offenders: [], declined: true };
+  if (confirm !== null) {
+    if (confirm(hooks, kept) !== true) return { ok: false, reason: 'not confirmed: nothing was written', offenders: [], declined: true };
+    if (JSON.stringify(readApprovedList({ home })) !== JSON.stringify(previous)) return { ok: false, reason: 'the approved list changed while you were confirming: nothing was written, run the approval again', offenders: [] };
+  }
   const file = dialogHooksFile(home);
   const approvedAt = new Date(now()).toISOString();
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     const fd = openSync(tmp, OPEN_EXCL, 0o600);
     try {
-      writeSync(fd, `${JSON.stringify({ v: 1, approvedAt, hooks }, null, 2)}\n`);
+      writeSync(fd, `${JSON.stringify({ v: 1, approvedAt, hooks: all }, null, 2)}\n`);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -569,5 +610,5 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
     try { unlinkSync(tmp); } catch { /* not created or already gone */ }
     return { ok: false, reason: `could not write ${file} (${err?.code ?? 'error'})`, offenders: [] };
   }
-  return { ok: true, file, hooks, approvedAt };
+  return { ok: true, file, hooks: all, kept: kept.length, approvedAt };
 }

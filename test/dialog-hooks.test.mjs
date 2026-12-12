@@ -1,7 +1,7 @@
 // hooks/lib/dialog-hooks.mjs + `pipeline owner-go` (#261, plan Rev 6 B5): which hooks could answer the choice dialog, and the owner's list of approved ones. Temp homes and project folders only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { approveDialogHooks, approveStepFor, checkDialogHooks, commandTarget, dialogHandlers, dialogHooksFile, hookCheck, matcherMatchesDialog, resolveCommand, scriptTarget, tilde } from '../pipeline/hooks/lib/dialog-hooks.mjs';
@@ -709,4 +709,160 @@ test('approveStepFor (R2-B2/B3/B4): a plugin only a project enables goes to the 
   const broken = w.check();
   assert.match(step(broken), /fix or restore the settings or plugin file/);
   assert.doesNotMatch(step(broken), /replace it with one plain script/);
+});
+
+// #1223: approving from project B used to rebuild the list from B's folder only, so A's approved project hooks dropped out and A's clicks went off.
+function twoProjects() {
+  const w = world();
+  const projectB = join(w.home, 'projectB');
+  mkdirSync(join(projectB, '.claude'), { recursive: true });
+  const fileA = w.settings(hookEntry(`node ${posix(w.script('hooks-a/a.mjs'))}`), join(w.cwd, '.claude'));
+  const scriptB = w.script('hooks-b/b.mjs');
+  const fileB = w.settings(hookEntry(`node ${posix(scriptB)}`), join(projectB, '.claude'));
+  return { w, projectB, fileA, fileB, scriptB, approveIn: (cwd, over = {}) => w.approve({ cwd, ...over }), checkIn: (cwd) => w.check({ cwd }) };
+}
+
+test('approving from project B keeps project A\'s approved hooks: both folders stay ok (#1223)', () => {
+  const { w, projectB, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1);
+  assert.equal(second.hooks.length, 2);
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('a kept entry never covers new bytes, and only project entries of other folders whose file still exists are kept (#1223)', () => {
+  const { w, projectB, fileA, scriptB, approveIn, checkIn } = twoProjects();
+  const accountScript = w.script('.claude/hooks/acct.mjs');
+  const userSettings = w.settings(hookEntry(`node ${posix(accountScript)}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  assert.equal(approveIn(projectB).ok, true);
+  // new bytes in B's script: B is `changed`, no entry vouches for them
+  writeFileSync(scriptB, 'process.exit(1)\n');
+  assert.equal(checkIn(projectB).offenders[0].kind, 'changed');
+  // an account-layer hook removed from settings is rebuilt away on the next approval, even from another folder
+  w.json(userSettings, {});
+  writeFileSync(scriptB, '// changed bytes\n');
+  const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
+  assert.equal(approveIn(projectB).ok, true);
+  assert.deepEqual(listed().map((h) => h.layer).sort(), ['project', 'project'], 'account entry gone, A kept, B rebuilt');
+  assert.equal(listed().some((h) => h.scriptPath === accountScript), false);
+  // A's settings file deleted: A's entry is not kept
+  rmSync(fileA);
+  assert.equal(approveIn(projectB).ok, true);
+  assert.deepEqual(listed().map((h) => h.scriptPath), [scriptB]);
+});
+
+test('an old-format entry (no layer / source) is not kept, and an unreadable old list keeps nothing but does not fail the approval (#1223)', () => {
+  const { w, projectB, approveIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const file = dialogHooksFile(w.home);
+  const stripped = JSON.parse(readFileSync(file, 'utf8'));
+  for (const h of stripped.hooks) { delete h.layer; delete h.source; }
+  writeFileSync(file, JSON.stringify(stripped));
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  assert.equal(r.hooks.length, 1);
+  writeFileSync(file, 'not json');
+  const again = approveIn(w.cwd);
+  assert.equal(again.ok, true);
+  assert.equal(again.kept, 0);
+});
+
+test('the approval preview names the hooks kept from other project folders (#1223)', async () => {
+  const { w, projectB } = twoProjects();
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: projectB, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'approve' });
+  } finally { process.stderr.write = realWrite; }
+  const text = lines.join('');
+  assert.match(text, /Still listed from other project folders:\n[^\n]*hooks-a[\\/]a\.mjs[\s\S]*from: ~\/project\/\.claude\/settings\.json/);
+  assert.match(text, /Approvals you made from other project folders are kept/);
+});
+
+// #1223 round 1: a kept entry is re-checked against its own folder today, so it never outlives the hook or the bytes the owner approved there.
+test('a shared script: v1 approved in A, v2 approved in B, v1 restored is NOT ok in B or A (R1-B2)', () => {
+  const w = world();
+  const projectB = join(w.home, 'projectB');
+  mkdirSync(join(projectB, '.claude'), { recursive: true });
+  const shared = w.script('shared/hook.mjs', '// v1\n');
+  for (const dir of [w.cwd, projectB]) w.settings(hookEntry(`node ${posix(shared)}`), join(dir, '.claude'));
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(shared, '// v2\n');
+  assert.equal(w.approve({ cwd: projectB }).ok, true);
+  writeFileSync(shared, '// v1\n');
+  assert.equal(w.check({ cwd: projectB }).offenders[0]?.kind, 'changed');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a hook removed from project A is not kept when approving from B (R1-B2 follow-up)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, {});
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  assert.equal(r.hooks.length, 1);
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('the same hook in the account settings and in project A: A stays listed after the account copy goes (R1-B3)', () => {
+  const { w, projectB, approveIn, checkIn } = twoProjects();
+  const script = w.script('hooks-a/a.mjs');
+  const userSettings = w.settings(hookEntry(`node ${posix(script)}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(userSettings, {});
+  assert.equal(approveIn(projectB).ok, true);
+  assert.equal(checkIn(w.cwd).ok, true);
+});
+
+test('another spelling of the scanned folder is the same folder: no old digest is kept beside the new one (R1-B4)', () => {
+  const w = world();
+  const script = w.script('hooks-a/a.mjs', '// v1\n');
+  w.settings(hookEntry(`node ${posix(script)}`), join(w.cwd, '.claude'));
+  const alias = join(w.home, 'alias');
+  symlinkSync(w.cwd, alias);
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(script, '// v2\n');
+  const r = w.approve({ cwd: alias });
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  writeFileSync(script, '// v1\n');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a list that changed while the owner was confirming is refused and left as the other approval wrote it (R1-B1)', () => {
+  const { w, projectB, approveIn } = twoProjects();
+  let inner = null;
+  const r = approveIn(w.cwd, { confirm: () => { inner = approveIn(projectB); return true; } });
+  assert.equal(inner.ok, true);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /changed while you were confirming/);
+  assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1, "B's approval is still the list");
+});
+
+test('a malformed argument in another project\'s hook never aborts an approval: nothing is kept from it and A\'s own scan does not throw (R2-B2)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":[{"toString":null}]}]}]}}');
+  assert.doesNotThrow(() => w.handlers());
+  assert.doesNotThrow(() => checkIn(w.cwd));
+  assert.equal(checkIn(w.cwd).ok, false);
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  // a hook type whose conversion to text throws makes A's own scan throw: B's approval still goes through and keeps nothing from A
+  w.json(fileA, hookEntry(`node ${posix(w.script('hooks-a/a.mjs'))}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":{"toString":null},"command":"node"}]}]}}');
+  assert.throws(() => w.handlers(), TypeError);
+  const again = approveIn(projectB);
+  assert.equal(again.ok, true);
+  assert.equal(again.kept, 0);
 });

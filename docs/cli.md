@@ -642,9 +642,9 @@ pipeline owner-go dialog-hooks   -> {ok, reason, hookLayersSha256, handlers, off
   Read-only. Lists every PreToolUse / PermissionRequest hook that can match AskUserQuestion (user and project settings, managed settings, enabled plugins, skill and agent frontmatter) and
   says which are trusted (installed pipeline code), approved (listed in ~/.claude/pipeline-state/owner-go/dialog-hooks.json with the same bytes) or not (unlisted, changed, unresolvable).
   ok is true only when none is an offender; a click on a choice dialog counts as your approval only then, otherwise the typed words are needed.
-pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, approvedAt}
+pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, kept, approvedAt}
   Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not
-  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks.
+  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks. Hooks an earlier approval listed from another project folder stay listed while the settings file they came from exists (each entry records its layer and source file); the rest is rebuilt each time.
   Shows the hooks it would list and writes only after you type `approve` at a terminal (no terminal, an empty answer or anything else writes nothing).
   Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.
 ```
