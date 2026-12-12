@@ -186,7 +186,7 @@ function fmtModels(p) {
 }
 
 function outliersSection(entries, modelProofs, state) {
-  // `rows`: the item lines with the round they belong to; `out`: the owner, grant and model-proof lines. They are fitted apart (fitList), so a proof never takes a kept-in-full place of a ruling.
+  // `rows`: the item lines with the round they belong to; `out`: the owner and grant lines (with the model proofs, fitted ahead of them). They are fitted apart (fitList), so a proof never takes a kept-in-full place of a ruling.
   const rows = [];
   const out = [];
   const arbitrated = entries.filter(({ item }) => item.arbiter);
@@ -210,13 +210,12 @@ function outliersSection(entries, modelProofs, state) {
   for (const g of grantedRounds(state)) {
     out.push(`- Owner (chat) granted ${grantLabel(g)} - "${line(g.quote, 300)}"`);
   }
-  for (const p of modelProofs) {
-    out.push(`- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
-  }
+  // The model proofs come FIRST in the fitted list: fitList shortens and drops from the front, so over the side budget the proofs go before any owner ruling or grant.
+  const proofs = modelProofs.map((p) => `- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
   // Over budget, the item lines are ordered by round (stable) first, so the entries that stay in full are the newest rounds', not whichever kind was listed last.
   const byRound = rows.map((r) => r.text);
   const items = listSize(byRound) <= LIST_BUDGET ? byRound : fitList(rows.map((r, i) => [r, i]).sort((a, b) => (Number(a[0].n) || 0) - (Number(b[0].n) || 0) || a[1] - b[1]).map(([r]) => r.text));
-  const all = [...items, ...fitList(out, { budget: SIDE_BUDGET })];
+  const all = [...items, ...fitList([...proofs, ...out], { budget: SIDE_BUDGET })];
   return all.length ? all.join('\n') : '_None_';
 }
 
@@ -228,7 +227,7 @@ const GITHUB_URL = /^https:\/\/github\.com\/[^\s()<>[\]@]*$/;
 function followupLine(f, fallbackItem) {
   if (typeof f === 'string') return `- ${line(f)}`;
   const rawUrl = f.url ?? null;
-  const url = typeof rawUrl === 'string' && GITHUB_URL.test(rawUrl) ? rawUrl : null;
+  const url = typeof rawUrl === 'string' && rawUrl.length <= 300 && GITHUB_URL.test(rawUrl) ? rawUrl : null; // a longer one is shown as the same bounded non-link as any other URL, so one entry never outgrows the list
   const title = f.title ?? fallbackItem?.title ?? (f.number ? `#${f.number}` : (rawUrl ?? 'follow-up'));
   const label = line(title, 100).replace(/[[\]]/g, '');
   const id = f.id ?? fallbackItem?.id;

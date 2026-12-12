@@ -820,3 +820,25 @@ test('summarySections: follow-up entries are never cut mid-line, a long URL stay
   for (const l of lines) assert.match(l, /^- \*\*R1-S\d+\*\* \[[^\]]+\]\(https:\/\/github\.com\/o\/r\/issues\/\d+\)$/, 'every shown entry is whole');
   assert.ok(lines.at(-1).includes('R1-S149'), 'the newest entry is kept');
 });
+
+// Failure caught (#1200 R2-B5): a GitHub follow-up URL of any length was rendered whole; with `cut: false` the newest entry alone over the budget made the fitter drop every follow-up, the normal ones too.
+test('summaryComment: one follow-up with a huge GitHub URL is bounded and does not remove the other follow-ups', () => {
+  const s = stateWith([[]]);
+  const out = summaryComment(s, { outcome: 'merged', built: 'x', followups: [
+    { id: 'R1-S1', title: 'Normal', url: 'https://github.com/o/r/issues/1', number: 1 },
+    { id: 'R1-S2', title: 'Huge', url: `https://github.com/o/r/${'a'.repeat(10001)}` },
+  ] });
+  const fu = section(out, '### Follow-up issues');
+  assert.ok(fu.includes('[Normal](https://github.com/o/r/issues/1)'), fu);
+  assert.ok(fu.includes('Huge'), fu);
+  assert.ok(fu.length < 2000, fu.length);
+});
+
+// Failure caught (#1200 R2-B6): the owner rulings were listed before the model proofs and the side budget drops from the front, so many proof lines hid the newest owner ruling.
+test('summaryComment: over the side budget the model proofs go before an owner ruling', () => {
+  const owned = item({ id: 'R16-B1', round: 16, final: { ...final('ACCEPT', 'owner', 'owner said so'), ownerQuote: `keep this owner quote ${'q'.repeat(250)}` } });
+  const s = stateWith([[owned]]);
+  const modelProofs = Array.from({ length: 30 }, (_, i) => ({ transcript: `/t/${i}-${'p'.repeat(250)}.jsonl`, models: { 'claude-fable-5-1': 3 } }));
+  const out = section(summaryComment(s, { outcome: 'merged', built: 'x', modelProofs }), '### Outliers');
+  assert.ok(out.includes('q'.repeat(250)), 'the owner ruling is kept in full');
+});

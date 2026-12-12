@@ -6,6 +6,7 @@ import { retrying } from '../pipeline/lib/gh-retry.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { OUTCOMES, OUTCOME_STEP, applyCheckpoint, decodeRecord, emptyRecord, encodeRecord, recordForOutcome } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, sectionsOf, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { createFakeGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 
 const ID = { repo: 'acme/widgets', pr: 4, branch: 'feat/x', baseRef: 'main' };
@@ -210,20 +211,56 @@ test('writeSummaryComment: no summary comment yet is created once; a rate limit 
   let reads = 0;
   gh.listComments = (...a) => { reads += 1; if (reads === 2) throw new GhError({ code: 1, stderr: 'gh: You have exceeded a secondary rate limit. (HTTP 403)', args: ['api'] }); return list(...a); };
   const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
-  const r = writeSummaryComment(gh, 4, { record: rec });
+  const r = writeSummaryComment(gh, 4, { record: rec, retry: true });
   assert.equal(r.action, 'created');
   assert.deepEqual(gh.calls, ['POST'], 'exactly one write');
   assert.equal(mine(gh).length, 1);
 });
 
-// Failure caught (#1200 R1-B4): after an absent read the writer POSTed straight away, so a second first-writer that finished in between got a second summary comment (the newer one wins on read).
-test('writeSummaryComment: a summary comment another writer created after the first read is edited, not doubled', () => {
+// Failure caught (#1200 R1-B4, R2-B1): after an absent read the writer POSTed straight away, so a second first-writer that finished in between got a second summary comment; the fix then PATCHed
+// the comment it found with the body built from the ABSENT read, erasing the sections that writer had just published. It is now a conflict: nothing is written over the other writer's comment.
+test('writeSummaryComment: a summary comment another writer created after the first read is not written over (summary-changed, its sections kept)', () => {
   const gh = memoryGh();
   const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
   const current = readSummaryComment(gh, 4);
   assert.equal(current.status, 'absent');
-  gh.comments.push({ id: 50, body: `${MARKERS.summary}\n\nsomeone else's`, user: { login: 'me' }, html_url: 'https://x/50' });
-  const r = writeSummaryComment(gh, 4, { record: rec, existing: current });
+  const theirs = `${MARKERS.summary}\n\n${SECTIONS}`;
+  gh.comments.push({ id: 50, body: theirs, user: { login: 'me' }, html_url: 'https://x/50' });
+  assert.throws(() => writeSummaryComment(gh, 4, { record: rec, existing: current }), { code: 'summary-changed' });
+  assert.deepEqual(gh.calls, [], 'no write went out');
+  assert.equal(mine(gh).length, 1);
+  assert.equal(mine(gh)[0].body, theirs);
+});
+
+// Failure caught (#1200 R2-B1): the conflict above must end in a rebuild on the comment that is there now, so the other writer's sections survive and this writer's record is added.
+test('writeRunRecord: a summary comment another writer created after the read is re-read and rebuilt on, its sections kept', () => {
+  const gh = memoryGh();
+  const list = gh.listComments;
+  let reads = 0;
+  gh.listComments = (...a) => {
+    reads += 1;
+    const out = list(...a);
+    if (reads === 1) gh.comments.push({ id: 50, body: `${MARKERS.summary}\n\n${SECTIONS}`, user: { login: 'me' }, html_url: 'https://x/50' }); // lands after the first (absent) read
+    return out;
+  };
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  const r = writeRunRecord(gh, 4, { record: rec, host: 'pc-1', now: CTX.now });
   assert.deepEqual([r.id, r.action], [50, 'updated']);
   assert.equal(mine(gh).length, 1);
+  assert.ok(mine(gh)[0].body.includes(SECTIONS), 'the other writer\'s sections are kept');
+  assert.deepEqual(decodeRecord(mine(gh)[0].body).record.step, 'verify');
+});
+
+// Failure caught (#1200 R2-F1): the last lookup was always wrapped in gh.retrying, so the run recorder (merge, update-branch, cost: no `retry`) could sleep on a rate limit. Only a caller that opted in waits.
+test('writeRunRecord: the last lookup is waited out only when the caller opted in to retry', () => {
+  const run = (retry) => {
+    const gh = memoryGh();
+    let waited = 0;
+    gh.retrying = (fn) => { waited += 1; return retrying(fn, { sleep: () => {}, log: () => {}, now: () => 0 }); };
+    const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+    writeRunRecord(gh, 4, { record: rec, host: 'pc-1', now: CTX.now, retry });
+    return waited;
+  };
+  assert.equal(run(false), 0, 'the recorder never enters gh.retrying');
+  assert.equal(run(true), 2, 'the opted-in read and the last lookup are both retried reads');
 });

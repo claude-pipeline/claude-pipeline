@@ -51,7 +51,8 @@ export function readSummaryComment(gh, pr, { prNode } = {}) {
 // silently: omit `record` and the write is refused.
 // A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
 // (writeRunRecord answers it with a fresh record, #1035).
-// `retry`: wait out a rate limit and re-send THIS body. writeRunRecord never passes it: its retry re-runs the read and the build, and a rate-limited write is not retried (it may have landed: the command fails and is re-run, re-reading first, #276).
+// `retry`: the caller opted in to waiting out a rate limit, which here is the last lookup before the write only (a read: nothing has been written yet). The write itself is never retried (it may have landed: the command fails and is re-run, re-reading first, #276); the run recorder never passes it, so merge, update-branch and cost never sleep.
+// A summary comment that appeared after the caller's read (`existing`) throws a 'summary-changed' error instead of being written over: the body was built from the older read (writeRunRecord re-reads and rebuilds).
 // The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
 // Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
@@ -60,20 +61,20 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
   }
   const { body, useRecord, shownCost } = summaryBody(current, { record, sections });
-  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396). The read found no comment: look once more, last of all, in a retried
-  // read (a rate limit there is waited out, nothing has been written yet), then send ONE write to what that lookup found: a PATCH by its id when a writer created the comment meanwhile, else a POST (#1138).
-  // A gh without updateComment / createComment, or a `retry` write (a POST that landed before the limit answer must be PATCHed on the re-run, so the upsert re-lists inside its own retry), uses the upsert.
-  // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
-  const opts = retry ? [{ retry: true }] : [];
+  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396). The read found no comment: look once more, last of all
+  // (waited out when `retry`, nothing has been written yet), then send ONE write: a POST when that lookup still finds none (#1138). A comment it does find was written meanwhile, after the
+  // body above was built from the absent read: writing over it would erase its record and sections, so this is a conflict (the caller re-reads and rebuilds).
+  // A gh without updateComment / createComment uses the upsert, which lists again inside its own write.
   let posted;
   if (current.id != null && typeof gh.updateComment === 'function') {
-    posted = gh.updateComment(current.id, MARKERS.summary, body, ...opts);
-  } else if (current.id == null && !retry && typeof gh.createComment === 'function' && typeof gh.updateComment === 'function') {
+    posted = gh.updateComment(current.id, MARKERS.summary, body);
+  } else if (current.id == null && typeof gh.createComment === 'function' && typeof gh.updateComment === 'function') {
     const lookup = () => readSummaryComment(gh, pr); // (the lazy cost is never read here)
-    const last = typeof gh.retrying === 'function' ? gh.retrying(lookup) : lookup();
-    posted = last.id != null ? gh.updateComment(last.id, MARKERS.summary, body) : { ...gh.createComment(pr, body), action: 'created' };
+    const last = retry && typeof gh.retrying === 'function' ? gh.retrying(lookup) : lookup();
+    if (last.id != null) throw Object.assign(new Error('the summary comment was created by another writer while this one was being built'), { code: 'summary-changed' });
+    posted = { ...gh.createComment(pr, body), action: 'created' };
   } else {
-    posted = gh.upsertComment(pr, MARKERS.summary, body, ...opts);
+    posted = gh.upsertComment(pr, MARKERS.summary, body);
   }
   return { ...posted, record: useRecord, cost: shownCost };
 }
