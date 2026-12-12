@@ -17,6 +17,37 @@ import { ownerGoDir, realDirChain } from './owner-go.mjs';
 import { readFrontmatter } from './frontmatter.mjs';
 
 export const DIALOG_HOOKS_FILE = 'dialog-hooks.json';
+// The owner step that re-approves the dialog hooks, worded once for every message that names it (click-ask askSkipped, preflight warning, the owner-go refusal). The launcher comes first because a
+// terminal opened from VS Code or Claude counts as inside Claude Code, where the command refuses; a double-click starts a fresh Terminal window outside it (#1219). Finder hides the .claude folder, so the
+// step says how to reach the file; the command in brackets is the route on any system. The launcher and the command both list the hooks first and write only after the owner types `approve`.
+export const APPROVE_LAUNCHER_REL = '~/.claude/pipeline/bin/approve-dialog-hooks.command';
+const APPROVE_COMMAND = 'node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks';
+export const APPROVE_DIALOG_HOOKS_STEP = `on a Mac, double-click ${APPROVE_LAUNCHER_REL} (Finder hides .claude: choose Go > Go to Folder and paste ~/.claude/pipeline/bin), read the hooks it lists and type approve; or run \`${APPROVE_COMMAND}\` in a Terminal window not opened from VS Code or Claude`;
+
+// The step that can actually repair these offenders (checkDialogHooks().offenders; `handlers` = its full inventory). A hook the approval refuses (not one script) or a source it cannot read cannot be repaired
+// by approving again. Approving replaces the whole list with what the folder it runs in can see, and the launcher runs from the home folder (account-wide hooks only): so when any project-layer hook
+// that needs the list exists (an offender, or one already approved that must stay listed), the command is run from that project folder instead; everything else is the launcher step above.
+export function approveStepFor(offenders, { handlers = [] } = {}) {
+  const list = Array.isArray(offenders) ? offenders : [];
+  const unreadable = list.some((o) => o.kind === 'unreadable');
+  const unresolvable = list.some((o) => o.kind === 'unresolvable');
+  if (unreadable || unresolvable) {
+    const fixes = [];
+    if (unreadable) fixes.push('fix or restore the settings or plugin file named above (invalid JSON, or no read access)');
+    if (unresolvable) fixes.push('a hook that is not one script (sh -c, npx, inline code, pipes): replace it with one plain script');
+    return `approving cannot list a hook that is not one script or a file that cannot be read: ${fixes.join(' and ')}, or keep typing the closing words`;
+  }
+  const needsList = (h) => h?.layer === 'project' && h.trusted !== true && h.scriptPath !== null && h.scriptPath !== undefined;
+  if (list.some((o) => o.layer === 'project') || (Array.isArray(handlers) && handlers.some(needsList))) {
+    return `a hook that lives in a project folder needs the list, which the launcher cannot see: in a Terminal window not opened from VS Code or Claude, cd to that project folder, run \`${APPROVE_COMMAND}\`, read the hooks it lists and type approve`;
+  }
+  return APPROVE_DIALOG_HOOKS_STEP;
+}
+// Characters that hide or reorder text on screen: control, bidirectional-text and zero-width (format) characters, line and paragraph separators (the class live-db-guard's ODD_SPACE uses).
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+export const hasHiddenChars = (v) => HIDDEN_CHARS.test(typeof v === 'string' ? v : JSON.stringify(v ?? ''));
+// What the owner is shown for a hook field: the hidden characters spelled out as \u{...} so they cannot hide or reorder anything.
+export const showSafe = (text) => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
 export const OWNER_GO_STATE_REL = '.claude/pipeline-state/owner-go';
 const DIALOG_TOOL = 'AskUserQuestion';
 const DIALOG_EVENTS = Object.freeze(['PreToolUse', 'PermissionRequest']);
@@ -486,15 +517,20 @@ export const hookCheck = ({ home, input, env = process.env } = {}) => {
 // Writes the list from what is installed now. Refuses (nothing written) when any source cannot be read or any untrusted handler does not resolve to one script.
 // Also refuses (nothing written, `refused: true`) inside Claude Code: an agent must not approve its own hooks (#273; the owner's admin switch lifts it). `ctx.hasClaudeCodeAncestor` is the process-tree test seam.
 // -> { ok: true, file, hooks, approvedAt } | { ok: false, reason, offenders, refused? }
-export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {} } = {}) {
+// `confirm(hooks)` (the command passes it; a library caller may omit it): called with the list about to be written, after every refusal and before the write; anything but `true` writes nothing
+// and returns { ok: false, declined: true } (#1219: a launch the owner did not start must not approve blind).
+export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {}, confirm = null } = {}) {
   const inside = insideClaudeCode(env, ctx);
-  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); run it in your own terminal`, offenders: [], refused: true };
+  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); a terminal opened from VS Code or Claude counts as inside, so instead: ${APPROVE_DIALOG_HOOKS_STEP}`, offenders: [], refused: true };
   const found = dialogHandlers({ home, cwd, projectDirs, ...(managedPaths ? { managedPaths } : {}) });
   const bad = [
     ...found.errors.map((e) => ({ kind: 'unreadable', text: `dialog hook source ${tilde(e.source, home)} ${e.why}` })),
     ...found.handlers.filter((h) => !h.trusted && h.scriptPath === null)
       .map((h) => ({ kind: 'unresolvable', text: `${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)} does not resolve to one script` })),
   ];
+  for (const h of found.handlers) {
+    if (!h.trusted && h.scriptPath !== null && [h.command, h.scriptPath, ...(h.args ?? [])].some((v) => hasHiddenChars(v))) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${tilde(h.source, home)} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+  }
   if (bad.length > 0) return { ok: false, reason: `not listed: ${bad.map((b) => b.text).join('; ')}`, offenders: bad };
   const hooks = [];
   const seen = new Set();
@@ -507,6 +543,7 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
   }
   hooks.sort(byJson);
   if (!realDirChain(home, OWNER_GO_STATE_REL)) return { ok: false, reason: `${path.join(home, ...OWNER_GO_STATE_REL.split('/'))} is not a real folder`, offenders: [] };
+  if (confirm !== null && confirm(hooks) !== true) return { ok: false, reason: 'not confirmed: nothing was written', offenders: [], declined: true };
   const file = dialogHooksFile(home);
   const approvedAt = new Date(now()).toISOString();
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;

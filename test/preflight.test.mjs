@@ -9,6 +9,7 @@ import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW }
 import { floorEnv, scratchFloorDir } from './helpers/floor-env.mjs';
 import { resetFloor } from '../pipeline/lib/model-floor.mjs';
 import { CLICK_BUILDS } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { approveDialogHooks } from '../pipeline/hooks/lib/dialog-hooks.mjs';
 
 function repoWith(enforcement = 'github', checks) {
   const repo = createTmpRepo();
@@ -442,4 +443,37 @@ test('no click warning when owner_go.click is off or the repo is in label mode (
   assert.deepEqual(clickWarnings(clickOff), []);
   const label = await runPreflight({ cwd: repoWith('github').dir, env });
   assert.deepEqual(clickWarnings(label), []);
+});
+
+// ---- #1219: a changed dialog hook silently turns click-to-approve off; preflight must say so and name the owner step ----
+function homeWithDialogHook(body = 'process.exit(0)\n') {
+  const home = mkdtempSync(join(tmpdir(), 'cp-pf-dialog-'));
+  mkdirSync(join(home, '.claude', 'hooks'), { recursive: true });
+  const script = join(home, '.claude', 'hooks', 'heartbeat.mjs');
+  writeFileSync(script, body);
+  writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: `node ${script.replaceAll('\\', '/')}` }] }] } }));
+  return { home, script };
+}
+const dialogWarnings = (r) => r.warnings.filter((w) => /dialog hooks not approved/.test(w));
+
+test('chat repo with clicks on: an unapproved or changed dialog hook adds the warning naming the launcher; approved, click off and label mode add none (#1219)', async (t) => {
+  const { home, script } = homeWithDialogHook();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = world([], { env: { HOME: home, USERPROFILE: home } }).env;
+  const repo = chatRepo();
+
+  const unapproved = await runPreflight({ cwd: repo.dir, env });
+  assert.equal(dialogWarnings(unapproved).length, 1, unapproved.warnings.join('|'));
+  assert.match(dialogWarnings(unapproved)[0], /unlisted dialog hook ~\/\.claude\/hooks\/heartbeat\.mjs[\s\S]*double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command[\s\S]*not opened from VS Code or Claude/);
+  assert.equal(unapproved.canMerge, true, 'a warning never changes canMerge');
+
+  assert.equal(approveDialogHooks({ home, cwd: repo.dir, env: {}, ctx: { hasClaudeCodeAncestor: () => false } }).ok, true);
+  assert.deepEqual(dialogWarnings(await runPreflight({ cwd: repo.dir, env })), [], 'approved: silent');
+
+  writeFileSync(script, 'process.exit(1) // rewritten by an app update\n');
+  const changed = await runPreflight({ cwd: repo.dir, env });
+  assert.match(dialogWarnings(changed)[0] ?? '', /changed dialog hook ~\/\.claude\/hooks\/heartbeat\.mjs/, 'a rewritten approved script warns again');
+
+  assert.deepEqual(dialogWarnings(await runPreflight({ cwd: chatRepo('owner_go:\n  click: off\n').dir, env })), [], 'click off: nothing to turn off');
+  assert.deepEqual(dialogWarnings(await runPreflight({ cwd: repoWith('github').dir, env })), [], 'label mode: no clicks');
 });
