@@ -1158,7 +1158,9 @@ function writtenNames(cmds, text) {
     if (WRITES_ALL.has(n)) all = true;
     else if (WRITES_NAMES.has(n) || (n === 'printf' && c.argv.some((w) => /^-v/.test(w)))) for (const w of c.argv.slice(1)) for (const x of names(w)) blocked.add(x);
   }
-  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]*\])?:?=|([A-Za-z_]\w*)(?:\[[^\]]*\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  // (linear on a long line: a name starts only where a word does, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
+  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<![A-Za-z_])([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  if (/\w\[[^\]]{1001}/.test(text)) all = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) all = true;
   return { all, blocked, once };
