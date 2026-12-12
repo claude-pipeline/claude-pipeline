@@ -459,6 +459,30 @@ test('#1190 the command-line binding claims a click from the session\'s main tra
   assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: cli.session } }).status, 'spent');
 });
 
+test('R3-B1: apply claims a click that was still pending at its first lookup only for a link it verified, so a click on a block for another commit is not spent', async (t) => {
+  // Failure caught: the owner's click on a block linked at commit A, still a pending pointer when apply looks for records, spent by an apply run from commit B (same file, published) because the claim got no link filter and A's link never opened.
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { sql: big });
+  assert.ok((await w.hook()).pending, 'the click is a pending pointer');
+  w.flush();
+  const blob = String(w.repo.git(['rev-parse', `${w.head}:${FILE}`])).trim();
+  w.repo.write('README.md', 'later\n');
+  const later = w.repo.commit('a later commit with the same migration');
+  const published = [later];
+  const gh = (args) => { const ref = args.at(-1).split('?ref=')[1]; return published.includes(ref) ? { code: 0, stdout: JSON.stringify({ sha: blob }), stderr: '' } : { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }; };
+  const ran = [];
+  const supabase = { resolve: () => '/fake/bin/supabase', run: (file, args, opts) => { ran.push(args); return { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false }; } };
+  const apply = () => runLiveDb(['apply', '--project', REF, '--file', FILE], { home: w.home, cwd: w.repo.dir, env: { CLAUDE_CODE_SESSION_ID: w.session }, supabase, io: { gh }, platform: 'linux', now: () => w.t });
+  const refused = await apply();
+  assert.equal(refused.exitCode, 1, JSON.stringify(refused.output));
+  assert.match(refused.output.reason, /^go-/);
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 0, 'supabase never applied');
+  published.push(w.head);
+  const ok = await apply();
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 1, 'the refusal burnt nothing: the click applies once its own link opens');
+});
+
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {
   // Failure caught: a long block (up to the line cap) approved on a dialog that may clip a tall question, so the owner never read all of the SQL.
   const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');

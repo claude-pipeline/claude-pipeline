@@ -166,7 +166,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   // R1-B9: a file the owner saw as a summary (over 300 lines) was approved by its link: GitHub must serve exactly this blob at the link the owner was shown, or the owner could not have opened what they approved. Before the claim: a link that
   // does not resolve to this file is exit 1, GitHub not answering is exit 3.
   // R2-B3: the link is the one in the go's own record (repository, commit and path of the block the owner saw), not the apply checkout's: a published commit B holding the same file cannot stand in for the link of commit A. Only a go
-  // with a verified link is claimed (`links`); with no go record (the auto path, where no link was shown) the checkout's own repository, commit and path are checked.
+  // with a verified link is claimed (`links`); with no go record (the auto path, or a click still pending) the checkout's own repository, commit and path are checked, and a click settled later counts only at that link.
   let links = null;
   if (migrationLayout(sql) === 'summary') {
     let blob;
@@ -190,7 +190,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
       if (served === blob) verified.push(w);
     }
     if (verified.length === 0) return refuse(`the link in the owner's block does not open this file: GitHub does not serve this file's blob at ${[...want.values()].map((w) => `${w.repo}@${w.head.slice(0, 12)}:${w.file}`).join(' or ')} (push the commit first); nothing was claimed`, { reason: 'link-unverified' });
-    if (goRecords.length > 0) links = verified;
+    links = verified; // R3-B1: also with no record yet: a click still pending now is settled by the claim, and only a record at a verified link counts
   }
 
   // R1-B1: how the SQL reaches supabase: on stdin (`-f /dev/stdin`), so no file holds the approved bytes between the approval and the run. Windows has no /dev/stdin and a temp file's bytes cannot be shown to be the ones the CLI read
