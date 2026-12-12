@@ -56,7 +56,7 @@ export function descendantsOf(pid, psText) {
 // process.pid, since a procfs inherited from another PID namespace holds pids that mean other processes to process.kill). /proc/<pid>/stat is
 // `pid (comm) state ppid ...` and comm may hold spaces and parentheses, so the fields are read after the LAST ')'. A process that exits mid-read (ENOENT, ESRCH)
 // is skipped; a row that cannot be read for another reason (EACCES under hidepid, EIO) is written as `<pid> ?`: descendantsOf ignores it, and
-// ancestryUnreadable tells a pid whose parent chain runs through it from one the table shows outside the runner.
+// ancestryUnknown tells a pid whose parent chain runs through it from one the table shows outside the runner.
 export function procTable(procRoot = '/proc') {
   let names;
   try {
@@ -74,9 +74,10 @@ export function procTable(procRoot = '/proc') {
   return rows.join('\n');
 }
 
-// True when walking up from pid through the table's parent links reaches a `<pid> ?` row (an unreadable /proc entry): the table then cannot say whether pid
-// descends from the runner. A pid with no row at all (it exited) or a chain that ends at init is not unreadable.
-export function ancestryUnreadable(pid, psText) {
+// True when the table cannot say where a LIVE pid sits: it has no row for pid (hidepid=2 hides the /proc entry), or walking up from pid through the parent links
+// reaches a `<pid> ?` row (an unreadable /proc entry). The caller has just seen the pid alive, so a missing row is not an exit. A pid whose chain is listed and readable
+// is known, even when it ends outside the runner.
+export function ancestryUnknown(pid, psText) {
   const parent = new Map();
   const unreadable = new Set();
   for (const line of String(psText).split('\n')) {
@@ -86,7 +87,7 @@ export function ancestryUnreadable(pid, psText) {
   }
   for (let p = pid, hops = 0; hops < 4096; hops++) {
     if (unreadable.has(p)) return true;
-    if (!parent.has(p)) return false;
+    if (!parent.has(p)) return p === pid;
     p = parent.get(p);
   }
   return false;
@@ -137,7 +138,7 @@ export function killTree(pid, { platform = process.platform, spawn = spawnSync, 
 //  - an overdue file that is alive must not have started after it registered (startMs: the pid now belongs to another program), on every platform;
 //  - with `rootPid` (the runner's `node --test` process; POSIX only) it must also descend from it, by the process table.
 // A file is stopped only when its identity is confirmed: a readable start time that is not later than its registration, or (POSIX with rootPid) a readable
-// process table (ps, or /proc on Linux when ps cannot run) that shows the pid under the runner; a pid the table shows outside the runner is skipped, unless an unreadable /proc row sits in its parent chain (then it is unverified). When neither can be had (ps and /proc, or PowerShell, missing or denied) the pid is NOT signalled, since it may be an
+// process table (ps, or /proc on Linux when ps cannot run) that shows the pid under the runner; a pid the table shows outside the runner is skipped, unless the table does not list it or an unreadable /proc row sits in its parent chain (then it is unverified). When neither can be had (ps and /proc, or PowerShell, missing or denied) the pid is NOT signalled, since it may be an
 // unrelated program that was handed a dead file's pid: the file is returned as `unverified` (once) and the runner fails the run through the `node --test`
 // process it spawned itself (its pid cannot be reused while the runner has not reaped it), so the limit stays a hard limit. With ps unusable on POSIX that
 // stops the root only (no tree walk); what the root started stays in the runner's process group, so an outer group stop (verify's step timeout, a closed
@@ -165,8 +166,8 @@ export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), aliv
         tree = tableText.trim() === '' ? null : new Set(descendantsOf(rootPid, text));
         treeRead = true;
       }
-      // not under the runner: another program holds the pid now. Unless the table could not read a link of the pid's own parent chain: then it proves nothing either way (unverified below)
-      if (tree && !tree.has(f.pid) && !ancestryUnreadable(f.pid, tableText)) continue;
+      // not under the runner: another program holds the pid now. Unless the table does not list the pid or could not read a link of its parent chain: then it proves nothing either way (unverified below)
+      if (tree && !tree.has(f.pid) && !ancestryUnknown(f.pid, tableText)) continue;
       treeConfirmed = Boolean(tree) && tree.has(f.pid);
     }
     const ranMs = now - f.startedAt;

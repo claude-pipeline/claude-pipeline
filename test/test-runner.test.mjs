@@ -902,10 +902,26 @@ test('stopOverdueFiles reports an overdue file unverified when its ancestry has 
   }
 });
 
+// Catches: a live overdue test file that a non-empty table does not list at all (hidepid=2 hides the /proc entry instead of denying the read) being skipped on every check, so the hard limit never fires (#1195).
+test('stopOverdueFiles reports a live overdue file unverified when the process table does not list it, and still skips a listed pid outside the runner (#1195)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  try {
+    const registry = join(dir, 'deadlines.jsonl');
+    writeFileSync(registry, [{ file: 'hidden.test.mjs', pid: 300, startedAt: 0 }, { file: 'other.test.mjs', pid: 500, startedAt: 0 }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const killed = [];
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: 60000, alive: () => true, kill: (pid) => killed.push(pid), rootPid: 100, platform: 'linux', ps: () => '100 1\n500 1\n', startMs: () => null });
+    assert.deepEqual(stopped, [{ file: 'hidden.test.mjs', pid: 300, ranMs: 60000, unverified: true }]);
+    assert.deepEqual(killed, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Catches: scripts/test.mjs losing the run stop for an unverified file (no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the run waits for the hung file to end by itself (#1162).
 // On Windows the empty PATH makes powershell and taskkill unresolvable, so the run can only end through the runner-owned child fallback (#1189): dropping `fallback` in scripts/test.mjs restores the hang.
 // Where /proc exists (Linux) the tree is read from it instead of ps (#1195): the file is then confirmed and stopped with its child, and a root-only stop (the hung file and its child still running after the run says it stopped) fails this test.
-const hasProc = process.platform === 'linux' && existsSync('/proc/self/stat');
+// /proc counts only when it is this process's own (an inherited procfs from another PID namespace is not trusted, so the run prints the unverified line there)
+const hasProc = process.platform === 'linux' && (() => { try { return readlinkSync('/proc/self') === String(process.pid); } catch { return false; } })();
 test('scripts/test.mjs with no ps on PATH still ends the hung file: it fails the run well before the file ends by itself, and on Linux nothing is left running (#1162, #1189, #1195)', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
   const emptyBin = mkdtempSync(join(tmpdir(), 'cp-nops-'));
