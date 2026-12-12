@@ -2,8 +2,6 @@
 
 The park paragraph, then "Rulings and extra round".
 
-**Resuming a PR after a `blocked`, `needs-human` or `stopped` stop** (the `reason: model` park, a trip-wire stop and the owner's extra round, a restart): the stop released `in-progress` from its issues, so run `P issues claim --pr N` again when work resumes (safe to repeat).
-
 **Park** (every `needs-human` stop is this): `gh pr edit N --add-label needs-human`, `P comment --pr N --kind needs-human --reason "<cause, what was checked, what the owner does>"`,
 with `merge.hold_command` in `P config` `P merge-hold --pr N --release --reason parked` (a parked PR must not keep the merge line), then the stop ritual with outcome `needs-human`. The summary renders from the round state, so at least one Codex round must have run; before that a stop is `blocked` or `awaiting-review`. The park comment is your own text: 3.3 shows a later hold from GitHub's label event and quotes the comment only as agent-written.
 

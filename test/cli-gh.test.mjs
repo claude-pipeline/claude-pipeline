@@ -9,7 +9,6 @@ import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW }
 import { emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
-import { randomBytes } from 'node:crypto';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { LABELS } from '../pipeline/commands/labels.mjs';
 import { GITHUB_ACTIONS_APP_ID, foreignPins, readCurrentProtection, unpinnedChecks } from '../pipeline/commands/protect.mjs';
@@ -79,7 +78,7 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
     ['agent-build', '1d76db', 'Ask the pipeline to build this'],
     ['human-approved', '0e8a16', 'Owner approved this head (hard-stop)'],
     ['test-change-approved', '0e8a16', 'Owner approved a test change'],
-    ['in-progress', 'fef2c0', 'Being built: picks skip it (added and removed by the review skill)'],
+    ['in-progress', 'fef2c0', 'Being built: picks skip it (added by the review skill, removed by hand)'],
     ['pipeline-recheck', 'c5def5', 'Added and removed by review-complete to re-run the guards'],
   ].map(([name, color, description]) => ({ name, color, description }));
   const fake = createFakeGh([{ match: '^label list', stdoutJson: all }]);
@@ -121,13 +120,6 @@ test('labels: anything other than "ensure" is a usage error; a gh failure is exi
 
 // ---- issues claim -----------------------------------------------------------------------------
 
-// what the claim needs to record its issue numbers in the PR's run record (summary comment): the PR's view, no comment yet, one POST
-const recordRules = [
-  { match: '^pr view 12 --json headRefOid', stdoutJson: { headRefOid: 'a'.repeat(40), headRefName: 'agent/x', baseRefName: 'main', id: 'PR_1' } },
-  ME,
-  { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [] },
-  { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
-];
 const ref = (number, repo = 'widgets', owner = 'acme') => ({ number, repository: { name: repo, owner: { login: owner } } });
 
 test('issues claim: labels each issue the PR closes in-progress, skips another repository\'s issue', () => {
@@ -137,13 +129,10 @@ test('issues claim: labels each issue the PR closes in-progress, skips another r
     REPO,
     { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171), ref(5, 'other')] } },
     { match: '^issue edit ', code: 0 },
-    ...recordRules,
   ]);
   const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
-  const posted = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
-  assert.deepEqual(decodeRecord(posted).record.claimed, [170, 171], 'the claimed numbers ride in the run record');
   assert.deepEqual(fake.lines().filter((l) => l.startsWith('issue edit')), ['issue edit 170 --add-label in-progress', 'issue edit 171 --add-label in-progress']);
 });
 
@@ -155,7 +144,6 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
     { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171)] } },
     { match: '^issue edit 170 ', code: 1, stderr: "'in-progress' not found" },
     { match: '^issue edit 171 ', code: 0 },
-    ...recordRules,
   ]);
   const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
   assertExit(r, 0);
@@ -166,77 +154,6 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
   assertExit(unreadable, 0);
   assert.deepEqual(unreadable.json.claimed, []);
   assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
-});
-
-test('issues claim: an issue the record cannot keep (over 50) and the record writer\'s warnings are reported', () => {
-  // failure caught: the 51st issue is labelled and reported claimed but dropped from the record, so a release never finds it and its label stays for good, with no word to the user
-  const repo = repoWith();
-  const refs = Array.from({ length: 51 }, (_, i) => ref(100 + i));
-  const fake = createFakeGh([
-    REPO,
-    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: refs } },
-    { match: '^issue edit ', code: 0 },
-    ...recordRules,
-  ]);
-  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
-  assertExit(r, 0);
-  assert.equal(r.json.claimed.length, 51);
-  assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
-});
-
-test('issues claim: a lower-numbered claim that pushes an earlier recorded issue out of the record is reported', () => {
-  // failure caught: #100 is claimed after #101-#150; the record keeps the lowest 50, #150 drops out without a word and its label stays after a stop
-  const repo = repoWith();
-  const earlier = { ...emptyRecord({ repo: 'acme/widgets', pr: 12, branch: 'agent/x', baseRef: 'main' }), claimed: Array.from({ length: 50 }, (_, i) => 101 + i) };
-  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(earlier)}`, user: { login: 'me' } };
-  const fake = createFakeGh([
-    REPO,
-    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(100)] } },
-    { match: '^issue edit ', code: 0 },
-    { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [comment] },
-    { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
-    ...recordRules,
-  ]);
-  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
-  assertExit(r, 0);
-  assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
-});
-
-test('issues claim: an earlier claim lost when an unwritable record is replaced is reported', () => {
-  // failure caught: the stored record cannot be written back, the writer builds a replacement from scratch, and the earlier #170 (still labelled) vanishes from record and warning alike
-  const repo = repoWith();
-  const junk = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')]));
-  junk.junkX = randomBytes(230).toString('base64');
-  const stored = { ...emptyRecord({ repo: 'acme/widgets', pr: 12, branch: 'agent/x', baseRef: 'main' }), claimed: [170], ...junk };
-  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } };
-  assert.ok(comment.body.length < 65536);
-  const fake = createFakeGh([
-    REPO,
-    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(171)] } },
-    { match: '^issue edit ', code: 0 },
-    { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [comment] },
-    { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
-    { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 10, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-10' } },
-    ...recordRules,
-  ]);
-  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
-  assertExit(r, 0);
-  assert.ok(r.json.warnings.some((w) => /#170/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
-});
-
-test('issues claim: a claim that labelled nothing still records an empty claim', () => {
-  // failure caught: no claim is recorded, so a later stop falls back to the edited PR body and removes a label another terminal put on that issue by hand
-  const repo = repoWith();
-  const fake = createFakeGh([
-    REPO,
-    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [] } },
-    ...recordRules,
-  ]);
-  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
-  assertExit(r, 0);
-  assert.deepEqual(r.json.claimed, []);
-  const posted = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
-  assert.deepEqual(decodeRecord(posted).record.claimed, []);
 });
 
 // ---- preflight ------------------------------------------------------------------------------

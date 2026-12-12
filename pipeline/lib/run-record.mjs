@@ -186,7 +186,6 @@ function shapeProblem(r) {
     if (!isPlainObject(r.heartbeat)) return 'bad heartbeat';
     if (!isStrOrNull(r.heartbeat.host) || !isStrOrNull(r.heartbeat.at)) return 'bad heartbeat field';
   }
-  if (r.claimed !== undefined && !(Array.isArray(r.claimed) && r.claimed.length <= 50 && r.claimed.every((n) => Number.isInteger(n) && n > 0))) return 'bad claimed';
   // `proofs` is optional too (only a merge of a repo with verify.deferrable_steps writes it).
   if (r.proofs !== undefined) {
     const why = proofsProblem(r.proofs);
@@ -329,7 +328,7 @@ function normaliseInFlight(v) {
 
 // Returns a NEW record. `patch` keys (all optional): step, outcome, next, detail, head, request, tasks (the full list,
 // done kept for ids it omits `done` for), done (ids to mark done), verify, round, mergeSha, inFlight (object | null),
-// agentLogLine, cliVersion, claimed ([issue numbers] the in-progress claim labelled, merged into the list), proofs ([{step, source: 'local'} | {step, source: 'ci', run: {id, attempt, jobId, workflow, job, url}}], replaces the list; set by `P merge`), cost ({entry: {phase, role, input, output, cacheRead, cacheWrite, usd, byPrice?, priceTable?}, retries: n to add, sessions: [ids], guardBlocks: n | null, guardBySession: {id: n}; see run-cost.mjs), resumed ({at, host, head}: a run taken over by `ship resume`; set once, never cleared). Every call stamps the heartbeat and appends a history entry (capped, oldest dropped).
+// agentLogLine, cliVersion, proofs ([{step, source: 'local'} | {step, source: 'ci', run: {id, attempt, jobId, workflow, job, url}}], replaces the list; set by `P merge`), cost ({entry: {phase, role, input, output, cacheRead, cacheWrite, usd, byPrice?, priceTable?}, retries: n to add, sessions: [ids], guardBlocks: n | null, guardBySession: {id: n}; see run-cost.mjs), resumed ({at, host, head}: a run taken over by `ship resume`; set once, never cleared). Every call stamps the heartbeat and appends a history entry (capped, oldest dropped).
 export function applyCheckpoint(record, patch, { host, now }) {
   const next = structuredClone(record);
   if (patch.step !== undefined) {
@@ -362,8 +361,6 @@ export function applyCheckpoint(record, patch, { host, now }) {
   // clipped like the other free text: `P summary --outcome` pipes are escaped to 6 characters each, and decode refuses a field over MAX_FIELD_CHARS (#1024)
   if (patch.agentLogLine !== undefined) next.agentLogLine = patch.agentLogLine == null ? null : clip(String(patch.agentLogLine), LIMITS.request);
   if (patch.proofs !== undefined) next.proofs = normaliseProofs(patch.proofs);
-  // the issues `P issues claim` labelled in-progress (a union, never shrinks): `P summary` removes the label from these even when the PR body no longer names them
-  if (patch.claimed !== undefined) next.claimed = [...new Set([...(next.claimed ?? []), ...patch.claimed.filter((n) => Number.isInteger(n) && n > 0)])].sort((a, b) => a - b).slice(0, 50);
   if (patch.cliVersion !== undefined) next.cliVersion = patch.cliVersion;
   if (patch.cost != null) {
     if (!isPlainObject(patch.cost)) throw new Error('cost must be an object');

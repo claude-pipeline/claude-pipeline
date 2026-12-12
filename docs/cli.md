@@ -442,10 +442,10 @@ label the issues a PR closes as in-progress.
 ```
 pipeline issues claim --pr N [--repo DIR]   -> {ok, claimed:[issue numbers], warnings}
   adds the in-progress label to each issue GitHub lists as closed by the PR (closing references in the PR's own repository only);
-  a GitHub error is a warning, never an exit 3 (`pipeline summary` removes the label again when the run parks, stops or the PR is closed unmerged)
+  a GitHub error is a warning, never an exit 3
 ```
 
-Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. The claimed numbers are recorded in the PR's run record, an empty list too (it keeps 50; an issue it cannot keep, now or from an earlier claim, is a warning). `pipeline summary` removes the label from exactly the recorded issues (only when the PR has no recorded claim: the issues its body closes now), skipping one that another open PR of this repository closes or when that cannot be read, and drops the released ones from the record so a later summary does not release them again (one whose removal failed stays recorded; a list taken from the body is recorded the same way), and puts the label back when the summary could not be written, for `--outcome blocked`, `needs-human`, `stopped` and `closed` (a failure is a warning in its output); `awaiting-owner-merge`, `awaiting-review` and `merged` leave it.
+Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. It is only a mark: a merge closes the issue, and for a parked or closed PR remove it by hand (`gh issue edit N --remove-label in-progress`); nothing in the pipeline releases it.
 
 ## job
 

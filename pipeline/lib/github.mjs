@@ -236,13 +236,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
 
     // The issues the PR closes on merge (GitHub's own closing references, from its `Closes #N.` lines): [{number, repository: {name, owner: {login}}}].
     prClosingIssues: (n) => getJson(['pr', 'view', prNumber(n), '--json', 'closingIssuesReferences']).closingIssuesReferences ?? [],
-    // The PRs GitHub lists as closing the issue (open, closed or merged: the caller reads each one's state): [{number, repository: {name, owner: {login}}}].
-    issueClosingPrs: (n) => getJson(['issue', 'view', prNumber(n), '--json', 'closedByPullRequestsReferences']).closedByPullRequestsReferences ?? [],
-    // Add / remove one label on an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
+    // Add one label to an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
     addIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--add-label', label]); },
-    // The label names on an ISSUE (the in-progress claim checks whether a claim came back, lib/issue-claim.mjs).
-    issueLabels: (issue) => (getJson(['issue', 'view', prNumber(issue), '--json', 'labels']).labels ?? []).map((l) => l.name),
-    removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },
 
     // REST DELETE of one label of a PR (not `pr edit`): `P merge --owner-go` lifts the needs-human hold the owner's "merge" named with it
     // (lib/hold.mjs). A label that is not on the PR answers 404 and throws, like any other failure.

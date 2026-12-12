@@ -22,7 +22,6 @@ import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
 import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
-import { RELEASE_OUTCOMES, releaseIssues } from '../lib/issue-claim.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -144,8 +143,9 @@ export const run = guarded(async (argv, ctx) => {
       repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
       outcome, detail, agentLogLine, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
     };
-    const first = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
-    const { warnings } = first;
+    const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
+    // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
+    const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
     warnings.push(...guard.warnings, ...ciUsage.warnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
     // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
@@ -156,39 +156,7 @@ export const run = guarded(async (argv, ctx) => {
       const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
-    // A run that stopped without a merge gives its issues back (the in-progress claim of `P issues claim`): exactly the claim of the record this summary writes (a record bound to another PR is not
-    // used), the PR body's issues only when there is no claim at all. A failure is only a warning. The record then drops what was released, so a later summary never releases it again (a failed one stays);
-    // a body-derived list is recorded too (even empty), so a retry never reads a body edited since. If the record write fails the removed labels go back: the record still claims them.
-    const release = RELEASE_OUTCOMES.includes(outcome) ? releaseIssues(gh, pr, first.record.claimed) : null;
-    if (release) warnings.push(...release.warnings);
-    // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
-    const record = (fresh) => {
-      const r = recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
-      const claim = r.claimed ?? release?.targets;
-      if (release && claim !== undefined) {
-        // an issue whose label is on again was claimed anew by this PR after the removal: it stays recorded
-        const back = release.reclaimed();
-        const left = claim.filter((n) => !release.settled.includes(n) || back.includes(n));
-        r.claimed = left.slice(0, 50); // (the record decoder refuses a longer list)
-        const dropped = left.slice(50);
-        const w = `in-progress: ${dropped.length} issue(s) not recorded for a retry (the run record keeps 50: ${dropped.slice(0, 5).map((n) => `#${n}`).join(', ')}${dropped.length > 5 ? ', ...' : ''})`;
-        if (dropped.length > 0 && !warnings.includes(w)) warnings.push(w);
-      }
-      return r;
-    };
-    let posted;
-    try {
-      posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
-    } catch (err) {
-      // The write may have landed before its answer was lost: restore only what the stored record still claims.
-      let stored;
-      try {
-        const now = readSummaryComment(gh, pr, { prNode: view.id });
-        if (now.status === 'ok') stored = now.record.claimed;
-      } catch { /* unreadable: restore all */ }
-      release?.restore(stored);
-      throw err;
-    }
+    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
