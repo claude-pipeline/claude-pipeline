@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { createGitHub } from '../pipeline/lib/github.mjs';
-import { MARKERS } from '../pipeline/lib/render.mjs';
+import { MARKERS, summarySections } from '../pipeline/lib/render.mjs';
+import { addRound, emptyState } from '../pipeline/lib/state.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
@@ -701,4 +702,28 @@ test('writeRunRecord { retry: true }: a rate-limited run-resumed event POST is p
   assert.equal(calls.POST, 1, 'the event is not posted a second time');
   assert.equal(calls.PATCH, 0, 'the record was not written without its event');
   assert.equal(comments[0].body, INVALID_BODY, 'the unreadable comment stays unreadable, which the merge gate reads as unchecked');
+});
+
+// Failure caught (#1202): the lists were capped by a fixed budget that ignored the room left beside the status block and the record, so a Rejected ideas list of 8,000 characters passed its own
+// cap, the assembled body went over 65,000 and `P summary` failed with record-unwritable. The sections are now a function of the room the writer leaves, and the lists shrink to it.
+test('writeRunRecord: sections given as a function of the room shrink the lists to fit beside a ~58,000-character record (#1202)', () => {
+  const bare = (n) => summaryBody({ status: 'absent', sections: '' }, { record: { ...plain(), junk: randomBytes(n).toString('base64') }, sections: '', limit: 1e9 }).body.length;
+  const n = Math.round(30000 + (58000 - bare(30000)) / ((bare(31000) - bare(30000)) / 1000));
+  const record = { ...plain(), junk: randomBytes(n).toString('base64') };
+  const recordLength = summaryBody({ status: 'absent', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
+  assert.ok(recordLength > 57500 && recordLength < 58500, `status block + record take about 58,000 characters (${recordLength})`);
+  const rejected = Array.from({ length: 60 }, (_, i) => ({
+    id: `R1-B${i + 1}`, round: 1, bucket: 'BLOCKING', category: 'logic', title: `finding ${i + 1}`, file: 'src/a.js', line: 10, detail: 'd', codexReasoning: 'c', testable: false, fingerprint: `fp-${i}`,
+    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
+  }));
+  const state = addRound(emptyState({ repo: 'o/r', pr: 123, branch: 'agent/x', risk: 'low', lightLane: false, maxRounds: 3 }), { n: 1, fromHead: 'f', toHead: 't', contentHashAtToHead: 'h', items: rejected });
+  const opts = { outcome: 'merged', built: 'x' };
+  const list = summarySections(state, opts).split('### Rejected ideas')[1].split('### Outcome')[0];
+  assert.ok(list.length > 7500 && list.length < 9500, `the list is about 8,000 characters and passes its own cap (${list.length})`);
+  // pre-rendered, as `P summary` did before: over the limit
+  assert.throws(() => writeRunRecord(memoryGh(), PR, { record, sections: summarySections(state, opts), host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  const gh = memoryGh();
+  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { ...opts, room }), host: 'pc-1', now: NOW });
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  assert.match(mineBody(gh).split('### Rejected ideas')[1].split('### Outcome')[0], /(left out|shortened), to fit GitHub's comment size limit/);
 });
