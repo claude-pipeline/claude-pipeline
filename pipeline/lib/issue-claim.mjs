@@ -80,9 +80,10 @@ export function claimVerdict(node, slug) {
   }
   const newest = events.reduce((a, b) => (b.at > a.at ? b : a));
   if (newest.at >= Math.max(...closed)) return { release: false, why: 'the label was added after the last pull request closed (a fresh claim)' };
-  // The claim must be the closed PR's own: a label someone else added by hand (another person, even a collaborator) before an unrelated PR closed stays.
-  const authors = new Set(counted.map((p) => (p.author?.login ? String(p.author.login).toLowerCase() : null)).filter(Boolean));
-  if (newest.actor === null || !authors.has(newest.actor)) return { release: false, why: 'the label was added by someone other than the author of the closed pull request' };
+  // The claim must be the closed PR's own: ONE counted PR must be written by the label's actor AND have closed after the label event. A label someone else added
+  // by hand (another person, even a collaborator) before an unrelated PR closed stays, and so does the author's own re-claim after her PR closed while another person's PR closed later.
+  const authored = counted.some((p) => newest.actor !== null && p.author?.login && String(p.author.login).toLowerCase() === newest.actor && ms(p.closedAt) > newest.at);
+  if (!authored) return { release: false, why: 'the label was added by someone other than the author of a pull request that closed after it' };
   return { release: true };
 }
 

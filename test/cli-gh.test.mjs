@@ -250,6 +250,22 @@ test('issues sweep: a PR of another repository, or a label added by someone othe
   assert.deepEqual(edits, ['issue edit 53 --remove-label in-progress']);
 });
 
+test('issues sweep: the label actor must be the author of the SAME PR that closed after the label (R3-B1)', () => {
+  // failure caught: Alice's PR closes Monday, she re-claims Tuesday, Bob's PR for the same issue closes Wednesday; the close time came from Bob's PR and the author from Alice's, so her live claim was stripped
+  const alice = prNode(50, 'CLOSED', '2026-12-07T10:00:00Z', 'OWNER', { author: { login: 'alice' } });
+  const bob = prNode(51, 'CLOSED', '2026-12-09T10:00:00Z', 'COLLABORATOR', { author: { login: 'bob' } });
+  const aliceLate = prNode(52, 'CLOSED', '2026-12-10T10:00:00Z', 'OWNER', { author: { login: 'alice' } });
+  const { r, edits } = sweepWith([
+    issueNode(60, [alice, bob], '2026-12-08T10:00:00Z', 'in-progress', 'alice'),
+    issueNode(61, [alice, aliceLate], '2026-12-08T10:00:00Z', 'in-progress', 'alice'),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [61], 'Alice has her own PR closed after her label: released');
+  assert.equal(r.json.kept[0].issue, 60);
+  assert.match(r.json.kept[0].why, /someone other than the author/);
+  assert.deepEqual(edits, ['issue edit 61 --remove-label in-progress']);
+});
+
 test('issues sweep: an open PR showing in the read AFTER the removal puts the label back (R2-B3)', () => {
   // failure caught: a replacement claim lands on the still-labelled issue between the last re-read and the removal, and the sweep leaves the active issue open to picks
   const open = issueNode(70, [CLOSED, prNode(61, 'OPEN')], OLD);
