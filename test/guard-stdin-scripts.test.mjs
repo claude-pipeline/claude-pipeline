@@ -132,6 +132,7 @@ const REFUSED_807 = new Set([
   "sed \"s/a/$X/\" ok.sh | bash",
   "tail -n +1 ok.sh | bash",
   "{ cat a.sh; cat b.sh; } | bash",
+  'X=ok.sh; bash < $X', // (R16: a shell's stdin target with any expansion is unreadable, no variable is resolved)
 ]);
 const allowBoth = (command, spec, heads) => {
   const r = both(command, spec, heads);
