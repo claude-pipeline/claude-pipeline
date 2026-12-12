@@ -62,6 +62,11 @@ test('deferred-by-review without a usable holder still gives one plain line', ()
   assert.equal(hook({ ...base, state: 'deferred-by-review' }).stdout, 'pipeline update waiting on a running pipeline step or job\n');
   assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ repo: 'acme/app', worktree: '/w' }] }).stdout, 'pipeline update waiting on a running pipeline step in acme/app\n');
 });
+test('deferred-by-review: an unfinished merge record or a running job is not called a pipeline step', () => {
+  // Catches: a lone merge-queue record (no step running) reading as "a running pipeline step" in the hook line and the scheduled-update log.
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'queue-record', repo: 'acme/app', pr: 42 }] }).stdout, 'pipeline update waiting on an unfinished merge in acme/app #42\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'job', repo: 'acme/app' }] }).stdout, 'pipeline update waiting on a running job in acme/app\n');
+});
 test('blocked-modified and failed: ask the owner to run pupdate', () => {
   for (const state of ['blocked-modified', 'failed']) {
     assert.equal(hook({ ...base, state, reason: 'edited', command: 'pupdate' }).stdout, 'pipeline update needs you: run pupdate\n', state);

@@ -35,8 +35,10 @@ const lineFor = (status) => {
     // A scan that could not look is not a review: fixed text keyed on the kind (the detail is free text and is never printed).
     if (held.length > 0 && held.every((d) => d.kind === 'scan-error')) return 'pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why';
     const by = Array.isArray(status.deferredBy) ? status.deferredBy.find((d) => d && typeof d === 'object' && d.kind !== 'scan-error' && typeof d.repo === 'string' && REPO_RE.test(d.repo)) : null;
-    if (by && Number.isSafeInteger(by.pr) && by.pr > 0) return `pipeline update waiting on a running pipeline step in ${by.repo} #${by.pr}`;
-    if (by) return `pipeline update waiting on a running pipeline step in ${by.repo}`;
+    // The blocker's kind (a fixed code) picks the noun: an unfinished merge-queue record and a running job are not a pipeline step.
+    const what = by?.kind === 'queue-record' ? 'an unfinished merge' : by?.kind === 'job' ? 'a running job' : 'a running pipeline step';
+    if (by && Number.isSafeInteger(by.pr) && by.pr > 0) return `pipeline update waiting on ${what} in ${by.repo} #${by.pr}`;
+    if (by) return `pipeline update waiting on ${what} in ${by.repo}`;
     return 'pipeline update waiting on a running pipeline step or job';
   }
   return 'pipeline update needs you: run pupdate';
