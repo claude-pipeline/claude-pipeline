@@ -132,6 +132,7 @@ test('readSessionRecord reads <config>/sessions/<pid>.json from every ~/.claude*
 test('open, renew and close one lease; the file has the documented shape', async (t) => {
   const w = world(t);
   w.session(500, 'sess-one');
+  w.procs.set(process.pid, START_B); // this command's own process, as ps would list it
   const wt = w.wt('wt1');
   const a = await open(w, 500, wt);
   assert.equal(a.action, 'opened');
@@ -139,7 +140,13 @@ test('open, renew and close one lease; the file has the documented shape', async
   const rec = readFile(w.dir, 'sess-one');
   assert.deepEqual({ ...rec, leases: undefined }, { version: 1, sessionId: 'sess-one', pid: 500, pidStart: START_A, leases: undefined });
   const lease = rec.leases[wt];
-  assert.deepEqual(Object.keys(lease).sort(), ['generation', 'openedAt', 'pr', 'renewedAt', 'repoId']);
+  assert.deepEqual(Object.keys(lease).sort(), ['commandPid', 'commandPidStart', 'generation', 'openedAt', 'pr', 'renewedAt', 'repoId']);
+  // The running command's own process is recorded (the installer's in-flight-only scan reads it); a renew refreshes it, null when ps cannot say.
+  assert.deepEqual({ pid: lease.commandPid, start: lease.commandPidStart }, { pid: process.pid, start: START_B });
+  w.procs.delete(process.pid);
+  await open(w, 500, wt);
+  assert.equal(readFile(w.dir, 'sess-one').leases[wt].commandPidStart, null);
+  w.procs.set(process.pid, START_B);
   assert.equal(lease.generation, a.generation);
   assert.equal(lease.renewedAt, new Date(T0).toISOString());
 
@@ -210,7 +217,7 @@ test('a branch lease becomes a PR lease on the first call that knows the PR, kee
   const wt = w.wt('wt');
   const a = await open(w, 500, wt, { pr: undefined, branch: 'agent/feature' });
   assert.equal(a.action, 'opened');
-  assert.deepEqual(Object.keys(readFile(w.dir, 'sess-one').leases[wt]).sort(), ['branch', 'generation', 'openedAt', 'renewedAt', 'repoId']);
+  assert.deepEqual(Object.keys(readFile(w.dir, 'sess-one').leases[wt]).sort(), ['branch', 'commandPid', 'commandPidStart', 'generation', 'openedAt', 'renewedAt', 'repoId']);
   const again = await open(w, 500, wt, { pr: undefined, branch: 'agent/feature' });
   assert.equal(again.action, 'renewed');
   const m = await open(w, 500, wt, { pr: 42, branch: 'agent/feature' });
@@ -520,4 +527,18 @@ test('on the account home the folder and the holder file are created with real d
   }
   assert.deepEqual(files(dir), ['sess-one.json']);
   assert.equal(scanLeases({ ...o }).live.length, 1);
+});
+
+// ---- in-flight-only judging (the installer's scan; owner decision 2026-12-13) --------------------------------------------------------------
+
+test('inFlightOnly is the installer\'s judge alone: an idle session lease (its command exited) is live for every other scan and the sweep, not live for the installer', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  w.procs.set(process.pid, START_B);
+  const wt = w.wt('wt1');
+  await open(w, 500, wt);
+  w.procs.delete(process.pid); // the command ended; the session (pid 500) is still there
+  assert.equal(w.scan().live.length, 1, 'the default scan (leases command, admission, sweep) still counts the live session');
+  assert.deepEqual((await sweepDeadLeases(w.as(null))).removed, [], 'the sweep keeps it');
+  assert.deepEqual(blocking(w.scan({ inFlightOnly: true })), [], 'the installer does not wait for a session between commands');
 });

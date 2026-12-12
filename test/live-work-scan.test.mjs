@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScanDeadline, scanLiveWork } from '../pipeline/lib/live-work-scan.mjs';
@@ -314,6 +314,77 @@ test('a live lease is reported with its repo, PR, worktree and holder; an unread
   const ok = live.find((e) => e.sessionId === 'sess-a');
   assert.deepEqual({ repo: ok.repo, pr: ok.pr, worktree: ok.worktree }, { repo: 'acme/app', pr: 7, worktree: wt });
   assert.equal(live.find((e) => e.sessionId === 'broken').kind, 'lease');
+});
+
+// ---- the installer judges session leases by the command in flight (owner decision 2026-12-13) --------------------------------------------------
+
+const SESS_START = 'Wed Nov 11 02:23:52 2026';
+const CMD_START = 'Wed Nov 11 03:10:00 2026';
+// A session (pid 4242) that opened its lease from a command with this test process's pid (ps listed both then).
+async function sessionLease(w, command = 'verify') {
+  const wt = join(w.root, 'wt');
+  mkdirSync(wt, { recursive: true });
+  const base = { ...w.leaseOpts, ancestorPid: null, sessionRecord: () => ({ sessionId: 'sess-a', procStart: SESS_START }), jobLive: () => false, now: Date.now() };
+  await openOrRenewLease({
+    worktree: wt, repoId: 'acme/app', pr: 7, command, ...base, ancestorPid: 4242, starts: () => new Map([[4242, SESS_START], [process.pid, CMD_START]]),
+  });
+  return { wt, base, file: join(w.leases, 'sess-a.json') };
+}
+const psOf = (...rows) => ({ starts: () => new Map(rows) });
+
+test('an idle session (alive, its last command ended) does not defer the update; the same session with its command still running does', async () => {
+  const w = world();
+  const { base } = await sessionLease(w);
+  // Catches: idle sessions deferring the unattended update for hours.
+  assert.deepEqual(w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START]) } }), []);
+  // Catches: an install swapping files under a running command.
+  const live = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START], [process.pid, CMD_START]) } });
+  assert.deepEqual(kinds(live), ['lease']);
+  assert.match(live[0].detail, /command process \d+ \(pipeline verify\) running/);
+});
+
+test('a command pid reused by another process (different start) is not the command in flight', async () => {
+  const w = world();
+  const { base } = await sessionLease(w);
+  assert.deepEqual(w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START], [process.pid, 'Thu Nov 12 09:00:00 2026']) } }), []);
+});
+
+test('the command is running but ps cannot answer, or no start was recorded: a scan-error that blocks (never fails open)', async () => {
+  const w = world();
+  const { base, file } = await sessionLease(w);
+  const noPs = w.scan({ leaseOpts: { ...base, starts: () => null } }); // the real kill(pid, 0) probe finds this very process alive
+  assert.deepEqual(kinds(noPs), ['scan-error']);
+  assert.match(noPs[0].detail, /cannot confirm that command process \d+ \(pipeline verify\) has ended: ps unavailable/);
+  assert.equal(noPs[0].hint, `delete ${file} if no pipeline command is running in a terminal`);
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  rec.leases[Object.keys(rec.leases)[0]].commandPidStart = null;
+  writeFileSync(file, JSON.stringify(rec));
+  const noStart = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START], [process.pid, CMD_START]) } });
+  assert.deepEqual(kinds(noStart), ['scan-error']);
+  assert.match(noStart[0].detail, /no start time was recorded/);
+});
+
+test('a lease written by an older install (no commandPid) is judged by the old rule: a live session blocks', async () => {
+  const w = world();
+  const { base, file } = await sessionLease(w);
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  const lease = rec.leases[Object.keys(rec.leases)[0]];
+  delete lease.commandPid;
+  delete lease.commandPidStart;
+  writeFileSync(file, JSON.stringify(rec));
+  const live = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START]) } });
+  assert.deepEqual(kinds(live), ['lease']);
+  assert.match(live[0].detail, /session sess-a running/);
+});
+
+test('a session lease whose command ended still blocks while a detached job runs in its worktree', async () => {
+  const w = world();
+  const { wt, base } = await sessionLease(w);
+  const live = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START]), jobLive: (x) => x === wt } });
+  assert.deepEqual(kinds(live), ['lease']);
+  assert.match(live[0].detail, /a detached job is still running/);
+  const unreadable = w.scan({ leaseOpts: { ...base, ...psOf([4242, SESS_START]), jobLive: () => ({ unreadable: 'EACCES' }) } });
+  assert.deepEqual(kinds(unreadable), ['scan-error'], 'an unreadable jobs folder is not "no job"');
 });
 
 test('without an explicit `repos` list the scan asks the machine (the registry of repos a merge named): its jobs are found', (t) => {
