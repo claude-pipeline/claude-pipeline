@@ -1975,6 +1975,23 @@ test('#1210 (F1): a newer FINISHED run of the same workflow (successful no-op, o
   }
 });
 
+// R2-B2 / R2-B3: a re-run attempt keeps its run id, so the active run that may replace the cancelled job is judged by activity, not by a
+// higher id: the cancelled job's own run re-run (attempt 2, no job yet), or a LOWER-id run of the same workflow re-run, holds the wait.
+test('#1210 (R2-B2/B3): the cancelled job\'s own run re-run, or a lower-id run of its workflow re-run, holds the wait until it ends; with no replacement check it then fails', async () => {
+  const cases = {
+    'own run (B2)': [{ id: 100, workflow_id: 5 }],
+    'lower-id run (B3)': [{ id: 100, workflow_id: 5 }, { id: 90, workflow_id: 5 }],
+  };
+  for (const [label, runs] of Object.entries(cases)) {
+    const active = runs[runs.length - 1].id;
+    const s = sim(cancelledWorld({ headRuns: (t) => runs.map((w) => ({ ...w, status: w.id === active && t < 30 ? 'in_progress' : 'completed' })) }), { timeoutMs: 60_000 });
+    const r = await s.run();
+    assert.equal(r.output.verdict, 'failed', `${label}: ${JSON.stringify(r.output)}`);
+    assert.deepEqual(r.output.failures.map((f) => [f.name, f.state]), [['Guard', 'cancelled']], label);
+    assert.equal(s.elapsed(), 30_000, `${label}: it waited for the active run, then reported`);
+  }
+});
+
 // R1-B1: two producers of one name (Actions and an external app) both cancelled; the Actions one has the higher id and a newer finished
 // run of its workflow. The external app's cancellation is nobody's replacement target, so the name still ends failed.
 test('#1210 (B1): a second app\'s cancelled run of the same name is not hidden by the other producer', async () => {
