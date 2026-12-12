@@ -103,6 +103,20 @@ test('R1-B4: one ready_for_review exempts ONE head: a second head pushed within 
   assert.deepEqual(classifyRuns({ pr: PR_DRAFT, timeline: TIMELINE, commits: [], runs }).map((x) => x.class), ['ready-for-review', 'ready-for-review', 'push-while-ready']);
 });
 
+test('#1101: a push right after the redraft, with the REAL timeline event convert_to_draft, is a draft push, not a push while ready', () => {
+  // failure caught: `pipeline summary` blaming "pushed to the ready PR without `pipeline redraft` first" for a push that WAS redrafted first (the timeline API names the event convert_to_draft)
+  const pr = { createdAt: '2026-12-01T18:00:00Z', draft: false };
+  const tl = [
+    ev('ready_for_review', '2026-12-01T18:15:32Z'), ev('convert_to_draft', '2026-12-01T18:34:07Z'), ev('ready_for_review', '2026-12-02T02:19:35Z'),
+  ];
+  const runs = [
+    run(sha('4'), '2026-12-01T18:34:12Z', { conclusion: 'skipped' }), run(sha('4'), '2026-12-01T18:35:33Z', { conclusion: 'skipped' }),
+    run(sha('4'), '2026-12-02T02:19:39Z'),
+  ];
+  const commits = [commit('4', { commit: { message: 'fix', committer: { date: '2026-12-01T18:34:08Z' } } })];
+  assert.equal(pushedWhileReady({ pr, timeline: tl, commits, runs }).count, 0);
+});
+
 test('R1-B6: a PR opened ready with only its opening head: that run is class "opening", not push-while-ready, and nothing counts as pushed while ready', () => {
   const pr = { createdAt: T('09:00'), draft: false };
   const runs = [longRun(sha('o'), T('09:00', 30), 5)];
