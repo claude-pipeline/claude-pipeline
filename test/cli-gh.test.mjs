@@ -167,6 +167,22 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
   assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
 });
 
+test('issues claim: an issue the record cannot keep (over 50) and the record writer\'s warnings are reported', () => {
+  // failure caught: the 51st issue is labelled and reported claimed but dropped from the record, so a release never finds it and its label stays for good, with no word to the user
+  const repo = repoWith();
+  const refs = Array.from({ length: 51 }, (_, i) => ref(100 + i));
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: refs } },
+    { match: '^issue edit ', code: 0 },
+    ...recordRules,
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.equal(r.json.claimed.length, 51);
+  assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
+});
+
 // ---- preflight ------------------------------------------------------------------------------
 
 const healthy = (over = []) => createFakeGh([

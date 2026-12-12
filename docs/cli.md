@@ -445,7 +445,7 @@ pipeline issues claim --pr N [--repo DIR]   -> {ok, claimed:[issue numbers], war
   a GitHub error is a warning, never an exit 3 (`pipeline summary` removes the label again when the run parks, stops or the PR is closed unmerged)
 ```
 
-Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. The claimed numbers are recorded in the PR's run record. `pipeline summary` removes the label from the recorded and the currently closed issues (skipping one that another open PR closes, or when that cannot be read) for `--outcome blocked`, `needs-human`, `stopped` and `closed` (a failure is a warning in its output); `awaiting-owner-merge`, `awaiting-review` and `merged` leave it.
+Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. The claimed numbers are recorded in the PR's run record (it keeps 50; an issue it cannot keep is a warning). `pipeline summary` removes the label from exactly the recorded issues (only when the PR has no recorded claim: the issues its body closes now), skipping one that another open PR of this repository closes or when that cannot be read, and drops the released ones from the record so a later summary does not release them again (one whose removal failed stays recorded), for `--outcome blocked`, `needs-human`, `stopped` and `closed` (a failure is a warning in its output); `awaiting-owner-merge`, `awaiting-review` and `merged` leave it.
 
 ## job
 

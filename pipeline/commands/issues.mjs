@@ -23,17 +23,22 @@ export async function run(argv, ctx) {
   const pr = intOption(values, 'pr', { required: true, min: 1 });
   const gh = createGitHub({ cwd: commandCwd(values, ctx), env: ctx.env });
   const { issues, warnings } = claimIssues(gh, pr);
-  // The claimed numbers go into the PR's run record (the summary comment) so `pipeline summary` can release them even if the PR body changes; best effort, a warning at most.
+  // The claimed numbers go into the PR's run record (the summary comment) so `pipeline summary` releases exactly them, even if the PR body changes; best effort, a warning at most.
   if (issues.length > 0) {
     try {
       const view = gh.prView(pr, [...VIEW_FIELDS]);
       const build = (fresh) => {
         const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+        for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
         return applyCheckpoint(b.record, { claimed: issues }, { host: hostname(), now: Date.now() });
       };
-      writeRunRecord(gh, pr, { record: build, firstRead: readSummaryComment(gh, pr, { prNode: view.id }), retry: true, prNode: view.id });
+      const posted = writeRunRecord(gh, pr, { record: build, firstRead: readSummaryComment(gh, pr, { prNode: view.id }), retry: true, prNode: view.id });
+      for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
+      // the record keeps 50 issues: a labelled one it could not keep is never found by a release, so say so
+      const unrecorded = issues.filter((n) => !(posted.record.claimed ?? []).includes(n));
+      if (unrecorded.length > 0) warnings.push(`in-progress: ${unrecorded.length} claimed issue(s) not recorded (the run record keeps 50: ${unrecorded.slice(0, 5).map((n) => `#${n}`).join(', ')}${unrecorded.length > 5 ? ', ...' : ''}), so \`pipeline summary\` will not remove their label`);
     } catch (err) {
-      warnings.push(`in-progress: the claim was not recorded, so a later release covers only the issues the PR body names then: ${String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 200)}`);
+      warnings.push(`in-progress: the claim was not recorded, so a later release covers only the issues recorded earlier (the issues the PR body names then, when none were): ${String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 200)}`);
     }
   }
   return { exitCode: EXIT.OK, output: { ok: true, claimed: issues, warnings } };

@@ -46,6 +46,7 @@ const summaryGh = (existing = [], before = []) => createFakeGh([
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
 ]);
 
+const ref = (number, name = 'widgets') => ({ number, repository: { name, owner: { login: 'acme' } } });
 const closingRefs = { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [{ number: 170, repository: { name: 'widgets', owner: { login: 'acme' } } }] } };
 // the issue's closing PRs as GitHub lists them: by default only this PR
 const closedBy = (n, prs = [PR]) => ({ match: `^issue view ${n} --json closedByPullRequestsReferences`, stdoutJson: { closedByPullRequestsReferences: prs.map((number) => ({ number, repository: { name: 'widgets', owner: { login: 'acme' } } })) } });
@@ -56,7 +57,7 @@ function releaseRun(outcome, extra = [], comments = []) {
   repo.commit('init');
   saveState(repo.dir, summaryState());
   const fake = summaryGh(comments, [...extra, closingRefs, closedBy(170), { match: '^issue edit ', code: 0 }]);
-  return { r: cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake }), edits: () => fake.lines().filter((l) => l.startsWith('issue edit')) };
+  return { fake, r: cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake }), edits: () => fake.lines().filter((l) => l.startsWith('issue edit')) };
 }
 
 test('summary: a parked / stopped / closed outcome removes in-progress from the closed issues; awaiting-owner-merge does not', () => {
@@ -94,6 +95,55 @@ test('summary: release also covers an issue the claim recorded but the PR body n
   const { r, edits } = releaseRun('stopped', [view, closedBy(169)], [comment]);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.deepEqual(edits().sort(), ['issue edit 169 --remove-label in-progress', 'issue edit 170 --remove-label in-progress']);
+});
+
+// a summary comment holding a run record with `claimed`, as the claim wrote it (the record is the PR's own unless `pr` / `branch` say otherwise)
+function recordedClaim(claimed, over = {}) {
+  const rec = { ...emptyRecord({ repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main', ...over }), claimed };
+  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(rec)}`, user: { login: 'me' } };
+  const view = { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feature', baseRefName: 'main', headRefOid: 'a'.repeat(40), id: 'PR_1' } };
+  return { comment, view };
+}
+const postedClaimed = (fake) => decodeRecord(JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH')).stdin).body).record.claimed;
+
+test('summary: release removes only what the PR\'s own record claimed, never what a copied record or an edited body names', () => {
+  // failure caught: a record copied from another PR (or `Closes #170` added to the body without a claim) takes the label off an issue some other terminal is building
+  const { comment, view } = recordedClaim([169]);
+  const own = releaseRun('stopped', [view, closedBy(169)], [comment]);
+  assertExit(own.r, 0, own.r.stderr);
+  assert.deepEqual(own.edits(), ['issue edit 169 --remove-label in-progress'], 'the body names #170, the record only #169');
+  const other = recordedClaim([169], { pr: 11 });
+  const copied = releaseRun('stopped', [other.view, closedBy(169)], [other.comment]);
+  assertExit(copied.r, 0, copied.r.stderr);
+  assert.deepEqual(copied.edits(), ['issue edit 170 --remove-label in-progress'], 'a record bound to another PR is not this PR\'s claim: the body is the fallback');
+});
+
+test('summary: release keeps the label when the other closing PR is a same-numbered PR of another repository', () => {
+  // failure caught: acme/tools#12 closes the same issue as acme/widgets#12, and the number-only self check removes the label from under it
+  const foreign = { match: '^issue view 170 --json closedByPullRequestsReferences', stdoutJson: { closedByPullRequestsReferences: [ref(PR), ref(PR, 'tools')] } };
+  const { r, edits } = releaseRun('needs-human', [foreign]);
+  assertExit(r, 0, r.stderr);
+  assert.deepEqual(edits(), []);
+});
+
+test('summary: a claim that lands between the ownership check and the removal is put back', () => {
+  // failure caught: PR B labels the issue after A's check found no other PR, and A's pending removal leaves B's issue open for a third terminal
+  const seq = { match: '^issue view 170 --json closedByPullRequestsReferences', stdoutJsonSeq: [{ closedByPullRequestsReferences: [ref(PR)] }, { closedByPullRequestsReferences: [ref(PR), ref(30)] }] };
+  const { r, edits } = releaseRun('needs-human', [seq, { match: '^pr view 30 --json state', stdoutJson: { state: 'OPEN' } }]);
+  assertExit(r, 0, r.stderr);
+  assert.deepEqual(edits(), ['issue edit 170 --remove-label in-progress', 'issue edit 170 --add-label in-progress']);
+});
+
+test('summary: a release empties the record\'s claim (a failed removal stays), and an emptied claim is not released again', () => {
+  // failure caught: a second stop of the same PR removes the label from an issue another terminal claimed after the first release
+  const { comment, view } = recordedClaim([169, 170]);
+  const first = releaseRun('needs-human', [view, closedBy(169), { match: '^issue edit 170 ', code: 1, stderr: 'HTTP 502' }, { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } }], [comment]);
+  assertExit(first.r, 0, first.r.stderr);
+  assert.deepEqual(postedClaimed(first.fake), [170], 'the issue whose removal failed stays recorded, so a retried summary tries again');
+  const done = recordedClaim([]);
+  const again = releaseRun('closed', [done.view], [done.comment]);
+  assertExit(again.r, 0, again.r.stderr);
+  assert.deepEqual(again.edits(), [], 'a present but empty claim holds nothing, whatever the body names');
 });
 
 test('summary: a failed label removal is a warning, the summary is still written (exit 0)', () => {
