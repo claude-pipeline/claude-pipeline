@@ -262,6 +262,27 @@ test('present: refuses a dirty file, a CRLF file, a 61-line data fix, trailing w
   await assert.rejects(() => run(['present', '--op', 'data', '--project', REF, '--summary', 'a\nb', '--sql-file', sqlFile], ctx()), UsageError);
 });
 
+test('present: refuses a migration with transaction control in the middle (R1-B5 check at presentation), and a file over 300 lines whose name apply cannot record (R2-B8)', async (t) => {
+  // Failure caught: the owner asked for a go on a file whose mid-file COMMIT keeps half the change, or on a long file named with a hyphen that no apply path accepts (a go that can never be spent).
+  const present = async (file, sql) => {
+    const w = world(t, { file, sql });
+    await setup(w);
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+  };
+  const mid = await present(FILE, 'update t set a = 1;\ncommit;\nalter table t add column c int;\n');
+  assert.equal(mid.exitCode, 1);
+  assert.match(mid.output.message, /ends the transaction before the last statement/);
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const hyphen = await present('supabase/migrations/20261117000000_add-index.sql', long);
+  assert.equal(hyphen.exitCode, 1);
+  assert.equal(hyphen.output.reason, 'migration-name');
+  const fine = await present(FILE, long);
+  assert.equal(fine.exitCode, 0, JSON.stringify(fine.output));
+  assert.equal(fine.output.layout, 'summary');
+  const shortHyphen = await present('supabase/migrations/20261117000000_add-index.sql', SQL);
+  assert.equal(shortHyphen.exitCode, 0, 'a short file keeps the apply_migration fallback');
+});
+
 test('SQL the block could not show in full is refused: an indented closing fence, control characters, bidi controls', () => {
   const bad = ['a;\n  ```\n[x]: <> (hidden)\nb;', 'a;\n```\nb;', 'a;\n\t```sql\nb;', 'a;\u001b[2Kb;', 'a;\u0008b;', 'a;\u007fb;', 'a;\u0085b;', 'a;\u009bb;', 'a;\u202eb;', 'a;\u2066b;', 'a;\u2069b;', 'a;\u000cb;'];
   for (const q of bad) {

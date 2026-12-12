@@ -90,6 +90,10 @@ const PROBE_SQL = 'select 1;\n';
 const PROBE_TIMEOUT_MS = 60 * 1000;
 const LINK_TIMEOUT_MS = 30 * 1000;
 
+// R2-B8: the name rule of `apply` (the version goes into the migration history), shared with `present` so the owner is never asked for a go that `apply` cannot spend.
+const recordableName = (stamp) => stamp.kind === 'timestamp' && /^[0-9a-z_]+$/.test(stamp.name);
+const nameReason = (file) => `${file} cannot be recorded in the migration history: the name must be <14-digit version>_<name>.sql with only lower-case letters, digits and underscores in <name>; the owner applies it`;
+
 async function applyMigration(values, positionals, ctx, { env, home }) {
   for (const k of ['ask', 'days', 'op', 'pr', 'summary', 'sql-file']) if (values[k] !== undefined) throw new UsageError(`apply takes no --${k}`);
   if (positionals.length > 1) throw new UsageError('usage: pipeline live-db apply --project <ref> --file supabase/migrations/<f>.sql [--commit <40-hex sha>]');
@@ -109,7 +113,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   const name = path.posix.basename(file, '.sql');
   const stamp = migrationVersionOf(path.posix.basename(file));
   if (stamp.kind === 'numbered') return refuse(numberedMigrationReason(file), { reason: 'numbered-migration' });
-  if (stamp.kind !== 'timestamp' || !/^[0-9a-z_]+$/.test(stamp.name)) return refuse(`${file} cannot be recorded in the migration history: the name must be <14-digit version>_<name>.sql with only lower-case letters, digits and underscores in <name>; the owner applies it`, { reason: 'migration-name' });
+  if (!recordableName(stamp)) return refuse(nameReason(file), { reason: 'migration-name' });
 
   const cwd = ctx.cwd ?? process.cwd();
   let dir;
@@ -299,6 +303,8 @@ export async function run(argv, ctx = {}) {
   const problem = migrationSqlProblem(committed) ?? migrationTxControlProblem(committed);
   if (problem) return FAIL(problem);
   const layout = migrationLayout(committed);
+  // a file over 300 lines (the summary layout) can only be applied by `live-db apply` (apply_migration refuses its go), which needs a recordable name
+  if (layout === 'summary' && !recordableName(migrationVersionOf(path.posix.basename(file)))) return FAIL(nameReason(file), { reason: 'migration-name' });
   if (layout === 'summary' && repo === null) return FAIL(`${file} is over 300 lines, so its block shows a link to it, and this checkout has no origin remote to link to (the owner could not open it): the owner applies it`);
   let prHead;
   try {

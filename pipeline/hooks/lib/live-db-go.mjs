@@ -115,7 +115,7 @@ export function migrationTxControlProblem(sql) {
     if (words.some((w, j) => w === 'BEGIN' && words[j + 1] === 'ATOMIC')) atomic += 1;
     if (w0 === 'BEGIN' || (w0 === 'START' && w1 === 'TRANSACTION')) { if (i !== 0) return bad('starts a transaction that is not the first statement'); continue; }
     if (w0 === 'COMMIT' || w0 === 'END') { if (w1 === 'PREPARED') return bad('commits a prepared transaction'); if (i !== last) return bad('ends the transaction before the last statement'); continue; }
-    if (w0 === 'ROLLBACK' && w1 === 'TO') continue; // a savepoint
+    if (w0 === 'ROLLBACK' && (w1 === 'TO' || ((w1 === 'WORK' || w1 === 'TRANSACTION') && words[2] === 'TO'))) continue; // a savepoint (ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name)
     if (w0 === 'ROLLBACK' || w0 === 'ABORT') return bad('rolls the transaction back');
     if (w0 === 'PREPARE' && w1 === 'TRANSACTION') return bad('prepares the transaction');
   }

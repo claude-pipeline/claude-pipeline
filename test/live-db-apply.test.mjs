@@ -161,6 +161,7 @@ test('R1-B5: transaction control inside the file is refused before the claim (mi
     'begin;\nalter table t add column c int;\ncommit;\n',
     'START TRANSACTION;\nselect 1;\nEND;\n',
     'savepoint a;\nselect 1;\nrollback to savepoint a;\nrelease savepoint a;\n',
+    'savepoint a;\nrollback work to savepoint a;\nrollback transaction to a;\n',
     'create function f() returns int language sql begin atomic select 1; end;\nselect 2;\n',
     'do $$ begin perform 1; end $$;\n',
   ];
