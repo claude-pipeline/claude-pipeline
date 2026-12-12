@@ -463,3 +463,4 @@ full record.
 - 2026-12-09 · #1183 · Guards: read a CRLF script run directly by its path (fixed bash/sh shebang) as LF on Windows (#1112) · risk high · rounds 6 · arbiter 6 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1184 runs (381 high)
 - 2026-12-12 · #1191 · fix(ci-usage): read the timeline's convert_to_draft so a redraft ends the ready phase (#1101) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1050 runs (350 high)
 - 2026-12-12 · #1193 · ci-usage --rate accepts runner labels holding = or / (#850) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1054 runs (351 high)
+- 2026-12-12 · #1187 · Test runner: never stop a process it cannot identify; end the whole run through its own child instead (#1162) · risk low · rounds 4 · arbiter 4 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1054 runs (351 high)
