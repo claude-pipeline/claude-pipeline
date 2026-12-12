@@ -1,3 +1,23 @@
+// Failure caught (#1244): a rejected finding whose reason quotes the heading put the tier-1 lookup inside that reason (it sits after the real heading), so the list bodies were not replaced,
+// tier 1 did not fit and the write fell to the whole-summary tier, deleting `--built` prose that would have fit.
+test('tier 1 finds the real "### Suggestions implemented" heading when a rejected reason quotes it (#1244)', () => {
+  const state = rejectedState('Keep the ### Suggestions implemented section');
+  const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
+  let kept = 0;
+  for (let target = 64600; target <= 64900; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    assert.match(mineBody(gh), /Keep the ### Suggestions implemented section/, 'the reason is in the first write');
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
+    kept += 1;
+    assert.match(mineBody(gh), /### What was built\n\nA distinctive hand-written paragraph/, 'the --built text survives');
+    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated lists were replaced');
+  }
+  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
+});
 // R8-F4 / R9: replacing the run record must not drop the merge gate's fail-closed state. An unreadable (invalid) record is replaced by one
 // marked `resumed` (so `P merge` still needs the owner's word), a record from a newer CLI that is seen is not overwritten, and a write whose re-read
 // sees a `resumed` mark carries it over. The re-read is NOT atomic (GitHub has no conditional edit): the durable evidence is the append-only
@@ -717,10 +737,10 @@ function bigRecord(target) {
   return withJunk(n);
 }
 const bareLength = (record) => summaryBody({ status: 'absent', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
-const rejectedState = () => addRound(emptyState({ repo: 'o/r', pr: 123, branch: 'agent/x', risk: 'low', lightLane: false, maxRounds: 3 }), {
+const rejectedState = (lastReason) => addRound(emptyState({ repo: 'o/r', pr: 123, branch: 'agent/x', risk: 'low', lightLane: false, maxRounds: 3 }), {
   n: 1, fromHead: 'f', toHead: 't', contentHashAtToHead: 'h', items: Array.from({ length: 60 }, (_, i) => ({
     id: `R1-B${i + 1}`, round: 1, bucket: 'BLOCKING', category: 'logic', title: `finding ${i + 1}`, file: 'src/a.js', line: 10, detail: 'd', codexReasoning: 'c', testable: false, fingerprint: `fp-${i}`,
-    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
+    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: i === 59 && lastReason !== undefined ? lastReason : `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
   })),
 });
 
