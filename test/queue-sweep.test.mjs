@@ -13,7 +13,7 @@ import {
   beginAttempt, confirmAttempt, openRecord, queueRecordPath, readQueueRecord, setHold,
 } from '../pipeline/lib/merge-queue.mjs';
 import { run as runQueueSweep } from '../pipeline/commands/queue-sweep.mjs';
-import { sweepRepo, bestEffortSweep, knownRepos } from '../pipeline/lib/queue-sweep.mjs';
+import { sweepRepo, sweepAll, bestEffortSweep, knownRepos, CLAIM_SWEEP_MS } from '../pipeline/lib/queue-sweep.mjs';
 import { recheckGatedRecorded } from '../pipeline/lib/queue-route.mjs';
 import { CANONICAL_CHECKS } from '../pipeline/lib/finalgate.mjs';
 import {
@@ -138,6 +138,40 @@ test('observer dead after the confirm: a later failed_checks removal is re-queue
   assert.equal(readQueueRecord(root, 7).terminal, 'removed');
   assert.equal(w.said.length, 1);
   assert.match(w.said[0], /removed from the merge queue \(reason failed_checks\); failing: e2e: timed_out after one automatic re-queue; needs-human is back/);
+});
+
+test('#1229: the in-progress claim sweep runs at most once per 6 h per repo, only when asked, and its reply is a `claims` field', async () => {
+  // failure caught: the 10-minute LaunchAgent hits GitHub for a label sweep every run (quota), or P merge's own sweep starts doing it
+  const root = repoDir();
+  const w = world();
+  let calls = 0;
+  const claimSweepFn = () => { calls += 1; return { released: [10], kept: [], warnings: [] }; };
+  let t = 1_800_000_000_000;
+  const go = (over = {}) => sweepAll({ repo: root, env: w.env, claimSweepFn, makeGh: () => ({}), now: () => t, ...over });
+  assert.equal((await go()).repos[0].claims, undefined, 'not asked for: no claim sweep (P merge / P final-gate)');
+  assert.equal(calls, 0);
+  assert.deepEqual((await go({ claimSweep: true })).repos[0].claims, { released: [10], kept: [], warnings: [] });
+  t += CLAIM_SWEEP_MS - 1000;
+  assert.equal((await go({ claimSweep: true })).repos[0].claims, undefined, 'a second run inside 6 h is skipped');
+  assert.equal(calls, 1);
+  t += 2000;
+  assert.equal((await go({ claimSweep: true })).repos[0].claims.released[0], 10, 'after 6 h it runs again');
+  assert.equal(calls, 2);
+});
+
+test('#1229: a claim sweep that throws or cannot reach GitHub is a reported warning: the queue-sweep command still exits 0 with ok true', async () => {
+  // failure caught: a label-sweep GitHub error turns the LaunchAgent run red (exit 1) or hides an unrelated record's result
+  const root = repoDir();
+  const home = mkdtempSync(join(tmpdir(), 'cp-qsweep-home-'));
+  const env = { PIPELINE_NO_BANNER: '1', PIPELINE_LOCK_DIR: home };
+  const r = await runQueueSweep(['--repo', root], { cwd: root, env, home, deps: { makeGh: () => { throw new Error('gh is down'); } } });
+  assert.equal(r.exitCode, 0);
+  assert.equal(r.output.ok, true);
+  assert.match(r.output.repos[0].claims.warnings[0], /gh is down/);
+  const home2 = mkdtempSync(join(tmpdir(), 'cp-qsweep-home-'));
+  const boom = await runQueueSweep(['--repo', root], { cwd: root, env: { ...env, PIPELINE_LOCK_DIR: home2 }, home: home2, deps: { makeGh: () => ({}), claimSweepFn: () => { throw new Error('boom'); } } });
+  assert.equal(boom.exitCode, 0);
+  assert.match(boom.output.repos[0].claims.warnings[0], /boom/);
 });
 
 test('F1: a sweep while a `P merge` holds PR 7\'s lock leaves record 7 untouched and settles record 8', async () => {

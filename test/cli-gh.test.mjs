@@ -156,6 +156,66 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
   assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
 });
 
+// ---- issues sweep (#1229) -----------------------------------------------------------------
+
+const prNode = (number, state, closedAt = null) => ({ number, state, merged: state === 'MERGED', closedAt });
+const issueNode = (number, prs, labelledAt) => ({
+  number,
+  closedByPullRequestsReferences: { totalCount: prs.length, nodes: prs },
+  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, label: { name: 'in-progress' } }] : [] },
+});
+const sweepWith = (nodes, extra = []) => {
+  const repo = repoWith();
+  const fake = createFakeGh([REPO, { match: '^api graphql', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } }, { match: '^issue edit ', code: 0 }, ...extra]);
+  const r = cli(['issues', 'sweep'], { repo, fake });
+  return { r, edits: fake.lines().filter((l) => l.startsWith('issue edit')) };
+};
+
+test('issues sweep: releases an issue whose only PR closed unmerged AFTER the label was added', () => {
+  // failure caught: a closed-unmerged PR leaves in-progress on the issue forever, so every pick skips it
+  const { r, edits } = sweepWith([issueNode(10, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z')], '2026-11-20T09:00:00Z')]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json, { ok: true, released: [10], kept: [], warnings: [] });
+  assert.deepEqual(edits, ['issue edit 10 --remove-label in-progress']);
+});
+
+test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed after the close, one with no PR, and one with a merged PR', () => {
+  // failure caught: the sweep steals a live claim (open sibling PR; a fresh hand claim made after the close; a hand claim before any PR)
+  const closed = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
+  const { r, edits } = sweepWith([
+    issueNode(11, [closed, prNode(51, 'OPEN')], '2026-11-20T09:00:00Z'),
+    issueNode(12, [closed], '2026-12-05T09:00:00Z'),
+    issueNode(13, [], '2026-11-20T09:00:00Z'),
+    issueNode(14, [closed, prNode(52, 'MERGED', '2026-12-02T10:00:00Z')], '2026-11-20T09:00:00Z'),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.deepEqual(r.json.kept.map((k) => k.issue), [11, 12, 13, 14]);
+  assert.match(r.json.kept[0].why, /open pull request/);
+  assert.match(r.json.kept[1].why, /after the last pull request closed/);
+  assert.match(r.json.kept[2].why, /no pull request/);
+  assert.deepEqual(edits, []);
+});
+
+test('issues sweep: a GitHub error is a warning and exit 0; a failed removal does not stop the next issue', () => {
+  // failure caught: a rate limit or a missing label makes the sweep (and the LaunchAgent run that calls it) fail instead of warn
+  const down = cli(['issues', 'sweep'], { repo: repoWith(), fake: createFakeGh([REPO, { match: '^api graphql', code: 1, stderr: 'HTTP 502' }]) });
+  assertExit(down, 0);
+  assert.deepEqual(down.json.released, []);
+  assert.match(down.json.warnings[0], /could not list the claimed issues/);
+  const closed = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
+  const { r } = sweepWith([issueNode(20, [closed], '2026-11-20T09:00:00Z'), issueNode(21, [closed], '2026-11-20T09:00:00Z')], []);
+  assert.deepEqual(r.json.released, [20, 21]);
+  const partial = cli(['issues', 'sweep'], {
+    repo: repoWith(),
+    fake: createFakeGh([REPO, { match: '^issue edit 20 ', code: 1, stderr: 'HTTP 403' }, { match: '^issue edit 21 ', code: 0 },
+      { match: '^api graphql', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [issueNode(20, [closed], '2026-11-20T09:00:00Z'), issueNode(21, [closed], '2026-11-20T09:00:00Z')] } } } } }]),
+  });
+  assertExit(partial, 0);
+  assert.deepEqual(partial.json.released, [21]);
+  assert.match(partial.json.warnings[0], /issue #20/);
+});
+
 // ---- preflight ------------------------------------------------------------------------------
 
 const healthy = (over = []) => createFakeGh([
