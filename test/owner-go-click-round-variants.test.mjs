@@ -8,7 +8,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unli
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { claimGrantMarkers, grantIdOf, ownerGrantLookups, ownerGrantedRounds, verifyOwnerGrant } from '../pipeline/hooks/lib/owner-go.mjs';
-import { CAPTURE_SKEW_MS, HUMAN_DECISION, ROUND_VARIANT_IDS, RULING_VARIANT_IDS, RULING_WHY, asksDir, clickNotes, clickProvenance, dialogSha256, followUpClickState, issueAsk, mergeAsk, mergeManyAsk, readAsk, roundAsk, rulingAsk, rulingWhyRow, settlePendingClicks } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { CAPTURE_SKEW_MS, HUMAN_DECISION, MERGE_VARIANT_IDS, ROUND_VARIANT_IDS, RULING_VARIANT_IDS, RULING_WHY, asksDir, clickNotes, clickProvenance, dialogSha256, followUpClickState, issueAsk, mergeAsk, mergeManyAsk, readAsk, roundAsk, rulingAsk, rulingWhyRow, settlePendingClicks } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
 import { HEAD, ITEMS, REPO, world } from './helpers/click-world.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
@@ -710,4 +710,77 @@ test('a ruling ask issued by the code before the variants (the literal from 4bcf
   const r = readAsk(askId, { home });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.ask.v, 1);
+});
+
+// ---- 10 the merge dialog's variants (cp #1172) -------------------------------------------------------------------------------------------------
+const mergeParts = (variant) => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO), variant });
+const mergeShape = (p) => sha(JSON.stringify({ header: p.header, options: p.options, actions: p.actions }));
+const MERGE_PINNED = {
+  'merge-v1': '2a32b8bb8709e6d685927df05e86ea3778ddd61bb843b4f2a75cd7f928d0dc27', // (hashed from the literal text of the dialog as shipped before the variants, never from the builder's output)
+  'merge-v2-recommended': 'f2fcb0b978fbe1c93afbff35a711e4c365fc1ee11a934abdc4c7a8494bfe8337',
+};
+
+test('the merge variants are immutable: a pinned sha256 per id, the legacy dialog keeps Not yet first with no variant key, the recommended one has Merge (Recommended) first with its fixed why', () => {
+  // failure caught: a reworded label / description / answer under a merge id that asks already carry, or a legacy dialog that drifts (every merge ask already issued would then fail to verify after `pipeline update`)
+  assert.deepEqual(MERGE_VARIANT_IDS, ['merge-v1', 'merge-v2-recommended']);
+  assert.deepEqual(Object.fromEntries(MERGE_VARIANT_IDS.map((id) => [id, mergeShape(mergeParts(id))])), MERGE_PINNED);
+  assert.equal(mergeShape(mergeParts(undefined)), MERGE_PINNED['merge-v1'], 'no variant = the legacy dialog');
+  assert.equal(Object.hasOwn(mergeParts(undefined), 'variant'), false);
+  const rec = mergeParts('merge-v2-recommended');
+  assert.deepEqual(rec.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet']);
+  assert.match(rec.options[0].description, /^Recommended: the review is clean, the required checks are green and the dry run found nothing blocking\. Approve exactly what is shown above for #58/);
+  assert.equal(mergeAsk({ repo: REPO, pr: 58, closing: 'x', variant: 'merge-v3' }), null);
+});
+
+test('a click on Merge (Recommended) records exactly what a click on the neutral Merge records, and Not yet on either records nothing', async (t) => {
+  // failure caught: the recommended label mapped to another answer than the plain Merge (the owner clicks the recommended button and nothing, or another PR, is approved), or Not yet recording an approval
+  const plain = world(t, { parts: mergeParts(undefined), answer: 'Merge' });
+  const want = (await plain.click()).recorded;
+  const rec = world(t, { parts: mergeParts('merge-v2-recommended'), answer: 'Merge (Recommended)' });
+  const got = (await rec.click()).recorded;
+  assert.deepEqual([got.prs, got.requests, got.prompt, got.via], [want.prs, want.requests, want.prompt, 'ask']);
+  assert.deepEqual(Object.keys(got).sort(), Object.keys(want).sort());
+  assert.equal(got.ask.variant, 'merge-v2-recommended');
+  assert.equal(Object.hasOwn(want.ask, 'variant'), false);
+  assert.equal(rec.gap(), 'ok');
+  assert.equal(clickProvenance(got, { home: rec.home }), 'owner');
+  for (const [p, label] of [[mergeParts(undefined), 'Not yet'], [mergeParts('merge-v2-recommended'), 'Not yet']]) {
+    const no = world(t, { parts: p, answer: label });
+    assert.equal((await no.click()).recorded ?? null, null);
+    assert.deepEqual(no.records(), []);
+    assert.equal(no.gap(), 'none');
+  }
+});
+
+test('a forged recommended merge ask is refused: altered description, another action map, the legacy dialog under the v2 id, the v2 dialog as a legacy ask, a v2 id of another kind', async (t) => {
+  // failure caught: the verifier trusting the ask file's own words (a Merge (Recommended) that maps to nothing or to a decline, or a why that is not the installed one), or a merge variant id crossing kinds
+  const rec = mergeParts('merge-v2-recommended');
+  assert.equal(invalid(forged(t, rec, { v: 2, variant: 'merge-v2-recommended' })).ok, true, 'the plain recommended ask reads');
+  const reworded = { ...rec, options: [{ ...rec.options[0], description: 'Recommended: it is certainly fine. Approve exactly what is shown above for #58, the same as typing "merge".' }, rec.options[1]] };
+  assert.equal(invalid(forged(t, reworded, { v: 2, variant: 'merge-v2-recommended' })).ok, false, 'an altered why');
+  const decline = { ...rec, actions: { 'Merge (Recommended)': null, 'Not yet': 'merge' } };
+  assert.equal(invalid(forged(t, decline, { v: 2, variant: 'merge-v2-recommended' })).ok, false, 'approve and decline swapped');
+  const w = forged(t, decline, { v: 2, variant: 'merge-v2-recommended' }, 'Not yet');
+  assert.deepEqual(await w.click(), { refused: 'ask-invalid' });
+  assert.deepEqual(w.records(), []);
+  assert.equal(invalid(forged(t, mergeParts(undefined), { v: 2, variant: 'merge-v2-recommended' })).ok, false, 'the legacy dialog under the v2 id');
+  assert.equal(invalid(forged(t, rec, { v: 1 })).ok, false, 'the v2 dialog as a legacy ask');
+  assert.equal(invalid(forged(t, rec, { v: 2, variant: 'round-v2-extra-round' })).ok, false, 'a round id on a merge ask');
+  assert.equal(invalid(forged(t, rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1'], line: rulingRequest(58, ['R1-B1'], REPO, 'c0ffee000000') }), { v: 2, variant: 'merge-v2-recommended' })).ok, false, 'a merge id on a ruling ask');
+});
+
+test('a legacy merge ask (v 1, no variant key, the dialog as shipped before the variants) still verifies and its Merge click approves', async (t) => {
+  // failure caught: a merge ask already issued on another machine failing to verify after `pipeline update`, so the owner clicks Merge and nothing is recorded
+  const literal = {
+    kind: 'merge', repo: REPO, prs: [58], header: 'Merge', title: 'Merge #58?', block: mergeRequest(58, HEAD, ITEMS, REPO),
+    options: [{ label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' }, { label: 'Merge', description: 'Approve exactly what is shown above for #58, the same as typing "merge".' }],
+    actions: { 'Not yet': null, Merge: 'merge' },
+  };
+  const w = forged(t, literal, true, 'Merge');
+  const read = invalid(w);
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.ask.v, 1);
+  assert.equal(Object.hasOwn(read.ask, 'variant'), false);
+  assert.ok((await w.click()).recorded, 'the click records');
+  assert.equal(w.gap(), 'ok');
 });

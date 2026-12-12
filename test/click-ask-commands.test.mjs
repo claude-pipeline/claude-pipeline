@@ -62,7 +62,8 @@ test('merge --ask: a say-merge issues the ask; the question is the title and EXA
   const q = ask.questions[0];
   assert.equal(q.question, `Merge #${PR}? (${ask.askId})\n\n${ownerStep.closing}`);
   assert.equal(q.multiSelect, false);
-  assert.deepEqual(q.options.map((o) => o.label), ['Not yet', 'Merge']);
+  assert.deepEqual(q.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet'], 'a dry run that says wouldMerge gets the recommended dialog (cp #1172)');
+  assert.match(q.options[0].description, /^Recommended: the review is clean, the required checks are green and the dry run found nothing blocking\. /);
   assert.ok(q.options.every((o) => !('preview' in o)));
   // what the owner-go hook reads from the question is the request this dry run printed
   const { requests } = presentedRequests(q.question);
@@ -178,6 +179,16 @@ test('withAsk: an ownerStep that is not a say-merge, or a closing that binds not
   const other = withAsk({ exitCode: 0, output: { ownerStep: stepOf({ closing: `Head ${'a'.repeat(12)} · items none · repo acme/widgets\n${readyLine([6])}` }), blockers: [] } }, args);
   assert.match(other.output.askSkipped, /^the ask could not be issued/, 'a closing for another PR is never issued');
   assert.deepEqual(asks(home), []);
+});
+
+test('withAsk: the recommended merge dialog needs wouldMerge === true; without it (or false) the neutral dialog is issued, Not yet first, no recommendation', () => {
+  // failure caught (cp #1172): a "(Recommended)" Merge shown on a dry run that did not say the merge would go through, so the dialog recommends what the gate does not support
+  const home = newHome();
+  const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
+  const labels = (wouldMerge) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(), blockers: [], ...(wouldMerge === undefined ? {} : { wouldMerge }) } }, args).output.ask.questions[0].options.map((o) => o.label);
+  assert.deepEqual(labels(true), ['Merge (Recommended)', 'Not yet']);
+  assert.deepEqual(labels(false), ['Not yet', 'Merge']);
+  assert.deepEqual(labels(undefined), ['Not yet', 'Merge']);
 });
 
 test('merge: --ask and --prs are usage errors without --dry-run --owner-go, and --prs excludes --pr and needs 2-4 distinct PRs', () => {

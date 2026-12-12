@@ -77,14 +77,31 @@ export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === 
 // Each builder returns the parts issueAsk takes: { kind, repo, prs, header, title, block, options, actions }. `block` is the EXACT closing text the typed path binds (the merge dry run's
 // ownerStep.closing, the round request's line, the ruling request's line). actions maps option label -> the answer text the typed parsers read; a decline maps to null.
 
-export function mergeAsk({ repo, pr, closing }) {
+// The merge dialog's fixed variant set (cp #1172), the same pattern as ROUND_VARIANTS / RULING_VARIANTS: a frozen table, each id immutable once shipped (a test pins the sha256 of each dialog for a fixed PR), the ask
+// file names its variant and the verifier REBUILDS the dialog from this table. `merge-v1` is the legacy dialog byte for byte (Not yet first, no recommendation; an ask file with no `variant` key, v 1: asks
+// already issued on other machines). `merge-v2-recommended` is issued only when the dry run said wouldMerge with no blocker: "Merge (Recommended)" first, its description opening with the fixed why, then "Not yet".
+// The recommended option's answer is the same text the plain Merge maps to, so a click records the same approval either way; "Not yet" records nothing in both.
+const MERGE_WHY = 'Recommended: the review is clean, the required checks are green and the dry run found nothing blocking.';
+const MERGE_NOT_YET = { label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' };
+const mergeApprove = (pr) => `Approve exactly what is shown above for #${pr}, the same as typing "merge".`;
+const MERGE_VARIANTS = Object.freeze({
+  'merge-v1': { options: (pr) => [MERGE_NOT_YET, { label: 'Merge', description: mergeApprove(pr) }], actions: { 'Not yet': null, Merge: 'merge' } },
+  'merge-v2-recommended': {
+    options: (pr) => [{ label: 'Merge (Recommended)', description: `${MERGE_WHY} ${mergeApprove(pr)}` }, MERGE_NOT_YET],
+    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null },
+  },
+});
+export const MERGE_VARIANT_IDS = Object.freeze(Object.keys(MERGE_VARIANTS));
+export const MERGE_VARIANT_LEGACY = 'merge-v1';
+const MERGE_V2_IDS = Object.freeze(MERGE_VARIANT_IDS.filter((id) => id !== MERGE_VARIANT_LEGACY));
+// `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
+export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY }) {
+  if (typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
+  const v = MERGE_VARIANTS[variant];
   return {
     kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: closing,
-    options: [
-      { label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' },
-      { label: 'Merge', description: `Approve exactly what is shown above for #${pr}, the same as typing "merge".` },
-    ],
-    actions: { 'Not yet': null, Merge: 'merge' },
+    options: v.options(pr), actions: structuredClone(v.actions),
+    ...(variant === MERGE_VARIANT_LEGACY ? {} : { variant }),
   };
 }
 // The round dialog's fixed variant set. Each variant is a frozen { options, actions } pair, immutable once shipped: a text change is a NEW id, never an edit (a test pins the sha256 of each). The ask
@@ -243,7 +260,7 @@ function installedParts(ask, home) {
   const title = head.slice(0, -suffix.length);
   const block = q.slice(cut + 2);
   const one = (re) => { const m = re.exec(title); return m ? Number(m[1]) : null; };
-  if (ask.kind === 'merge') { const pr = one(/^Merge #(\d{1,6})\?$/); return pr === null ? null : mergeAsk({ repo: ask.repo, pr, closing: block }); }
+  if (ask.kind === 'merge') { const pr = one(/^Merge #(\d{1,6})\?$/); return pr === null ? null : mergeAsk({ repo: ask.repo, pr, closing: block, variant: ask.variant ?? MERGE_VARIANT_LEGACY }); }
   if (ask.kind === 'round') { const pr = one(/^One more review round for #(\d{1,6})\?$/); return pr === null ? null : roundAsk({ repo: ask.repo, pr, line: block, variant: ask.variant ?? ROUND_VARIANT_LEGACY }); }
   if (ask.kind === 'ruling') {
     const pr = one(/^Your ruling on #(\d{1,6})\?$/);
@@ -339,8 +356,8 @@ function readSmallJson(file) {
 }
 const marked = (askId, ext, home) => { const f = askFile(askId, ext, home); try { lstatSync(f); return true; } catch (err) { return err?.code !== 'ENOENT'; } }; // (any error but "absent" counts as present: fail closed)
 
-// An ask file's version rule: `v: 1` with NO `variant` key (the legacy encoding; `variant: null` is invalid), or `v: 2` naming one of the v2 ids of its own kind (round-v2-* on a round ask, ruling-v2-* on a ruling ask).
-const variantOfKind = (kind, variant) => (kind === 'round' && ROUND_V2_IDS.includes(variant)) || (kind === 'ruling' && RULING_V2_IDS.includes(variant));
+// An ask file's version rule: `v: 1` with NO `variant` key (the legacy encoding; `variant: null` is invalid), or `v: 2` naming one of the v2 ids of its own kind (round-v2-* on a round ask, ruling-v2-* on a ruling ask, merge-v2-* on a merge ask).
+const variantOfKind = (kind, variant) => (kind === 'round' && ROUND_V2_IDS.includes(variant)) || (kind === 'ruling' && RULING_V2_IDS.includes(variant)) || (kind === 'merge' && MERGE_V2_IDS.includes(variant));
 const askVersionOk = (a) => isObj(a) && headOk(a) && ((a.v === 1 && !Object.hasOwn(a, 'variant')) || (a.v === 2 && Object.hasOwn(a, 'variant') && variantOfKind(a.kind, a.variant)));
 
 // The issued ask on disk, validated (its dialog and answer map must be the installed builders' own, R1-F4): { ok: true, ask } | { ok: false, reason: 'none' | 'invalid' }.
