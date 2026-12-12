@@ -20,12 +20,12 @@ const NAME = '20261117000000_add_col';
 const FILE = `supabase/migrations/${NAME}.sql`;
 const SQL = 'alter table t add column c int;\n';
 const GO = `go migration ${NAME}`;
-// R1-B7: what the apply sends for a file named NAME: the migration-history stamp right after BEGIN, the file, a terminating `;`, COMMIT. Spelled out here, not rebuilt from the module.
-const STAMP = "DO $pipeline_stamp$ BEGIN IF to_regclass('supabase_migrations.schema_migrations') IS NOT NULL THEN INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col') ON CONFLICT (version) DO NOTHING; END IF; END $pipeline_stamp$;";
+// R1-B7/R2-B1/R2-B2: what the apply sends for a file named NAME: the migration-history stamp (creates the history if missing, stops when the version is recorded) right after BEGIN, the file, a terminating `;`, COMMIT. Spelled out here, not rebuilt from the module.
+const STAMP = "DO $pipeline_stamp$ BEGIN CREATE SCHEMA IF NOT EXISTS supabase_migrations; CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (version text NOT NULL PRIMARY KEY); ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS statements text[]; ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS name text; IF EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261117000000') THEN RAISE EXCEPTION 'pipeline_recorded: migration version 20261117000000 is already in the history'; END IF; INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col'); END $pipeline_stamp$;";
 const wrapOf = (sql) => `BEGIN;\n${STAMP}\n${sql}${sql.endsWith('\n') ? '' : '\n'};\nCOMMIT;\n`;
 const OK_RUN = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
 
-// A fake supabase: records every apply run (with the content of the file it was given, read before the command returns) and answers `answer`; the read-only probe that comes before the claim is recorded apart in `probes` and answers `probe`.
+// A fake supabase: records every apply run (with the SQL it was given on stdin) and answers `answer`; the read-only probe that comes before the claim is recorded apart in `probes` and answers `probe`.
 function fakeSupabase(answer = OK_RUN, probe = OK_RUN) {
   const calls = [];
   const probes = [];
@@ -34,9 +34,9 @@ function fakeSupabase(answer = OK_RUN, probe = OK_RUN) {
     probes,
     resolve: () => '/fake/bin/supabase',
     run: (file, args, opts) => {
-      const content = args[5] === '/dev/stdin' ? opts.input : readFileSync(args[5], 'utf8');
+      const content = opts.input;
       if (args.includes('--read-only')) { probes.push({ file, args, opts, content }); return probe; }
-      calls.push({ file, args, opts, content, mode: args[5] === '/dev/stdin' ? null : statSync(args[5]).mode & 0o777 });
+      calls.push({ file, args, opts, content });
       return typeof answer === 'function' ? answer() : answer;
     },
   };
@@ -101,8 +101,8 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   assert.equal(s.supabase.probes[0].opts.cwd, c.opts.cwd);
 });
 
-test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file holds it; on Windows the temp file is hashed around the run and a change is reported untrusted', async (t) => {
-  // Failure caught: supabase reopening a temp path after the approval check, so a same-user process can swap the bytes while the result still reports the approved hash.
+test('R1-B1/R2-B7: the apply and the probe get the SQL on stdin and no file holds it; Windows is refused before the claim', async (t) => {
+  // Failure caught: supabase reopening a temp path after the approval check, so a same-user process can swap the bytes while the result still reports the approved hash; on Windows nothing proves which bytes the CLI read.
   const s = scene(t);
   let seenFiles = null;
   const base = fakeSupabase();
@@ -111,7 +111,7 @@ test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file h
   assert.equal(base.calls[0].content, wrapOf(SQL));
   assert.equal(base.calls[0].args.at(-1), '/dev/stdin');
   assert.equal(base.probes[0].args.at(-1), '/dev/stdin');
-  assert.equal(base.probes[0].opts.input, 'select 1;\n');
+  assert.match(base.probes[0].opts.input, /^select case when to_regclass\('supabase_migrations\.schema_migrations'\) is null then 1 /);
   assert.deepEqual(seenFiles, [], 'no file in the run directory holds the SQL');
   assert.ok(!base.calls[0].args.some((a) => a.endsWith('.sql')), 'no -f <temp path>');
 
@@ -122,18 +122,27 @@ test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file h
   assert.equal(noStdin.supabase.calls.length, 0);
   assert.equal((await apply(noStdin, [], { platform: 'linux', supabase: fakeSupabase() })).exitCode, 0, 'the go was never claimed');
 
-  // Windows: a temp file; unchanged = fine, changed during the run = not trustworthy
-  const calm = scene(t);
-  assert.equal((await apply(calm, [], { platform: 'win32' })).exitCode, 0);
-  assert.equal(calm.supabase.calls[0].content, wrapOf(SQL));
-  const raced = scene(t);
-  const plain = fakeSupabase();
-  raced.supabase = { ...plain, run: (file, args, opts) => { const r = plain.run(file, args, opts); if (!args.includes('--read-only')) writeFileSync(args[5], 'drop table t;\n'); return r; } };
-  const r = await apply(raced, [], { platform: 'win32' });
-  assert.equal(r.exitCode, 1);
-  assert.equal(r.output.error, 'apply-untrusted');
-  assert.equal(r.output.applied, false);
-  assert.equal(r.output.attempted, true);
+  // Windows: refused before the CLI is probed or the go claimed; the owner applies the file
+  const win = scene(t);
+  const w = await apply(win, [], { platform: 'win32' });
+  assert.equal(w.exitCode, 1);
+  assert.equal(w.output.reason, 'windows');
+  assert.equal(w.output.attempted, false);
+  assert.equal(win.supabase.calls.length + win.supabase.probes.length, 0);
+  assert.equal((await apply(win, [], { platform: 'linux' })).exitCode, 0, 'the refusal burnt nothing');
+});
+
+test('R2-B4: the default runner hands the SQL to a real child as a regular file that /dev/stdin reopens (a socket stdin cannot be reopened on Linux), leaving no file behind', { skip: process.platform === 'win32' }, (t) => {
+  // Failure caught: `supabase db query -f /dev/stdin` failing with ENXIO on Linux because the child's stdin was Node's socketpair, so the read-only probe refused every apply there.
+  const dir = mkdtempSync(join(tmpdir(), 'cp-live-db-stdin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const text = `select 'ä';\n${'x'.repeat(200_000)}\n`;
+  // the child reads the way the CLI does: it OPENS the path /dev/stdin
+  const reader = "process.stdout.write(String(require('fs').readFileSync('/dev/stdin', 'utf8').length));";
+  const r = defaultSupabase.run(process.execPath, ['-e', reader], { cwd: dir, env: process.env, replaceEnv: true, input: text, timeoutMs: 20_000, maxBuffer: 1 << 20 });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, String(text.length));
+  assert.deepEqual(readdirSync(dir), [], 'the SQL file is unlinked before the child runs');
 });
 
 test('R1-B5: transaction control inside the file is refused before the claim (mid-file COMMIT, ROLLBACK, BEGIN not first, PREPARE TRANSACTION); a self-wrapped file and savepoints run', async (t) => {
@@ -187,6 +196,27 @@ test('R1-B7: the run records the migration in the history inside its transaction
     assert.equal(r.output.reason, 'migration-name', bad);
     assert.equal(x.supabase.calls.length + x.supabase.probes.length, 0, bad);
   }
+});
+
+test('R2-B1/R2-B2: a version the history already holds is refused at the read-only probe (exit 1, the go unused); the run itself stamps with a creating, raising statement', async (t) => {
+  // Failure caught: a non-idempotent migration run a second time after `db push` (or an earlier apply) recorded its version, and a project without a history table finishing with nothing recorded, so its first `db push` replays the file.
+  const s = scene(t);
+  const real = s.supabase;
+  s.supabase = fakeSupabase(OK_RUN, { ...OK_RUN, code: 1, stderr: 'ERROR: invalid input syntax for type integer: "pipeline_recorded170011"' });
+  const r = await apply(s);
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.output.reason, 'already-recorded');
+  assert.equal(r.output.attempted, false);
+  assert.equal(s.supabase.calls.length, 0);
+  s.supabase = real;
+  assert.equal((await apply(s)).exitCode, 0, 'the refusal burnt nothing');
+  // the stamp that runs inside the transaction: creates schema + table when missing, raises when the version is there, then records it, all before the file's SQL
+  const text = real.calls[0].content;
+  const at = (needle) => text.indexOf(needle);
+  assert.ok(at('CREATE SCHEMA IF NOT EXISTS supabase_migrations') > 0 && at('CREATE SCHEMA IF NOT EXISTS supabase_migrations') < at('RAISE EXCEPTION'));
+  assert.ok(at('RAISE EXCEPTION') < at('INSERT INTO supabase_migrations.schema_migrations'));
+  assert.ok(at('INSERT INTO supabase_migrations.schema_migrations') < at(SQL));
+  assert.ok(!text.includes('ON CONFLICT'), 'a conflict is never skipped over');
 });
 
 test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
