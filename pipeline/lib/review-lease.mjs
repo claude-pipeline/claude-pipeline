@@ -6,8 +6,9 @@
 // <accountHome>/.claude/pipeline-state/owner-go/review-leases/, inside the folder the frozen guard protects (an agent cannot delete or forge
 // one; the pipeline CLI, which it runs but cannot steer, writes them). The folder is created through owner-go's realDirChain: every level a
 // real directory, never a symlink. accountHome() is the passwd home, never $HOME. One file per holder, <sessionId>.json:
-//   { version: 1, sessionId, pid, pidStart, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, jobOnly? } } }
-// (`command` = the leased command that last renewed it, ^[a-z][a-z0-9-]*$, <= 32; every version).
+//   { version: 1, sessionId, pid, pidStart, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, commandPid?, commandPidStart?, jobOnly? } } }
+// (`command` = the leased command that last renewed it, ^[a-z][a-z0-9-]*$, <= 32; every version. `commandPid` / `commandPidStart` = that command's own process and its
+// ps start time, written by a session or TTL-only holder's open / renew only; optional, ignored by readers that predate them, so the file version stays 1).
 // A session edits only its own file, under a per-file lock (`lease-<sessionId>`), so two sessions on one PR hold two leases and one closing
 // never removes the other. Writes are atomic (temp file + rename). Every open gets a new `generation`; closing may name it, so a late
 // `ended` run cannot close a lease that was resumed since. A branch lease becomes a PR lease on the first call that knows the PR (same generation).
@@ -17,10 +18,16 @@
 // is what `ps` reports for the pid (and must agree with the record's procStart). A lease is LIVE only while: its pid is running AND started when
 // the lease says (pid reuse) AND the session record for that pid still carries the lease's sessionId (a `/clear` keeps the pid but changes the id
 // -> dead) AND renewedAt is within LEASE_TTL_MS (6 h: an idle terminal stops blocking updates). A long Fable pass with no pipeline command in
-// between stays covered because the session is alive and the TTL is long. Things that cannot be placed fail toward "live", never toward "dead":
+// between stays "live" for every judge except the installer's (below): the session is alive and the TTL is long. Things that cannot be placed fail toward "live", never toward "dead":
 //   - an unreadable or malformed lease file counts as LIVE (listed in `unreadable`; blocking() merges it with `live`);
 //   - ps cannot be asked, or the session record is missing/unmatched while the pid runs: live until the TTL.
 // A lease whose session is gone, or that is past the TTL, is still live while a detached `P job` runs in its worktree (jobLive: <worktree>/.review/jobs/*, jobs.mjs).
+// IN-FLIGHT ONLY (owner decision 2026-12-13; opts.inFlightOnly, passed ONLY by live-work-scan for the unattended installer). A session sitting BETWEEN pipeline
+// commands is not work in flight: a new install is picked up by the open review's next command (every command is a fresh process). So in this mode a session or
+// TTL-only lease blocks only while (a) a detached job runs in its worktree (the job rule above, unchanged), or (b) the command that last renewed it is still running:
+// its `commandPid` runs with the recorded `commandPidStart`, judged by evidence like a process holder (ps lists no such pid / another start / kill(pid, 0) ESRCH = dead;
+// ps unavailable, no start recorded = uncertain: live + `unchecked` + hint), or (c) the entry has no commandPid (written by an older install: today's rule, it ages out
+// within the TTL). Everything else keeps today's rule in every mode: unreadable files, process holders, job-scoped leases, `pipeline leases`, sweepDeadLeases, closing.
 // LEASED COMMANDS INSIDE A JOB (review round 1, R1-F1). codex-review, ci-wait, merge-hold --wait and merge run as `P job start NAME -- pipeline <cmd>`: no Claude
 // ancestor, CLAUDECODE=1. `job start` (which runs in the session) puts holderHandoff() into the job's env (HOLDER_ENV = JSON { sessionId, pid, pidStart }); the
 // job's command trusts it only when verifiedSession() agrees (that pid still runs, same ps start, its record still names that sessionId). Then its lease is the
@@ -66,7 +73,7 @@
 // dir, home, env, root, warn (folder), now (epoch ms), ancestorPid (number | null | () => number | null), ancestry (claudeCodeAncestorPid opts),
 // starts (pids -> Map<pid, start> | null; trusted as given, the real ps path adds the own-pid canary), psRun (psStarts' own run seam), sessionRecord (pid -> { sessionId,
 // procStart } | null), jobLive (worktree -> true | false | { unreadable }), kill (pid, 0 probe), host / machineId (this machine), processHolder (false: kind none; or
-// { sessionId, pid, pidStart } to stand in for this process), only (sweep: id prefixes), jobLockWaitMs (closeLeaseSync).
+// { sessionId, pid, pidStart } to stand in for this process), only (sweep: id prefixes), jobLockWaitMs (closeLeaseSync), inFlightOnly (scanLeases: the installer's judge, see above).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -300,7 +307,8 @@ function validLease(l) {
     && (l.pr === undefined || isPosInt(l.pr)) && (l.branch === undefined || (typeof l.branch === 'string' && l.branch !== ''))
     && (l.pr !== undefined || l.branch !== undefined)
     && (l.jobOnly === undefined || l.jobOnly === true)
-    && (l.command === undefined || validCommand(l.command));
+    && (l.command === undefined || validCommand(l.command))
+    && (l.commandPid === undefined || isPosInt(l.commandPid)) && (l.commandPidStart === undefined || l.commandPidStart === null || typeof l.commandPidStart === 'string');
 }
 
 // -> { ok: true, rec } | { ok: false, absent: true } | { ok: false, why }. Anything but a plain regular file with a valid body is `why`.
@@ -438,6 +446,22 @@ function makeJudge(opts) {
     if (!isPidAlive(rec.pid, opts.kill ?? process.kill.bind(process))) return { live: false, why: `${label} no longer exists` };
     return uncertain(starts ? 'no start time was recorded for it, so pid reuse cannot be ruled out' : 'ps unavailable');
   };
+  // IN-FLIGHT ONLY (see the header): is the command that last renewed this session / TTL-only lease still running? Evidence only: dead when ps lists no such pid,
+  // lists it with another start (reused), or kill(pid, 0) says ESRCH; live when ps shows it with the recorded start; anything else is uncertain (live, unchecked).
+  const commandVerdict = (rec, lease) => {
+    const pid = lease.commandPid;
+    const label = `command process ${pid} (pipeline ${lease.command ?? '(unknown command)'})`;
+    const uncertain = (why) => ({ live: true, unchecked: true, why: `cannot confirm that ${label} has ended: ${why}`, hint: deleteHint(fileOf(dir, rec.sessionId)) });
+    prime([pid]);
+    if (starts) {
+      const start = starts.get(pid);
+      if (!start) return { live: false, why: `${label} is gone (the session is between commands)` };
+      if (lease.commandPidStart && norm(start) !== norm(lease.commandPidStart)) return { live: false, why: `pid ${pid} was reused (it started "${norm(start)}", the lease says "${norm(lease.commandPidStart)}")` };
+      if (lease.commandPidStart) return { live: true, why: `${label} running since ${lease.renewedAt}` };
+    }
+    if (!isPidAlive(pid, opts.kill ?? process.kill.bind(process))) return { live: false, why: `${label} no longer exists (the session is between commands)` };
+    return uncertain(starts ? 'no start time was recorded for it, so pid reuse cannot be ruled out' : 'ps unavailable');
+  };
   return {
     prime,
     // -> { live, why, unchecked?, hint? } for one lease of the holder `rec`.
@@ -450,6 +474,7 @@ function makeJudge(opts) {
       if (rec.holder === 'job') holder = { live: false, why: 'job-scoped lease; live only while a detached job runs in the worktree' };
       else if (lease.jobOnly === true) holder = { live: false, why: 'closed by its session; live only while a detached job runs in the worktree' };
       else if (rec.holder === 'process') holder = processVerdict(rec, lease);
+      else if (opts.inFlightOnly === true && lease.commandPid !== undefined) holder = commandVerdict(rec, lease);
       else if (ageMs > ttlMs) holder = { live: false, why: `idle ${(ageMs / 3600000).toFixed(1)} h (limit ${ttlMs / 3600000} h)` };
       else if (rec.pid === null) holder = { live: true, why: `no session record, TTL-only: renewed ${minutes} min ago` };
       else if (starts === null || starts === undefined) holder = { live: true, why: `ps unavailable, treated as live: renewed ${minutes} min ago` };
@@ -495,7 +520,8 @@ export function scanLeases(opts = {}) {
   const out = { live: [], dead: [], unreadable: [] };
   const holders = listHolders(dir).map((sessionId) => ({ sessionId, read: readHolder(dir, sessionId) }));
   const judge = makeJudge(opts);
-  judge.prime(holders.flatMap((h) => (h.read.ok && h.read.rec.pid !== null && Object.keys(h.read.rec.leases).length ? [h.read.rec.pid] : [])));
+  const commandPids = (rec) => (opts.inFlightOnly === true && rec.holder === undefined ? Object.values(rec.leases).flatMap((l) => (l.commandPid !== undefined && l.jobOnly !== true ? [l.commandPid] : [])) : []);
+  judge.prime(holders.flatMap((h) => (h.read.ok && Object.keys(h.read.rec.leases).length ? [...(h.read.rec.pid !== null ? [h.read.rec.pid] : []), ...commandPids(h.read.rec)] : [])));
   for (const { sessionId, read } of holders) {
     if (read.absent) continue; // removed since the listing
     if (!read.ok) {
@@ -566,6 +592,12 @@ export async function sweepDeadLeases(opts = {}) {
 // ---- open / renew / close ----------------------------------------------------------------------------------------------------------------
 const canon = (worktree) => canonicalPath(worktree);
 
+// This command's own process for the lease: { commandPid, commandPidStart } (the start is null when ps cannot say).
+function commandProcess(opts) {
+  const start = askPs([process.pid], opts)?.get(process.pid);
+  return { commandPid: process.pid, commandPidStart: typeof start === 'string' && start ? norm(start) : null };
+}
+
 // Open this session's lease on `worktree`, or renew it (renew opens when absent, so a review begun on an older install gets one at its next command).
 // Pass `pr` and/or `branch` (at least one) plus `repoId`; `command` (the leased command's name, ^[a-z][a-z0-9-]*$, <= 32) is recorded on the lease (the last command that
 // renewed it). Rules for an existing lease on the worktree:
@@ -575,6 +607,8 @@ const canon = (worktree) => canonicalPath(worktree);
 // A holder handed down to a job (viaJob; its identity is a public fact any same-user process can present) may only STRENGTHEN: renew a lease, or open a
 // jobOnly one where the session has none, or reopen one that is already jobOnly. Over a normal lease it only renews: it never reopens it (another PR / repo /
 // branch is left alone, action 'unchanged'; the worktree stays covered by the session's lease) and never rewrites its PR or branch.
+// A session or TTL-only holder's own command also records its process (`commandPid`, `commandPidStart`: ps's start time, null when ps cannot say), refreshed on every
+// open / renew: it is what the installer's in-flight-only judge looks at. A job's renewal (viaJob) and a process holder (its pid is the holder's) never write it.
 // -> { skipped: 'no-session' } | { ok: true, action: 'opened' | 'renewed' | 'migrated' | 'reopened' | 'unchanged', generation, sessionId, ttlOnly }.
 export async function openOrRenewLease({ worktree, repoId, pr, branch, command, ...opts } = {}) {
   if (typeof worktree !== 'string' || !worktree) throw codeError('review-lease-args', 'openOrRenewLease needs a worktree path');
@@ -589,6 +623,7 @@ export async function openOrRenewLease({ worktree, repoId, pr, branch, command, 
   const holder = resolveHolder({ worktree: key, ...opts });
   if (holder.kind === 'none') return { skipped: 'no-session' };
   const dir = ensureDir(opts);
+  const own = holder.kind === 'process' || holder.viaJob ? {} : commandProcess(opts);
   return withAdmission(() => withFileLock(holder.sessionId, dir, opts, () => {
     const now = nowOf(opts); // stamped once admission is held: a command that waited for an update must not carry a time from before the swap
     const read = readHolder(dir, holder.sessionId);
@@ -620,11 +655,12 @@ export async function openOrRenewLease({ worktree, repoId, pr, branch, command, 
       // A lease a job's command opens (the session had closed its own) lives only while a job runs: the job must not leave a lease behind.
       lease = {
         repoId, ...(prNum !== undefined ? { pr: prNum } : { branch: branchName }), generation: randomUUID(), openedAt: iso(now), renewedAt: iso(now),
-        ...(commandName !== undefined ? { command: commandName } : {}), ...(holder.viaJob ? { jobOnly: true } : {}),
+        ...(commandName !== undefined ? { command: commandName } : {}), ...own, ...(holder.viaJob ? { jobOnly: true } : {}),
       };
     } else {
       lease = { ...cur, renewedAt: iso(now) };
       if (commandName !== undefined) lease.command = commandName;
+      Object.assign(lease, own);
       if (!holder.viaJob) delete lease.jobOnly; // a command of the session itself: it is working on this worktree again
       if (prNum !== undefined) { lease.pr = prNum; delete lease.branch; }
     }
