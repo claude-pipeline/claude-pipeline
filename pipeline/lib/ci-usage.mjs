@@ -38,7 +38,7 @@ function toggles(timeline) {
     const t = ms(e?.created_at);
     if (t === null) continue;
     if (e.event === 'ready_for_review') out.push({ t, to: 'ready', actor: e.actor?.login ?? null });
-    else if (e.event === 'converted_to_draft') out.push({ t, to: 'draft', actor: e.actor?.login ?? null });
+    else if (e.event === 'convert_to_draft') out.push({ t, to: 'draft', actor: e.actor?.login ?? null });
   }
   return out.sort((a, b) => a.t - b.t);
 }
