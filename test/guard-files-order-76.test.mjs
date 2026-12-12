@@ -175,3 +175,7 @@ deny('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', CASE_SCRI
 allow('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', { 'build.sh': 'echo hi', 'BUILD.sh': BAD, 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
 // Failure caught (round 3): a copy of a `declare -l` name read beside the name's later value was judged only as build-build / test-test (the base diagonal); build-test.sh is the script bash runs.
 deny('declare -l stage=BUILD; previous=$stage; stage=TEST; bash "$previous-$stage.sh"', { 'build-test.sh': BAD, 'build-build.sh': 'echo hi', 'test-test.sh': 'echo hi', 'test-build.sh': 'echo hi' });
+// Failure caught (round 4): the case attribute was applied to every value of the name wherever it was declared. A value given BEFORE the declaration is not cased, and a second case
+// declaration changes what the first one cased: the script that runs (BUILD.sh, or build.sh) was left out of the readings. Only one case declaration made before every use is applied.
+deny('job=BUILD; script=$job.sh; declare -l job=TEST; bash "$script"', { 'BUILD.sh': BAD, 'build.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+deny('declare -l j=BUILD; s=$j.sh; declare -u j=x; bash "$s"', { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'x.sh': 'echo hi', 'X.sh': 'echo hi' });

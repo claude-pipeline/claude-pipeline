@@ -3876,12 +3876,16 @@ function assignReadings(command, opts) {
   // attribute is not (its value is not worked out: collectVars lists it, and so every copy of it, as only known at run time).
   const loopWords = new Map();
   const loopCount = new Map();
+  // (round 4: the case is applied only for a name with ONE case declaration made before the name is assigned or read anywhere on the line (`touched`); otherwise null: the pin, as on main)
   const attrNames = new Map(); // name -> 'lower' | 'upper' | null (null: an attribute not worked out)
+  const touched = new Set();
   for (const c of cmds) {
-    if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) {
-      const d = declAttrs(c.argv);
-      if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.set(k, d.unknown || attrNames.get(k) === null ? null : d.transform);
-    }
+    const decl = ['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''));
+    const d = decl ? declAttrs(c.argv) : null;
+    const given = [...Object.keys(c.env ?? {}), ...(d ? [...d.bare, ...d.assigns.map(([n]) => n)] : []), ...(c.argv[0] === 'for' ? [c.argv[1]] : [])];
+    if (d && (d.transform || d.unknown)) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.set(k, d.unknown || touched.has(k) || attrNames.has(k) ? null : d.transform);
+    for (const k of given) touched.add(k);
+    for (const t of [...Object.values(c.env ?? {}), ...c.argv]) for (const m of String(t).matchAll(/\$\{?(\w+)/g)) touched.add(m[1]);
     if (c.argv[0] !== 'for' || !/^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
     loopCount.set(c.argv[1], (loopCount.get(c.argv[1]) ?? 0) + 1);
     loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...(c.argv[2] === 'in' ? c.argv.slice(3) : ['$@'])])]);
