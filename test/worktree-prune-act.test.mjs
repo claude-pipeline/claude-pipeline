@@ -526,3 +526,21 @@ test('holdingLockName: a holding folder not created yet, under a symlinked paren
   assert.equal(holdingLockName(join(aliasParent, 'not', 'yet')), holdingLockName(join(realParent, 'not', 'yet')));
   assert.notEqual(holdingLockName(join(realParent, 'a')), holdingLockName(join(realParent, 'b')));
 });
+
+// #1157: an identical root env copy must not stop `git worktree remove` (it is ignored, so git deletes it without --force).
+test('removeWorktree: an identical ignored root .env.local goes with the worktree; a differing one moves it back intact', async () => {
+  const { repo, add } = world();
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n');
+  const same = add('agent-same', 'agent/same'); writeFileSync(join(same, '.env.local'), 'KEY=1\n');
+  const diff = add('agent-diff', 'agent/diff'); writeFileSync(join(diff, '.env.local'), 'KEY=2\n');
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const run = (wt, slug, runId) => removeWorktree({ root: repo.dir, wt: { slug, path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId, runStartMs: Date.now() + 5000, settleMs: 0, procOpts: noProcs() });
+  const a = await run(same, 'agent-same', 'r1');
+  assert.equal(a.removed, true, a.reason);
+  assert.equal(existsSync(same), false);
+  assert.equal(readFileSync(join(repo.dir, '.env.local'), 'utf8'), 'KEY=1\n', 'main copy untouched');
+  const b = await run(diff, 'agent-diff', 'r2');
+  assert.equal(b.removed, false);
+  assert.match(b.reason, /\.env\.local/);
+  assert.equal(readFileSync(join(diff, '.env.local'), 'utf8'), 'KEY=2\n');
+});
