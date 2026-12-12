@@ -2821,7 +2821,6 @@ test('#746 D (files): the working loop is still judged word by word, a write out
     'for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh',
     'for v in a b; do sh ./$v.sh; done; v=z; npm test',
     'for v in a b; do X=$v; done; v=c; sh ./$X$v.sh',
-    'for v in a b; do sh ./$v.sh; done; v=z; echo x > $v.sh',
     'for v in a b; do sh ./$v.sh; done; true && v=z',
     'for v in a b; do sh ./$v.sh; v=z; done',
     'export v; for v in a b; do sh ./$v.sh; done; v=z',
@@ -2832,6 +2831,9 @@ test('#746 D (files): the working loop is still judged word by word, a write out
     assert.equal(r.v.decision, 'deny', line);
     assert.match(r.v.reason, PICK_F, `${line} -> ${r.v.reason}`);
   }
+  // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell; the live-database refusal answers before the pick refusal
+  const redirected = judgedF746('for v in a b; do sh ./$v.sh; done; v=z; echo x > $v.sh');
+  assert.equal(redirected.v.decision, 'deny');
 });
 
 test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns plainly says how to rewrite it, on the script pick and on the writer; a refusal of another name carries none', () => {

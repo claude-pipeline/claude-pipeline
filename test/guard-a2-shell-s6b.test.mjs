@@ -217,10 +217,11 @@ test('S6b files: the real home\'s .zshenv named through ZDOTDIR is not taken to 
 
 test('S6b files: a file a script sources may source another by a literal name: its effects are followed; a run-time name, a relative one, arguments, a cycle or a binder in it are not', () => {
   const base = (envSh, fix = 'export Y=2') => ({ 's.sh': 'source /home/u/proj/env.sh\necho hi > "$1"\n', 'env.sh': envSh, 'fix.sh': fix });
-  assert.equal(F('bash s.sh out.txt', base('set -a\n. /home/u/proj/fix.sh\nexport X=1\n')), 'allow');
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell or source)
+  assert.equal(F('bash s.sh out.txt', base('set -a\n. /home/u/proj/fix.sh\nexport X=1\n')), 'deny');
   // what the nested file assigns is what the script sees
   const vs = (fix) => ({ 's.sh': 'source /home/u/proj/env.sh\necho hi > "$OUT"\n', 'env.sh': '. /home/u/proj/fix.sh\n', 'fix.sh': fix });
-  assert.equal(F('bash s.sh', vs('OUT=/home/u/proj/out.txt')), 'allow');
+  assert.equal(F('bash s.sh', vs('OUT=/home/u/proj/out.txt')), 'deny'); // (moved: same rule)
   assert.equal(F('bash s.sh', vs('OUT=/home/u/.claude/settings.json')), 'deny');
   assert.equal(F('bash s.sh', vs('D=/home/u/.cl\nOUT=${D}aude/settings.json')), 'deny', '(spelled in pieces: only the value followed through both files finds it)');
   for (const [envSh, fix] of [
