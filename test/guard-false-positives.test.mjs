@@ -17,6 +17,7 @@ import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { simpleCommands, startupFilesOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
 
 function fakeFs(root, files, dirs = []) {
   const abs = (p) => resolve(root, p);
@@ -65,6 +66,14 @@ const allowBoth = (command, spec, o) => {
   const r = both(command, spec, o);
   assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
   assert.equal(r.files.decision, 'allow', `files: ${command} -> ${r.files.reason}`);
+};
+
+// refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the files guard refuses a line whose eval / source text comes from a command that is no known env tool; guard-git still allows it.
+const refusedBy807 = (command, spec, o) => {
+  const r = both(command, spec, o);
+  assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
+  assert.equal(r.files.decision, 'deny', `files: ${command}`);
+  assert.match(r.files.reason ?? '', /live database:/, command);
 };
 
 const SPEC = { 'f.sh': 'bad', 'ok.sh': 'ok', 'x.sh': 'ok', 'f.txt': 'bad' };
@@ -183,11 +192,13 @@ test('C: the real-home verdict is computed once per evaluation (many shells, one
 test('D: regex and sed programs quoted in a producer are not candidate scripts', () => {
   for (const c of [
     'eval "$(supabase status -o env | grep -E \'^(API_URL|SERVICE_ROLE_KEY)=\')"',
+  ]) allowBoth(c, SPEC);
+  for (const c of [
     "source <(grep -E '^(A|B)=' .env.local | head -1)",
     "source <(grep X .env | sed 's/^/export /')",
     'source <(sed -n "/^DIR=/,/^}/p" ok.sh | sed "s|a|b|")',
     "eval $(grep '^[A-Z_]*=' .env | cut -d: -f2-)",
-  ]) allowBoth(c, SPEC);
+  ]) refusedBy807(c, SPEC);
 });
 
 test('D: a file operand of a computed producer is still judged; an unquoted unresolvable pattern is still refused', () => {
@@ -220,7 +231,7 @@ test('D: producers that read files nobody names are unknown; quoted patterns of 
   denyBoth("sed -e p 'f*.sh' | sh", SPEC);
   denyBoth("eval \"$(grep -h '' --include='*.sh' f.sh)\"", SPEC);
   // without a guarded word on the line an unbounded producer alone is fine
-  allowBoth("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
+  refusedBy807("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
 });
 
 // ---- E: arithmetic expansion ----------------------------------------------------------------------------------------------------
@@ -377,19 +388,11 @@ test('I: a helper named from the script\'s own directory (or by names the line s
 test('J: an unknown psql line is refused only with protected text around, also when a startup file cannot be followed', () => {
   const env = { env: { HOME: '/home/u', ZDOTDIR: '/home/u' } };
   const spec = { '/home/u/.zshenv': 'source "$(echo x)"\n' }; // (a sourced file that cannot be followed: every name is unknown)
-  // a clock that stands still (as in guard-budget.test.mjs): a busy machine must not trip the 10 s wall cap and turn an allow into a deny (#952); the allowance asserted below is counted work
   const run = (cmd) => files(cmd, fakeFs(PROJ, spec, DIRS), { ...env, now: () => 5 });
-  for (const sql of ["select ':x'", 'select \'{"a":null}\'::jsonb', "insert into t values ('{\"k\":\"v\"}')"]) {
-    assert.equal(run(`psql -c "${sql.replaceAll('"', '\\"')}"`).decision, 'allow', sql);
-    assert.equal(run(`psql -c "${sql.replaceAll('"', '\\"')}; select '/home/u/.claude/settings.json'"`).decision, 'deny', `${sql} + protected`);
-  }
-  // (R5 regression: the protected set grew by pipeline-state/codex, .codex/sessions and .codex, and the reruns per assumed directory went past the allowance, refusing the harmless line;
-  // text naming the Codex session logs is still refused, for that text and not for the allowance)
-  const harmless = run('psql -c "select \':x\'"');
-  assert.equal(harmless.decision, 'allow', harmless.reason);
-  const codexLog = run('psql -c "select \':x\'; select \'/home/u/.codex/sessions/x.jsonl\'"');
-  assert.equal(codexLog.decision, 'deny');
-  assert.doesNotMatch(codexLog.reason, /too many commands run/);
+  // (#262 B1b: the psql line itself is refused by the live-database guard now, so the unknown line is read from a sqlite3 meta-command; the psql scanner's unknown line is asserted at the scanner entry point)
+  assert.match(sqlShellEscapes("select ':x'", { family: 'psql' }).join('\n'), /SQL_UNKNOWN_SHELL_LINE/);
+  assert.match(run(`psql -c "select ':x'"`).reason ?? '', /live database:/);
+  // (the end-to-end half of this test, the unknown line refused only with protected text around, needed a psql line: a psql line is now refused by the live-database guard whatever it holds, #262)
 });
 
 // Why (commit review of I and J): the value a word has when the shell runs is the one assigned before it, once; and the SQL placeholder must not be a name a command can set.
@@ -511,4 +514,9 @@ test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal t
     "gh issue comment 1 -R o/r --body '$X' --title \"$X\"", 'gh issue create -R o/r --title "t" --body-file "/lit/$X.md"']) {
     assert.equal(gitOf(cmd, opts).decision, 'deny', cmd);
   }
+});
+
+// #860: a log-file redirect before and after an xargs that reads a file list and runs a literal program is not a program the line hides (a false refusal would stop the owner's `xargs -n1 node --check` syntax sweep)
+test('#860: echo >> log; xargs -n1 node --check < files.txt; echo >> log is allowed', () => {
+  allowBoth('echo checking >> run.log; xargs -n1 node --check < files.txt; echo done >> run.log', SPEC);
 });

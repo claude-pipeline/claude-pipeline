@@ -2789,9 +2789,6 @@ const PICK_F = /^the script is picked by a variable whose value is known only at
 const WRITER_UNKNOWN_F = /^the command writes through a variable whose value is only known at run time/;
 test('#746 D (files): a loop name also assigned plainly is allowed when one loop does the work and the rest is inert; the scripts read are the loop words\'', () => {
   const rows = [
-    [D_LINE_F, ['/work/a.sh', '/work/b.sh', '/work/c.sh']],
-    ['sh /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
-    ['bash /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
     ['for v in a b; do sh ./$v.sh; done; v=z', ['/work/a.sh', '/work/b.sh']],
     ['v=z; echo $v; for v in a b; do sh ./$v.sh; done', ['/work/a.sh', '/work/b.sh']],
   ];
@@ -2799,6 +2796,12 @@ test('#746 D (files): a loop name also assigned plainly is allowed when one loop
     const r = judgedF746(line);
     assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
     assert.deepEqual(r.reads, reads, line);
+  }
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): `$v --version` runs a loop variable as the program)
+  for (const line of [D_LINE_F, 'sh /work/line.sh', 'bash /work/line.sh']) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason ?? '', /live database:/, line);
   }
 });
 

@@ -1,4 +1,4 @@
-// #262 (live-database guard, Task 5 / B1a): agent-run supabase CLI lines and Management API calls that can reach a non-local database. The psql family ships in B1b.
+// #262 (live-database guard, Task 5 / B1a): agent-run supabase CLI lines and Management API calls that can reach a non-local database. The psql family (B1b) is tested in test/live-db-psql.test.mjs.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -612,6 +612,18 @@ test('a 190 kB word of repeated supabase@ tokens is decided fast, not by the hoo
   }
 });
 
+// R13-B2: the assignment scan's lookbehind excluded letters and `_` but not digits, so every letter after a digit in a long `a1a1…` / hex run started a scan to the end of the run (quadratic)
+test('a 190 kB literal of repeated a1 pairs is decided fast on any line', () => {
+  const word = 'a1'.repeat(95000);
+  for (const line of [`echo ${word}`, `echo '${word}'`, `git commit -m ${word}`]) {
+    const t0 = Date.now();
+    const v = verdict(line);
+    const ms = Date.now() - t0;
+    assert.doesNotMatch(v.reason ?? '', /took too long/);
+    assert.ok(ms < 2000, `took ${ms} ms`);
+  }
+});
+
 // R6-F2: star-and-question-mark words by the thousand in one quoted string (and at the top level, behind the word cap) must be decided far from the hook limit; the glob rule is a length count, linear in the line
 test('a 190 kB line of star-and-question-mark words is denied fast, not by the hook deadline', () => {
   const words = '*?*?*?*?z '.repeat(19000);
@@ -633,7 +645,7 @@ test('a 190 kB line of star-and-question-mark words is denied fast, not by the h
 // R6-F1: a long word with a \`*\` or \`?\` (a query, a URL) after a bare \`supabase\` name is an operand, not a subcommand head: a pattern that needs more characters than the longest subcommand head cannot be one
 test('a long glob-bearing operand after a supabase name is not read as a subcommand head', () => {
   for (const line of [
-    `docker compose exec supabase psql -c "select * from public.some_long_table_name where created_at > now() - interval '1 day'"`,
+    `docker compose exec supabase sh -c "echo 'select * from public.some_long_table_name where created_at > now() - interval 1 day'"`,
     `ssh supabase 'curl "https://example.com/a/very/long/path/that/goes/on/and/on?x=1&y=2"'`,
     `ssh supabase 'https://example.com/a/very/long/path/that/goes/on/and/on?x=1&y=2'`,
   ]) {
