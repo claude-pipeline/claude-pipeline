@@ -29,7 +29,7 @@ export const meta = {
 const SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 86_400_000;
 const RATE_OS = ['linux', 'windows', 'macos'];
-const RATE_LABEL = /^[a-z0-9][a-z0-9._/=-]*$/;
+const RATE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._/=-]*$/; // tested on the raw key: lowercasing first turns the Kelvin sign U+212A into ASCII k
 const RATE_USD = /^\d+(?:\.\d+)?$/;
 
 // `YYYY-MM-DD` (UTC midnight) | `Nd` (now - N x 24 h) -> ms. Anything else is a usage error.
@@ -52,9 +52,10 @@ export function parseRates(list) {
   const labels = {};
   for (const item of list ?? []) {
     const at = item.lastIndexOf('='); // a label may hold `=` itself (runner=2cpu-linux-x64=0.01): the usd is what follows the LAST one
-    const key = item.slice(0, at).toLowerCase();
+    const raw = item.slice(0, at);
     const usd = item.slice(at + 1);
-    if (at < 1 || !RATE_LABEL.test(key) || !RATE_USD.test(usd)) throw new UsageError(`--rate ${asciiLine(item, 40)}: expected key=usd (split at the last =) with key one of ${RATE_OS.join(', ')}, self-hosted, or a runner label of letters, digits, - _ . / = (e.g. linux=0.006, ubicloud-standard-2=0.0008, runner=2cpu-linux-x64=0.01)`);
+    if (at < 1 || !RATE_LABEL.test(raw) || !RATE_USD.test(usd)) throw new UsageError(`--rate ${asciiLine(item, 40)}: expected key=usd (split at the last =) with key one of ${RATE_OS.join(', ')}, self-hosted, or a runner label of letters, digits, - _ . / = (e.g. linux=0.006, ubicloud-standard-2=0.0008, runner=2cpu-linux-x64=0.01)`);
+    const key = raw.toLowerCase();
     if (RATE_OS.includes(key) || key === 'self-hosted') rates[key] = Number(usd);
     else labels[key] = Number(usd);
   }

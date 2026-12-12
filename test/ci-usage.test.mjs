@@ -163,7 +163,9 @@ test('ci-usage --rate (#850): a runner label holding = or / is split at the last
   // the command accepts it end to end (exit 0, not the usage error)
   assertExit(usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'runner=2cpu-linux-x64=0.01']), 0, 'label with =');
   // deny: genuinely bad input still exits 2
-  for (const bad of ['runner=2cpu=', 'runner=2cpu=abc', 'a=b=-1', '=0.1', '/x=1', 'a/=', 'bad label=1', 'a=b']) assertExit(usage(world(), ['--json', '--rate', bad]), 2, bad);
+  for (const bad of ['runner=2cpu=', 'runner=2cpu=abc', 'a=b=-1', '=0.1', '/x=1', 'a/=', 'bad label=1', 'a=b', '\u212A=0.01']) assertExit(usage(world(), ['--json', '--rate', bad]), 2, bad);
+  // failure caught: lowercasing before the charset test turned the Kelvin sign (U+212A) into ASCII k, so it priced runner label k
+  assert.throws(() => parseRates(['\u212A=0.01']), /--rate/);
 });
 
 test('ci-usage --since: YYYY-MM-DD, Nd and invalid values (exit 2)', () => {
