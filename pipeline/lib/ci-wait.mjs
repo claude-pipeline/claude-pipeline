@@ -366,7 +366,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const producers = [];
     for (const run of latestRuns(obs.checkRuns, identity.name, identity.appId)) {
       let state = await runState(run, pr);
-      if (state === 'superseded' && promote !== null) state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
+      if (state === 'superseded' && promote !== null && BAD.has(run.conclusion)) state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
       producers.push({ state, url: run.html_url ?? null, ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
     }
     const status = latestStatus(obs.statuses, identity.name);
@@ -514,6 +514,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const names = [...new Set([...judged.checkRuns.map((r) => r?.name), ...judged.statuses.map((x) => x?.context)])].filter((n) => typeof n === 'string');
     const fresh = new Map(); // suite id -> is any workflow run of it still active (read fresh)
     const holding = new Set();
+    const promoted = new Set(); // names whose failure was turned from 'superseded' by the fresh suite read: confirmed by a re-read before it is reported
     const promote = async (run) => {
       const suite = run.check_suite?.id;
       if (suite === undefined || suite === null) return 'superseded';
@@ -524,7 +525,10 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
           fresh.set(suite, false); // unreadable: the failure is reported rather than waited on, as failureEra does
         }
       }
-      if (!fresh.get(suite)) return 'fail';
+      if (!fresh.get(suite)) {
+        promoted.add(run.name);
+        return 'fail';
+      }
       holding.add(run.name);
       return 'superseded';
     };
@@ -533,7 +537,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const s = await evaluate({ name, appId: null, source: 'unrequired' }, judged, pr, promote);
       if (s.state === 'fail') failures.push(s);
     }
-    return { failures, holding: [...holding].filter((n) => !failures.some((f) => f.name === n)) };
+    return { failures, promoted, holding: [...holding].filter((n) => !failures.some((f) => f.name === n)) };
   };
 
   const statusEvidenceOf = (failures) => failures.map((f) => statusBasis.get(f)).filter(Boolean).map((x) => ({ context: x.context, id: x.id ?? null, state: x.state, createdAt: x.created_at ?? null }));
@@ -744,10 +748,10 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (again.isDraft) return result(EXIT.FAILED, 'draft', { message: 'the PR went back to draft' });
     if ((again.base ?? null) !== base) return baseChanged(again.base);
     if (unverified) return unverifiedResult();
-    const { failures: unrequired, holding } = await unrequiredFailures(obs, identities, pr);
+    const { failures: unrequired, holding, promoted } = await unrequiredFailures(obs, identities, pr);
     if (unrequired.length > 0) {
-      const rechecked = await confirmStatusFailures(unrequired);
-      if (rechecked !== undefined) return rechecked;
+      // a status failure, or a superseded check run failure promoted by a suite read newer than the snapshot, is confirmed by one more read first
+      if (!confirmed && unrequired.some((f) => statusBasis.has(f) || promoted.has(f.name))) return decide(await reread(), true);
       return failedResult(`failed: ${unrequired.map((s) => `${s.name}=${s.state}${s.url ? ` (${s.url})` : ''}`).join('; ')} (not a required check on this branch: a check the repo's own merge command may require)`, unrequired);
     }
     // a superseded non-required failure whose later attempt still runs: it may yet be replaced, so keep waiting (bounded by --timeout like a required superseded state)
