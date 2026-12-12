@@ -9,6 +9,8 @@ import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock
 const MAX_BODY = 65000;
 // GitHub's real limit: a stored record that fits it was written by someone, so only one over THIS is proven unwritable (the margin above is for posting, not proof).
 export const GITHUB_MAX_BODY = 65536;
+// What a record-only write adds after the sections were fitted: measured at about 1,000 characters for a full history, mergeSha, inFlight and six merge proofs; doubled for the cost lines and tasks.
+const RECORD_GROWTH_RESERVE = 2000;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
 
 const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });
@@ -96,8 +98,9 @@ export function summaryBody(current, { record, sections, limit = MAX_BODY } = {}
     throw err;
   }
   let useSections = sections !== undefined ? sections : current.sections;
+  // Fitted sections leave RECORD_GROWTH_RESERVE for the record's later growth (a record-only write keeps them as a fixed string); the limit check below stays at `limit`.
   // The sections add their text plus two separators ('\n' before and after the empty line that follows them) to the body without them.
-  if (typeof useSections === 'function') useSections = useSections(limit - [...head, ...(encoded ? [encoded] : [])].join('\n').trimEnd().length - 2);
+  if (typeof useSections === 'function') useSections = useSections(limit - [...head, ...(encoded ? [encoded] : [])].join('\n').trimEnd().length - 2 - RECORD_GROWTH_RESERVE);
   const parts = [...head];
   if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
   if (encoded) parts.push(encoded);
