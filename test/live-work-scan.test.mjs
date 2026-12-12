@@ -305,7 +305,7 @@ test('a live lease is reported with its repo, PR, worktree and holder; an unread
   mkdirSync(wt, { recursive: true });
   const t0 = Date.now();
   const lease = {
-    ...w.leaseOpts, ancestorPid: 4242, starts: () => new Map([[4242, 'Wed Nov 11 02:23:52 2026']]), sessionRecord: () => ({ sessionId: 'sess-a', procStart: 'Wed Nov 11 02:23:52 2026' }), jobLive: () => false, now: t0,
+    ...w.leaseOpts, ancestorPid: 4242, starts: () => new Map([[4242, 'Wed Nov 11 02:23:52 2026'], [process.pid, 'Wed Nov 11 03:10:00 2026']]), sessionRecord: () => ({ sessionId: 'sess-a', procStart: 'Wed Nov 11 02:23:52 2026' }), jobLive: () => false, now: t0,
   };
   await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...lease });
   writeFileSync(join(w.leases, 'broken.json'), '{ not json');

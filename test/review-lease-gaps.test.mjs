@@ -89,13 +89,22 @@ test('crash recovery: a session killed mid-review leaves a lease that is void at
   assert.ok(started?.get(session.pid), 'ps answers for the running process');
   const opts = { dir, home, env: { CLAUDECODE: '1' }, ancestorPid: session.pid, sessionRecord: () => ({ sessionId: 'sess-crash', procStart: started.get(session.pid) }), jobLive: () => false };
   await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...opts });
+  // The leased command of a real session is the session's child and dies with it; stand in a real child for this test process as the lease's command.
+  const command = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+  t.after(() => { try { command.kill('SIGKILL'); } catch { /* gone */ } });
+  const commandClosed = new Promise((resolve) => command.on('close', resolve));
+  const file = join(dir, 'sess-crash.json');
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  Object.assign(rec.leases[wt], { commandPid: command.pid, commandPidStart: psStarts([command.pid]).get(command.pid) });
+  writeFileSync(file, JSON.stringify(rec));
 
   assert.equal(blocking(scanLeases(opts)).length, 1, 'while the session lives its lease is live');
   const during = scanLiveWork({ env: { PIPELINE_LOCK_DIR: locks }, home, repos: [], leaseOpts: opts });
   assert.deepEqual(during.map((e) => e.kind), ['lease']);
 
   session.kill('SIGKILL'); // no handler runs: nothing closes the lease
-  await closed;
+  command.kill('SIGKILL');
+  await Promise.all([closed, commandClosed]);
   const scan = scanLeases(opts);
   assert.deepEqual(blocking(scan), [], 'the lease is void at the next scan');
   assert.match(scan.dead[0].why, /gone/);
