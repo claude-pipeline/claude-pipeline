@@ -64,13 +64,17 @@ export const defaultSupabase = {
 // R1-B2/B3: the environment of every program this command starts (supabase, and gh for the GitHub evidence of the auto path), built once: PATH keeps only absolute entries outside the repository and the working directory (a repo-local
 // `supabase` or `gh` cannot stand in for the real one), and no SUPABASE_* variable but the access token reaches the CLI (SUPABASE_API_URL would send the approved ref and file to another endpoint).
 const realOr = (p) => { try { return realpathSync(p); } catch { return path.resolve(p); } };
-const within = (dir, root) => { const rel = path.relative(root, dir); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
-export function trustedEnv(env, roots) {
+// R2-B5: `..tools` is a directory under the root, not a parent: only a whole `..` component leaves it.
+const within = (dir, root) => { const rel = path.relative(root, dir); return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)); };
+// R2-B6/F1: Windows environment names are case-insensitive (the child reads `Supabase_Api_Url` as SUPABASE_API_URL, and the first PATH-like key is its PATH, the other spellings are dropped); on POSIX the program lookup reads exactly `PATH`.
+export function trustedEnv(env, roots, platform = process.platform) {
   const banned = roots.filter(Boolean).flatMap((r) => [path.resolve(r), realOr(r)]);
-  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const windows = platform === 'win32';
+  const isPath = (k) => (windows ? k.toUpperCase() === 'PATH' : k === 'PATH');
+  const pathKey = Object.keys(env).find(isPath) ?? 'PATH';
   const kept = String(env[pathKey] ?? '').split(path.delimiter).filter((d) => d && path.isAbsolute(d) && !banned.some((r) => within(path.resolve(d), r) || within(realOr(d), r)));
   const out = {};
-  for (const [k, v] of Object.entries(env)) if (typeof v === 'string' && k !== pathKey && !(k.startsWith('SUPABASE_') && k !== 'SUPABASE_ACCESS_TOKEN')) out[k] = v;
+  for (const [k, v] of Object.entries(env)) if (typeof v === 'string' && !isPath(k) && !(k.toUpperCase().startsWith('SUPABASE_') && k.toUpperCase() !== 'SUPABASE_ACCESS_TOKEN')) out[k] = v;
   out[pathKey] = kept.join(path.delimiter);
   return out;
 }
@@ -124,7 +128,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   const sqlSha256 = sha256Of(sql);
 
   const sb = ctx.supabase ?? defaultSupabase;
-  const childEnv = trustedEnv(env, [dir, cwd]);
+  const childEnv = trustedEnv(env, [dir, cwd], ctx.platform);
   let bin = null;
   try { bin = sb.resolve(childEnv); } catch { /* not found */ }
   if (!bin) return { exitCode: EXIT.UNAVAILABLE, output: { ok: false, error: 'unavailable', applied: false, attempted: false, message: 'the supabase CLI was not found (PATH, /opt/homebrew/bin, /usr/local/bin, the user bin folders): install it, then run this again; nothing was claimed and the go is still unused' } };

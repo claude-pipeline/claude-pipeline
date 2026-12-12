@@ -10,7 +10,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { buildBlock, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
-import { defaultSupabase, run } from '../pipeline/commands/live-db.mjs';
+import { defaultSupabase, run, trustedEnv } from '../pipeline/commands/live-db.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 
 const REF = 'abcdefghij0123456789';
@@ -336,12 +336,14 @@ test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase
   const ext = mkdtempSync(join(tmpdir(), 'cp-live-db-ext-'));
   t.after(() => rmSync(ext, { recursive: true, force: true }));
   const planted = join(s.repo.dir, 'bin');
+  const dotted = join(s.repo.dir, '..tools'); // R2-B5: a folder whose NAME starts with two dots is inside the repository, not a parent of it
   mkdirSync(planted);
-  for (const d of [planted, ext]) { writeFileSync(join(d, 'supabase'), '#!/bin/sh\nexit 0\n'); chmodSync(join(d, 'supabase'), 0o755); }
+  mkdirSync(dotted);
+  for (const d of [planted, dotted, ext]) { writeFileSync(join(d, 'supabase'), '#!/bin/sh\nexit 0\n'); chmodSync(join(d, 'supabase'), 0o755); }
   let resolved = null;
   const fake = fakeSupabase();
   s.supabase = { ...fake, resolve: (e) => { resolved = defaultSupabase.resolve(e); return '/fake/bin/supabase'; } };
-  const env = { CLAUDE_CODE_SESSION_ID: s.session, PATH: [planted, 'bin', '', ext].join(':'), SUPABASE_API_URL: 'https://elsewhere.invalid', SUPABASE_DB_PASSWORD: 'x', SUPABASE_ACCESS_TOKEN: 'tok', HOME: '/h' };
+  const env = { CLAUDE_CODE_SESSION_ID: s.session, Path: planted, PATH: [dotted, planted, 'bin', '', ext].join(':'), SUPABASE_API_URL: 'https://elsewhere.invalid', SUPABASE_DB_PASSWORD: 'x', SUPABASE_ACCESS_TOKEN: 'tok', HOME: '/h' };
   let ghEnv = null;
   const io = { gh: (args, opts) => { ghEnv = opts.env; return { ...OK_RUN, stdout: JSON.stringify(ghAnswer(SQL)) }; } };
   const r = await apply(s, ['--commit', s.head], { env, io, now: () => NOW });
@@ -354,9 +356,18 @@ test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase
     assert.equal(call.opts.env.SUPABASE_ACCESS_TOKEN, 'tok');
     assert.equal(call.opts.env.HOME, '/h');
     assert.equal(call.opts.env.PATH, ext);
+    assert.equal(call.opts.env.Path, planted, 'on POSIX only `PATH` finds programs: another spelling is an ordinary variable and the real PATH is still filtered (R2-F1)');
   }
   assert.equal(ghEnv.PATH, ext, 'the GitHub evidence is gathered with the same trusted PATH');
   assert.equal(ghEnv.SUPABASE_API_URL, undefined);
+  // R2-B6: Windows names are case-insensitive: a mixed-case endpoint override is removed, the token in any case stays, and the first PATH spelling is the one filtered (the others dropped)
+  const win = trustedEnv({ Supabase_Api_Url: 'https://elsewhere.invalid', Supabase_Access_Token: 't', Path: `/abs/ok${':'}rel`, PATH: '/other' }, [], 'win32');
+  assert.equal(win.Supabase_Api_Url, undefined);
+  assert.equal(win.Supabase_Access_Token, 't');
+  assert.deepEqual(Object.keys(win).filter((k) => k.toUpperCase() === 'PATH'), ['Path']);
+  const posix = trustedEnv({ Supabase_Api_Url: 'x', SUPABASE_API_URL: 'y' }, [], 'linux');
+  assert.equal(posix.Supabase_Api_Url, undefined);
+  assert.equal(posix.SUPABASE_API_URL, undefined);
 });
 
 test('R1-B9: a summary-layout file applies only when GitHub serves its blob at the commit; a 404 or another blob is exit 1, GitHub down is exit 3, and the go stays unused', async (t) => {
