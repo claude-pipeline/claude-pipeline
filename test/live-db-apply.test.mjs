@@ -191,6 +191,63 @@ test('R1-B5: transaction control inside the file is refused before the claim (mi
   }
 });
 
+test('#1199: a statement Postgres rejects inside a transaction block is refused before the claim (reason no-transaction); the same words in a comment, a string or a function body are not', async (t) => {
+  // Failure caught: `CREATE INDEX CONCURRENTLY` / `VACUUM` reaching Postgres inside the wrapper's BEGIN … COMMIT, failing only after the owner's go was claimed (the go spent for nothing); or a function body that merely says VACUUM wrongly blocking a valid file.
+  const bad = {
+    'CREATE INDEX CONCURRENTLY': ['create index concurrently i on t (c);\n', /CREATE INDEX CONCURRENTLY/],
+    'CREATE UNIQUE INDEX CONCURRENTLY after another statement': ['alter table t add column c int;\n-- then the index\nCREATE UNIQUE INDEX CONCURRENTLY i ON t (c);\n', /CREATE UNIQUE INDEX CONCURRENTLY/],
+    'DROP INDEX CONCURRENTLY': ['drop index concurrently if exists i;\n', /DROP INDEX CONCURRENTLY/],
+    'REINDEX with CONCURRENTLY': ['reindex (verbose) table concurrently t;\n', /REINDEX/],
+    'REINDEX SCHEMA without CONCURRENTLY': ['reindex schema public;\n', /REINDEX SCHEMA/],
+    'REINDEX DATABASE with options': ['reindex (verbose) database d;\n', /REINDEX DATABASE/],
+    'REINDEX SYSTEM CONCURRENTLY': ['reindex system concurrently d;\n', /REINDEX SYSTEM/],
+    'ALTER TABLE DETACH PARTITION CONCURRENTLY': ['alter table t detach partition p concurrently;\n', /DETACH PARTITION/],
+    'REINDEX with a long option list, CONCURRENTLY after TABLE': ['reindex (verbose, tablespace pg_default) table concurrently t;\n', /REINDEX/],
+    'REINDEX with the CONCURRENTLY option': ['reindex (concurrently true) table t;\n', /REINDEX/],
+    'REINDEX with the CONCURRENTLY option as a quoted lower-case name': ['reindex ("concurrently" true) table t;\n', /REINDEX/],
+    'CLUSTER VERBOSE': ['cluster verbose;\n', /CLUSTER/],
+    'CLUSTER (VERBOSE)': ['cluster (verbose);\n', /CLUSTER/],
+    'DISCARD ALL': ['discard all;\n', /DISCARD ALL/],
+    'ALTER DATABASE SET TABLESPACE': ['alter database appdb set tablespace appspace;\n', /SET TABLESPACE/],
+    'VACUUM': ['vacuum (analyze) t;\n', /VACUUM/],
+    'ALTER SYSTEM': ["alter system set work_mem = '64MB';\n", /ALTER SYSTEM/],
+    'CREATE DATABASE': ['create database d;\n', /CREATE DATABASE/],
+    'DROP DATABASE': ['drop database d;\n', /DROP DATABASE/],
+    'CREATE TABLESPACE': ["create tablespace ts location '/x';\n", /CREATE TABLESPACE/],
+    'DROP TABLESPACE': ['drop tablespace ts;\n', /DROP TABLESPACE/],
+    'bare CLUSTER': ['cluster;\n', /CLUSTER/],
+  };
+  for (const [what, [sql, kind]] of Object.entries(bad)) {
+    const s = scene(t, { sql });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 1, what);
+    assert.equal(r.output.reason, 'no-transaction', what);
+    assert.match(r.output.message, kind, what);
+    assert.match(r.output.message, /owner applies/, what);
+    assert.doesNotMatch(r.output.message, /apply_migration/, `${what}: no unwrapped-fallback promise`);
+    assert.equal(s.supabase.calls.length + s.supabase.probes.length, 0, `${what}: supabase never ran, the go was not claimed`);
+  }
+  // allowed: the words in a comment, a string, an identifier, a dollar-quoted body; statements that are fine in a transaction (CLUSTER t, REFRESH … CONCURRENTLY, ALTER TYPE … ADD VALUE, a plain REINDEX TABLE)
+  const fine = [
+    '-- vacuum;\n/* create index concurrently i on t (c); */\nselect 1;\n',
+    "select 'vacuum; create index concurrently i on t (c);';\n",
+    'create function f() returns void language plpgsql as $$ begin execute \'VACUUM t\'; perform 1; end $$;\n',
+    'create function g() returns void language plpgsql as $body$ begin -- CREATE INDEX CONCURRENTLY\n perform 1; end $body$;\n',
+    'create table vacuum_log (c int);\ncomment on table vacuum_log is \'cluster\';\n',
+    "select 'reindex database d; alter table t detach partition p concurrently';\n-- reindex schema public;\n",
+    'alter table t detach partition p;\nreindex index i;\nreindex (verbose) table t;\n',
+    'reindex ("CONCURRENTLY" true) table t;\n',
+    'reindex (concurrently false) table t;\ncreate index on app.concurrently (c);\nalter table parent detach partition app.concurrently;\ndiscard plans;\ncluster verbose t;\ncluster (verbose) t using i;\n',
+    'cluster t using i;\nrefresh materialized view concurrently m;\nalter type e add value \'x\';\nreindex table t;\n',
+  ];
+  for (const sql of fine) {
+    const s = scene(t, { sql });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 0, `${sql}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.supabase.calls.length, 1);
+  }
+});
+
 test('R1-B7: the run records the migration in the history inside its transaction (right after BEGIN, version and name from the file name); a name outside [0-9a-z_] or without a date-time version is refused before the claim', async (t) => {
   // Failure caught: a later `supabase db push` seeing the applied version as pending and running a non-idempotent migration a second time; a hostile file name reaching the stamp's SQL text.
   const s = scene(t);
