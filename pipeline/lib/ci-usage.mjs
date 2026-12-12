@@ -3,7 +3,7 @@
 // Display only: nothing here decides anything. Bump `classifierVersion` whenever a rule below changes, so two reports can be compared.
 //
 // Shapes in (GitHub's own, untouched):
-//   timeline  [{ event: 'ready_for_review' | 'converted_to_draft' | 'committed' | 'head_ref_force_pushed' | ..., created_at, actor: { login } }]
+//   timeline  [{ event: 'ready_for_review' | 'convert_to_draft' | 'committed' | 'head_ref_force_pushed' | ..., created_at, actor: { login } }]
 //   pr        { createdAt, draft, baseRef, baseRepo }  (`draft` is the PR's CURRENT draft flag: with no draft/ready event on the timeline it is also what the PR always was; `baseRef` its base branch, which a catch-up must merge; `baseRepo` its owner/name, which a merge "of <url>" must name)
 //   commits   normalised by normalizeCommit: { sha, parents (count), committer (login), message }
 //   runs      workflow runs: { id, name, path, event, head_sha, run_attempt, conclusion, created_at, run_started_at, updated_at }
@@ -12,7 +12,7 @@ import { asciiLine } from './triage.mjs';
 
 export const classifierVersion = 2;
 
-// A run created this long after `ready_for_review` is the run that event started; a run cancelled this long after `converted_to_draft` was cancelled by it.
+// A run created this long after `ready_for_review` is the run that event started; a run cancelled this long after `convert_to_draft` was cancelled by it.
 export const WINDOW_MS = 120_000;
 // A run is HEAVY when its jobs add up to a minute or more; with no jobs read, when it ran for a minute or more (flagged `heavyFromElapsed`).
 export const HEAVY_JOB_MINUTES = 1;
@@ -161,7 +161,7 @@ export function elapsedMs(run) {
 //   other             not a pull_request run (push to main, schedule, workflow_dispatch, a guards run on `labeled` ...): kept apart, by event; or a pull_request run created more than 120 s after the first run of its head (a reopened PR, a converted_to_draft run on the old head), which is no push;
 //                     or, with `unlinked: true`, a pull_request run whose `pull_requests` is empty (GitHub did not link it to a PR: forks, sibling PRs on one branch): its row is flagged `unlinked: true`, never given to a PR
 //   unclassified      a pull_request run of a PR whose timeline could not be read
-//   converted-cancel  cancelled within 120 s after a converted_to_draft: the redraft stopped it
+//   converted-cancel  cancelled within 120 s after a convert_to_draft: the redraft stopped it
 //   rerun             run_attempt > 1 (the whole run, all its attempts, is charged to this class)
 //   ready-for-review  created within 120 s after a ready_for_review, on the head of the earliest run of that window: the one suite the redraft flow plans for
 //                     (one ready event exempts ONE head; any other head first seen in the window is a push)
@@ -190,7 +190,7 @@ export function classifyRuns({ pr = null, timeline = null, commits = [], runs, e
     else if (run.conclusion === 'cancelled' && updated !== null && events.some((e) => e.to === 'draft' && updated - e.t >= 0 && updated - e.t <= WINDOW_MS)) cls = 'converted-cancel';
     else if (Number(run.run_attempt) > 1) cls = 'rerun';
     else if (isReadyRun(events, readyBy, created, run.head_sha)) cls = 'ready-for-review';
-    // a run created well after its head's first run, or after a converted_to_draft that followed it, is no push (a reopened PR, the run of a redraft on the old head), and no opening or catch-up suite either
+    // a run created well after its head's first run, or after a convert_to_draft that followed it, is no push (a reopened PR, the run of a redraft on the old head), and no opening or catch-up suite either
     else if (created !== null && staleHead(events, firstOf.get(run.head_sha)?.t ?? created, created)) cls = 'other';
     else if (openingHeads.has(run.head_sha)) cls = 'opening';
     else if (catchups.has(run.head_sha)) cls = 'catch-up';
@@ -229,7 +229,7 @@ function readyHeads(events, runs) {
   }
   return heads;
 }
-// time `t` is within 120 s after the ready event `e` and before the next converted_to_draft (a PR sent back to draft ends what the ready event started); "next" is by position in the sorted events, so a draft listed after `e` in the same second counts and one listed before it does not
+// time `t` is within 120 s after the ready event `e` and before the next convert_to_draft (a PR sent back to draft ends what the ready event started); "next" is by position in the sorted events, so a draft listed after `e` in the same second counts and one listed before it does not
 const inReadyWindow = (events, e, t) => t - e.t >= 0 && t - e.t <= WINDOW_MS && !events.some((d, i) => d.to === 'draft' && i > events.indexOf(e) && d.t <= t);
 const isReadyRun = (events, readyBy, t, headSha) => t !== null && events.some((e) => e.to === 'ready' && inReadyWindow(events, e, t) && readyBy.get(e.t) === headSha);
 
@@ -293,7 +293,7 @@ export function pushedWhileReady({ pr, timeline, commits = [], runs }) {
   return { count: heads.length, heads: heads.map((h) => ({ sha: h.sha, createdAt: h.createdAt })) };
 }
 
-// A converted_to_draft (by `viewer`, else anybody) followed by a ready_for_review with no new head in between: the redraft bought nothing. A new head is a head with a first
+// A convert_to_draft (by `viewer`, else anybody) followed by a ready_for_review with no new head in between: the redraft bought nothing. A new head is a head with a first
 // run, a force push, or a commit dated in between.
 // `sinceMs`: only the cycles that ended (the ready_for_review) in the period count.
 // `sharedRuns`: runs no PR owns (linked to several PRs): extra first-run evidence only, so a head whose only run is one of them still counts as a new head.

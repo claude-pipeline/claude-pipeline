@@ -21,7 +21,7 @@ const PIPELINE_YML = (flag) => `version: 1\nproject: demo\nenforcement: github\n
 
 // one PR (#7): opened as a draft 09:00, ready 10:00, back to draft 11:00 (by me), ready again 12:00
 const PR7 = { number: 7, created_at: T('09:00'), draft: false };
-const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
+const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
 const COMMITS7 = [
   { sha: sha('1'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } },
   { sha: sha('3'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work', committer: { date: T('10:25') } } }, // the head pushed while ready (dated inside the period)
@@ -473,7 +473,7 @@ test('#794 (no own run left): a PR whose only heavy run predates it gets no row 
     { match: '^api repos/acme/widgets/actions/runs/2201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
     { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
     { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
-    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('converted_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('convert_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
   ];
   const r = usage(world({ runs: [earlier], extra }), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);

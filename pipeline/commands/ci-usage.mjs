@@ -75,7 +75,7 @@ export const run = guarded(async (argv, ctx) => {
     const warnings = [];
     let viewer = null;
     try {
-      viewer = gh.viewer(); // the converted_to_draft events of the pipeline are the viewer's: wasted redrafts count only those (without it they are null)
+      viewer = gh.viewer(); // the convert_to_draft events of the pipeline are the viewer's: wasted redrafts count only those (without it they are null)
     } catch (err) {
       warnings.push(`the viewer login could not be read (${asciiLine(err?.message, 100)}): wasted redrafts are not counted (null), whose redraft it was cannot be told`);
     }

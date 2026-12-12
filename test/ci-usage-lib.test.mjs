@@ -10,7 +10,7 @@ import {
 const T = (hhmm, sec = 0) => `2026-11-10T${hhmm}:${String(sec).padStart(2, '0')}Z`;
 const PR_DRAFT = { createdAt: T('09:00'), draft: false };
 const ev = (event, at, login = 'me') => ({ event, created_at: at, actor: { login } });
-const TIMELINE = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
+const TIMELINE = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
 const sha = (c) => c.repeat(40);
 let nextId = 1;
 const run = (head, created, over = {}) => ({
@@ -35,8 +35,8 @@ test('prPhaseAt: opened as draft, toggled by the timeline; a PR opened ready; a 
   assert.equal(prPhaseAt(TIMELINE, draftPr, T('10:00')), 'ready');
   assert.equal(prPhaseAt(TIMELINE, draftPr, T('11:30')), 'draft');
   assert.equal(prPhaseAt(TIMELINE, draftPr, T('12:00', 1)), 'ready');
-  const openedReady = [ev('converted_to_draft', T('11:00'))];
-  assert.equal(prPhaseAt(openedReady, { createdAt: T('09:00'), draft: true }, T('10:00')), 'ready', 'the first event is converted_to_draft, so it was opened ready');
+  const openedReady = [ev('convert_to_draft', T('11:00'))];
+  assert.equal(prPhaseAt(openedReady, { createdAt: T('09:00'), draft: true }, T('10:00')), 'ready', 'the first event is convert_to_draft, so it was opened ready');
   assert.equal(prPhaseAt([], { createdAt: T('09:00'), draft: true }, T('10:00')), 'draft');
   assert.equal(prPhaseAt([], { createdAt: T('09:00'), draft: false }, T('10:00')), 'ready');
 });
@@ -57,7 +57,7 @@ test('classifyRuns: every class, one per run, and non-PR runs by event', () => {
     run(sha('1'), T('09:30')), // pushed while the PR was a draft
     run(sha('2'), T('10:01')), // 60 s after ready_for_review
     run(sha('3'), T('10:30')), // pushed while ready
-    longRun(sha('3'), T('11:00', 20), 0.5, { conclusion: 'cancelled' }), // cancelled 50 s after converted_to_draft (updated_at = 11:00:50)
+    longRun(sha('3'), T('11:00', 20), 0.5, { conclusion: 'cancelled' }), // cancelled 50 s after convert_to_draft (updated_at = 11:00:50)
     run(sha('4'), T('10:40'), { run_attempt: 2 }),
     run(caught, T('10:50')),
     run(sha('5'), T('10:20'), { event: 'push' }),
@@ -217,10 +217,10 @@ test('review round 1 B3: a run created well after its head\'s first run (a reope
   assert.equal(pushedWhileReady({ pr, timeline: [], commits: [], runs }).count, 1);
 });
 
-test('review round 1 B4: the ready window ends at the next converted_to_draft: a draft push or the redraft run after it is not the ready-for-review suite', () => {
+test('review round 1 B4: the ready window ends at the next convert_to_draft: a draft push or the redraft run after it is not the ready-for-review suite', () => {
   const pr = { createdAt: T('09:00'), draft: false };
   // ready at 10:00:00 started no run; the PR went back to draft at 10:00:30; a push in draft at 10:00:40 is inside 120 s of the ready event
-  const tl = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('10:00', 30))];
+  const tl = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('10:00', 30))];
   const pushed = [run(sha('d'), T('10:00', 40))];
   assert.deepEqual(classifyRuns({ pr, timeline: tl, commits: [], runs: pushed }).map((x) => x.class), ['push-while-draft']);
   assert.deepEqual(headPushes({ pr, timeline: tl, commits: [], runs: pushed }).map((h) => [h.kind, h.phase]), [['push', 'draft']]);
@@ -249,15 +249,15 @@ test('review round 2 B1: a reopen on the opening head or a catch-up head, long a
 });
 
 
-test('review round 2 B3: a converted_to_draft in the same second as ready_for_review (listed after it) closes the ready window; a draft-then-ready pair does not', () => {
+test('review round 2 B3: a convert_to_draft in the same second as ready_for_review (listed after it) closes the ready window; a draft-then-ready pair does not', () => {
   const pr = { createdAt: T('09:00'), draft: false };
   const runs = [run(sha('d'), T('10:00', 10))];
   // ready, then draft, one second: the PR is a draft when the head is first seen
-  const readyThenDraft = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('10:00'))];
+  const readyThenDraft = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('10:00'))];
   assert.deepEqual(classifyRuns({ pr, timeline: readyThenDraft, commits: [], runs }).map((x) => x.class), ['push-while-draft']);
   assert.deepEqual(headPushes({ pr, timeline: readyThenDraft, commits: [], runs }).map((h) => [h.kind, h.phase]), [['push', 'draft']]);
   // draft, then ready, one second: the PR is ready, the head is the ready-for-review suite
-  const draftThenReady = [ev('converted_to_draft', T('10:00')), ev('ready_for_review', T('10:00'))];
+  const draftThenReady = [ev('convert_to_draft', T('10:00')), ev('ready_for_review', T('10:00'))];
   assert.deepEqual(classifyRuns({ pr, timeline: draftThenReady, commits: [], runs }).map((x) => x.class), ['ready-for-review']);
 });
 
