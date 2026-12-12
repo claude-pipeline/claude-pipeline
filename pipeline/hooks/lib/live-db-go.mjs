@@ -145,10 +145,17 @@ export const numberedMigrationReason = (what) => `${what} is a numbered migratio
 
 // ---- the block --------------------------------------------------------------------------------------------------------------------
 
-export function statementsLine(sql) {
+// `counts` (the summary layout only): one entry per kind with its count (`INSERT x120`), in order of first appearance, so a file of thousands of statements still gives a short line; the ⚠ flags are the same.
+export function statementsLine(sql, { counts = false } = {}) {
   const d = describeSql(sql);
   if (d.unparsed) return 'Statements: (not understood)   ⚠ UNPARSED';
-  return `Statements: ${d.kinds.join(', ')}${d.destructive.length ? `   ⚠ ${d.destructive.join(', ')}` : ''}`;
+  let kinds = d.kinds;
+  if (counts) {
+    const n = new Map();
+    for (const k of kinds) n.set(k, (n.get(k) ?? 0) + 1);
+    kinds = [...n].map(([k, c]) => (c === 1 ? k : `${k} x${c}`));
+  }
+  return `Statements: ${kinds.join(', ')}${d.destructive.length ? `   ⚠ ${d.destructive.join(', ')}` : ''}`;
 }
 
 // The line a summary block shows in place of the SQL: its size and a link to the exact file at the bound head (the owner can open it; the hash binds the bytes).
@@ -166,7 +173,7 @@ export function buildBlock({ op, ref, label, name = null, file = null, head = nu
   return [
     `${MARK} LIVE database change — ${label} (${ref})`,
     op === 'migration' ? `Migration ${name} · ${file} @ ${head.slice(0, 12)}` : 'Data fix',
-    statementsLine(sql),
+    statementsLine(sql, { counts: long }),
     ...(long ? [sqlNotShownLine({ sql, repo, head, file })] : ['```sql', ...displayLines(sql), '```']),
     `Claude's summary: ${summary}`,
     `Live-DB ${op} · project ${ref} · sql ${sha} · head ${head ?? '-'} · file ${file ?? '-'} · repo ${repo ?? '-'} · dir ${dir ?? '-'}`,

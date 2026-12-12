@@ -140,6 +140,26 @@ test('#1190 a 301-line migration: present builds a summary block the recorder ac
   assert.equal(say(w, t, GO, full).record, undefined);
 });
 
+test('R1-B8: a statement-heavy summary block lists counts per kind (flags kept) and verifies; a full-layout block still lists every statement', async (t) => {
+  // Failure caught: a bulk migration (thousands of statements) whose Statements line is one entry per statement, so the block is too long to show or to click (the 64 KiB ask limit).
+  const bulk = `${Array.from({ length: 4000 }, (_, i) => `insert into t values (${i});`).join('\n')}\nupdate t set a = 1;\ndelete from t;\n`;
+  const w = world(t, { sql: bulk });
+  await setup(w);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'bulk'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.match(lines[2], /^Statements: INSERT x4000, UPDATE, DELETE {3}⚠ /);
+  assert.ok(r.output.block.length < 2000, `the block is short (${r.output.block.length})`);
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  // the full layout is unchanged: one entry per statement
+  const few = world(t, { sql: 'insert into t values (1);\ninsert into t values (2);\n' });
+  await setup(few);
+  assert.ok(migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' }).includes('Statements: INSERT, INSERT'));
+  assert.ok(say(few, t, GO, migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' })).record);
+});
+
 test('#1190 summary layout: a short file dressed as a summary, a hash that is not the file at its head, a data block and a 1 MiB+ file all record nothing', async (t) => {
   // Failure caught: hiding a short file's SQL behind the summary layout; approving one file and applying another (a byte changed after the go); a data fix with no SQL shown; an unbounded file.
   const big = `${Array.from({ length: 305 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
