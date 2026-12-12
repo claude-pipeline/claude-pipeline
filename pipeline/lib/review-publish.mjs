@@ -28,6 +28,7 @@ const startsWithAny = (c, markers) => typeof c?.body === 'string' && markers.som
 /**
  * Reads the PR's comments once. -> {
  *   state: the newest VIEWER-authored triage comment's state for this PR, or null; hash: reviewContentHash(state) or null,
+ *   targetId: that comment's id (what a write edits), or null when there is none,
  *   undecodable: such a comment exists but holds no readable state for this PR,
  *   newerFormat: { version } when that comment is a state FOR THIS PR written by a newer pipeline (version above SUPPORTED_STATE_VERSION), else null; undecodable stays true then,
  *   history: the viewer ever posted a triage or review-complete comment (the review skill has run for this PR),
@@ -56,6 +57,7 @@ export function readPublished(gh, pr) {
     hash: state ? reviewContentHash(state) : null,
     undecodable: newest !== undefined && state === null,
     newerFormat,
+    targetId: newest?.id ?? null,
     history: mine.some((c) => startsWithAny(c, [MARKERS.triage, REVIEW_COMPLETE_MARKER])),
     marker,
   };
@@ -132,7 +134,13 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   if (published.state !== null && published.hash === mine) {
     result = { action: 'unchanged' };
   } else {
-    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
+    // The target comes out of the checked read (`targetId`): PATCH it by id, or POST when the read found none, so no second listing can hit a rate limit with nothing written.
+    // A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
+    const body = triageComment(state);
+    let r;
+    if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
+    else if (published.targetId == null && typeof gh.createComment === 'function') r = { ...gh.createComment(pr, body), action: 'created' };
+    else r = gh.upsertComment(pr, MARKERS.triage, body);
     result = { action: r.action, url: r.url, id: r.id };
   }
   writeBaseline(root, pr, mine);

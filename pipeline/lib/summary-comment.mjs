@@ -60,12 +60,15 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
   }
   const { body, useRecord, shownCost } = summaryBody(current, { record, sections });
-  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396); no comment yet (or a gh without updateComment): the upsert creates it.
+  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396). The read found no comment: POST directly, no second listing
+  // that a rate limit could fail with nothing written (#1138). A gh without updateComment / createComment, or a `retry` write (a POST that landed before the limit answer must be PATCHed on the
+  // re-run, so the upsert re-lists inside its own retry), uses the upsert.
   // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
   const opts = retry ? [{ retry: true }] : [];
-  const posted = current.id != null && typeof gh.updateComment === 'function'
-    ? gh.updateComment(current.id, MARKERS.summary, body, ...opts)
-    : gh.upsertComment(pr, MARKERS.summary, body, ...opts);
+  let posted;
+  if (current.id != null && typeof gh.updateComment === 'function') posted = gh.updateComment(current.id, MARKERS.summary, body, ...opts);
+  else if (current.id == null && !retry && typeof gh.createComment === 'function') posted = { ...gh.createComment(pr, body), action: 'created' };
+  else posted = gh.upsertComment(pr, MARKERS.summary, body, ...opts);
   return { ...posted, record: useRecord, cost: shownCost };
 }
 

@@ -54,11 +54,26 @@ function memGh(comments = [], me = 'me') {
     upsertComment(pr, marker, body) {
       gh.upserts += 1;
       if (gh.fail) throw new Error('boom');
-      const mine = comments.filter((c) => c.body.startsWith(marker) && c.user.login === me).sort((a, b) => a.id - b.id).at(-1);
-      if (mine) { mine.body = body; return { action: 'updated', id: mine.id, url: `u${mine.id}` }; }
+      // like github.mjs#upsertComment, the target is chosen by listing the comments again: that GET is a read of its own
+      const mine = gh.listComments().filter((c) => c.body.startsWith(marker) && c.user.login === me).sort((a, b) => a.id - b.id).at(-1);
+      if (mine) { comments.find((c) => c.id === mine.id).body = body; return { action: 'updated', id: mine.id, url: `u${mine.id}` }; }
       const id = comments.length + 1;
       comments.push({ id, body, user: { login: me }, created_at: '2026-11-05T10:00:00Z', updated_at: '2026-11-05T10:00:00Z' });
       return { action: 'created', id, url: `u${id}` };
+    },
+    // the id-targeted writes publishTriage uses once the checked read has named its target: no listing of their own
+    updateComment(id, marker, body) {
+      gh.upserts += 1;
+      if (gh.fail) throw new Error('boom');
+      comments.find((c) => c.id === id).body = body;
+      return { action: 'updated', id, url: `u${id}` };
+    },
+    createComment(pr, body) {
+      gh.upserts += 1;
+      if (gh.fail) throw new Error('boom');
+      const id = comments.length + 1;
+      comments.push({ id, body, user: { login: me }, created_at: '2026-11-05T10:00:00Z', updated_at: '2026-11-05T10:00:00Z' });
+      return { id, url: `u${id}` };
     },
   };
   return gh;
@@ -209,14 +224,16 @@ const RATE_LIMIT = () => new GhError({ code: 1, stderr: 'gh: You have exceeded a
 function rateLimitedGh(gh, { onWait = () => {}, limit }) {
   gh.retrying = (fn) => retrying(fn, { sleep: onWait, log: () => {}, now: () => 0 });
   const list = gh.listComments;
-  const write = gh.upsertComment;
   let reads = 0;
   let writes = 0;
   gh.listComments = (...a) => { reads += 1; if (limit === 'read' && reads === 1) throw RATE_LIMIT(); return list(...a); };
-  gh.upsertComment = (pr, marker, body, opts) => {
-    const run = () => { writes += 1; if (limit === 'write' && writes === 1) throw RATE_LIMIT(); return write(pr, marker, body); };
-    return opts?.retry ? gh.retrying(run) : run();
-  };
+  for (const name of ['upsertComment', 'updateComment', 'createComment']) {
+    const write = gh[name];
+    gh[name] = (...a) => {
+      const run = () => { writes += 1; if (limit === 'write' && writes === 1) throw RATE_LIMIT(); return write(...a); };
+      return a.at(-1)?.retry ? gh.retrying(run) : run();
+    };
+  }
   return { writes: () => writes };
 }
 
@@ -243,6 +260,24 @@ test('publishTriage: a rate-limited upsert is sent once and thrown (it may have 
   assert.equal(writes(), 1, 'the write was not repeated after the rate limit');
   assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
 });
+
+// Failure caught (#1138): publishTriage listed the PR's comments a second time (inside upsertComment) to pick its target, outside the retried read; a rate limit on that
+// second GET threw although the checked read had succeeded and nothing was written. The target comes out of the checked read: PATCH by id, or POST when there is none.
+for (const [name, existing] of [['an existing triage comment is PATCHed by id', true], ['no triage comment yet is POSTed', false]]) {
+  test(`publishTriage: ${name} without listing the comments a second time`, (t) => {
+    const root = tmpRoot(t);
+    const s0 = mk([it('R1-B1')]);
+    const gh = memGh(existing ? [mine(s0)] : []);
+    if (existing) writeBaseline(root, 7, reviewContentHash(s0));
+    const list = gh.listComments;
+    let reads = 0;
+    gh.listComments = (...a) => { reads += 1; if (reads > 1) throw RATE_LIMIT(); return list(...a); };
+    const r = publishTriage({ gh, root, pr: 7, state: existing ? change(s0, 'R1-B1', { reason: 'mine' }) : s0 });
+    assert.equal(r.action, existing ? 'updated' : 'created');
+    assert.equal(reads, 1, 'the comments were read once, by the checked read');
+    assert.equal(gh.upserts, 1);
+  });
+}
 
 // ---- published history: rounds and owner grants are add-only (plan 2026-11-12-legacy-round-grants.md, A) ---------------------------------
 

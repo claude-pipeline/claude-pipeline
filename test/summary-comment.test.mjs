@@ -15,25 +15,34 @@ function memoryGh(initial = []) {
   const comments = [...initial];
   let next = 100;
   const calls = [];
-  return {
+  const gh = {
     comments,
     calls,
     viewer: () => 'me',
     listComments: () => comments.map((c) => ({ ...c })),
     upsertComment(pr, marker, body) {
       assert.ok(body.startsWith(marker));
-      const mine = comments.filter((c) => c.body.startsWith(marker) && c.user.login === 'me').sort((a, b) => a.id - b.id);
+      // like github.mjs#upsertComment, the target is chosen by listing the comments again: that GET is a read of its own
+      const mine = gh.listComments().filter((c) => c.body.startsWith(marker) && c.user.login === 'me').sort((a, b) => a.id - b.id);
       const existing = mine.at(-1);
       calls.push(existing ? 'PATCH' : 'POST');
       if (existing) {
-        existing.body = body;
+        comments.find((c) => c.id === existing.id).body = body;
         return { id: existing.id, url: `https://x/${existing.id}`, action: 'updated' };
       }
       next += 1;
       comments.push({ id: next, body, user: { login: 'me' }, html_url: `https://x/${next}` });
       return { id: next, url: `https://x/${next}`, action: 'created' };
     },
+    // the POST writeSummaryComment sends when its checked read found no comment: no listing of its own
+    createComment(pr, body) {
+      calls.push('POST');
+      next += 1;
+      comments.push({ id: next, body, user: { login: 'me' }, html_url: `https://x/${next}` });
+      return { id: next, url: `https://x/${next}` };
+    },
   };
+  return gh;
 }
 
 const mine = (gh) => gh.comments.filter((c) => c.user.login === 'me' && c.body.startsWith(MARKERS.summary));
@@ -181,4 +190,18 @@ test('through the real wrapper: a sections-only write PATCHes the viewer comment
   assert.deepEqual(decodeRecord(sent).record, rec);
   assert.ok(sent.includes(SECTIONS));
   assert.ok(!fake.lines().some((l) => l.includes('-X POST')));
+});
+
+// Failure caught (#1138): with no summary comment yet, the write fell back to upsertComment, which listed the comments a SECOND time to choose its target; a rate limit on
+// that GET threw although the checked read had succeeded and nothing was written. The checked read already found no comment: POST directly.
+test('writeSummaryComment: no summary comment yet is created without listing the comments a second time', () => {
+  const gh = memoryGh();
+  const list = gh.listComments;
+  let reads = 0;
+  gh.listComments = (...a) => { reads += 1; if (reads > 1) throw new Error('secondary rate limit on the second listing'); return list(...a); };
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  const r = writeSummaryComment(gh, 4, { record: rec });
+  assert.equal(r.action, 'created');
+  assert.equal(reads, 1, 'the comments were read once, by the checked read');
+  assert.equal(mine(gh).length, 1);
 });
