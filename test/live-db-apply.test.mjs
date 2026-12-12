@@ -10,7 +10,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { buildBlock, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
-import { defaultSupabase, run, trustedEnv } from '../pipeline/commands/live-db.mjs';
+import { defaultSupabase, run as runCommand, trustedEnv } from '../pipeline/commands/live-db.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 
 const REF = 'abcdefghij0123456789';
@@ -23,6 +23,8 @@ const GO = `go migration ${NAME}`;
 // R1-B7/R2-B1/R2-B2: what the apply sends for a file named NAME: the migration-history stamp (creates the history if missing, stops when the version is recorded) right after BEGIN, the file, a terminating `;`, COMMIT. Spelled out here, not rebuilt from the module.
 const STAMP = "DO $pipeline_stamp$ BEGIN CREATE SCHEMA IF NOT EXISTS supabase_migrations; CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (version text NOT NULL PRIMARY KEY); ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS statements text[]; ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS name text; IF EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261117000000') THEN RAISE EXCEPTION 'pipeline_recorded: migration version 20261117000000 is already in the history'; END IF; INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col'); END $pipeline_stamp$;";
 const wrapOf = (sql) => `BEGIN;\n${STAMP}\n${sql}${sql.endsWith('\n') ? '' : '\n'};\nCOMMIT;\n`;
+// R3-B4: the apply refuses on win32 before the probe, and the fake CLI isolates the database but not the host: every run here is a POSIX one unless a test says otherwise (the Windows refusal test passes platform: 'win32').
+const run = (argv, ctx = {}) => runCommand(argv, { platform: 'linux', ...ctx });
 const OK_RUN = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
 
 // A fake supabase: records every apply run (with the SQL it was given on stdin) and answers `answer`; the read-only probe that comes before the claim is recorded apart in `probes` and answers `probe`.
