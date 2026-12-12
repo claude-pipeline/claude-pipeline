@@ -19,7 +19,7 @@ import { hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
 import { matchAny } from '../lib/glob.mjs';
 import { GhError, runShellAsync } from '../lib/proc.mjs';
 import { findSubagentTranscript, proveModel, extractJsonBlock } from '../lib/transcript.mjs';
-import { STATE_VERSION_CAP_LOW, STATE_VERSION_CLAUDE, STATE_VERSION_DEFERRAL, STATE_VERSION_SUBSTITUTE, lowerCapTo, maxRiskOf, saveState, updateItems, withStateVersion } from '../lib/state.mjs';
+import { STATE_VERSION_CAP_LOW, STATE_VERSION_CLAUDE, STATE_VERSION_DEFERRAL, STATE_VERSION_SUBSTITUTE, addRound, lowerCapTo, maxRiskOf, saveState, updateItems, withStateVersion } from '../lib/state.mjs';
 import { askSummary, issuedRoundVariant, longReviewOf, processReviewSummary, recommendedWords, roundsFrom } from '../lib/round-ask.mjs';
 import { postMaxApply, fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
@@ -31,7 +31,7 @@ import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, clickNotes, followUp
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
   applyClaudeRuling, applyJudge, BUCKETS, CONFIDENCES, capDeferItemsInState, capLowDeferral, capLowItems, capLowPolicy, applyOwnerRuling, applyTestResult, asciiLine, claudeRulingRefusal, DECISIONS, deferEligibility, deferItemsInState, finalizeWithoutArbiter, isOwnerRuled,
-  countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
+  countsTowardCap, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
 } from '../lib/triage.mjs';
 import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
@@ -139,6 +139,7 @@ export const meta = {
     '  -> {ok, round, id, final, published: false, next}; records the OWNER\'s decision (final.by owner, needsHuman false, the exact quote and time, the overruled final kept) for an item that needs a human',
     '  -> only with owner_approval: chat; exit 1 for label mode, an item that is not waiting for a human and has no unimplemented Claude ruling (settled items are not reopened), a missing item, an empty reason or quote, or a --pr that is not the review state\'s',
     '  -> an UNIMPLEMENTED ACCEPT of the arbiter, the judge or a cached copy of theirs (not a test result, not Claude\'s or a forced final, not already the owner\'s) may also be ruled on, with FOLLOW-UP only: the owner defers the accepted fix to an issue (a typed REJECT or ACCEPT of it is refused, exit 1). The final records ownerDeferral {accepted, ruledAt} and keeps the ACCEPT as overruled; the state is written at format version 7; the item is listed in the Rulings block (`by owner deferral (accepted by arbiter)`) and counted at the final gate (the owner\'s "merge" is still needed); `review-complete` refuses until `followups create` has filed its issue; `state show` keeps the local deferral over the published ACCEPT (local-ahead). The ruling request for such an item says it is ACCEPTED, NOT fixed (`notes` in the output, and the row of the --ask dialog); only ask when the OWNER raised the deferral, and it cannot be undone through the CLI',
+    '  -> a BUILT ACCEPT (implemented) of the arbiter, the judge or a cached copy of theirs may be deferred with FOLLOW-UP too (cp #1146, the owner\'s "split the PR" once BLOCKING fixes are marked implemented), only when the caller has reverted the fix(es) so the branch content is EXACTLY the content an earlier REVIEWED round saw (the content hash is the proof, never the caller\'s word) and the item was marked implemented after that round; the item is un-marked (implemented false) and deferred like an unbuilt accept (ownerDeferral also records restoredRound), and one uncounted base-only round (restoredFrom: that round) records the restored content as covered, so no counted round is spent. Bound to the owner exactly as above (ruling-request, then the owner\'s click or typed follow-up); ACCEPT and REJECT of a built fix stay refused',
     '  -> works on an already published round. ACCEPT still needs the fix and a later review round; FOLLOW-UP is filed by `followups create`; the quote is published in the triage comment and the final gate counts it as ownerMerge (the owner\'s "merge" is still needed)',
     '  -> the quote must be the WHOLE owner prompt that answered a reply ENDING with the line `triage ruling-request` printed (`⚖️ Owner ruling needed #N: ID[, ID…] · content <digest12> · repo owner/name`; the owner-go hook records it; any session, last 24 h; white space and case aside), and that answer must be nothing but decisions, `ID: accept|follow-up|reject` per asked id, the id always written (any other word decides nothing; over 1000 characters is not recorded); exit 1 otherwise, or when gh resolves the repository off github.com',
     '  -> the request is bound to the findings\' text: the digest is recomputed over ALL the ids of the request from the current review state and must equal the recorded one, so a rebuilt review that reuses an id for a changed finding (or a request in the old line shape, with no digest) cannot reuse the ruling; ask again with ruling-request',
@@ -390,6 +391,32 @@ const CLAIMS = Object.freeze({
   'ruling-v2-follow-up-any': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'fix-separately' },
   'ruling-v2-reject': { decision: 'REJECT', recommend: 'reject', code: 'not-a-bug' },
 });
+// cp #1146: the newest REVIEWED round (a base-only round reviewed nothing) whose content the branch holds now, as { n, hash }, or null (also when the content cannot be measured: an untrusted anchor, an unreadable base).
+// The proof that reverted fixes are out of the tree is this content check, never the caller's word.
+function restoredRound({ root, config, state }) {
+  if (config === null || untrustedAnchorRefusal(root, config, 'no content can be compared') !== null) return null;
+  try {
+    refreshBaseRef(root, config);
+    const hash = currentContentHash(root, config);
+    if (typeof hash !== 'string' || hash === '') return null;
+    const round = [...(state.rounds ?? [])].reverse().find((r) => r.baseOnly !== true && r.contentHashAtToHead === hash);
+    return round === undefined ? null : { n: round.n, hash };
+  } catch {
+    return null;
+  }
+}
+// cp #1146: a round that records the restored content as covered (uncounted: baseOnly, no Codex, no items), unless the last round already holds it. Without it the last round (the one that reviewed the reverted fixes) is the content
+// the review wants covered, and only a counted round could change that. Never a review of its own: restoredFrom names the reviewed round that already read this exact content.
+function withRestoredCoverage(state, restored, root) {
+  const last = state.rounds.at(-1);
+  if (last.contentHashAtToHead === restored.hash) return { state, recorded: null };
+  const next = addRound({ ...state, currentContentHash: restored.hash }, {
+    n: last.n + 1, fromHead: last.toHead, toHead: headSha({ cwd: root }), contentHashAtToHead: restored.hash, items: [], baseOnly: true, restoredFrom: restored.n,
+    ...(typeof last.forkPoint === 'string' ? { forkPoint: last.forkPoint } : {}),
+    ...(last.reviewBase === undefined ? {} : { reviewBase: last.reviewBase, reviewBaseKind: last.reviewBaseKind }),
+  });
+  return { state: next, recorded: last.n + 1 };
+}
 async function ownerRuling(rest, ctx) {
   const { values } = parseCommandArgs(rest, {
     round: { type: 'string' }, id: { type: 'string' }, decision: { type: 'string' }, reason: { type: 'string' },
@@ -420,7 +447,9 @@ async function ownerRuling(rest, ctx) {
     const state = requireState(root);
     if (pr !== undefined && state.pr !== pr) return refuse(`the review state is for PR #${state.pr}, not #${pr}`);
     const item = findRound(state, n).items.find((i) => i.id === id);
-    const why = ownerRulingRefusal(item, id, n, decision);
+    // cp #1146: a built accept is deferred only with the content proof (the branch is back at an earlier reviewed round's content).
+    const restored = decision === 'FOLLOW-UP' && isBuiltDeferrableAccept(item) ? restoredRound({ root, config, state }) : null;
+    const why = ownerRulingRefusal(item, id, n, decision, restored);
     if (why) return refuse(why);
     // Phase 3b: the quote must be the owner's words, as the owner-go recorder wrote them down after a reply that asked for this ruling
     // (hooks/lib/owner-go.mjs presentedRuling): before, --owner-quote was the agent's own word. The repository is the one gh resolves on
@@ -488,11 +517,13 @@ async function ownerRuling(rest, ctx) {
       }
     }
     seedBaseline({ ctx, root, pr: prNum, state }); // the `comment --kind triage` that publishes this ruling needs the baseline too
-    const ruled = applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt: new Date().toISOString() });
-    saveState(root, updateItems(state, n, [ruled]));
+    const ruled = applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt: new Date().toISOString(), restored });
+    const ruledState = updateItems(state, n, [ruled]);
+    const covered = restored !== null && isBuiltDeferrableAccept(item) ? withRestoredCoverage(ruledState, restored, root) : { state: ruledState, recorded: null };
+    saveState(root, covered.state);
     const deferred = isOwnerDeferral(ruled);
     const next = `run \`pipeline comment --pr ${state.pr ?? pr ?? '<N>'} --kind triage\` now: until the triage comment is re-posted the ruling is only local, and \`pipeline state show\` restores the published state without it unless it overrules a published Claude or forced final, a published final waiting for a human, or a published unimplemented arbiter/judge ACCEPT it defers (then it is kept as local-ahead)${deferred ? `; the deferred fix is NOT in this merge: file its issue now with \`pipeline followups create --round ${n}\` (the review cannot complete until it is filed)` : ''}`;
-    return { exitCode: EXIT.OK, output: { ok: true, round: n, id, final: ruled.final, published: false, next } };
+    return { exitCode: EXIT.OK, output: { ok: true, round: n, id, final: ruled.final, published: false, ...(covered.recorded === null ? {} : { restoredCoverageRound: covered.recorded }), next } };
   }, pr));
 }
 
@@ -990,10 +1021,10 @@ const known = (list, x, fallback) => (list.includes(x) ? x : fallback);
 function summaryRow(i) {
   const waits = i.final?.needsHuman === true ? ` · waits: ${needsHumanCause(i)}` : '';
   const second = i.secondReview !== null && typeof i.secondReview === 'object' ? ` · second review: ${known(DECISIONS, i.secondReview.decision, 'unknown')} (${known(CONFIDENCES, i.secondReview.confidence, 'unknown')})` : '';
-  return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${oneLine(i.title)}${i.file ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : ''}${isDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
+  return `${i.id} · ${known(BUCKETS, i.bucket, 'other')} · ${known(CATEGORIES, i.category, 'other')} · ${oneLine(i.title)}${i.file ? ` · ${oneLine(i.file)}${i.line ? `:${i.line}` : ''}` : ''}${isDeferrableAccept(i) || isBuiltDeferrableAccept(i) || isOwnerDeferral(i) ? ` · ${deferNote(i, { id: false })}` : ''}${waits}${second}`;
 }
 const oneLine = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
-const deferNote = (item, { id = true } = {}) => `${id ? `${item.id}: ` : ''}ACCEPTED by ${item.final?.ownerDeferral?.accepted ?? item.final?.by}, NOT fixed; follow-up = defer the fix to an issue; only when it is not a regression vs the default branch`;
+const deferNote = (item, { id = true } = {}) => isBuiltDeferrableAccept(item) ? `${id ? `${item.id}: ` : ''}ACCEPTED by ${item.final.by}, its fix was built and then reverted (the branch holds an earlier reviewed round's content); follow-up = defer the fix to an issue` : `${id ? `${item.id}: ` : ''}ACCEPTED by ${item.final?.ownerDeferral?.accepted ?? item.final?.by}, NOT fixed; follow-up = defer the fix to an issue; only when it is not a regression vs the default branch`;
 
 // Why the controller's recommendation may not be shown, or null (cp #771, #944). `code` is the RULING_WHY code. Only minor-later judges severity, so only it reads the reviewed diff and the trusted base config
 // (a PR must not shrink its own sensitive-path list; a diff or config that cannot be read refuses it): an unreadable diff never refuses an accept or a reject. fix-separately judges severity (#956) only
@@ -1022,7 +1053,8 @@ async function rulingRequest(rest, ctx) {
     if (!Object.hasOwn(RULING_WHY[values.recommend], values.why)) throw new UsageError(`--why for --recommend ${values.recommend} must be ${Object.keys(RULING_WHY[values.recommend]).join('|')}`);
   }
   const root = resolveRepo(values, ctx);
-  const config = values.ask === true || values.recommend !== undefined ? (await requireConfig(root)).config : null;
+  // (cp #1146: without --ask / --recommend the config is read only to measure the content of a built accept; a repo without one just has no such proof)
+  const config = values.ask === true || values.recommend !== undefined ? (await requireConfig(root)).config : await requireConfig(root).then((c) => c.config, () => null);
   const refuse = (reason) => ({ exitCode: EXIT.FAILED, output: { ok: false, reason } });
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => withStateLock(root, ctx, () => {
@@ -1034,9 +1066,10 @@ async function rulingRequest(rest, ctx) {
       return refuse(`no item ${missing.join(', ')} in the review state`);
     }
     // cp #708: an id no decision could be recorded for (owner-ruling would refuse ACCEPT, FOLLOW-UP and REJECT alike: settled, or implemented) is not offered to the owner.
+    const restored = !items.some(isBuiltDeferrableAccept) ? null : restoredRound({ root, config, state });
     const unaskable = items.flatMap((i) => {
       const round = (state.rounds ?? []).find((r) => (r.items ?? []).includes(i))?.n ?? null;
-      const refusals = ['ACCEPT', 'FOLLOW-UP', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d));
+      const refusals = ['ACCEPT', 'FOLLOW-UP', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d, restored));
       return refusals.every((x) => x !== null) ? [{ id: i.id, why: refusals[0] }] : [];
     });
     if (unaskable.length > 0) {
@@ -1048,7 +1081,7 @@ async function rulingRequest(rest, ctx) {
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded ruling names a repository on github.com`);
     const line = `⚖️ Owner ruling needed #${pr}: ${items.map((i) => i.id).join(', ')} · content ${rulingContentDigest(items)} · repo ${slug}`;
     // F1: an item that is an ACCEPT (not fixed) is said so, in the CLI's own words, so the owner knows "follow-up" defers an accepted fix (the closing line keeps its fixed shape: the owner-go hook parses it).
-    const notes = items.filter((i) => isDeferrableAccept(i) || isOwnerDeferral(i)).map((i) => deferNote(i));
+    const notes = items.filter((i) => isDeferrableAccept(i) || isBuiltDeferrableAccept(i) || isOwnerDeferral(i)).map((i) => deferNote(i));
     // May the recommendation be shown? Refused => the neutral legacy dialog and the reason, never a retry (exit 0).
     const refusedRaw = values.recommend === undefined ? null : recommendationRefusal({ root, config, state, items, recommend: values.recommend, code: values.why });
     // minor-later claims "the pipeline rates it low": when that is what refused it, name the code that makes no such claim, but only when fix-separately would itself be shown for the whole batch (#956: a serious open accepted fix, a contrary second review or a contradicted scope refuse it too, so the neutral dialog is the way; an item waiting on a malfunction is re-run, not asked, so it is judged from the batch itself (the probe stops at the first refused item and may not reach it) and the advice is the re-run, never the neutral dialog).

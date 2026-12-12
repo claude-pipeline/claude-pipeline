@@ -771,3 +771,95 @@ test('cap-defer: a publish that fails AFTER the deferral was saved (GitHub write
   assert.equal(w.fake.comments().length, 1);
   assert.equal(issuePosts(w), 1);
 });
+
+// cp #1146: "split the PR" once the BLOCKING fixes are marked implemented. The blocking loop of eaglewatch #2970: round 1 finds R1-B1, its fix is built; round 2 (the automatic extra round) finds R2-B1 in
+// that fix, its fix is built. The caller reverts both fix commits, so the branch holds exactly the content round 1 reviewed. The owner's typed / clicked follow-up is the only way out without a counted round.
+const blocking = (title) => low({ title, category: 'bug' });
+function blockingLoop(w) {
+  const build = (n, from, to) => {
+    assertExit(w.codex(n, findingsOf([blocking(`Blocker ${n}`)], []), { from, to }), 0);
+    assertExit(w.judge(n, { [`R${n}-B1`]: ['ACCEPT'] }), 0);
+    w.repo.write(`src/fix${n}.js`, `export const fix${n} = ${n};\n`);
+    const fixed = w.repo.commit(`fix ${n}`);
+    assertExit(w.cli(['state', 'mark-implemented', '--ids', `R${n}-B1`]), 0);
+    return fixed;
+  };
+  const h1 = build(1, w.base, w.head);
+  const h2 = build(2, w.head, h1);
+  return { h1, h2, h3: w.revert(h2, h1) };
+}
+const ownerWord = (t, w, ids, word = 'follow-up') => {
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
+  assertExit(asked, 0, asked.stderr + asked.stdout);
+  const digest = /content ([0-9a-f]{12})/.exec(asked.json.line)[1];
+  const quote = ids.map((id) => `${id}: ${word}`).join(', ');
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ids, w.slug, digest)), 'the owner answered');
+  return quote;
+};
+const ruleOne = (w, round, id, quote) => w.cli(['triage', 'owner-ruling', '--round', String(round), '--id', id, '--decision', 'FOLLOW-UP', '--reason', 'owner splits it out', '--owner-quote', quote, '--pr', '7']);
+
+test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier reviewed head are deferred by the owner\'s word: un-marked, no counted round, the review reads clean', (t) => {
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const { countsTowardCap } = { countsTowardCap: (r) => !r.baseOnly && !r.resolutionOnly && !r.fableRefresh && !r.catchUp };
+  assert.equal(w.cli(['state', 'outcome']).json.clean, false, 'before: the content is not what the last round reviewed');
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the state before the rulings
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) {
+    const ruled = ruleOne(w, round, id, quote);
+    assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+    assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
+    const item = w.item(id);
+    assert.deepEqual([item.implemented, 'implementedAfterRound' in item, item.final.by, item.final.ownerDeferral.restoredRound], [false, false, 'owner', 1], id);
+    assert.equal(item.final.overruled.decision, 'ACCEPT');
+  }
+  const rounds = w.state().rounds;
+  assert.equal(rounds.filter(countsTowardCap).length, 2, 'no counted round was spent');
+  assert.deepEqual([rounds.length, rounds.at(-1).baseOnly, rounds.at(-1).restoredFrom, rounds.at(-1).items.length], [3, true, 1, 0], 'one uncounted round records the restored content');
+  assert.equal(w.cli(['state', 'outcome']).json.clean, true, 'after: covered and nothing owed');
+  // the rulings are saved but not published yet: restoring from the PR must keep them as local work, not throw them away as a superseded copy
+  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  assert.deepEqual([w.item('R1-B1').final.decision, w.item('R2-B1').final.decision, w.item('R1-B1').implemented], ['FOLLOW-UP', 'FOLLOW-UP', false], 'state show kept the deferrals');
+  const filed = w.cli(['followups', 'create', '--round', '1']);
+  assertExit(filed, 0, filed.stderr + filed.stdout);
+  assert.deepEqual(filed.json.created.map((c) => c.id), ['R1-B1']);
+});
+
+test('owner-ruling (#1146): refused without the owner\'s recorded word, and when the content is not that of any reviewed round (even with the word); state untouched', (t) => {
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const before = w.stateText();
+  const noWord = ruleOne(w, 2, 'R2-B1', 'R2-B1: follow-up');
+  assert.equal(noWord.code, 1, noWord.stdout);
+  assert.match(noWord.json.reason, /no owner ruling is recorded/);
+  assert.equal(w.stateText(), before, 'no word: untouched');
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  w.repo.write('src/extra.js', 'export const extra = 1;\n'); // other work after the revert: the branch no longer holds any reviewed content
+  w.repo.commit('something else');
+  const moved = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(moved.code, 1, moved.stdout);
+  assert.match(moved.json.reason, /R2-B1 is already implemented.*not that of any reviewed round/);
+  assert.equal(w.stateText(), before, 'moved content: untouched');
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1']);
+  assert.equal(asked.code, 1, 'the request is not offered either (#708)');
+  assert.match(asked.json.reason, /no owner ruling can be recorded for R2-B1/);
+});
+
+test('owner-ruling (#1146): an item whose fix is still in the tree, or any decision but follow-up on a built fix, behaves as before', (t) => {
+  const w = roundWorld(t);
+  const { h1, h2 } = blockingLoop(w);
+  w.repo.git(['revert', '--no-edit', 'HEAD~1', 'HEAD']); // undo the two reverts: back at the fixed content
+  w.revert(h2); // only round 2's fix out: the branch holds round 2's reviewed content, and R1-B1's fix (marked in round 1) is in it
+  const before = w.stateText();
+  const quote = ownerWord(t, w, ['R2-B1']);
+  const stillIn = ruleOne(w, 1, 'R1-B1', quote);
+  assert.equal(stillIn.code, 1, stillIn.stdout);
+  assert.match(stillIn.json.reason, /R1-B1 is marked implemented before round 2.*may still be in the tree/);
+  for (const decision of ['ACCEPT', 'REJECT']) {
+    const r = w.cli(['triage', 'owner-ruling', '--round', '2', '--id', 'R2-B1', '--decision', decision, '--reason', 'x', '--owner-quote', quote, '--pr', '7']);
+    assert.equal(r.code, 1, decision);
+    assert.match(r.json.reason, /R2-B1 is already implemented \(an owner ruling cannot reopen it\)/, decision);
+  }
+  assert.equal(w.stateText(), before, 'state untouched');
+  assert.ok(h1);
+});
