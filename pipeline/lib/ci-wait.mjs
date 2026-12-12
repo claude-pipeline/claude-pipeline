@@ -56,7 +56,11 @@
 // helpers: the latest non-skipped run per name; a failure that predates ready or was superseded by a run still active is not current;
 // one superseded by an attempt that has finished without re-running it stands; while that attempt still runs the wait goes on, bounded by --timeout) ends the wait `failed`, its `failures` entry marked
 // source: 'unrequired'. A pinned required identity covers only its own app's producers: another app's failure of that name counts.
-// Pending, cancelled, skipped and neutral ones never change the verdict.
+// A CANCELLED latest result of a non-required check counts too (#1210; the merge gate blocks on it), marked state 'cancelled', unless a
+// newer run of the same check or of its workflow replaced it: a guards workflow is cancelled by design on every label change, so a
+// cancelled run is not a failure while a newer workflow run of the same workflow_id (a higher run id) on the head is active (the wait
+// goes on, bounded by --timeout) or finished. An unreadable run relationship leaves the cancellation standing.
+// Pending, skipped and neutral ones never change the verdict.
 // Freshness of a check run = its workflow run's created_at (else the run's own completed_at / started_at); of a status = its
 // created_at. Freshness that cannot be read counts as fresh (fail fast).
 // A needs:-gated aggregate (EW "Typecheck + Vitest") is only created when its shard jobs finish, ~8-12 min after ready, so a
@@ -298,19 +302,22 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   // run is still active (#1158): a cancelled guards run's fail-closed step posts `error`, the newer run re-posts `pending` seconds later.
   // The run relationship is the evidence (the description text is never read). Any unreadable input (no reader, a throw, a url that is not
   // an Actions run, an unknown workflow, no newer active run) is false: the failure stands. It can only lengthen the wait, never pass.
+  const getHeadRuns = async (pr) => {
+    if (headRunsMemo === null) {
+      try {
+        const list = await readers.headRuns(pr.head);
+        headRunsMemo = Array.isArray(list) ? list : undefined;
+      } catch {
+        headRunsMemo = undefined;
+      }
+    }
+    return headRunsMemo;
+  };
   const statusSuperseded = async (status, pr) => {
     const id = /\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(String(status.target_url ?? ''))?.[1];
     if (!id || !readers.headRuns) return false;
     try {
-      if (headRunsMemo === null) {
-        try {
-          const list = await readers.headRuns(pr.head);
-          headRunsMemo = Array.isArray(list) ? list : undefined;
-        } catch {
-          headRunsMemo = undefined;
-        }
-      }
-      if (headRunsMemo === undefined) return false;
+      if ((await getHeadRuns(pr)) === undefined) return false;
       const newer = headRunsMemo.filter((w) => w && ACTIVE_WORKFLOW_RUN.has(w.status) && Number(w.id) > Number(id));
       if (newer.length === 0) return false; // nothing newer is running: the run itself is not read
       let workflowId = headRunsMemo.find((w) => String(w?.id) === id)?.workflow_id;
@@ -323,6 +330,29 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       return newer.some((w) => w.workflow_id === workflowId);
     } catch {
       return false;
+    }
+  };
+  // A cancelled check run (a non-required one: see unrequiredFailures) whose workflow has been re-run since (#1210): a guards workflow is
+  // cancelled by design on every label change, and its cancelled check run is briefly the latest of its name. 'superseded' = a newer
+  // workflow run of the same workflow (same workflow_id, higher run id) exists on the head and has finished, so the cancellation is
+  // history; 'holding' = such a run is still active, so a replacement may yet appear (the wait goes on); 'stands' = nothing newer, or
+  // any input unreadable (no reader, a throw, a run of no Actions suite): the cancellation counts, like statusSuperseded's failure.
+  const cancelledSupersession = async (run, pr) => {
+    const suite = run.check_suite?.id;
+    if (suite === undefined || suite === null || !readers.headRuns) return 'stands';
+    try {
+      const list = await getHeadRuns(pr);
+      if (list === undefined) return 'stands';
+      await suiteCreated(run); // fills the cache; the run ids and workflow ids it holds never change
+      const own = [...(suiteCache.get(suite)?.workflowRuns ?? []), ...list.filter((w) => w?.check_suite_id === suite)].filter((w) => w && w.id !== undefined && w.workflow_id !== undefined);
+      if (own.length === 0) return 'stands';
+      const ownId = Math.max(...own.map((w) => Number(w.id)));
+      const workflows = new Set(own.map((w) => w.workflow_id));
+      const newer = list.filter((w) => w && Number(w.id) > ownId && workflows.has(w.workflow_id));
+      if (newer.length === 0) return 'stands';
+      return newer.some((w) => ACTIVE_WORKFLOW_RUN.has(w.status)) ? 'holding' : 'superseded';
+    } catch {
+      return 'stands';
     }
   };
   // A failed status is stale when it predates the ready event, or (the review context only) the head's review-complete marker.
@@ -361,12 +391,13 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   const passStatuses = new WeakMap(); // evaluate() result -> its passing commit statuses (their Actions run is read lazily, see markStatusRuns)
   const passUnresolved = new WeakSet(); // evaluate() results with a passing status whose Actions run could not be read (predatesReady: null)
   const statusBasis = new WeakMap(); // evaluate() result -> the commit status it rests on (for the status re-read and its evidence)
+  const runBasis = new WeakMap(); // evaluate() result -> the cancelled check run it rests on (for its supersession read, #1210)
   const evaluate = async (identity, obs, pr, promote = null) => {
     const producers = [];
     for (const run of latestRuns(obs.checkRuns, identity.name, identity.appId)) {
       let state = await runState(run, pr);
       if (state === 'superseded' && promote !== null && run.conclusion !== 'cancelled') state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
-      producers.push({ state, url: run.html_url ?? null, ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
+      producers.push({ state, url: run.html_url ?? null, ...(state === 'cancelled' ? { run } : {}), ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
     }
     const status = latestStatus(obs.statuses, identity.name);
     if (status) {
@@ -383,6 +414,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const worst = producers.reduce((a, b) => (RANK[b.state] > RANK[a.state] ? b : a));
     const out = { name: identity.name, appId: identity.appId, state: worst.state, url: worst.url, ...(identity.source ? { source: identity.source } : {}) };
     if (worst.status) statusBasis.set(out, worst.status);
+    if (worst.run) runBasis.set(out, worst.run);
     if (isGood(out.state)) {
       passStarts.set(out, producers.filter((p) => p.state === 'pass').map((p) => p.at));
       passStatuses.set(out, producers.filter((p) => p.state === 'pass' && p.status).map((p) => p.status));
@@ -494,7 +526,9 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   };
 
   // The head's non-required checks whose latest result is a CURRENT failure, judged by evaluate() like a required one: state 'fail'
-  // counts (stale-fail = predates ready, cancelled, pending and skips do not). A check run's 'superseded' failure (a later attempt of its
+  // counts (stale-fail = predates ready, pending and skips do not). So does a CANCELLED latest result (state 'cancelled', #1210: the
+  // merge gate of a consuming repo blocks on it too) unless a newer run of its workflow replaced it (cancelledSupersession): one
+  // still active keeps the wait going like a superseded failure's later attempt (`holding`), a finished one ends the question. A check run's 'superseded' failure (a later attempt of its
   // workflow run began after it) counts once that attempt has finished without re-running it (turned into 'fail' before evaluate picks the
   // worst producer, so a pending status of the same name cannot hide it); while the attempt still runs it may yet replace it, so the name
   // is `holding` and the wait goes on (a status's supersession already requires an active newer run). The suite's workflow runs are read
@@ -535,6 +569,13 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     for (const name of names) {
       const s = await evaluate({ name, appId: null, source: 'unrequired' }, judged, pr, promote);
       if (s.state === 'fail') failures.push(s);
+      else if (s.state === 'cancelled') {
+        const supersession = await cancelledSupersession(runBasis.get(s), pr);
+        if (supersession === 'stands') {
+          failures.push(s);
+          promoted.add(name); // confirmed by a re-read before it is reported: a replacement may have appeared since the snapshot
+        } else if (supersession === 'holding') holding.add(name);
+      }
     }
     return { failures, promoted, holding: [...holding].filter((n) => !failures.some((f) => f.name === n)) };
   };
