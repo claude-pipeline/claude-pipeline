@@ -744,7 +744,7 @@ test('a kept entry never covers new bytes, and only project entries of other fol
   assert.equal(checkIn(projectB).offenders[0].kind, 'changed');
   // an account-layer hook removed from settings is rebuilt away on the next approval, even from another folder
   w.json(userSettings, {});
-  writeFileSync(scriptB, 'process.exit(0)\n');
+  writeFileSync(scriptB, '// changed bytes\n');
   const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
   assert.equal(approveIn(projectB).ok, true);
   assert.deepEqual(listed().map((h) => h.layer).sort(), ['project', 'project'], 'account entry gone, A kept, B rebuilt');
