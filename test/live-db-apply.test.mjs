@@ -139,8 +139,8 @@ test('R2-B4 / R5-B2: the default runner gives a real child the exact SQL as /dev
   const dir = mkdtempSync(join(tmpdir(), 'cp-live-db-stdin-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const text = `select 'ä';\n${'x'.repeat(200_000)}\n`;
-  // the child reads the way the CLI does: it OPENS the path /dev/stdin; it also reports what its working directory (the private run directory) holds while it runs, and whether /dev/stdin reopens for writing
-  const probe = "const fs = require('fs'); const body = fs.readFileSync('/dev/stdin', 'utf8'); let w = 'opened'; try { fs.closeSync(fs.openSync('/dev/stdin', 'r+')); } catch (e) { w = e.code; } process.stdout.write(JSON.stringify({ body, entries: fs.readdirSync('.'), w }));";
+  // the child reads the way the CLI does: it OPENS the path /dev/stdin; it also reports what its working directory (the private run directory) holds while it runs, whether /dev/stdin reopens for writing, whether descriptor 0 is a regular file, and (Linux) the access mode of descriptor 0
+  const probe = "const fs = require('fs'); const body = fs.readFileSync('/dev/stdin', 'utf8'); let w = 'opened'; try { fs.closeSync(fs.openSync('/dev/stdin', 'r+')); } catch (e) { w = e.code; } let acc = null; if (process.platform === 'linux') acc = parseInt(/^flags:\\s*(\\d+)/m.exec(fs.readFileSync('/proc/self/fdinfo/0', 'utf8'))[1], 8) & 3; process.stdout.write(JSON.stringify({ body, entries: fs.readdirSync('.'), w, isFile: fs.fstatSync(0).isFile(), acc }));";
   const r = defaultSupabase.run(process.execPath, ['-e', probe], { cwd: dir, env: process.env, replaceEnv: true, input: text, timeoutMs: 20_000, maxBuffer: 1 << 20 });
   assert.equal(r.code, 0, r.stderr);
   const got = JSON.parse(r.stdout);
@@ -149,6 +149,9 @@ test('R2-B4 / R5-B2: the default runner gives a real child the exact SQL as /dev
   assert.deepEqual(readdirSync(dir), []);
   // the write reopen is refused on Linux (/proc/self/fd/0 of a read-only description on a 0400 inode); macOS has no file at all, and root bypasses modes
   if (process.platform === 'linux' && process.getuid?.() !== 0) assert.equal(got.w, 'EACCES');
+  // the reopen result alone cannot tell the two fixes from their reverts (mode 0400 denies a fresh r+ open even when the inherited descriptor is writable; on macOS the reopen is ignored), so the descriptor itself is checked
+  if (process.platform === 'darwin') assert.equal(got.isFile, false, "macOS: the child's stdin is a pipe, not a file");
+  if (process.platform === 'linux') assert.equal(got.acc, 0, "Linux: the child's stdin descriptor is O_RDONLY, not the read-write one");
 });
 
 test('R1-B5: transaction control inside the file is refused before the claim (mid-file COMMIT, ROLLBACK, BEGIN not first, PREPARE TRANSACTION); a self-wrapped file and savepoints run', async (t) => {
