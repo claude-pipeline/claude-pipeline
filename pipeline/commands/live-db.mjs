@@ -34,7 +34,7 @@ export const meta = {
     '  -> {ok, block, sqlSha256, sql, sqlBytes} : the SQL is canonicalised (BOM and trailing whitespace stripped; CR, NUL, a fence line, a line with trailing spaces, over 60 lines or 4000 characters are refused: make it a migration). Pass `sql` verbatim as execute_sql query; the owner types `go data <sha12>`.',
     '  -> --ask on a data fix: the same dialog (Yes, run <sha12> | Not yet), when the checkout has an origin remote; otherwise ask: null and askSkipped.',
     'pipeline live-db apply --project <ref> --file supabase/migrations/<f>.sql [--commit <40-hex sha>]',
-    '  -> {ok, applied, attempted, via (go | auto), name, ref, label, sqlSha256, commit, exitCode, timedOut, stderrTail} : runs `supabase db query --remote=<ref> --yes -f <file>` on the bytes of <commit>:<f> (default HEAD, never the working tree), wrapped in BEGIN; … COMMIT;, once the owner\'s go for exactly these bytes, this project and this name is claimed (a typed go or a click of THIS session\'s main conversation: CLAUDE_CODE_SESSION_ID), else auto-apply when the project has it on (use --commit <merge sha> there, after `git fetch origin <sha>`). Run it inside the repository, after the go. Every refusal (no session id, a dev or malformed project ref - a well-formed ref the registry does not list counts as live -, a numbered file, a missing or invalid file) is exit 1 and comes BEFORE the go is claimed, so it spends nothing; so does an unusable supabase CLI (exit 3, `unavailable`: no binary, or a read-only `db query --read-only --remote=<ref>` probe fails; its stderrTail is returned). A claimed go is used even if supabase then fails (exit 1): check the live state read-only before asking for a new go. Exit 0 only when supabase exited 0.',
+    '  -> {ok, applied, attempted, via (go | auto), name, ref, label, sqlSha256, commit, exitCode, timedOut, stderrTail} : runs `supabase db query --remote=<ref> --yes -f /dev/stdin` with the bytes of <commit>:<f> (default HEAD, never the working tree), wrapped in BEGIN; … COMMIT;, fed on stdin so no file holds them between the approval and the run (Windows has no /dev/stdin: a private temp file, hashed right before and after the run; a change reports error apply-untrusted: check the live state read-only), once the owner\'s go for exactly these bytes, this project and this name is claimed (a typed go or a click of THIS session\'s main conversation: CLAUDE_CODE_SESSION_ID), else auto-apply when the project has it on (use --commit <merge sha> there, after `git fetch origin <sha>`). Run it inside the repository, after the go. Every refusal (no session id, a dev or malformed project ref - a well-formed ref the registry does not list counts as live -, a numbered file, a missing or invalid file) is exit 1 and comes BEFORE the go is claimed, so it spends nothing; so does an unusable supabase CLI (exit 3, `unavailable`: no binary, or a read-only `db query --read-only --remote=<ref> -f /dev/stdin` probe fails, which also proves the CLI reads stdin; its stderrTail is returned). A claimed go is used even if supabase then fails (exit 1): check the live state read-only before asking for a new go. Exit 0 only when supabase exited 0.',
     `pipeline live-db catalog <kind> [args…]   -> {ok, sql} : the only execute_sql text a live project takes without a go; pass sql verbatim. kinds: ${Object.entries(CATALOG_TEMPLATES).map(([k, t]) => [k, ...t.args.map((a) => `<${a}>`)].join(' ')).join(' · ')}`,
     'pipeline live-db auto-log [--days N]   -> {ok, events: [{at, via (auto | go | go-import), outcome, ref, label, name, file, pr, commit, repo, session, generation, afterDeploy, deployEnv, deployedAt}], unreadable: [path]} : the migration attempts recorded on this machine for projects whose owner switched auto-apply on, newest first, the last N days (default 30). Read-only; runs anywhere. outcome `attempted` = both of its records exist: the call was allowed, or it was denied after the second record was written (making it durable failed, time ran out, a consumed-go record could not be read, or a go was consumed meanwhile), so it counts as an attempt and the live state is checked (attempted, not necessarily applied: the session\'s effect check says whether it applied), `reserved` = only one of its two records exists (a lost race or a failed write: nothing was allowed), `imported` = a go the owner\'s auto-migrations switch-on imported (nothing was allowed by it).',
     `  arguments are lower-case names (a-z 0-9 _, up to 63 characters); setting takes one of: ${GUC_NAMES.join(' ')}`,
@@ -105,22 +105,29 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   try { bin = sb.resolve(env); } catch { /* not found */ }
   if (!bin) return { exitCode: EXIT.UNAVAILABLE, output: { ok: false, error: 'unavailable', applied: false, attempted: false, message: 'the supabase CLI was not found (PATH, /opt/homebrew/bin, /usr/local/bin, the user bin folders): install it, then run this again; nothing was claimed and the go is still unused' } };
 
+  // R1-B1: how the SQL reaches supabase. POSIX: on stdin (`-f /dev/stdin`), so no file holds the approved bytes between the approval and the run. Windows has no /dev/stdin: a private temp file, hashed right before and right after the run.
+  const viaStdin = (ctx.platform ?? process.platform) !== 'win32';
+  const feed = (text, file) => (viaStdin ? { fileArg: '/dev/stdin', input: text } : { fileArg: file, input: undefined });
+  const wrappedText = wrapMigration(sql);
   let tmp = null;
   try {
-    let wrapped;
-    let probe;
+    let wrapped = null;
+    let probe = null;
     try {
       tmp = makePrivateTmpDir(path.join(home, '.claude'), 'claude-pipeline-apply-');
-      wrapped = path.join(tmp, 'apply.sql');
-      probe = path.join(tmp, 'probe.sql');
-      writeFileSync(wrapped, wrapMigration(sql), { mode: 0o600 });
-      writeFileSync(probe, PROBE_SQL, { mode: 0o600 });
+      if (!viaStdin) {
+        wrapped = path.join(tmp, 'apply.sql');
+        probe = path.join(tmp, 'probe.sql');
+        writeFileSync(wrapped, wrappedText, { mode: 0o600 });
+        writeFileSync(probe, PROBE_SQL, { mode: 0o600 });
+      }
     } catch (err) {
       return refuse(`the file to run could not be written to a private temp directory (${String(err?.message ?? err).split('\n')[0]}); nothing was claimed`);
     }
 
-    // The CLI must work for this project before anything is claimed: a CLI too old for `--remote=<ref>`, no login or no network is exit 3, with the go (or the auto attempt) still unused.
-    const pr = sb.run(bin, ['db', 'query', '--read-only', `--remote=${values.project}`, '-f', probe], { cwd: tmp, timeoutMs: PROBE_TIMEOUT_MS, maxBuffer: APPLY_MAX_BUFFER });
+    // The CLI must work for this project before anything is claimed: a CLI too old for `--remote=<ref>` or for reading its SQL from stdin, no login or no network is exit 3, with the go (or the auto attempt) still unused.
+    const pf = feed(PROBE_SQL, probe);
+    const pr = sb.run(bin, ['db', 'query', '--read-only', `--remote=${values.project}`, '-f', pf.fileArg], { cwd: tmp, input: pf.input, timeoutMs: PROBE_TIMEOUT_MS, maxBuffer: APPLY_MAX_BUFFER });
     if (pr.code !== 0 || pr.timedOut === true || pr.overBuffer === true) {
       return { exitCode: EXIT.UNAVAILABLE, output: { ok: false, error: 'unavailable', applied: false, attempted: false, message: `the supabase CLI could not run a read-only query on ${values.project} (${pr.timedOut ? 'timed out' : pr.overBuffer ? 'printed too much' : `exit ${pr.code}`}): fix the CLI, its login or the network, then run this again; nothing was claimed and the go is still unused`, stderrTail: String(pr.stderr ?? '').slice(-STDERR_TAIL) } };
     }
@@ -138,7 +145,15 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
     }
 
     // From here the go (or the auto attempt) is used, whatever supabase says.
-    const r = sb.run(bin, ['db', 'query', `--remote=${values.project}`, '--yes', '-f', wrapped], { cwd: tmp, timeoutMs: APPLY_TIMEOUT_MS, maxBuffer: APPLY_MAX_BUFFER });
+    const af = feed(wrappedText, wrapped);
+    const wrappedSha = sha256Of(wrappedText);
+    const fileSha = () => { try { return sha256Of(readFileSync(wrapped, 'utf8')); } catch { return null; } };
+    const changedBefore = !viaStdin && fileSha() !== wrappedSha;
+    const r = changedBefore
+      ? { code: 1, stdout: '', stderr: 'the temp file changed before supabase ran: nothing was run', timedOut: false, overBuffer: false }
+      : sb.run(bin, ['db', 'query', `--remote=${values.project}`, '--yes', '-f', af.fileArg], { cwd: tmp, input: af.input, timeoutMs: APPLY_TIMEOUT_MS, maxBuffer: APPLY_MAX_BUFFER });
+    const changedAfter = !viaStdin && !changedBefore && fileSha() !== wrappedSha;
+    if (changedAfter) return { exitCode: EXIT.FAILED, output: { ok: false, applied: false, attempted: true, via: z.via, name, ref: values.project, label, sqlSha256, commit, exitCode: r.code ?? null, timedOut: r.timedOut === true, stderrTail: String(r.stderr ?? '').slice(-STDERR_TAIL), error: 'apply-untrusted', message: `the temp file the SQL was read from changed while supabase ran, so what ran is not known to be the approved bytes. The ${z.via === 'go' ? 'owner\'s go' : 'auto-apply attempt'} is used: check the live state read-only (list_migrations or a catalog query) before asking for a new go.` } };
     const ok = r.code === 0 && r.timedOut !== true && r.overBuffer !== true;
     const out = { ok, applied: ok, attempted: true, via: z.via, name, ref: values.project, label, sqlSha256, commit, exitCode: r.code ?? null, timedOut: r.timedOut === true, stderrTail: String(r.stderr ?? '').slice(-STDERR_TAIL) };
     if (ok) return { exitCode: EXIT.OK, output: out };

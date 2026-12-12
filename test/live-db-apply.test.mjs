@@ -31,8 +31,9 @@ function fakeSupabase(answer = OK_RUN, probe = OK_RUN) {
     probes,
     resolve: () => '/fake/bin/supabase',
     run: (file, args, opts) => {
-      if (args.includes('--read-only')) { probes.push({ file, args, opts, content: readFileSync(args[5], 'utf8') }); return probe; }
-      calls.push({ file, args, opts, content: readFileSync(args[5], 'utf8'), mode: statSync(args[5]).mode & 0o777 });
+      const content = args[5] === '/dev/stdin' ? opts.input : readFileSync(args[5], 'utf8');
+      if (args.includes('--read-only')) { probes.push({ file, args, opts, content }); return probe; }
+      calls.push({ file, args, opts, content, mode: args[5] === '/dev/stdin' ? null : statSync(args[5]).mode & 0o777 });
       return typeof answer === 'function' ? answer() : answer;
     },
   };
@@ -81,12 +82,11 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   assert.equal(s.supabase.calls.length, 1);
   const [c] = s.supabase.calls;
   assert.equal(c.file, '/fake/bin/supabase');
-  assert.deepEqual(c.args.slice(0, 5), ['db', 'query', `--remote=${REF}`, '--yes', '-f']);
+  assert.deepEqual(c.args.slice(0, 6), ['db', 'query', `--remote=${REF}`, '--yes', '-f', '/dev/stdin']);
   assert.equal(c.content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
-  assert.equal(c.opts.cwd, dirname(c.args[5]), 'run from the temp dir: no repo config is read');
+  assert.notEqual(c.opts.cwd, s.repo.dir, 'run from a private temp dir: no repo config is read');
   assert.equal(c.opts.timeoutMs, 15 * 60 * 1000);
-  if (process.platform !== 'win32') assert.equal(c.mode, 0o600);
-  assert.equal(existsSync(dirname(c.args[5])), false, 'the temp dir is removed');
+  assert.equal(existsSync(c.opts.cwd), false, 'the temp dir is removed');
   assert.deepEqual({ ok: r.output.ok, applied: r.output.applied, attempted: r.output.attempted, via: r.output.via, name: r.output.name, ref: r.output.ref, label: r.output.label, sqlSha256: r.output.sqlSha256, commit: r.output.commit, exitCode: r.output.exitCode, timedOut: r.output.timedOut }, { ok: true, applied: true, attempted: true, via: 'go', name: NAME, ref: REF, label: 'EagleWatch prod', sqlSha256: sha256Of(SQL), commit: s.head, exitCode: 0, timedOut: false });
   // a file with no final newline: COMMIT is never on the file's last line
   const bare = scene(t, { sql: 'select 1;' });
@@ -94,8 +94,43 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   assert.equal(bare.supabase.calls[0].content, 'BEGIN;\nselect 1;\n;\nCOMMIT;\n');
   // the probe ran first, read-only, against the same project from the same temp dir, before the one apply
   assert.equal(s.supabase.probes.length, 1);
-  assert.deepEqual(s.supabase.probes[0].args.slice(0, 5), ['db', 'query', '--read-only', `--remote=${REF}`, '-f']);
+  assert.deepEqual(s.supabase.probes[0].args.slice(0, 6), ['db', 'query', '--read-only', `--remote=${REF}`, '-f', '/dev/stdin']);
   assert.equal(s.supabase.probes[0].opts.cwd, c.opts.cwd);
+});
+
+test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file holds it; on Windows the temp file is hashed around the run and a change is reported untrusted', async (t) => {
+  // Failure caught: supabase reopening a temp path after the approval check, so a same-user process can swap the bytes while the result still reports the approved hash.
+  const s = scene(t);
+  let seenFiles = null;
+  const base = fakeSupabase();
+  s.supabase = { calls: base.calls, probes: base.probes, resolve: base.resolve, run: (file, args, opts) => { if (!args.includes('--read-only')) seenFiles = readdirSync(opts.cwd); return base.run(file, args, opts); } };
+  assert.equal((await apply(s, [], { platform: 'linux' })).exitCode, 0);
+  assert.equal(base.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  assert.equal(base.calls[0].args.at(-1), '/dev/stdin');
+  assert.equal(base.probes[0].args.at(-1), '/dev/stdin');
+  assert.equal(base.probes[0].opts.input, 'select 1;\n');
+  assert.deepEqual(seenFiles, [], 'no file in the run directory holds the SQL');
+  assert.ok(!base.calls[0].args.some((a) => a.endsWith('.sql')), 'no -f <temp path>');
+
+  // a CLI that cannot read /dev/stdin fails the probe: exit 3, the go is unused
+  const noStdin = scene(t);
+  noStdin.supabase = fakeSupabase(OK_RUN, { ...OK_RUN, code: 1, stderr: 'failed to read SQL file' });
+  assert.equal((await apply(noStdin, [], { platform: 'linux' })).exitCode, 3);
+  assert.equal(noStdin.supabase.calls.length, 0);
+  assert.equal((await apply(noStdin, [], { platform: 'linux', supabase: fakeSupabase() })).exitCode, 0, 'the go was never claimed');
+
+  // Windows: a temp file; unchanged = fine, changed during the run = not trustworthy
+  const calm = scene(t);
+  assert.equal((await apply(calm, [], { platform: 'win32' })).exitCode, 0);
+  assert.equal(calm.supabase.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  const raced = scene(t);
+  const plain = fakeSupabase();
+  raced.supabase = { ...plain, run: (file, args, opts) => { const r = plain.run(file, args, opts); if (!args.includes('--read-only')) writeFileSync(args[5], 'drop table t;\n'); return r; } };
+  const r = await apply(raced, [], { platform: 'win32' });
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.output.error, 'apply-untrusted');
+  assert.equal(r.output.applied, false);
+  assert.equal(r.output.attempted, true);
 });
 
 test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
