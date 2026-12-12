@@ -511,3 +511,15 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
     'brew shellenv | bash; pg_dump x', 'source <(fnm env); docker exec supabase_db_x psql -c \'select 1\'', 'eval "$(direnv export bash)" && psql "postgresql://u@db.example.org/x" -c 1',
   ]) mustRefuse(line);
 });
+
+// Catches: the visible-program rule reading a line that runs only programs written on it as an unreadable program (a false refusal: an assignment word the parser leaves after `time`, a program named by one plain assignment
+// whose directory is a variable, a word with a glued group of digits or with a space, a literal brace word, a filler that runs nothing, the code word of a zsh glob qualifier), or, for the fixes, letting the real dynamic form through.
+test('visible-program rule: a line whose programs are all written on it is allowed; the dynamic form of the same shape is still refused', () => {
+  for (const line of [
+    'time VAR=$X cmd arg', 'P=/tmp/h; NEW="$P/x/tool"; "$NEW" version', 'print(1)', 'foo(bash ok.sh)', '{(echo hi); }', 'u{E9}', '${${${${', '``````', "ls *(e:'$X':)",
+  ]) mustAllow(line);
+  for (const line of [
+    // the program after the assignment word, a variable that is only a directory, a glued group or a brace that can spell a family name or hold several words, the find token, a substitution as the qualifier code
+    'time VAR=1 bash -c "$X"', 'time VAR=1 $(echo ok) arg', 'P=/tmp/h; NEW="$P"; "$NEW" version', 'ps(q)l -h x', 'ps(q|x)l -h x', 'psq(l) -h x', 'u{a,b}{1..3} x', '${a:-{}', 'find . -execdir {} ;', "ls *(e:'$(evil)':)", "ls *(e:'$X$Y':)",
+  ]) mustRefuse(line);
+});

@@ -1152,7 +1152,7 @@ function writtenNames(cmds, text) {
   const names = (v) => String(v).match(/[A-Za-z_]\w*/g) ?? [];
   for (const c of cmds) {
     for (const [k, v] of Object.entries(c.env ?? {})) {
-      for (const n of names(k)) once.set(n, once.has(n) || /[$`*?[{(]/.test(String(v)) ? null : String(v));
+      for (const n of names(k)) once.set(n, once.has(n) || /[*?[{(]/.test(String(v)) ? null : String(v));
     }
     const n = commandName(c.argv?.[0] ?? '');
     if (WRITES_ALL.has(n)) all = true;
@@ -1166,7 +1166,8 @@ function writtenNames(cmds, text) {
   return { all, blocked, once };
 }
 // a plain NAME the environment holds: nothing on the line writes it, or exactly one plain assignment of a literal does (a command with `X=\"bash -c true\"; $X` runs the visible words)
-const readableVar = (n, written) => !written.all && !written.blocked.has(n) && (!written.once.has(n) || (written.once.get(n) !== null && !/[$`]/.test(written.once.get(n))));
+// (`head`: the name is run as the program, so only the last path segment of its one assignment has to be literal: `NEW="$P/x/tool"; "$NEW" version`; text a runner runs needs the whole value literal)
+const readableVar = (n, written, head = false) => !written.all && !written.blocked.has(n) && (!written.once.has(n) || (written.once.get(n) !== null && !/[$`]/.test(head ? programTail(written.once.get(n)) : written.once.get(n))));
 // the expansions of arithmetic (`$(( $(date +%s) - 3 ))`) are read by the parser as commands whose head is a substitution: no program (the word counts only when every place it stands on the line is inside one)
 function arithRegions(text) {
   const out = [];
@@ -1185,12 +1186,19 @@ const LOOKUP = /^\$\(\s*(?:which|command\s+-v|type\s+-p)\s+[A-Za-z0-9_.+-]+\s*\)
 // `exec {fd}>file`: the parser lists the named descriptor word as a command head
 const FD_WORD = /^\{[A-Za-z_]\w*(?:\[[^\]]*\])?\}$/;
 // a word the program name cannot be read from: its last path segment holds an expansion, a replace token or brace, or is a plain $NAME the line can write
+// (a lone-backtick or `${${…` filler is a syntax error or empty substitutions: it runs nothing; a brace is an expansion only with a comma or `..` (`u{E9}` is a literal word; `{}` is find's replace token and stays unreadable); a glued group of digits or with a space, `print(1)`,
+// `foo(bash ok.sh)` (the parser reads the body as commands of their own), cannot spell a name; the `e:$X:` word of a zsh glob qualifier is the code `$X`, which the line lists as a command of its own)
+const FILLER = /^(?:`+|(?:\$\{)+)$/;
+const GLUED_GROUP = /\((?:[^A-Za-z()|~^#@*?[\]$`{}]*|[^()|~^#@*?[\]$`{}\s]*\s[^()|~^#@*?[\]$`{}]*)\)$/;
 const unreadableWord = (w, written) => {
-  const t = programTail(String(w));
+  if (FILLER.test(String(w))) return false;
+  const t0 = programTail(String(w));
+  if (LOOKUP.test(t0)) return false;
+  const t = t0.replace(/^e:(.*):$/, '$1').replace(GLUED_GROUP, '');
   const m = PLAIN_VAR.exec(t);
-  if (m) return !readableVar(m[1] ?? m[2], written);
-  if (LOOKUP.test(t) || FD_WORD.test(t)) return false;
-  return /[$`{}()]/.test(t) || (t === '' && /[$`]/.test(w));
+  if (m) return !readableVar(m[1] ?? m[2], written, true);
+  if (FD_WORD.test(t)) return false;
+  return /[$`()]/.test(t) || /\{[^{}]*(?:,|\.\.)|\{\}/.test(t) || (t === '' && /[$`]/.test(w));
 };
 // the text a runner runs (eval, a shell's -c script): literal, or with plain readable $NAME expansions only, none of them first (`bash -c "$X"` is a whole command line from outside)
 const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$`]/.test(w) && !/[$`]/.test(String(w).replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/g, (m, x, y) => (readableVar(x ?? y, written) ? '' : m))));
@@ -1245,6 +1253,8 @@ function envPipedShell(cmds, c) {
   }
   return stages.length > 0 && envStages(stages);
 }
+// the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
+const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   const written = writtenNames(cmds, lineText);
   const raw = String(scanRaw ?? '');
@@ -1258,7 +1268,8 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(')) envSubs.add(w);
   }
   for (const c of reading) {
-    const argv = c.argv;
+    const argv = skipAssignments(c.argv);
+    if (!argv.length) continue;
     if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1)) return UNREADABLE;
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
