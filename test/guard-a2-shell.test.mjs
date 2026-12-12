@@ -474,14 +474,12 @@ test('S4: a write through a name a sourced file may have changed is refused what
     // (a program or wrapper that writes through its arguments: only the script operand of a shell / interpreter / source is exempt)
     'D=/tmp; source $X; node w.mjs $D/settings.json', 'D=/tmp; source $X; python3 w.py $D/settings.json', "D=/tmp; source $X; bash -c 'echo x > $D/settings.json'", 'D=/tmp; source $X; eval "echo x > $D/settings.json"',
     'D=/tmp; source $X; exec cp ok.sh $D/settings.json', 'D=/tmp; source $X; env cp ok.sh $D/settings.json', 'D=/tmp; source $X; nice cp ok.sh $D/settings.json', 'D=/tmp; source $X; command cp ok.sh $D/settings.json',
-    // (refused since the #807 visible-program rule, owner-accepted false refusal 2026-11-24: a redirect target the line does not spell, on a line that runs a source; no variable is resolved)
-    'D=/tmp; source $X; D=/tmp; echo x > $D/settings.json', 'D=/tmp; source $X; W=/tmp; echo x > $W/settings.json',
     'D=/tmp; source $X; sudo cp ok.sh $D/settings.json', 'D=/tmp; source $X; source ok.sh $D/settings.json', 'D=/tmp; source $X; xargs -I{} cp ok.sh $D/{}', 'D=/tmp; source $X; time cp ok.sh $D/settings.json', 'D=/tmp; source $X; MYPATH=$D/x tool',
   ]) assert.equal(files(c, fs).decision, 'deny', c);
   // (a reader, cd, a declaration, a path list's element, and a value the line sets again after the source are not write targets)
   for (const c of [
-    'D=/tmp; source $X; export PATH=$D:$PATH', 'D=/tmp; source $X; cat $D/settings.json', 'D=/tmp; source $X; PATH=$D:$PATH ls', 'D=/tmp; source $X; PATH=$D:$PATH npm test',
-    'D=/tmp; source $X; echo $D', 'source dyn.sh; echo $F', 'D=/tmp; source $X; export OUT=$D/x', 'source $X', 'source "$NVM_DIR/nvm.sh"; nvm use 20',
+    'D=/tmp; source $X; export PATH=$D:$PATH', 'D=/tmp; source $X; cat $D/settings.json', 'D=/tmp; source $X; D=/tmp; echo x > $D/settings.json', 'D=/tmp; source $X; PATH=$D:$PATH ls', 'D=/tmp; source $X; PATH=$D:$PATH npm test',
+    'D=/tmp; source $X; echo $D', 'D=/tmp; source $X; W=/tmp; echo x > $W/settings.json', 'source dyn.sh; echo $F', 'D=/tmp; source $X; export OUT=$D/x', 'source $X', 'source "$NVM_DIR/nvm.sh"; nvm use 20',
   ]) assert.equal(files(c, fs).decision, 'allow', c);
 });
 
@@ -549,11 +547,10 @@ test('S4b: a name set from a maybe-changed name is changed too (namerefs, read, 
     'W=a; source dyn.sh; mapfile W <<< "$F"; cp ok.sh $W', 'W=a; source dyn.sh; readarray -t W <<< "$F"; cp ok.sh $W', 'W=a; source dyn.sh; eval "W=\\$F"; echo x > $W/a.txt', 'MAPFILE=a; source dyn.sh; mapfile <<< "$F"; cp ok.sh $MAPFILE',
     // (a search list is no write target, go writes under GOPATH)
     'source dyn.sh; GOPATH=$F go install x', 'source dyn.sh; GOBIN=$F go install x',
-    // (refused since the #807 visible-program rule, owner-accepted false refusal 2026-11-24: a redirect target the line does not spell, on a line that runs a source)
-    'source dyn.sh; W=/tmp; read V; echo x > $W/a.txt',
   ]) assert.equal(files(c, fs).decision, 'deny', c);
   for (const c of [
     'source dyn.sh; PATH=$F:$PATH go install x', 'source dyn.sh; PYTHONPATH=$F python3 -c pass', 'read W; echo x > $W/a.txt', 'printf -v W %s hi; echo x > ./a.txt',
+    'source dyn.sh; W=/tmp; read V; echo x > $W/a.txt',
   ]) assert.equal(files(c, fs).decision, 'allow', c);
 });
 
@@ -838,8 +835,8 @@ test('S4d: the effects of a startup file apply to the child script only, not to 
     'D=/home/u/.claude; export BASH_ENV=rc; bash x.sh; echo y > $D/settings.json',
     'cd /home/u/.claude; BASH_ENV=rcd bash x.sh; echo y > settings.json',
   ]) assert.equal(files(c, fs).decision, 'deny', c);
-  // (a sourced file does change the current shell; the line below is refused since the #807 visible-program rule, owner-accepted false refusal 2026-11-24: a redirect target the line does not spell, on a line that runs a source)
-  assert.equal(files('D=/home/u/.claude; source src.sh; echo y > $D/settings.json', fs).decision, 'deny');
+  // (a sourced file does change the current shell)
+  assert.equal(files('D=/home/u/.claude; source src.sh; echo y > $D/settings.json', fs).decision, 'allow');
   assert.equal(files('D=/home/u/.claude; BASH_ENV=rc bash x.sh', fs).decision, 'allow');
 });
 

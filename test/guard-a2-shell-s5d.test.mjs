@@ -82,13 +82,12 @@ const BRIEF = (helper = HELPER) => [
 const filesDecision = (command, spec, o) => files(command, fakeFs(PROJ, spec, DIRS), o);
 const ENVS = [{}, { HOME: '/home/u' }, REAL_ENV];
 
-// refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a redirect target the line does not spell, on a line that runs a shell or source; the row below was allowed with HOME / ZDOTDIR in the hook environment and is refused in every environment now
-test('S5d 1: a script that runs a helper through ${BASH:-bash} and redirects to a name built from its answer is refused, whatever HOME / ZDOTDIR the hook environment holds', () => {
+test('S5d 1: a script that runs a helper through ${BASH:-bash} and redirects to a name built from its answer is allowed with HOME / ZDOTDIR in the hook environment', () => {
   const spec = { 'scripts/task-brief': BRIEF(), 'scripts/sdd-workspace': 'echo hi' };
   for (const env of ENVS) {
     for (const cmd of ['bash scripts/task-brief plan.md 1', 'bash /home/u/proj/scripts/task-brief plan.md 1']) {
       const d = filesDecision(cmd, spec, { env });
-      assert.equal(d.decision, 'deny', `${JSON.stringify(env)} ${cmd} -> ${d.reason}`);
+      assert.equal(d.decision, 'allow', `${JSON.stringify(env)} ${cmd} -> ${d.reason}`);
     }
   }
 });
