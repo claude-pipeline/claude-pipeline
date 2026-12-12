@@ -17,14 +17,15 @@ const run = (id, head, created, over = {}) => ({
 // PR 12 opened as a draft at 09:00, marked ready at 10:00
 const TIMELINE = [ev('ready_for_review', T('10:00'))];
 const commitOf = (c) => ({ sha: sha(c), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } });
-const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state } = {}) => createFakeGh([
+const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state, comments = [] } = {}) => createFakeGh([
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feat', baseRefName: 'main', headRefOid: sha('b') } },
   ME, REPO,
   { match: '^api repos/acme/widgets/pulls/12/commits', stdoutJson: commits },
   { match: '^api repos/acme/widgets/pulls/12\\b', stdoutJson: { number: PR, created_at: T('09:00'), draft: false, ...(state === undefined ? {} : { state }), ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } } },
   timelineFail ? { match: '^api repos/acme/widgets/issues/12/timeline', code: 1, stderr: 'gh: HTTP 502' } : { match: '^api repos/acme/widgets/issues/12/timeline', stdoutJson: TIMELINE },
   { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
-  { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [] },
+  { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: comments },
+  { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
   { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
 ]);
 function summary(flag, fake, outcome = 'blocked') {
@@ -34,7 +35,7 @@ function summary(flag, fake, outcome = 'blocked') {
   repo.commit('init');
   return cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake });
 }
-const body = (fake) => JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
+const body = (fake) => JSON.parse(fake.calls().find((c) => c.argv.includes('POST') || c.argv.includes('PATCH')).stdin).body;
 const pushedReady = [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('10:30')), run(3, sha('b'), T('10:30', 3), { name: 'guards' })];
 
 test('summary: flag true and one push while ready => a warning, the JSON field and one line in the comment', () => {
@@ -157,4 +158,46 @@ test('PR #823 round 1 F1: the final summary of a merged or closed PR (GitHub unl
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
   assert.match(r.json.warnings.join('\n'), /the PR is no longer open \(merged or closed\).*could not be checked/);
+});
+
+// An earlier summary (the PR was pushed to while ready) already on the PR, written by the viewer
+const EARLIER_LINE = `Pushed to the ready PR without \`pipeline redraft\` first once: ${sha('b').slice(0, 12)} (a push to a ready PR starts the full CI suite).`;
+const earlier = { id: 9, user: { login: 'me' }, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9', body: `${MARKERS.summary}\n\n### Outcome\n\n**awaiting-owner-merge**\n\n${EARLIER_LINE}` };
+const unlinked = pushedReady.map((x) => ({ ...x, pull_requests: [] }));
+
+test('#832: the final summary of a merged PR keeps the pushed-while-ready line the earlier summary wrote, with no new warning', () => {
+  // failure caught: GitHub unlinks every run of a merged PR, so the check had no verdict and the re-rendered comment lost the line the owner reads after the merge
+  const fake = gh({ runs: unlinked, state: 'closed', comments: [earlier] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+  assert.deepEqual(r.json.warnings, []);
+});
+
+test('#863: a summary whose check hit a read error keeps the earlier pushed-while-ready line', () => {
+  // failure caught: a transient GitHub failure in a middle summary re-rendered the comment without a push the earlier summary had already found
+  const fake = gh({ runs: pushedReady, timelineFail: true, comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('#863: a summary whose run list was cut keeps the earlier pushed-while-ready line, and a conclusive "none" does not', () => {
+  // failure caught: a cut run list (no verdict) erased the earlier line; the carry must not turn into a stale line when the check DID reach a verdict
+  const cut = gh({ runs: pushedReady, totalRuns: 1500, comments: [earlier] });
+  const r = summary(true, cut);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(cut).includes(EARLIER_LINE), body(cut));
+  const clean = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('09:40'))], comments: [earlier] });
+  const r2 = summary(true, clean);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.doesNotMatch(body(clean), /Pushed to the ready PR/);
+});
+
+test('#832: a merged PR with no earlier summary line still gets the one "could not be checked" warning', () => {
+  // failure caught: with nothing to carry from, dropping the warning would leave no trace that the check could not be made
+  const fake = gh({ runs: unlinked, state: 'closed', comments: [{ ...earlier, body: `${MARKERS.summary}\n\n### Outcome\n\n**awaiting-owner-merge**` }] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.warnings.join('\n'), /the PR is no longer open/);
 });
