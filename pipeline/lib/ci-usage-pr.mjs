@@ -47,8 +47,9 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     // a branch name can have been used by an earlier PR, or by a PR from another fork: only the runs since this one was created count, and of those only the ones GitHub linked to this PR
     const sinceCreated = listing.filter((r) => Date.parse(r.created_at) >= created);
     const runs = sinceCreated.filter((r) => (r.pull_requests ?? []).some((p) => p?.number === pr));
-    // none of the runs since this PR was created is linked to it while some are linked to no PR: they were read while the PR was not open (closed and reopened between the reads), so nothing can be judged (a run linked to another PR does not change that)
-    if (runs.length === 0 && sinceCreated.some((r) => (r.pull_requests ?? []).length === 0)) { warnings.push('pushed-while-ready check: none of the workflow runs since the PR was created is linked by GitHub to this PR, and some are linked to no PR (they were read while the PR was not open): its pushes could not be checked'); return { warnings, noVerdict: true }; }
+    // a head of this PR with runs in the listing but none linked to THIS PR (all unlinked, or linked only to other PRs) may have been read while the PR was not open (closed and reopened between the reads, or a fork run on the same branch name): nothing can be judged, whatever other heads show
+    const lost = [...new Set(sinceCreated.filter((r) => r.head_sha && headProvable(r.head_sha, commits)).map((r) => r.head_sha))].filter((h) => !runs.some((r) => r.head_sha === h));
+    if (lost.length > 0) { warnings.push(`pushed-while-ready check: GitHub links none of the workflow runs of head ${lost.map((h) => h.slice(0, 12)).join(', ')} to this PR, so its pushes could not be checked`); return { warnings, noVerdict: true }; }
     // an unlinked run on a head makes "the first run of that head came while the PR was ready" unprovable (that run may be the first): such heads are left out and counted
     const unlinkedHeads = new Set(sinceCreated.filter((r) => (r.pull_requests ?? []).length === 0 && r.head_sha).map((r) => r.head_sha));
     const found = pushedWhileReady({ pr: { createdAt: pull.created_at, draft: pull.draft === true, baseRef: pull.base?.ref, baseRepo: pull.base?.repo?.full_name }, timeline, commits, runs });

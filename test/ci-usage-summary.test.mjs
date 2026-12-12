@@ -52,7 +52,7 @@ test('summary: flag true and one push while ready => a warning, the JSON field a
 test('an unlinked run on this PR\'s branch is not counted as a push (only runs whose pull_requests link this PR count)', () => {
   // failure caught: a run GitHub did not link to this PR (a fork's or a sibling PR's, same branch name) published as this PR's push without redrafting
   const own = { head_repository: { full_name: 'acme/widgets' }, pull_requests: [] };
-  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('10:30'), own), run(3, sha('f'), T('10:40'), { head_repository: { full_name: 'someone/widgets' }, pull_requests: [] })] });
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('a'), T('10:30'), own), run(3, sha('f'), T('10:40'), { head_repository: { full_name: 'someone/widgets' }, pull_requests: [] })] });
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
@@ -266,7 +266,7 @@ test('R2-B2: runs since the PR was created that GitHub linked to no PR at all (c
   const bare = gh({ runs: unlinked, comments: [] });
   const r2 = summary(true, bare);
   assertExit(r2, 0, r2.stderr + r2.stdout);
-  assert.match(r2.json.warnings.join('\n'), /none of the workflow runs since the PR was created/);
+  assert.match(r2.json.warnings.join('\n'), /GitHub links none of the workflow runs of head/);
 });
 
 test('R3-B1: runs unlinked by a close and reopen stay no verdict when the listing also holds a run linked to ANOTHER open PR on the branch name', () => {
@@ -289,4 +289,18 @@ test('R3-S1/S2: a PR re-read that answers no state with an EMPTY run listing kee
   assertExit(r2, 0, r2.stderr + r2.stdout);
   assert.match(r2.json.warnings.join('\n'), /the PR state could not be read/);
   assert.doesNotMatch(r2.json.warnings.join('\n'), /no longer open/);
+});
+
+test('R4-B1: a head whose only runs came back unlinked keeps the earlier line even when another head\'s run is linked to this PR', () => {
+  // failure caught: a close and reopen during the run paging unlinked head B's run but left head A's linked, the all-unlinked guard did not fire, B never reached the classifier and the earlier line for B was erased
+  const a = run(1, sha('a'), T('09:30'));
+  const b = run(2, sha('b'), T('10:30'), { pull_requests: [] });
+  const fake = gh({ runs: [a, b], pullSeq: ['open', 'open'], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+  const bare = gh({ runs: [a, b], pullSeq: ['open', 'open'], comments: [] });
+  const r2 = summary(true, bare);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.match(r2.json.warnings.join('\n'), /GitHub links none of the workflow runs of head b{12} to this PR/);
 });
