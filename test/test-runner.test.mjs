@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, handleStopped, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
+import { fileLimitMs, handleStopped, killTree, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -717,6 +717,33 @@ test('handleStopped prints the unverified FAIL line and stops the whole run once
   assert.deepEqual(ok.lines, ['FAIL: hung.test.mjs passed the per-file limit of 1 min and was stopped']);
   assert.deepEqual(ok.stops, []);
   assert.equal(ok.overdue.length, 1);
+});
+
+// Catches: a missing or failing taskkill on Windows leaving the runner waiting forever on its own `node --test` child after it printed that it stopped the run (#1189).
+test('killTree on win32: a failed or missing taskkill, or a root still alive after it, falls back to ending the runner-owned child (#1189)', () => {
+  const run = (result, alive) => {
+    const calls = [];
+    let fallbacks = 0;
+    killTree(4321, { platform: 'win32', spawn: (cmd, args) => { calls.push([cmd, ...args]); return result; }, alive: () => alive, fallback: () => { fallbacks += 1; } });
+    return { calls, fallbacks };
+  };
+  const failed = run({ status: 128 }, true);
+  assert.deepEqual(failed.calls, [['taskkill', '/T', '/F', '/PID', '4321']]);
+  assert.equal(failed.fallbacks, 1, 'non-zero taskkill status');
+  assert.equal(run({ status: null, error: Object.assign(new Error('spawn taskkill ENOENT'), { code: 'ENOENT' }) }, false).fallbacks, 1, 'taskkill missing');
+  assert.equal(run({ status: 0 }, true).fallbacks, 1, 'taskkill reported success but the root is still alive');
+});
+
+// Catches: the fallback firing after a good taskkill (a double or needless kill of the runner's child, or POSIX taking the Windows path).
+test('killTree on win32: a taskkill that succeeds and leaves the root dead does not call the fallback; POSIX never spawns taskkill (#1189)', () => {
+  let fallbacks = 0;
+  let spawned = 0;
+  killTree(4321, { platform: 'win32', spawn: () => { spawned += 1; return { status: 0 }; }, alive: () => false, fallback: () => { fallbacks += 1; } });
+  assert.equal(spawned, 1);
+  assert.equal(fallbacks, 0);
+  killTree(2147483646, { platform: 'linux', spawn: () => { spawned += 1; return { status: 1 }; }, alive: () => true, fallback: () => { fallbacks += 1; } });
+  assert.equal(spawned, 1, 'POSIX does not run taskkill');
+  assert.equal(fallbacks, 0, 'POSIX does not use the fallback');
 });
 
 test('stopOverdueFiles with a root pid stops only files that descend from it: an unrelated live process holding a registered pid is left alone (#717)', { skip: process.platform === 'win32' }, async () => {
