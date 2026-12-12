@@ -165,14 +165,28 @@ export const run = guarded(async (argv, ctx) => {
     const record = (fresh) => {
       const r = recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
       const claim = r.claimed ?? release?.targets;
-      if (release && claim !== undefined) r.claimed = claim.filter((n) => !release.settled.includes(n));
+      if (release && claim !== undefined) {
+        // an issue whose label is on again was claimed anew by this PR after the removal: it stays recorded
+        const back = release.reclaimed();
+        const left = claim.filter((n) => !release.settled.includes(n) || back.includes(n));
+        r.claimed = left.slice(0, 50); // (the record decoder refuses a longer list)
+        const dropped = left.slice(50);
+        const w = `in-progress: ${dropped.length} issue(s) not recorded for a retry (the run record keeps 50: ${dropped.slice(0, 5).map((n) => `#${n}`).join(', ')}${dropped.length > 5 ? ', ...' : ''})`;
+        if (dropped.length > 0 && !warnings.includes(w)) warnings.push(w);
+      }
       return r;
     };
     let posted;
     try {
       posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     } catch (err) {
-      release?.restore();
+      // The write may have landed before its answer was lost: restore only what the stored record still claims.
+      let stored;
+      try {
+        const now = readSummaryComment(gh, pr, { prNode: view.id });
+        if (now.status === 'ok') stored = now.record.claimed;
+      } catch { /* unreadable: restore all */ }
+      release?.restore(stored);
       throw err;
     }
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);

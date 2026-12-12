@@ -240,6 +240,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     issueClosingPrs: (n) => getJson(['issue', 'view', prNumber(n), '--json', 'closedByPullRequestsReferences']).closedByPullRequestsReferences ?? [],
     // Add / remove one label on an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
     addIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--add-label', label]); },
+    // The label names on an ISSUE (the in-progress claim checks whether a claim came back, lib/issue-claim.mjs).
+    issueLabels: (issue) => (getJson(['issue', 'view', prNumber(issue), '--json', 'labels']).labels ?? []).map((l) => l.name),
     removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },
 
     // REST DELETE of one label of a PR (not `pr edit`): `P merge --owner-go` lifts the needs-human hold the owner's "merge" named with it

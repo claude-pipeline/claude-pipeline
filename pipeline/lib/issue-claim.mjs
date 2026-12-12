@@ -66,13 +66,18 @@ function relabel(gh, pr, verb, edit, { recorded, release = false, restore } = {}
       warnings.push(`${CLAIM_LABEL}: could not ${verb} issue #${n}: ${clip(err)}${/not found/i.test(String(err?.stderr)) ? ' (run `P labels ensure`)' : ''}`);
     }
   }
-  // restore(): puts the label back on the issues this release took it from, for when the record write that was to say so fails (best effort, never throws).
-  const restoreAll = () => {
+  // restore(only): puts the label back on the issues this release took it from (only those in `only`, when given), for when the record write that was to say so fails (best effort, never throws).
+  const restoreAll = (only) => {
     for (const n of done) {
+      if (only !== undefined && !only.includes(n)) continue;
       try { restore?.(n, CLAIM_LABEL); } catch { /* best effort */ }
     }
   };
-  return { issues: done, warnings, settled, targets, restore: restoreAll };
+  // reclaimed(): the issues this release took the label from that carry it again (a claim of the same PR landed since); an unreadable issue counts as not reclaimed.
+  const reclaimed = () => done.filter((n) => {
+    try { return gh.issueLabels(n).includes(CLAIM_LABEL); } catch { return false; }
+  });
+  return { issues: done, warnings, settled, targets, restore: restoreAll, reclaimed };
 }
 
 export const claimIssues = (gh, pr) => relabel(gh, pr, 'add the label to', (n, l) => gh.addIssueLabel(n, l));

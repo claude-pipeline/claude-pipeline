@@ -165,6 +165,36 @@ test('summary: a stop whose record write fails puts the removed labels back', ()
   assert.deepEqual(edits(), ['issue edit 170 --remove-label in-progress', 'issue edit 170 --add-label in-progress']);
 });
 
+test('summary: a body-derived claim over 50 issues is capped at 50 with a warning (the record stays readable)', () => {
+  // failure caught: 51 failed fallback releases write a 51-issue claim, the decoder refuses it, and the next writer replaces the whole run record
+  const refs = Array.from({ length: 51 }, (_, i) => ref(100 + i));
+  const { r, fake } = releaseRun('needs-human', [{ match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: refs } }, { match: '^issue view ', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(r, 0, r.stderr);
+  assert.equal(postedClaimed(fake).length, 50);
+  assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /50/.test(w)), r.json.warnings.join('\n'));
+});
+
+test('summary: a failed record write whose PATCH did land restores no label; one that did not land restores it', () => {
+  // failure caught: the PATCH commits with the claim emptied but the response is lost; restoring the label then leaves it on an issue the record no longer claims, and a retry skips it
+  const claimed = recordedClaim([170]);
+  const emptied = recordedClaim([]);
+  const patchLost = { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', code: 1, stderr: 'connection reset' };
+  const reads = (...comments) => ({ match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: comments.map((c) => [c.comment]) });
+  const landed = releaseRun('stopped', [claimed.view, closedBy(170), patchLost, reads(claimed, claimed, emptied)], [claimed.comment]);
+  assert.notEqual(landed.r.status, 0);
+  assert.deepEqual(landed.edits(), ['issue edit 170 --remove-label in-progress']);
+  const notLanded = releaseRun('stopped', [claimed.view, closedBy(170), patchLost, reads(claimed)], [claimed.comment]);
+  assert.deepEqual(notLanded.edits(), ['issue edit 170 --remove-label in-progress', 'issue edit 170 --add-label in-progress']);
+});
+
+test('summary: an issue the same PR claims again while the stop is writing keeps its claim', () => {
+  // failure caught: a claim that re-adds the label between the stop's removal and its record write is filtered out of the record by number, so the label stays and later stops skip it
+  const { comment, view } = recordedClaim([170]);
+  const { r, fake } = releaseRun('stopped', [view, closedBy(170), { match: '^issue view 170 --json labels', stdoutJson: { labels: [{ name: 'in-progress' }] } }, { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } }], [comment]);
+  assertExit(r, 0, r.stderr);
+  assert.deepEqual(postedClaimed(fake), [170]);
+});
+
 test('summary: a failed label removal is a warning, the summary is still written (exit 0)', () => {
   // failure caught: a GitHub error on the issue turns the stop ritual into exit 3 and the agent-log line is never printed
   const { r } = releaseRun('needs-human', [{ match: '^issue edit 170 ', code: 1, stderr: 'HTTP 502' }]);

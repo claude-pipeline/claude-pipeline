@@ -9,6 +9,7 @@ import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW }
 import { emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
+import { randomBytes } from 'node:crypto';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { LABELS } from '../pipeline/commands/labels.mjs';
 import { GITHUB_ACTIONS_APP_ID, foreignPins, readCurrentProtection, unpinnedChecks } from '../pipeline/commands/protect.mjs';
@@ -199,6 +200,28 @@ test('issues claim: a lower-numbered claim that pushes an earlier recorded issue
   const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
   assertExit(r, 0);
   assert.ok(r.json.warnings.some((w) => /#150/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
+});
+
+test('issues claim: an earlier claim lost when an unwritable record is replaced is reported', () => {
+  // failure caught: the stored record cannot be written back, the writer builds a replacement from scratch, and the earlier #170 (still labelled) vanishes from record and warning alike
+  const repo = repoWith();
+  const junk = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')]));
+  junk.junkX = randomBytes(230).toString('base64');
+  const stored = { ...emptyRecord({ repo: 'acme/widgets', pr: 12, branch: 'agent/x', baseRef: 'main' }), claimed: [170], ...junk };
+  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } };
+  assert.ok(comment.body.length < 65536);
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(171)] } },
+    { match: '^issue edit ', code: 0 },
+    { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [comment] },
+    { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
+    { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 10, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-10' } },
+    ...recordRules,
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.ok(r.json.warnings.some((w) => /#170/.test(w) && /not recorded/.test(w)), r.json.warnings.join('\n'));
 });
 
 test('issues claim: a claim that labelled nothing still records an empty claim', () => {

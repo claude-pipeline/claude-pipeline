@@ -32,7 +32,7 @@ export async function run(argv, ctx) {
       const build = (fresh) => {
         const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
         for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
-        earlier = b.record.claimed ?? [];
+        earlier = [...new Set([...earlier, ...(b.record.claimed ?? [])])]; // (the writer builds again on a replacement record: keep what an earlier pass saw)
         return applyCheckpoint(b.record, { claimed: issues }, { host: hostname(), now: Date.now() });
       };
       const posted = writeRunRecord(gh, pr, { record: build, firstRead: readSummaryComment(gh, pr, { prNode: view.id }), retry: true, prNode: view.id });
