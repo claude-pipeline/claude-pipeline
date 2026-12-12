@@ -31,6 +31,19 @@ export const meta = {
 // These stops never reach a review round (verify red three times, Codex out in round 1) or happen after the run's state
 // is no longer the point (a stop on a gate, the owner closing the PR, an outside merge), so there may be no state.json to
 // render from. They still get a comment and a log line: rounds are empty, the verify report (if any) names where it stopped.
+// The generated line summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`. ONE formatter writes it, and the carry
+// reads it back only from the END of the comment, and only when the formatter would write that very line again (so the reader cannot drift from the writer).
+const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
+const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';
+const readyLine = (heads) => `${READY_LEAD}${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')}${READY_TAIL}`;
+// the sha12 heads an earlier line names
+const headsOfLine = (line) => line.slice(line.indexOf(': ', READY_LEAD.length) + 2, line.length - READY_TAIL.length).split(', ');
+const carriedLine = (sections) => {
+  const last = String(sections).trimEnd().split('\n').at(-1);
+  if (!last.startsWith(READY_LEAD) || !last.endsWith(READY_TAIL)) return undefined;
+  const heads = headsOfLine(last);
+  return heads.every((h) => /^[0-9a-f]{12}$/.test(h)) && readyLine(heads) === last ? last : undefined;
+};
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
@@ -129,7 +142,6 @@ export const run = guarded(async (argv, ctx) => {
     const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid', 'id']);
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
-    const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note });
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
     const usage = codexUsage({ env: ctx.env, ...(ctx.home ? { home: ctx.home } : {}) });
     const usageText = codexUsageSuffix(usage);
@@ -146,7 +158,7 @@ export const run = guarded(async (argv, ctx) => {
     const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
     // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
     const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
-    warnings.push(...guard.warnings, ...ciUsage.warnings);
+    warnings.push(...guard.warnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
     // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
     const bookingPatch = { ...(values.session?.length ? { sessions: values.session } : {}), ...(guard.blocks !== undefined ? { guardBlocks: guard.blocks, guardBySession: guard.bySession } : {}) };
@@ -156,7 +168,23 @@ export const run = guarded(async (argv, ctx) => {
       const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
+    // A push found while the PR was ready stays true (never dropped): the line names every head the summary comment already holds (read from the writer's FRESH read of it) plus the heads this check found,
+    // earlier first. A check that finds fewer heads, none, or reaches no verdict (PR closed, read error, cut list) therefore never erases a head; with no earlier line the check's own line is used.
+    // `carried` is set when only the earlier line is kept for a check with no verdict: the check's warnings are then dropped; with no earlier line it warns as before.
+    let carried;
+    const sections = (fresh) => {
+      const earlierLine = carriedLine(fresh.sections);
+      // an earlier sha12 and a found head are the same head only when the found whole sha starts with it, each earlier entry matching at most one found head (two heads that share a prefix stay two)
+      const foundNew = [...(ciUsage.heads ?? [])];
+      const earlierHeads = earlierLine === undefined ? [] : headsOfLine(earlierLine);
+      for (const e of earlierHeads) { const i = foundNew.findIndex((f) => f.startsWith(e)); if (i >= 0) foundNew.splice(i, 1); }
+      const heads = [...earlierHeads, ...foundNew.map((f) => f.slice(0, 12))];
+      carried = earlierLine !== undefined && ciUsage.noVerdict === true ? earlierLine : undefined;
+      const ciNote = heads.length > 0 ? readyLine(heads) : undefined;
+      return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
+    };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    if (carried === undefined) warnings.push(...ciUsage.warnings);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
