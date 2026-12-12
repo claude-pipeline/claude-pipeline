@@ -145,7 +145,7 @@ export function migrationNoTxProblem(sql) {
     }
     // is the boolean option NAME turned on in the list? (no value, or anything but false / off / 0)
     const optionOn = (name) => {
-      const at = opts.findIndex((t, j) => t.t === 'word' && t.v.toUpperCase() === name && (j === 0 || opts[j - 1].v === ','));
+      const at = opts.findIndex((t, j) => ((t.t === 'word' && t.v.toUpperCase() === name) || (t.t === 'ident' && t.v === `"${name.toLowerCase()}"`)) && (j === 0 || opts[j - 1].v === ','));
       if (at < 0) return false;
       const v = opts[at + 1];
       if (!v || v.v === ',') return true;

@@ -204,6 +204,7 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'ALTER TABLE DETACH PARTITION CONCURRENTLY': ['alter table t detach partition p concurrently;\n', /DETACH PARTITION/],
     'REINDEX with a long option list, CONCURRENTLY after TABLE': ['reindex (verbose, tablespace pg_default) table concurrently t;\n', /REINDEX/],
     'REINDEX with the CONCURRENTLY option': ['reindex (concurrently true) table t;\n', /REINDEX/],
+    'REINDEX with the CONCURRENTLY option as a quoted lower-case name': ['reindex ("concurrently" true) table t;\n', /REINDEX/],
     'CLUSTER VERBOSE': ['cluster verbose;\n', /CLUSTER/],
     'CLUSTER (VERBOSE)': ['cluster (verbose);\n', /CLUSTER/],
     'DISCARD ALL': ['discard all;\n', /DISCARD ALL/],
@@ -235,6 +236,7 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'create table vacuum_log (c int);\ncomment on table vacuum_log is \'cluster\';\n',
     "select 'reindex database d; alter table t detach partition p concurrently';\n-- reindex schema public;\n",
     'alter table t detach partition p;\nreindex index i;\nreindex (verbose) table t;\n',
+    'reindex ("CONCURRENTLY" true) table t;\n',
     'reindex (concurrently false) table t;\ncreate index on app.concurrently (c);\nalter table parent detach partition app.concurrently;\ndiscard plans;\ncluster verbose t;\ncluster (verbose) t using i;\n',
     'cluster t using i;\nrefresh materialized view concurrently m;\nalter type e add value \'x\';\nreindex table t;\n',
   ];
