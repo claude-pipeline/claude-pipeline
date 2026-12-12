@@ -1228,8 +1228,13 @@ const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$
 // stdin text that is not on the line: a pipe, a here-string with an expansion, a process substitution or a descriptor (`< <(…)`, `<&3`, `<> <(…)`, `<>&3`), or a descriptor an earlier `exec` on the line gave fd 0
 // (only a plain `<` from a literal file, a here-doc and a literal here-string are read by the parser; any other stdin redirect is text the line does not hold)
 const stdinFd = (r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0);
-// a plain `<` target under /dev/ or /proc/ (`/dev/fd/3`, `/dev/stdin`, `/proc/self/fd/0`) is a descriptor that can hold text the line does not
-const stdinDescriptorTarget = (t) => !/[$`]/.test(t) && /^\/(?:dev|proc)\//.test(path.posix.normalize(t.replace(/^(['"])(.*)\1$/, '$2')));
+// a path through a descriptor (`/dev/fd/3`, `/dev/stdin`, `../../dev/tcp/h/80`, `/proc/self/fd/0`, `/proc/<pid>/fd/N`) can hold text the line does not: judged by its segments after normalizing, wherever the path starts
+const DEV_DESCRIPTORS = new Set(['fd', 'stdin', 'stdout', 'stderr', 'tcp', 'udp']);
+const stdinDescriptorTarget = (t) => {
+  if (/[$`]/.test(t)) return false;
+  const segs = path.posix.normalize(t.replace(/^(['"])(.*)\1$/, '$2')).split('/');
+  return segs.some((g, i) => (g === 'dev' && DEV_DESCRIPTORS.has(segs[i + 1])) || (g === 'proc' && /^(?:\d+|self|thread-self)$/.test(segs[i + 1] ?? '') && segs[i + 2] === 'fd'));
+};
 const stdinRedirectReadable = (r) => r.op === '<<' || (r.op === '<<<' && !/[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && !/^<\(/.test(String(r.target ?? '')) && !stdinDescriptorTarget(String(r.target ?? '')));
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
@@ -1348,6 +1353,10 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
+    // a `source` / `.` (also after `builtin` / `command`) of a descriptor path reads text the line does not hold
+    let at = 0;
+    while (at < argv.length - 1 && ['builtin', 'command'].includes(commandName(argv[at]))) { at += 1; while (/^-/.test(argv[at] ?? '') && at < argv.length - 1) at += 1; }
+    if (['source', '.'].includes(commandName(argv[at])) && argv.slice(at + 1).some(stdinDescriptorTarget)) return UNREADABLE;
     if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
