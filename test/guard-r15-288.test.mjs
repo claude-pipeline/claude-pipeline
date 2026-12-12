@@ -15,11 +15,21 @@ const run = (command, extra = {}) => evaluateBashForFiles(command, { ...BASE, no
 const PROJ = { cwd: `${HOME}/proj` };
 const stub = (files, extra = {}) => ({ cwd: `${HOME}/proj`, readText: (p) => files[p] ?? null, existsSync: (p) => Object.hasOwn(files, p), ...extra });
 
+// Refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the line evals, sources or pipes to a shell text the line does not hold, so the live-database guard refuses it before the cd rules answer.
+const REFUSED_807 = new Set([
+  "set -T; export proj=/home/u; builtin eval \"$(cat ./a.sh)\"",
+  "setopt cdablevars; export proj=/home/u; . <(cat ./a.sh)",
+  "set -T; export proj=/home/u; source <(cat ./a.sh)",
+  "set -T; export proj=/home/u; command . <(cat ./a.sh)",
+  "set -T; export proj=/home/u; eval \"$(cat ./a.sh)\"",
+  "export proj=/home/u; . <(cat ./a.sh)",
+  "set -T; export proj=/home/u; cat ./a.sh | bash",
+]);
 const denies = (label, cases) => {
   for (const [name, line, extra] of cases) {
     test(`#288 R15 ${label} denies: ${name}`, () => {
       const r = run(line, extra ?? PROJ);
-      assert.equal(r.decision, /R17 owner decision: option state|R19 owner decision/.test(name) ? 'allow' : 'deny', `${JSON.stringify(line)} -> ${r.decision}`);
+      assert.equal(r.decision, REFUSED_807.has(line) ? 'deny' : /R17 owner decision: option state|R19 owner decision/.test(name) ? 'allow' : 'deny', `${JSON.stringify(line)} -> ${r.decision}`);
     });
   }
 };
@@ -27,7 +37,7 @@ const allows = (label, cases) => {
   for (const [name, line, extra] of cases) {
     test(`#288 R15 ${label} allows: ${name}`, () => {
       const r = run(line, extra ?? PROJ);
-      assert.equal(r.decision, /R17 owner decision: a bare cd/.test(name) ? 'deny' : 'allow', `${JSON.stringify(line)} -> ${r.decision}: ${r.reason}`);
+      assert.equal(r.decision, REFUSED_807.has(line) ? 'deny' : /R17 owner decision: a bare cd/.test(name) ? 'deny' : 'allow', `${JSON.stringify(line)} -> ${r.decision}: ${r.reason}`);
     });
   }
 };

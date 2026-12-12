@@ -70,6 +70,13 @@ const allowBoth = (command, spec, o) => {
 // #262 B1b: the files guard refuses every psql-family line that is not one of its two allowed shapes (live-db-guard.mjs), whatever the line's files say; git-policy judges the same line by its own rules.
 // The shared git+files fixtures of psql lines keep the git verdict and expect the live-database refusal from files (the SQL scanner both policies use is covered by the git side and by the scanner-level asserts).
 const LIVE_DB = /live database:/;
+// Refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the files guard refuses a line whose eval / shell text or pipe-to-shell the line does not hold; guard-git still judges it by its own rules.
+const refusedBy807 = (command, spec, o) => {
+  const r = both(command, spec, o);
+  assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
+  assert.equal(r.files.decision, 'deny', `files: ${command}`);
+  assert.match(r.files.reason ?? '', LIVE_DB, command);
+};
 const gitOnly = (command, spec, want, o) => {
   const r = both(command, spec, o);
   assert.equal(r.git.decision, want, `git: ${command} -> ${r.git.reason}`);
@@ -252,9 +259,8 @@ test('S2: a variable that holds the text of a file, then run as code', () => {
     'X=$(cat f.sh); echo "$X" | bash', 'X=$(cat f.sh); bash <<< "$X"', 'X=$(cat f.sh); eval "${X}"', 'X=$(cat f.sh); Y=$X; eval "$X"', 'X=$(cat f.sh); sh -c "$X"',
     'X=$(cat f.sh); if true; then eval "$X"; fi', 'declare X=$(cat f.sh); eval "$X"', 'X=$(cat f.sh) && eval "$X"',
   ]) denyBoth(c, FEED);
-  for (const c of [
-    'X=$(cat x.sh); eval "$X"', 'X=$(cat f.sh); echo "$X"', 'X=$(cat f.sh); eval "echo hi"', 'X=$(cat f.sh); Y=ok; eval "$Y"', 'X=$(cat x.sh); bash -c "$X"', 'X=$(cat f.sh); echo $X | wc -c',
-  ]) allowBoth(c, FEED);
+  for (const c of ['X=$(cat f.sh); echo "$X"', 'X=$(cat f.sh); eval "echo hi"', 'X=$(cat f.sh); echo $X | wc -c']) allowBoth(c, FEED);
+  for (const c of ['X=$(cat x.sh); eval "$X"', 'X=$(cat f.sh); Y=ok; eval "$Y"', 'X=$(cat x.sh); bash -c "$X"']) refusedBy807(c, FEED);
 });
 
 test('S2: a file descriptor opened from a file earlier on the line feeds the shell that reads it', () => {
@@ -299,7 +305,7 @@ test('S2: several producers of one feed are judged joined when every one of them
   for (const c of ['{ cat f.sh; cat ok.sh; } | bash', '{ cat x.sh; cat f.sh; } | bash', '{ cat x.sh; cat $Z; } | bash', '{ cat x.sh; cat *.sh; } | bash', '{ cat x.sh; tail -c 9 f.sh; } | bash', '{ cat x.sh; cat ~root/a.sh; } | bash']) denyBoth(c, FEED);
   // (static text with files in one stream fed to a shell: refused, guard-a2-shell-s7 / s9.test.mjs)
   denyBoth('{ cat x.sh; echo hi; } | bash', FEED);
-  for (const c of ['{ cat x.sh; cat ok.sh; } | bash', '{ cat x.sh; cat ok.sh; cat x.sh; } | sh', '(cat x.sh; cat ok.sh) | bash']) allowBoth(c, FEED);
+  for (const c of ['{ cat x.sh; cat ok.sh; } | bash', '{ cat x.sh; cat ok.sh; cat x.sh; } | sh', '(cat x.sh; cat ok.sh) | bash']) refusedBy807(c, FEED);
   denyBoth('{ cat x.sh; echo hi; cat f.sh; } | bash', FEED);
   // the texts are one program: a guarded command split between two producers is one command
   const split = { 'a1.sh': 'git pu', 'a2.sh': 'sh origin main' };
@@ -312,7 +318,7 @@ test('S2: the program text of an inline interpreter run is not a file name', () 
     `eval "$(node -e 'console.log(a[0] === 2)')"`,
     `bash -c "$(python3 -c 'print([1][0])')"`, `node -e 'console.log(a[0] === 2)' | bash`, `python3 -c 'print(a[0])' | bash`, `perl -e 'print $a[0]' | sh`,
     `node --eval='console.log(a[0])' | bash`,
-  ]) allowBoth(c, FEED);
+  ]) refusedBy807(c, FEED);
   gitOnly(`node -e 'console.log(a[0] === 2)' | $PSQL $DB`, FEED, 'allow'); // (psql: git still allows it; the files guard refuses the psql line, #262)
   // (a false refusal, not a bypass: main allowed these two, but #288's AUTO_CD rule read together with this branch's reading of the -c text takes a one-word `{}` / assignment-with-substitution text for a possible
   // directory name; guard-git still allows, guard-files refuses. Owner rule: false refusals over bypasses; tracked for #359)
@@ -521,7 +527,8 @@ test('S4: a data program fed a heredoc, a here-string or an argument that holds 
 
 test('S4: a reader named by a variable cannot launder a feed to a shell', () => {
   for (const c of ['Q=cat; $Q < f.sh | bash', 'Q=cat; $Q f.sh | bash', 'Q=cat; $Q f.sh | sh -s', 'Q=head; $Q -c 9999 f.sh | bash', 'Q=cat; bash < <($Q f.sh)', 'Q=cat; $Q < f.sh | xargs -I{} sh -c "{}"']) denyBoth(c, SPEC);
-  for (const c of ['Q=cat; $Q < x.sh | bash', 'Q=cat; $Q x.sh | bash', 'Q=cat; $Q f.sh | wc -l', 'Q=cat; $Q < f.sh | grep x']) allowBoth(c, SPEC);
+  for (const c of ['Q=cat; $Q f.sh | wc -l', 'Q=cat; $Q < f.sh | grep x']) allowBoth(c, SPEC);
+  for (const c of ['Q=cat; $Q < x.sh | bash', 'Q=cat; $Q x.sh | bash']) refusedBy807(c, SPEC);
 });
 
 // ---- S4b: taint propagation through assignments (files-policy) -------------------------------------------------------------
@@ -753,7 +760,9 @@ test('S4d: the rest of a line after an unknown cd is judged as if the cwd were e
   assert.equal(files('cd $UNSET && cat ../x', fs).decision, 'allow');
   // (S5a: script text fed in and a script named relative to the unknown directory are judged where they may be - the directories the line knows and the protected ones - not refused outright)
   const rel = fakeFs(PROJ, { 'x.sh': 'echo hi', 'q.sql': 'select 1;' }, DIRS);
-  for (const w of ['bash < x.sh', 'cat x.sh | bash', 'bash -s < x.sh', 'mysql < q.sql', 'cat a.sh b.sh | bash', 'node scripts/x.mjs', 'bash x.sh', 'source x.sh', './x.sh', 'python3 build/x.py']) assert.equal(files(`cd $UNSET && ${w}`, rel).decision, 'allow', w);
+  for (const w of ['bash < x.sh', 'bash -s < x.sh', 'mysql < q.sql', 'node scripts/x.mjs', 'bash x.sh', 'source x.sh', './x.sh', 'python3 build/x.py']) assert.equal(files(`cd $UNSET && ${w}`, rel).decision, 'allow', w);
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a shell that reads a pipe)
+  for (const w of ['cat x.sh | bash', 'cat a.sh b.sh | bash']) assert.match(files(`cd $UNSET && ${w}`, rel).reason ?? '', LIVE_DB, w);
   for (const w of ['psql -f q.sql', 'cat q.sql | psql']) assert.match(files(`cd $UNSET && ${w}`, rel).reason ?? '', LIVE_DB, w); // (#262: a psql line is refused as such)
   const relBad = fakeFs(PROJ, { 'x.sh': 'echo x > ~/.claude/settings.json', 'q.sql': '\\! echo x > ~/.claude/settings.json' }, DIRS);
   for (const w of ['bash < x.sh', 'cat x.sh | bash', 'bash -s < x.sh', 'psql -f q.sql', 'bash x.sh', 'source x.sh', './x.sh']) assert.equal(files(`cd $UNSET && ${w}`, relBad).decision, 'deny', w);

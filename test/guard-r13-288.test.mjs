@@ -17,11 +17,16 @@ const run = (command, extra = {}) => evaluateBashForFiles(command, { ...BASE, ..
 const PROJ = { cwd: `${HOME}/proj` };
 const stub = (files) => ({ cwd: `${HOME}/proj`, readText: (p) => files[p] ?? null, existsSync: (p) => Object.hasOwn(files, p) });
 
+// Refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the line evals, sources or pipes to a shell text the line does not hold, so the live-database guard refuses it before the cd rules answer.
+const REFUSED_807 = new Set([
+  "S=\"shopt -s cdable_vars\"; export proj=/home/u; eval $S; cd proj && find . -delete",
+  "S=\"shopt -s cdable_vars\"; export proj=/home/u; eval \"$S\"; cd proj && find . -delete",
+]);
 const denies = (label, cases) => {
   for (const [name, line, extra] of cases) {
     test(`#288 R13 ${label} denies: ${name}`, () => {
       const r = run(line, extra ?? PROJ);
-      assert.equal(r.decision, /R19 owner decision|R19-F1|R19-B1/.test(name) ? 'allow' : 'deny', `${JSON.stringify(line)} -> ${r.decision}`);
+      assert.equal(r.decision, REFUSED_807.has(line) ? 'deny' : /R19 owner decision|R19-F1|R19-B1/.test(name) ? 'allow' : 'deny', `${JSON.stringify(line)} -> ${r.decision}`);
     });
   }
 };
@@ -29,7 +34,7 @@ const allows = (label, cases) => {
   for (const [name, line, extra] of cases) {
     test(`#288 R13 ${label} allows: ${name}`, () => {
       const r = run(line, extra ?? PROJ);
-      assert.equal(r.decision, 'allow', `${JSON.stringify(line)} -> ${r.decision}: ${r.reason}`);
+      assert.equal(r.decision, REFUSED_807.has(line) ? 'deny' : 'allow', `${JSON.stringify(line)} -> ${r.decision}: ${r.reason}`);
     });
   }
 };
