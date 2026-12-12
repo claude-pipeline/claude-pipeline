@@ -198,6 +198,10 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'CREATE UNIQUE INDEX CONCURRENTLY after another statement': ['alter table t add column c int;\n-- then the index\nCREATE UNIQUE INDEX CONCURRENTLY i ON t (c);\n', /CREATE UNIQUE INDEX CONCURRENTLY/],
     'DROP INDEX CONCURRENTLY': ['drop index concurrently if exists i;\n', /DROP INDEX CONCURRENTLY/],
     'REINDEX with CONCURRENTLY': ['reindex (verbose) table concurrently t;\n', /REINDEX/],
+    'REINDEX SCHEMA without CONCURRENTLY': ['reindex schema public;\n', /REINDEX SCHEMA/],
+    'REINDEX DATABASE with options': ['reindex (verbose) database d;\n', /REINDEX DATABASE/],
+    'REINDEX SYSTEM CONCURRENTLY': ['reindex system concurrently d;\n', /REINDEX SYSTEM/],
+    'ALTER TABLE DETACH PARTITION CONCURRENTLY': ['alter table t detach partition p concurrently;\n', /DETACH PARTITION/],
     'VACUUM': ['vacuum (analyze) t;\n', /VACUUM/],
     'ALTER SYSTEM': ["alter system set work_mem = '64MB';\n", /ALTER SYSTEM/],
     'CREATE DATABASE': ['create database d;\n', /CREATE DATABASE/],
@@ -222,6 +226,8 @@ test('#1199: a statement Postgres rejects inside a transaction block is refused 
     'create function f() returns void language plpgsql as $$ begin execute \'VACUUM t\'; perform 1; end $$;\n',
     'create function g() returns void language plpgsql as $body$ begin -- CREATE INDEX CONCURRENTLY\n perform 1; end $body$;\n',
     'create table vacuum_log (c int);\ncomment on table vacuum_log is \'cluster\';\n',
+    "select 'reindex database d; alter table t detach partition p concurrently';\n-- reindex schema public;\n",
+    'alter table t detach partition p;\nreindex index i;\nreindex (verbose) table t;\n',
     'cluster t using i;\nrefresh materialized view concurrently m;\nalter type e add value \'x\';\nreindex table t;\n',
   ];
   for (const sql of fine) {

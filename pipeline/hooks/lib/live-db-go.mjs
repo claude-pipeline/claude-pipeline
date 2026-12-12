@@ -123,7 +123,7 @@ export function migrationTxControlProblem(sql) {
 }
 
 // #1199: `live-db apply` runs the file inside its own BEGIN … COMMIT, and Postgres always rejects some statements in a transaction block: CREATE / DROP INDEX CONCURRENTLY, REINDEX … CONCURRENTLY, VACUUM, ALTER SYSTEM,
-// CREATE / DROP DATABASE, CREATE / DROP TABLESPACE and a bare CLUSTER. Such a file would fail only after the owner's go was claimed, so it is refused before. Matched at the start of a statement, on the tokenizer's words, so the text in
+// REINDEX SCHEMA / DATABASE / SYSTEM, ALTER TABLE … DETACH PARTITION … CONCURRENTLY, CREATE / DROP DATABASE, CREATE / DROP TABLESPACE and a bare CLUSTER. Such a file would fail only after the owner's go was claimed, so it is refused before. Matched at the start of a statement, on the tokenizer's words, so the text in
 // a comment, a string or a dollar-quoted body never counts. (REFRESH MATERIALIZED VIEW CONCURRENTLY, ALTER TYPE … ADD VALUE and CLUSTER <table> are fine in a transaction.) Text the tokenizer does not understand is left to
 // migrationTxControlProblem, which refuses it. -> a reason | null
 export function migrationNoTxProblem(sql) {
@@ -132,11 +132,18 @@ export function migrationNoTxProblem(sql) {
   const stmts = tok.statements;
   for (const [i, st] of stmts.entries()) {
     const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
-    const [w0, w1, w2, w3] = words;
+    const [w0, w1, w2] = words;
     let kind = null;
     if (w0 === 'CREATE' && (w1 === 'INDEX' || (w1 === 'UNIQUE' && w2 === 'INDEX')) && words.slice(2, 6).includes('CONCURRENTLY')) kind = w1 === 'UNIQUE' ? 'CREATE UNIQUE INDEX CONCURRENTLY' : 'CREATE INDEX CONCURRENTLY';
     else if (w0 === 'DROP' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'DROP INDEX CONCURRENTLY';
-    else if (w0 === 'REINDEX' && words.slice(1, 8).includes('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
+    else if (w0 === 'REINDEX') {
+      // the target keyword follows the optional ( option, … ) list; SCHEMA / DATABASE / SYSTEM are refused in a transaction block with or without CONCURRENTLY
+      let j = 1;
+      if (st[1]?.v === '(') { while (j < st.length && st[j].v !== ')') j += 1; j += 1; }
+      if (['SCHEMA', 'DATABASE', 'SYSTEM'].includes(words[j])) kind = `REINDEX ${words[j]}`;
+      else if (words.slice(1, 8).includes('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
+    }
+    else if (w0 === 'ALTER' && w1 === 'TABLE' && words.some((w, j) => w === 'DETACH' && words[j + 1] === 'PARTITION' && words.slice(j + 3).includes('CONCURRENTLY'))) kind = 'ALTER TABLE … DETACH PARTITION … CONCURRENTLY';
     else if (w0 === 'VACUUM') kind = 'VACUUM';
     else if (w0 === 'ALTER' && w1 === 'SYSTEM') kind = 'ALTER SYSTEM';
     else if ((w0 === 'CREATE' || w0 === 'DROP') && (w1 === 'DATABASE' || w1 === 'TABLESPACE')) kind = `${w0} ${w1}`;
