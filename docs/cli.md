@@ -445,7 +445,7 @@ pipeline issues claim --pr N [--repo DIR]   -> {ok, claimed:[issue numbers], war
   a GitHub error is a warning, never an exit 3
 ```
 
-Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. It is only a mark: a merge closes the issue, and for a parked or closed PR remove it by hand (`gh issue edit N --remove-label in-progress`); nothing in the pipeline releases it.
+Exit: 0 (also when a label edit failed: see `warnings`) · 2 usage. The label is created by `labels ensure`. It is only a mark: a merge closes the issue, and for a parked or closed PR remove it by hand (`gh issue edit N --remove-label in-progress`); nothing in the pipeline releases it. When work resumes on such a PR, run the claim again (it is safe to repeat).
 
 ## job
 
