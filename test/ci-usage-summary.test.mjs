@@ -52,7 +52,7 @@ test('summary: flag true and one push while ready => a warning, the JSON field a
 test('an unlinked run on this PR\'s branch is not counted as a push (only runs whose pull_requests link this PR count)', () => {
   // failure caught: a run GitHub did not link to this PR (a fork's or a sibling PR's, same branch name) published as this PR's push without redrafting
   const own = { head_repository: { full_name: 'acme/widgets' }, pull_requests: [] };
-  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('a'), T('10:30'), own), run(3, sha('f'), T('10:40'), { head_repository: { full_name: 'someone/widgets' }, pull_requests: [] })] });
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('10:30'), own), run(3, sha('f'), T('10:40'), { head_repository: { full_name: 'someone/widgets' }, pull_requests: [] })] });
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.pushedWhileReady, undefined);
@@ -182,16 +182,21 @@ test('#863: a summary whose check hit a read error keeps the earlier pushed-whil
   assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
 });
 
-test('#863: a summary whose run list was cut keeps the earlier pushed-while-ready line, and a conclusive "none" does not', () => {
-  // failure caught: a cut run list (no verdict) erased the earlier line; the carry must not turn into a stale line when the check DID reach a verdict
+test('#863: a summary whose run list was cut keeps the earlier pushed-while-ready line', () => {
+  // failure caught: a cut run list (no verdict) erased the earlier line
   const cut = gh({ runs: pushedReady, totalRuns: 1500, comments: [earlier] });
   const r = summary(true, cut);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.ok(body(cut).includes(EARLIER_LINE), body(cut));
+});
+
+test('R5 never-drop (c): a conclusive "none" (every push of the check was in draft) keeps the earlier line', () => {
+  // failure caught: the check read a clean list (a rebase or unlinked runs hid the head the earlier line names), found nothing, and the summary erased a push it had already proven
   const clean = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('b'), T('09:40'))], comments: [earlier] });
-  const r2 = summary(true, clean);
-  assertExit(r2, 0, r2.stderr + r2.stdout);
-  assert.doesNotMatch(body(clean), /Pushed to the ready PR/);
+  const r = summary(true, clean);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(clean).includes(EARLIER_LINE), body(clean));
+  assert.deepEqual(r.json.warnings, []);
 });
 
 test('#832: a merged PR with no earlier summary line still gets the one "could not be checked" warning', () => {
@@ -263,10 +268,6 @@ test('R2-B2: runs since the PR was created that GitHub linked to no PR at all (c
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
-  const bare = gh({ runs: unlinked, comments: [] });
-  const r2 = summary(true, bare);
-  assertExit(r2, 0, r2.stderr + r2.stdout);
-  assert.match(r2.json.warnings.join('\n'), /GitHub links none of the workflow runs of head/);
 });
 
 test('R3-B1: runs unlinked by a close and reopen stay no verdict when the listing also holds a run linked to ANOTHER open PR on the branch name', () => {
@@ -299,8 +300,29 @@ test('R4-B1: a head whose only runs came back unlinked keeps the earlier line ev
   const r = summary(true, fake);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
-  const bare = gh({ runs: [a, b], pullSeq: ['open', 'open'], comments: [] });
-  const r2 = summary(true, bare);
+});
+
+test('R5-B1 never-drop (a): a head a rebase dropped from the commit list, whose runs all came back unlinked, stays named in the line', () => {
+  // failure caught: head b is not in the commit list and its run was unlinked, so the check found nothing and the summary erased the line naming b
+  const a = run(1, sha('a'), T('09:30'));
+  const b = run(2, sha('b'), T('10:30'), { pull_requests: [] });
+  const fake = gh({ runs: [a, b], commits: [commitOf('a')], pullSeq: ['open', 'open'], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R5 never-drop (b): the line is the union of the heads an earlier summary named and the heads this check found, earlier first', () => {
+  // failure caught: the new check found only head c (b was no longer proven) and the rewritten line named c alone, erasing b
+  const c = sha('c').slice(0, 12);
+  const fake = gh({ runs: [run(1, sha('a'), T('09:30')), run(2, sha('c'), T('10:30'))], commits: [commitOf('a'), commitOf('c')], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(r.json.pushedWhileReady, { count: 1, heads: [c] });
+  assert.ok(body(fake).includes(`first 2 times: ${sha('b').slice(0, 12)}, ${c} (a push to a ready PR starts the full CI suite).`), body(fake));
+  // a head already named is not counted twice
+  const again = gh({ runs: pushedReady, comments: [earlier] });
+  const r2 = summary(true, again);
   assertExit(r2, 0, r2.stderr + r2.stdout);
-  assert.match(r2.json.warnings.join('\n'), /GitHub links none of the workflow runs of head b{12} to this PR/);
+  assert.ok(body(again).includes(EARLIER_LINE), body(again));
 });

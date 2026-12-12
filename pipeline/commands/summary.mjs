@@ -21,7 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
-import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
+import { pushedWhileReadyOf, readyPushNote } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -34,6 +34,8 @@ export const meta = {
 // The generated note render.mjs#summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs): `once|N times: <sha12 list>`. Read back only from the END of the comment, in that exact shape.
 const READY_PUSH_LINE = /^Pushed to the ready PR without `pipeline redraft` first (?:once|\d+ times): [0-9a-f]{12}(?:, [0-9a-f]{12})* \(a push to a ready PR starts the full CI suite\)\.$/;
 const carriedLine = (sections) => { const last = String(sections).trimEnd().split('\n').at(-1); return READY_PUSH_LINE.test(last) ? last : undefined; };
+// the sha12 heads an earlier line names (the text between the first ": " and the closing " (a push")
+const headsOfLine = (line) => line.slice(line.indexOf(': ') + 2, line.lastIndexOf(' (a push')).split(', ');
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
@@ -158,12 +160,17 @@ export const run = guarded(async (argv, ctx) => {
       const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
-    // A check that reached no verdict (PR closed, read error, cut list) keeps the pushed-while-ready line the summary comment already holds, read from the writer's FRESH read of it, and says nothing;
-    // with no earlier line it warns as before.
+    // A push found while the PR was ready stays true (never dropped): the line names every head the summary comment already holds (read from the writer's FRESH read of it) plus the heads this check found,
+    // earlier first. A check that finds fewer heads, none, or reaches no verdict (PR closed, read error, cut list) therefore never erases a head; with no earlier line the check's own line is used.
+    // `carried` is set when only the earlier line is kept for a check with no verdict: the check's warnings are then dropped; with no earlier line it warns as before.
     let carried;
     const sections = (fresh) => {
-      carried = ciUsage.noVerdict === true && ciUsage.note === undefined ? carriedLine(fresh.sections) : undefined;
-      return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note ?? carried });
+      const earlierLine = carriedLine(fresh.sections);
+      const found = ciUsage.field?.heads ?? [];
+      const heads = earlierLine === undefined ? found : [...new Set([...headsOfLine(earlierLine), ...found])];
+      carried = earlierLine !== undefined && ciUsage.noVerdict === true && ciUsage.note === undefined ? earlierLine : undefined;
+      const ciNote = earlierLine === undefined ? ciUsage.note : readyPushNote(heads);
+      return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
     };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     if (carried === undefined) warnings.push(...ciUsage.warnings);

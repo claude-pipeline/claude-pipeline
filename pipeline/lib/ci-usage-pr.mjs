@@ -1,13 +1,16 @@
 // The "pushed while ready" check of ONE PR, for `pipeline summary`: the same classifier `pipeline ci-usage` uses (lib/ci-usage.mjs#pushedWhileReady) over this PR's timeline,
 // commits and pull_request runs. Only for a repository that iterates in draft (ci.draft_while_iterating: true), where a push to a ready PR means `pipeline redraft` was skipped
-// (and the push starts the full CI suite). Only runs GitHub linked to this PR count; a head that also has an unlinked pull_request run is not judged (its first run may be the unlinked one), nor a head the PR's commit list does not hold, and a PR that is no longer open, a list that was cut or unreadable, or a read error reaches no verdict (`noVerdict: true`, with a warning): `pipeline summary` then keeps the pushed-while-ready line an earlier summary wrote and drops the warning, and warns only when there is no earlier line. Report only: it never redrafts and never fails the caller. Bounded like `stats` (MAX_PAGES per list).
+// (and the push starts the full CI suite). Only runs GitHub linked to this PR count; a head that also has an unlinked pull_request run is not judged (its first run may be the unlinked one), nor a head the PR's commit list does not hold, and a PR that is no longer open, a list that was cut or unreadable, or a read error reaches no verdict (`noVerdict: true`, with a warning). A push found stays true (never dropped): `pipeline summary` keeps every head an earlier summary line named and only adds the heads this check finds, so a check that finds fewer heads (runs GitHub unlinked, a rebase) or none never erases a line; the warning is dropped when an earlier line is kept, and made when there is none. Report only: it never redrafts and never fails the caller. Bounded like `stats` (MAX_PAGES per list).
 import { loadConfig } from './config.mjs';
 import { MAX_PAGES, PAGE, pages } from './gh-pages.mjs';
 import { headProvable, pushedWhileReady } from './ci-usage.mjs';
 import { asciiLine } from './triage.mjs';
 
+// the summary comment's line for the heads pushed to the ready PR (`pipeline summary` writes it from the union of the earlier line's heads and this check's)
+export const readyPushNote = (heads) => `Pushed to the ready PR without \`pipeline redraft\` first ${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).`;
+
 // -> { warnings: [], field?: { count, heads: [sha12, ...] }, note?: string, noVerdict?: true }. Nothing is read from GitHub unless the config says true.
-// `noVerdict`: the check was made (config true) but reached no conclusion (PR closed, read error, cut list, or only unprovable heads): the caller keeps an earlier line instead of erasing it.
+// `noVerdict`: the check was made (config true) but reached no conclusion (PR closed, read error, cut list, or only unprovable heads): its warnings are dropped when the caller holds an earlier line. The caller never drops a head of an earlier line, whatever the verdict.
 export async function pushedWhileReadyOf({ root, gh, pr }) {
   const none = { warnings: [] };
   try {
@@ -47,9 +50,6 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     // a branch name can have been used by an earlier PR, or by a PR from another fork: only the runs since this one was created count, and of those only the ones GitHub linked to this PR
     const sinceCreated = listing.filter((r) => Date.parse(r.created_at) >= created);
     const runs = sinceCreated.filter((r) => (r.pull_requests ?? []).some((p) => p?.number === pr));
-    // a head of this PR with runs in the listing but none linked to THIS PR (all unlinked, or linked only to other PRs) may have been read while the PR was not open (closed and reopened between the reads, or a fork run on the same branch name): nothing can be judged, whatever other heads show
-    const lost = [...new Set(sinceCreated.filter((r) => r.head_sha && headProvable(r.head_sha, commits)).map((r) => r.head_sha))].filter((h) => !runs.some((r) => r.head_sha === h));
-    if (lost.length > 0) { warnings.push(`pushed-while-ready check: GitHub links none of the workflow runs of head ${lost.map((h) => h.slice(0, 12)).join(', ')} to this PR, so its pushes could not be checked`); return { warnings, noVerdict: true }; }
     // an unlinked run on a head makes "the first run of that head came while the PR was ready" unprovable (that run may be the first): such heads are left out and counted
     const unlinkedHeads = new Set(sinceCreated.filter((r) => (r.pull_requests ?? []).length === 0 && r.head_sha).map((r) => r.head_sha));
     const found = pushedWhileReady({ pr: { createdAt: pull.created_at, draft: pull.draft === true, baseRef: pull.base?.ref, baseRepo: pull.base?.repo?.full_name }, timeline, commits, runs });
@@ -62,9 +62,8 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     if (checked.length === 0) return warnings.length > 0 ? { warnings, noVerdict: true } : { warnings };
     const count = checked.length;
     const heads = checked.map((h) => h.sha.slice(0, 12));
-    const times = count === 1 ? 'once' : `${count} times`;
     warnings.push(`pushed to the ready PR without \`P redraft\` first ${count} time(s): ${heads.join(', ')}; a push to a ready PR starts the full CI suite`);
-    return { warnings, field: { count, heads }, note: `Pushed to the ready PR without \`pipeline redraft\` first ${times}: ${heads.join(', ')} (a push to a ready PR starts the full CI suite).` };
+    return { warnings, field: { count, heads }, note: readyPushNote(heads) };
   } catch (err) {
     warnings.push(`pushed-while-ready check skipped: GitHub could not be read (${asciiLine(err?.message, 120)})`);
     return { warnings, noVerdict: true };
