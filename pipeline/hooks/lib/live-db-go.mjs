@@ -23,7 +23,7 @@ import path from 'node:path';
 import { git } from '../../lib/git.mjs';
 import { parseRemote } from '../../lib/remote-url.mjs';
 import { REF_RE, isDevRef, readDbRefs } from './db-refs.mjs';
-import { describeSql } from './sql-classify.mjs';
+import { describeSql, tokenizeSql } from './sql-classify.mjs';
 import {
   GO_PROMPT_MAX, SESSION_RE, accountHome, appendRecord, lastReply, notOwnerPrompt, notOwnerWords, parseGo, queuedAnswer, readRecords,
 } from './owner-go.mjs';
@@ -93,6 +93,32 @@ export function migrationSqlProblem(sql) {
   const bytes = migrationBytesProblem(sql);
   if (bytes !== null) return bytes;
   if (migrationLayout(sql) === 'full' && sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
+  return null;
+}
+
+// R1-B5: `live-db apply` wraps the file in its own BEGIN … COMMIT, so a transaction statement inside the file could commit earlier writes before a later error, or roll everything back and still reach the wrapper's COMMIT.
+// Allowed: BEGIN / START TRANSACTION as the file's first statement and COMMIT / END as its last (a self-wrapped file), and savepoints (`ROLLBACK TO` included). Anything else that controls the transaction is refused
+// (ROLLBACK, ABORT anywhere; COMMIT / END before the last statement; BEGIN after the first; PREPARE TRANSACTION, COMMIT / ROLLBACK PREPARED); text the tokenizer does not understand cannot be shown free of them. -> a reason | null
+// A `BEGIN ATOMIC` function body ends with its own `END` statement: that END closes the body, it is not a COMMIT.
+export function migrationTxControlProblem(sql) {
+  const tok = tokenizeSql(sql);
+  if (!tok.ok) return 'the file could not be read as SQL statements, so it cannot be shown to hold no transaction control (BEGIN / COMMIT / ROLLBACK) in the middle: the owner applies it';
+  const stmts = tok.statements;
+  const last = stmts.length - 1;
+  let atomic = 0;
+  for (const [i, st] of stmts.entries()) {
+    const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
+    const [w0, w1] = words;
+    const shown = words.slice(0, 3).filter((w) => w !== '\u0000').join(' ');
+    const bad = (why) => `statement ${i + 1} of ${last + 1} (${shown}) ${why}: the wrapper already runs the file in one transaction; remove it or the owner applies the file`;
+    if (w0 === 'END' && words.length === 1 && atomic > 0) { atomic -= 1; continue; }
+    if (words.some((w, j) => w === 'BEGIN' && words[j + 1] === 'ATOMIC')) atomic += 1;
+    if (w0 === 'BEGIN' || (w0 === 'START' && w1 === 'TRANSACTION')) { if (i !== 0) return bad('starts a transaction that is not the first statement'); continue; }
+    if (w0 === 'COMMIT' || w0 === 'END') { if (w1 === 'PREPARED') return bad('commits a prepared transaction'); if (i !== last) return bad('ends the transaction before the last statement'); continue; }
+    if (w0 === 'ROLLBACK' && w1 === 'TO') continue; // a savepoint
+    if (w0 === 'ROLLBACK' || w0 === 'ABORT') return bad('rolls the transaction back');
+    if (w0 === 'PREPARE' && w1 === 'TRANSACTION') return bad('prepares the transaction');
+  }
   return null;
 }
 

@@ -133,6 +133,42 @@ test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file h
   assert.equal(r.output.attempted, true);
 });
 
+test('R1-B5: transaction control inside the file is refused before the claim (mid-file COMMIT, ROLLBACK, BEGIN not first, PREPARE TRANSACTION); a self-wrapped file and savepoints run', async (t) => {
+  // Failure caught: a mid-file COMMIT keeping a backfill after a later statement fails, or a trailing ROLLBACK undoing everything while the CLI still reports applied.
+  const bad = {
+    'a COMMIT in the middle': 'update t set a = 1;\ncommit;\nalter table t add column c int;\n',
+    'a ROLLBACK at the end': 'alter table t add column c int;\nrollback;\n',
+    'ABORT': 'abort;\nselect 1;\n',
+    'a second BEGIN': 'begin;\nselect 1;\nbegin;\nselect 2;\ncommit;\n',
+    'END before the last statement': 'select 1;\nend;\nselect 2;\n',
+    'PREPARE TRANSACTION': 'begin;\nselect 1;\nprepare transaction \'x\';\n',
+    'COMMIT PREPARED': 'commit prepared \'x\';\n',
+    'text the tokenizer cannot read': "select 'unterminated;\n",
+  };
+  for (const [what, sql] of Object.entries(bad)) {
+    const s = scene(t, { sql });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 1, what);
+    assert.equal(r.output.reason, 'transaction-control', what);
+    assert.match(r.output.message, /transaction|SQL statements/, what);
+    assert.equal(s.supabase.calls.length + s.supabase.probes.length, 0, `${what}: supabase never ran`);
+  }
+  // allowed: self-wrapped, savepoints (ROLLBACK TO is not a rollback), a function body with BEGIN ATOMIC ... END followed by more statements, a DO block
+  const fine = [
+    'begin;\nalter table t add column c int;\ncommit;\n',
+    'START TRANSACTION;\nselect 1;\nEND;\n',
+    'savepoint a;\nselect 1;\nrollback to savepoint a;\nrelease savepoint a;\n',
+    'create function f() returns int language sql begin atomic select 1; end;\nselect 2;\n',
+    'do $$ begin perform 1; end $$;\n',
+  ];
+  for (const sql of fine) {
+    const s = scene(t, { sql });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 0, `${sql}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.supabase.calls.length, 1);
+  }
+});
+
 test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
   // Failure caught: `... WHERE id = 7\nCOMMIT;` reaching the database as one unterminated statement, a syntax error after the go is spent.
   const open = scene(t, { sql: 'update t set c = 1 where id = 7' });
