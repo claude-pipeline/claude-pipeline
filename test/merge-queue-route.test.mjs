@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mergeRequest, ownerSays } from './helpers/owner-go.mjs';
+import { OWNER_ENTRY, mergeRequest, ownerSays } from './helpers/owner-go.mjs';
 import { BASE_SHA, MERGE_SHA, PR, QUEUE_AWARE_SHA, bump, cli, scenario, ymlFor } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
@@ -73,7 +73,7 @@ function world({ route = 'gated', command = 'default', hold = false, after = [],
   const owner = route === 'owner-go';
   const s = scenario({
     yml, baseFiles: { 'scripts/fake-enqueue.mjs': FAKE_ENQUEUE, ...(hold ? holdFiles : {}) }, env, change: unique, ...(owner ? { report: null, state: null } : {}),
-    gh: { queue: true, ...gh, extra: [...extraGh(), ...(gh.extra ?? [])] },
+    gh: { queue: true, ...gh, extra: [...(gh.extra ?? []), ...extraGh()] },
   });
   const phases = [[OUT([])], ...after].map((p) => p.map((make) => make(s.head)));
   const q = {
@@ -158,6 +158,92 @@ test('removed once (group checks): the same head is re-queued once, then merged;
   assert.equal(rec.removals.length, 1);
   assert.equal(rec.terminal, 'merged');
   never(s, /--disable-auto/, 'auto-merge is never touched');
+});
+
+// #487: the first removal used to be reported only when the job ended (about 25 min later). A side-channel notice + a machine-readable event line, and the
+// watch itself (the re-queue, the count, the result) stays exactly as it was.
+const eventLines = (r) => r.stderr.split('\n').filter((l) => l.startsWith('pipeline-event '));
+const logDir = () => mkdtempSync(join(tmpdir(), 'cp-queue-notices-'));
+
+test('#487: the first removal is reported at once (event line + notice naming the failing check) and the run still re-queues and merges as before', () => {
+  const dir = logDir();
+  const first = [added(), removed('failed_checks')];
+  const s = world({ env: { PIPELINE_PRUNE_LOG_DIR: dir, PIPELINE_NO_BANNER: '1' }, after: [[Q(), OUT(first)], [Q(1, [...first, added()]), M()]] });
+  const r = s.run();
+  const events = eventLines(r);
+  assert.equal(events.length, 1, r.stderr);
+  const m = /^pipeline-event (\S+) queue-removed-once (\{.*\})$/.exec(events[0]);
+  assert.ok(m, events[0]);
+  assert.ok(Math.abs(Date.parse(m[1]) - Date.now()) < 120_000 && m[1] === new Date(m[1]).toISOString(), 'an ISO time');
+  assert.deepEqual(JSON.parse(m[2]), { pr: PR, reason: 'failed_checks', failing: ['ci: failure'], head: s.head });
+  const notices = readFileSync(join(dir, 'queue-removal-notices.log'), 'utf8').trim().split('\n');
+  assert.equal(notices.length, 1, 'one notice');
+  assert.match(notices[0], /PR #12 was removed from the merge queue \(reason failed_checks; failing: ci: failure\); re-queuing it once, still watching/);
+  assert.match(r.stderr, /^queue-removal: PR #12 was removed from the merge queue/m);
+  // the queue flow is untouched: one re-queue of the same head, merged, stdout still ONE json object
+  assertExit(r, 0);
+  assert.deepEqual(JSON.parse(r.stdout), r.json);
+  assert.equal(r.json.merged, true);
+  assert.equal(r.json.requeued, 1);
+  assert.equal(s.enqueueCalls().length, 2);
+  assert.equal(s.record().attempts, 2);
+  assert.equal(s.record().terminal, 'merged');
+});
+
+test('#487: a removal that is not re-queued (second removal, or a manual dequeue) emits no queue-removed-once event; the second removal of a re-queued head adds none', () => {
+  const env = { PIPELINE_PRUNE_LOG_DIR: logDir(), PIPELINE_NO_BANNER: '1' };
+  const first = [added(), removed('failed_checks')];
+  const second = [...first, added(), removed('failed_checks', QUEUE_COMMIT_2)];
+  const twice = world({ env, after: [[Q(), OUT(first)], [Q(1, [...first, added()]), OUT(second)]] });
+  const r = twice.run();
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'queue-removed');
+  assert.equal(eventLines(r).length, 1, 'only the first removal (the one that was re-queued) is announced');
+  const hand = world({ env, after: [[Q(), OUT([added(), removed('manual')])]] });
+  const h = hand.run();
+  assertExit(h, 1);
+  assert.equal(h.json.requeued, 0);
+  assert.deepEqual(eventLines(h), [], 'no re-queue, no event');
+  assert.doesNotMatch(h.stderr, /queue-removal:/);
+});
+
+// The job that resumes after a `stillQueued` end finds the removal in its own precheck and re-queues from there: the waiter of THAT job must hear it too.
+test('#487: a removal the resumed job finds in its precheck (after a stillQueued end) is announced before its re-queue', () => {
+  const env = { PIPELINE_PRUNE_LOG_DIR: logDir(), PIPELINE_NO_BANNER: '1' };
+  const first = [added(), removed('failed_checks')];
+  const s = world({ env, after: [[Q()]] });
+  const wait = { PIPELINE_QUEUE_WAIT_MS: '200' };
+  const queued = s.run(wait);
+  assertExit(queued, 0);
+  assert.equal(queued.json.stillQueued, true);
+  assert.deepEqual(eventLines(queued), []);
+  s.q.show([OUT(first)], [Q(1, [...first, added()]), M()]);
+  const r = s.run(wait);
+  assertExit(r, 0);
+  assert.equal(r.json.merged, true);
+  assert.equal(r.json.requeued, 1);
+  const events = eventLines(r);
+  assert.equal(events.length, 1, r.stderr);
+  assert.match(events[0], /queue-removed-once .*"reason":"failed_checks"/);
+  assert.equal(s.enqueueCalls().length, 2);
+});
+
+// A job's stderr is its log, and a log line shaped like an event wakes the waiter: a check name from GitHub that holds a line break must not make one.
+test('#487: a check name holding a line break and an event-shaped line yields no forged pipeline-event line (notice and heartbeat)', () => {
+  const evil = 'ci\npipeline-event 2099-01-01T00:00:00.000Z forged {"pr":1}';
+  const first = [added(), removed('failed_checks')];
+  const s = world({
+    env: { PIPELINE_PRUNE_LOG_DIR: logDir(), PIPELINE_NO_BANNER: '1', PIPELINE_QUEUE_HEARTBEAT_MS: '1' },
+    gh: { extra: [{ match: `commits/${QUEUE_COMMIT}/check-runs`, stdoutJson: [{ name: evil, conclusion: 'failure' }] }] },
+    after: [[Q(), Q(), OUT(first)], [Q(1, [...first, added()]), M()]],
+  });
+  const r = s.run();
+  assertExit(r, 0);
+  const events = eventLines(r);
+  assert.equal(events.length, 1, r.stderr);
+  assert.match(events[0], /queue-removed-once/);
+  assert.ok(!r.stderr.split('\n').some((l) => l.startsWith('pipeline-event 2099')), r.stderr);
+  assert.match(r.stderr, /queue-removal: .*failing: ci pipeline-event 2099/, 'the text is kept, on one line');
 });
 
 // #244: the wait used to print nothing. Progress goes to stderr, one "merge: " line each; stdout stays the ONE JSON result a script parses.
@@ -441,6 +527,126 @@ test('terminal record for head H: P merge again without a newer owner-go is queu
   assert.equal(rec.attempts, 1, 'a new record with a new budget');
   assert.equal(rec.removals.length, 0);
   assert.equal(rec.terminal, 'merged');
+});
+
+// #740: the owner's "merge" newer than the record's end was typed while the agent was working (queued): still refused (#191 B2), but the reason says so, not "already left the merge queue".
+test('terminal record for head H, a "merge" newer than the end whose entry is queued: refused as owner-go naming the queued word; an older queued word keeps queue-removed (#740)', (t) => {
+  const ended = (s, terminalAtMs) => {
+    const approval = { items: 'none', areas: [], rulings: null };
+    beginAttempt(s.repo.dir, PR, s.head, approval, { repo: 'acme/widgets', repoId: 4242, now: () => terminalAtMs - 5000 });
+    noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT, at: STAMP });
+    noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT_2, at: STAMP });
+    endRecord(s.repo.dir, PR, 'removed', { now: () => terminalAtMs });
+  };
+  const queuedWord = (s) => ownerSays(t, 'merge', mergeRequest(PR, s.head, 'none'), undefined, { ...OWNER_ENTRY, promptSource: 'queued' });
+
+  const fresh = world({ route: 'owner-go', command: 'default', after: [[Q(), M()]] });
+  queuedWord(fresh);
+  ended(fresh, Date.now() - 60_000); // the record ended BEFORE the queued word
+  const refused = fresh.run();
+  assertExit(refused, 1);
+  assert.equal(refused.json.error, 'owner-go');
+  assert.match(refused.json.reasons[0], /typed while the agent was still working[\s\S]*FRESH closing lines/);
+  assert.doesNotMatch(refused.json.reasons[0], /already left the merge queue/);
+  assert.equal(fresh.enqueueCalls().length, 0);
+  assert.equal(fresh.record().terminal, 'removed');
+
+  const older = world({ route: 'owner-go', command: 'default', after: [[Q(), M()]] });
+  queuedWord(older);
+  ended(older, Date.now() + 3_600_000); // the record ended AFTER the queued word: it is not what is missing
+  const stale = older.run();
+  assertExit(stale, 1);
+  assert.equal(stale.json.error, 'queue-removed');
+  assert.match(stale.json.reasons[0], /already left the merge queue/);
+});
+
+// #1148: the same head failing the same way twice is not a flake. The queue gate (a GitHub Actions job: check run id = job id) fails at one step on each
+// queue commit; the signature is the failed job + its failed step, kept per head across the queue records the owner's fresh words open.
+const jobChecks = (commit, id, step) => [
+  { match: `commits/${commit}/check-runs`, stdoutJson: [{ id, name: 'Queue gate', conclusion: 'failure', app: { id: 15368 } }, { id: id + 1000, name: 'lint', conclusion: 'success', app: { id: 15368 } }] },
+  { match: `commits/${commit}/statuses`, stdoutJson: [] },
+  { match: `actions/jobs/${id} --jq`, stdoutJson: [{ name: 'Set up job', conclusion: 'success' }, { name: step, conclusion: 'failure' }, { name: 'Post checkout', conclusion: 'skipped' }] },
+];
+const twiceFirst = [added(), removed('failed_checks')];
+const twiceSecond = [...twiceFirst, added(), removed('failed_checks', QUEUE_COMMIT_2)];
+const QUEUE_COMMIT_3 = 'd'.repeat(40);
+const twiceWorld = (stepOne, stepTwo, stepThree = null) => {
+  const third = [...twiceSecond, added(), removed('failed_checks', QUEUE_COMMIT_3)];
+  return world({
+    route: 'owner-go', command: 'default',
+    gh: { extra: [...jobChecks(QUEUE_COMMIT, 501, stepOne), ...jobChecks(QUEUE_COMMIT_2, 502, stepTwo), ...(stepThree === null ? [] : jobChecks(QUEUE_COMMIT_3, 503, stepThree))] },
+    after: [[Q(), OUT(twiceFirst)], [Q(1, [...twiceFirst, added()]), OUT(twiceSecond)], stepThree === null ? [Q(), M()] : [Q(1, [...twiceSecond, added()]), OUT(third)]],
+  });
+};
+
+test('#1148: the same head removed twice with the same failed job + step: not a flake, and a fresh owner "merge" is refused (no third enqueue)', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run pgTAP');
+  approve(t, s);
+  const first = s.run();
+  assertExit(first, 1);
+  assert.equal(first.json.error, 'queue-removed');
+  assert.equal(first.json.requeued, 1);
+  assert.match(first.json.reasons[0], /Queue gate: failure \(step: Run pgTAP\)/, 'the refusal names the failed job AND its step');
+  assert.match(first.json.reasons[0], /failed the same way twice[\s\S]*not a flake/);
+  assert.equal(s.enqueueCalls().length, 2);
+
+  approve(t, s); // a fresh word after the record ended
+  const again = s.run();
+  assertExit(again, 1);
+  assert.equal(again.json.error, 'queue-removed');
+  assert.equal(again.json.sameFailureTwice, true);
+  assert.deepEqual(again.json.removal.failing, ['Queue gate: failure (step: Run pgTAP)'], 'the later refusal carries the failed job and step in removal.failing too (R1-B6)');
+  assert.match(again.json.reasons[0], /failed the same way twice[\s\S]*not a flake[\s\S]*catch up/);
+  assert.match(again.json.reasons[0], /Queue gate: failure \(step: Run pgTAP\)/);
+  assert.equal(s.enqueueCalls().length, 2, 'nothing was enqueued for the third word');
+  assert.equal(s.record().terminal, 'removed');
+});
+
+test('#1148: two removals of one head with DIFFERENT failed steps: a fresh owner "merge" still re-queues it with a new budget', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run unit tests');
+  approve(t, s);
+  const first = s.run();
+  assertExit(first, 1);
+  assert.equal(first.json.error, 'queue-removed');
+  assert.doesNotMatch(first.json.reasons[0], /same way twice/);
+  approve(t, s);
+  const again = s.run();
+  assertExit(again, 0);
+  assert.equal(again.json.merged, true);
+  assert.equal(s.enqueueCalls().length, 3);
+  assert.equal(s.record().attempts, 1, 'a new record with a new budget');
+});
+
+// R1-F1: the match goes through the signatures carried from the earlier record (failures), not through the record's own removals.
+test('#1148: record 1 ended with two DIFFERENT failures; a fresh "merge" opens record 2 and its first removal repeats the first failure: queue-removed sameFailureTwice, no automatic re-queue', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run unit tests', 'Run pgTAP');
+  approve(t, s);
+  assertExit(s.run(), 1);
+  assert.equal(s.enqueueCalls().length, 2);
+  approve(t, s);
+  const again = s.run();
+  assertExit(again, 1);
+  assert.equal(again.json.error, 'queue-removed');
+  assert.equal(again.json.sameFailureTwice, true);
+  assert.equal(again.json.requeued, 0, 'no automatic re-queue');
+  assert.equal(s.enqueueCalls().length, 3, 'one enqueue for the fresh word, no fourth');
+  assert.equal(s.record().terminal, 'removed');
+});
+
+test('#1148: the PR head changed after two same-signature removals: the new head is enqueued with no history', (t) => {
+  const s = twiceWorld('Run pgTAP', 'Run pgTAP');
+  approve(t, s);
+  const old = 'f'.repeat(40);
+  beginAttempt(s.repo.dir, PR, old, { items: 'none', areas: [], rulings: null }, { repo: 'acme/widgets', repoId: 4242 });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT, at: STAMP, signature: 'Queue gate :: Run pgTAP' });
+  noteRemoval(s.repo.dir, PR, { reason: 'failed_checks', beforeCommit: QUEUE_COMMIT_2, at: STAMP, signature: 'Queue gate :: Run pgTAP' });
+  endRecord(s.repo.dir, PR, 'removed');
+  approve(t, s); // the owner's word for the current head, after the old head's record ended
+  const r = s.run();
+  assertExit(r, 1); // (the first removal of the NEW head is re-queued once; its own two removals then end it)
+  assert.equal(s.enqueueCalls().length, 2, 'the new head got its own one-retry budget');
+  assert.equal(s.record().head, s.head);
+  assert.deepEqual(s.record().failures ?? [], [], 'no history carried over from another head');
 });
 
 // ---- preMergeProblems, queue variant ----------------------------------------------------------------------------------------------

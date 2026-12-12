@@ -5,7 +5,8 @@
 //   node scripts/verify.mjs --quick        only steps marked quick:true (using quickCmd when a step has one)
 //   node scripts/verify.mjs --only a,b     just those steps (report mode "partial"; never a substitute for a full run)
 //   node scripts/verify.mjs --defer a,b    full run, but steps a,b are NOT run: reported skipped with skipKind "ci" (final-gate then needs a
-//                                          GitHub CI proof for them; only steps in verify.deferrable_steps with a verify.ci_proof entry)
+//                                          GitHub CI proof for them; only steps in verify.deferrable_steps with a verify.ci_proof entry).
+//                                          Their skipIf is still asked, once, before any step runs (see skipIf and DEFER_TO_CI_KINDS below).
 //   node scripts/verify.mjs --list         print the steps
 // Writes .verify/report.json (+ .verify/logs/<step>.log). Exit 0 all passed (or skipped), 1 a step failed, 2 refused or usage error.
 // Safety: it refuses to run at all when NEXT_PUBLIC_SUPABASE_URL / SUPABASE_URL / DATABASE_URL (in the environment or in
@@ -29,7 +30,8 @@ const PROJECT = 'claude-pipeline'; // must match `project:` in .claude/pipeline.
 // docs-facts, config, stacks-config, cli, test-runner, triage-claude (pins the state version) and repo-risk-config (pins the DEPTH1 names), all by exact
 // name; a name that matches no file exits 2) PLUS, with --related, the
 // test files related to what the branch changed (scripts/lib/related-tests.mjs: changed tests, tests that import or mention a
-// changed file; best first within CP_QUICK_RELATED_BUDGET_MS, default 90000, 0 = none, `all` = no cap). The first line of
+// changed file; best first within CP_QUICK_RELATED_BUDGET_MS, default 90000, 0 = none, `all` = no cap; changed tests within their own
+// cap CP_QUICK_CHANGED_CAP_MS, default 600000, a heavier one is deferred to CI and named in the log, #686). The first line of
 // .verify/logs/tests.log says how many were picked and skipped. About 4 s of CPU plus ~7 s for repo-risk-config with nothing related,
 // about a minute more with a lot. cli-triage-claude also pins the state version (its "newer format" test) but costs ~2 min of CPU, so it
 // stays CI-only.
@@ -48,6 +50,14 @@ const PROJECT = 'claude-pipeline'; // must match `project:` in .claude/pipeline.
 //           status 'skipped' + skipKind 'local' + skipReason (final-gate then accepts it only if the step is listed in verify.skippable_steps),
 //           and `log` (default: the reason) is written to .verify/logs/<step>.log. `git` is the report's git block. It must
 //           fail closed: a throw or any other answer runs the step and records `skipCheck: skip check failed: <why>`.
+//           `{ run: true, reason, kind }`: `kind` (an optional string) says WHY the step must run, for --defer. `defaultBranch` is also passed.
+//           A DEFERRED step (--defer) is still asked ONCE, before any step runs, with `deferred: true`: `{ run: false }` is a local skip for a step in verify.skippable_steps (the gate refuses one otherwise: that step stays deferred to CI, the reason recorded as `skipCheck`);
+//           `{ run: true, kind }` with a kind in DEFER_TO_CI_KINDS is deferred to CI (the reason is recorded as `skipCheck`); `{ run: true }`
+//           with any other kind, or none, is refused (exit 2, before any step runs: CI would not run the step, so the deferral could not be proved);
+//           a throw or any other answer leaves the step deferred, with a warning on stderr and `skipCheck: skip check failed: <why>`. Its `env` is never read.
+// DEFER_TO_CI_KINDS  the `kind`s of a `{ run: true, reason, kind }` answer that mean GitHub's CI runs this step too, so deferring it to a CI proof
+//           is sound. Empty by default: a project whose skipIf has such a case lists it here.
+const DEFER_TO_CI_KINDS = new Set([]);
 const STEPS = [
   { name: 'tests', cmd: 'node scripts/test.mjs', quick: true, quickCmd: 'node scripts/test.mjs --related skills-commands.test.mjs docs-facts.test.mjs config.test.mjs stacks-config.test.mjs cli.test.mjs test-runner.test.mjs triage-claude.test.mjs repo-risk-config.test.mjs' },
 ];
@@ -82,6 +92,47 @@ export function excerpt(text, n = EXCERPT_LINES) {
     .map((l) => l.replace(/\r+$/, '').split('\r').pop());
   while (clean.length > 0 && clean[clean.length - 1].trim() === '') clean.pop();
   return clean.slice(-n).join('\n');
+}
+
+// Test counts from a step's own summary lines, or null when it printed none (counts are never invented). node:test: `# pass N` /
+// `ℹ pass N` (also fail, cancelled, skipped / skip, todo) inside the runner's summary block, which opens at its `tests N` line and is
+// added up only when its `duration_ms` line closes it (a test's own printed "# tests 3" / "# pass 3" never completes a block);
+// vitest: `Tests  N passed | M failed | K skipped` (or `no tests`) right after its `Test Files` row (a test's own printed "Tests  3 passed"
+// is not counted). todo counts as skipped, cancelled as failed; several summaries in one step (a command that runs two suites) add up.
+export function testCounts(text) {
+  const clean = String(text).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  const counts = { passed: 0, failed: 0, skipped: 0 };
+  let found = false;
+  let block = null; // node:test counters held until duration_ms closes the block (only when it saw a pass and a fail line and they add up to its `tests` total)
+  let afterFiles = false; // the previous non-blank line was vitest's `Test Files` row
+  for (const line of clean.split('\n')) {
+    const summary = /^\s*(?:#|ℹ)\s+(tests|suites|pass|fail|cancelled|skipped|skip|todo|duration_ms)\s+(\d+(?:\.\d+)?)\s*$/.exec(line);
+    if (summary?.[1] === 'tests') block = { passed: 0, failed: 0, skipped: 0, sawPass: false, sawFail: false, declared: Number(summary[2]) };
+    else if (summary?.[1] === 'duration_ms') {
+      if (block?.sawPass && block.sawFail && block.passed + block.failed + block.skipped === block.declared) {
+        for (const k of Object.keys(counts)) counts[k] += block[k];
+        found = true;
+      }
+      block = null;
+    } else if (!summary && line.trim() !== '') block = null;
+    else if (block && summary && summary[1] !== 'suites') {
+      if (summary[1] === 'pass') block.sawPass = true;
+      if (summary[1] === 'fail') block.sawFail = true;
+      block[{ pass: 'passed', fail: 'failed', cancelled: 'failed' }[summary[1]] ?? 'skipped'] += Number(summary[2]);
+    }
+    if (summary) {
+      afterFiles = false;
+      continue;
+    }
+    if (line.trim() === '') continue;
+    const vitest = afterFiles && /^\s*Tests\s+(\d+ (?:passed|failed|skipped|todo)(?: \| \d+ (?:passed|failed|skipped|todo))*|no tests)(?:\s+\(\d+\))?\s*$/.exec(line);
+    if (vitest) {
+      for (const m of vitest[1].matchAll(/(\d+) (passed|failed|skipped|todo)/g)) counts[m[2] === 'todo' ? 'skipped' : m[2]] += Number(m[1]);
+      found = true;
+    }
+    afterFiles = /^\s*Test Files\s+\S/.test(line);
+  }
+  return found ? counts : null;
 }
 
 // libpq lets a connection string carry `host=` / `hostaddr=` (query parameters, or key=value pairs) that OVERRIDE the host
@@ -320,15 +371,61 @@ export async function runVerify(opts = {}) {
     mkdirSync(logsDir, { recursive: true });
     for (const s of selected) rmSync(join(logsDir, `${s.name}.log`), { force: true }); // a stale log must not pass for this run's
 
+    // A deferred step is never run here (no env function, no command, no db lock work), but its skipIf is still asked, once, BEFORE any
+    // step runs: a step its own rule skips stays a local skip (the gate accepts that for a skippable step), one that must run for a
+    // reason CI shares is deferred to CI, and one that must run for a reason CI would not act on is refused (exit 2) up front, so no
+    // other step's time is wasted and the gate never waits for a CI run that will not start. A skipIf that throws or answers with
+    // junk never skips: the step stays deferred to CI and the problem is a warning. runStep reuses the stored decision.
+    const deferredDecision = new Map(); // step name -> { skip: { reason, log? } | null, runReason: string | null }
+    for (const s of selected) {
+      if (!deferred.has(s.name)) continue;
+      let skip = null;
+      let runReason = null;
+      if (s.skipIf) {
+        try {
+          const d = s.skipIf({ cwd, env, git: report.git, mode, defaultBranch: config?.default_branch ?? 'main', deferred: true });
+          if (d && typeof d.then === 'function') d.then(undefined, () => {}); // consume a later rejection: an async skipIf is an invalid answer
+          if (d !== null && d !== undefined) {
+            const reasoned = typeof d === 'object' && typeof d.reason === 'string' && d.reason.trim() !== '';
+            const kindOk = d.kind === undefined || typeof d.kind === 'string';
+            if (reasoned && kindOk && d.run === true) {
+              runReason = d.reason.trim();
+              if (!DEFER_TO_CI_KINDS.has(d.kind)) {
+                throw new Refused(`cannot defer ${s.name}: ${runReason}${d.kind ? ` (${d.kind})` : ''}; run without --defer`);
+              }
+            } else if (reasoned && d.run === false && (d.log === undefined || typeof d.log === 'string')) {
+              // final-gate accepts a local skip only for a step in verify.skippable_steps; any other deferred step keeps its CI deferral.
+              if (config?.verify?.skippable_steps?.includes(s.name)) skip = d;
+              else runReason = d.reason.trim();
+            }
+            else throw new Error('skipIf must return null, { run: true, reason, kind? } or { run: false, reason, log? }');
+          }
+        } catch (e) {
+          if (e instanceof Refused) throw e;
+          warn(`verify: ${s.name}: skip check failed, so the step stays deferred to CI: ${e.message}`);
+          runReason = `skip check failed: ${e.message}`;
+        }
+      }
+      deferredDecision.set(s.name, { skip, runReason });
+    }
+
     // One step. Returns true to continue, false to stop (failure).
     async function runStep(s) {
       const r = row(s);
-      if (deferred.has(s.name)) { // not run here at all: not even its env function, skipIf or db lock work
+      if (deferred.has(s.name)) { // not run here at all: not even its env function or db lock work (its skipIf was asked above)
         const t1 = Date.now();
+        const { skip, runReason } = deferredDecision.get(s.name);
         r.status = 'skipped';
-        r.skipKind = 'ci';
-        r.skipReason = deferred.get(s.name);
-        writeFileSync(join(logsDir, `${s.name}.log`), `skipped: ${r.skipReason}\n`);
+        if (skip) {
+          r.skipKind = 'local';
+          r.skipReason = skip.reason.trim();
+          writeFileSync(join(logsDir, `${s.name}.log`), skip.log ?? `skipped: ${r.skipReason}\n`);
+        } else {
+          r.skipKind = 'ci';
+          r.skipReason = deferred.get(s.name);
+          if (runReason !== null) r.skipCheck = runReason;
+          writeFileSync(join(logsDir, `${s.name}.log`), `skipped: ${r.skipReason}\n`);
+        }
         r.durationMs = Date.now() - t1;
         say(`[skip] ${s.name} (${r.skipReason})`);
         return true;
@@ -342,7 +439,7 @@ export async function runVerify(opts = {}) {
       let runReason = null; // why a consulted skipIf let the step run (null = it said nothing, or was not consulted)
       if (mode === 'full' && s.skipIf) {
         try {
-          const d = s.skipIf({ cwd, env, git: report.git, mode });
+          const d = s.skipIf({ cwd, env, git: report.git, mode, defaultBranch: config?.default_branch ?? 'main' });
           // An async skipIf is an invalid answer; consume its eventual rejection so it cannot become an unhandledRejection.
           if (d && typeof d.then === 'function') d.then(undefined, () => {});
           if (d !== null && d !== undefined) {
@@ -375,6 +472,8 @@ export async function runVerify(opts = {}) {
       writeFileSync(join(logsDir, `${s.name}.log`), output);
       const passed = res.code === 0 && !res.timedOut;
       r.status = passed ? 'pass' : 'fail';
+      const counts = testCounts(output);
+      if (counts) r.counts = counts;
       if (!passed) {
         r.errorExcerpt = excerpt(`${res.timedOut ? `[timed out after ${human(s.timeoutMs ?? STEP_TIMEOUT_MS)}]\n` : ''}${output}`);
         say(`[FAIL] ${s.name} (exit ${res.code}${res.timedOut ? ', timed out' : ''}, ${(r.durationMs / 1000).toFixed(1)}s)`);

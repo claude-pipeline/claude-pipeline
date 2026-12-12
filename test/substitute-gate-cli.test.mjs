@@ -20,7 +20,7 @@ const goYml = (mode = 'chat') => `${ymlFor().replace('{pr} {sha}', '{pr} --match
 const MODELS = { 'substitute-opus': 'claude-opus-4-8', 'substitute-fable': 'claude-fable-5-2' };
 const sub = (agent = 'substitute-opus', over = {}) => ({
   agent, models: { [MODELS[agent]]: 3 }, evidence: 'quota', resetAt: null, outageAt: '2026-11-11T07:23:00.000Z', attempts: 1,
-  proof: { transcript: '/t/x.jsonl', models: { [MODELS[agent]]: 3 }, effort: 'high' }, ...over,
+  proof: { transcript: '/t/x.jsonl', models: { [MODELS[agent]]: 3 }, effort: agent === 'substitute-fable' ? 'high' : 'medium' }, ...over,
 });
 const round = (n, hash, over = {}) => ({ n, fromHead: 'a', toHead: 'b', contentHashAtToHead: hash, items: [], ...over });
 function stateOf(hash, rounds, { risk = 'low' } = {}) {
@@ -69,13 +69,13 @@ test('review-complete: a PR that became high-risk after Opus substitute cover (t
 });
 
 test('review-complete: an unproven substitute round (no transcript / a transcript of another model family) is refused substitute-unproven; nothing is posted', () => {
-  const noTranscript = completeWorld((h) => stateOf(h, [[1, { ...subRound(), substitute: sub('substitute-opus', { proof: { transcript: '', models: { 'claude-opus-4-8': 1 }, effort: 'high' } }) }]]));
+  const noTranscript = completeWorld((h) => stateOf(h, [[1, { ...subRound(), substitute: sub('substitute-opus', { proof: { transcript: '', models: { 'claude-opus-4-8': 1 }, effort: 'medium' } }) }]]));
   const a = noTranscript.complete();
   assertExit(a, 1, `${a.stderr}${a.stdout}`);
   assert.equal(a.json.error, 'substitute-unproven');
   assert.match(a.json.reason, /no proof transcript/);
   assert.deepEqual(noTranscript.markers(), []);
-  const wrongFamily = completeWorld((h) => stateOf(h, [[1, { ...subRound(), substitute: sub('substitute-opus', { proof: { transcript: '/t/x.jsonl', models: { 'claude-sonnet-4-5': 1 }, effort: 'high' } }) }]]));
+  const wrongFamily = completeWorld((h) => stateOf(h, [[1, { ...subRound(), substitute: sub('substitute-opus', { proof: { transcript: '/t/x.jsonl', models: { 'claude-sonnet-4-5': 1 }, effort: 'medium' } }) }]]));
   const b = wrongFamily.complete();
   assertExit(b, 1, `${b.stderr}${b.stdout}`);
   assert.equal(b.json.error, 'substitute-unproven');
@@ -92,7 +92,7 @@ test('review-complete: an unproven substitute round (no transcript / a transcrip
 // A Codex first review whose finding a substitute (not Codex) gave the second review of: the second review carries the same proof a round does.
 const secondReviewed = (proofOver = {}, by = 'substitute-opus') => ({
   id: 'R1-B1', bucket: 'BLOCKING', category: 'bug', title: 't', fingerprint: 'fp', judge: { decision: 'REJECT' }, final: { decision: 'REJECT', by: 'judge', needsHuman: false },
-  secondReview: { by, decision: 'REJECT', evidence: 'quota', models: { [MODELS[by]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[by]]: 3 }, effort: 'high', ...proofOver } },
+  secondReview: { by, decision: 'REJECT', evidence: 'quota', models: { [MODELS[by]]: 3 }, proof: { transcript: '/t/2nd.jsonl', models: { [MODELS[by]]: 3 }, effort: 'high', ...proofOver } }, // #1040: a second review stands only at high
 });
 
 test('review-complete: an unproven substitute SECOND review is refused substitute-unproven (nothing is posted); a proven one posts the marker', () => {

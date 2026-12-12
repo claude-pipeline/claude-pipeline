@@ -167,6 +167,12 @@ export function withStateLock(root, ctx, fn, pr) {
   return n === undefined ? fn() : withReviewLock(root, n, ctx, fn);
 }
 
+// The remedy every state-pr-mismatch message ends with (#470): a worktree reused for a new PR still holds the review files of the merged one.
+// A state value that is not a positive safe integer is never put into the command text (a hand-edited state could hold shell syntax).
+export const setAsideRemedy = (statePr) => (Number.isSafeInteger(statePr) && statePr > 0
+  ? ` If PR #${statePr} is merged or closed and this worktree now holds another PR, run \`pipeline state set-aside --pr ${statePr}\` to move its review files aside.`
+  : ' If the PR this state belongs to is merged or closed and this worktree now holds another PR, run `pipeline state set-aside --pr <that PR number>` to move its review files aside.');
+
 // ---- state access ---------------------------------------------------------------------------
 
 // No state, or state that cannot be read, is an environment problem (exit 2), never "start fresh".
@@ -302,6 +308,21 @@ export function historyDiff(local, published) {
 }
 
 /**
+ * Do the item decisions of `local` match the PUBLISHED ones? The history comparison above ignores them on purpose (a publication is for changing them); a waiver that rests on the local decisions
+ * (review-round.mjs#isCatchUp: no item waits for a ruling or a fix) must not rest on ones the PR's triage comment does not hold. Compared per (round, item id) over both sides: the final decision, who
+ * must still look at it, whether it was implemented and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
+ */
+export function decisionsDiff(local, published) {
+  const key = (r, i) => `${r.n}:${i.id}`;
+  const view = (i) => canonicalJson({ decision: i.final?.decision ?? null, needsHuman: i.final?.needsHuman === true, implemented: i.implemented === true, cached: i.final?.decision === 'ACCEPT' && i.final.by === 'cache' });
+  const index = (st) => new Map((st?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => [key(r, i), { id: i.id, view: view(i) }])));
+  const mine = index(local);
+  const theirs = index(published);
+  const differing = [...new Set([...mine.keys(), ...theirs.keys()])].filter((k) => mine.get(k)?.view !== theirs.get(k)?.view).map((k) => (mine.get(k) ?? theirs.get(k)).id);
+  return { same: differing.length === 0, differing };
+}
+
+/**
  * Would replacing the published state with `local` lose published history? -> { ok, lostRounds:[n], lostGrants:[n] } (always an object: test `.ok`).
  * ok when every published round is present locally with the same (n, toHead, contentHashAtToHead) and every published `ownerGrant` is equal
  * on the local round. Item decisions may differ (that is what a publication is for); extra local rounds and grants are fine.
@@ -365,7 +386,7 @@ export function newStaleDir(root, now = new Date()) {
 export function quarantineReviewDir(root) {
   const dir = newStaleDir(root);
   for (const name of readdirSync(reviewDir(root))) {
-    if (name.startsWith('stale-')) continue;
+    if (name.startsWith('stale-') || name === 'archive') continue; // both are keep-forever folders (archive: `pipeline state set-aside`)
     renameSync(path.join(reviewDir(root), name), path.join(dir, name));
   }
   return dir;

@@ -13,6 +13,8 @@ import { OWNER_GO_REL, realDirChain } from '../hooks/lib/owner-go.mjs';
 
 // Shipped in the code so a missing or fresh registry is never "no floor". Bump it in a normal pipeline PR when a new Fable ships.
 export const MIN_FABLE = 'claude-fable-5-2';
+// The oldest Opus an Opus arbiter pass (review.later_rounds_reviewer) may be proven with. Static: no learned registry (bump it in a normal pipeline PR when a newer Opus is the one in use).
+export const MIN_OPUS = 'claude-opus-5-5';
 export const FLOOR_REL = `${OWNER_GO_REL}/model-floor`;
 export const REGISTRY_FILE = 'fable.json';
 export const LOCK_NAME = 'model-floor';
@@ -176,6 +178,19 @@ export function checkFloor({ models, floor, allow = [] }) {
     else if (p.family === 'fable' && compareVersions(p, want) < 0) older.push(id);
   }
   return { ok: older.length === 0 && unparseable.length === 0, older, unparseable };
+}
+
+// The Opus ids of an Opus proof against MIN_OPUS: { older: [ids below it], unparseable: [claude-opus-* ids the parser cannot read, or of another family] }; both empty = ok.
+export function checkOpusModels(models, min = MIN_OPUS) {
+  const want = parseModelId(min);
+  const older = [];
+  const unparseable = [];
+  for (const id of new Set((models ?? []).filter((m) => typeof m === 'string' && m.startsWith('claude-opus-')))) {
+    const p = parseModelId(id);
+    if (p === null || p.family !== 'opus') unparseable.push(id);
+    else if (compareVersions(p, want) < 0) older.push(id);
+  }
+  return { older, unparseable };
 }
 
 // ---- writing -------------------------------------------------------------------------------------------------------------------------

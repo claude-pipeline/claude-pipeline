@@ -4,11 +4,15 @@
 // run-resumed event, which `resumedRunState` (what `P merge` reads) counts beside the record.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
-import { readSummaryComment, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
-import { baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
+import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
 
 const PR = 4;
 const HEAD = 'c'.repeat(40);
@@ -111,13 +115,12 @@ test('recorder: replacing an invalid record writes a record the merge gate still
   assert.deepEqual(after.record.resumed, { at: new Date(NOW).toISOString(), host: 'pc-1', head: HEAD });
 });
 
-// R1-F3 (#407): the recorder's first read is ok, another writer corrupts the comment, and the writer's own re-read stamps the record resumed: that is reported too.
-test('recorder: a record that turns unreadable between the recorder\'s read and the writer\'s re-read is reported in recorder.warnings, once', () => {
+// R1-F3 (#407): the record is built on the writer's own read (R2-B1), so a comment another writer corrupted before that read is stamped resumed there and reported once.
+test('recorder: a record that is unreadable when the writer reads it is reported in recorder.warnings, once', () => {
   const gh = memoryGh();
   seed(gh, plain());
   const real = gh.listComments;
-  let reads = 0;
-  gh.listComments = () => { reads += 1; return reads === 1 ? real() : real().map((c) => (c.body.startsWith(MARKERS.summary) ? { ...c, body: INVALID_BODY } : c)); };
+  gh.listComments = () => real().map((c) => (c.body.startsWith(MARKERS.summary) ? { ...c, body: INVALID_BODY } : c));
   const recorder = recorderFor(gh);
   assert.ok(recorder.update({ step: 'merge' }), 'the write itself still happens');
   const marked = recorder.warnings.filter((w) => /could not be read; started a new one, marked resumed/.test(w));
@@ -330,4 +333,372 @@ test('writeRunRecord: stamping resumed on an unreadable record returns baseRecor
   assert.match(posted.warnings[0], /could not be read; started a new one, marked resumed/);
   assert.equal(baseRecordFor({ status: 'invalid' }, { ...ID, host: 'pc-1', now: NOW }).warnings[0], posted.warnings[0], 'the same wording');
   assert.deepEqual(writeRunRecord(memoryGh(), PR, { record: plain() }).warnings, []);
+});
+
+// merge.mjs refuses when recorder.update returns null: a cost booking nobody can read must show as a note in the block, never make the record write fail.
+test('createRunRecorder.update: a corrupt cost booking on the PR leaves the write succeeding (the record is returned, the block says the cost is unavailable)', () => {
+  const gh = memoryGh([{ id: 50, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->', html_url: 'https://x/50' }]);
+  const recorder = recorderFor(gh);
+  const record = recorder.update({ step: 'review', head: HEAD });
+  assert.notEqual(record, null, recorder.warnings.join('; '));
+  assert.match(mineBody(gh), /cost unavailable/);
+});
+
+// ---- #1035: a record that decodes but can never be written back --------------------------------------------------------------
+
+// Hand-edited record marker whose JSON is built as text, so a depth the test cannot recurse into still gets in.
+const handMarker = (json) => `<!-- claude-pipeline:record:${gzipSync(Buffer.from(json)).toString('base64')} -->`;
+// 16 fields of ~4,000 chars plus a short one: the comment as hand-edited fits GitHub's 65,536, its bare rendering (with the status block) does not (the margin is 65,000).
+const junkFields = () => ({ ...Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')])), junkX: randomBytes(150).toString('base64') });
+
+// Failure caught: 16 unknown fields of ~4,000 chars decode fine but the next write is over GitHub's 65,536-char limit, so every write failed for good.
+test('recorder: a record that decodes but is too big to write back is replaced by a fresh one marked resumed, with the event and a warning', () => {
+  const hostile = `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...junkFields() })}`;
+  assert.ok(hostile.length < 65536, `the hand-edited comment itself fits (${hostile.length})`);
+  const gh = memoryGh([{ id: 7, body: hostile, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok', 'it decodes');
+  const recorder = recorderFor(gh);
+  const rec = recorder.update({ step: 'gate' });
+  assert.ok(rec, JSON.stringify(recorder.warnings));
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  const after = readSummaryComment(gh, PR);
+  assert.deepEqual([after.status, after.record.step, after.record.junk0], ['ok', 'gate', undefined]);
+  assert.deepEqual([after.record.repo, after.record.pr, after.record.branch, after.record.baseRef], [ID.repo, PR, ID.branch, ID.baseRef]);
+  assert.deepEqual(after.record.resumed, { at: new Date(NOW).toISOString(), host: 'pc-1', head: HEAD });
+  assert.ok(recorder.warnings.some((w) => /could not be read; started a new one, marked resumed/.test(w)), JSON.stringify(recorder.warnings));
+  assert.equal(gh.comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed').length, 1);
+});
+
+// Failure caught: an unknown field nested tens of thousands of levels deep passes JSON.parse and the decode checks, then structuredClone / JSON.stringify
+// throw RangeError on every write: the run record could never be updated again.
+test('recorder: a record with an unknown field nested far deeper than any writer makes reads as invalid and is replaced (marked resumed)', () => {
+  const depth = 30000;
+  const deep = `{"a":`.repeat(depth) + '1' + '}'.repeat(depth);
+  const body = `${MARKERS.summary}\n\n${handMarker(`${JSON.stringify(plain()).slice(0, -1)},"deep":${deep}}`)}`;
+  const gh = memoryGh([{ id: 7, body, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'invalid');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  const after = readSummaryComment(gh, PR);
+  assert.deepEqual([after.status, after.record.step, after.record.deep], ['ok', 'gate', undefined]);
+  assert.ok(after.record.resumed);
+});
+
+const eventsOf = (gh) => gh.comments.map((c) => parseEvent(c.body)).filter((e) => e?.kind === 'run-resumed');
+const buildOn = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), { step: 'gate' }, { host: 'pc-1', now: NOW });
+const hostileBody = (extra = {}) => `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...junkFields(), ...extra })}`;
+
+// Failure caught (R1-B5): the fallback posted the append-only run-resumed event BEFORE it found the replacement body is over the limit too, so a failed command
+// left an ordinary PR needing the owner's word for good.
+test('writeRunRecord: a record too big to write back whose replacement is still too big (huge sections) throws, writes nothing and posts no run-resumed event', () => {
+  const gh = memoryGh([{ id: 7, body: hostileBody(), user: { login: 'me' } }]);
+  const before = mineBody(gh);
+  assert.throws(
+    () => writeRunRecord(gh, PR, { record: buildOn, sections: 'x'.repeat(66000), host: 'pc-1', now: NOW }),
+    (err) => err.code === 'record-unwritable' && /65000/.test(err.message),
+  );
+  assert.equal(mineBody(gh), before, 'the comment is untouched');
+  assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
+});
+
+// Failure caught (R1-B4): a healthy record plus a large --built made the whole body too big, and the fallback answered by replacing the healthy record
+// (tasks, cost, history) with an empty one, marked resumed, and reported success.
+test('writeRunRecord: when only the SECTIONS make the body too big, the error goes up and the healthy record stays (no replacement, no event)', () => {
+  const healthy = `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), junk0: randomBytes(3010).toString('base64') })}`;
+  const gh = memoryGh([{ id: 7, body: healthy, user: { login: 'me' } }]);
+  const before = mineBody(gh);
+  const sections = 'x'.repeat(63800);
+  assert.doesNotThrow(() => writeSummaryComment(memoryGh(), PR, { record: emptyRecord(ID), sections }), 'the sections fit beside an empty record');
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R2-B1): the "is the record the cause?" probe measured the stored record PLUS the caller's patch, so a writable record that only tips over the
+// limit with a new --detail was replaced (tasks, cost, history gone) and the run-resumed event posted, for a patch that merely did not fit.
+test('writeRunRecord: a writable stored record that only tips over the limit with the caller\'s patch stays untouched (error goes up, no replacement, no event)', () => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15)); // ~4,000 chars each: a single field much bigger than that does not decode
+  const withLast = (last) => ({ ...plain(), ...junk, junk99: randomBytes(last).toString('base64') });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
+  const last = 10 + Math.floor(((64300 - rendered(withLast(10))) * 3) / 4);
+  const stored = withLast(last);
+  assert.ok(rendered(stored) > 64000 && rendered(stored) < 64600, `the stored record sits just under the limit (${rendered(stored)})`);
+  const gh = memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  const patch = { step: 'gate', detail: randomBytes(375).toString('base64') };
+  const build = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), patch, { host: 'pc-1', now: NOW });
+  assert.throws(() => rendered(build({ status: 'ok', record: readSummaryComment(gh, PR).record })), (err) => err.code === 'record-unwritable', 'stored + patch is over the limit');
+  assert.throws(() => writeRunRecord(gh, PR, { record: build, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R3-B3): the probe measured the stored record WITH an empty checkpoint (heartbeat + history entry), so a valid record whose bare body fits but that crosses the limit
+// only through that growth was replaced (tasks, cost, history gone) and the run-resumed event posted; data loss is worse than the loud failure.
+test('writeRunRecord: a stored record whose bare body fits but whose empty checkpoint does not stays untouched (error goes up, no replacement, no event)', () => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15));
+  const big = randomBytes(3000).toString('base64'); // one fixed string, so a length maps to one rendered size
+  const withLast = (n) => ({ ...plain(), ...junk, junk99: big.slice(0, n) });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
+  const tooBig = (record) => { try { rendered(record); return false; } catch (err) { if (err.code === 'record-unwritable') return true; throw err; } };
+  const grown = (record) => applyCheckpoint(record, {}, { host: 'pc-1', now: NOW });
+  // The first length at which the empty checkpoint tips the record over: a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
+  assert.ok(tooBig(grown(withLast(big.length))), 'the longest fixture tips over with the empty checkpoint');
+  assert.ok(!tooBig(grown(withLast(0))), 'the shortest fixture does not');
+  let lo = 0;
+  let hi = big.length;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (tooBig(grown(withLast(mid)))) hi = mid; else lo = mid;
+  }
+  const n = hi;
+  const stored = withLast(n);
+  assert.ok(!tooBig(stored), 'the stored record fits bare');
+  assert.ok(tooBig(grown(stored)), 'but not with the heartbeat and history entry');
+  const gh = memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(stored)}`, user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B6): a stored `resumed: false` beat the fresh stamp in the fallback (nullish coalescing), so the replacement was written unmarked and eventless.
+test('recorder: a too-big record that stores resumed:false is still replaced marked resumed, with the event', () => {
+  const gh = memoryGh([{ id: 7, body: hostileBody({ resumed: false }), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  assert.ok(readSummaryComment(gh, PR).record.resumed, 'the replacement carries a resumed stamp');
+  assert.equal(eventsOf(gh).length, 1);
+});
+
+// ---- review round 1 of #1113 ----------------------------------------------------------------------------------------------------
+
+const withId = (gh) => Object.assign(gh, { scanOutbound: (fn) => fn(), prView: () => ({ headRefOid: HEAD, headRefName: ID.branch, baseRefName: ID.baseRef, id: 'PR_node_4' }) });
+const storedBody = (extra) => `${MARKERS.summary}\n\n${encodeRecord({ ...plain(), ...extra })}`;
+
+// Failure caught (R1-B1): with no stored record, an oversized first record (the caller's own tasks) was answered by a record with an empty task list and a resumed event, and the command said ok.
+test('writeRunRecord: a first record that is too big on its own (no stored record) throws; nothing is posted, no event', () => {
+  const gh = memoryGh();
+  assert.throws(() => writeRunRecord(gh, PR, { record: { ...plain(), ...junkFields() }, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.deepEqual(gh.comments, [], 'no summary comment, no run-resumed event');
+});
+
+// Failure caught (R1-B3): the replacement dropped the stored cost section, so the first booking after it froze an empty base and the PR total read lower for good.
+test('recorder: replacing a too-big record carries its cost section over', () => {
+  const withCost = applyCheckpoint(plain(), { cost: { retries: 3 } }, { host: 'pc-1', now: NOW });
+  assert.equal(withCost.cost.retries, 3);
+  const gh = memoryGh([{ id: 7, body: storedBody({ ...withCost, ...junkFields() }), user: { login: 'me' } }]);
+  assert.ok(mineBody(gh).length < 65536, 'the stored comment fits GitHub');
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  const after = readSummaryComment(gh, PR).record;
+  assert.deepEqual([after.step, after.junk0, after.cost?.retries], ['gate', undefined, 3]);
+  assert.deepEqual(after.cost, withCost.cost, 'the whole stored section is carried (R3-B4: a shrunk copy next to its full twin would make the opening balance read unknown)');
+  assert.ok(after.resumed);
+});
+
+// A stored section-free record of about 'target' characters rendered bare (fits GitHub's real limit, or does not).
+const nearLimit = (target) => {
+  const junk = Object.fromEntries(Object.entries(junkFields()).slice(0, 15));
+  const withLast = (last) => ({ ...plain(), ...junk, junk99: randomBytes(last).toString('base64') });
+  const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
+  return withLast(10 + Math.floor(((target - rendered(withLast(10))) * 3) / 4));
+};
+
+// Failure caught (R1-B6): the 65,000 posting margin was used as proof that the stored record is unwritable, so a record GitHub still accepts (65,000 to 65,536 characters) was deleted by the fallback.
+test('writeRunRecord: a stored record whose bare body is between the 65,000 margin and GitHub\'s 65,536 stays untouched (error goes up, no replacement, no event)', () => {
+  const stored = nearLimit(65250);
+  const bare = summaryBody({ status: 'none', sections: '' }, { record: stored, sections: '', limit: 1e9 }).body.length;
+  assert.ok(bare > 65000 && bare < 65536, `the stored record sits between the margin and GitHub's limit (${bare})`);
+  const gh = memoryGh([{ id: 7, body: storedBody(stored), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B5): the stored-record probe rendered the live booking cost (twenty 80-char session ids), so a healthy near-limit record looked unwritable and was replaced.
+test('writeRunRecord: booked session ids that push the status block over the limit do not make a healthy stored record look unwritable', () => {
+  const stored = nearLimit(64800);
+  const gh = withId(memoryGh([{ id: 7, body: storedBody(stored), user: { login: 'me' } }]));
+  const sessions = Array.from({ length: 20 }, (_, i) => `s${String(i).padStart(2, '0')}${'x'.repeat(77)}`);
+  const booked = postCostBooking(gh, PR, { sessions, guardBlocks: 20, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])) }).output; assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
+  const shown = summaryBody(readSummaryComment(gh, PR, { prNode: 'PR_node_4' }), { sections: '', limit: 1e9 }).body.length;
+  assert.ok(shown > 65536, `with the booking shown the stored record is over GitHub's limit (${shown})`);
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R1-B7): decode does not check the shape of `resumed`, and the replacement copied the whole stored stamp, so junk inside it made every replacement unwritable again.
+test('recorder: junk inside a stored resumed stamp is not copied into the replacement', () => {
+  const gh = memoryGh([{ id: 7, body: storedBody({ resumed: { ...RESUMED, ...junkFields() } }), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, RESUMED);
+});
+
+// Failure caught (R1-B8): the depth limit was enforced on decode only, so a verify report whose mode nested 70 levels deep wrote a record that the next read called invalid.
+test('writeRunRecord: a record nested deeper than decode accepts is refused before posting (it would read back invalid)', () => {
+  let mode = 1;
+  for (let i = 0; i < 70; i += 1) mode = { a: mode };
+  const gh = memoryGh();
+  assert.throws(() => writeRunRecord(gh, PR, { record: { ...plain(), verify: { mode } }, host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  assert.deepEqual(gh.comments, []);
+});
+
+// ---- review round 2 of #1113 ----------------------------------------------------------------------------------------------------
+
+// Failure caught (R2-B4): decode does not check the shape of `resumed`, and cleanStamp ran String() on every field, so `{host: {toString: null}}` threw a TypeError before the
+// replacement was checked and the oversized record was never replaced.
+test('recorder: a stored resumed stamp whose fields are not text is replaced by empty text, not a crash', () => {
+  const gh = memoryGh([{ id: 7, body: storedBody({ ...junkFields(), resumed: { at: RESUMED.at, host: { toString: null }, head: 7 } }), user: { login: 'me' } }]);
+  assert.equal(readSummaryComment(gh, PR).status, 'ok');
+  const recorder = recorderFor(gh);
+  assert.ok(recorder.update({ step: 'gate' }), JSON.stringify(recorder.warnings));
+  assert.deepEqual(readSummaryComment(gh, PR).record.resumed, { at: RESUMED.at, host: '', head: '' });
+});
+
+// A section-free stored record of about `target` characters as written with a cost that reads as unavailable (a damaged booking on the PR), whose own legacy cost section lists twenty long session ids.
+const legacyCost = () => {
+  const sessions = Array.from({ length: 20 }, (_, i) => `s${String(i).padStart(2, '0')}${'x'.repeat(77)}`);
+  return { total: { input: 1000, output: 500, cacheRead: 0, cacheWrite: 0, usd: 12.5, calls: 4 }, byPhase: {}, byRole: {}, retries: 2, guardBlocks: 20, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])), sessions };
+};
+const DAMAGED_BOOKING = { id: 50, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->', html_url: 'https://x/50' };
+
+// Failure caught (R2-B2): the stored-record probe dropped the cost getter, so it rendered the record's own long legacy cost section while the real write showed one "cost unavailable"
+// line; a record that fits as written was judged unwritable and replaced (tasks, history gone) as soon as the caller's patch tipped the body over the posting margin.
+test('writeRunRecord: a stored record that fits with the cost display the writer shows, but not with its own cost section, stays untouched when the patch tips it over', () => {
+  const stored = { ...nearLimit(64300), cost: legacyCost() };
+  const gh = withId(memoryGh([{ id: 7, body: storedBody(stored), user: { login: 'me' }, html_url: 'https://x/7' }, DAMAGED_BOOKING]));
+  const read = readSummaryComment(gh, PR, { prNode: 'PR_node_4' });
+  assert.equal(read.status, 'ok');
+  assert.ok(read.cost.unavailable, 'the damaged booking makes the cost unavailable');
+  const shown = summaryBody(read, { sections: '', limit: 1e9 }).body.length;
+  const own = summaryBody({ ...read }, { sections: '', limit: 1e9 }).body.length;
+  assert.ok(shown < 65000 && own > 65536, `fits as shown (${shown}), over GitHub's limit with its own cost section (${own})`);
+  const before = mineBody(gh);
+  const build = (fresh) => applyCheckpoint(fresh.status === 'ok' ? fresh.record : emptyRecord(ID), { step: 'gate', detail: randomBytes(375).toString('base64') }, { host: 'pc-1', now: NOW });
+  assert.throws(() => writeRunRecord(gh, PR, { record: build, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the existing record is left untouched');
+  assert.deepEqual(eventsOf(gh), []);
+});
+
+// Failure caught (R2-B3, R3-B1 B2 B3): a stored cost section too big for the replacement was dropped or shrunk (totals only), so the legacy spend was lost, a transcript already in
+// the total was booked again, or an inconsistent section was frozen as a smaller total. The section is carried whole or the write is refused: nothing replaced, no resumed event.
+test('writeRunRecord: a stored cost section too big for the replacement refuses the write (record-unwritable); no replacement, no event, the stored comment unchanged', () => {
+  const legacy = legacyCost();
+  const gh = withId(memoryGh([{ id: 7, body: storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(2800).toString('base64'), cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
+  assert.ok(mineBody(gh).length < 65536, `the stored comment fits GitHub (${mineBody(gh).length})`);
+  assert.equal(readSummaryComment(gh, PR, { prNode: 'PR_node_4' }).status, 'ok');
+  const sized = (cost) => summaryBody({ status: 'none', sections: '' }, { record: { ...buildOn({ status: 'none' }), resumed: RESUMED, ...(cost ? { cost } : {}) }, sections: '', limit: 1e9 }).body.length;
+  const sections = 'x'.repeat(64400 - sized(null));
+  assert.ok(sized(null) + sections.length < 64500 && sized(legacy) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
+  const before = mineBody(gh);
+  assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+  assert.equal(mineBody(gh), before, 'the stored comment is unchanged');
+  assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
+});
+
+// Failure caught (R4-B1): once a first booking existed, the stored cost section was still carried whole, so a section too big for the replacement refused the write for good (#1035) although
+// prCost rebuilds the total from the booking's frozen base plus later bookings and never reads that section. The replacement is written without it and the total does not move.
+for (const drifted of [false, true]) test(`writeRunRecord: in bookings mode a stored cost section too big for the replacement is ${drifted ? 'kept (refused) when it drifted from the first booking\'s base' : 'left out, and the PR total is unchanged'}`, () => {
+  const sessions = Array.from({ length: 20 }, () => randomBytes(40).toString('hex')); // random ids: the encoded record compresses, so repeated text would make the section small
+  const legacy = { ...legacyCost(), sessions, guardBySession: Object.fromEntries(sessions.map((id) => [id, 1])) };
+  const gh = withId(memoryGh([{ id: 7, body: storedBody({ cost: legacy }), user: { login: 'me' }, html_url: 'https://x/7' }]));
+  const stored = drifted ? { ...legacy, total: { ...legacy.total, usd: 15 } } : legacy; // R5-B1: an older CLI booked $2.50 more into the record after the first booking froze its base
+  const booked = postCostBooking(gh, PR, { retries: 1 }).output;
+  assert.equal(booked.ok, true, JSON.stringify(booked.warnings));
+  gh.comments.find((c) => c.id === 7).body = storedBody({ ...Object.fromEntries(Object.entries(junkFields()).slice(0, 15)), junk99: randomBytes(1300).toString('base64'), cost: stored }); // the record grew after the booking
+  assert.ok(mineBody(gh).length < 65536, `the stored comment fits GitHub (${mineBody(gh).length})`);
+  const readFresh = () => readSummaryComment(gh, PR, { prNode: 'PR_node_4' });
+  const before = readFresh();
+  assert.equal(before.cost.mode, 'bookings', JSON.stringify(before.cost));
+  assert.equal(before.cost.warnings.includes(DRIFT), drifted, JSON.stringify(before.cost.warnings));
+  const sized = (cost) => summaryBody(before, { record: { ...buildOn({ status: 'none' }), resumed: RESUMED, ...(cost ? { cost } : {}) }, sections: '', limit: 1e9 }).body.length;
+  const sections = 'x'.repeat(64400 - sized(null));
+  assert.ok(sized(null) + sections.length < 64500 && sized(stored) + sections.length > 65000, 'the replacement fits without the cost section and not with all of it');
+  if (drifted) {
+    // Failure caught (R5-B1): the drifted section is the only copy of the older CLI's spend; dropping it lost that spend and silenced the drift warning.
+    const stays = mineBody(gh);
+    assert.throws(() => writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' }), (err) => err.code === 'record-unwritable');
+    assert.equal(mineBody(gh), stays, 'the stored comment is unchanged');
+    assert.deepEqual(eventsOf(gh), [], 'no run-resumed event was posted');
+    return;
+  }
+  const total = JSON.stringify(before.cost.cost.total);
+  const written = writeRunRecord(gh, PR, { record: buildOn, sections, host: 'pc-1', now: NOW, prNode: 'PR_node_4' });
+  assert.ok(written.record.resumed && written.record.cost === undefined, 'the replacement was written without the cost section');
+  assert.equal(eventsOf(gh).length, 1, 'the run-resumed event was posted once');
+  const after = readFresh();
+  assert.equal(after.status, 'ok');
+  assert.equal(after.record.cost, undefined);
+  assert.equal(after.cost.mode, 'bookings');
+  assert.equal(JSON.stringify(after.cost.cost.total), total, 'the PR total is the frozen base plus the bookings, as before');
+});
+
+// ---- #276: a rate-limit retry re-runs the read and the build; a rate-limited write is never retried (it may have landed) ------------------------------------
+
+// The real github wrapper over a scripted gh that REMEMBERS the comments. The FIRST call of `limited` ('list' = the comment listing, 'PATCH', 'POST' = the event) answers a
+// secondary rate limit; with `stored` GitHub kept that write and still answered the limit. `duringWait` runs inside the (faked) wait, the moment another writer gets in.
+function limitedGh(initial, limited, { duringWait = () => {}, stored = false } = {}) {
+  const comments = initial.map((c) => ({ ...c }));
+  const calls = { list: 0, PATCH: 0, POST: 0 };
+  const LIMIT = { code: 1, stdout: '', stderr: 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' };
+  const reply = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: '' });
+  const ghFn = (args, opts) => {
+    const line = args.join(' ');
+    if (args[0] === 'repo') return reply({ nameWithOwner: ID.repo, defaultBranchRef: { name: 'main' }, url: 'https://github.com/acme/widgets' });
+    if (line === 'api user -q .login') return { code: 0, stdout: 'me\n', stderr: '' };
+    const verb = line.includes('comments --paginate') ? 'list' : line.startsWith('api -X PATCH') ? 'PATCH' : line.startsWith('api -X POST') ? 'POST' : null;
+    if (!verb) throw new Error(`unexpected ${line}`);
+    calls[verb] += 1;
+    const limit = limited === verb && calls[verb] === 1;
+    if (verb === 'list') return limit ? LIMIT : reply(comments);
+    if (limit && !stored) return LIMIT;
+    const body = JSON.parse(opts.input).body;
+    let target = verb === 'PATCH' ? comments.find((c) => `repos/${ID.repo}/issues/comments/${c.id}` === args[3]) : null;
+    if (target) target.body = body;
+    else comments.push(target = { id: 200 + comments.length, user: { login: 'me' }, body });
+    return limit ? LIMIT : reply({ id: target.id, html_url: `https://x/${target.id}` });
+  };
+  const gh = createGitHub({ cwd: process.cwd(), env: {}, ghFn, retry: { sleep: () => duringWait(comments), log: () => {}, now: () => 0 } });
+  return { gh, comments, calls };
+}
+const storedRecord = (comments) => readSummaryComment({ viewer: () => 'me', listComments: () => comments }, PR).record;
+const seededPlain = () => ({ id: 7, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord(plain())}` });
+const rateLimited = (e) => e?.name === 'GhError' && /rate limit/.test(e.message);
+
+test('writeRunRecord { retry: true }: a rate-limited first READ is re-run after the wait, so the single write carries what another writer put on the record meanwhile', () => {
+  const other = applyCheckpoint(plain(), { detail: 'from the other writer' }, { host: 'pc-2', now: NOW });
+  const { gh, comments, calls } = limitedGh([seededPlain()], 'list', { duringWait: (list) => { list[0].body = `${MARKERS.summary}\n\n${encodeRecord(other)}`; } });
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW });
+  assert.equal(calls.PATCH, 1, 'one write');
+  assert.equal(storedRecord(comments).detail, 'from the other writer', 'built on the read after the wait, so the other writer\'s change survives');
+  assert.equal(storedRecord(comments).step, 'review', 'and this writer\'s own change is on it');
+});
+
+test('writeRunRecord { retry: true }: a rate-limited PATCH (stored by GitHub) is sent once and thrown: no second PATCH, one history entry', () => {
+  const { gh, comments, calls } = limitedGh([seededPlain()], 'PATCH', { stored: true });
+  const before = storedRecord(comments).history.length;
+  const build = (fresh) => applyCheckpoint(fresh.record, { step: 'review' }, { host: 'pc-1', now: NOW });
+  assert.throws(() => writeRunRecord(gh, PR, { record: build, retry: true, host: 'pc-1', now: NOW }), rateLimited);
+  assert.equal(calls.PATCH, 1, 'the write is not retried: it may have landed');
+  assert.equal(storedRecord(comments).history.length, before + 1, 'the checkpoint is on the history once, not twice');
+});
+
+test('writeRunRecord { retry: true }: a rate-limited run-resumed event POST is posted once and thrown, and no record is written', () => {
+  const { gh, comments, calls } = limitedGh([{ id: 7, user: { login: 'me' }, body: INVALID_BODY }], 'POST');
+  assert.throws(() => writeRunRecord(gh, PR, { record: plain(), retry: true, host: 'pc-1', now: NOW }), rateLimited);
+  assert.equal(calls.POST, 1, 'the event is not posted a second time');
+  assert.equal(calls.PATCH, 0, 'the record was not written without its event');
+  assert.equal(comments[0].body, INVALID_BODY, 'the unreadable comment stays unreadable, which the merge gate reads as unchecked');
 });

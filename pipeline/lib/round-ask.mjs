@@ -22,9 +22,11 @@ export function roundDialogVariant(recommend, longReview) {
   return ROUND_DIALOG_LEGACY;
 }
 // The lever `PIPELINE_ROUND_DIALOG=legacy` (the exact string; anything else does nothing) can only narrow to the legacy dialog and is read at ISSUE time only: verification never reads it.
+// After a trip-wire process review the owner has already chosen one more round (#848), so no dialog may put stop / park / follow up first: `afterProcessReview` issues round-v2-chosen (Yes first, no recommendation label). The legacy lever still wins.
 export const roundDialogLever = (env) => env?.PIPELINE_ROUND_DIALOG === 'legacy';
-export function issuedRoundVariant({ env, recommend, longReview } = {}) {
+export function issuedRoundVariant({ env, recommend, longReview, afterProcessReview } = {}) {
   if (roundDialogLever(env)) return ROUND_DIALOG_LEGACY;
+  if (afterProcessReview === true) return 'round-v2-chosen';
   return roundDialogVariant(recommend, longReview);
 }
 
@@ -84,12 +86,20 @@ export function openItems(state, outcome, { config, files, baseConfig, baseProbl
   }).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-// The reasons the outcome is not clean, in plain words. `changed` = { commits, files, lines } since the last review (only given when the coverage is invalid
-// and no accepted fix explains it).
+// The reasons the outcome is not clean, in plain words. `changed` = { commits, files, lines, own, resolution } since the last review (only given when the coverage is invalid
+// and no accepted fix explains it). own: the counts leave the default branch's merges out (round-status.mjs#sinceLastReview); resolution: and a conflict resolution is part of them.
+function changedSince(changed) {
+  const tail = `${plural(changed.files, 'file')}, ${plural(changed.lines, 'line')} that fix no item`;
+  if (changed.own !== true) return `changed since the last review: ${plural(changed.commits, 'commit')}, ${tail}`;
+  if (changed.commits > 0) return `changed since the last review (the PR's own changes, default-branch merges left out): ${plural(changed.commits, 'commit')}, ${tail}`;
+  const why = changed.resolution ? 'a default-branch merge and its conflict resolution' : changed.files > 0 ? 'edits inside a default-branch merge commit' : 'default-branch merges only';
+  return `changed since the last review: 0 own commits (${why}), ${tail}`;
+}
+
 export function notCleanReasons(outcome, changed) {
   const out = [];
   if (outcome.newAccepted.length > 0) out.push(`fixes not re-reviewed (${outcome.newAccepted.join(', ')})`);
-  if (changed) out.push(`changed since the last review: ${plural(changed.commits, 'commit')}, ${plural(changed.files, 'file')}, ${plural(changed.lines, 'line')} that fix no item`);
+  if (changed) out.push(changedSince(changed));
   if (outcome.needsHuman.length > 0) out.push(`needs a ruling (${outcome.needsHuman.join(', ')})`);
   if (outcome.fablePending.length > 0) out.push(`Fable pass owed (round ${outcome.fablePending.join(', ')})`);
   if (outcome.pending.length > 0) out.push(`pending (${outcome.pending.join(', ')})`);
@@ -167,13 +177,13 @@ const longReviewLines = (longReview) => {
 
 // The process review the trip-wire (triage.mjs#roundTripWire) asks for before another round (#374 PR B): a prompt, not a gate. `wire` = roundTripWire's answer, `fixScope` = fixRoundScope's (or null
 // when it could not be measured), `baseNote` = fixRoundFiles' note when the measure fell back to the round head (#549; the wording `state fix-scope` shows); `longReview` = longReviewOf's
-// answer (or null) and `recommend` the ask's follow-up | extra-round value, for the Recommended: words.
+// answer (or null) and `recommend` the ask's follow-up | extra-round value, for the Recommended: words; `askIssued` = a round dialog goes with it (the wording then names the click, else the typed words only).
 // -> { headline, summary }; the headline is the one line the park comment carries (`pipeline comment --kind blocked --reason`). Pure and display only.
-export function processReviewSummary({ rounds, cost, open, notClean, wire, fixScope, baseNote, nextRound, longReview = null, recommend }) {
+export function processReviewSummary({ rounds, cost, open, notClean, wire, fixScope, baseNote, nextRound, longReview = null, recommend, askIssued = false }) {
   const past = Number.isFinite(wire.max) ? Math.max(0, wire.reviewed - wire.max) : 0;
   const share = wire.reviewed > 0 ? Math.round((past / wire.reviewed) * 100) : 0;
   const headline = `Process review before round ${nextRound}: ${wire.reasons.map((r) => asciiLine(r, 160)).join('; ')}`;
-  const lines = [headline, 'This is a prompt, not a gate: the owner decides, and the usual extra-round words are still needed.', ...statusLines({ rounds, cost, open: open ?? [], notClean: notClean ?? [] })];
+  const lines = [headline, `This is a prompt, not a gate: the owner decides, ${askIssued ? 'by the click on the dialog below or by typing the extra-round words' : 'and the usual extra-round words are still needed'}.`, ...statusLines({ rounds, cost, open: open ?? [], notClean: notClean ?? [] })];
   lines.push(`New accepts per round: ${wire.acceptsByRound.join(', ') || 'none'}. Past the limit: ${past} of ${wire.reviewed} counted rounds (${share}%).`);
   if (fixScope) {
     const verdict = fixScope.flagged ? `flagged (${fixScope.reasons.map((r) => asciiLine(r, 120)).join('; ')})` : `not flagged (${fixScope.nonTestLines} non-test added lines)`;
@@ -181,7 +191,7 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
   }
   lines.push(...longReviewLines(longReview));
   const words = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
-  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (round-request --after-process-review).`);
+  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
   return { headline, summary: lines.join('\n') };
 }
 

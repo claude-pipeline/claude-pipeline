@@ -220,6 +220,21 @@ export function parseConflictBlocks(markerLines, stage2Lines, stage3Lines, tick 
   return found[0];
 }
 
+// The 1-based [first, last] line spans (opening marker to closing marker) of the blocks of a parse of a marker blob of `lineCount` lines, from the parse itself (the stage- and label-verified one):
+// null when its lines do not add up to the blob's, so nothing is then taken as inside a block.
+export function blockSpans(parsed, lineCount) {
+  const spans = [];
+  let pos = 0;
+  for (let i = 0; i < parsed.blocks.length; i++) {
+    pos += parsed.outsides[i].length;
+    const len = parsed.blocks[i].ours.length + parsed.blocks[i].theirs.length + 3;
+    spans.push([pos + 1, pos + len]);
+    pos += len;
+  }
+  pos += parsed.outsides[parsed.blocks.length].length;
+  return pos === lineCount ? spans : null;
+}
+
 // line -> ascending positions, for both sides of a block. Charged one step per line.
 export function positionMaps(ours, theirs, tick = makeBudget()) {
   tick(ours.length + theirs.length + 1);
@@ -333,4 +348,29 @@ export function checkSelection(parsed, headLines, tick = makeBudget()) {
   if (dropped) return { ok: true, droppedTheirs: dropped };
   if (sawMarker && !sawOther) return { ok: false, reason: 'marker-line' };
   return { ok: false, reason: sawOther || sawMarker ? 'not-selection' : 'outside-edit' };
+}
+
+// Label-independent: does any conflict block of the marker blob survive in a head blob (`headLines`) with its markers? A block survives
+// when its ours body, a `=======` line and its theirs body sit between an opening and a closing marker line of ANY label (the trial
+// tree writes full commit ids, a real merge writes HEAD / the branch name). The terminator of a body line is compared loosely, so git's
+// added newline after a side's last line cannot hide a block. -> the index of the first surviving block, or -1.
+export function committedBlock(headLines, blocks) {
+  const H = headLines;
+  const same = (a, b) => a === b || a.replace(/\n$/, '') === b.replace(/\n$/, '');
+  const opens = [];
+  H.forEach((l, i) => { if (OPEN.test(l)) opens.push(i); });
+  const body = (at, lines) => {
+    for (let k = 0; k < lines.length; k++) if (at + k >= H.length || !same(H[at + k], lines[k])) return -1;
+    return at + lines.length;
+  };
+  for (let b = 0; b < blocks.length; b++) {
+    for (const i of opens) {
+      const a = body(i + 1, blocks[b].ours);
+      if (a < 0 || a >= H.length || !SEP.test(H[a])) continue;
+      const t = body(a + 1, blocks[b].theirs);
+      if (t < 0 || t >= H.length || !CLOSE.test(H[t])) continue;
+      return b;
+    }
+  }
+  return -1;
 }

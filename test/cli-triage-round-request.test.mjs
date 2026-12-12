@@ -4,14 +4,19 @@
 // Real CLI, real git, a fake gh that remembers the PR's comments (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
+import { readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { floorEnv } from './helpers/floor-env.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { REPO_VIEW } from './helpers/fakegh-env.mjs';
+import { addOrigin } from './helpers/origin.mjs';
 
 const usdTotals = (usd, calls = 1) => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd, calls });
 const summaryComment = (cost) => ({ id: 77, user: { login: 'me' }, body: `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRecord({ repo: 'acme/widgets', pr: 7, branch: 'feat/x', baseRef: 'main' }), ...(cost ? { cost } : {}) })}` });
@@ -140,7 +145,7 @@ test('round-request: why the review is not clean is in plain words: commits that
   w.repo.commit('ci fix');
   const r = ask(w);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.match(r.json.notClean.join(';'), /changed since the last review: 2 commits, 2 files, \d+ lines that fix no item/);
+  assert.match(r.json.notClean.join(';'), /changed since the last review \(the PR's own changes, default-branch merges left out\): 2 commits, 2 files, \d+ lines that fix no item/);
   assert.equal(r.json.recommend, 'extra-round', 'nothing accepted is waiting, so a round is what it takes');
   assert.deepEqual([r.json.discard.count, r.json.discard.anchor], [2, w.state().rounds[1].toHead.slice(0, 12)]);
   w.edit((s) => { s.rounds[1].items[0].final = { decision: 'REJECT', by: 'arbiter', needsHuman: true, reason: 'x', cause: 'low-confidence' }; });
@@ -198,15 +203,48 @@ test('round-request: all the existing refusals stay (label mode, wrong PR, a rou
   assert.equal(allowed.json.summary, undefined);
 });
 
+test('round-request: a state stored under cap 4 after review.max_rounds was lowered to 3 asks for round 4 (the same cap codex-review admits with); state outcome reports the lowered cap (#923)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const clean = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(clean, 0, clean.stderr + clean.stdout);
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  const h3 = w.repo.commit('after the clean round');
+  w.edit((s) => { s.maxRounds = 4; }); // the state was created when review.max_rounds was 4; the config has since been lowered to 3
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.line, `🔁 Extra review round needed #7: round 4 · head ${h3.slice(0, 12)} · repo ${w.slug}`);
+  const o = w.cli(['state', 'outcome']);
+  assert.equal(o.json.maxRounds, 3, 'the reported cap is the one the decision used');
+  assert.equal(o.json.effectiveMaxRounds, 3);
+});
+
+test('round-request: while a round that ran under the old higher cap still needs the owner\'s approval it prints no extra-round line and points to --past (#923)', (t) => {
+  // failure caught: the owner is asked for round 4 first, then codex-review refuses it until round 3 is approved
+  const w = roundWorld(t, { max: 2 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const third = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(third, 0, third.stderr + third.stdout);
+  w.edit((s) => { s.maxRounds = 3; s.rounds[2].admission = 'normal'; }); // round 3 ran as an ordinary round under cap 3; the config has since been lowered to 2
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  w.repo.commit('after round 3');
+  const r = ask(w);
+  assertExit(r, 1);
+  assert.match(r.json.reason, /round 3 ran past review\.max_rounds \(2\) under a higher limit.*round-request --pr 7 --past/);
+  assert.equal(r.json.line, undefined);
+});
+
 // ---- the round trip-wire (#374 PR B): a prompt, not a gate ----------------------------------------------------------------------------------------------------------
 
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
 const WIRE_NOT_FALLING = { review: '  trip_wire_not_falling: 1\n' };
 
-test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, nothing written (state or PR)', (t) => {
+test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, no ask file, nothing posted to the PR; the state gains ONLY the processReviewIssued record for this head/round (#855)', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
-  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const before = [JSON.parse(w.stateText()), JSON.stringify(w.fake.comments())];
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
   assert.deepEqual([r.json.ok, r.json.error], [false, 'trip-wire']);
@@ -216,20 +254,70 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   assert.equal(r.json.line, undefined, 'no round line');
   assert.doesNotMatch(r.stdout, /Extra review round needed/);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
-  assert.match(r.json.processReview.summary, /a prompt, not a gate/);
+  assert.match(r.json.processReview.summary, /a prompt, not a gate: the owner decides, and the usual extra-round words are still needed\./, 'no dialog was issued: the typed words');
+  assert.match(r.json.processReview.summary, /or run one more round \(round-request --after-process-review\)\./);
   assert.match(r.json.processReview.summary, /New accepts per round: 1, 1/);
   assert.match(r.json.processReview.summary, /Rounds: 2 reviewed/);
-  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before);
+  assert.equal(r.json.ask, undefined, 'no ask file is issued');
+  const { processReviewIssued, ...after } = JSON.parse(w.stateText());
+  assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
+  assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
+});
+
+// Failure caught: the tripped --ask refusal issued the Follow up dialog without the discard list and the open ids that "Follow up" needs (revert the discard commits, then defer-fixes --ids).
+test('round-request trip-wire: --ask on a tripped follow-up case carries the follow-up fields with the issued round-v2-follow-up dialog', async (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  const { h1, h2 } = w.atCap();
+  // in process with a temp account home (as test/cli-triage-claude.test.mjs does): the ask is written there, never into the developer's real store
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-trip-home-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const env = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), ...floorEnv(), AI_AGENT: 'claude-code_2-1-323_agent' };
+  const r = await triageRun(['round-request', '--pr', '7', '--ask'], { cwd: w.repo.dir, env, home, managedPaths: [] });
+  assert.equal(r.exitCode, 1, JSON.stringify(r.output));
+  const out = r.output;
+  assert.equal(out.error, 'trip-wire');
+  assert.ok(out.ask, JSON.stringify(out.askSkipped));
+  assert.equal(readAsk(out.ask.askId, { home }).ok, true, 'the ask landed in the temp home');
+  assert.equal(out.dialogVariant, 'round-v2-follow-up');
+  assert.equal(out.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+  assert.equal(out.recommend, 'follow-up');
+  assert.deepEqual(out.open.map((i) => i.id), ['R2-S1']);
+  assert.deepEqual([out.discard.anchor, out.discard.count, out.discard.commits], [h1.slice(0, 12), 1, [`${h2.slice(0, 7)} fix 2`]]);
+  assert.match(out.processReview.summary, /by the click on the dialog below/);
+  assert.doesNotMatch(out.processReview.summary, /usual extra-round words are still needed/, 'an issued dialog: the summary no longer contradicts the Yes click');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   const { h2 } = w.atCap();
+  assertExit(ask(w), 1, 'the process review (the trip-wire refusal) runs first (#855)');
   const r = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
   assert.equal(r.json.tripWire.tripped, true);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
+});
+
+// Failure caught (#855): a controller that skips the process review passes --after-process-review on the first call and the dialog tells the owner "You chose one more round at the process review" for a choice they never made.
+test('round-request --after-process-review is honoured only after the trip-wire refusal ran at this head: a first call, and a record from an older head, are refused', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const first = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(first, 1, first.stderr + first.stdout);
+  assert.equal(first.json.error, 'no-process-review');
+  assert.equal(first.json.line, undefined);
+  assert.equal(first.json.ask, undefined, 'no ask is issued');
+  assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
+  assertExit(ask(w), 1, 'the process review');
+  w.repo.write('src/after-process-review.js', 'export const afterProcessReview = 1;\n');
+  w.repo.commit('fix after the process review');
+  const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(stale, 1, stale.stderr + stale.stdout);
+  assert.equal(stale.json.error, 'no-process-review', 'the record is for the older head');
+  assertExit(ask(w), 1, 'the process review at the new head');
+  const ok = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
 });
 
 test('round-request trip-wire: the hard limit (review.trip_wire_extra_rounds) trips on its own; the smaller of the working-tree and fork-point values applies', (t) => {
@@ -282,7 +370,7 @@ test('round-request trip-wire #549: a base branch GitHub cannot name is shown as
   assert.match(scopeLine(r), /it may over-count.*retry when GitHub answers/);
 });
 
-test('round-request trip-wire #549: a merge of the default branch that conflicted is shown as a round-head measure that may over-count', (t) => {
+test('round-request trip-wire #549/#742: a merge of the default branch that conflicted is shown as measured from the PR\'s own change', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
   w.repo.git(['checkout', '-q', 'main']);
@@ -295,7 +383,28 @@ test('round-request trip-wire #549: a merge of the default branch that conflicte
   w.prHead(merged);
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
-  assert.match(scopeLine(r), /conflict.*round's reviewed head, it may over-count/);
+  assert.match(scopeLine(r), /conflict.*PR's own change/);
+});
+
+// #742: after a GitHub-side update-branch the local origin/main is behind; the process review's fix-scope line must still leave out what main brought in (the cached ref is refreshed first).
+test('round-request trip-wire #742: main merged in cleanly while the local origin/main is stale: main\'s lines are not counted as fix lines', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const bare = addOrigin(t, w.repo);
+  const stale = w.repo.git(['rev-parse', 'main']).trim();
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/from-main.js', Array.from({ length: 300 }, (_, i) => `export const m${i} = ${i};`).join('\n') + '\n');
+  w.repo.commit('main gains a big new file');
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  w.repo.git(['update-ref', 'refs/remotes/origin/main', stale]); // the clone has not fetched since: what `git pull` of the PR branch alone leaves behind
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.prHead(w.repo.git(['rev-parse', 'HEAD']).trim());
+  assert.ok(bare);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.doesNotMatch(scopeLine(r), /from-main|added lines >/, scopeLine(r)); // only the round-2 fix (src/fix2.js, one line) is the fix
+  assert.match(scopeLine(r), /new non-test file: src\/fix2\.js\)/, scopeLine(r));
 });
 
 test('round-request trip-wire #549: a clean measure adds no note to the fix-scope line', (t) => {
@@ -397,9 +506,168 @@ test('round-request nextRound: a main merge with a provable conflict resolution 
   w.repo.commit('own commit after the merge');
   const counted = ask(w);
   assertExit(counted, 0, counted.stderr + counted.stdout);
-  assert.deepEqual([counted.json.nextRound.kind, counted.json.nextRound.sinceReviewed], ['whole-pr', { merges: 1, ownCommits: 1 }]);
+  assert.deepEqual([counted.json.nextRound.kind, counted.json.nextRound.sinceReviewed], ['conflict', { merges: 1, ownCommits: 1 }]);
   assert.match(counted.json.nextRound.resolutionIneligible, /^history-nonmerge/);
-  assert.match(counted.json.summary, /^Prediction: the next round would be a counted whole-PR round; the conflict resolution could not be reviewed alone \(history-nonmerge/m);
+  assert.match(counted.json.summary, /^Prediction: the next round would be a counted round on the PR's own changes since the last reviewed head and its conflict resolutions \(the default branch's commits left out\)[^\n]*\.$/m);
+});
+
+// Failure caught (#716 R1-F1): a typed main merge with no own commit is an uncounted catch-up round, but the ask still said "a counted round" and sent the owner a click for an extra round it does not need.
+const typedMergeWorld = (t) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  w.repo.checkout('main');
+  w.repo.write('src/a.js', aFile(false).replace('v12 = 12', 'v12 = 1200'));
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  try {
+    w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  } catch {
+    w.repo.write('src/a.js', typed);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['commit', '-q', '--no-edit']);
+  }
+  return w;
+};
+
+test('round-request nextRound: a typed main merge with no own commit is a catch-up round: no extra round is asked for, and the reason says it is not counted', (t) => {
+  const w = typedMergeWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+});
+
+// Failure caught (#716 R2-B3): the prediction models the default branch as the target, so for a PR on another base branch (where admission reviews the plain slice and COUNTS the round) round-request refused the ask and codex-review refused round-cap: no way to the owner's grant.
+test('round-request nextRound: a catch-up prediction for a PR that targets another base branch keeps the ask line, worded as conditional', (t) => {
+  const w = typedMergeWorld(t);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'parent', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  assert.match(r.json.summary, /catch-up: .*unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round/);
+  assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
+});
+
+// #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
+// 232 files, 13405 lines for one function and three tests). Failure caught: the owner is told a tiny PR is huge because main moved.
+const changedLine = (r) => r.json.notClean.find((l) => l.startsWith('changed since the last review'));
+const ownRe = (commits, files) => new RegExp(`^changed since the last review \\(the PR's own changes, default-branch merges left out\\): ${commits}, ${files}, \\d+ lines? that fix no item$`);
+// The last reviewed head is h2 (every item deferred), then one own commit (src/c.js) on the branch.
+function ownCountWorld(t) {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  return w;
+}
+const ownCommit = (w) => {
+  w.repo.write('src/c.js', 'export const c = 1;\n');
+  w.repo.commit('own commit');
+};
+const mainAddsThreeFiles = (w) => {
+  w.repo.checkout('main');
+  for (const n of ['m1', 'm2', 'm3']) w.repo.write(`src/${n}.js`, `export const ${n} = 1;\n`);
+  w.repo.commit('main adds three files');
+  w.repo.checkout('feat/x');
+};
+
+test('round-request changed-since #423: a clean main merge bringing 3 files plus one own commit counts 1 commit, 1 file', (t) => {
+  const w = ownCountWorld(t);
+  ownCommit(w);
+  mainAddsThreeFiles(w);
+  w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), ownRe('1 commit', '1 file'));
+});
+
+test('round-request changed-since #423: after a conflicting merge the own commit and the resolved file are counted, not main\'s changes', (t) => {
+  const w = ownCountWorld(t);
+  ownCommit(w);
+  mainAddsThreeFiles(w);
+  mergeConflictingMain(w);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), ownRe('1 commit', '2 files'));
+});
+
+test('round-request changed-since #423: a merge-only conflict catch-up says 0 own commits, a conflict resolution, and counts the resolved file', (t) => {
+  const w = ownCountWorld(t);
+  mainAddsThreeFiles(w);
+  mergeConflictingMain(w);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), /^changed since the last review: 0 own commits \(a default-branch merge and its conflict resolution\), 1 file, \d+ lines? that fix no item$/);
+});
+
+test('round-request changed-since #423: a clean merge-only catch-up counts nothing as the PR\'s own', (t) => {
+  const w = ownCountWorld(t);
+  mainAddsThreeFiles(w);
+  w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), /^changed since the last review: 0 own commits \(default-branch merges only\), 0 files, 0 lines that fix no item$/);
+});
+
+test('round-request changed-since #423: with a whole-PR round owed one new own commit still counts as 1 commit (the increment, not the whole PR)', (t) => {
+  const w = ownCountWorld(t);
+  w.edit((s) => {
+    s.version = Math.max(s.version, 5);
+    s.rounds[0].substitute = { agent: 'substitute-opus' };
+    s.rounds[0].risk = 'low';
+    s.rounds[1].risk = 'high';
+  });
+  ownCommit(w);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.nextRound.kind, 'merge-base');
+  assert.match(changedLine(r), ownRe('1 commit', '1 file'));
+});
+
+test('round-request changed-since #423: a stacked PR (base is not the default branch) keeps the raw counts and wording', (t) => {
+  const w = ownCountWorld(t);
+  ownCommit(w);
+  mainAddsThreeFiles(w);
+  w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'parent', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), /^changed since the last review: 3 commits, 4 files, \d+ lines? that fix no item$/);
+});
+
+test('round-request changed-since #423: a base branch GitHub cannot name keeps the raw counts', (t) => {
+  const w = ownCountWorld(t);
+  ownCommit(w);
+  mainAddsThreeFiles(w);
+  w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  w.fake.setScript([
+    { match: '^pr view 7 --json baseRefName$', code: 1, stderr: 'GraphQL: could not resolve' },
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'main', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), /^changed since the last review: 3 commits, 4 files, \d+ lines? that fix no item$/);
+});
+
+test('round-request changed-since #423: a trusted PR whose only merge since the last review is a foreign topic branch keeps the raw counts', (t) => {
+  const w = ownCountWorld(t);
+  w.repo.git(['checkout', '-q', '-b', 'topic', 'main']);
+  w.repo.write('src/topic.js', 'export const topic = 1;\n');
+  w.repo.commit('topic work');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '-m', 'Merge topic into feat/x', 'topic']);
+  ownCommit(w);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(changedLine(r), /^changed since the last review: 3 commits, 2 files, \d+ lines? that fix no item$/);
 });
 
 // Failure caught: the alternative promised a free recording after a CONFLICTING merge; the conflict keeps the PR whole-PR and the reverted commits stay in the history, so the round is counted.
@@ -412,7 +680,7 @@ test('round-request nextRound: after a conflicting merge the alternative does no
   mergeConflictingMain(w);
   const r = ask(w);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.deepEqual([r.json.nextRound.previousClean, r.json.nextRound.sinceReviewed, r.json.nextRound.kind], [true, { merges: 1, ownCommits: 1 }, 'whole-pr']);
+  assert.deepEqual([r.json.nextRound.previousClean, r.json.nextRound.sinceReviewed, r.json.nextRound.kind], [true, { merges: 1, ownCommits: 1 }, 'conflict']);
   assert.match(r.json.nextRound.alternative, /that does not make the next round free here: .* a counted round would still follow$/);
   assert.doesNotMatch(r.json.nextRound.alternative, /free base-only recording/);
 });
@@ -721,4 +989,26 @@ test('round-request longReview: the trip-wire\'s process review shows the same l
   assert.match(r.json.processReview.summary, /^Recommended: stop and park or split\. Options: /m);
   assert.equal(r.json.longReview.blockingLoop, true);
   assert.equal(r.json.longReview.recommended, 'stop and park or split', 'the trip-wire refusal carries the word the normal answer carries');
+});
+
+// Failure caught (#848): after the owner chose "one more round" at the process review, the blocking-loop dialog's FIRST option was "No, stop and park (Recommended)", so the owner's first click parked the PR they had just chosen to continue.
+test('round-request --after-process-review in a blocking loop issues round-v2-chosen (Yes first, no recommendation); the flag without a trip, and a plain run, change nothing', (t) => {
+  const tripped = roundWorld(t, { review: '  trip_wire_extra_rounds: 1\n' });
+  tripped.atCap();
+  withRounds(tripped, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const refused = ask(tripped);
+  assertExit(refused, 1, refused.stderr + refused.stdout);
+  const after = tripped.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(after, 0, after.stderr + after.stdout);
+  assert.equal(after.json.longReview.blockingLoop, true);
+  assert.equal(after.json.dialogVariant, 'round-v2-chosen', 'the owner already chose another round: the dialog must not put Park first');
+  assert.match(after.json.longReview.recommended, /stop and park/, 'the summary still recommends stopping; only the dialog stops contradicting the owner\'s choice');
+
+  const untripped = roundWorld(t, NO_WIRE);
+  untripped.atCap();
+  withRounds(untripped, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const flagOnly = untripped.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(flagOnly, 0, flagOnly.stderr + flagOnly.stdout);
+  assert.equal(flagOnly.json.tripWire, undefined);
+  assert.equal(flagOnly.json.dialogVariant, 'round-v2-park', 'no trip, no process review: the flag alone changes nothing');
 });

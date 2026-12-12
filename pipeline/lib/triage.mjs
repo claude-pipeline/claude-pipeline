@@ -3,10 +3,15 @@
 // this file does. Everything is pure: functions return new values and never mutate their inputs.
 import { createHash } from 'node:crypto';
 import { CATEGORIES } from './codex.mjs';
-import { MIN_FABLE, compareVersions, parseModelId } from './model-floor.mjs';
+import { MIN_FABLE, MIN_OPUS, checkOpusModels, compareVersions, parseModelId } from './model-floor.mjs';
 import { isSensitivePath, regressionOnlyFor, threatModelsFor } from './risk.mjs';
 import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './state.mjs';
 import { wholePrOwed } from './review-route.mjs';
+import { proofEfforts } from './substitute-proof.mjs';
+import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
+
+// The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
+export { RULING_WHY };
 
 export const SECURITY_CATEGORIES = ['security', 'auth', 'permissions', 'data-integrity', 'data-loss'];
 export const BUCKETS = ['BLOCKING', 'SUGGESTION', 'WORTH_CONSIDERING'];
@@ -183,14 +188,15 @@ export function fableFindingItems(findings, round, { transcript = null, fingerpr
   return findings.map((f, i) => {
     const defersBlockingSecurity = f.bucket === 'BLOCKING' && SECURITY_CATEGORIES.includes(f.category) && f.ruling === 'FOLLOW-UP';
     let final = { decision: f.ruling, by: 'arbiter', needsHuman: false, reason: f.reasoning };
-    if (f.confidence === 'low') final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence' };
+    const sob = f.ruling === 'FOLLOW-UP' ? sameOnBaseOf(f, regression ?? {}) : null;
+    // a same-on-base claim the whole-PR diff disproves (sob.waive false) waits for a human whatever the bucket or category (the arbiter files its own findings as SUGGESTION), and never stores the scope;
+    // the contradiction is kept as its own marker (final.scopeContradicted), whatever reason the final shows
+    const contradicted = f.scope === SAME_ON_BASE && sob !== null && sob.waive !== true;
+    if (f.confidence === 'low') final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted };
     else {
       const oom = f.scope === OUT_OF_MODEL && f.ruling === 'FOLLOW-UP' ? outOfModelOf(f, { models, files: diffFiles }) : null;
-      const sob = f.ruling === 'FOLLOW-UP' ? sameOnBaseOf(f, regression ?? {}) : null;
       const waived = oom?.waive === true || (sob?.waive === true && f.scope === SAME_ON_BASE);
-      // a same-on-base claim the whole-PR diff disproves (sob.waive false) waits for a human whatever the bucket or category (the arbiter files its own findings as SUGGESTION), and never stores the scope
-      const contradicted = f.scope === SAME_ON_BASE && sob !== null && sob.waive !== true;
-      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : 'same-on-base scope contradicted by the PR diff (added, renamed or binary file, a line the PR adds, or a finding with no line)', cause: 'security-dismissal' };
+      if ((defersBlockingSecurity && !waived) || contradicted) final = { decision: f.ruling, by: 'arbiter', needsHuman: true, reason: defersBlockingSecurity ? 'would defer a blocking security/data finding' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted };
       else final = { ...final, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(f.scope === SAME_ON_BASE ? { scope: SAME_ON_BASE } : {}) }) };
     }
     const item = {
@@ -249,11 +255,26 @@ const fableModelsOf = (r, { threshold = MIN_FABLE, allow = [] } = DEFAULT_GATE) 
   }
   return { stale, current };
 };
+const FULL_SHA = /^[0-9a-f]{40}$/;
+// The label 'whole-pr' counts only with the range `arbiter needed` stored for a whole-PR pass (writeFableDiff: the round's fork point..its head): a stored range that is a slice (or not a range) is not one. A round
+// that stored no range AND has no `reviewer` KEY (an older install's, which stored neither; a present key, even null, is a modern record) keeps its label: `needed` stores reviewer and range together, so a round with a reviewer and no
+// range is a modern record that lost it. Both ends are full commit ids and the range ends at the round's own toHead, as an ANCHOR too (one that stops short leaves the commits after it unread, and the coverage rule
+// (arbiter.mjs, R1-B2) skips a round that changed no sensitive file). As an ANCHOR (no `first`) the START is also compared against a recorded forkPoint. To SUPERSEDE (`first` = the first round, the fork-point fallback
+// writeFableDiff uses) the whole range `writeFableDiff` gave the pass must match: start = forkPoint ?? first.reviewBase.
+const wholePrRangeOk = (r, first) => {
+  const range = r.arbiter?.range;
+  if (range === undefined) return !('reviewer' in (r.arbiter ?? {}));
+  const isId = (v) => typeof v === 'string' && FULL_SHA.test(v);
+  if (!(isId(range?.from) && isId(range.to) && range.to === r.toHead)) return false;
+  if (first === undefined) return (r.forkPoint ?? '') === '' || range.from === r.forkPoint;
+  const start = r.forkPoint ?? first.reviewBase;
+  return isId(start) && range.from === start;
+};
 // A later proven pass that supersedes older ones: every Fable id in it is at or above the threshold, and it reviewed the WHOLE PR
 // (round.arbiter.scope 'whole-pr', stored when arbiter needed wrote the diff). A round without the stored scope is not one.
-const supersedes = (r, gate) => {
+const supersedes = (r, gate, rounds = []) => {
   const { stale, current } = fableModelsOf(r, gate);
-  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr';
+  return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r, rounds[0] ?? {});
 };
 // The proven Fable rounds whose recorded Fable model is below the threshold and that no LATER whole-PR pass at or above it replaced:
 // [{ round, models }] in round order. review-complete and the final gate refuse a PR while this is non-empty; `state fable-refresh` is the way out.
@@ -264,7 +285,7 @@ export function staleFableRounds(state, gate = DEFAULT_GATE) {
     if (!isProvenFableRound(r)) continue;
     const { stale } = fableModelsOf(r, gate);
     if (stale.length === 0) continue;
-    if (rounds.some((later) => later.n > r.n && supersedes(later, gate))) continue;
+    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;
@@ -276,6 +297,98 @@ export const staleFableReason = (stale, pr, threshold = MIN_FABLE) => `the Fable
 // A proven Fable pass that is not below the threshold (any scope; a proof that recorded no Fable id counts as it always did): the passes below it do
 // not count for arbiter.mjs#writeFableDiff's "the first pass reviews the whole PR" rule, so the first fresh-model pass after old ones reads everything.
 export const provenNotStale = (r, gate = DEFAULT_GATE) => isProvenFableRound(r) && fableModelsOf(r, gate).stale.length === 0;
+
+// ---- who reviewed a Fable-lane round: Fable, or Opus on an ordinary later round (review.later_rounds_reviewer) ----------------------------------------------------
+// The model ids a proven round records. A Fable-model round: ANY claude-fable-* id, whatever its version (history, not currency: staleFableRounds keeps currency).
+const modelIdsOf = (r) => Object.keys(r?.modelProof?.models && typeof r.modelProof.models === 'object' ? r.modelProof.models : {});
+const FABLE_ID = /^claude-fable(-|$)/;
+const OPUS_ID = /^claude-opus(-|$)/;
+export const hasFableModel = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => FABLE_ID.test(id));
+export const isOpusRound = (r) => isProvenFableRound(r) && modelIdsOf(r).some((id) => OPUS_ID.test(id));
+// An anchor round: a Fable-model round that read the WHOLE PR (stored arbiter.scope 'whole-pr': the first pass, a refresh, a stale replacement). An Opus round needs an earlier one.
+export const isAnchorRound = (r) => hasFableModel(r) && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r);
+// A round whose first review was an Opus substitute (the Codex stand-in), or one of whose items a substitute-opus second-reviewed: Opus must not also be the arbiter there.
+export const reviewedByOpusSubstitute = (r) => (isSubstituteRound(r) && r.substitute?.agent !== 'substitute-fable')
+  || (Array.isArray(r?.items) && r.items.some((i) => i?.secondReview?.by === 'substitute-opus'));
+// The round-fact part of the later-rounds reviewer rule (an Opus pass may review an ordinary later round only when ALL hold; anything else is Fable): pure, run by `arbiter needed` to choose and by `arbiter apply` to
+// re-check from the round itself (never from the stored choice). `scope`: what the pass reads; `range`: { from, to } it was given; `forcedFable`: --reviewer fable.
+// -> null (eligible) | { code: 'opus-not-eligible' | 'range-mismatch', reason }.
+export function opusRoundProblem(state, round, { scope, range, forcedFable = false }) {
+  const no = (reason, code = 'opus-not-eligible') => ({ code, reason });
+  if (forcedFable) return no('forced by --reviewer fable');
+  if (scope !== 'round') return no('a whole-PR pass');
+  if (round.reviewBaseKind !== 'previous') return no(`review base kind ${JSON.stringify(round.reviewBaseKind ?? null)} (only a plain previous-round slice may go to Opus)`);
+  if (round.wholePr === true) return no('a whole-PR round');
+  if (round.resolutionOnly === true) return no('resolution-only round');
+  if (round.fableRefresh === true) return no('fable refresh round');
+  if (reviewedByOpusSubstitute(round)) return no('its first review was an Opus substitute');
+  const rounds = state?.rounds ?? [];
+  const before = rounds[rounds.findIndex((r) => r.n === round.n) - 1];
+  const isId = (v) => typeof v === 'string' && FULL_SHA.test(v);
+  // Every end of the comparison is a full commit id (a null / missing / blank start on both sides must not compare equal: `arbiter apply` could not list such a range).
+  if (before === undefined || !isId(round.fromHead) || !isId(round.toHead) || !isId(before.toHead) || !isId(round.reviewBase) || !isId(range?.from) || !isId(range.to) || range?.from !== round.fromHead || before.toHead !== round.fromHead || range?.to !== round.toHead || round.reviewBase !== round.fromHead) {
+    return no("the range is not the previous round's head to this round's head", 'range-mismatch');
+  }
+  if (!rounds.some((r) => r.n < round.n && isAnchorRound(r))) return no('no earlier Fable whole-PR review round');
+  return null;
+}
+
+// Which Claude stands in for Codex on an item's second review: Fable on a round the Opus arbiter proved (a substitute-opus verdict there would make reviewedByOpusSubstitute refuse
+// a proof already made, and a proven round cannot be re-applied), else the risk-based pick.
+export const secondReviewAgentFor = (state, round) => (isOpusRound(round) ? 'substitute-fable' : substituteAgentFor(maxRiskOf(state)));
+
+// Why a recorded Fable-lane review does not stand as to WHO reviewed it, re-judged from the state at every gate (reviewEligibilityProblems): [string], one per problem.
+// Every proven Fable review round holds model ids of ONE family (fable or opus); an Opus round stored reviewer 'opus' and scope 'round', has an EARLIER anchor round and no Opus
+// substitute first review; Opus evidence on a round that needed no Fable is a problem; an Opus round anywhere needs an anchor round in the PR. Legacy rounds carry Fable ids only and pass.
+// What `arbiter apply` required of an Opus proof is re-judged too (a restored state can hold what apply would refuse): every Opus id at or above MIN_OPUS and a plain previous-round slice (reviewBaseKind
+// 'previous'). A later whole-PR Fable pass at the current threshold re-reviews the PR and clears both, the way it clears a stale Fable proof (staleFableRounds): `state fable-refresh`.
+// A proven round with no model id is flagged only when its `needed` stored a reviewer (this version's); an older round passes as it always did.
+// The proven Opus rounds that need a whole-PR Fable re-review and that no later whole-PR pass at or above `gate` replaced yet: [{ round, models, reasons }] in round order. ONE list for the gates
+// (reviewerProofProblems), `state fable-refresh` (admission) and `arbiter needed` (writeFableDiff: a pass made while one is unreplaced reads the whole PR, or it could never replace it). A round needs it when an
+// Opus id is older than MIN_OPUS or unreadable, or when the pure facts `arbiter apply` required (opusRoundProblem: a plain previous-head..head slice, no refresh / resolution-only / whole-PR round) no longer
+// hold on the stored scope and range. What reviewerProofProblems refuses outright (not round-scoped, no anchor, an Opus substitute first review) is left to it: a refresh does not clear those.
+export function opusRoundsNeedingReview(state, gate = DEFAULT_GATE) {
+  const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
+  const out = [];
+  for (const r of rounds) {
+    if (!isOpusRound(r)) continue;
+    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
+    const opus = modelIdsOf(r).filter((id) => OPUS_ID.test(id));
+    const seen = checkOpusModels(opus);
+    const reasons = [];
+    if (seen.older.length > 0 || seen.unparseable.length > 0) reasons.push(`the Opus proof (${[...seen.older, ...seen.unparseable].join(', ')}) is older than ${MIN_OPUS} or unreadable`);
+    if (r.arbiter?.scope === 'round' && rounds.some((a) => a.n < r.n && isAnchorRound(a)) && !reviewedByOpusSubstitute(r)) {
+      const facts = opusRoundProblem(state, r, { scope: 'round', range: r.arbiter.range, forcedFable: r.arbiter.forcedFable === true });
+      if (facts !== null) reasons.push(`an Opus proof of a round that does not qualify for Opus (${facts.reason})`);
+    }
+    if (reasons.length > 0) out.push({ round: r.n, models: [...opus].sort(), reasons });
+  }
+  return out;
+}
+
+export function reviewerProofProblems(state, gate = DEFAULT_GATE) {
+  const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
+  const out = [];
+  for (const r of rounds) {
+    const ids = modelIdsOf(r);
+    if ((r?.arbiter?.reviewer === 'opus' || ids.some((id) => OPUS_ID.test(id))) && r.fableRequired !== true) out.push(`round ${r.n}: Opus review evidence on a round that did not need the Fable pass`);
+    if (!isProvenFableRound(r)) continue;
+    const fable = ids.filter((id) => FABLE_ID.test(id));
+    const opus = ids.filter((id) => OPUS_ID.test(id));
+    if ((ids.length === 0 && typeof r.arbiter?.reviewer === 'string') || (ids.length > 0 && (fable.length + opus.length !== ids.length || (fable.length > 0 && opus.length > 0)))) {
+      out.push(`round ${r.n}: the proven Fable review records ${ids.length === 0 ? 'no model' : `models of mixed or other families (${ids.join(', ')})`}`);
+    }
+    if (opus.length === 0) continue;
+    if (r.arbiter?.reviewer !== 'opus') out.push(`round ${r.n}: an Opus proof, but the round does not store reviewer opus`);
+    if (r.arbiter?.scope !== 'round') out.push(`round ${r.n}: an Opus proof of a pass that is not round-scoped`);
+    if (!rounds.some((a) => a.n < r.n && isAnchorRound(a))) out.push(`round ${r.n}: an Opus review before any Fable whole-PR review`);
+    if (reviewedByOpusSubstitute(r)) out.push(`round ${r.n}: an Opus review of a round whose first review was an Opus substitute`);
+  }
+  const fix = `run \`pipeline state fable-refresh${state?.pr === undefined ? '' : ` --pr ${state.pr}`}\` (one extra Fable pass that re-reviews the whole PR; it is not counted against review.max_rounds)`;
+  for (const e of opusRoundsNeedingReview(state, gate)) for (const reason of e.reasons) out.push(`round ${e.round}: ${reason}: ${fix}`);
+  if (rounds.some(isOpusRound) && !rounds.some(isAnchorRound)) out.push('an Opus review round, but no Fable whole-PR review round in this PR');
+  return out;
+}
 
 // The proven Fable rounds that count as current ONLY because of an owner allowance (an id the parser cannot read) or a hold below MIN_FABLE (an id older
 // than MIN_FABLE that the lowered threshold admits): [{ round, via: 'allow' | 'hold', id }] in round order. A round that is stale is not listed (the refusal
@@ -403,6 +516,9 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
       item.bucket === 'BLOCKING' &&
       SECURITY_CATEGORIES.includes(item.category) &&
       (r.ruling === 'REJECT' || r.ruling === 'FOLLOW-UP');
+    // see fableFindingItems: a same-on-base claim the diff disproves parks for a human whatever the bucket or category, and is marked as such on the final
+    const sob = r.ruling === 'FOLLOW-UP' || r.ruling === 'REJECT' ? sameOnBaseOf(item, regression ?? {}) : null;
+    const contradicted = r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' && sob !== null && sob.waive !== true;
     if (!proofOk) {
       // The ruling is not provably from Fable, so it must not steer the decision: fall back to the
       // judge's (a human decides anyway). With no judge on record the ruling is all there is.
@@ -423,15 +539,12 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
         cause: 'invalid-arbiter',
       };
     } else if (r.confidence === 'low') {
-      next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence' };
+      next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: 'arbiter low confidence', cause: 'low-confidence', scopeContradicted: contradicted };
     } else {
       const oom = r.scope === OUT_OF_MODEL && r.ruling === 'FOLLOW-UP' ? outOfModelOf(item, { models, files: diffFiles }) : null;
-      const sob = r.ruling === 'FOLLOW-UP' || r.ruling === 'REJECT' ? sameOnBaseOf(item, regression ?? {}) : null;
       const waived = oom?.waive === true || (sob?.waive === true && r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP');
-      // see fableFindingItems: a same-on-base claim the diff disproves parks for a human whatever the bucket or category
-      const contradicted = r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' && sob !== null && sob.waive !== true;
       if ((dismissesBlockingSecurity && !waived) || contradicted) {
-        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : 'same-on-base scope contradicted by the PR diff (added, renamed or binary file, a line the PR adds, or a finding with no line)', cause: 'security-dismissal' };
+        next.final = { decision: r.ruling, by: 'arbiter', needsHuman: true, reason: dismissesBlockingSecurity ? 'would dismiss a blocking security/data item' : SCOPE_CONTRADICTED_REASON, cause: 'security-dismissal', scopeContradicted: contradicted };
       } else {
         next.final = { decision: r.ruling, by: 'arbiter', needsHuman: false, reason: r.reasoning, ...(oom === null ? {} : { outOfModel: oom.name }), ...(sob === null ? {} : { sameOnBase: sob.name, ...(r.scope === SAME_ON_BASE && r.ruling === 'FOLLOW-UP' ? { scope: SAME_ON_BASE } : {}) }) };
       }
@@ -449,6 +562,8 @@ export function applyRulings(items, rulings, { proofOk, transcript, proofCause, 
 export const MALFUNCTION_CAUSES = ['model-proof', 'invalid-arbiter', 'invalid-judge', 'stale-model', 'stale-terminal'];
 // 'round-cap': an accepted fix taken out of the PR at the round limit and filed as a follow-up (applyRoundCapDefer). A judgement the owner can re-make, not a malfunction.
 export const ROUND_CAP_CAUSE = 'round-cap';
+// The reason of the needs-human final a contradicted "same on base" scope leaves when nothing else parked it (settle / arbiter apply); the contradiction itself is `final.scopeContradicted`.
+export const SCOPE_CONTRADICTED_REASON = 'same-on-base scope contradicted by the PR diff (added, renamed or binary file, a line the PR adds, or a finding with no line)';
 const NEEDS_HUMAN_CAUSES = [...MALFUNCTION_CAUSES, 'low-confidence', 'security-dismissal', 'test-security', ROUND_CAP_CAUSE];
 // The reason strings of states written before `cause` existed.
 const LEGACY_CAUSES = [
@@ -491,7 +606,7 @@ const claudeFinalIsAccept = (item) => isProtectedFinal(item) && item.final.decis
 const claudeDismissal = (item) => isClaudeRuled(item) && item.final.decision !== 'ACCEPT' && item.final.needsHuman !== true;
 // A final the writers may still reopen (a second review, a Claude ruling): one waiting for a human, or a Claude dismissal. Anything else is settled.
 export const finalIsReopenable = (item) => item.final?.needsHuman === true || claudeDismissal(item);
-const RERUN = 're-run the judge/arbiter (\`arbiter needed\`) so it answers again, or rule ACCEPT';
+export const RERUN ='re-run the judge/arbiter (\`arbiter needed\`) so it answers again, or rule ACCEPT';
 
 // Why a second review (Codex) may not be run for this item, or null. Not for what is settled, built, already reviewed, or a malfunction.
 export function secondReviewRefusal(item) {
@@ -694,6 +809,84 @@ export const isDeferrableAccept = (item) => item?.final?.decision === 'ACCEPT' &
   && DEFERRABLE_ACCEPT_BY.includes(item.final.by) && !isTestAccept(item.final) && !isOwnerRuled(item) && !isProtectedFinal(item) && !isRoundCapDeferral(item);
 export const isOwnerDeferral = (item) => isObject(item?.final?.ownerDeferral);
 
+// Why this ruling may not be recorded, or null. `owner-ruling` exists for ONE case: the owner confirmed in chat what to do with an item that is waiting for a human. It is not a way to reopen an
+// item somebody already settled. Shared by `owner-ruling` and by rulingRecommendationRefusal (a recommendation is shown only for a ruling the click could record).
+export function ownerRulingRefusal(item, id, round, decision) {
+  if (item === undefined) return `no item ${id} in round ${round}`;
+  // #559: an unimplemented ACCEPT of the arbiter, the judge or the cache is not waiting for a human; the owner may only DEFER it (FOLLOW-UP: the fix goes to an issue). REJECT and ACCEPT stay refused.
+  if (isDeferrableAccept(item)) {
+    return decision === 'FOLLOW-UP' ? null : `${id} does not need a human decision (an owner ruling cannot reopen a settled item); an arbiter/judge ACCEPT that is not fixed yet may only be deferred (FOLLOW-UP) by an owner ruling, not ${decision === 'ACCEPT' ? 're-accepted' : 'rejected'}`;
+  }
+  // The owner may rule on an item waiting for a human, or (E6) override a Claude or forced final that is not implemented yet.
+  const protectedFinal = isProtectedFinal(item);
+  if (item.final?.needsHuman !== true && !protectedFinal) return `${id} does not need a human decision (an owner ruling cannot reopen a settled item)`;
+  if (item.final?.needsHuman !== true && item.implemented === true) return `${id} is already implemented (an owner ruling cannot reopen it)`;
+  return null;
+}
+
+// May the ruling dialog show "Claude recommends <decision> all" for these items (cp #771, #944)? The controller researches the items and picks the decision; this decides only whether that recommendation
+// may be SHOWN. -> a reason string (refused) or null. `decision` is 'ACCEPT' | 'FOLLOW-UP' | 'REJECT'; `code` is the RULING_WHY code and is REQUIRED for FOLLOW-UP (a missing one is a refusal, so a caller that
+// predates it cannot silently skip the severity rules). `ctx` = the inputs round-request / defer-fixes give itemSeverity (state, config, the reviewed diff's files, the trusted baseConfig).
+//  1. every id passes the SAME check `owner-ruling` applies (so the click could record it);
+//  2. ACCEPT is never a dismissal: rule 1 only;
+//  3. FOLLOW-UP 'minor-later' (the row says the pipeline rates it low): only when EVERY item is low severity (itemSeverity fails closed on BLOCKING, non-allowlisted categories, sensitive paths, same-file
+//     serious items, an unknown diff or config) AND is either an open deferrable ACCEPT or waits for a human with the plain 'low-confidence' cause (never a malfunction, security-dismissal, test-security or unknown one);
+//  4. FOLLOW-UP 'fix-separately' and REJECT (Claude's own rating, no severity claim): only items that wait for a human (any final decision) or, for 'fix-separately', an open deferrable ACCEPT (the owner's
+//     deferral) that is LOW severity (#956: the 'minor-later' bar; a serious accepted fix gets the neutral dialog, the owner can still click Follow-up all); never an implemented one, one waiting on a malfunction, one a second review says ACCEPT for, a round-cap deferral, or ('fix-separately') one whose same-on-base scope the PR diff contradicted;
+//  5. anything else (an unknown decision, or a FOLLOW-UP code that is not one of those two) is refused.
+const FOLLOW_UP_CODES = ['minor-later', 'fix-separately'];
+export function rulingRecommendationRefusal(items, decision, ctx = {}, code = undefined) {
+  if (decision !== 'ACCEPT' && decision !== 'FOLLOW-UP' && decision !== 'REJECT') return 'only "accept", "follow-up" and "reject" may be recommended';
+  if (decision === 'FOLLOW-UP' && !FOLLOW_UP_CODES.includes(code)) return `a recommendation to follow up needs one of the codes ${FOLLOW_UP_CODES.join(' | ')}`;
+  if (!Array.isArray(items) || items.length === 0) return 'no item to recommend a ruling for';
+  for (const item of items) {
+    const why = ownerRulingRefusal(item, item?.id, null, decision);
+    if (why !== null) return why;
+  }
+  if (decision === 'ACCEPT') return null;
+  if (decision === 'REJECT' || code === 'fix-separately') {
+    for (const item of items) {
+      const waits = item.final?.needsHuman === true;
+      if (isRoundCapDeferral(item)) return `${item.id} was deferred past the round limit, which only the owner's typed ruling can reopen`;
+      if (!waits && !(code === 'fix-separately' && isDeferrableAccept(item))) {
+        return `${item.id} is not waiting for a human decision${decision === 'REJECT' ? '' : ' (and is not an accepted fix the owner raised the deferral of)'}, so Claude's own rating of it is not asked for`;
+      }
+      if (item.implemented === true) return `${item.id} is already implemented, so a recommendation to ${decision === 'REJECT' ? 'reject' : 'follow up'} (drop or move the built fix) would be wrong`;
+      if (code === 'fix-separately' && !waits) {
+        let severity;
+        try {
+          severity = itemSeverity(item, ctx);
+        } catch (err) {
+          return `severity could not be judged (${asciiLine(err?.message, 120)})`;
+        }
+        if (severity.level !== 'low') return `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`;
+      }
+      if (waits && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`;
+      if (item.secondReview?.decision === 'ACCEPT') return `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`;
+      // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
+      // without a boolean marker cannot be told apart from a contradicted one: fail closed (every current writer stores the boolean, true or false)
+      const unmarked = waits && item.final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause(item)) && typeof item.final.scopeContradicted !== 'boolean'; // (R3-F1: the released writer checked confidence first, so a contradicted scope left no trace on a low-confidence final either)
+      if (code === 'fix-separately' && waits && (item.final.scopeContradicted === true || item.final.reason === SCOPE_CONTRADICTED_REASON)) return `${item.id} waits because the PR diff contradicted its "same on base" scope (the pipeline has evidence it is this PR's change), which a follow-up row would deny`;
+      if (code === 'fix-separately' && unmarked) return `${item.id} waits on an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`;
+    }
+    return null;
+  }
+  for (const item of items) {
+    // R1-B3: an ACCEPT whose fix is already in the PR (a low-confidence one still waiting for a human) is not "fix it later"; FOLLOW-UP would also drop the built fix from the fix review.
+    if (item.implemented === true) return `${item.id} is already implemented, so a recommendation to follow up (fix it later) would be wrong`;
+    let severity;
+    try {
+      severity = itemSeverity(item, ctx);
+    } catch (err) {
+      return `severity could not be judged (${asciiLine(err?.message, 120)})`;
+    }
+    if (severity.level !== 'low') return `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`;
+    if (isDeferrableAccept(item)) continue;
+    if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') return `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`;
+  }
+  return null;
+}
+
 // ---- cache and light lane -------------------------------------------------------------------
 
 // A ruled item is not reopened unless its code changed (the fingerprint covers file, title and excerpt) AND it is the
@@ -790,8 +983,9 @@ export function markLightLane(items) {
 // maxRounds. Nor does a round that is only the resolution of a merge conflict with the base branch (resolutionOnly: git.mjs#
 // resolutionReviewBase proved the resolver only chose lines the two sides already had). That one IS a real review (Codex, triage
 // and Fable all run), only the cap is waived. Nor does a Fable refresh round (fableRefresh: state fable-refresh re-runs ONLY the Fable pass on a head
-// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Only the other rounds are counted by the cap.
-export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true;
+// whose Fable proof is older than MIN_FABLE; it asks Codex nothing). Nor does a catch-up round (catchUp, #716: a fully reviewed 'conflict' round with no own commit, no non-text conflict,
+// no accepted item waiting for its fix and at most 20 added lines: review-round.mjs#isCatchUp). Only the other rounds are counted by the cap.
+export const countsTowardCap = (r) => r?.baseOnly !== true && r?.resolutionOnly !== true && r?.fableRefresh !== true && r?.catchUp !== true;
 export const reviewedRoundCount = (state) => (state?.rounds ?? []).filter(countsTowardCap).length;
 
 // ---- owner-granted rounds (the pure side; the owner's records are looked up by the caller and INJECTED) ---------------------------
@@ -813,12 +1007,20 @@ const grantedRetained = (state) => (state?.rounds ?? []).filter((r) => countsTow
 
 // The counted ordinal (1-based) the automatic extra round took, or null. It is the counted round at max + 1 that no owner grant admitted:
 // recorded `admission: 'auto-extra'`, or (a state written before admission was recorded) no admission and no ownerGrant.
+// A state whose rounds ran under a higher review.max_rounds than `configuredMax` (#923): the higher cap (the highest of the recorded capLoweredFrom and the
+// stored maxRounds that is an integer above the configured one, within the config range 1..5), else null. Both fields come from the state being checked, so
+// neither is believed outside that range. Such a round with no admission field was an ordinary round, not the automatic extra.
+export function higherCapOf(state, configuredMax) {
+  const above = [state?.capLoweredFrom, state?.maxRounds].filter((v) => Number.isInteger(v) && v > configuredMax && v <= 5);
+  return above.length === 0 ? null : Math.max(...above);
+}
 export function autoExtraOrdinal(state) {
   const max = state?.maxRounds;
   if (!Number.isFinite(max)) return null;
   const r = (state?.rounds ?? []).filter(countsTowardCap)[max];
   if (r === undefined || (r.ownerGrant !== undefined && r.ownerGrant.past !== true)) return null;
-  return r.admission === 'auto-extra' || r.admission === undefined ? max + 1 : null;
+  if (r.admission === 'auto-extra') return max + 1;
+  return r.admission === undefined && higherCapOf(state, max) === null ? max + 1 : null;
 }
 
 // The rounds whose new accepts still wait for a round that reviews their fixes: from the end back through the rounds that
@@ -919,13 +1121,13 @@ export function roundOutcome(state, { grants, head } = {}) {
   };
 }
 
-// How may round `n` start? -> { admission, problem }. admission: 'uncounted' (baseOnly / resolutionOnly / fableRefresh: never capped, never needs or uses a
+// How may round `n` start? -> { admission, problem }. admission: 'uncounted' (baseOnly / resolutionOnly / fableRefresh / catchUp: never capped, never needs or uses a
 // grant), 'normal' (within maxRounds, or no finite maxRounds), 'auto-extra' (the one extra confirm round roundOutcome grants), 'owner' (an
 // open owner grant for counted ordinal reviewed + 1 that covers `head`), or null with `problem` (the reason it may not). The automatic
 // extra is checked first and wins; a grant only admits what ordinary admission does not cover.
-export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, head, grants } = {}) {
+export function roundAdmission(state, n, { baseOnly = false, resolutionOnly = false, fableRefresh = false, catchUp = false, head, grants } = {}) {
   const max = state?.maxRounds;
-  if (baseOnly || resolutionOnly || fableRefresh) return { admission: 'uncounted', problem: null };
+  if (baseOnly || resolutionOnly || fableRefresh || catchUp) return { admission: 'uncounted', problem: null };
   if (!Number.isFinite(max)) return { admission: 'normal', problem: null };
   const reviewed = reviewedRoundCount(state);
   const next = reviewed + 1;
@@ -1107,7 +1309,7 @@ export function substituteSummary(state) {
 
 // Why ONE recorded substitute review (a round's `substitute`, or the {agent, proof} of a second review) does not stand as proof: [string], one per problem, each led by `label`.
 // The agent is one of the two pinned ones and is the strength the risk needed (`risk`: where the highest risk so far was high needs substitute-fable; a stronger agent than needed is
-// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is high, and a Fable is not below the floor (`gate` = { threshold,
+// fine), the proof names its transcript, the models in it are the agent's family (claude-opus-* / claude-fable-*), effort is the agent's (substitute-opus: medium or higher; substitute-fable: high), and a Fable is not below the floor (`gate` = { threshold,
 // allow } as for staleFableRounds: a floor raised between the apply and the merge makes the review stale).
 // `floorOk`: a later whole-PR pass at or above the floor replaced this review's Fable (staleFableRounds' supersession rule): its Fable being old is then no problem. `pr` names the fix.
 function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } = {}) {
@@ -1129,14 +1331,18 @@ function substituteProofIssues(sub, risk, gate, label, { floorOk = false, pr } =
       if (!floorOk && (stale.length > 0 || current.length === 0)) why(`its Fable ${stale.join(', ') || models.join(', ')} is below the Fable floor ${gate.threshold}: run \`pipeline state fable-refresh${pr === undefined ? '' : ` --pr ${pr}`}\` (one extra Fable pass that re-reviews the whole PR with the current Fable; it is not counted against review.max_rounds)`);
     }
   }
-  if (String(proof?.effort ?? '') !== 'high') why(`effort ${JSON.stringify(proof?.effort ?? null)} is not high`);
+  // A recorded effort may list several ("medium, high": a mixed run); each must be one the agent accepts (substitute-opus: medium or higher, so a proof recorded at high before #1019 stands).
+  // (#1040: a NEW Opus second review is proven at high at the apply step (proveSubstituteRun, use 'second'); the gate keeps the first-review set so a second review already recorded at medium stands, as the #1019 proofs do, instead of dead-ending the PR.)
+  const wantEfforts = proofEfforts(sub.agent);
+  const ran = String(proof?.effort ?? '').split(',').map((e) => e.trim());
+  if (!ran.every((e) => wantEfforts.includes(e))) why(`effort ${JSON.stringify(proof?.effort ?? null)} is not ${wantEfforts.length === 1 ? wantEfforts[0] : `${wantEfforts[0]} or higher`}`);
   return out;
 }
 
 // Why a recorded substitute review does not stand as proof, or []. Re-judged from the state at every gate (a state file is just JSON): every substitute FIRST review (a round) and every
 // substitute SECOND review (an item whose secondReview.by starts with `substitute`), by the same rules (substituteProofIssues). The risk a round needed: the highest known up to and
 // including it, else (no risk recorded) the PR's, failing toward the stronger reviewer; a second review is judged at the round that first holds it (a cached copy in a later round is
-// the same review, listed once as in the inventory). [string] one per problem.
+// the same review, listed once as in the inventory; the same finding re-reviewed under ANOTHER proof transcript is a distinct review, judged too). [string] one per problem.
 export function substituteProofProblems(state, gate = DEFAULT_GATE) {
   const out = [];
   const rounds = Array.isArray(state?.rounds) ? state.rounds : [];
@@ -1146,12 +1352,12 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
     const known = RISK_LEVELS.includes(r?.risk);
     if (known) seen = seen === undefined || RISK_LEVELS.indexOf(r.risk) > RISK_LEVELS.indexOf(seen) ? r.risk : seen;
     const risk = seen ?? maxRiskOf(state);
-    const floorOk = rounds.some((later) => later.n > r.n && supersedes(later, gate));
+    const floorOk = rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds));
     if (isSubstituteRound(r)) out.push(...substituteProofIssues(r.substitute, risk, gate, `round ${r.n}`, { floorOk, pr: state?.pr }));
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       out.push(...substituteProofIssues({ agent: sr.by, proof: sr.proof }, risk, gate, `second review of ${String(item.id)}`, { floorOk, pr: state?.pr }));
@@ -1178,12 +1384,12 @@ export function staleSubstituteFableRounds(state, gate = DEFAULT_GATE) {
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
       if (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute')) continue;
-      const key = typeof item.fingerprint === 'string' && item.fingerprint !== '' ? `${item.fingerprint}|${sr.by}` : `${String(item.id)}|${sr.by}`;
+      const key = `${typeof item.fingerprint === 'string' && item.fingerprint !== '' ? item.fingerprint : String(item.id)}|${sr.by}|${String(sr.proof?.transcript ?? '')}`;
       if (judged.has(key)) continue;
       judged.add(key);
       for (const m of staleOf({ agent: sr.by, proof: sr.proof })) stale.add(m);
     }
-    if (stale.size === 0 || rounds.some((later) => later.n > r.n && supersedes(later, gate))) continue;
+    if (stale.size === 0 || rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;
@@ -1215,11 +1421,23 @@ export function rulingsBlock(state) {
   return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
 }
 
+// Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation
+// (implementedAfterRound moved up) needs a new one: the old entry confirmed the old fix. `since`: the round that holds the item, which a confirmation must also follow.
+// A base-merge mark is confirmed only by an entry that names its pinned merge ("<id>@<sha>", review-round.mjs#confirmedEntry): a mark replaced while a round ran is not the one that round's prompt named.
+export const confirmedAfterMark = (rounds, item, since = 0) => {
+  const floor = Math.max(since, Number.isInteger(item?.implementedAfterRound) ? item.implementedAfterRound : 0);
+  const entry = item?.implementedVia === 'base-merge' && typeof item?.baseMergeSha === 'string' ? `${item.id}@${item.baseMergeSha}` : item?.id;
+  return rounds.some((later) => later.n > floor && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(entry));
+};
+
 // What keeps a review from completing even though its items read as resolved (local, no marker, no GitHub). One line per problem, naming the ids:
 // - a FOLLOW-UP that Claude ruled (or a cached copy of one) with no follow-up issue filed yet (E9: the issue is what makes the dismissal real);
-// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7) that no LATER round's prompt
-//   asked Codex to confirm (round.confirmFixed).
-export function reviewEligibilityProblems(state) {
+// - an item marked implemented through files other than the one it names (item.implementedVia 'other-files', E7), or by merging the default branch in ('base-merge', #1155), that no LATER round's prompt
+//   asked Codex to confirm (round.confirmFixed);
+// - a Fable-lane review that does not stand as to who reviewed it (reviewerProofProblems: one model family per proof, an Opus round needs its anchor).
+// `holdsMerge` (optional): (sha) => whether the head being completed contains that commit; a base-merge fix counts only while it does (the content hash ignores default-branch merges, so
+// taking the merge back out leaves an old confirmation looking valid).
+export function reviewEligibilityProblems(state, gate = DEFAULT_GATE, { holdsMerge } = {}) {
   const problems = [];
   const rounds = state?.rounds ?? [];
   const noIssue = allItems(state).filter((i) => isClaudeRuled(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
@@ -1236,10 +1454,14 @@ export function reviewEligibilityProblems(state) {
   // An ACCEPT the owner deferred (final.ownerDeferral, also on a cached copy) leaves the merge only through its issue.
   const noDeferralIssue = allItems(state).filter((i) => isOwnerDeferral(i) && i.final?.decision === 'FOLLOW-UP' && !i.followupIssue).map((i) => i.id);
   if (noDeferralIssue.length > 0) problems.push(`owner-deferred follow-up(s) without a filed issue: ${noDeferralIssue.join(', ')} (run followups create)`);
+  const merged = (i) => i.implementedVia !== 'base-merge' || typeof holdsMerge !== 'function' || holdsMerge(i.baseMergeSha) === true;
+  const lost = rounds.flatMap((r) => (r.items ?? []).filter((i) => i.implementedVia === 'base-merge' && !merged(i)).map((i) => i.id));
+  if (lost.length > 0) problems.push(`fix(es) marked as made by merging the default branch in, but this head does not contain that merge any more: ${lost.join(', ')} (merge the default branch in again and re-mark with --fixed-by-base-merge, then run a codex-review round)`);
   const unconfirmed = rounds.flatMap((r) => (r.items ?? [])
-    .filter((i) => i.implementedVia === 'other-files' && !rounds.some((later) => later.n > r.n && Array.isArray(later.confirmFixed) && later.confirmFixed.includes(i.id)))
+    .filter((i) => (i.implementedVia === 'other-files' || i.implementedVia === 'base-merge') && merged(i) && !confirmedAfterMark(rounds, i, r.n))
     .map((i) => i.id));
-  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
+  if (unconfirmed.length > 0) problems.push(`fix(es) made outside the file the finding names or by merging the default branch in, not yet confirmed by a later review round: ${unconfirmed.join(', ')} (run another codex-review round)`);
+  problems.push(...reviewerProofProblems(state, gate));
   return problems;
 }
 
@@ -1276,6 +1498,7 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
   if (item.bucket === 'BLOCKING') return high('it is a BLOCKING finding');
   if (!LOW_SEVERITY_CATEGORIES.includes(item.category)) return high(`category ${asciiLine(item.category, 30) || 'unknown'} is not a low-severity kind`);
   if (item.implementedVia === 'other-files') return high('its fix was made in other files than the one it names');
+  if (item.implementedVia === 'base-merge') return high('its fix was a merge of the default branch');
   const bad = locationProblem(item.file);
   if (bad) return high(bad);
   if (!Array.isArray(files)) return high('the reviewed diff is not known');
@@ -1338,7 +1561,7 @@ function grantRefusals(k, grants, grantGap) {
 // already back at the reviewed content (refusals 3 and 4 need git and are the command's). Pure. `grants` = k -> the owner's open extra-round records for counted round k at ANY head
 // (a function, as roundOutcome takes it): an unspent grant for the next round always wins over a deferral, and a lookup that fails (or a `grantGap` of 'provenance') refuses.
 // -> { eligible, refusals: [plain words], ids: [the accepts a round would have to review], severities: [{ id, level, reasons }] }. Throws (TypeError) on a config error.
-export function deferEligibility(state, config, files, { grants, grantGap, baseConfig } = {}) {
+export function deferEligibility(state, config, files, { grants, grantGap, baseConfig, gate } = {}) {
   const refusals = [];
   const rounds = state?.rounds ?? [];
   const last = rounds.at(-1);
@@ -1384,7 +1607,7 @@ export function deferEligibility(state, config, files, { grants, grantGap, baseC
     const filed = { ...proposed, rounds: proposed.rounds.map((r) => ({ ...r, items: (r.items ?? []).map((i) => (isRoundCapDeferral(i) && !i.followupIssue ? { ...i, followupIssue: 'dry-run' } : i)) })) };
     const after = roundOutcome({ ...filed, currentContentHash: last.contentHashAtToHead });
     if (!after.clean) refusals.push('the review would still not be clean after the fixes are taken out');
-    const problems = reviewEligibilityProblems(filed);
+    const problems = reviewEligibilityProblems(filed, gate);
     if (problems.length > 0) refusals.push(problems.join('; '));
   }
   return { eligible: refusals.length === 0, refusals, ids, severities };
@@ -1440,7 +1663,7 @@ export const capDeferItemsInState = (state, ids, params) => {
 // 'provenance' gap refuses, "grant wins"). `baseConfig`: the trusted default-branch config, whose sensitive-path lists and review.max_rounds the PR cannot shrink. `policy`: capLowPolicy of every config.
 // All or nothing: one non-low accept, anything open, or a state that is not exactly "limit reached, only these unbuilt accepts left" refuses and the extra round reviews the fixes as before.
 // -> { apply, ids: [the accepts a round would have to review], refusals: [plain words], severities: [{ id, level, reasons }] }. Throws (TypeError) on a config error.
-export function capLowDeferral(state, { config, baseConfig, files, grants, grantGap, policy } = {}) {
+export function capLowDeferral(state, { config, baseConfig, files, grants, grantGap, policy, gate } = {}) {
   const none = (refusals) => ({ apply: false, ids: [], refusals, severities: [] });
   if (policy !== 'defer') return none(['review.cap_low_accepts is not `defer` in every config (the working tree and the trusted default-branch one)']);
   const rounds = state?.rounds ?? [];
@@ -1491,7 +1714,7 @@ export function capLowDeferral(state, { config, baseConfig, files, grants, grant
     const proposed = capDeferItemsInState(state, ids, { max, at: new Date(0).toISOString() });
     const filed = { ...proposed, rounds: proposed.rounds.map((r) => ({ ...r, items: (r.items ?? []).map((i) => (isCapLowFinal(i) && !i.followupIssue ? { ...i, followupIssue: 'dry-run' } : i)) })) };
     if (!roundOutcome({ ...filed, currentContentHash: last.contentHashAtToHead }).clean) refusals.push('the review would still not be clean after the fixes are deferred');
-    const problems = reviewEligibilityProblems(filed);
+    const problems = reviewEligibilityProblems(filed, gate);
     if (problems.length > 0) refusals.push(problems.join('; '));
   }
   return { apply: refusals.length === 0, ids, refusals, severities };

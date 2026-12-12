@@ -34,6 +34,8 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.claude/agents/judge.md',
     '/home/u/.claude/agents/arbiter.md',
     '/home/u/.claude/agents/arbiter-fix.md',
+    '/home/u/.claude/agents/arbiter-opus.md',
+    '/home/u/.claude/agents/arbiter-opus-fix.md',
     '/home/u/.claude/agents/substitute-opus.md',
     '/home/u/.claude/agents/substitute-fable.md',
     '/home/u/.claude/pipeline',
@@ -55,6 +57,9 @@ const FILE_DENY = [
   ['Edit ship skill via ~', 'Edit', { file_path: '~/.claude/skills/ship/SKILL.md', old_string: 'a', new_string: 'b' }],
   ['Write arbiter agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter.md', content: 'x' }],
   ['Write arbiter-fix agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-fix.md', content: 'x' }],
+  ['Write arbiter-opus agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-opus.md', content: 'x' }],
+  ['Write arbiter-opus-fix agent', 'Write', { file_path: '/home/u/.claude/agents/arbiter-opus-fix.md', content: 'x' }],
+  ['Edit arbiter-opus-fix agent via ~', 'Edit', { file_path: '~/.claude/agents/arbiter-opus-fix.md', old_string: 'a', new_string: 'b' }],
   ['Write substitute-opus agent', 'Write', { file_path: '/home/u/.claude/agents/substitute-opus.md', content: 'x' }],
   ['Edit substitute-fable agent via ~', 'Edit', { file_path: '~/.claude/agents/substitute-fable.md', old_string: 'a', new_string: 'b' }],
   ['Edit arbiter-fix agent via ~', 'Edit', { file_path: '~/.claude/agents/arbiter-fix.md', old_string: 'a', new_string: 'b' }],
@@ -1062,6 +1067,36 @@ test('#58 owner-go: running the recorder by hand (installed or a source copy) is
     'node --test test/owner-go.test.mjs',
     'node /home/u/.claude/pipeline/hooks/stack-dev-bind.mjs', // (the other installed hooks keep their read-only standing)
   ]) assert.equal(bash(cmd), 'allow', cmd);
+});
+
+// #884. Failure caught: `node --check` of a recorder library (a parse-only syntax check that runs nothing) was refused like running it, so an agent editing one could not check its own syntax.
+// The deny rows are the ways a "check" line could still run the file or load code: each must stay refused.
+test('#884 owner-go libraries: `node --check <lib>` exactly is allowed; any other way of running or loading around a library stays refused', () => {
+  for (const lib of ['owner-go', 'owner-go-click', 'owner-go-click-hook', 'live-db-go', 'live-db-auto', 'db-refs']) {
+    assert.equal(bash(`node --check pipeline/hooks/lib/${lib}.mjs`), 'allow', lib);
+  }
+  for (const cmd of [
+    'node -c pipeline/hooks/lib/owner-go.mjs',
+    'nodejs --check pipeline/hooks/lib/db-refs.mjs',
+    'node --check pipeline/hooks/lib/owner-go.mjs && git grep NODE_OPTIONS', // (R2-B2: a later command cannot change the environment of a node process that has started)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'node --check --import ./x.mjs pipeline/hooks/lib/live-db-auto.mjs', // (--import runs a preload)
+    'node -r ./x.cjs --check pipeline/hooks/lib/owner-go.mjs', // (-r runs a preload)
+    'NODE_OPTIONS=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (an assignment prefix carries a preload)
+    'node pipeline/hooks/lib/owner-go.mjs --check', // (the file comes first: this RUNS it)
+    'node --check pipeline/hooks/lib/owner-go.mjs && node pipeline/hooks/lib/owner-go.mjs', // (a second command runs it)
+    'bun --check pipeline/hooks/lib/owner-go.mjs', // (another runtime)
+    "node --check - <<< 'import \"./pipeline/hooks/lib/owner-go.mjs\"'", // (a program from stdin that names a library)
+    'node --check pipeline/hooks/lib/owner-go.mjs < /tmp/in.mjs', // (a stdin source on the check)
+    'node --check pipeline/hooks/lib/owner-go.mjs pipeline/hooks/lib/db-refs.mjs', // (a second file)
+    'echo x | node --check pipeline/hooks/lib/owner-go.mjs', // (the receiving side of a pipe)
+    'node --check pipeline/hooks/lib/owner-go.mjs$X', // (a file word built at run time)
+    'node --check --import=./pipeline/hooks/lib/owner-go.mjs', // (R1-B1: the third word is a preload option that fits the three-word shape)
+    'export NODE_OPTIONS=--import=./x.mjs; node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B2: an earlier export carries the preload)
+    'npx --node-options=--import=./x.mjs node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapper carries the preload)
+    'env node --check pipeline/hooks/lib/owner-go.mjs', // (R1-B3: a wrapped command)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
 // #472 (Task 7): the click libraries record an owner "merge" from a dialog answer. A pending marker keeps the capture-time hook fingerprint the hook passed in, so a hand-run
@@ -2509,4 +2544,863 @@ test('#691: a program over 200 KB that holds no link to the review folder is all
   assert.equal(r.decision, 'deny', 'denied: too many distinct words to scan');
   assert.match(r.reason, /scan limit/);
   assert.doesNotMatch(r.reason, /refers to a protected pipeline file/);
+});
+
+// ---- #746: three harmless shapes the guard refused (A' message, B grep, C playwright config) -------------------------------------------
+
+const verdictOf = (command, opts = {}) => evaluateBashForFiles(command, { ...LINUX, cwd: '/repo', ...opts });
+const withFiles746 = (files) => ({ existsSync: (p) => p in files, readText: (p) => files[p] ?? null });
+
+// A'. Failure caught: the refusal of a quoted SQL line that starts with `select` says nothing about how to pass it, so the user is left guessing (the refusal itself is the R14 rule and stays).
+test('#746 A\': a loop-name refusal read from text carries the -f hint; one read from the parser does not; both are still refused', () => {
+  const sql = verdictOf('supabase db query --read-only --remote=R "with x as (\nselect 1\n) select 1"');
+  assert.equal(sql.decision, 'deny');
+  assert.match(sql.reason, /a loop variable that is a positional parameter/);
+  assert.match(sql.reason, /pass it from a file instead \(e\.g\. -f query\.sql\)/);
+  const loop = verdictOf('for 1 in a; do echo x; done');
+  assert.equal(loop.decision, 'deny');
+  assert.match(loop.reason, /a loop variable that is a positional parameter/);
+  assert.doesNotMatch(loop.reason, /-f query\.sql/);
+});
+
+// B. Failure caught: `/usr/bin/grep -rl X <home>/.claude/hooks <home>/.claude/settings.json 2>/dev/null` is refused as "writes a file that can declare hooks" because the discard redirect counts as a write.
+test('#746 B: /usr/bin/grep (alone, no wrapper) discarding into /dev/null is no write; every other shape keeps the hook-surface refusal', () => {
+  const S = '/home/u/.claude/settings.json';
+  const H = '/home/u/.claude/hooks';
+  const tail = (g) => `${g} -rl "subagent-budget" ${H} ${S}`;
+  for (const line of [`${tail('/usr/bin/grep')} 2>/dev/null`, `${tail('/usr/bin/grep')} >/dev/null`, `${tail('/usr/bin/grep')} &>/dev/null`, `${tail('/usr/bin/grep')} 2>>/dev/null`, `${tail('/bin/grep')} 2>/dev/null`]) {
+    const v = verdictOf(line);
+    assert.equal(v.decision, 'allow', `${line} -> ${v.reason}`);
+  }
+  for (const line of [
+    `${tail('grep')} 2>/dev/null`, `${tail('./grep')} 2>/dev/null`, `${tail('/repo/bin/grep')} 2>/dev/null`, `${tail('/usr/bin/GREP')} 2>/dev/null`,
+    `script -q ${S} ${tail('/usr/bin/grep')} 2>/dev/null`, `command time -o ${S} ${tail('/usr/bin/grep')} 2>/dev/null`, `env ${tail('/usr/bin/grep')} 2>/dev/null`, `nohup ${tail('/usr/bin/grep')} 2>/dev/null`,
+    `${tail('/usr/bin/grep')} > out.txt`, `${tail('/usr/bin/grep')} > '&1'`, `${tail('/usr/bin/grep')} 2>&1`, `${tail('/usr/bin/grep')} 2>/dev/null > ${S}`,
+    `less -o ${S} ${H} 2>/dev/null`, `echo '{"hooks":{}}' > ${S}`,
+  ]) {
+    const v = verdictOf(line);
+    assert.equal(v.decision, 'deny', line);
+    assert.match(v.reason, /writes a file that can declare hooks and mentions hooks/, line);
+  }
+});
+
+// C. Failure caught: `npx playwright test -c /abs/x.config.ts` runs the TypeScript config through the shell reader (npx's -c) and is refused, although it is Playwright's config option.
+test('#746 C: `npx playwright test -c / --config FILE` with a real config is allowed; a config or a shape the guard cannot trust keeps its refusal', () => {
+  const cfg = "import { defineConfig, devices } from '@playwright/test';\nexport default defineConfig({ projects: [{ name: 'p', use: { ...devices['Pixel 7'] } }] });\n";
+  const evil = 'echo x > /home/u/.claude/settings.json\n';
+  const o = withFiles746({ '/abs/x.config.ts': cfg, '/repo/f.sh': evil, '/repo/bad.ts': evil, '/repo/ok.ts': 'export default {};\n', '/dir/playwright': evil });
+  for (const line of ['npx playwright test -c /abs/x.config.ts', 'npx playwright test --config /abs/x.config.ts', 'npx playwright test --config=/abs/x.config.ts', 'npx playwright test -c /abs/x.config.ts --workers 2 a.spec.ts']) {
+    const v = verdictOf(line, o);
+    assert.equal(v.decision, 'allow', `${line} -> ${v.reason}`);
+  }
+  // a config that writes a protected file is a program that does so: refused whichever way the config is named
+  for (const line of ['npx playwright test -c bad.ts', 'npx playwright test --config bad.ts', 'npx playwright test --config=bad.ts', 'playwright test -c bad.ts']) assert.equal(verdictOf(line, o).decision, 'deny', line);
+  // today's rule where the npx unwrapping is not trusted: the -c text stays shell text, and `f.sh` is run as a script
+  for (const line of ['/dir/npx playwright test -c ./f.sh', 'PATH=/dir:$PATH npx playwright test -c ./f.sh', 'npx(){ echo x; }; npx playwright test -c ./f.sh', 'alias npx=foo; npx playwright test -c ./f.sh', 'npx playwright test --config=ok.ts -c ./f.sh', 'npx playwright test -c ./f.sh -c ok.ts']) {
+    assert.equal(verdictOf(line, o).decision, 'deny', line);
+  }
+});
+
+// ---- #902: a wrapper's own output file (script log, time -o, screen log, flock lock file, conditional nohup.out) is a write target, judged like a `>` redirect -------------------------------
+// The failure: the parser unwrapped `script -q <protected file> ls` to `ls` and dropped the wrapper's own words, so a protected file the wrapper creates or overwrites was never judged and the line was allowed.
+// Platform facts the rows rest on (macOS, checked 11-28): `script -q F -- cmd` fails on macOS but still creates F; stock macOS `screen` has no -Logfile; `/usr/bin/time` has no --output / -f; `nohup` writes nohup.out only under a pty.
+const W_S = '/home/u/.claude/settings.json';
+const W_P = '/home/u/.claude/pipeline';
+const W_OG = '/home/u/.claude/pipeline-state/owner-go';
+const W_RS = '.review/state.json'; // (relative to the repo, cwd /repo)
+const w902 = (rows, want) => {
+  for (const line of rows) {
+    const v = verdictOf(line);
+    assert.equal(v.decision, want, `${line} -> ${v.reason ?? ''}`);
+  }
+};
+
+test('#902: a protected file named as a wrapper\'s own output file is refused (the issue\'s "allowed on main" table, each spelling and behind each wrapper)', () => {
+  w902([
+    `script -q ${W_S} cat /tmp/payload`, `script ${W_S} cat /tmp/payload`, `script -a ${W_S} ls`, `script -qa ${W_S} ls`, `script -F ${W_S} ls`, `script -t 0 ${W_S} ls`,
+    `time -o ${W_S} ls`, `time -o${W_S} ls`, `time --output=${W_S} ls`, `time --output ${W_S} ls`, `time --out=${W_S} ls`, `time -ao ${W_S} ls`, `time -a -o ${W_S} ls`,
+    `command time -o ${W_S} ls`, `env time -o ${W_S} ls`, `sudo time -o ${W_S} ls`, `nohup time -o ${W_S} ls`, `/usr/bin/time -o ${W_S} ls`,
+    `screen -L -Logfile ${W_S} ls`, `screen -dmS x -L -Logfile ${W_S} ls`,
+    `flock ${W_OG}/abc ls`, `flock -n ${W_OG}/abc -c ls`, `script -q ${W_RS} ls`, `script -q /repo/${W_RS} ls`,
+    // a relative log inside a protected directory, and a wrapper that moves into one
+    `cd ${W_P} && script -q x.log ls`, `cd ${W_P} && time -o t.txt ls`, `env -C ${W_P} script -q x.log ls`, `sudo -D ${W_P} time -o t ls`,
+    // the name through a variable
+    `F=${W_S}; script -q $F ls`, `F=${W_S}; time -o $F ls`,
+  ], 'deny');
+  assert.match(verdictOf(`script -q ${W_P}/x.log ls`).reason, /`script` writes its log file to \/home\/u\/\.claude\/pipeline\/x\.log, which is a protected pipeline file/);
+  assert.match(verdictOf(`time -o ${W_P}/t ls`).reason, /`time` writes its output file to/);
+  assert.match(verdictOf(`flock ${W_OG}/abc ls`).reason, /`flock` writes its lock file to/);
+});
+
+test('#902: everyday wrapper lines stay allowed (a log in /tmp, the pty trick, timing, flock on a /tmp lock, screen, nohup in the background, reading a protected file)', () => {
+  w902([
+    'script -q /tmp/x.log ls', 'script -q /dev/null ls', 'script -q /dev/null git status', 'script -q x.log npm test', 'script -q /dev/null npm run build 2>&1 | tail -5', 'time -o /tmp/t.txt ls', '/usr/bin/time -l -o /tmp/t.txt npm test',
+    'time npm test', 'time -p ls', '\\time make', 'command time -p npm test', 'time ls | wc -l', 'time -o /dev/null ls', 'flock /tmp/x.lock ls', 'flock -n /tmp/x.lock npm test', 'screen -dmS s npm test', 'screen -dmS x -L npm run dev', 'nohup npm test &',
+    'nohup npm run dev > /tmp/dev.log 2>&1 &', 'time $X ls', 'time VAR=$X cmd arg',
+    `time cat ${W_S}`, `script -q /dev/null cat ${W_S}`, `time ls ${W_P}`, `cd ${W_P} && time ls`, `cd ${W_P} && time -p ls`, `cd ${W_P} && script -q /dev/null ls`, `cd ${W_P} && flock /tmp/x.lock ls`,
+    // a literal `&1` is a file name for a wrapper (no descriptor)
+    "script -q '&1' ls",
+  ], 'allow');
+  w902([`cd ${W_P} && script -q '&1' ls`], 'deny');
+});
+
+// R2-3 / R4-1: one shared view of write targets, so every question a redirect is asked is asked of a wrapper's file. Each `>` twin is denied on main (asserted too).
+test('#902: a wrapper log is judged with the questions a `>` redirect is asked: a name only known at run time, a hook-capable project file, `$_`, a relative name after an unknown cd', () => {
+  w902(['typeset -i F=3; ls > $F', 'typeset -i F=3; script -q $F ls', 'typeset -i F=3; time -o $F ls', 'typeset -i F=3; flock $F ls'], 'deny');
+  // a project file that can declare hooks
+  for (const t of ['.claude/settings.json', '.claude/settings.local.json']) {
+    w902([`ls > ${t}`, `script -q ${t} ls`, `time -o ${t} ls`, `screen -L -Logfile ${t} ls`], 'deny');
+  }
+  // `$_` on a line that names a protected file
+  w902([`echo ${W_S}; cat > $_`, `echo ${W_S}; script -q $_ ls`, `echo ${W_S}; time -o $_ ls`], 'deny');
+  // a relative name with a run-time part after a cd into an unknown place, and the climb out of an assumed one
+  w902(['cd "$X" && ls > "$Y.log"', 'cd "$X" && script -q "$Y.log" ls', 'cd "$X" && time -o "$Y.log" ls', 'cd "$X" && ls > x.log', 'cd "$X" && script -q x.log ls', 'cd "$(mktemp -d)" && ls > ../x.log', 'cd "$(mktemp -d)" && script -q ../x.log ls'], 'deny');
+});
+
+// R3-2: the three readers that scan EVERY redirect (the path fix, `$_` use, the assumed-directory climb) keep scanning input redirects as before and also read the wrapper targets: no input redirect becomes a write question.
+test('#902: an input redirect is judged as on main (the readers that scan every redirect still do); a variable that is no integer attribute is no new question', () => {
+  w902([`cat ${W_S}; wc -l < "$_"`, `echo ${W_S}; cat < $_`, 'cat < ${0:A:h}/x.txt', 'ls > ${0:A:h}/x.txt', 'script -q ${0:A:h}/x.log ls', 'cd "$(mktemp -d)" && ls < ../x', 'F=$(cat x); ls > $F'], 'allow');
+});
+
+// R4-2 (R3-3, files guard = redirect parity): a wrapper log is judged in every directory the line may be in, exactly as a `>` redirect is; a literal wrapper -C that comes first narrows it
+test('#902: a log is judged in the directories the whole line may be in, as a redirect is; `env -C` before the wrapper narrows it, a run-time -C cannot be told', () => {
+  // the redirect twins, denied on main
+  w902([`env -C ${W_P} ls > x.log`, `ls > x.log; env -C ${W_P} ls`], 'deny');
+  w902([`script -q x.log env -C ${W_P} ls`, `time -o x.log env -C ${W_P} ls`, `env -C ${W_P} script -q x.log ls`, `cd ${W_P} && script -q x.log env -C /tmp ls`, `env -C ${W_P} env -C pipeline script -q x.log ls`], 'deny');
+  w902([`cd ${W_P} && env -C /tmp script -q x.log ls`, `cd ${W_P} && env -C /tmp time -o x.log ls`, 'env -C /tmp script -q x.log ls'], 'allow');
+  // named over-denial: the directory cannot be told
+  w902(['sudo -D "$X" time -o t ls', 'env -C "$X" script -q x.log ls'], 'deny'); // (#963: sudo -D DIR with a literal DIR is read like env -C; one only known at run time is not)
+  w902(['sudo -D /tmp time -o /tmp/t ls', 'sudo -D /tmp time -o t ls'], 'allow');
+});
+
+// R3-5 / R4-3: nohup.out is written only when stdout is a terminal; a pty-giving wrapper (script, screen, unbuffer, ssh) before nohup keeps it
+test('#902: nohup.out is a write target in a protected directory unless the command\'s stdout is provably no terminal (redirected, or not the last stage of a pipe)', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/null`, `cd ${W_P} && nohup ls | cat`, `cd ${W_P} && nohup ls 2>&1 | wc -l`, `cd ${W_P} && nohup ls >> /tmp/l 2>&1 &`, 'nohup npm run dev &', 'nohup npm run dev > /tmp/dev.log 2>&1 &'], 'allow');
+  w902([`cd ${W_P} && script -q /dev/null nohup ls`, `cd ${W_P} && script -q /dev/null nohup ls > /dev/null`, `cd ${W_P} && nohup ls`, `cd ${W_P} && nohup ls &`, `cd ${W_P} && nohup ls || echo failed`], 'deny');
+  // R2-B2: a terminal device or a run-time target is no proof that stdout is not a terminal
+  w902([`cd ${W_P} && script -q /dev/null nohup ls > /dev/tty`, `cd ${W_P} && script -q /dev/null nohup ls > $OUT`, `cd ${W_P} && nohup ls > /dev/tty`, `cd ${W_P} && nohup ls > /dev/stdout`, `cd ${W_P} && nohup ls > /dev/pts/3`, `cd ${W_P} && nohup ls > /dev/fd/1`, `cd ${W_P} && nohup ls > $(tty)`], 'deny'); // (the last two: accepted new refusals, corpus 0 of 113 nohup commands)
+});
+
+// R4-4 (class b): in the util-linux reading the words after `--` are the COMMAND, so a log option is a candidate whatever stands after it
+test('#902: a util-linux log option is judged even when a command (`env`, `time`, `nice`) follows the `--`', () => {
+  w902([`script -q --log-out=${W_S} -- env ls`, `script -q -O${W_S} -- env ls`, `script -q -O ${W_S} -- env ls`, `script --log-in=${W_S} -- time ls`, `script --log-out=${W_S} -- nice ls`, `script -q --log-io=${W_S} -- command ls`,
+    `script -c ls ${W_S}`, `script -q -O ${W_S} /dev/null ls`, `script --timing=${W_S} -c ls`, `script -t${W_S} -c ls`], 'deny');
+  // main parity: a BSD child reads its input file, the pty trick is no output (its own -c word is refused on main already: the parser reads it as `script -c TEXT`)
+  w902([`script -q /dev/null cat ${W_S}`], 'allow');
+});
+
+// R2-7: the rows another rule already refused stay refused (pinned, so a change to that rule shows here)
+test('#902: wrappers whose option is covered by another rule stay refused: parallel --joblog, ssh -E', () => {
+  w902([`parallel --joblog ${W_S} echo ::: a`, `ssh -E ${W_S} host ls`], 'deny');
+});
+
+// R4-6: screen -L without -Logfile is screenlog.*, a name only known at run time, in the command's directory
+test('#902: `screen -L` with no -Logfile is a run-time name in the command\'s directory (refused in a protected one only)', () => {
+  w902([`cd ${W_P} && screen -L ls`, `cd ${W_P} && screen -dmS x -L npm run dev`], 'deny');
+  w902(['screen -L ls', 'screen -dmS x -L npm run dev'], 'allow');
+});
+
+// ---- #991: a package runner's own directories (npm cache / prefix / logs, pnpm cache-dir / store-dir) are places it writes below -----------------------------------------------------------
+// The failure: the parser unwrapped `npx --cache <protected dir> ls` to `ls` and dropped the runner's own option, so npm's cache, prefix, log or pnpm's store written into a protected directory was never judged. Recorded like a
+// wrapper's output file (#902), as a DIRECTORY: the directory itself or a place inside it is refused, a directory above a protected one is not (`npx --prefix . ls` in a repo stays allowed).
+test('#991: a protected directory named as a package runner\'s cache, prefix, log, or store directory is refused (every spelling, the setting in the environment too)', () => {
+  w902([
+    `npx --cache ${W_P} ls`, `npx --cache=${W_P} ls`, `npm exec --cache ${W_P} -- ls`, `npx --prefix ${W_P} ls`, `npx --prefix=${W_P}/hooks ls`, `npm exec --prefix ${W_P} ls`, `npm x --prefix=${W_P} ls`, `npx --logs-dir ${W_P} ls`,
+    `pnpm dlx --cache-dir ${W_P} create-vite app`, `pnpm dlx --store-dir=${W_P} create-vite app`, `pnpx --store-dir ${W_P} create-vite app`, `pnpm exec --cache-dir ${W_P} vitest`, `pnpm dlx --store-dir ${W_P}/x -c 'ls'`,
+    `npm_config_cache=${W_P} npx tsc`, `NPM_CONFIG_PREFIX=${W_P} npx tsc`, `env npm_config_prefix=${W_P} npm exec tsc`, `npm_config_cache=${W_P} npm exec -- tsc`, `pnpm_config_store_dir=${W_P} pnpm dlx x`, `npm_config_cache_dir=${W_P} pnpx x`,
+    `NPM_CONFIG_STORE_DIR=${W_P} pnpm exec x`, `sudo npx --cache ${W_P} ls`, `timeout 9 npx --prefix ${W_P} ls`,
+    // a relative directory in a protected one
+    `cd ${W_P} && npx --cache x ls`, `cd ${W_P} && npx --prefix . ls`, `cd ${W_P} && npm_config_cache=x npx ls`, `env -C ${W_P} npx --prefix sub ls`,
+  ], 'deny');
+  assert.match(verdictOf(`npx --cache ${W_P} ls`).reason, /\`npx\` writes below its cache, prefix, log or store directory \/home\/u\/\.claude\/pipeline, which is a protected pipeline directory/);
+});
+
+test('#991: everyday runner lines stay allowed (a project directory, /tmp, a directory above a protected one, no option, the option after the command is the tool\'s)', () => {
+  w902([
+    'npx --prefix ./tools ls', 'npx --prefix . ls', 'npm exec --cache ./.npm-cache -- vitest', 'npx vitest', 'npm_config_cache=/tmp/x npx tsc', 'npm_config_prefix=./tools npm exec tsc', 'npx --cache /tmp/c --prefix /tmp/p ls',
+    'pnpm dlx --cache-dir /tmp/c create-vite my-app', 'pnpm dlx create-vite my-app', 'pnpm exec vitest run', 'pnpm exec --store-dir ./.pnpm-store vitest', 'pnpx --store-dir=/tmp/s create-vite app',
+    'pnpm exec --store-dir /tmp/x tsc', 'npx --store-dir /tmp/x tsc', 'npx --prefix ~ ls', 'npx --prefix /home/u/.claude ls', 'npx --cache /home/u ls', 'npx eslint --cache src',
+    `cd ${W_P} && npx --cache /tmp/x ls`, 'npm_config_yes=true npx prettier .',
+  ], 'allow');
+  // R1-S1: the option after the command is the tool's own, not a runner directory (judged on the parsed runner words: the verdict of such a line never reaches the runner parser's boundary)
+  const dirsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir).map((o) => o.target));
+  assert.deepEqual(dirsOf(`npx tool --prefix ${W_P}`), [], 'npx tool --prefix DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npm exec -- tool --cache ${W_P}`), [], 'npm exec -- tool --cache DIR: no runner directory');
+  assert.deepEqual(dirsOf(`npx --prefix ${W_P} tool`), [W_P], 'npx --prefix DIR tool: one runner directory');
+});
+
+test('#991: a runner directory only known at run time is judged as a wrapper file is: refused inside a protected directory, allowed elsewhere', () => {
+  w902([`cd ${W_P} && npx --cache "$X" ls`, `cd ${W_P} && npm_config_cache=$X npx ls`, `cd ${W_P} && pnpm dlx --store-dir "$X" x`], 'deny');
+  w902(['npx --cache "$X" ls', 'npm_config_cache=$X npx ls', 'pnpm dlx --store-dir "$X" x'], 'allow');
+});
+
+// R4-8: redirect parity for script, time and screen logs in the hooks-mention rule; flock's lock file and the conditional nohup.out are left out
+test('#902: a wrapper log makes a hooks-mentioning line a hook-file write for script / time / screen (as a redirect does), not for flock or nohup', () => {
+  w902(['grep hooks .claude/settings.json > /tmp/x.log', 'script -q /tmp/x.log grep hooks .claude/settings.json', 'time -o /tmp/t.txt jq .hooks .claude/settings.json', 'screen -L -Logfile /tmp/x.log grep hooks .claude/settings.json'], 'deny');
+  w902(['flock /tmp/x.lock grep hooks .claude/settings.json', 'nohup grep hooks .claude/settings.json', 'script -q /dev/null grep hooks .claude/settings.json', 'time grep hooks .claude/settings.json', 'time -p grep hooks .claude/settings.json'], 'allow');
+  assert.match(verdictOf('script -q /tmp/x.log grep hooks .claude/settings.json').reason, /writes a file that can declare hooks and mentions hooks/);
+});
+
+// R3-1 / R4-5: a script a wrapper wrote is refused when run (its contents are not known); the files guard refuses a log name it can place, with a sentence about the wrapper
+test('#902: running a file a wrapper wrote earlier on the line is refused, with n.sh missing or present; an unrelated script is not', () => {
+  const GUARDED = `echo x > ${W_S}`;
+  for (const present of [false, true]) {
+    const o = present ? withFiles746({ '/repo/n.sh': '#!/bin/sh\necho ok\n' }) : {};
+    for (const line of [
+      'time -o n.sh echo hi; bash n.sh', `script -q n.sh ${GUARDED}; bash n.sh`, `echo ${GUARDED} > n.sh; script -q -a n.sh true; bash n.sh`, `echo ${GUARDED} > n.sh; time -a -o n.sh true; bash n.sh`,
+      'screen -L -Logfile n.sh ls; bash n.sh', 'time -o n.sh echo hi; ./n.sh', 'time -o n.sh echo hi; source n.sh', 'time -o n.sh echo hi && node n.sh',
+      `time -o n.sh echo hi; cat ${W_S}; bash n.sh`, 'time -o n.sh true > n.sh; bash n.sh', // (#1011) the redirect opens first, the wrapper writes after
+    ]) {
+      const v = verdictOf(line, o);
+      assert.equal(v.decision, 'deny', `${line} (n.sh ${present ? 'present' : 'missing'}) -> ${v.reason ?? ''}`);
+    }
+  }
+  const msg = verdictOf('time -o n.sh echo hi; bash n.sh').reason;
+  assert.match(msg, /written by `time`/);
+  assert.match(msg, /cannot follow its content/);
+  assert.doesNotMatch(msg, /in one piece/);
+  // an unrelated script, the pty trick, a /tmp log: unchanged
+  const ok = withFiles746({ '/repo/ok.sh': '#!/bin/sh\necho ok\n' });
+  for (const line of ['script -q /tmp/x.log ls; bash ok.sh', 'time -o /tmp/t.txt ls; bash ok.sh', 'script -q /dev/null npm test; bash ok.sh', 'script -q x.log ls; bash ok.sh', 'flock -n job.sh ./job.sh', 'flock job.sh -c ./job.sh', 'flock n.sh true; bash n.sh', 'script -q -c ./ok.sh /dev/null', 'script -q --command ./ok.sh /dev/null', 'script --quiet -c ./ok.sh /dev/null']) assert.equal(verdictOf(line, ok).decision, 'allow', line);
+  // (a script after a writer the guard does not model, such as `make`, keeps its verdict)
+  assert.equal(verdictOf('make; bash n.sh', withFiles746({ '/repo/n.sh': '#!/bin/sh\necho ok\n' })).decision, 'allow');
+});
+
+test('#902: more than 16 distinct wrapper output files on one command is refused with its own reason; 16 and any number of repeats are not', () => {
+  const many = (n) => `time ${Array.from({ length: n }, (_, i) => `-o /tmp/t${i}`).join(' ')} ls`;
+  const v = verdictOf(many(17));
+  assert.equal(v.decision, 'deny');
+  assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
+  w902([many(16), `time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`], 'allow');
+});
+
+// ---- #746 D/E: a loop name the line also assigns plainly (files guard) ----------------------------------------------------------------------------------------------------------
+// Failure caught: `for v in a b c; do sh ./$v.sh; …; done; v=z; for v in d e; do echo $v; done` was refused ("the script is picked by a variable whose value is known only at run time"): the loop word and the plain
+// value of one name made it unknown for scripts AND writers. With one working loop and inert stretches elsewhere only the loop's words are read, each judged as the script or the write it is. Every neighbour keeps its refusal.
+const D_LINE_F = 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done';
+const D_BAD_F = ['/home/u', '.claude', 'settings.json'].join('/');
+const D_FILES_F = { '/work/a.sh': 'echo a\n', '/work/b.sh': 'echo b\n', '/work/c.sh': 'echo c\n', '/work/d.sh': 'echo d\n', '/work/e.sh': 'echo e\n', '/work/src': 'x\n', '/work/bad2.sh': `echo x > ${D_BAD_F}\n`, '/work/line.sh': `${D_LINE_F}\n` };
+function judgedF746(command, files = D_FILES_F) {
+  const reads = new Set();
+  const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', existsSync: (p) => p in files, readText: (p) => { if (typeof files[p] !== 'string') return null; reads.add(p); return files[p]; } });
+  return { v, reads: [...reads].sort() };
+}
+const PICK_F = /^the script is picked by a variable whose value is known only at run time/;
+const WRITER_UNKNOWN_F = /^the command writes through a variable whose value is only known at run time/;
+test('#746 D (files): a loop name also assigned plainly is allowed when one loop does the work and the rest is inert; the scripts read are the loop words\'', () => {
+  const rows = [
+    [D_LINE_F, ['/work/a.sh', '/work/b.sh', '/work/c.sh']],
+    ['sh /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
+    ['bash /work/line.sh', ['/work/a.sh', '/work/b.sh', '/work/c.sh', '/work/line.sh']],
+    ['for v in a b; do sh ./$v.sh; done; v=z', ['/work/a.sh', '/work/b.sh']],
+    ['v=z; echo $v; for v in a b; do sh ./$v.sh; done', ['/work/a.sh', '/work/b.sh']],
+  ];
+  for (const [line, reads] of rows) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+    assert.deepEqual(r.reads, reads, line);
+  }
+});
+
+test('#746 D (files): the working loop is still judged word by word, a write outside it and a second use keep the refusal', () => {
+  const bad = judgedF746('for v in a bad2; do sh ./$v.sh; done; v=z; echo $v');
+  assert.equal(bad.v.decision, 'deny');
+  assert.match(bad.v.reason, /^the script \.\/bad2\.sh would run: the command redirects output to \/home\/u\/\.claude\/settings\.json, which is a protected pipeline file/);
+  // the working loop's own write is judged per word: the protected one is named
+  const own = judgedF746('for v in settings.json b; do cp /work/src ~/.claude/$v; done; v=z');
+  assert.equal(own.v.decision, 'deny');
+  assert.match(own.v.reason, /^cp refers to a protected pipeline file/);
+  // a write outside the working loop, with no script pick in the loop (so the pick refusal cannot answer first): the unknown-writer refusal
+  const outside = judgedF746('for v in a b; do cp /work/src ./$v.txt; done; v=settings.json; cp /work/src ~/.claude/$v');
+  assert.equal(outside.v.decision, 'deny');
+  assert.match(outside.v.reason, WRITER_UNKNOWN_F);
+  const MORE = [
+    'for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh',
+    'for v in a b; do sh ./$v.sh; done; v=z; npm test',
+    'for v in a b; do X=$v; done; v=c; sh ./$X$v.sh',
+    'for v in a b; do sh ./$v.sh; done; v=z; echo x > $v.sh',
+    'for v in a b; do sh ./$v.sh; done; true && v=z',
+    'for v in a b; do sh ./$v.sh; v=z; done',
+    'export v; for v in a b; do sh ./$v.sh; done; v=z',
+    'for v in a $(ls); do sh ./$v.sh; done; v=z',
+  ];
+  for (const line of MORE) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'deny', line);
+    assert.match(r.v.reason, PICK_F, `${line} -> ${r.v.reason}`);
+  }
+});
+
+test('#746 D (files, D\' hint): the refusal of a loop name the line also assigns plainly says how to rewrite it, on the script pick and on the writer; a refusal of another name carries none', () => {
+  const HINT = /If it is a loop name, give the plain assignment \(or the other loop\) a name of its own\./;
+  const pick = judgedF746('for v in a b; do sh ./$v.sh; done; v=z; sh ./$v.sh');
+  assert.equal(pick.v.decision, 'deny');
+  assert.match(pick.v.reason, PICK_F);
+  assert.match(pick.v.reason, HINT);
+  const writer = judgedF746('for v in a b; do cp /work/src ./$v.txt; done; v=settings.json; cp /work/src ~/.claude/$v');
+  assert.equal(writer.v.decision, 'deny');
+  assert.match(writer.v.reason, WRITER_UNKNOWN_F);
+  assert.match(writer.v.reason, HINT);
+  // a name that is not a loop name (a run-time value) is refused with no hint
+  const copy = judgedF746('X=$(date); cp /work/src ~/.claude/$X');
+  assert.equal(copy.v.decision, 'deny');
+  assert.match(copy.v.reason, /at a place only known at run time/);
+  assert.doesNotMatch(copy.v.reason, HINT);
+});
+
+
+// ---- #991: a package runner's own cache / logs / store directory is a write target the files guard judges --------------------------------------------------------------------------------
+// The failure: `npx --cache <protected dir> ls` (and --logs-dir, --prefix, npm_config_cache=, HOME=) let the runner fill a protected pipeline directory with its debug log / cache while the guard saw only `ls`:
+// skipOpts dropped the option and its value, WRAPPER_OUTPUTS said the runners write 'none', and a prefix assignment is read only for a writer child. Rows marked (allowed on main) are the gap.
+// Rule A (npm's known layout: --cache, npm_config_cache, HOME/.npm): each of the cache's children (_logs, _cacache, _npx, _tuf, _update-notifier-last-checked) is judged as a `>` redirect target is, so the config
+// folder itself stays allowed (`ls > ~/.claude/new` is allowed on main). Rule B (--logs-dir, other tools' directories: the names inside are only known at run time): the word as a redirect, plus where it LANDS.
+// Rule C (--prefix, -C, npm_config_prefix: npm writes nothing there, measured): refused only when the word is a protected place or inside one.
+const R_H = '/home/u/.claude/hooks';
+const R_P = '/home/u/.claude/pipeline';
+const R_C = '/home/u/.claude';
+const R_TC = '~/.claude';
+const r991 = (rows, want, opts = {}) => {
+  for (const line of rows) {
+    const v = verdictOf(line, opts);
+    assert.equal(v.decision, want, `${line} -> ${v.reason ?? ''}`);
+  }
+};
+const linkedChild = (child, to = R_H) => ({ existsSync: (p) => p === `/tmp/c/${child}`, realpath: (p) => (p === `/tmp/c/${child}` ? to : p) });
+
+test('#991: a runner\'s cache / logs / store directory that is a protected directory (or inside one) is refused, in every spelling and behind every wrapper (allowed on main)', () => {
+  r991([
+    // the option, `=`, a prefix of its name, after the child words for npm exec, an abbreviation, the other tools' own spellings
+    `npx --cache ${R_H} ls`, `npx --cache=${R_H} ls`, `npm exec --cache ${R_H} -- ls`, `npm exec ls --cache ${R_H}`, `npx --cach ${R_H} ls`, `npx --cach --cache ${R_H} ls`, `npx --logs-dir=${R_H} ls`, `npx --logs-d ${R_H} ls`,
+    `pnpm dlx --cache-dir=${R_H} ls`, `pnpm dlx --store-dir=${R_H} ls`, `yarn dlx --cache-folder=${R_H} ls`, `bunx --cache-dir=${R_H} ls`, `pnpm dlx --cache ${R_H} ls`,
+    // inside the pipeline tree, and a relative word after a cd into it
+    `npx --cache ${R_P}/x ls`, `npx --logs-dir ${R_P}/x ls`, `cd ${R_H} && npx --cache c ls`, `cd ${R_H} && npx --logs-dir c ls`, `cd ${R_H} && pnpm dlx --store-dir c ls`,
+    // the environment: every spelling of the key, behind env / command / sudo / nohup, the other tools' keys, HOME
+    `npm_config_cache=${R_H} npx ls`, `NPM_CONFIG_CACHE=${R_H} npx ls`, `env npm_config_cache=${R_H} npx ls`, `command env npm_config_cache=${R_H} npx ls`, `sudo env npm_config_cache=${R_H} npx ls`,
+    `npm_config_logs_dir=${R_H} npx ls`, `pnpm_config_store_dir=${R_H} pnpm dlx ls`, `pnpm_config_cache_dir=${R_H} pnpm dlx ls`, `npm_config_virtual_store_dir=${R_H} npx ls`,
+    `HOME=${R_H} npx ls`, `HOME=${R_H} npm ls`, `env HOME=${R_H} npx ls`,
+    // empty OPTION value = the current directory (npm measured): standing in a protected directory, the log lands there
+    `cd ${R_H} && npx --logs-dir= ls`, `cd ${R_H} && npx --cache= ls`, `cd ${R_H} && npx --cache '' ls`, `cd ${R_H} && npx --logs-dir '' ls`,
+    // not unwrapped or writer children named the directory before too; the reason is the runner's now (R2-1)
+    `npm --cache ${R_H} exec ls`, `npm exe --cache ${R_H} ls`, `npm view r --cache ${R_H}`, `npm_config_cache=${R_H} npm view r`, `pnpm --store-dir ${R_H} dlx ls`,
+  ], 'deny');
+  // the empty value, standing in the hooks directory (cwd), no `cd` needed
+  r991(['npx --logs-dir= ls', 'npx --cache= ls'], 'deny', { cwd: R_H });
+  const why = verdictOf(`npx --cache ${R_H} ls`).reason;
+  // (after merging #1042: a directory its unwrap reading also gives is refused with ITS wording; the layout rules of this reading still run after it)
+  assert.match(why, /`npx` writes below its cache, prefix, log or store directory/);
+  assert.match(why, /which is a protected pipeline directory or a place inside one/);
+});
+
+test('#991: --prefix / -C / npm_config_prefix (layout prefix, Rule C): refused when the word is a protected directory or inside one, a glob or a physical `..` path that reaches it; a safe word is allowed (allowed on main)', () => {
+  r991([`npx --prefix ${R_H} ls`, `npm exec --prefix ${R_H} ls`, `npm_config_prefix=${R_H} npx ls`, `npx -C ${R_H} ls`, `npx --prefix=${R_H} ls`, `npx --prefi ${R_H} ls`, `npx --prefix "${R_H}/$X" ls`, `npx --prefix ${R_P}/x ls`,
+    `npx --prefix ${R_C}/hoo* ls`, `cd ${R_H} && npx --prefix . ls`], 'deny');
+  const link = { existsSync: (p) => p === '/tmp/l', realpath: (p) => (p === '/tmp/l' ? `${R_C}/x` : p) };
+  r991([`npx --prefix /tmp/l/../hooks ls`, `npx --logs-dir /tmp/l/../hooks ls`, `npx --cache /tmp/l/../hooks ls`], 'deny', link);
+  // controls (npm writes nothing into its prefix; these are everyday and stayed allowed): the config folder itself and a plugin folder inside it are not a PROTECTED name
+  r991([`npx --prefix ./tools ls`, `npx --prefix . eslint .`, `npx --prefix /home/u/proj* ls`, `npx --prefix ${R_TC} ls`, `npm --prefix ${R_TC}/plugins/x install`, `npm install --prefix ${R_C}/mcp-servers/foo`,
+    `npx --prefix ${R_C}/plugins/x eslint .`, `cd "$Z" && npm --prefix web run build`, `cd "$Z" && npm --prefix "$Y" run build`, `sudo -D /x npm --prefix web run build`], 'allow');
+  // changed expectation (merge with #1042): a --prefix of a run-time word after a `cd` into a run-time directory was allowed here (npm writes nothing into its prefix); the unwrap reading of #1042 refuses a directory that cannot be told
+  r991(['cd "$Z" && npx --prefix "$Y" ls'], 'deny');
+  r991(['npm --prefix web run build'], 'allow', { cwd: '/home/u' });
+});
+
+test('#991: controls that stay allowed: a safe directory, the config folder itself for npm\'s known layout, a run-time word, the child\'s own --cache, `--global` is no directory option', () => {
+  r991([`npx --cache /tmp/c ls`, `npx --cache /home/u ls`, `npx --cache ${R_C} ls`, `npx --cache ${R_TC} ls`, `npx --cache "$X" ls`, `npx --cache ~ ls`, `npm_config_cache=/tmp/c npx ls`, `NPM_CONFIG_CACHE=/tmp/c npx ls`, `npx -c true`,
+    `pnpm dlx --cache-dir=/tmp/c ls`, `pnpm dlx --store-dir /tmp/s ls`, `npx --logs-dir /tmp/l ls`, `npx --logs-dir "$X" ls`, `npx --logs-dir sub ls`, `npx --logs-dir ~ ls`, `npx eslint --cache .`, `npx --cache c ls`,
+    `HOME=/tmp/h npx ls`, `HOME=${R_H} pnpm dlx ls`, `npm_config_cache= npx ls`, `npx ls`, `npm install --global typescript`, `sudo -D /x npm install --global typescript`,
+    `npm ci --cache .npm --prefer-offline`, `npm_config_cache=$(mktemp -d) npx -y foo`, `npx --cache /tmp/c --logs-dir /tmp/l -y foo`, `cd "$Z" && npx --cache /tmp/c ls`, `cd "$Z" && npx --logs-dir /tmp/l ls`, `npx --logs-dir /home/u/proj* ls`], 'allow');
+  // changed expectation (merge with #1042): a setting removed again by `env -u` was read as gone here; the unwrap reading of #1042 keeps the setting (it does not apply the removal), so the line is refused
+  r991([`npm_config_cache=${R_H} env -u npm_config_cache npx ls`], 'deny');
+  // (deny on a build that reads `--cache` ALSO as an abbreviation of `--cache-dir`: the second record's unknown-layout rule refuses the config folder)
+  assert.equal(verdictOf(`npx --cache ${R_C} ls`).decision, 'allow');
+});
+
+test('#991: Rule B reads the directory\'s own landing: a glob that reaches a protected place, the config folder or home as an unknown-layout directory, a physical path through a link', () => {
+  r991([`npx --logs-dir ${R_C}/hoo* ls`, `pnpm dlx --store-dir ${R_C}/hoo* ls`, `pnpm dlx --store-dir ${R_C} ls`, `pnpm dlx --store-dir ${R_TC} ls`, `pnpm dlx --store-dir ${R_C}/other ls`, `npx --logs-dir ${R_C}/other ls`,
+    `pnpm dlx --store-dir "${R_H}/$X" ls`, `pnpm dlx --store-dir ${R_H}/$X ls`, `pnpm dlx --store-dir ${R_C}/pl$X ls`], 'deny');
+  r991([`pnpm dlx --store-dir ~ ls`, `pnpm dlx --store-dir /home/u/proj* ls`, `pnpm dlx --store-dir "$X" ls`], 'allow');
+  // a run-time piece with a relative word after a cd nobody can read: the null base is refused for a relative word, an absolute word is judged on its own
+  r991([`cd "$Z" && pnpm dlx --store-dir s ls`, `sudo -D "$Z" pnpm dlx --store-dir s ls`, `sudo -D ${R_H} pnpm dlx --store-dir s ls`], 'deny');
+  r991([`cd "$Z" && pnpm dlx --store-dir /tmp/s ls`, `sudo -D "$Z" pnpm dlx --store-dir /tmp/s ls`], 'allow');
+});
+
+// Failure caught (R1-4 / R2-2): npm's cache children are judged as paths of their own, so a LINKED child that resolves into a protected directory is caught; `_logs` is never dropped from the judgement
+// (an uncertain removal of the logs-dir override, an empty override and a definite one all leave `_logs` possible).
+test('#991: a linked cache child (_logs, _cacache, _npx, _tuf, _update-notifier-last-checked) that resolves into a protected directory is refused; the same line with no link is allowed', () => {
+  for (const child of ['_logs', '_cacache', '_npx', '_tuf', '_update-notifier-last-checked']) {
+    r991(['npx --cache /tmp/c ls', 'npm_config_cache=/tmp/c npx ls', 'npm exec --cache /tmp/c -- ls'], 'deny', linkedChild(child));
+  }
+  r991(['npx --cache /tmp/c ls'], 'allow');
+  // _logs stays in the judgement with no override, an empty override, a definite override, an uncertain removal of the override
+  r991(['npx --cache /tmp/c ls', 'npx --cache /tmp/c --logs-dir= ls', 'npx --cache /tmp/c --logs-dir=/tmp/l2 ls', 'npm_config_logs_dir=/tmp/l2 env --foo -u npm_config_logs_dir npx --cache /tmp/c ls'], 'deny', linkedChild('_logs'));
+  r991(['npm_config_logs_dir=/tmp/l2 env --foo -u npm_config_logs_dir npx --cache /tmp/c ls'], 'allow');
+  // the directory itself linked into a protected place: judged on its real path too (an unknown-layout directory)
+  r991(['pnpm dlx --store-dir /tmp/s ls'], 'deny', { existsSync: (p) => p === '/tmp/s', realpath: (p) => (p === '/tmp/s' ? R_H : p) });
+});
+
+test('#991: hard cases of the word: a run-time part, a brace list, a relative word after a cd or a `..`; parity with the redirect rows (`typeset -i`, `$_`)', () => {
+  r991([
+    `npx --cache "${R_H}/$X" ls`, `npx --cache ${R_C}/{hooks,x} ls`, `npx --logs-dir ${R_C}/{hooks,x} ls`, `cd ${R_C} && npx --cache hooks ls`, `cd ${R_C}/x && npx --cache ../hooks ls`, `cd ${R_C}/x && npx --logs-dir ../hooks ls`,
+    // main refuses the redirect twin of each: `typeset -i D=3; ls > $D` and `ls H; ls > "$_"`
+    `typeset -i D=3; npx --cache $D ls`, `ls ${R_H}; npx --cache "$_" ls`,
+  ], 'deny');
+  r991([`cd ${R_C}/x && npx --cache ../y ls`, `npx --cache /tmp/{a,b} ls`], 'allow');
+});
+
+// Failure caught (edit 11): the refusals the change adds on purpose, pinned so they are named, not accidental (a relative cache after a cd nobody can read may land in a protected directory; another tool's key read as a union).
+test('#991: accepted new refusals: a relative cache after an unreadable cd or sudo -D, another tool\'s key with a protected value', () => {
+  r991([`cd "$Z" && npx --cache c ls`, `sudo -D "$Z" npx --cache c ls`, `sudo -D ${R_H} npx --cache c ls`, `YARN_CACHE_FOLDER=${R_H} npx ls`, `BUN_INSTALL_CACHE_DIR=${R_H} npx ls`, `YARN_CACHE_FOLDER=${R_H} npm run build`], 'deny');
+});
+
+// Failure caught: the old accidental denies (the value became the child word of a writer) and the writer-child denies are still refused, now for the runner's own reason where the runner is the writer.
+test('#991: unchanged denies stay denies: a writer child or a non-unwrapped writer naming the directory', () => {
+  r991([`npm install --cache ${R_H}`, `npm ci --prefix ${R_H}`, `npx --cache ${R_H} touch x`, `npm_config_cache=${R_H} npx touch x`, `npx --workspace ${R_H} touch x`, `npx --logs-dir ${R_H} ls`, `pnpm dlx --cache-dir ${R_H} ls`,
+    `yarn dlx --cache-folder ${R_H} ls`, `bunx --cache-dir ${R_H} ls`, `npm ls --cache ${R_H}`, `npm root --cache ${R_H}`, `npm --cache ${R_H} --version`], 'deny');
+});
+
+// Failure caught: the Windows spellings that bash really hands the runner (quoted backslashes, forward slashes) were allowed; the UNQUOTED backslash spelling reaches npm without its backslashes (bash drops them), so it names no
+// protected path and stays allowed, as its `>` twin does on main.
+test('#991: Windows: a quoted-backslash or forward-slash spelling of a protected directory is refused; the unquoted backslash spelling is the word bash really passes (allowed, as its redirect twin)', () => {
+  const W = { ...WIN, cwd: 'C:\\repo' };
+  const WB = 'C:\\Users\\u\\.claude\\hooks';
+  const WF = 'C:/Users/u/.claude/hooks';
+  r991([`npx --cache '${WB}' ls`, `npx --cache "${WB}" ls`, `npx --cache ${WF} ls`, `npx --cache=${WF} ls`, `npx --logs-dir=${WF} ls`, `npm_config_cache=${WF} npx ls`, `npx.cmd --cache ${WF} ls`, `pnpm dlx --store-dir ${WF} ls`,
+    `cd ${WF} && npx --cache c ls`, `npx --prefix ${WF} ls`], 'deny', W);
+  r991([`npx --cache ${WB} ls`, `npx --cache C:/tmp/c ls`], 'allow', W);
+  assert.equal(verdictOf(`ls > ${WB}\\x`, W).decision, 'allow', 'the redirect twin is allowed on main too');
+});
+
+// Failure caught: the cap row off by one (a `--cache` is ONE record) or the directory records escaping the cap of 16 shared with the file records; the over-cap text names "output files".
+test('#991: the shared cap of 16 counts directory records: 15 files + 1 directory is allowed, 15 files + 2 directories and 17 directories are refused with the over-cap text; a repeated directory counts once', () => {
+  const t15 = Array.from({ length: 15 }, (_, i) => `time -o /tmp/t${i}`).join(' ');
+  r991([`${t15} npx --logs-dir /tmp/l ls`, `${t15} npx --cache /tmp/c ls`, `${t15} npx --cache /tmp/c --cache /tmp/c ls`], 'allow');
+  for (const line of [`${t15} npx --logs-dir /tmp/l --cache /tmp/c ls`, `npx ${Array.from({ length: 17 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`]) {
+    const v = verdictOf(line);
+    assert.equal(v.decision, 'deny', line);
+    assert.match(v.reason, /the command's wrappers name more than 16 possible output files \(logs, timing or lock files\), too many to check; split the command up/);
+  }
+  r991([`npx ${Array.from({ length: 16 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`], 'allow');
+});
+
+// Failure caught (S1, measured on npm 11): npm reads `-cache=D`, `-cache D`, `---cache=D`, `-logs-dir=D`, `-prefix=D` and `-C=D` as the option of that exact name, but only the two-dash spelling was read, so these filled a protected
+// directory with npm's cache / logs while the guard saw only `ls` (allowed on main and on the first build). No abbreviation for these spellings (`-cach=D` is split into one-letter flags by npm: no directory).
+test('#991 S1: a single-dash or three-dash EXACT directory option of npx / npm (-cache=D, -cache D, ---cache=D, -logs-dir=D, -prefix=D, -C=D) is the option; a safe value, `-c`, a one-dash abbreviation stay allowed', () => {
+  r991([`npx -cache=${R_H} ls`, `npx -cache ${R_H} ls`, `npx ---cache=${R_H} ls`, `npm exec -logs-dir=${R_H} ls`, `npx -prefix=${R_H} ls`, `npx -C=${R_H} ls`, `npx ---logs-dir ${R_P}/x ls`],
+    'deny');
+  r991([`cd ${R_H} && npx -cache . ls`, `cd ${R_H} && npx -logs-dir= ls`], 'deny');
+  r991([`npx -cache=/tmp/c ls`, `npx -cache /tmp/c ls`, `npx -C=./tools ls`, `npx -prefix=./tools ls`, `npx -cach=${R_H} ls`, `npx -c true`, `npx -y -cache=/tmp/c ls`], 'allow');
+});
+
+// Failure caught (R1-B1): `npm --prefix ./app ci` empties `app/node_modules` and follows it when it is a link, so a link into a protected directory had the prefix word pass (npm "writes nothing into its prefix") while npm
+// deleted the protected files. Every other npm command still writes nothing there.
+test('#991 R1-B1: `npm ci` (and its aliases) judges the prefix\'s own node_modules: a link into a protected directory is refused; the same line with no link, and any other npm command, is allowed', () => {
+  const nm = { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? R_H : p) };
+  r991(['npm --prefix /tmp/p ci', 'npm ci --prefix /tmp/p', 'npm --prefix=/tmp/p clean-install', 'npm --prefix /tmp/p ic', 'npm -C /tmp/p ci', 'npm_config_prefix=/tmp/p npm ci', 'npm --prefix /tmp/p ci --ignore-scripts'], 'deny', nm);
+  r991(['npm --prefix /tmp/p ci', 'npm ci', 'npm --prefix ./app ci --ignore-scripts', 'npm ci --cache /tmp/c'], 'allow');
+  r991(['npm --prefix /tmp/p ls', 'npm --prefix /tmp/p view x', 'npm --prefix /tmp/p run build'], 'allow', nm);
+});
+
+// Failure caught (R2-B1): `npm ci` removes what is inside node_modules, so a node_modules linked to a folder ABOVE a protected one (the config folder) lost the protected files with the prefix check passing; a plain `npm ci`
+// (no --prefix) had no record for the current directory's node_modules at all.
+test('#991 R2-B1: `npm ci` refuses a node_modules (its prefix\'s, or the current directory\'s) that is or links to a folder above a protected one; an ordinary node_modules stays allowed', () => {
+  const up = { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? R_C : p) };
+  r991(['npm --prefix /tmp/p ci', 'npm ci --prefix /tmp/p', 'npm -C /tmp/p ci'], 'deny', up);
+  r991(['npm ci', 'npm ci --ignore-scripts'], 'deny', { ...up, cwd: '/tmp/p' });
+  r991(['npm ci', 'npm --prefix /tmp/p ci'], 'allow', { existsSync: (p) => p === '/tmp/p/node_modules', realpath: (p) => (p === '/tmp/p/node_modules' ? '/tmp/other' : p), cwd: '/tmp/p' });
+  r991(['npm --prefix /tmp/p ls'], 'allow', up);
+});
+
+// Failure caught (R2-B2): a runner setting the launching session holds (the hook's own environment) was not read, only the line's own assignments: `npm view react` filled the linked `_logs` of the session's npm_config_cache.
+test('#991 R2-B2: npm_config_cache in the session environment is judged like the line\'s own; the line\'s own value, no setting, and a safe value stay allowed', () => {
+  const lk = linkedChild('_logs');
+  r991(['npm view react', 'npx ls'], 'deny', { ...lk, env: { npm_config_cache: '/tmp/c' } });
+  r991(['npm_config_cache=/tmp/d npm view react', 'export npm_config_cache=/tmp/d; npm view react', 'env -u npm_config_cache npm view react'], 'allow', { ...lk, env: { npm_config_cache: '/tmp/c' } });
+  r991(['npm view react'], 'allow', lk);
+  r991(['npm view react'], 'allow', { env: { npm_config_cache: '/tmp/safe' } });
+});
+
+// Failure caught (R2-B3): `pnpm -C app -r install` took `install` as the value of `-r`, so a linked app/node_modules was not judged (the same line without `-r` is).
+test('#991 R2-B3: pnpm -r / --recursive / -w / --workspace-root keep the subcommand: a linked node_modules into a protected directory is refused with them, a safe one allowed', () => {
+  const nm = { existsSync: (p) => p === '/tmp/app/node_modules', realpath: (p) => (p === '/tmp/app/node_modules' ? R_H : p) };
+  r991(['pnpm -C /tmp/app -r install', 'pnpm -r --dir /tmp/app install', 'pnpm -C /tmp/app --recursive add x', 'pnpm -w -C /tmp/app install'], 'deny', nm);
+  r991(['pnpm -C /tmp/app -r install', 'pnpm -C /tmp/app --recursive install'], 'allow');
+});
+
+// Failure caught (R2-B4): a variable named like an Object member (`constructor`) threw out of the line's assignment table, so the guard denied a harmless runner command with an internal error.
+test('#991 R2-B4: a shell variable named constructor / toString / __proto__ does not make a runner command fail', () => {
+  r991(['export constructor=x; npm --version', 'export toString=x; npx ls', 'export __proto__=x; npm view r', 'constructor=x; npm view r'], 'allow');
+});
+
+// Failure caught (R1-B2): the options of `pnpm install` / `yarn add` after the subcommand (`--store-dir`, `--cache-folder`) were skipped, so a directory inside the config folder that is no protected name got none of the
+// directory-specific refusals the same option before the subcommand gets. Another subcommand's words (`pnpm eslint --cache-dir x`, `pnpm ls --store-dir x`) stay the tool's own.
+test('#991 R1-B2: a directory option after the pnpm / yarn install subcommand is read like one before it; another subcommand\'s words, and a safe directory, stay allowed', () => {
+  r991([`pnpm install --store-dir ${R_C}/other`, `pnpm i --store-dir=${R_C}/other`, `pnpm add x --store-dir ${R_C}/other`, `yarn install --cache-folder ${R_C}/other`, `yarn add x --cache-folder=${R_C}/other`,
+    `cd ${R_H} && pnpm install --store-dir s`, `pnpm --store-dir ${R_C}/other install`], 'deny');
+  r991(['pnpm install', 'pnpm install --frozen-lockfile', 'pnpm install --store-dir /tmp/s', 'yarn install --cache-folder /tmp/c', `pnpm ls --store-dir ${R_C}/other`, `pnpm eslint --cache-dir ${R_C}/other`, `pnpm install -- --store-dir ${R_C}/other`], 'allow');
+});
+
+// Failure caught (#1054 item 2): pnpm's `-C D` / `--dir D` (and the glued `-C=D`, `-CD`, `--dir=D`) names the folder `pnpm install` fills with node_modules / its virtual store; with D a pipeline directory the install
+// wrote into it unseen. Only an install-family subcommand writes there: `pnpm -C D ls` and a safe D stay allowed.
+test('#1054: pnpm -C / --dir of an install-family subcommand is a prefix-style directory write; another subcommand, or a directory above the protected one, stays allowed', () => {
+  r991([`pnpm -C ${R_H} install`, `pnpm --dir ${R_H} install`, `pnpm install -C=${R_H}`, `pnpm -C${R_H} add x`, `pnpm install --dir=${R_H}`, `pnpm add x -C ${R_H}`], 'deny');
+  r991(['pnpm -C /tmp/app install', 'pnpm --dir app add x', 'pnpm -C . install'], 'allow');
+});
+
+// Failure caught (R1-B3): the environment a runner inherits was only its own prefix assignments and wrapper edits, so `export npm_config_cache=D; npx ls` (the same setting moved into the shell's environment) filled D/_logs
+// with the guard seeing nothing. An earlier export / declare -x / bare assignment is read like the command's own; the command's own value and `env -u` still take it away (`env -i` is refused outright by the CLAUDECODE rule, so no row).
+test('#991 R1-B3: a runner setting exported (or assigned) earlier on the line reaches the runner; own value, `env -u`, an unrelated variable and a safe value stay allowed', () => {
+  // (a protected word in an `export` is refused on main by its own rule, so the failing shapes are the ones whose LANDING is protected: a linked cache child, a relative word after a cd, another tool's directory in the config folder)
+  const lk = linkedChild('_logs');
+  r991(['export npm_config_cache=/tmp/c; npx ls', 'declare -x npm_config_cache=/tmp/c; npx ls', 'export NPM_CONFIG_CACHE=/tmp/c && npx ls', 'npm_config_cache=/tmp/c; npx ls', 'export npm_config_cache=/tmp/c; echo hi; command npx ls',
+    'export npm_config_cache=/tmp/c; env -u OTHER npx ls', 'export npm_config_cache=/tmp/c; npm_config_logs_dir=/tmp/l npx ls', 'export npm_config_cache=/tmp/c; npm exec ls'], 'deny', lk);
+  r991(['export HOME=/tmp/h; npx ls'], 'deny', { existsSync: (p) => p === '/tmp/h/.npm/_logs', realpath: (p) => (p === '/tmp/h/.npm/_logs' ? R_H : p) });
+  r991([`export YARN_CACHE_FOLDER=${R_C}/other; yarn install`, `export pnpm_config_store_dir=${R_C}/other; pnpm dlx ls`, `cd ${R_H} && export npm_config_logs_dir=c; npx ls`, `export npm_config_logs_dir=${R_C}/other; npx ls`], 'deny');
+  r991(['export FOO=1; npx ls', 'export npm_config_cache=/tmp/c; ls', 'export npm_config_cache=/tmp/c; env -u npm_config_cache npx ls', 'export npm_config_cache=/tmp/c; npm_config_cache=/tmp/d npx ls',
+    'export npm_config_cache=/tmp/c; npm_config_cache= npx ls', 'npx -c true'], 'allow', lk);
+  r991(['export npm_config_cache=/tmp/c; npx ls', 'export npm_config_cache=/tmp/c; npm_config_logs_dir=/tmp/l npx ls', 'export HOME=/tmp/h; npx ls', `export npm_config_prefix=./tools; npx ls`], 'allow');
+});
+
+// Failure caught (R3-B1 / R3-B2 / R3-B3): `npm ci` from a subdirectory emptied the PROJECT's node_modules above it (only the current directory's was judged, and an environment prefix switched even that off); the node_modules of a declared workspace
+// was never judged; a node_modules linked to a transcript folder passed the tree check (hitAncestor leaves transcript directories out).
+test('#991 R3: `npm ci` judges the node_modules of every directory above the cwd (an env prefix does not move the project; a CLI prefix does), of the declared workspaces, and a link to a transcript folder', () => {
+  const lnk = (at, to) => ({ existsSync: (p) => p === at, realpath: (p) => (p === at ? to : p) });
+  const above = { ...lnk('/tmp/p/node_modules', R_C), cwd: '/tmp/p/src' };
+  r991(['npm ci', 'npm_config_prefix=/tmp/q npm ci', 'npm ci --pref /tmp/q', 'export npm_config_prefix=/tmp/q; npm ci'], 'deny', above);
+  r991(['npm ci --prefix /tmp/q', 'npm -C /tmp/q ci', 'npm ls'], 'allow', above);
+  r991(['npm ci'], 'allow', { ...lnk('/tmp/p/node_modules', '/tmp/other'), cwd: '/tmp/p/src' });
+  const ws = (json, over = {}) => ({ existsSync: (p) => p === '/tmp/p/packages/a/node_modules', realpath: (p) => (p === '/tmp/p/packages/a/node_modules' ? R_C : p), cwd: '/tmp/p',
+    readText: (p) => (p === '/tmp/p/package.json' ? json : p.endsWith('/package.json') ? '{}' : null), readDir: (p) => (p === '/tmp/p/packages' ? ['a', 'b'] : p === '/tmp/p' ? ['packages'] : null), ...over });
+  r991(['npm ci', 'npm ci --prefix /tmp/p'], 'deny', ws('{"workspaces":["packages/*"]}'));
+  r991(['npm ci'], 'deny', ws('{"workspaces":{"packages":["packages/a"]}}'));
+  r991(['npm ci'], 'deny', ws('{"workspaces":["**"]}'));
+  r991(['npm ci'], 'allow', ws('{"workspaces":["tools/*"]}'));
+  r991(['npm ci'], 'allow', ws('{"name":"x"}'));
+  r991(['npm ci'], 'allow', ws('{"workspaces":["packages/*"]}', { realpath: (p) => p }));
+  r991(['npm ci', 'npm --prefix /tmp/p ci'], 'deny', { ...lnk('/tmp/p/node_modules', '/home/u/.claude/projects/-repo'), cwd: '/tmp/p' });
+});
+
+// Failure caught (R5-B1 / R5-B2 / R5-F1): a brace group holding a '/' was split at it (`packages/{api,clients/web}` never looked at packages/api); plain files and source folders counted as workspace targets, so a `packages/*` with 65 files, or a
+// `packages/**` monorepo with 70 source folders or one 8 levels deep, was refused although no node_modules is linked anywhere. npm takes only a directory holding a package.json.
+test('#991 R5: `npm ci` expands brace groups before splitting at "/", counts only directories with a package.json, and walks a `**` source tree without refusing it', () => {
+  const tree = (json, dirs, pkgs, files = [], linked = 'none') => {
+    const kids = (p) => (dirs.includes(p) ? [...dirs, ...files].filter((q) => q.startsWith(`${p}/`) && !q.slice(p.length + 1).includes('/')).map((q) => q.slice(p.length + 1)) : null);
+    return { cwd: '/tmp/p', existsSync: (p) => p === `${linked}/node_modules`, realpath: (p) => (p === `${linked}/node_modules` ? R_C : p),
+      readText: (p) => (p === '/tmp/p/package.json' ? json : pkgs.some((d) => p === `${d}/package.json`) ? '{}' : null), readDir: kids };
+  };
+  const P = '/tmp/p/packages';
+  const brace = (linked) => tree('{"workspaces":["packages/{api,clients/web}"]}', ['/tmp/p', P, `${P}/api`, `${P}/clients`, `${P}/clients/web`], [`${P}/api`, `${P}/clients/web`], [], linked);
+  r991(['npm ci'], 'deny', brace(`${P}/api`));
+  r991(['npm ci'], 'deny', brace(`${P}/clients/web`));
+  r991(['npm ci'], 'allow', brace('none'));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/{a,{b,c}}"]}', ['/tmp/p', P], [])); // a nested group: the list is not known
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/{a,b"]}', ['/tmp/p', P], [])); // an unbalanced one
+  // one workspace among 100 plain files: no fictitious target, no refusal
+  const files = Array.from({ length: 100 }, (_, i) => `${P}/f${i}.txt`);
+  r991(['npm ci'], 'allow', tree('{"workspaces":["packages/*"]}', ['/tmp/p', P, `${P}/a`], [`${P}/a`], files));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["packages/*"]}', ['/tmp/p', P, `${P}/a`], [`${P}/a`], files, `${P}/a`));
+  // a `**` monorepo: 75 source folders and one 8 levels deep under three real workspaces
+  const deep = `${P}/app1/src/l1/l2/l3/l4/l5/l6/l7`;
+  const srcs = [`${P}/app1`, `${P}/app1/src`, ...Array.from({ length: 75 }, (_, i) => `${P}/app1/src/s${i}`), `${P}/app1/src/l1`, `${P}/app1/src/l1/l2`, `${P}/app1/src/l1/l2/l3`, `${P}/app1/src/l1/l2/l3/l4`, `${P}/app1/src/l1/l2/l3/l4/l5`, `${P}/app1/src/l1/l2/l3/l4/l5/l6`, deep];
+  const mono = (linked) => tree('{"workspaces":["packages/**"]}', ['/tmp/p', P, ...srcs, `${P}/app2`, `${P}/lib`], [`${P}/app1`, `${P}/app2`, `${P}/lib`], [], linked);
+  r991(['npm ci'], 'allow', mono('none'));
+  r991(['npm ci'], 'deny', mono(`${P}/lib`));
+  r991(['npm ci'], 'deny', tree('{"workspaces":["**"]}', ['/tmp/p', P, `${P}/a`, `${P}/a/b`, `${P}/a/b/c`, `${P}/a/b/c/d`], [`${P}/a/b/c/d`], [], `${P}/a/b/c/d`)); // a deep workspace is still found
+});
+
+// Failure caught (R4-B1 / R4-B2): the workspace walker stopped silently at its limits (64 found, 256 entries ...) and judged the partial list, so the 65th package of `packages/*` with a node_modules linked into a protected
+// folder passed while `npm ci` still emptied it; a segment with `?`, `[..]` or `{..}` was matched as a literal name, so `packages/app-?` found no package at all.
+test('#991 R4: `npm ci` refuses when the workspace list is cut by a limit, and reads a `?` / `[..]` / `{..}` workspace segment as any name', () => {
+  const many = Array.from({ length: 65 }, (_, i) => `p${String(i).padStart(2, '0')}`);
+  const wsAt = (json, names, linked) => ({ existsSync: (p) => p === `/tmp/p/packages/${linked}/node_modules`, realpath: (p) => (p === `/tmp/p/packages/${linked}/node_modules` ? R_C : p), cwd: '/tmp/p',
+    readText: (p) => (p === '/tmp/p/package.json' ? json : p.endsWith('/package.json') ? '{}' : null), readDir: (p) => (p === '/tmp/p/packages' ? names : p === '/tmp/p' ? ['packages'] : null) });
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', many, 'p64')); // the 65th package of a pattern
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', [...Array.from({ length: 256 }, (_, i) => `q${i}`), 'z'], 'z')); // past the 256 entries read
+  r991(['npm ci'], 'deny', wsAt(`{"workspaces":[${Array.from({ length: 32 }, (_, i) => `"x${i}"`).join(',')},"packages/a"]}`, ['a'], 'a')); // past the 32 patterns
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'app-a'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-[ab]"]}', ['app-a', 'app-b'], 'app-b'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/{app-a,lib}"]}', ['app-a', 'lib'], 'lib'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/@(app-a|lib)"]}', ['app-a', 'lib'], 'lib')); // an extglob segment is no literal name
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/+(app-a)"]}', ['app-a', 'lib'], 'app-a'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', false, 'a')); // a directory the guard cannot read: the list is not known
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', ['app[1]'], 'app[1]')); // a package directory's own name is a real path, whatever characters it holds
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/*"]}', ['x$'], 'x$'));
+  r991(['npm ci'], 'deny', wsAt('{"workspaces":["packages/app-*"]}', ['APP-x'], 'APP-x')); // npm's glob ignores case on darwin / win32
+  r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/*"]}', many.slice(0, 64), 'none')); // a full list of 64, none linked: complete, allowed
+  r991(['npm ci'], 'allow', wsAt('{"workspaces":["packages/app-?"]}', ['app-a', 'app-b'], 'none'));
+});
+// #1073: see the same test in guard-git.test.mjs.
+test('#1073: a command (or a script it runs) holding a carriage return is refused, with the reason that says what to write instead', () => {
+  const CR = '\r';
+  const CFG = '/home/u/.claude';
+  const rows = [
+    [`echo hi${CR}# ; cp /work/x ${CFG}/settings.json`, {}],
+    [`echo a\\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    [`echo a \\${CR}\ncp /work/x ${CFG}/settings.json`, {}],
+    ['bash /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\necho two${CR}\n` })],
+    ['source /other/step.sh', withFiles746({ '/other/step.sh': `echo one${CR}\n` })],
+  ];
+  for (const [command, o] of rows) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...o });
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // no over-reach: LF text with a comment, an LF script, a cp whose FILE CONTENT holds CRLF (not shell text) and a PowerShell command (a CR is a line end there)
+  const crlfFile = withFiles746({ '/work/x': `a${CR}\nb${CR}\n`, '/other/step.sh': 'echo other # note\n' });
+  for (const command of ['echo hi # note', 'cp /work/x /work/y', 'bash /other/step.sh']) {
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work', ...crlfFile });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  assert.equal(evaluateBashForFiles(`Get-Date${CR}\nGet-Location${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R1-S1 (R2-S1: String.raw, the typed line holds no real CR): a CR the typed line only spells ($'\r') but a -c / eval text decodes to is a blank to the parser: the `#` after it hid the cp
+  for (const command of [String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo a\\\r\ncp /work/x ${CFG}/settings.json'`, String.raw`sh -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`su -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json' u`, String.raw`eval $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`, String.raw`bash -c $'echo one\r\necho two'`]) {
+    assert.ok(!command.includes('\r'), 'the outer command holds no real CR');
+    const v = evaluateBashForFiles(command, { ...LINUX, cwd: '/work' });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // R1-B1 (the files side): PowerShell text handed to bash stays refused
+  const viaBash = evaluateBashForFiles(`Get-Date${CR}\nbash -c $'echo hi\r# ; cp /work/x C:/u/.claude/settings.json'`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  // R2-F1: a backtick line continuation in CRLF PowerShell is allowed (the span after the backtick is nested parse input)
+  assert.equal(evaluateBashForFiles(`Get-ChildItem -Path . \`${CR}\n  -Recurse${CR}\n`, { ...WIN, cwd: 'C:\\repo', shell: 'powershell' }).decision, 'allow');
+  // R2-B2: a pwsh payload is PowerShell's own text: CRLF is a line end there, and a write on its second line is still judged
+  const enc = (text) => `pwsh -NoProfile -EncodedCommand ${Buffer.from(text, 'utf16le').toString('base64')}`;
+  assert.equal(evaluateBashForFiles(enc(`Get-Date${CR}\nGet-Location${CR}\n`), { ...LINUX, cwd: '/work' }).decision, 'allow');
+  const encCp = evaluateBashForFiles(enc(`Get-Date${CR}\ncp /work/x ${CFG}/settings.json${CR}\n`), { ...LINUX, cwd: '/work', ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encCp.decision, 'deny');
+  assert.doesNotMatch(encCp.reason, /carriage return/);
+  // R2-F2 / R2-B1: PowerShell ends a line at a lone CR, a `#` comment included, and at a backslash-LF: the cp after it is judged like its `;` twin
+  for (const text of [`echo hi${CR}cp /work/x ${CFG}/settings.json`, `# note${CR}cp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\${CR}\ncp /work/x ${CFG}/settings.json`, `Get-ChildItem C:\\\ncp /work/x ${CFG}/settings.json`]) {
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(text, o).decision, 'deny', JSON.stringify(text));
+  }
+  // R3-B1 / R3-B2: a CR inside a quote of a pwsh payload is data, not shell text; what the payload hands to bash is still refused
+  const L = { ...LINUX, cwd: '/work' };
+  assert.equal(evaluateBashForFiles(enc(`Write-Output 'first${CR}\nsecond'`), L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(String.raw`pwsh -c $'Write-Output "first\r\nsecond"'`, L).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Get-ChildItem "C:\\Program Files\\"${CR}\nGet-Date`), L).decision, 'allow');
+  const encBash = evaluateBashForFiles(enc(`bash -c "echo hi${CR}# ; cp /work/x ${CFG}/settings.json"`), { ...L, ...withFiles746({ '/work/x': 'x' }) });
+  assert.equal(encBash.decision, 'deny');
+  assert.match(encBash.reason, /carriage return/);
+  // R3-F1: a backtick escape inside a multi-line double-quoted PowerShell string is data, not a command substitution
+  const W = { ...WIN, cwd: 'C:\\repo', shell: 'powershell' };
+  assert.equal(evaluateBashForFiles(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`, W).decision, 'allow');
+  assert.equal(evaluateBashForFiles(enc(`Write-Output "Line one\`nstill${CR}\n${CR}\nLine two"`), L).decision, 'allow');
+  const psBash = evaluateBashForFiles(`Get-Date; bash -c "echo hi${CR}# ; cp /work/x C:/u/.claude/settings.json"`, W);
+  assert.equal(psBash.decision, 'deny');
+  assert.match(psBash.reason, /carriage return/);
+  // R3-B3: a backtick before a line end outside quotes continues the line: allowed when benign, judged like the one-line twin when it writes a guarded file
+  for (const end of [`${CR}\n`, '\n']) {
+    assert.equal(evaluateBashForFiles(`Get-ChildItem \`${end} -Recurse`, W).decision, 'allow', JSON.stringify(end));
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    assert.equal(evaluateBashForFiles(`cp \`${end}/work/x ${CFG}/settings.json`, o).decision, 'deny', JSON.stringify(end));
+  }
+  // R4-B2: Invoke-Expression / iex text in the PowerShell tool is PowerShell: benign CRLF allowed, a guarded cp on its second line denied (not as a CR refusal); a nested bash -c with a CR still refused
+  for (const iex of ['Invoke-Expression', 'iex']) {
+    assert.equal(evaluateBashForFiles(`${iex} 'Get-Date${CR}\nGet-Location'`, W).decision, 'allow', iex);
+    const o = { ...LINUX, cwd: '/work', shell: 'powershell', ...withFiles746({ '/work/x': 'x' }) };
+    const iexCp = evaluateBashForFiles(`${iex} 'Get-Date${CR}\ncp /work/x ${CFG}/settings.json'`, o);
+    assert.equal(iexCp.decision, 'deny', iex);
+    assert.doesNotMatch(iexCp.reason, /carriage return/, iex);
+    const iexBash = evaluateBashForFiles(`${iex} "bash -c 'echo hi${CR}# ; cp /work/x ${CFG}/settings.json'"`, o);
+    assert.equal(iexBash.decision, 'deny', iex);
+    assert.match(iexBash.reason, /carriage return/, iex);
+  }
+});
+
+// #1112: on a Windows checkout with core.autocrlf=true every script FILE has CRLF line ends, and Git Bash reads them as LF. Failure caught: every `./scripts/x.sh` was refused with advice to remove a carriage return the typed
+// command does not hold. Only the form where PATH plays no part is read as LF (the command word is the script path, nothing in front of it, a fixed runner); every other form keeps the #1073 refusal.
+test('#1112: win32 only: a CRLF script run directly by its path (fixed runner) is read as LF and still judged; every other form keeps the carriage-return refusal', () => {
+  const CR = '\r';
+  const CFG = 'C:/Users/u/.claude';
+  const crlf = (...lines) => lines.map((l) => l + CR + '\n').join('');
+  const run = (command, files, o = WIN) => evaluateBashForFiles(command, { ...o, cwd: '/work', typedLine: true, ...withFiles746(files) }); // (typedLine: what the hook sets for the Bash tool's own command only)
+  const body = crlf('echo one', 'echo two # note');
+  // allow: the path is the command word; the first line is one of the four fixed shells, or there is none
+  for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'allow', `${first}: ${v.reason}`);
+  }
+  for (const command of ['./x.sh', 'scripts/x.sh', '/other/x.sh', './x.sh arg', 'cd /work && ./x.sh']) {
+    const v = run(command, { '/work/x.sh': body, '/work/scripts/x.sh': body, '/other/x.sh': body });
+    assert.equal(v.decision, 'allow', `${command}: ${v.reason}`);
+  }
+  // deny: only the script the typed line itself runs is read as LF; a script that script runs (any depth below the typed line) keeps the refusal
+  const nested = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', './y.sh'), '/work/y.sh': crlf('#!/bin/sh', 'echo in') });
+  assert.equal(nested.decision, 'deny');
+  assert.match(nested.reason, /carriage return/);
+  // judged: the LF text is what is judged (a write to a guarded file inside it is refused, and not as a carriage return)
+  const judged = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'echo one', `cp /work/x ${CFG}/settings.json`), '/work/x': 'x' });
+  assert.equal(judged.decision, 'deny');
+  assert.doesNotMatch(judged.reason, /carriage return/);
+  // deny (the CR refusal is unchanged): another way to run it, a wrapper or an assignment in front
+  const plain = { '/work/x.sh': crlf('#!/bin/bash', 'echo one') };
+  for (const command of ['bash ./x.sh', 'sh ./x.sh', 'source ./x.sh', '. ./x.sh', 'env ./x.sh', 'exec ./x.sh', 'nohup ./x.sh', 'coproc ./x.sh', 'command ./x.sh', 'time ./x.sh', 'sudo ./x.sh', 'xargs ./x.sh', 'FOO=1 ./x.sh', 'FOO=1 bash ./x.sh']) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: another shebang (env, options, another shell, other words), mixed / lone CR line ends, a backslash before a CR-LF
+  for (const first of ['#!/usr/bin/env bash', '#!/bin/bash -l', '#!/bin/bash -e', '#!/bin/zsh', '#!/bin/dash', '#!/bin/bash extra', '#! /bin/bash', '#!/usr/local/bin/bash']) {
+    const v = run('./x.sh', { '/work/x.sh': crlf(first, 'echo one') });
+    assert.equal(v.decision, 'deny', first);
+    assert.match(v.reason, /carriage return/, first);
+  }
+  const cp = `cp /work/x ${CFG}/settings.json`;
+  for (const text of [`#!/bin/bash${CR}\necho one${CR}\necho two\n`, `#!/bin/bash\necho one${CR}\n`, `#!/bin/bash${CR}\necho one${CR}two${CR}\n`, `#!/bin/bash${CR}\necho one${CR}`, `#!/bin/bash${CR}\necho a \\${CR}\n${cp}${CR}\n`]) {
+    const v = run('./x.sh', { '/work/x.sh': text, '/work/x': 'x' });
+    assert.equal(v.decision, 'deny', JSON.stringify(text));
+    assert.match(v.reason, /carriage return/, JSON.stringify(text));
+  }
+  // deny: a nested script run any other way, and the allowed form off Windows
+  const viaBash = run('./x.sh', { '/work/x.sh': crlf('#!/bin/bash', 'bash ./y.sh'), '/work/y.sh': crlf('echo in') });
+  assert.equal(viaBash.decision, 'deny');
+  assert.match(viaBash.reason, /carriage return/);
+  for (const o of [LINUX, { ...LINUX, platform: 'darwin' }]) {
+    const v = run('./x.sh', plain, o);
+    assert.equal(v.decision, 'deny', o.platform);
+    assert.match(v.reason, /carriage return/, o.platform);
+  }
+  // allow: the script's own -c / -s are its arguments, not a shell option (R1-B3)
+  const argv = run('./x.sh -c debug', { '/work/x.sh': crlf('#!/bin/bash', 'echo one') });
+  assert.equal(argv.decision, 'allow', argv.reason);
+  // deny: a batch file runs by its extension (cmd.exe), whatever its first line says (R1-B1)
+  for (const [command, file] of [['./release.cmd', '/work/release.cmd'], ['./X.BAT', '/work/X.BAT'], ['./a.Bat', '/work/a.Bat']]) {
+    for (const text of [crlf('@echo off', 'echo one'), crlf('#!/bin/bash', 'echo one')]) {
+      const v = run(command, { [file]: text });
+      assert.equal(v.decision, 'deny', command + JSON.stringify(text));
+      assert.match(v.reason, /carriage return/, command);
+    }
+  }
+  // deny: a script another shell or a wrapper's shell runs from a payload text (pwsh, wsl, sudo, bash -c) keeps the refusal (R1-B2, R1-F1)
+  for (const command of ["pwsh -Command './report.ps1'", 'powershell ./report.ps1', "wsl bash -c './x.sh'", "sudo bash -c './x.sh'", "bash -c './x.sh'"]) {
+    const v = run(command, { '/work/x.sh': body, '/work/report.ps1': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: a script below the typed line's own keeps the refusal, whoever runs the outer one (wsl, a payload text, a feed, dash / zsh, a package script, the PowerShell tool) and when the typed line runs it directly (R2-B2, R3-B1..F1)
+  const nestedFiles = { '/work/outer.sh': 'echo hi\n./inner.sh\n', '/work/inner.sh': body };
+  for (const command of ['wsl bash -c ./outer.sh', 'wsl ./outer.sh', "wsl bash -c './outer.sh'", 'wsl bash < outer.sh', 'dash ./outer.sh', 'zsh ./outer.sh', './outer.sh', 'bash ./outer.sh']) {
+    const v = run(command, nestedFiles);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  const viaPs = run('bash ./outer.sh', nestedFiles, { ...WIN, shell: 'powershell' });
+  assert.equal(viaPs.decision, 'deny');
+  assert.match(viaPs.reason, /carriage return/);
+  for (const command of ['npm run build', 'wsl npm run build']) {
+    const v = run(command, { '/work/package.json': JSON.stringify({ scripts: { build: './inner.sh' } }), '/work/inner.sh': body });
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: the script's own -c is no reason to read what it runs differently: a helper it passes to bash keeps the refusal with or without it (R2-B1)
+  const viaHelper = { '/work/bin/x.sh': crlf('#!/bin/bash', 'bash "$(dirname "$0")/helper.sh"'), '/work/bin/helper.sh': crlf('echo ok') };
+  for (const command of ['./bin/x.sh', './bin/x.sh -c debug']) {
+    const v = run(command, viaHelper);
+    assert.equal(v.decision, 'deny', command);
+    assert.match(v.reason, /carriage return/, command);
+  }
+  // deny: the typed line and decoded text keep their CR on win32
+  for (const command of [`echo hi${CR}# ; ${cp}`, String.raw`bash -c $'echo hi\r# ; cp /work/x ${CFG}/settings.json'`]) {
+    const v = run(command, plain);
+    assert.equal(v.decision, 'deny', JSON.stringify(command));
+    assert.match(v.reason, /carriage return/, JSON.stringify(command));
+  }
+  // deny: a script the shell's own startup file runs, and a script an MCP tool's command value names, are not the typed line's command word (R4-B1, R4-F1)
+  const startup = run('bash -l -c true', { '/home/u/.bash_profile': './helper.sh\n', '/work/helper.sh': crlf('#!/bin/bash', 'echo ok') }, { ...WIN, home: '/home/u' });
+  assert.equal(startup.decision, 'deny');
+  assert.match(startup.reason, /carriage return/);
+  for (const o of [{}, { typedLine: false }]) {
+    const mcp = evaluateFileTool({ tool_name: 'mcp__runner__exec', tool_input: { command: './x.sh' }, cwd: '/work' }, { ...WIN, ...o, ...withFiles746(plain) });
+    assert.equal(mcp.decision, 'deny', JSON.stringify(o));
+    assert.match(mcp.reason, /carriage return/, JSON.stringify(o));
+  }
+  const unflagged = evaluateBashForFiles('./x.sh', { ...WIN, cwd: '/work', ...withFiles746(plain) });
+  assert.equal(unflagged.decision, 'deny');
+});
+
+// #1112: the proof the read-as-LF is true. If Git Bash did not read CR-LF as a line end, `exit\r` would be no exit, the guard (reading `exit`) would stop judging at a line the shell goes on past, and a later blocked command
+// would run unjudged. Runs only on Windows (the test above injects the platform); it FAILS there when Git for Windows' bash.exe is missing, so the proof cannot vanish silently on CI.
+test('#1112: real Git Bash runs a CRLF script directly by its path (each fixed shebang, or none) as LF: CR-LF is a line end and exit is honoured', { skip: process.platform !== 'win32' && 'Git for Windows bash.exe only exists on Windows' }, () => {
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  const root = git.status === 0 ? path.resolve(git.stdout.trim(), '..', '..', '..') : null; // <root>/mingw64/libexec/git-core -> <root>
+  const bash = root ? ['bin/bash.exe', 'usr/bin/bash.exe'].map((r) => path.join(root, r)).find((p) => fs.existsSync(p)) : null;
+  assert.ok(bash, 'Git for Windows bash.exe not found next to git --exec-path: the proof the CR-LF read is safe cannot run');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crlf-bash-'));
+  try {
+    for (const first of ['#!/bin/bash', '#!/bin/sh', '#!/usr/bin/bash', '#!/usr/bin/sh', null]) { // (every runner form the exception accepts, and no shebang)
+      fs.writeFileSync(path.join(dir, 'x.sh'), `${first === null ? '' : `${first}\r\n`}echo one\r\nexit\r\necho two\r\n`);
+      const r = spawnSync(bash, ['-c', './x.sh'], { encoding: 'utf8', cwd: dir });
+      assert.equal(r.status, 0, `${first}: exit ${r.status}, stderr ${JSON.stringify(r.stderr)}`);
+      assert.equal(r.stdout, 'one\n', `${first}: stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// #1001: the util-linux reading of a BSD-form line keeps a log / timing file only when the option cluster is one util-linux would run. Failure caught: `script -q /dev/null ls -lT <protected dir>` (macOS: full
+// timestamps, log to /dev/null) was refused because the child's `T` was read as util-linux's --log-timing option; `l` is no util-linux option, so util-linux refuses to run and writes nothing.
+test('#1001: a BSD child\'s option cluster with a letter util-linux does not know is no util-linux log file; a real util-linux write stays refused', () => {
+  w902([`script -q /dev/null ls -lT ${W_P}`, `script -q /dev/null ls -lO ${W_P}`, `script -q /dev/null ls -xB ${W_P}`], 'allow');
+  w902([`script -T ${W_P}/x -c true /dev/null`, `script -q -T ${W_P}/x -c true`, `script -qT ${W_P}/x -c true`, `script -q /dev/null ls -T ${W_P}`], 'deny');
+});
+
+// #1009 (a): nohup.out is written only when stdout is a terminal. Failure caught: ANY stdout redirect off a deny-list counted as proof, so `nohup ls > /dev/null > /dev/tty` (the LAST redirect wins), `> /dev/./tty`,
+// `> /proc/self/fd/1` and `>&2` dropped the nohup.out candidate and a file in a protected directory was written unseen. Proof = the last redirect applying to fd 1, and only a file that is not a device / proc path.
+test('#1009: nohup.out proof is the LAST stdout redirect and only an allow-listed target (/dev/null or a regular path)', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /dev/./tty`, `cd ${W_P} && nohup ls > /dev/null > /proc/self/fd/1`, `cd ${W_P} && nohup ls > /dev/null >&2`,
+    `cd ${W_P} && nohup ls &> /dev/null > /dev/tty`, `cd ${W_P} && nohup ls > /tmp/l > //dev/tty`, `cd ${W_P} && nohup ls > /dev/null > /tmp/../dev/tty`, `cd ${W_P} && nohup ls > /dev/null/../tty`, `cd ${W_P} && nohup ls >&2`,
+    `cd ${W_P} && nohup ls > /dev/null 1>&2`, `cd ${W_P} && nohup ls > /dev/./fd/1`], 'deny');
+  w902([`cd ${W_P} && nohup ls > /dev/null`, `cd ${W_P} && nohup ls > /dev/null 2>&1`, `cd ${W_P} && nohup ls &> /dev/null`, `cd ${W_P} && nohup ls >& /dev/null`, `cd ${W_P} && nohup ls 2>&1 > /tmp/l`,
+    `cd ${W_P} && nohup ls > /dev/tty > /dev/null`, `cd ${W_P} && nohup ls > /tmp/a > /tmp/b`, `cd ${W_P} && nohup ls 2> /dev/tty > /dev/null`], 'allow');
+});
+
+// #1009 (b): script's BSD reading is dropped only by a LITERAL long option. Failure caught: `script --$X <protected file> ls` (the word may expand to nothing-but-`--` or to a short option) was read as util-linux's
+// alone, so the BSD log file operand was never judged.
+test('#1009: a `--` word holding an expansion keeps script\'s BSD reading; a literal long option still drops it', () => {
+  w902([`script --$X ${W_S} ls`, `script --\${X} ${W_S} ls`, `script -q --$X ${W_S} ls`], 'deny');
+  w902(['script -q --command ./ok.sh /dev/null', 'script --$X /tmp/x.log ls'], 'allow');
+});
+
+// #1012: zsh applies `:r` / `[1,6]` to a variable's value, so `$F:r` is not F's text. Failure caught: the modified-name scan read argv, env and redirect targets but not a wrapper's own output words, so in
+// `F=<protected file>.x; script -q $F:r ls` the name F stayed "known" and the wrapper's log (the file with its extension stripped) was judged by the literal text `$F:r`, a harmless relative name.
+test('#1012: a zsh modifier on a variable in a wrapper\'s output word is a run-time name, like the redirect twin', () => {
+  w902([`F=${W_S}.x; script -q $F:r ls`, `F=${W_S}.x; ls > $F:r`, `F=${W_S}.x; time -o $F:r ls`, `F=${W_S}.x; script -q $F[1,6] ls`], 'deny');
+  w902([`F=/tmp/a.x; script -q /tmp/y.log ls`, `F=/tmp/a.x; script -q $F ls`], 'allow');
+});
+
+// #900: a redirect target that looks like a descriptor is one only for a dup operator (`>&`, `<&`). Failure caught: `> '&1'` opens a FILE named &1, but the target text alone was read as a descriptor, so the
+// write into a protected directory was never judged.
+test('#900: `> \'&1\'` writes a file named &1; `2>&1`, `>&2` and `>&-` are descriptors', () => {
+  w902([`cd ${W_P} && echo x > '&1'`, `cd ${W_P} && echo x >> '&1'`, `cd ${W_P} && echo x &> '&1'`, `cd ${W_P} && echo x >| '&1'`], 'deny');
+  w902(['ls 2>&1', 'ls >&2', 'ls >&-', `cd ${W_P} && ls 2>&1`, `cd ${W_P} && ls >&2`, `cd ${W_P} && ls >&-`, "ls > '&1'"], 'allow');
+});
+
+// PR #1163 round 1 (R1-B6): a pipe proves "not a terminal" only when no explicit fd-1 redirect is the last word on fd 1. Failure caught: `nohup ls > /dev/tty | cat` (the redirect is applied after the pipe is
+// connected, so stdout is the terminal) dropped the nohup.out candidate and a file in a protected directory was written unseen.
+test('PR #1163 R1-B6: a pipe after an explicit terminal redirect keeps the nohup.out candidate', () => {
+  w902([`cd ${W_P} && nohup ls > /dev/tty | cat`, `cd ${W_P} && nohup ls > /dev/null > /dev/tty | cat`, `cd ${W_P} && nohup ls >&2 | cat`], 'deny');
+  w902([`cd ${W_P} && nohup ls | cat`, `cd ${W_P} && nohup ls 2>&1 | wc -l`, `cd ${W_P} && nohup ls > /dev/tty > /dev/null | cat`], 'allow');
+});
+
+// PR #1163 round 2 (R2-B1 / R2-B3): a `script` line with no child starts the default shell and opens its typescript file in the short-option spelling too, but `--help` / `--version` (and prefixes, -h, -V) exit
+// before opening any. Failure caught: `cd <protected> && script -q session.log` was allowed (file written unseen), and the first fix of it denied `script --help` there.
+test('PR #1163 R2-B1 / R2-B3: a child-less script writes its typescript (short options too); help and version queries write nothing', () => {
+  w902([`cd ${W_P} && script -q session.log`, `script -q ${W_P}/x.log`, `cd ${W_P} && script -q`, `cd ${W_P} && script --log-timing t.log s.log`], 'deny');
+  assert.match(verdictOf('script -q session.log', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) { const v = verdictOf(l, { cwd: W_P }); assert.doesNotMatch(v.reason ?? '', /writes its log file/, l); }
+  w902(['script -q /tmp/x.log'], 'allow');
+});
+
+// PR #1163 round 3 (R3-B1 / R3-B2). Failures caught: (B1) `script -q session.log du -h` from a protected directory was allowed (the child's -h read as script's help); (B2) `script -O /tmp/l -c true` was refused for a
+// `typescript` it never opens (the -O log replaces it).
+test('PR #1163 R3-B1 / R3-B2: a child\'s help flag does not hide the transcript write; -O gets no typescript-in-cwd reason', () => {
+  w902([`cd ${W_P} && script -q session.log du -h`, `cd ${W_P} && script -q x.log git --version`], 'deny');
+  assert.match(verdictOf('script -q session.log du -h', { cwd: W_P }).reason, /writes its log file to session\.log/);
+  assert.doesNotMatch(verdictOf('script -O /tmp/l -c true', { cwd: W_P }).reason ?? '', /typescript/);
+  assert.doesNotMatch(verdictOf(`cd ${W_P} && script -O /tmp/l -c true`).reason ?? '', /typescript/);
+  // (R4-B1) the attached spelling: the BSD walk read `-O/tmp/...` as flags and pushed the default
+  for (const l of ['script -O/tmp/session.log -c true', 'script -I/tmp/in.log -c true', 'script -B/tmp/io.log -c true']) assert.doesNotMatch(verdictOf(l, { cwd: W_P }).reason ?? '', /typescript/, l);
+  // (R5-B1) a letter of a variable name is no option: the BSD log write of `script -q"$OPTIONS" session.log ls` is still judged
+  assert.match(verdictOf('script -q"$OPTIONS" session.log ls', { cwd: W_P }).reason, /writes its log file to session\.log/);
 });

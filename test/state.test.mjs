@@ -19,6 +19,12 @@ import {
   STATE_VERSION_OUT_OF_MODEL,
   STATE_VERSION_CLICK_DIALOG,
   STATE_VERSION_CAP_LOW,
+  STATE_VERSION_CONFLICT,
+  STATE_VERSION_CAP_LOWERED,
+  STATE_VERSION_OPUS_REVIEWER,
+  STATE_VERSION_BASE_MERGE,
+  STATE_VERSION_CATCH_UP,
+  stateNeedsConflictVersion,
   STATE_VERSION_POST_MAX,
   STATE_VERSION_OWNER_DEFERRAL,
   STATE_VERSION_SAME_ON_BASE,
@@ -29,6 +35,7 @@ import {
   maxRiskOf,
   stateNeedsOutOfModelVersion,
   requiredStateVersion,
+  lowerCapTo,
   withStateVersion,
 } from '../pipeline/lib/state.mjs';
 import { adoptPublishedGrants } from '../pipeline/lib/review-context.mjs';
@@ -523,7 +530,7 @@ test('state version 4 is what is SAVED and PUBLISHED: saveState and encodeForCom
     assert.equal(loadState(dir).version, 4);
     assert.equal(decodeFromComment(encodeForComment(stale)).version, 4);
     saveState(dir, { ...s, version: SUPPORTED_STATE_VERSION + 1 });
-    assert.throws(() => loadState(dir), /version 11.*supports.*10/);
+    assert.throws(() => loadState(dir), new RegExp(`version ${SUPPORTED_STATE_VERSION + 1}.*supports.*${SUPPORTED_STATE_VERSION}`));
     assert.equal(decodeFromComment(encodeForComment({ ...s, version: SUPPORTED_STATE_VERSION + 1 })), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -581,7 +588,7 @@ test('N1/F4: stateNeedsOutOfModelVersion is true only when a final carries outOf
   assert.equal(stateNeedsOutOfModelVersion(marked), true);
   const bumped = withStateVersion(marked, STATE_VERSION_OUT_OF_MODEL);
   assert.equal(bumped.version, STATE_VERSION_OUT_OF_MODEL);
-  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_CAP_LOW);
+  assert.equal(SUPPORTED_STATE_VERSION, STATE_VERSION_BASE_MERGE);
   assert.ok(STATE_VERSION_OUT_OF_MODEL > STATE_VERSION_SUBSTITUTE, 'above the substitute version an installation from before this change supports');
   assert.equal(stateNeedsOutOfModelVersion({ rounds: [{ items: [{ final: { outOfModel: '' } }] }] }), false, 'an empty marker is no marker');
   assert.equal(stateNeedsOutOfModelVersion(null), false);
@@ -712,6 +719,62 @@ test('cap-low deferral: version 10 ONLY when a final carries postMax.rule cap-lo
   assert.equal(refusesAt9(capLow), true);
   assert.equal(refusesAt9(plain), false);
   assert.equal(stateNeedsCapLowVersion(null), false);
+});
+
+// Failure caught: a pipeline of version 10 reads a state holding a 'conflict' round, diffs the cached marker tree and certifies the round without the conflict records / sides file, so a kept modify/delete or binary choice is never seen.
+test('conflict round (#423): version 11 ONLY when a round\'s review base is conflict (saved and published); a synthetic or resolution round keeps its version; a CLI supporting 10 refuses it', () => {
+  const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
+  const round = (kind) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], reviewBase: 'c'.repeat(40), reviewBaseKind: kind });
+  const conflict = round('conflict');
+  assert.equal(stateNeedsConflictVersion(conflict), true);
+  assert.equal(requiredStateVersion(conflict), STATE_VERSION_CONFLICT);
+  assert.equal(STATE_VERSION_CONFLICT, 11);
+  for (const kind of ['synthetic', 'resolution']) assert.equal(stateNeedsConflictVersion(round(kind)), false, kind);
+  assert.equal(stateNeedsConflictVersion(null), false);
+  assert.equal(decodeFromComment(encodeForComment({ ...conflict, version: 1 })).version, STATE_VERSION_CONFLICT, 'a writer that rebuilt the state from an old copy is lifted');
+  assert.ok(STATE_VERSION_CONFLICT > STATE_VERSION_CAP_LOW);
+});
+
+test('cap lowered (#923): version 12 ONLY when lowerCapTo recorded capLoweredFrom; a CLI supporting 11 refuses it', () => {
+  const plain = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low', maxRounds: 4 });
+  assert.equal(requiredStateVersion(plain), 1);
+  const lowered = lowerCapTo(plain, 3);
+  assert.equal(requiredStateVersion(lowered), STATE_VERSION_CAP_LOWERED);
+  assert.equal(decodeFromComment(encodeForComment({ ...lowered, version: 1 })).version, STATE_VERSION_CAP_LOWERED, 'a writer that rebuilt the state from an old copy is lifted');
+  assert.ok(STATE_VERSION_CAP_LOWERED > STATE_VERSION_CONFLICT);
+});
+
+// Failure caught (#716): an installation that reads conflict rounds but not catchUp counts a catch-up round, so its ordinal k is one higher: a grant it consumes is stored with that k and fails verification on the new reading, and a normal round at the cap reads there as an unadmitted past-cap round.
+test('catch-up round (#716): version 14 ONLY when a round carries catchUp (it wins over 13, 12 and 11); a CLI supporting 13 refuses it', () => {
+  const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
+  const round = (extra) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict', ...extra });
+  const caught = round({ catchUp: true });
+  assert.equal(requiredStateVersion(caught), STATE_VERSION_CATCH_UP);
+  assert.equal(STATE_VERSION_CATCH_UP, 14);
+  assert.equal(STATE_VERSION_OPUS_REVIEWER, 13);
+  const opus = addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items: [], reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict' });
+  opus.rounds[0].arbiter = { reviewer: 'opus' };
+  assert.equal(requiredStateVersion(opus), STATE_VERSION_OPUS_REVIEWER, 'an Opus-reviewer state without a catch-up round keeps 13');
+  opus.rounds[0].catchUp = true;
+  assert.equal(requiredStateVersion(opus), STATE_VERSION_CATCH_UP, '14 wins over 13');
+  assert.equal(requiredStateVersion(round({})), STATE_VERSION_CONFLICT, 'a counted conflict round keeps 11');
+  assert.equal(requiredStateVersion(lowerCapTo({ ...caught, maxRounds: 4 }, 3)), STATE_VERSION_CATCH_UP, '14 wins over 12');
+  assert.equal(decodeFromComment(encodeForComment({ ...caught, version: 1 })).version, STATE_VERSION_CATCH_UP, 'a writer that rebuilt the state from an old copy is lifted');
+  assert.equal(caught.version, STATE_VERSION_CATCH_UP, 'addRound lifts the state');
+  assert.ok(STATE_VERSION_CATCH_UP > STATE_VERSION_OPUS_REVIEWER);
+  assert.ok(STATE_VERSION_OPUS_REVIEWER > STATE_VERSION_CAP_LOWERED);
+});
+
+// Failure caught (#1155): an installation from before the base-merge mark filters confirmations on 'other-files' only, so it reads a base-merge item as implemented with nothing to confirm and completes the review after any ordinary round.
+test('base-merge item (#1155): version 15 ONLY when an item carries implementedVia base-merge (it wins over 14); a CLI supporting 14 refuses it', () => {
+  const base = emptyState({ repo: 'o/r', pr: 3, branch: 'b', risk: 'low' });
+  const round = (items) => addRound(base, { n: 1, fromHead: 'a', toHead: 'b', contentHashAtToHead: 'h', items, reviewBase: 'c'.repeat(40), reviewBaseKind: 'conflict', catchUp: true });
+  assert.equal(requiredStateVersion(round([it('R1-B1', { implementedVia: 'other-files' })])), STATE_VERSION_CATCH_UP, 'an other-files item keeps the lower version');
+  const marked = round([it('R1-B1', { implementedVia: 'base-merge', baseMergeSha: 'd'.repeat(40) })]);
+  assert.equal(requiredStateVersion(marked), STATE_VERSION_BASE_MERGE);
+  assert.equal(STATE_VERSION_BASE_MERGE, 15);
+  assert.equal(marked.version, STATE_VERSION_BASE_MERGE, 'addRound lifts the state');
+  assert.equal(decodeFromComment(encodeForComment({ ...marked, version: 1 })).version, STATE_VERSION_BASE_MERGE, 'a writer that rebuilt the state from an old copy is lifted');
 });
 
 test('A2 (regression-only): version 9 ONLY when a final carries sameOnBase (also on a cached copy); version 9 wins over 7; a plain or owner-deferral-only state keeps its version; a CLI supporting 8 refuses 9', () => {

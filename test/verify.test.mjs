@@ -633,9 +633,10 @@ const DEFER_CONFIG = CONFIG(undefined, [
 
 test('--defer: the step is not run, the row says skipped / skipKind ci / deferred to CI (workflow#job), and the report stays a full pass', async () => {
   const repo = await setup({ config: DEFER_CONFIG });
+  const asked = [];
   const steps = [
     pass('one'),
-    { name: 'sql-arms', cmd: touch('ran-sql'), quick: false, env: () => { throw new Error('env of a deferred step must not be read'); }, skipIf: () => { throw new Error('skipIf must not be consulted'); } },
+    { name: 'sql-arms', cmd: touch('ran-sql'), quick: false, env: () => { throw new Error('env of a deferred step must not be read'); }, skipIf: (a) => { asked.push(a); return null; } },
     pass('three'),
   ];
   const r = await verify(repo, ['--defer', 'sql-arms'], steps);
@@ -652,6 +653,9 @@ test('--defer: the step is not run, the row says skipped / skipKind ci / deferre
   assert.equal(readFileSync(join(repo.dir, '.verify', 'logs', 'sql-arms.log'), 'utf8'), 'skipped: deferred to CI (.github/workflows/ci.yml#SQL arms)\n');
   assert.match(r.out, /\[skip\] sql-arms \(deferred to CI \(\.github\/workflows\/ci\.yml#SQL arms\)\)/);
   assert.match(r.out, /verify \(full\): PASS - 2 passed, 1 skipped \(3 steps\)/);
+  assert.equal(asked.length, 1, 'skipIf is asked exactly once for a deferred step');
+  assert.equal(asked[0].deferred, true);
+  assert.equal(asked[0].defaultBranch, 'main');
 });
 
 test('--defer: a comma list and a repeated flag both work; each row names its own workflow and job; the other steps still run', async () => {
@@ -734,8 +738,154 @@ test('local skips carry skipKind local; a run that is not skipped (or a skipIf r
   const rep = reportOf(repo);
   assert.deepEqual(rep.steps.map((s) => [s.status, s.skipKind]), [['skipped', 'local'], ['pass', undefined], ['pass', undefined]]);
   assert.equal(rep.steps[0].skipReason, 'unchanged');
-  // --defer on top of a skipIf step: the deferral wins and says ci, the skipIf is not even asked
-  const both = await verify(repo, ['--defer', 'sql-arms'], [{ name: 'sql-arms', cmd: touch('ran-sql'), quick: false, skipIf: () => ({ run: false, reason: 'unchanged' }) }, pass('x')]);
-  assert.equal(both.exitCode, 0);
-  assert.deepEqual([reportOf(repo).steps[0].skipKind, reportOf(repo).steps[0].skipReason], ['ci', 'deferred to CI (.github/workflows/ci.yml#SQL arms)']);
+});
+
+// ---- --defer asks a deferred step's skipIf once, before any step runs (#105) -----------------------------------------------------------------------
+
+// The template keeps DEFER_TO_CI_KINDS empty (a project edits it); a test that needs a kind patches its copy the way pipeline-setup's per-project edit does.
+async function deferSetup(kinds = [], config = DEFER_CONFIG) {
+  const repo = await setup({ config });
+  const file = join(repo.dir, 'scripts', 'verify.mjs');
+  const src = readFileSync(file, 'utf8');
+  assert.ok(src.includes('const DEFER_TO_CI_KINDS = new Set([]);'), 'the template must declare the kinds in the EDIT block');
+  writeFileSync(file, src.replace('const DEFER_TO_CI_KINDS = new Set([]);', `const DEFER_TO_CI_KINDS = new Set(${JSON.stringify(kinds)});`));
+  return repo;
+}
+const deferSteps = (skipIf, extra = {}) => [{ name: 'one', cmd: touch('ran-one'), quick: false }, { name: 'sql-arms', cmd: touch('ran-sql'), quick: false, skipIf, ...extra }, pass('three')];
+const ciRow = { status: 'skipped', skipKind: 'ci', skipReason: 'deferred to CI (.github/workflows/ci.yml#SQL arms)' };
+
+// A step that is also in verify.skippable_steps: final-gate accepts a local skip for it.
+const SKIPPABLE_DEFER_CONFIG = CONFIG(undefined, ['  expected_steps: [one, sql-arms, e2e, three]', '  skippable_steps: [sql-arms]', DEFER_CONFIG.slice(DEFER_CONFIG.indexOf('  deferrable_steps'))].join('\n'));
+
+// Catches: a deferred step whose own rule says "nothing changed" being reported as waiting for a CI run that GitHub will never start (the gate then waits on it).
+test('--defer + skipIf { run: false } on a skippable step: the step is a LOCAL skip with its own reason, not a deferral to CI', async () => {
+  const repo = await deferSetup(undefined, SKIPPABLE_DEFER_CONFIG);
+  const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => ({ run: false, reason: 'unchanged', log: 'nothing to do\n' })));
+  assert.equal(r.exitCode, 0, r.err);
+  const row = reportOf(repo).steps[1];
+  assert.deepEqual([row.status, row.skipKind, row.skipReason, row.skipCheck], ['skipped', 'local', 'unchanged', undefined]);
+  assert.equal(readFileSync(join(repo.dir, '.verify', 'logs', 'sql-arms.log'), 'utf8'), 'nothing to do\n');
+  assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+});
+
+// Catches: verify exiting 0 with a local skip that final-gate then refuses (skipKind "local" is accepted only for a step in verify.skippable_steps): a deferrable-only step
+// keeps its CI deferral, and the skipIf answer is kept as skipCheck.
+test('--defer + skipIf { run: false } on a step that is NOT in verify.skippable_steps: stays deferred to CI, the answer is recorded as skipCheck', async () => {
+  const repo = await deferSetup();
+  const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => ({ run: false, reason: 'unchanged', log: 'nothing to do\n' })));
+  assert.equal(r.exitCode, 0, r.err);
+  const row = reportOf(repo).steps[1];
+  assert.deepEqual([row.status, row.skipKind, row.skipReason, row.skipCheck], ['skipped', 'ci', ciRow.skipReason, 'unchanged']);
+  assert.equal(readFileSync(join(repo.dir, '.verify', 'logs', 'sql-arms.log'), 'utf8'), `skipped: ${ciRow.skipReason}\n`);
+  assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+});
+
+// Catches: a step that must run for a reason GitHub's CI shares being refused, or run locally after all, when --defer names it.
+test('--defer + skipIf { run: true, kind } with a kind in DEFER_TO_CI_KINDS: the step is deferred to CI and the reason is recorded as skipCheck', async () => {
+  const repo = await deferSetup(['deps-changed']);
+  const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => ({ run: true, reason: 'a dependency changed', kind: 'deps-changed' })));
+  assert.equal(r.exitCode, 0, r.err);
+  const row = reportOf(repo).steps[1];
+  assert.deepEqual([row.status, row.skipKind, row.skipReason, row.skipCheck], ['skipped', 'ci', ciRow.skipReason, 'a dependency changed']);
+  assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+});
+
+// Catches: --defer accepted for a step that CI would not run (forced run, CI env, no merge-base ...): the gate would wait forever for a proof, after the other steps had used their time.
+test('--defer + skipIf { run: true } with another kind or none: refused (exit 2) before ANY step runs', async () => {
+  for (const answer of [{ run: true, reason: 'forced run', kind: 'forced' }, { run: true, reason: 'forced run' }]) {
+    const repo = await deferSetup(['deps-changed']);
+    const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(() => answer));
+    assert.equal(r.exitCode, 2, r.err);
+    assert.match(r.err, answer.kind ? /cannot defer sql-arms: forced run \(forced\); run without --defer/ : /cannot defer sql-arms: forced run; run without --defer/);
+    assert.ok(!existsSync(join(repo.dir, 'ran-one')), 'the step before it must not have run');
+    assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+    const rep = reportOf(repo);
+    assert.equal(rep.ok, false);
+    assert.deepEqual(rep.steps.map((s) => s.status), ['not-run', 'not-run', 'not-run']);
+  }
+});
+
+// Catches: a broken skipIf blocking a deferral the config allows, or silently turning into a local skip.
+test('--defer + a skipIf that throws or answers with junk: the step stays deferred to CI, with a warning and skipCheck', async () => {
+  for (const [skipIf, why] of [[() => { throw new Error('boom'); }, /boom/], [() => ({ run: 'maybe' }), /skipIf must return/], [async () => ({ run: false, reason: 'x' }), /skipIf must return/]]) {
+    const repo = await deferSetup();
+    const r = await verify(repo, ['--defer', 'sql-arms'], deferSteps(skipIf));
+    assert.equal(r.exitCode, 0, r.err);
+    assert.match(r.err, /verify: sql-arms: skip check failed, so the step stays deferred to CI/);
+    const row = reportOf(repo).steps[1];
+    assert.deepEqual([row.status, row.skipKind, row.skipReason], ['skipped', 'ci', ciRow.skipReason]);
+    assert.match(row.skipCheck, /^skip check failed: /);
+    assert.match(row.skipCheck, why);
+    assert.ok(!existsSync(join(repo.dir, 'ran-sql')));
+  }
+});
+
+// ---- test counts per step (#644) ------------------------------------------------------------------------------------
+
+// Catches: a "pass" that ran no tests being indistinguishable from a full run: report.json had only pass/fail per step.
+test('a step that prints a node:test or vitest summary gets counts in report.json; a step with no summary has none (never zeros)', async () => {
+  const repo = await setup();
+  // No backslashes in the snippet (see the ANSI test above): one console.log per line, strings in single quotes.
+  const say = (lines) => nodeCmd(lines.map((l) => `console.log('${l}')`).join(';'));
+  const steps = [
+    { name: 'node', cmd: say(['# tests 8', '# pass 4', '# fail 1', '# cancelled 1', '# skipped 1', '# todo 1', '# duration_ms 3.5']), quick: false },
+    { name: 'vitest', cmd: say([' Test Files  2 passed (2)', '      Tests  12 passed | 2 failed | 1 skipped (15)']), quick: false },
+    { name: 'empty', cmd: say(['# tests 0', '# pass 0', '# fail 0', '# duration_ms 1']), quick: false },
+    pass('plain'),
+  ];
+  await verify(repo, [], steps);
+  const rep = reportOf(repo);
+  assert.deepEqual(rep.steps[0].counts, { passed: 4, failed: 2, skipped: 2 }, 'a cancelled test counts as failed');
+  assert.deepEqual(rep.steps[1].counts, { passed: 12, failed: 2, skipped: 1 });
+  assert.deepEqual(rep.steps[2].counts, { passed: 0, failed: 0, skipped: 0 }, 'a pass that ran nothing is visible as counts.passed 0');
+  assert.equal('counts' in rep.steps[3], false);
+});
+
+// Catches: a test that prints "pass 3" (node:test echoes it as a "# pass 3" diagnostic) being added to the reported passes.
+test('only the runner\'s own summary block is counted: a stray "# pass N" diagnostic before or after it is not', async () => {
+  const repo = await setup();
+  const say = (lines) => nodeCmd(lines.map((l) => `console.log('${l}')`).join(';'));
+  await verify(repo, [], [{ name: 'node', cmd: say(['# pass 3', '# tests 1', '# suites 0', '# pass 1', '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0', '# duration_ms 12.5', '# pass 9']), quick: false }]);
+  assert.deepEqual(reportOf(repo).steps[0].counts, { passed: 1, failed: 0, skipped: 0 });
+});
+
+// Catches: a test that prints "tests 3" / "pass 3" (node:test echoes them as "# ..." diagnostics) and then ordinary output adding
+// three passes to a run whose real summary says one; and a summary block cut off before its duration_ms adding anything.
+test('a node:test block is counted only when its duration_ms closes it', async () => {
+  const repo = await setup();
+  const say = (lines) => nodeCmd(lines.map((l) => `console.log('${l}')`).join(';'));
+  await verify(repo, [], [
+    { name: 'stray', cmd: say(['# tests 3', '# pass 3', 'ok 1 - x', '# tests 1', '# pass 1', '# fail 0', '# duration_ms 4']), quick: false },
+    { name: 'cut', cmd: say(['# tests 3', '# pass 3', '# fail 0']), quick: false },
+    // Catches: a block with no pass/fail line at all closing at duration_ms and reporting a measured zero.
+    { name: 'no-outcomes', cmd: say(['# tests 3', '# duration_ms 4']), quick: false },
+    // Catches: pass/fail lines that do not add up to the declared total reporting a measured zero for tests that were never accounted for.
+    { name: 'short-sum', cmd: say(['# tests 3', '# pass 0', '# fail 0', '# duration_ms 4']), quick: false },
+  ]);
+  const rep = reportOf(repo);
+  assert.deepEqual(rep.steps[0].counts, { passed: 1, failed: 0, skipped: 0 });
+  assert.equal('counts' in rep.steps[1], false);
+  assert.equal('counts' in rep.steps[2], false, 'a block with no pass/fail line is not a measured zero');
+  assert.equal('counts' in rep.steps[3], false, 'outcomes that do not sum to the declared total are dropped, not reported');
+});
+
+// Catches: a test printing "Tests  3 passed (3)" being added to vitest's real total; and vitest's "Tests  no tests" (a green step that
+// ran nothing) leaving the step without counts instead of explicit zeros.
+test('a vitest Tests row counts only right after its Test Files row; "no tests" is three zeros', async () => {
+  const repo = await setup();
+  const say = (lines) => nodeCmd(lines.map((l) => `console.log('${l}')`).join(';'));
+  await verify(repo, [], [
+    { name: 'stray', cmd: say(['      Tests  3 passed (3)', ' Test Files  1 passed (1)', '      Tests  1 passed (1)']), quick: false },
+    { name: 'only-stray', cmd: say(['      Tests  3 passed (3)']), quick: false },
+    { name: 'none', cmd: say([' Test Files  no test files', '      Tests  no tests']), quick: false },
+    // Catches: a node:test summary line between the two rows leaving the Test Files header active (mixed runner output).
+    { name: 'interrupted', cmd: say([' Test Files  1 passed (1)', '# pass 1', '      Tests  3 passed (3)']), quick: false },
+    { name: 'blank-between', cmd: say([' Test Files  1 passed (1)', '', '      Tests  3 passed (3)']), quick: false },
+  ]);
+  const rep = reportOf(repo);
+  assert.deepEqual(rep.steps[0].counts, { passed: 1, failed: 0, skipped: 0 });
+  assert.equal('counts' in rep.steps[1], false);
+  assert.deepEqual(rep.steps[2].counts, { passed: 0, failed: 0, skipped: 0 });
+  assert.equal('counts' in rep.steps[3], false, 'a node:test line between the rows ends the vitest header');
+  assert.deepEqual(rep.steps[4].counts, { passed: 3, failed: 0, skipped: 0 }, 'a blank line between the rows keeps the header');
 });

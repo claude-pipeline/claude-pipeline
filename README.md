@@ -17,7 +17,7 @@ Into `~/.claude` (or `$CLAUDE_CONFIG_DIR`):
 | Piece | What it does |
 |---|---|
 | skills `review`, `verify`, `pipeline-setup` | the process: review builds the change and runs the cross-model review, then asks you to merge; verify runs the quick check; pipeline-setup onboards a repo |
-| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
+| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter-opus` and `arbiter-opus-fix` (Opus: the arbiter on ordinary later rounds, `review.later_rounds_reviewer`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
 | `pipeline/bin/pipeline.mjs` | one zero-dependency Node CLI that makes every deterministic decision (hard-stops, final gate, merge) |
 | hook `guard-git` (matcher `Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks pushes/force-pushes to `main`, admin merges, protection edits, approval-label changes, whether typed in a shell, a `Monitor` command, a script file or an MCP tool call |
 | hook `guard-files` (matcher `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks agents editing the pipeline's own files and settings — **installed last**, after the proofs |
@@ -373,7 +373,7 @@ head you did not review (the receipt names the head the event carried).
   `extra round` alike; no guard names the `claude` CLI yet (see #132 / PR #133).
 - **Branch protection needs GitHub Pro** for private repos. Without it a repo runs in `gate`
   mode (skills and CLI only) and preflight says so.
-- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`); CI runs the full verify, the
+- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`; a changed test file too heavy for its own cap, `CP_QUICK_CHANGED_CAP_MS`, is deferred to CI and named in the quick log); CI runs the full verify, the
   repo's existing checks and the cheap guard jobs (E2E only for high-risk PRs). The owner merges, never the agent.
 - **Verify slots are per machine.** `verify.max_parallel_full` limits full verifies on one computer, not across your machines, and the
   `verify.max_load` check is skipped on Windows (with a warning).
@@ -414,7 +414,7 @@ Six `review` keys. The first three are inert until you set them; `review.post_ma
 | `review.trip_wire_extra_rounds` | `3` | `1..10`: once a PR has reviewed `review.max_rounds` + this many counted rounds, `triage round-request` stops with `trip-wire` and a process review (status, new accepts per round, past-limit share) instead of printing another round line. |
 | `review.trip_wire_not_falling` | `2` | `1..5`: past-limit rounds whose new-ACCEPT count did not fall below the round before (and was above zero) that trip the same stop. The smaller value of the two configs applies. |
 
-Every ask for one more round also carries display-only text: a `nextRound` prediction (what the round would be: base-only, resolution-only or a counted whole-PR round, why the free resolution round was refused, and the no-round alternative of reverting own commits after a clean review), a worded `Recommended: follow up | one more round | stop and park or split` line, and from counted round 6 a `longReview` (the last three rounds' findings and a blocking-loop flag). `codex-review --plan` and `round codex` show `reviewKind` and `resolutionIneligible`; `stats rounds` totals them by kind and by reason; `pipeline summary` adds a soft "Tests added" line. None of it decides anything.
+Every ask for one more round also carries display-only text: a `nextRound` prediction (what the round would be: base-only, resolution-only, a counted conflict round on the PR's own changes or a counted whole-PR round, why the free resolution round was refused, and the no-round alternative of reverting own commits after a clean review), a worded `Recommended: follow up | one more round | stop and park or split` line, and from counted round 6 a `longReview` (the last three rounds' findings and a blocking-loop flag). `codex-review --plan` and `round codex` show `reviewKind` and `resolutionIneligible`; `stats rounds` totals them by kind and by reason; `pipeline summary` adds a soft "Tests added" line. None of it decides anything.
 
 The trip-wire is a prompt, not a gate: it is ON by default in chat mode (every installation gets it on update), the owner answers it, and `triage round-request --after-process-review` prints the usual round line afterwards (still returning `tripWire`); the owner still has to type "extra round". Past-limit rounds have always needed that word, so the wire only adds a look at the whole process first. It uses the existing run-record outcome `blocked` with `detail: process-review`, no new outcome. `review.post_max_suggestions` and a state that carries a post-limit FOLLOW-UP raise the state format to version 6: an older CLI refuses such a state ("update the pipeline") instead of treating the unfiled follow-up as complete. Rollback: finish or re-run review of affected PRs on the new CLI (or `pipeline state discard-round` the rounds) before downgrading, then remove the keys.
 
@@ -440,7 +440,7 @@ back of the queue; your exits are merging the PR ahead, releasing its hold, or t
 
 No setting: when GitHub reports a merge queue on a PR's base branch, `pipeline merge` enqueues the exact head you approved ("merge" once, no catch-up CI, no merge hold,
 no `pipeline update-branch`) and GitHub merges it after testing it on top of main and everything ahead of it. The pipeline keeps watching the usual stop conditions
-(`needs-human` / `pipeline-blocked`, pause and rollback issues) and re-queues the same head once if the group's checks removed it; a second removal is red CI. Sessions cannot
+(`needs-human` / `pipeline-blocked`, pause and rollback issues) and re-queues the same head once if the group's checks removed it; a second removal is red CI, and a head removed twice for the same failed job and step is never re-queued until it changes. Sessions cannot
 enqueue, dequeue or enable auto-merge by hand (the guard points them to `P merge --pr N`). If the session ends, `pipeline queue-sweep` carries every queued PR to its end: on macOS the
 installer writes the LaunchAgent `com.claude-pipeline.queue-sweep` (every 10 minutes, exits at once when nothing is queued) and removes it on uninstall. Queue off: nothing changes.
 One gap stays: a stop condition set after the queue's last check but before GitHub merges the group is caught only while a `merge` job polls; otherwise the sweep reports it afterwards.
@@ -568,9 +568,9 @@ node pipeline/bin/pipeline.mjs --help
 CI (`.github/workflows/ci.yml`) runs the suite on Ubuntu (Node 20 and 24) and Windows (Node 24),
 plus an installer round trip into a throwaway Claude home with a space in its path. Its job names
 `test (ubuntu)` and `test (windows)` are this repo's required checks, and both are aggregates. The Ubuntu suite runs once
-per Node version in parallel (`test (ubuntu node 20)` and `test (ubuntu node 24)`); `test (ubuntu)` is green only when both
-succeeded. The Windows suite runs as three parallel shards (`node scripts/test.mjs --shard I/3`, named `test (windows 1/3)`
-to `3/3`); `test (windows)` is the aggregate that is green only when all three succeeded.
+per Node version, each as two parallel shards (`node scripts/test.mjs --shard I/2`, named `test (ubuntu node 20 1/2)` to
+`test (ubuntu node 24 2/2)`); `test (ubuntu)` is green only when all four succeeded. The Windows suite runs as seven parallel
+shards (`--shard I/7`, named `test (windows 1/7)` to `7/7`); `test (windows)` is the aggregate that is green only when all seven succeeded.
 
 The repo is onboarded to itself (`.claude/pipeline.yml`) with **every path a hard-stop**, so a
 change to the pipeline never auto-merges: the review skill builds, checks and reviews it, then hands you a

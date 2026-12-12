@@ -99,7 +99,7 @@ const NO_SCRIPT = {
   pnpm: new Set(['list', 'ls', 'll', 'la', 'outdated', 'why', 'view', 'info', 'show', 'v', 'help', 'config', 'c', 'get', 'set', 'root', 'bin', 'store', 'whoami', 'audit', 'licenses', 'ping', 'search', 'doctor', 'env', 'setup', 'completion']),
   bun: new Set(['pm', 'upgrade', 'outdated', 'why', 'info', 'test', 'build', 'init', 'completions', 'repl']),
 };
-const EXEC_SUBS = new Set(['exec', 'x', 'dlx']);
+const EXEC_SUBS = new Set(['exec', 'x', 'exe', 'dlx']); // (`exe`: npm reads the unique abbreviation as exec)
 const DIR_OPTS = new Set(['--prefix', '-C', '--dir', '--cwd']);
 const WORKSPACE_OPT = /^(?:-w|-ws|--workspaces?|--filter|-F|--filter-prod|-r|--recursive|--include-workspace-root|--workspace-root)$/;
 // Configuration keys that change what runs a script (the shell, the node options, the directory ...). One list for both places npm reads them: a key in a .npmrc / .yarnrc / bunfig file (rcRefusal) and the command line
@@ -173,7 +173,7 @@ export function pmCall(allWords) {
   if (words[i] === '--') i++; // (`npm -- run x`: the words after `--` are positional, the first is the subcommand)
   const sub = (words[i] ?? '').toLowerCase();
   const rest = words.slice(i + 1);
-  const call = { pm, sub, names: [], gate: [], main: null, extra: [], dir: null, workspace: false, mover: false, dynamic: false, dirDynamic: false, unresolved: null, bin: null, execText: null, explore: null, startDefault: false, installGroup: false };
+  const call = { pm, sub, names: [], gate: [], main: null, extra: [], dir: null, workspace: false, mover: false, dynamic: false, dirDynamic: false, unresolved: null, bin: null, execText: null, explore: null, execAlts: [], startDefault: false, installGroup: false };
   const finish = () => {
     call.dir = st.dir; call.workspace ||= st.workspace; call.mover ||= st.mover;
     call.dirDynamic = call.dir !== null && RUN_TIME.test(call.dir);
@@ -318,6 +318,20 @@ export function pmCall(allWords) {
     }
     call.execText = text ?? rest.slice(k).map(shellQuote).join(' ');
     if (!call.execText.trim()) call.execText = null;
+    // #920: the readings that run a string through a shell, judged next to the one above (pnpm: -c / --shell-mode among its own options, the joined command words; yarn exec: the first word is shell text)
+    if (pm === 'pnpm' || (pm === 'yarn' && sub === 'exec')) {
+      let c = 0;
+      let mode = false;
+      for (; c < rest.length; c++) {
+        const w = rest[c];
+        if (w === '--') { c++; break; }
+        if (!w.startsWith('-')) break;
+        if (w === '-c' || w === '--shell-mode' || (w.startsWith('--shell-mode=') && !/^(?:false|0|)$/i.test(w.slice(13)))) mode = true;
+        if (optKind(w, pm) === 'value' || w === '-p' || w === '--package') c++;
+      }
+      const shellText = pm === 'pnpm' ? (mode ? rest.slice(c).join(' ') : '') : rest[c] ?? '';
+      if (shellText.trim()) call.execAlts.push(shellText);
+    }
   }
   // any other subcommand: unknown to the guard, so every lifecycle script and every word as a script name may run
   scanRest();
@@ -332,6 +346,18 @@ export function pmCall(allWords) {
 // (not NODE_OPTIONS, t11: it cannot move package.json or a configuration file, and the program it preloads is one the guards never judge anyway)
 const MOVER_NAME = /^(?:npm_|yarn_|pnpm_|bun_|berry_|corepack_|init_cwd$)/i;
 export const pmMoverName = (names) => { for (const n of names) if (MOVER_NAME.test(n)) return n; return null; };
+
+// #903 A: a package runner (npx, npm exec) takes its shell text from `npm_config_call` and the program that runs it from `npm_config_script_shell`: neither is read by the guards, so a line that binds one for a runner is refused.
+// Not the whole mover family: `npm_config_yes=true npx prettier .` stays allowed. `names`: the names the line binds (each policy's own sources); the first match is returned, or null.
+// (#920: `shell_mode` too: pnpm exec / dlx read it as the shell-mode flag, and run the command words with a shell)
+export const runnerShellSetting = (names) => { for (const n of names) if (/^npm_config_(?:call|script_shell)$/i.test(n) || /^(?:npm|pnpm)_config_shell_mode$/i.test(n)) return n; return null; };
+// Is this command a package runner's: the parser unwrapped it through one (`viaRunner`), its own name is `npx` / `bunx` / `pnpx` (a bare one is not unwrapped), or `pmCall` reads it as an exec / x / dlx call (manager options before the subcommand included)?
+export const isRunnerCommand = (c, argv) => c.viaRunner === true || ['npx', 'bunx', 'pnpx'].includes(baseName(argv[0] ?? '')) || EXEC_SUBS.has(pmCall(argv)?.sub);
+export const runnerSettingReason = (name) => (/shell_mode$/i.test(name)
+  ? `package runner: \`${/^pnpm/i.test(name) ? 'pnpm' : 'npm'}_config_shell_mode\` on the line makes \`pnpm exec\` / \`pnpm dlx\` run its command words with a shell, which the guard does not read from a setting. Pass the flag as \`pnpm exec -c '…'\` instead.`
+  : /call$/i.test(name)
+  ? 'package runner: `npm_config_call` on the line gives `npx` the shell text it runs, which the guard does not read from a setting. Pass the text as `npx -c \'…\'` instead.'
+  : 'package runner: `npm_config_script_shell` on the line picks the program `npx` runs its text with, which the guard does not follow. Remove the setting from the runner\'s environment.');
 
 // A name exported that is only known at run time (`export $N=x`) can be any of the variables above.
 export const NAME_AT_RUN_TIME = /(?:^|[;&|(\s])(?:export|declare|typeset|local|readonly)\s(?:[^;&|\n]*\s)?[^\s=;&|]*[$`][^\s=;&|]*(?=[\s=;&|]|$)/;
@@ -560,6 +586,10 @@ export function packageScripts(call, env) {
     const label = `${call.pm} ${call.explore !== null ? 'explore' : 'exec'} command`;
     direct = [{ name: null, label, text: call.execText, dir: env.cwd, file: env.cwd, binDir: start }];
     if (start !== env.cwd) direct.push({ name: null, label: `${label} (bins of the working directory)`, text: call.execText, dir: env.cwd, file: env.cwd, binDir: env.cwd });
+  }
+  for (const text of call.execAlts ?? []) { // (#920: the shell-text readings of pnpm -c / --shell-mode and yarn exec)
+    direct.push({ name: null, label: `${call.pm} exec command (as shell text)`, text, dir: env.cwd, file: env.cwd, binDir: start });
+    if (start !== env.cwd) direct.push({ name: null, label: `${call.pm} exec command (as shell text, bins of the working directory)`, text, dir: env.cwd, file: env.cwd, binDir: env.cwd });
   }
   const read = (pj) => {
     if (cache.has(pj)) return cache.get(pj);
@@ -831,6 +861,39 @@ export function localBin(name, env) {
 // place a link leads to are never a reason. A shebang whose interpreter (after `env`, `env -S`, `--split-string`, its options) is one the guard knows (node nodejs bun deno tsx ts-node python python2 python3[.N] ruby perl php): a program. Any
 // other shebang (a shell, awk, make, pwsh, busybox, a name not listed) or none at all: opened as a shell script. Binary content (ELF or Mach-O magic, a NUL byte in the first 512): a program. An unreadable file is not decided here (the caller opens it).
 const PROGRAM_INTERPRETERS = /^(?:node|nodejs|bun|deno|tsx|ts-node|python[23]?(?:\.\d+)*|ruby|perl|php)$/;
+// R1-B2 / R2 / R3 / R5: the index of the last word of the `NAME=value` setting that starts at tokens[i]. Only after a bare or grouped (`-vS`) `-S` / `--split-string` (`split`) does env read quotes and backslashes: `A="x y" node` is one setting and then node;
+// -1 when the words cannot be told apart there: a quote that never closes, an unescaped `$` (env -S expands `${VAR}`), `\c`, a trailing backslash, or an escape env -S does not define. The escapes that give one literal character (\\ \" \' \# \$ \f \n \r \t \v) are consumed as a pair,
+// outside quotes and inside double quotes (inside single quotes only \\ and \'; any other backslash there is literal). `\_` is a blank inside double quotes and ends the word outside them: what follows it in the same token becomes the next word
+// (tokens[j] is rewritten, and the index before it returned). Without -S env reads no quotes or backslashes: the one blank-split word is the setting.
+const ENV_GROUPED_S = /^-[i0v]+S$/; // (GNU env: no-value short options grouped before S)
+const ENV_S_LITERAL = '\\"\'#$fnrtv';
+function envSettingEnd(tokens, i, split) {
+  if (!split) return i;
+  let q = null;
+  for (let j = i; j < tokens.length; j++) {
+    const t = tokens[j];
+    for (let k = 0; k < t.length; k++) {
+      const c = t[k];
+      if (c === '\\') {
+        const n = t[k + 1];
+        if (n === undefined) return -1; // (a backslash at the end of the word: it escapes the blank, or the end of the line)
+        if (q === "'") { if (n === '\\' || n === "'") k++; continue; }
+        if (ENV_S_LITERAL.includes(n)) k++;
+        else if (n === '_' && q === '"') k++;
+        else if (n === '_') {
+          const rest = t.slice(k + 2);
+          if (/["'\\$]/.test(rest)) return -1; // (the next word would need the same reading; leave it to the caller's fallback)
+          if (rest === '') return j;
+          tokens[j] = rest;
+          return j - 1;
+        } else return -1;
+      } else if (c === '$') return -1;
+      else if (q === null) { if (c === '"' || c === "'") q = c; } else if (c === q) q = null;
+    }
+    if (q === null) return j;
+  }
+  return -1;
+}
 // The interpreter that really runs may be a file the project controls (the allowlist names it, the project supplies it): a relative path (`#!./node`, `#!node_modules/x/node`, a bare `#!node`, resolved against the
 // working directory), an absolute path inside the project, or -- through `env` -- a name that has an entry in a node_modules/.bin of the lookup chain (the managers put those first on the PATH). Each of these is opened as a
 // shell script. `site` (binSite): { inside(abs) -> boolean, hasBin(name) -> boolean }; without it nothing is known about the project and only the shebang's own words count.
@@ -846,12 +909,15 @@ export function binIsProgram(text, site = null) {
     let viaEnv = false;
     if (nm(tokens[0]) === 'env') {
       viaEnv = true;
+      let split = false;
       for (i = 1; i < tokens.length; i++) {
         const t = tokens[i];
+        if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true; // (the words after it are split with quotes; `-vS` / `-i0vS`: grouped no-value options ending in S split too)
         if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
         else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
         else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; } // `-Sbash -e`
-        else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+        else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+        else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return false; } // (the words cannot be told apart: the bin is opened, whatever the base reading says)
       }
     }
     const prog = nm(tokens[i]);
@@ -917,6 +983,28 @@ export const lineNames = (text) => {
   for (const w of words) out.push(...w.split(/[`$()<>|&;=,:{}[\]*?\\/]+/));
   return out.filter((n) => n && n !== '.' && n !== '..');
 };
+// The base (merge-base) reading of the whole shebang: every identifier-named `NAME=value` word is one blank-split setting, nothing else is read. binInterpreter returns it where envSettingEnd cannot tell the words apart.
+function binInterpreterBase(text, site) {
+  if (typeof text !== 'string' || !text.startsWith('#!') || !site) return null;
+  const tokens = text.slice(2).split(/\r?\n/, 1)[0].trim().split(/\s+/).filter(Boolean);
+  const nm = (w) => nodePath.posix.basename(String(w ?? '').replaceAll('\\', '/'));
+  const isAbs = (w) => (site.win ? /^(?:\/|[A-Za-z]:[\\/])/ : /^\//).test(String(w ?? ''));
+  const place = (w) => (isAbs(w) ? (site.inside?.(String(w)) ? String(w) : null) : (site.resolve?.(String(w)) ?? null));
+  if (!tokens.length) return null;
+  if (nm(tokens[0]) !== 'env' || !(isAbs(tokens[0]) && !site.inside?.(tokens[0]))) return place(tokens[0]);
+  let i = 1;
+  for (; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
+    else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
+    else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
+    else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+  }
+  const w = tokens[i];
+  if (w === undefined || nm(w) === '') return null;
+  if (/[\\/]/.test(w)) return place(w);
+  return site.findBin?.(nm(w)) ?? null;
+}
 export function binInterpreter(text, site = null) {
   if (typeof text !== 'string' || !text.startsWith('#!') || !site) return null;
   const tokens = text.slice(2).split(/\r?\n/, 1)[0].trim().split(/\s+/).filter(Boolean);
@@ -926,12 +1014,15 @@ export function binInterpreter(text, site = null) {
   if (!tokens.length) return null;
   if (nm(tokens[0]) !== 'env' || !(isAbs(tokens[0]) && !site.inside?.(tokens[0]))) return place(tokens[0]); // (a project's own file named env is the interpreter itself)
   let i = 1;
+  let split = false;
   for (; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t === '-S' || t === '--split-string' || ENV_GROUPED_S.test(t)) split = true;
     if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++;
     else if (/^--split-string=./.test(t)) { tokens[i] = t.slice(15); break; }
     else if (/^-S./.test(t)) { tokens[i] = t.slice(2); break; }
-    else if (!t.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t)) break;
+    else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
+    else if (!t.startsWith('-')) { i = envSettingEnd(tokens, i, split); if (i < 0) return binInterpreterBase(text, site); } // (R5: unknown word boundaries: exactly what the base reading of the whole line places, never less)
   }
   const w = tokens[i];
   if (w === undefined || nm(w) === '') return null;

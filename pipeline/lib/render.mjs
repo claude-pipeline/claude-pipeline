@@ -173,7 +173,7 @@ function findingLabel(item) {
 }
 
 const codexView = (item) =>
-  `${item.source === 'fable' ? 'Fable finding' : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
+  `${item.source === 'fable' ? (item.arbiter?.reviewer === 'opus' ? 'Opus finding' : 'Fable finding') : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
 const judgeView = (item) => (item.judge ? `Judge: ${line(item.judge.decision)} (${line(item.judge.reason)})` : 'Judge: not triaged');
 
 function fmtModels(p) {
@@ -190,7 +190,7 @@ function outliersSection(entries, modelProofs, state) {
   const arbitrated = entries.filter(({ item }) => item.arbiter);
   for (const { item } of unique(arbitrated)) {
     const a = item.arbiter;
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · Fable: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
+    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${a.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
   }
   for (const { item } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
     const j = item.judge;
@@ -209,7 +209,7 @@ function outliersSection(entries, modelProofs, state) {
     out.push(`- Owner (chat) granted ${grantLabel(g)} - "${line(g.quote, 300)}"`);
   }
   for (const p of modelProofs) {
-    out.push(`- Fable proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
+    out.push(`- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
   }
   return out.length ? out.join('\n') : '_None_';
 }
@@ -246,7 +246,7 @@ function followupsSection(entries, followups) {
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
 // record marker; see summary-comment.mjs).
-export function summarySections(state, { outcome, built, followups = [], modelProofs = [], testsAdded }) {
+export function summarySections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null }) {
   const entries = entriesOf(state);
   const implemented = unique(entries.filter(({ item }) => item.final?.decision === 'ACCEPT' && item.implemented)).map(
     ({ item, n }) => `- ${findingLabel(item)} (round ${n})`,
@@ -268,6 +268,7 @@ export function summarySections(state, { outcome, built, followups = [], modelPr
     section('### Rejected ideas', rejected.length ? rejected.join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
+    ...(ciNote ? ['', line(ciNote)] : []),
   ].join('\n');
 }
 
@@ -383,11 +384,12 @@ export function awaitingReviewComment(reason) {
 
 // Every field is sanitised: one line, markers and mentions defused, pipes escaped (the log is read
 // by people and may be pasted into a table).
-// A run with fix-verify Fable passes reads `arbiter F (fix-verify K)` (F = every Fable pass, K of them the narrow fix-verify brief); one without reads
+// A run with fix-verify passes and / or Opus passes reads `arbiter F (fix-verify K, opus M)` (F = every arbiter pass, K of them the narrow fix-verify brief, M of them Opus); one without reads
 // `arbiter F` as it always did, so old and new lines keep one label for the same count.
-export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, substituteCalls = 0, outcome }) {
+export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, opusCalls = 0, substituteCalls = 0, outcome }) {
   const f = (v) => line(v).replace(/\|/g, '&#124;');
-  const passes = Number(fixVerifyCalls) > 0 ? `arbiter ${f(arbiterCalls)} (fix-verify ${f(fixVerifyCalls)})` : `arbiter ${f(arbiterCalls)}`;
+  const kinds = [...(Number(fixVerifyCalls) > 0 ? [`fix-verify ${f(fixVerifyCalls)}`] : []), ...(Number(opusCalls) > 0 ? [`opus ${f(opusCalls)}`] : [])];
+  const passes = kinds.length > 0 ? `arbiter ${f(arbiterCalls)} (${kinds.join(', ')})` : `arbiter ${f(arbiterCalls)}`;
   const standIn = Number(substituteCalls) > 0 ? ` · substitute ${f(substituteCalls)}` : '';
   return `- ${f(date)} · #${f(pr)} · ${f(title)} · risk ${f(risk)} · rounds ${f(rounds)} · ${passes}${standIn} · ${f(outcome)}`;
 }

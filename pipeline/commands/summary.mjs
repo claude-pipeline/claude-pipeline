@@ -11,6 +11,7 @@ import { emptyState, loadState } from '../lib/state.mjs';
 import { loadConfig } from '../lib/config.mjs';
 import { summarySections } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
+import { postCostBooking } from '../lib/cost-booking.mjs';
 import { costReport, guardLogFile, readGuardLog } from '../lib/run-cost.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
 import { readSummaryComment } from '../lib/summary-comment.mjs';
@@ -20,6 +21,7 @@ import { inlineOptionValues } from '../lib/cmd-io.mjs';
 import { readModelProofs, reviewBaseRef } from '../lib/review-context.mjs';
 import { testsAdded } from '../lib/diff.mjs';
 import { diffFiles, refExists } from '../lib/git.mjs';
+import { pushedWhileReadyOf } from '../lib/ci-usage-pr.mjs';
 
 export const meta = {
   summary: 'upsert the PR summary comment and print the agent-log line',
@@ -65,10 +67,19 @@ function followupsOf(state) {
 // Where the guard hooks' deny log is (tests and odd installs point PIPELINE_GUARD_LOG_FILE at another file).
 const guardLogPath = (ctx) => ctx.guardLogFile ?? ctx.env?.PIPELINE_GUARD_LOG_FILE ?? guardLogFile();
 
-// How many commands the guards denied to this run's sessions: the ones the record already knows plus --session. No
-// session known, or no log file (the guards have not written one yet): nothing is counted and the old count stays.
-function guardBlocksFor(record, extraSessions, ctx) {
-  const sessions = [...new Set([...(record?.cost?.sessions ?? []), ...extraSessions])];
+// The sessions the run already knows: the replay's when the PR has bookings (Mode B), else the record's (Mode L, as before bookings existed); null when the PR's cost is unavailable: what it
+// knows is then incomplete, so no guard count is made from it (a count from a partial session list would replace the sessions it names).
+function knownSessions(summary) {
+  const c = summary.cost;
+  if (c.unavailable !== undefined) return null;
+  if (c.mode === 'bookings') return c.cost.sessions ?? [];
+  return summary.status === 'ok' ? (summary.record.cost?.sessions ?? []) : [];
+}
+
+// How many commands the guards denied to this run's sessions: the ones the run already knows plus --session.
+// No session known, or no log file (the guards have not written one yet): nothing is counted and the old count stays.
+function guardBlocksFor(known, extraSessions, ctx) {
+  const sessions = [...new Set([...known, ...extraSessions])];
   if (!sessions.length) return { blocks: undefined, bySession: undefined, warnings: [] };
   const log = readGuardLog(guardLogPath(ctx), sessions);
   if (!log.present) return { blocks: undefined, bySession: undefined, warnings: [] };
@@ -113,27 +124,45 @@ export const run = guarded(async (argv, ctx) => {
     } catch { return undefined; /* the line is left out */ }
   };
   const gh = createGitHub({ cwd: root, env: ctx.env });
+  const ciUsage = await pushedWhileReadyOf({ root, gh, pr }); // ci.draft_while_iterating only; report only, never throws
   return guardGh(async () => {
-    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid']);
+    const view = gh.prView(pr, ['title', 'headRefName', 'baseRefName', 'headRefOid', 'id']);
     const { title } = view;
     const testsAddedLine = await testsAddedFor(view.baseRefName);
-    const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine });
+    const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note });
     // The weekly Codex spend rides at the end of the line (agent-log close's pending-line match tolerates it).
     const usage = codexUsage({ env: ctx.env, ...(ctx.home ? { home: ctx.home } : {}) });
     const usageText = codexUsageSuffix(usage);
     const agentLogLine = buildAgentLogLine({ state, pr, title, outcome }) + usageText;
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
-    const existing = readSummaryComment(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    const guard = guardBlocksFor(existing.status === 'ok' ? existing.record : null, values.session ?? [], ctx);
-    const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
+    const known = knownSessions(existing);
+    const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
+    const outcomeOpts = {
       repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-      outcome, detail, agentLogLine, host: hostname(), now: Date.now(), sessions: values.session, guardBlocks: guard.blocks, guardBySession: guard.bySession,
-    });
-    warnings.push(...guard.warnings);
-    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
+      outcome, detail, agentLogLine, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
+    };
+    const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
+    // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
+    const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
+    warnings.push(...guard.warnings, ...ciUsage.warnings);
+    // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
+    // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
+    const bookingPatch = { ...(values.session?.length ? { sessions: values.session } : {}), ...(guard.blocks !== undefined ? { guardBlocks: guard.blocks, guardBySession: guard.bySession } : {}) };
+    if (Object.keys(bookingPatch).length > 0) {
+      const b = postCostBooking(gh, pr, bookingPatch).output;
+      const prefix = b.ok === true ? 'the sessions / guard counts were booked, but not confirmed' : 'the sessions / guard counts were not booked';
+      const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
+      for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
+    }
+    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
-    const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: costReport(posted.record.cost), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
+    for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
+    if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
+    const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;
+    const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: shown === null ? null : costReport(shown), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
+    if (ciUsage.field) output.pushedWhileReady = ciUsage.field;
     // A merged run under `production.watch: workflow` logs the line `agent-log close` later resolves from the CI smoke result.
     if (outcome === 'merged') output.pendingLogLine = buildAgentLogLine({ state, pr, title, outcome: DEFAULT_OUTCOME }) + usageText;
     return { exitCode: EXIT.OK, output };

@@ -21,13 +21,13 @@ verify:
   screenshots: .verify/screenshots
   expected_steps: [tests]
   # The gate may take GitHub's "test (ubuntu)" run on the exact head as proof for `tests` instead of a full local run, so a
-  # busy Mac (several sessions' suites at once) no longer blocks a merge. "test (ubuntu)" is the aggregate of the two Node jobs
-  # ("test (ubuntu node 20)" and "test (ubuntu node 24)"): green only when both passed, and a pull_request run never skips steps. A PR that touches the CI setup, this file or the
+  # busy Mac (several sessions' suites at once) no longer blocks a merge. "test (ubuntu)" is the aggregate of the four Ubuntu jobs
+  # (Node 20 and 24, two shards each: "test (ubuntu node 20 1/2)" .. "test (ubuntu node 24 2/2)"): green only when all four passed, and a pull_request run never skips steps. A PR that touches the CI setup, this file or the
   # verify scripts still runs the tests on the Mac. "test (windows)" stays a required check of its own.
   deferrable_steps: [tests]
   ci_proof:
     tests: { workflow: .github/workflows/ci.yml, job: "test (ubuntu)", event: pull_request }
-  ci_proof_wait_minutes: 45      # the two ubuntu Node jobs run in parallel, each ~12-25 min + queue, each capped at 45 (the job timeout); past this the Mac runs the tests
+  ci_proof_wait_minutes: 45      # the four ubuntu jobs (two Node versions x two shards) run in parallel, each ~12-25 min + queue, each capped at 45 (the job timeout); past this the Mac runs the tests
 
 ci:
   required_checks: ["test (ubuntu)", "test (windows)"]
@@ -78,7 +78,7 @@ risk:
     "**/.githooks/**", "**/.husky/**",
     "pipeline/lib/glob.mjs", "pipeline/lib/git.mjs", "pipeline/lib/diff.mjs", "pipeline/lib/doc-paths.mjs", "pipeline/lib/docs-exempt.mjs",
     "pipeline/lib/yaml.mjs", "pipeline/vendor/**", "pipeline/lib/proc.mjs", "pipeline/lib/paths.mjs", "pipeline/lib/resolution.mjs",
-    "pipeline/lib/seams.mjs", "pipeline/lib/shell-words.mjs",
+    "pipeline/lib/seams.mjs", "pipeline/lib/shell-words.mjs", "pipeline/lib/conflict-sides.mjs",
     "pipeline/lib/transcript.mjs", "pipeline/lib/ci-proof.mjs", "pipeline/lib/integrity.mjs", "pipeline/lib/guard-provenance.mjs",
     "pipeline/lib/state.mjs", "pipeline/lib/review-publish.mjs", "pipeline/lib/review-context.mjs", "pipeline/lib/locks.mjs",
     "pipeline/lib/round-status.mjs", "pipeline/commands/final-gate.mjs", "pipeline/commands/triage.mjs", "pipeline/commands/model-proof.mjs",
@@ -121,7 +121,7 @@ hard_stops:
 
 review:
   codex_model: gpt-6.2-astra
-  max_rounds: 3
+  max_rounds: 3 # owner 2026-11-28: back to 3 (still disputed after round 3 → split it into an issue, no round 4); was 4 on 11-27
   # #374 PR C (owner 2026-11-13 rule, scope chosen 2026-11-16): the bash/git guard's threat model. Read from the default branch's config only, so it
   # applies from the PR after the one that sets or changes it. Guard files only: the owner-go hooks (the typed "merge" recorder, dialog-hooks, and
   # hook-io / frontmatter which they share) are left out on purpose, since they defend against an agent forging the owner's approval.

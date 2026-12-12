@@ -11,16 +11,16 @@
 import { createHash } from 'node:crypto';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
-import { git, headSha, isAncestor, mergeBase, remoteRefExists, revParse } from '../lib/git.mjs';
+import { git, headHoldsCommit, headSha, isAncestor, mergeBase, remoteRefExists, revParse } from '../lib/git.mjs';
 import { behindFreshEnough, lazyDiff } from '../lib/finalgate.mjs';
 import { QueueUnreadable, queueModeFor } from '../lib/merge-queue.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { assessRisk, hashBranch, prBaseBranch, rateBranch, reviewLane, trustedDefaultBranch } from '../lib/risk.mjs';
 import { routeConfigFor } from '../lib/review-round.mjs';
-import { isSubstituteRound, loadState } from '../lib/state.mjs';
+import { isSubstituteRound, loadState, lowerCapTo } from '../lib/state.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { noteReviewed } from '../lib/codex-usage.mjs';
-import { fableBypassNote, fableBypassRounds, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
+import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
 import { verifyOwnerGrants } from '../lib/owner-grants.mjs';
 import { docsExemptFrom } from '../lib/docs-exempt.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../lib/review-marker.mjs';
@@ -65,10 +65,10 @@ export const RECHECK_LABEL = 'pipeline-recheck';
 const LEVELS = ['low', 'medium', 'high'];
 
 // Why the review is not valid, in words a person can act on.
-function whyNot(state, hash) {
+function whyNot(state, hash, maxRounds) {
   if (!state) return 'no review state: the review has not run';
   if (state.rounds.length === 0) return 'no review round has run';
-  const o = roundOutcome({ ...state, currentContentHash: hash });
+  const o = roundOutcome({ ...lowerCapTo(state, maxRounds), currentContentHash: hash });
   if (o.fablePending.length > 0) return `the Fable review pass has not been proven for round ${o.fablePending.join(', ')}: run arbiter needed / apply`;
   if (o.pending.length > 0) return `items still waiting for a decision: ${o.pending.join(', ')}`;
   if (o.needsHuman.length > 0) return `items need a human: ${o.needsHuman.join(', ')}`;
@@ -88,7 +88,8 @@ function whyNot(state, hash) {
 // working-tree config's default_branch, which the PR can edit: #398).
 export async function laneProblem(state, root, config, base, { prBase, rate = rateBranch } = {}) {
   const recorded = LEVELS.includes(state.risk) ? state.risk : 'low';
-  const proven = state.rounds.some((r) => r.fableRequired === true && r.arbiter?.proofOk === true);
+  // An Opus proof stands only beside a Fable whole-PR (anchor) round: Opus alone never makes a Fable-lane PR proven.
+  const proven = state.rounds.some((r) => r.fableRequired === true && r.arbiter?.proofOk === true) && (!state.rounds.some(isOpusRound) || state.rounds.some(isAnchorRound));
   const needs = (why) => (proven ? null : `the PR needs the Fable review pass (${why}), but no review round ran a proven one`);
   if (recorded === 'high') return needs('high risk');
   let rated;
@@ -258,7 +259,7 @@ export const run = guarded(async (argv, ctx) => {
       if (!state || !reviewValidFor(state, hash)) {
         const ex = state ? docsExemptFrom(state, { root, config, hash }) : null;
         if (!ex?.exempt) {
-          const why = whyNot(state, hash);
+          const why = whyNot(state, hash, config.review.max_rounds);
           const note = ex && !ex.off ? `; the docs-only exemption does not apply: ${ex.reason}` : '';
           // A stale origin/<branch> is the one cause a person cannot see: say that the ref could not be refreshed.
           const stale = !refresh.refreshed && refresh.usesRemoteRef && why.startsWith('no review round covers')
@@ -295,7 +296,7 @@ export const run = guarded(async (argv, ctx) => {
       if (subRefusal) return { exitCode: EXIT.FAILED, output: { ok: false, reason: subRefusal.reason, error: subRefusal.error, currentContentHash: hash } };
       // Items that read as resolved but are not yet: a Claude-ruled follow-up with no issue, a fix made outside the file the finding names that no
       // later round confirmed (triage.mjs#reviewEligibilityProblems).
-      const eligibility = reviewEligibilityProblems(state);
+      const eligibility = reviewEligibilityProblems(state, gate, { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }, local) });
       if (eligibility.length > 0) return { exitCode: EXIT.FAILED, output: { ok: false, reason: eligibility.join('; '), currentContentHash: hash } };
       // Last, once the review itself is valid: a body that names several issues after ONE closing keyword ("Closes #170, #171") closes only the
       // first on merge. Fixing it is a body edit, not a code change, so no round is owed (lib/closing-keywords.mjs).

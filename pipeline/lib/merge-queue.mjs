@@ -6,7 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readRepoMoves, sameRepo } from '../hooks/lib/repo-moves.mjs';
-import { PROVENANCE_CHECKS } from './config.mjs';
+import { GUARD_CHECKS, PROVENANCE_CHECKS, REVIEW_CHECK } from './config.mjs';
+import { GUARD_WORKFLOW_PATH } from './guard-provenance.mjs';
+import { listAll } from './ci-proof.mjs';
 import { forgedGuards, labelNames, readMergeSha, validLabels, waitBlockers } from './finalgate.mjs';
 import { HOLD_LABEL, RESTORE_NOTE } from './hold.mjs';
 import { gitCommonDir } from './repo.mjs';
@@ -178,10 +180,11 @@ export function queueRulesOf(rules) {
 
 const MINUTE = 60_000;
 const DEFAULT_QUEUE_WAIT_MIN = 120;
-const MAX_QUEUE_WAIT_MIN = 360;
+export const MAX_QUEUE_WAIT_MIN = 360; // also watchQueue's hard ceiling for a queue that keeps moving past the budget
 
-// How long to watch one entry before reporting "still queued": the fill wait, up to three check timeouts (a re-built group or two)
-// and 30 minutes of slack, capped at 6 h. Unknown settings => 2 h.
+// The budget for one entry's own build before watchQueue reports "still queued": the fill wait, up to three check timeouts (a re-built
+// group or two) and 30 minutes of slack, capped at 6 h. Unknown settings => 2 h. It is NOT a cap on the whole wait: an entry whose queue
+// is still moving when the budget ends is watched on (up to MAX_QUEUE_WAIT_MIN), because it is waiting behind other entries.
 export function queueWaitMs(q) {
   if (!q || q.minWaitMinutes === null || q.minWaitMinutes === undefined || q.timeoutMinutes === null || q.timeoutMinutes === undefined) return DEFAULT_QUEUE_WAIT_MIN * MINUTE;
   return Math.min(MAX_QUEUE_WAIT_MIN, q.minWaitMinutes + 3 * q.timeoutMinutes + 30) * MINUTE;
@@ -317,10 +320,13 @@ export function openRecord(root, pr, head, approval, { repo = null, repoId = nul
     // (a live record is kept, but an enqueue that stands on the owner's word upgrades it, and nothing lowers it: R2-F4)
     return approval?.ownerRequired === true && old.approval?.ownerRequired !== true ? writeRecord(root, { ...old, approval: { ...old.approval, ownerRequired: true } }) : old;
   }
+  // This head's group-check removals (with their signatures) outlive the record that saw them (#1148): a new record for the SAME head carries them forward in
+  // `failures`; any other head starts with none. A record written before the field reads as none.
+  const failures = old !== null && old.head === head ? failureItems(old) : [];
   return writeRecord(root, {
     pr: Number(pr), repo, repoId, root, head,
     approval: { items: approval?.items ?? null, areas: approval?.areas ?? null, rulings: approval?.rulings ?? null, ...(approval?.ownerRequired === true ? { ownerRequired: true } : {}) },
-    route: ROUTES.has(route) ? route : null, createdAt: isoOf(now), attempts: 0, pending: null, entryIds: [], removals: [], hold: null, terminal: null, terminalAt: null,
+    route: ROUTES.has(route) ? route : null, createdAt: isoOf(now), attempts: 0, pending: null, entryIds: [], removals: [], failures, hold: null, terminal: null, terminalAt: null,
   });
 }
 
@@ -359,12 +365,15 @@ export function confirmAttempt(root, pr, entryId) {
 }
 
 // Records a removal once. The same removal read again (a restarted job, the sweep) is one removal: the key is its time + queue commit.
-export function noteRemoval(root, pr, removal) {
+// A group-check removal also records HOW it failed (`signature`, failureSignature; null = unknown) when `gh` is given: read once, when the removal is
+// first noted, so a later reader of the same removal never reads it again. `removal.signature` set by the caller is kept as is.
+export function noteRemoval(root, pr, removal, { gh = null } = {}) {
   return mutate(root, pr, (rec) => {
     const entryId = removal.entryId ?? rec.entryIds[rec.entryIds.length - 1] ?? null;
     const item = { entryId, reason: removal.reason ?? null, beforeCommit: removal.beforeCommit ?? null, at: removal.at ?? null };
-    const key = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
-    if (!rec.removals.some((r) => key(r) === key(item))) rec.removals.push(item);
+    if (rec.removals.some((r) => removalKey(r) === removalKey(item))) return;
+    if (item.reason === REASON_GROUP_CHECKS) item.signature = typeof removal.signature === 'string' ? removal.signature : gh === null ? null : failureSignature(gh, item.beforeCommit);
+    rec.removals.push(item);
   });
 }
 
@@ -400,11 +409,37 @@ export function adoptHeadMoved(root, pr, { head, entryId, now = Date.now }) {
   });
 }
 
+// One removal's identity: the same removal read again (a restarted job, a re-read after a new record opened) has the same key.
+const removalKey = (r) => (r.at ? `${r.at}|${r.beforeCommit}|${r.reason}` : `${r.entryId}|${r.beforeCommit}|${r.reason}`);
+
+// Every group-check removal of this record's head: the ones carried from the earlier records of the head, then its own, each counted once by its key (a
+// removal a new record notes again because GitHub still shows it as the last one is the SAME removal).
+// A bare string in `failures` (the first form of the field: signatures only) is a carried failure with that signature and no removal key (`legacy`): it is never
+// deduped against a removal, and it is kept as an item when the head's record is reopened.
+function failureItems(rec) {
+  const seen = new Set();
+  return [...(Array.isArray(rec?.failures) ? rec.failures : []).map((f) => (typeof f === 'string' ? { reason: REASON_GROUP_CHECKS, signature: f, legacy: true } : f)), ...(rec?.removals ?? [])]
+    .filter((r) => r !== null && typeof r === 'object' && r.reason === REASON_GROUP_CHECKS)
+    .filter((r) => r.legacy === true || (!seen.has(removalKey(r)) && seen.add(removalKey(r))));
+}
+const failureHistory = (rec) => failureItems(rec).map((r) => r.signature ?? null);
+
+// Did this head fail the same way twice (#1148)? Two group-check removals of it, across every record it has had, with one non-null signature: not a flake.
+// A null (unknown) signature never matches anything, so an unreadable failure behaves as before.
+export function repeatedFailure(rec) {
+  const known = failureHistory(rec).filter((sig) => typeof sig === 'string');
+  const repeated = known.find((sig, i) => known.indexOf(sig) !== i);
+  return repeated === undefined ? null : repeated;
+}
+
+// What a refusal says about a head that failed the same way twice.
+export const SAME_FAILURE_MESSAGE = 'it failed the same way twice, so this is not a flake and it is not re-queued: fix it, or catch up with the default branch first (a new head is queued afresh)';
+
 // One automatic re-queue per head, and only after a CONFIRMED group-check failure: exactly one such removal on the record. The count
-// is of removals, not attempts, so an enqueue that never landed (dropped by reconcile) spends nothing.
+// is of removals, not attempts, so an enqueue that never landed (dropped by reconcile) spends nothing. Never after the same failure twice (#1148).
 export function mayRequeue(rec, head, reason) {
   // (an adopted record, #237, is tracked for a head nobody approved: it is never re-queued)
-  return rec != null && !rec.adopted && rec.head === head && REQUEUE_REASONS.has(reason) && rec.removals.filter((r) => r.reason === REASON_GROUP_CHECKS).length === 1;
+  return rec != null && !rec.adopted && rec.head === head && REQUEUE_REASONS.has(reason) && rec.removals.filter((r) => r.reason === REASON_GROUP_CHECKS).length === 1 && repeatedFailure(rec) === null;
 }
 
 // ---- reconcile ---------------------------------------------------------------------------------------------------------------------
@@ -480,7 +515,9 @@ const CONFIRM_TRIES = 6; // after a dequeue: look this many times (pollMs apart,
 // waitBlockers(gh, { base: null }) — today's stop conditions (needs-human / pipeline-blocked / awaiting-review labels, open pause or
 // rollback issues). NEVER exemptHold: once the entry exists the lifted label is off, so a needs-human on the PR now is a NEW hold.
 // A blocker => gh.dequeue, then confirm the entry left (a merge in that race is reported as merged, with a warning). A poll that throws
-// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore.
+// is simply retried on the next tick. Running out of budget is `still-queued` and touches nothing: no dequeue, no hold restore, UNLESS the queue is still moving
+// (#1154): the entry is visible and its picture changed within stallMs (state / position / group commit per poll, the check summary per beat; an unreadable check read is not a change), so the watch goes on, until the
+// picture is stalled for stallMs or MAX_QUEUE_WAIT_MIN have passed since the start; then `still-queued`, with the reason in the log line.
 // Ends the record only where nothing else is owed: merged, or blocked when no lifted label is left to restore. A removal is noted on the
 // record (once); what to do about it (re-queue, restore) stays with the caller.
 // The head compared with GitHub's is the LIVE record's head when there is one, else `head` (#230): a watch resumed from a worktree at another commit
@@ -494,6 +531,11 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
   let lastBeat = startedAt;
   let signature = null; // what the last beat saw; the stall clock runs while it stays the same
   let stallFrom = startedAt;
+  let lastChange = null; // when the entry's picture last CHANGED (never reset by a stall warning); null until a change is seen
+  let pollSig = null; // state | position | group commit as of the last poll: a change is seen on every poll, not only on a beat
+  let goodChecks = null; // the last check signature that was READ, with its group commit: only successful reads of one group commit are compared (a failed read is not a change)
+  let stopReason = null; // why the watch ran on past the budget and then stopped (log only)
+  const ceiling = startedAt + MAX_QUEUE_WAIT_MIN * 60_000;
   const watched = () => {
     const rec = root === undefined ? null : readQueueRecord(root, pr);
     return rec !== null && rec.terminal === null ? rec.head : head;
@@ -512,8 +554,16 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     }
     if (outcome) return finish(outcome);
     heartbeat();
-    const left = deadline - now();
-    if (left <= 0) return finish({ state: 'still-queued', position });
+    let left = deadline - now();
+    if (left <= 0) {
+      // the budget fits the entry's own build, not a wait behind others: go on while the queue moves, up to the ceiling (#1154)
+      const moved = entry !== null && lastChange !== null && now() - lastChange < stallMs;
+      left = ceiling - now();
+      if (!moved || left <= 0) {
+        if (lastChange !== null) stopReason = moved ? `the ${MAX_QUEUE_WAIT_MIN / 60} h ceiling` : entry === null ? 'the entry is not visible in the merge queue' : `the queue showed no change for ${minutesSince(lastChange)} min`;
+        return finish({ state: 'still-queued', position });
+      }
+    }
     await sleep(Math.min(pollMs, left));
   }
 
@@ -538,8 +588,10 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
         let read;
         try {
           read = checkSummary(gh, entry.headCommit);
+          if (goodChecks?.commit === entry.headCommit && goodChecks.signature !== read.signature) lastChange = now(); // (the first read of a group commit is the baseline; a new group commit shows per poll)
+          goodChecks = { commit: entry.headCommit, signature: read.signature };
         } catch {
-          read = { text: 'checks unreadable', signature: 'unreadable' };
+          read = { text: 'checks unreadable', signature: goodChecks?.commit === entry.headCommit ? goodChecks.signature : 'unreadable' };
         }
         summary = { text: `group commit ${entry.headCommit.slice(0, 12)}: ${read.text}`, signature: read.signature };
       }
@@ -572,6 +624,9 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
     position = r.entry.position;
     entry = r.entry;
     seen = true;
+    const sig = [entry.state, entry.position, entry.headCommit ?? ''].join('|');
+    if (pollSig !== null && sig !== pollSig) lastChange = now(); // the first look is the baseline, not a change
+    pollSig = sig;
     const view = gh.prView(pr, ['state', 'labels', ...(check.fields ?? [])]);
     const problems = await check(view);
     if (problems.length === 0) return null;
@@ -608,13 +663,13 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
       return out;
     }
     if (out.state === 'removed') {
-      if (rec) noteRemoval(root, pr, out.removal);
+      if (rec && rec.head === watched()) noteRemoval(root, pr, out.removal, { gh }); // (an ended record of ANOTHER head is not this entry's: its history stays its own)
       log(`PR #${pr} was removed from the merge queue (reason ${out.removal?.reason ?? 'unknown'})`);
       return out;
     }
     if (out.state === 'closed') log(`PR #${pr} was closed`);
     if (out.state === 'head-moved') log(`PR #${pr}: the head moved, so the queued commit is no longer the PR's`);
-    if (out.state === 'still-queued') log(`PR #${pr} still queued after ${minutesSince(startedAt)} min — re-run P merge to keep watching`);
+    if (out.state === 'still-queued') log(`PR #${pr} still queued after ${minutesSince(startedAt)} min${stopReason === null ? '' : ` (stopped waiting: ${stopReason})`} — re-run P merge to keep watching`);
     if (out.state === 'blocked') {
       log(`PR #${pr} blocked (${(out.problems ?? []).join('; ')})${out.dequeued === true ? ', dequeued' : ', still queued: the dequeue is not confirmed'}`);
       const { view, ...result } = out;
@@ -636,13 +691,29 @@ export async function watchQueue({ gh, root, pr, head, budgetMs, pollMs = 90_000
 const msgOf = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 200);
 const FAILING_CONCLUSIONS = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
 
+const GITHUB_ACTIONS_APP_ID = 15368;
+
+// The failed step of a failed GitHub Actions check run (its id is the Actions job id): the first step with a failing conclusion. null when the run is not
+// an Actions job (no step to read); THROWS when the steps cannot be read or none of them failed (the caller decides what an unknown step means).
+function failedStepOf(gh, run) {
+  if (run?.app?.id !== GITHUB_ACTIONS_APP_ID) return null;
+  if (!Number.isInteger(run.id) || typeof gh.jobStepsOf !== 'function') throw new Error(`the steps of ${run.name} cannot be read`);
+  const step = gh.jobStepsOf(run.id).find((st) => FAILING_CONCLUSIONS.includes(st?.conclusion));
+  if (!step) throw new Error(`no failed step in ${run.name}`);
+  return step.name;
+}
+
 // What failed on the queue commit a removal ended: failed check runs and failed commit statuses (a status context counts once, newest first).
+// A failed Actions job names its failed step too: `Queue gate: failure (step: Run pgTAP)` (left off when the job's steps cannot be read).
 export function failingChecksOn(gh, sha) {
   if (typeof sha !== 'string' || sha === '') return [];
   const out = [];
   try {
     for (const c of gh.checkRunsOf(sha)) {
-      if (FAILING_CONCLUSIONS.includes(c?.conclusion)) out.push(`${c.name}: ${c.conclusion}`);
+      if (!FAILING_CONCLUSIONS.includes(c?.conclusion)) continue;
+      let step = null;
+      try { step = failedStepOf(gh, c); } catch { /* no step to name */ }
+      out.push(`${c.name}: ${c.conclusion}${step === null ? '' : ` (step: ${step})`}`);
     }
     const seen = new Set();
     for (const s of gh.statusesOf(sha)) {
@@ -654,6 +725,29 @@ export function failingChecksOn(gh, sha) {
     out.push(`could not read the checks of ${sha.slice(0, 12)} (${msgOf(err)})`);
   }
   return [...new Set(out)];
+}
+
+// How a group-check removal failed, canonical: the failed check names, each failed Actions job with its failed step, each failed status by context,
+// sorted and joined. null (unknown) when anything cannot be read or nothing is seen failing: a null signature never matches another (repeatedFailure).
+export function failureSignature(gh, sha) {
+  if (typeof sha !== 'string' || sha === '') return null;
+  try {
+    const parts = [];
+    for (const c of gh.checkRunsOf(sha)) {
+      if (!FAILING_CONCLUSIONS.includes(c?.conclusion)) continue;
+      const step = failedStepOf(gh, c);
+      parts.push(step === null ? String(c.name) : `${c.name} :: ${step}`);
+    }
+    const seen = new Set(); // (the status list is every status ever posted, newest first: only the newest of a context stands, as in failingChecksOn)
+    for (const s of gh.statusesOf(sha)) {
+      if (seen.has(s?.context)) continue;
+      seen.add(s?.context);
+      if (['failure', 'error'].includes(s?.state)) parts.push(String(s.context));
+    }
+    return parts.length === 0 ? null : [...new Set(parts)].sort().join(' ; ');
+  } catch {
+    return null;
+  }
 }
 
 // Where the checks of a queue (merge-group) commit stand, for the progress lines: check runs and commit statuses (the queue posts Test integrity /
@@ -777,7 +871,7 @@ export async function settleRecord({ gh, root, pr, now = Date.now, sleep = defau
         if (out?.unsettled) return { outcome: 'unsettled', removal: last, rec: readQueueRecord(root, pr), why: (out.reasons ?? ['the re-queue could not be confirmed']).join('; ') };
         return finish(out?.kind === 'blocked' ? 'blocked' : 'removed', `${what} once and was not re-queued: ${(out?.reasons ?? ['the re-queue was not allowed']).join('; ')}`, { removal: last, failing });
       }
-      return finish('removed', `${what}${rec.removals.length > 1 ? ' after one automatic re-queue' : ''}`, { removal: last, failing });
+      return finish('removed', `${what}${rec.removals.length > 1 ? ' after one automatic re-queue' : ''}${repeatedFailure(rec) !== null && last.reason === REASON_GROUP_CHECKS ? `; ${SAME_FAILURE_MESSAGE}` : ''}`, { removal: last, failing });
     }
     if (rec.attempts === 0 && rec.entryIds.length === 0) {
       if (rec.hold !== null) return finish('removed', 'never reached the merge queue');
@@ -826,7 +920,7 @@ export async function settleRecord({ gh, root, pr, now = Date.now, sleep = defau
     case 'closed': return finish('closed', 'was closed without merging');
     case 'head-moved': return movedOff();
     case 'removed':
-      noteRemoval(root, pr, r.removal);
+      noteRemoval(root, pr, r.removal, { gh });
       return gone(r.removal);
     case 'not-queued': return gone(null);
     default: break;
@@ -953,14 +1047,99 @@ export async function recoverQueuedLift({ gh, root, pr, orphan, lift, now = Date
 }
 
 // ---- F7: the guards re-run after a hold lift ----------------------------------------------------------------------------------------
-// Removing needs-human fires `pull_request_target: unlabeled`, so pipeline-guards.yml posts the three guard statuses as `pending` again. Enqueueing
-// then would make the queue poster read `pending` and spend the one re-queue. Waits (up to `waitMs`) until none of them is pending, then they must
+// Removing needs-human fires `pull_request_target: unlabeled`, so pipeline-guards.yml posts the guard statuses as `pending` again. Merging or enqueueing
+// then would race them (direct mode: "2 of 3 required status checks are pending", the hold goes back and the owner's word is spent; queue mode: the poster
+// reads `pending` and spends the one re-queue). Both modes call this after the lift. Waits (up to `waitMs`) until none of them is pending, then they must
 // be green with the same provenance as before. -> [] when settled green, else the reasons to refuse (the caller puts the hold back).
-export async function settleGuardStatuses({ gh, pr, head, waitMs, pollMs, now = Date.now, sleep = defaultSleep, provenance = forgedGuards }) {
-  const deadline = now() + waitMs;
+// The re-run may not have posted `pending` yet when we first read, and the old green rows would look settled. `before` (guardLinks of a read taken BEFORE the
+// lift) lets us tell: first wait (at most `graceMs`, inside the same `waitMs`) until a guard row is pending or carries a run link not in `before`; if none
+// shows, a repo whose workflow does not re-run on needs-human is judged on its old rows exactly as without `before`.
+// Once a re-run is seen, every status it posts (the guards, and the review status with `reviewCheck` = ci.review_check on) must carry a link not in `before`: the workflow posts them one
+// after another and never sets the review status pending, so two new rows next to the old run's review row are not settled yet (`before` then needs the review link: guardLinks `review`).
+// guardLinks: check rows -> { name: run link } (the guards; with `review` the review status too), null when the read is not a list.
+export function guardLinks(rows, { review = false } = {}) {
+  if (!Array.isArray(rows)) return null;
+  const names = review ? PROVENANCE_CHECKS : GUARD_CHECKS;
+  const links = {};
+  for (const r of rows) if (names.includes(r?.name)) links[r.name] = r.link ?? null;
+  return links;
+}
+// How long to look for the re-run before judging the old rows: 120 s, never more than the merge wait; the env seam (tests) may only shorten it.
+export function guardRerunGraceMs(waitMs, env = {}) {
+  const set = Number(env.PIPELINE_GUARD_RERUN_GRACE_MS);
+  const grace = Math.min(120_000, waitMs);
+  return Number.isInteger(set) && set >= 0 ? Math.min(set, grace) : grace;
+}
+// #866: pipeline-guards.yml posts `pending` only from its first step, so a re-run still QUEUED (no runner yet) is invisible in the statuses and the old green rows look
+// settled. The runs list of the head says whether a guards run is still queued or running. It only ever EXTENDS the wait: every verdict still comes from a checks sample.
+// -> { ok: true, runs: [{ id, status }] } (the not-completed runs of the guards workflow on this head, every page read), or { ok: false, error } on any read failure,
+// unexpected shape or malformed row (the caller then judges the statuses as before).
+export function guardRunsInFlight({ gh, slug, head }) {
+  try {
+    const file = GUARD_WORKFLOW_PATH.split('/').at(-1);
+    const all = listAll(gh, `repos/${slug}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${head}&event=pull_request_target`, 'workflow_runs', 'workflow run');
+    const runs = [];
+    for (const run of all) {
+      const ok = run !== null && typeof run === 'object' && Number.isInteger(run.id) && run.id > 0 && typeof run.path === 'string' && run.path !== '' && typeof run.status === 'string' && run.status !== '';
+      if (!ok) throw new Error('a listed workflow run has no usable id, path or status');
+      if (run.path.split('@')[0] === GUARD_WORKFLOW_PATH && run.status !== 'completed') runs.push({ id: run.id, status: run.status });
+    }
+    return { ok: true, runs };
+  } catch (err) {
+    return { ok: false, error: msgOf(err) };
+  }
+}
+// How long a run seen only `queued` (a runner backlog) may extend the wait: 5 min; the env seam (tests) may only shorten it.
+export const QUEUED_EXTENSION_MS = 300_000;
+export function guardQueuedCapMs(env = {}) {
+  const set = Number(env.PIPELINE_GUARD_QUEUED_CAP_MS);
+  return Number.isInteger(set) && set >= 0 ? Math.min(set, QUEUED_EXTENSION_MS) : QUEUED_EXTENSION_MS;
+}
+const runIdOfLink = (link) => { const id = /\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(String(link ?? ''))?.[1]; return id ? Number(id) : null; };
+export async function settleGuardStatuses({ gh, pr, head, slug = null, waitMs, pollMs, before = null, graceMs = 0, reviewCheck = false, queuedCapMs = QUEUED_EXTENSION_MS, now = Date.now, sleep = defaultSleep, provenance = forgedGuards }) {
+  let rerun = false; // (a re-run was seen: the statuses it posts are told from the old run's by their link)
+  const started = now();
+  const deadline = started + waitMs;
+  const watching = before !== null && typeof before === 'object' && Object.keys(before).length > 0; // (no guard row before the lift: nothing to wait for)
+  const seenRerun = (rows) => Array.isArray(rows) && rows.some((r) => GUARD_CHECKS.includes(r?.name) && (r.bucket === 'pending' || (r.link ?? null) !== (before[r.name] ?? null)));
+  if (watching) {
+    const graceEnd = started + Math.min(graceMs, waitMs);
+    for (;;) {
+      let rows = null;
+      try { rows = gh.checks(pr); } catch { rows = null; } // (an unreadable read is reported by the loop below once the grace is over)
+      const seen = seenRerun(rows);
+      const left = graceEnd - now();
+      if (seen) rerun = true;
+      if (seen || left <= 0) break;
+      await sleep(Math.min(pollMs, left));
+    }
+  }
   let why = 'the checks were not read';
+  // #866 (with a `slug`, when watching): a verdict is returned only from a checks sample read AFTER a runs lookup that found nothing in flight.
+  const gating = watching && typeof slug === 'string' && slug !== '';
+  let lookups = 0; // (runs lookups so far; a sample is stamped with the count when it was read)
+  let clearAt = 0; // (the number of the last lookup that found nothing in flight; 0 = none)
+  const firstQueued = new Map(); // run id -> when a lookup first saw it queued
+  const startedRuns = new Set(); // run ids seen in any status but queued
+  // -> 'verdict' (judge the rows as they are), 'again' (read a fresh sample now), 'wait' (a guards run is in flight; `why` says which)
+  const gate = (sampleAt, ownRun) => {
+    lookups += 1;
+    const found = guardRunsInFlight({ gh, slug, head });
+    if (!found.ok) { clearAt = 0; return 'verdict'; }
+    const at = now();
+    const live = found.runs.filter((run) => {
+      if (run.status === 'queued') { if (!firstQueued.has(run.id)) firstQueued.set(run.id, at); } else startedRuns.add(run.id);
+      if (run.id === ownRun) return false; // (its Publish step was its last status write; its later steps only touch pending rows)
+      return startedRuns.has(run.id) || (at < deadline && at - firstQueued.get(run.id) < queuedCapMs); // (at the deadline a queued-only run no longer holds the wait: the old rows are judged from a fresh sample)
+    });
+    if (live.length > 0) { clearAt = 0; why = `the guards' re-run has not finished: run ${live[0].id} is ${live[0].status}`; return 'wait'; }
+    if (clearAt > 0 && sampleAt >= clearAt) return 'verdict';
+    clearAt = lookups;
+    return 'again';
+  };
   for (;;) {
     let rows = null;
+    const sampleAt = lookups;
     try {
       rows = gh.checks(pr);
       if (!Array.isArray(rows)) throw new Error('the checks reply is not a list');
@@ -969,18 +1148,34 @@ export async function settleGuardStatuses({ gh, pr, head, waitMs, pollMs, now = 
       rows = null;
     }
     if (rows !== null) {
+      if (watching && seenRerun(rows)) rerun = true; // (the grace may have ended on the old rows: the re-run can show itself here)
       const guards = rows.filter((r) => PROVENANCE_CHECKS.includes(r?.name));
       const pending = guards.filter((r) => r.bucket === 'pending');
+      const stale = !rerun ? [] : [...GUARD_CHECKS, ...(reviewCheck ? [REVIEW_CHECK] : [])].filter((name) => { const row = guards.find((r) => r.name === name); return !row || (row.link ?? null) === (before[name] ?? null); });
       if (pending.length === 0) {
-        const bad = guards.filter((r) => r.bucket !== 'pass');
-        if (bad.length > 0) return [`guard check(s) not passing after the hold lift re-ran them: ${bad.map((r) => `${r.name}=${r.bucket ?? r.state}`).join(', ')}`];
-        const forged = guards.length > 0 ? provenance({ gh, pr, head, names: guards.map((r) => r.name) }) : [];
-        return forged.length > 0 ? [`guard status not posted by the pipeline-guards workflow: ${forged.join('; ')}`] : [];
+        const bad = guards.filter((r) => r.bucket !== 'pass' && !stale.includes(r.name));
+        // Every status of one run carries that run's link: guards of two runs, or guards beside another run's review row, are not settled.
+        const posted = stale.length > 0 || !rerun ? [] : guards.filter((r) => GUARD_CHECKS.includes(r.name) || (reviewCheck && r.name === REVIEW_CHECK));
+        const mixed = new Set(posted.map((r) => r.link ?? null)).size > 1;
+        const settled = stale.length === 0 && !mixed;
+        // #866: both verdict points (the failing-guard refusal and the settled return) wait for a guards run still in flight on this head.
+        const gated = gating && (bad.length > 0 || settled) ? gate(sampleAt, settled && posted.length > 0 ? runIdOfLink(posted[0].link) : null) : 'verdict';
+        if (gated === 'again') continue;
+        if (gated === 'verdict') {
+          if (bad.length > 0) return [`guard check(s) not passing after the hold lift re-ran them: ${bad.map((r) => `${r.name}=${r.bucket ?? r.state}`).join(', ')}`];
+          if (settled) {
+            const forged = guards.length > 0 ? provenance({ gh, pr, head, names: guards.map((r) => r.name) }) : [];
+            return forged.length > 0 ? [`guard status not posted by the pipeline-guards workflow: ${forged.join('; ')}`] : [];
+          }
+        }
+        if (gated === 'verdict') why = mixed ? `the re-run's statuses are not all from one run yet: ${posted.map((r) => `${r.name}=${r.link ?? 'no link'}`).join(', ')}` : `the re-run has not posted yet: ${stale.join(', ')}`;
+      } else {
+        why = `guard check(s) still pending: ${pending.map((r) => r.name).join(', ')}`;
       }
-      why = `guard check(s) still pending: ${pending.map((r) => r.name).join(', ')}`;
     }
     const left = deadline - now();
     if (left <= 0) return [`${why} after ${Math.round(waitMs / 1000)} s: lifting the hold re-runs the guards; run again once they have finished`];
+    clearAt = 0; // (a clear lookup only licenses the immediate no-sleep sample after it)
     await sleep(Math.min(pollMs, left));
   }
 }

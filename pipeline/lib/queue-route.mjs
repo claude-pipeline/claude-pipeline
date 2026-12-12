@@ -10,7 +10,7 @@ import { EXIT } from './cli.mjs';
 import { DEFAULTS, fill } from './config.mjs';
 import { GATE_FILE, GATE_MAX_AGE_MS, PR_FIELDS, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, preMergeProblems, readReviewJson, substituteRouteProblem, waitBlockers } from './finalgate.mjs';
 import { classifyMergeCommand, commandTail } from './merge-cleanup.mjs';
-import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, queueWaitMs, readQueueRecord, reconcile, restoreHoldLabel, watchQueue } from './merge-queue.mjs';
+import { HEARTBEAT_MS, STALL_MS, QueueRecordUnreadable, adoptHeadMoved, beginAttempt, confirmAttempt, endRecord, failingChecksOn, mayRequeue, noteRemoval, openRecord, predatesQueueMessage, queueCatchUpState, queueRulesOf, MAX_QUEUE_WAIT_MIN, queueWaitMs, readQueueRecord, reconcile, repeatedFailure, restoreHoldLabel, watchQueue, REASON_GROUP_CHECKS, SAME_FAILURE_MESSAGE } from './merge-queue.mjs';
 import { RESTORE_NOTE } from './hold.mjs';
 import { headSha } from './git.mjs';
 import { hashBranch } from './risk.mjs';
@@ -177,9 +177,12 @@ export { failingChecksOn };
 //   onBeforeAttempt({ rec }) / onTerminal({ kind, rec }): the two SEAMS for the needs-human hold (no-ops by default; merge.mjs wires them). onBeforeAttempt writes the
 //   lifted hold to the record before every attempt; onTerminal runs at an unmerged end (removed / blocked / closed / head-moved) BEFORE the record ends and may return
 //   { fields, keepOpen }: `fields` join the refusal (holdRestored ...), `keepOpen` leaves the record live (the label could not be put back: the next settle retries).
+//   notify(text) / emitEvent(line): the side channel for the first removal (#487), no-ops by default; merge.mjs wires them: a notice (stderr line, queue-removal-notices.log, a banner)
+//   and one `pipeline-event` line on stderr (which the job log holds, and `P job wait --until-done` wakes on). Neither changes what the route does.
 export function createQueueRoute({
   gh, root, config, pr, head, route = null, env = process.env, refuse, track = { started() {}, ended() {} }, approval, extra = {}, recheck,
   onBeforeAttempt = async () => {}, onTerminal = async () => {}, headOf, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now, log = () => {},
+  notify = () => {}, emitEvent = () => {},
 }) {
   const timing = queueTiming(env);
   const repo = gh.repo().slug;
@@ -219,12 +222,25 @@ export function createQueueRoute({
 
   const removedRefusal = async (removal, why) => {
     const failing = failingChecksOn(gh, removal?.beforeCommit);
+    // The head failed the same way twice (#1148): said plainly, whatever else ends it
+    const recNow = readQueueRecord(root, pr);
+    const same = removal?.reason === REASON_GROUP_CHECKS && recNow !== null && (recNow.terminal === null || recNow.head === head) && repeatedFailure(recNow) !== null; // (an ended record of another head is not this removal's)
+    if (same && !why) why = SAME_FAILURE_MESSAGE;
     log(`PR #${pr}: not re-queued${why ? ` (${why.replace(/^not re-queued: /, '')})` : requeued > 0 ? ' (the one automatic re-queue was already used)' : ''}`);
     const holdFields = await terminal('removed');
     const reason = removal?.reason ?? 'unknown';
     return refusal('queue-removed', [`PR #${pr} was removed from the merge queue (reason ${reason})${requeued > 0 ? ' after one automatic re-queue' : ''}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}${why ? `; ${why}` : ''}`], {
-      removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...holdFields,
+      removal: { reason: removal?.reason ?? null, beforeCommit: removal?.beforeCommit ?? null, actor: removal?.actor ?? null, at: removal?.at ?? null, failing }, ...(same ? { sameFailureTwice: true } : {}), ...holdFields,
     });
+  };
+  // The first removal, said at once (#487), whatever the reason main re-queues on. The retry is still ahead (branch check, enqueue, confirm), so it is worded as pending. A side channel only: it never returns, throws or changes the route.
+  const announceFirstRemoval = (removal) => {
+    try {
+      const reason = removal?.reason ?? 'unknown';
+      const failing = failingChecksOn(gh, removal?.beforeCommit);
+      notify(`PR #${pr} was removed from the merge queue (reason ${reason}${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}); re-queuing it once, still watching`);
+      emitEvent(`pipeline-event ${new Date(now()).toISOString()} queue-removed-once ${JSON.stringify({ pr, reason, failing, head })}`);
+    } catch { /* the notice is best effort: the re-queue goes on */ }
   };
   const unmergedEnd = async (kind) => {
     // A head move over a live record: an entry at the new head (queued from another checkout or the GitHub UI) is tracked from here on, as settleRecord does for the
@@ -283,7 +299,7 @@ export function createQueueRoute({
         case 'queued': return { watch: true };
         case 'closed': return { done: await unmergedEnd('closed') };
         case 'removed': {
-          const noted = noteRemoval(root, pr, r.removal); // (judged on the record AFTER the removal is on it, never the copy read before)
+          const noted = noteRemoval(root, pr, r.removal, { gh }); // (judged on the record AFTER the removal is on it, never the copy read before)
           if (mayRequeue(noted ?? readQueueRecord(root, pr), rec.head, r.removal.reason)) return { done: await requeueElsewhere(r.removal) };
           return { done: await removedRefusal(r.removal) };
         }
@@ -346,6 +362,11 @@ export function createQueueRoute({
     if (rec !== null && rec.terminal !== null && rec.terminal !== 'merged' && rec.head === head) {
       const since = Date.parse(rec.terminalAt);
       const last = rec.removals[rec.removals.length - 1] ?? null;
+      // The same head failed the same way twice (#1148): no word and no gate re-queues it until the head changes. Refused before anything is lifted, written or enqueued.
+      if (repeatedFailure(rec) !== null) {
+        const failing = failingChecksOn(gh, last?.beforeCommit);
+        return { done: refusal('queue-removed', [`PR #${pr} at ${head.slice(0, 12)} was removed from the merge queue (reason ${last?.reason ?? rec.terminal})${failing.length > 0 ? `; failing: ${failing.join(', ')}` : ''}; ${SAME_FAILURE_MESSAGE}: neither the owner's "merge" nor a new final-gate run re-queues this exact head`], { removal: { ...last, failing }, recordTerminal: rec.terminal, sameFailureTwice: true }) };
+      }
       return {
         enqueue: true,
         since: Number.isFinite(since) ? since : Infinity,
@@ -360,9 +381,9 @@ export function createQueueRoute({
       };
     }
     if (r.kind === 'removed' && rec !== null && rec.head === head) {
-      noteRemoval(root, pr, r.removal);
+      noteRemoval(root, pr, r.removal, { gh });
       if (!mayRequeue(readQueueRecord(root, pr), head, r.removal.reason)) return { done: await removedRefusal(r.removal) };
-      return { enqueue: true, requeue: true };
+      return { enqueue: true, requeue: true, removal: r.removal }; // (removal: the first removal this job found itself; enqueueAndWatch announces it, #487)
     }
     return { enqueue: true, requeue: rec !== null && rec.head === head && rec.removals.length > 0 };
   }
@@ -445,9 +466,13 @@ export function createQueueRoute({
   }
 
   // ---- 3. the whole route after the gating -----------------------------------------------------------------------------------------
-  // { watchOnly } (an entry already exists): never begins an attempt. { requeue } (a removal is already on the record) starts at the re-queue.
-  async function enqueueAndWatch({ watchOnly = false, requeue = false } = {}) {
-    if (requeue) requeued = 1;
+  // { watchOnly } (an entry already exists): never begins an attempt. { requeue } (a removal is already on the record) starts at the re-queue; { removal } is that removal,
+  // announced here because no watch of this job saw it (a job resumed after the removal; a relaunch may say it a second time).
+  async function enqueueAndWatch({ watchOnly = false, requeue = false, removal = null } = {}) {
+    if (requeue) {
+      requeued = 1;
+      if (removal !== null) announceFirstRemoval(removal);
+    }
     let enqueueNow = !watchOnly;
     try {
       for (;;) {
@@ -487,6 +512,7 @@ export function createQueueRoute({
               }
               requeued = 1;
               log(`PR #${pr}: re-queuing it once (the group's checks removed it)`);
+              announceFirstRemoval(w.removal);
               continue;
             }
             // (a watch resumed from a worktree at another head than the queued one follows the record's head and is never re-queued from here: #230. A removal that
@@ -514,5 +540,5 @@ export function createQueueRoute({
     return confirm(await sendEnqueue());
   }
 
-  return { precheck, checkBranch, enqueueAndWatch, reenqueue, budgetMs, budgetMinutes: Math.ceil(budgetMs / 60_000) };
+  return { precheck, checkBranch, enqueueAndWatch, reenqueue, budgetMs, maxMinutes: Math.max(Math.ceil(budgetMs / 60_000), MAX_QUEUE_WAIT_MIN) }; // maxMinutes: the run record's display bound; the watch goes on past the budget while the queue moves, up to the ceiling (#1154)
 }

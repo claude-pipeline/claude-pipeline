@@ -27,7 +27,7 @@ import { loadRepo, prune, pruneLogDir, summaryOnly } from '../lib/worktree-prune
 export const meta = {
   summary: 'remove finished worktrees (prune), keep one with a lock (keep / unkeep), list or purge the holding folder, check for an open Claude session (sessions)',
   usage: [
-    'pipeline worktrees prune [--repo DIR] [--dry-run] [--notify] [--summary-only]   (--notify: accepted, does nothing; old schedules pass it)   -> {ok, mode, removed:[...], wouldRemove:[...], kept:[...], hiddenProcesses, liveSessions?, restored:[...], outside:[...], holding:{batches, purged}, summary, log} | --summary-only: one line {ok, summary, errors?}',
+    'pipeline worktrees prune [--repo DIR] [--dry-run] [--notify] [--summary-only] [--only NAME|DIR [--just-merged]]   (--notify: accepted, does nothing; old schedules pass it)   -> {ok, mode, removed:[...], wouldRemove:[...], kept:[...], hiddenProcesses, liveSessions?, restored:[...], outside:[...], holding:{batches, purged}, summary, log} | --summary-only: one line {ok, summary, errors?}   --only: judge just that worktree (a name under worktree_dir, or its path) by the same rules, same output shape (no outside report, no purge); a refusal is a normal kept entry with its reason, exit 0, and worktrees.mode still governs (off / report / --dry-run remove nothing). --just-merged (needs --only): the min_merged_hours and min_idle_hours waits are waived for that worktree ONLY when GitHub says its newest PR is MERGED and HEAD is that PR\'s head or an ancestor of it (closed, open, no PR, or a HEAD with commits the PR does not have: kept as usual); every other rule stays, the calling session and its own transcript do not count as using it, and a calling process whose cwd is inside the worktree refuses ("cd out of the worktree first"), so run it from the main checkout',
     'pipeline worktrees keep NAME [--reason TEXT] [--repo DIR]   -> {ok, slug, locked}',
     'pipeline worktrees unkeep NAME [--run ID] [--repo DIR]   -> {ok, slug, unlocked}',
     'pipeline worktrees holding [--purge] [--repo DIR]   -> {ok, batches:[...], purged:[...]}',
@@ -38,14 +38,14 @@ export const meta = {
 
 export { KEEP_PREFIX };
 export { applyLaunchd, applySchedule, detectTimezone, findOnPath, scheduleLabel, scheduleLine, scheduleMarker, schedulePlist } from '../lib/schedule.mjs';
-const SUBS = 'prune [--dry-run] [--notify] [--summary-only] | keep NAME [--reason TEXT] | unkeep NAME [--run ID] | holding [--purge] | sessions DIR [--self-ok] [--session-files FOLDER [--within HOURS]] | schedule (--install [--at HH:MM] | --remove | --status)';
+const SUBS = 'prune [--dry-run] [--notify] [--summary-only] [--only NAME|DIR [--just-merged]] | keep NAME [--reason TEXT] | unkeep NAME [--run ID] | holding [--purge] | sessions DIR [--self-ok] [--session-files FOLDER [--within HOURS]] | schedule (--install [--at HH:MM] | --remove | --status)';
 
 // NAME is a direct child of <root>/<worktree_dir>: no separators, no dot-names (the quarantine), no control characters.
 function findWorktree(repo, positionals, sub) {
   if (positionals.length !== 1) throw new UsageError(`worktrees ${sub} takes exactly one NAME`);
   const [name] = positionals;
   if (!/^[^/\\.\x00-\x1f][^/\\\x00-\x1f]*$/.test(name)) throw new UsageError(`not a worktree name: ${JSON.stringify(name)}`);
-  const target = path.join(repo.root, repo.worktreeDir, name);
+  const target = path.join(path.resolve(repo.root, repo.worktreeDir), name);
   const entry = listWorktrees(repo.root).find((e) => samePath(e.path, target));
   if (!entry) throw new Fail(EXIT.USAGE, { ok: false, error: 'no-such-worktree', message: `no worktree at ${target}` });
   return { name, entry };
@@ -240,8 +240,12 @@ export const run = guarded(async (argv, ctx) => {
   if (sub === 'prune') {
     const { values, positionals } = parseCommandArgs(rest, {
       repo: { type: 'string' }, 'dry-run': { type: 'boolean' }, notify: { type: 'boolean' }, 'summary-only': { type: 'boolean' },
+      only: { type: 'string' }, 'just-merged': { type: 'boolean' },
     });
-    if (positionals.length) throw new UsageError('worktrees prune takes no NAME');
+    if (positionals.length) throw new UsageError('worktrees prune takes no NAME (use --only NAME|DIR)');
+    if (values.only !== undefined && values.only.trim() === '') throw new UsageError('--only needs a worktree name or path');
+    if (values.only !== undefined && /[\x00-\x1f]/.test(values.only)) throw new UsageError('--only must be one line'); // it is written to the one-line prune log
+    if (values['just-merged'] && values.only === undefined) throw new UsageError('--just-merged needs --only NAME|DIR');
     if (!values['summary-only']) return prune(values, ctx);
     let result;
     try {

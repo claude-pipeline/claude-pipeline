@@ -58,6 +58,45 @@ test('config: a valid repo prints the filled-in config, exit 0', (t) => {
   assert.equal(r.json.path, join(repo.dir, '.claude', 'pipeline.yml'));
 });
 
+// cp #353, #696: a relative worktree_dir resolved from inside a linked worktree nested the new worktree in it (invisible to cleanup).
+test('config: worktreeDir is absolute and rooted in the MAIN worktree, also when run from a linked worktree; an absolute worktree_dir is kept', (t) => {
+  const repo = project();
+  t.after(() => repo.cleanup());
+  const linked = join(repo.dir, '.worktrees', 'foundation');
+  repo.git(['worktree', 'add', '-q', '--no-track', '-b', 'agent/foundation', linked]);
+  const main = cli(repo.dir, ['config']);
+  assertExit(main, 0);
+  assert.equal(realpathSync.native(main.json.worktreeDir), join(repo.dir, '.worktrees'));
+  const fromLinked = cli(linked, ['config']);
+  assertExit(fromLinked, 0, fromLinked.stdout + fromLinked.stderr);
+  assert.equal(realpathSync.native(fromLinked.json.worktreeDir), join(repo.dir, '.worktrees'), 'the main worktree\'s directory, not <linked>/.worktrees');
+  const viaFlag = cli(repo.dir, ['config', '--repo', linked]);
+  assert.equal(realpathSync.native(viaFlag.json.worktreeDir), join(repo.dir, '.worktrees'));
+
+  const elsewhere = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-wtdir-')));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const yml = readFileSync(join(fixtures, 'pipeline-valid.yml'), 'utf8');
+  repo.write('.claude/pipeline.yml', `${yml}${yml.endsWith('\n') ? '' : '\n'}worktree_dir: ${JSON.stringify(elsewhere)}\n`);
+  const abs = cli(repo.dir, ['config']);
+  assertExit(abs, 0, abs.stdout + abs.stderr);
+  assert.equal(abs.json.worktreeDir, elsewhere);
+});
+
+// cp #353 (review R1-B3): prune and keep read root AND worktree_dir from the main checkout; a linked checkout's own
+// pipeline.yml must not pick another directory, or a review started there creates a worktree prune never looks in.
+test('config: worktreeDir follows the MAIN checkout\'s worktree_dir, not the linked checkout\'s own config', (t) => {
+  const repo = project();
+  t.after(() => repo.cleanup());
+  const linked = join(repo.dir, '.worktrees', 'foundation');
+  repo.git(['worktree', 'add', '-q', '--no-track', '-b', 'agent/foundation', linked]);
+  const yml = readFileSync(join(fixtures, 'pipeline-valid.yml'), 'utf8');
+  writeFileSync(join(linked, '.claude', 'pipeline.yml'), `${yml}${yml.endsWith('\n') ? '' : '\n'}worktree_dir: .feature-trees\n`);
+  const fromLinked = cli(linked, ['config']);
+  assertExit(fromLinked, 0, fromLinked.stdout + fromLinked.stderr);
+  assert.equal(fromLinked.json.config.worktree_dir, '.feature-trees', 'the linked checkout\'s own config is still what config prints');
+  assert.equal(realpathSync.native(fromLinked.json.worktreeDir), join(repo.dir, '.worktrees'));
+});
+
 test('config: required_checks that omit the guard contexts print a warning but still exit 0', (t) => {
   const repo = project();
   t.after(() => repo.cleanup());
@@ -469,6 +508,10 @@ test('job: start returns runId and a tag (default: the repo HEAD sha, or --tag)'
   assert.equal(b.json.tag, 'tree-abc');
   assert.notEqual(b.json.runId, a.json.runId);
   assert.equal(cli(repo.dir, ['job', 'read', 'tagged', '--run-id', b.json.runId]).json.tag, 'tree-abc');
+  // Let the second job exit before cleanup: on Windows its still-running process holds the temp repo open and rmSync fails with EPERM (#739).
+  const wb = cli(repo.dir, ['job', 'wait', 'tagged', '--timeout', '30', '--run-id', b.json.runId]);
+  assertExit(wb, 0, wb.stdout);
+  assert.equal(wb.json.state, 'done'); // a wait that times out also exits 0, with state running
 });
 
 test('job: wait/read with the runId of a replaced run exit 1 with state replaced', (t) => {
@@ -571,6 +614,10 @@ test('job: GH_REPO in the runner\'s environment names the target of a merge star
   // GH_REPO does not stop a command that is no merge
   const started = cli(repo.dir, ['job', 'start', 'ok', '--', 'node', '-e', '0'], { ...ENV, GH_REPO: 'o/chat' });
   assertExit(started, 0, started.stdout);
+  // wait for the detached runner, or it is still writing .review/jobs/ok when cleanup removes the repo (ENOTEMPTY / EPERM)
+  const waited = cli(repo.dir, ['job', 'wait', 'ok', '--timeout', '30']);
+  assertExit(waited, 0, waited.stdout);
+  assert.equal(waited.json.state, 'done');
 });
 
 test('job: a command the git guard denies is refused and no job directory is created', (t) => {

@@ -7,12 +7,16 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 // Who spent the tokens. Anything not named here is booked as `other` (never dropped, never a new key).
-export const ROLES = Object.freeze(['implementer', 'judge', 'arbiter', 'substitute-opus', 'substitute-fable', 'verifier', 'controller', 'other']);
+export const ROLES = Object.freeze(['implementer', 'judge', 'arbiter', 'arbiter-opus', 'substitute-opus', 'substitute-fable', 'plan-review', 'plan-codex', 'verifier', 'controller', 'other']);
 // The run's phases are the record steps (a test pins this list to run-record's STEPS: that module imports this one, so it
 // cannot be imported back); a phase the caller invents is booked as `other`.
 export const PHASES = Object.freeze(['build', 'verify', 'pr', 'review', 'gate', 'awaiting-owner-merge', 'merge', 'prod-watch', 'ended', 'other']);
+// The phases a cost entry can be booked under and `P summary` lists, in display order: `plan` (a plan review, run before the PR exists) comes first, ahead of build. It is NOT a record step, so it stays out of PHASES.
+export const COST_PHASES = Object.freeze(['plan', ...PHASES]);
 
 export const MAX_SESSIONS = 20;
+// Most keys of the printed byRound / priceTables maps a decoded record may hold (a run has a handful of review rounds and price tables).
+const MAX_PRINTED_KEYS = 100;
 const SESSION_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -21,7 +25,7 @@ export const emptyTotals = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrit
 export const emptyCost = () => ({ total: emptyTotals(), byPhase: {}, byRole: {}, retries: 0, guardBlocks: null, sessions: [] });
 
 export const normaliseRole = (role) => (ROLES.includes(role) ? role : 'other');
-export const normalisePhase = (phase) => (PHASES.includes(phase) ? phase : 'other');
+export const normalisePhase = (phase) => (COST_PHASES.includes(phase) ? phase : 'other');
 
 // A count or amount from a flag / a file: a non-negative finite number, else a thrown error that names the field.
 function amount(v, what, { integer }) {
@@ -76,8 +80,10 @@ export function addCostEntry(cost, entry) {
   next.byRole[role] = addTotals(next.byRole[role], add);
   if (entry?.round !== undefined) {
     const round = entry.round;
-    if (!Number.isInteger(round) || round < 1) throw new Error('round must be a whole number of at least 1');
+    // at most 9 digits and MAX_PRINTED_KEYS rounds: what decode reads back (costShapeProblem), so a booking never writes a record the next read drops
+    if (!Number.isInteger(round) || round < 1 || round > 999999999) throw new Error('round must be a whole number from 1 to 999999999');
     const byRound = isPlainObject(next.byRound) ? next.byRound : {};
+    if (byRound[String(round)] === undefined && Object.keys(byRound).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different rounds`);
     byRound[String(round)] = addTotals(byRound[String(round)], add);
     next.byRound = byRound;
   }
@@ -85,6 +91,7 @@ export function addCostEntry(cost, entry) {
   if (entry?.priceTable !== undefined) {
     if (typeof entry.priceTable !== 'string' || !TABLE_DATE_RE.test(entry.priceTable)) throw new Error('priceTable must be a date (YYYY-MM-DD)');
     const tables = isPlainObject(next.priceTables) ? next.priceTables : {};
+    if (tables[entry.priceTable] === undefined && Object.keys(tables).length >= MAX_PRINTED_KEYS) throw new Error(`a run books at most ${MAX_PRINTED_KEYS} different price tables`);
     tables[entry.priceTable] = (Number(tables[entry.priceTable]) || 0) + 1;
     next.priceTables = tables;
   }
@@ -93,9 +100,11 @@ export function addCostEntry(cost, entry) {
 
 // A transcript already booked for this PR (an agent continued by SendMessage is booked after each leg): only what it gained since the last booking is new. `booking` = { key, usage }, usage the
 // transcript's WHOLE totals ({input, output, cacheRead, cacheWrite, usd, byPrice}); the ledger cost.transcripts[key] keeps what was booked. Returns { cost, entry } with the entry's amounts reduced by the
-// booked ones (never below 0; hand amounts the caller added on top stay) and the ledger set to the whole totals. The ledger keeps the last MAX_TRANSCRIPTS keys.
+// booked ones and the ledger set to the whole totals. The ledger is deducted from the TRANSCRIPT part only (booking.usage); what the entry holds beyond it is the hand amounts the caller added on top
+// (--input …), which always book in full (#980). The ledger keeps the last MAX_TRANSCRIPTS keys (`evict: false`: all of them; a replay of every booking of a PR holds them in memory only, it is
+// never written back, so nothing may fall out of it).
 const MAX_TRANSCRIPTS = 200;
-export function deductBookedTranscript(cost, entry, booking) {
+export function deductBookedTranscript(cost, entry, booking, { evict = true } = {}) {
   const key = String(booking?.key ?? '');
   if (!/^[\w.-]{1,120}$/.test(key)) throw new Error('transcript key must be a plain file name');
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
@@ -103,15 +112,19 @@ export function deductBookedTranscript(cost, entry, booking) {
   const before = isPlainObject(ledger[key]) ? ledger[key] : null;
   const usage = booking.usage;
   const sub = (now, was) => Math.max(0, (Number(now) || 0) - (Number(was) || 0));
+  // New amount = the transcript's growth over the ledger + the hand amount (entry beyond the transcript's own usage, never below 0).
+  const grow = (now, was, whole) => sub(now, was) + sub(whole, now);
   const out = { ...entry };
   if (before) {
-    for (const k of ['input', 'output', 'cacheRead', 'cacheWrite']) out[k] = sub(entry[k], before[k]);
-    out.usd = Math.round(sub(entry.usd, before.usd) * 1e6) / 1e6;
+    for (const k of ['input', 'output', 'cacheRead', 'cacheWrite']) out[k] = grow(usage[k], before[k], entry[k]);
+    // capped at the entry's own USD: plan-codex books tokens only (entry.usd 0) while its transcript is still priced, and that price must not be charged on a re-booking.
+    out.usd = Math.round(Math.min(Number(entry.usd) || 0, grow(usage.usd, before.usd, entry.usd)) * 1e6) / 1e6;
     if (isPlainObject(entry.byPrice)) {
       out.byPrice = {};
       for (const [price, b] of Object.entries(entry.byPrice)) {
         const was = isPlainObject(before.byPrice?.[price]) ? before.byPrice[price] : {};
-        const d = Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'messages'].map((k) => [k, sub(b[k], was[k])]));
+        const own = isPlainObject(usage.byPrice?.[price]) ? usage.byPrice[price] : {};
+        const d = Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'messages'].map((k) => [k, grow(own[k], was[k], b[k])]));
         if (d.messages > 0 || d.input + d.output + d.cacheRead + d.cacheWrite5m + d.cacheWrite1h > 0) out.byPrice[price] = d;
       }
     }
@@ -131,18 +144,19 @@ export function deductBookedTranscript(cost, entry, booking) {
     input: hi(before?.input, usage.input), output: hi(before?.output, usage.output), cacheRead: hi(before?.cacheRead, usage.cacheRead), cacheWrite: hi(before?.cacheWrite, usage.cacheWrite),
     usd: hi(before?.usd, usage.usd), byPrice,
   };
-  for (const old of Object.keys(ledger).slice(0, Math.max(0, Object.keys(ledger).length - MAX_TRANSCRIPTS))) delete ledger[old];
+  if (evict) for (const old of Object.keys(ledger).slice(0, Math.max(0, Object.keys(ledger).length - MAX_TRANSCRIPTS))) delete ledger[old];
   next.transcripts = ledger;
   return { cost: next, entry: out };
 }
 
-export function addSessions(cost, ids) {
+export function addSessions(cost, ids, { evict = true } = {}) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
+  if (!Array.isArray(next.sessions)) next.sessions = [];
   for (const id of ids ?? []) {
     if (!SESSION_RE.test(String(id))) throw new Error(`session id ${JSON.stringify(String(id).slice(0, 20))}… is not a plain id`);
     if (!next.sessions.includes(String(id))) next.sessions.push(String(id));
   }
-  next.sessions = next.sessions.slice(-MAX_SESSIONS);
+  if (evict) next.sessions = next.sessions.slice(-MAX_SESSIONS);
   return next;
 }
 
@@ -152,12 +166,47 @@ export function addRetries(cost, n = 1) {
   return next;
 }
 
+// The cost part of a run-record patch: { entry, transcript?, retries?, sessions?, guardBlocks?, guardBySession? } applied to `cost` in this order. Returns a NEW cost
+// (the input is not touched; a patch with none of the parts returns `cost` as it is). The ONE place the arithmetic lives: the record path (applyCheckpoint) and the replay of
+// the append-only cost bookings (cost-booking.mjs#prCost) both call it, so the two can never disagree. Throws, naming the field, on a malformed patch.
+// `mergeGuard` (the replay of bookings only): a booking's per-session guard counts replace just the sessions it names, so two summaries that each counted their own session add up (see setGuardBlocks).
+// `guardFull` (with it): `{}` the replay keeps beside the cost, so the full per-session map outlives the stored one (see setGuardBlocks).
+export function applyCostPatch(cost, patchCost, { evict = true, mergeGuard = false, guardFull } = {}) {
+  if (!isPlainObject(patchCost)) throw new Error('cost must be an object');
+  let next = cost;
+  if (patchCost.entry !== undefined) {
+    let entry = patchCost.entry;
+    if (patchCost.transcript !== undefined) ({ cost: next, entry } = deductBookedTranscript(next, entry, patchCost.transcript, { evict }));
+    next = addCostEntry(next, entry);
+  }
+  if (patchCost.retries !== undefined) next = addRetries(next, patchCost.retries);
+  if (patchCost.sessions !== undefined) next = addSessions(next, patchCost.sessions, { evict });
+  if (patchCost.guardBlocks !== undefined) next = setGuardBlocks(next, patchCost.guardBlocks, patchCost.guardBySession, { merge: mergeGuard, full: guardFull });
+  return next;
+}
+
 // `bySession` ({sessionId: denies}, at most MAX_SESSIONS of them, the last ones kept) replaces the per-session counts; left out, they stay.
-export function setGuardBlocks(cost, n, bySession) {
+// `merge` (a replay of bookings): `bySession` replaces only the sessions it names (the larger count wins per session, none is dropped) and the total is the sum of the merged map; with no map, or an empty merged one,
+// the count replaces the total as before. The stored map is what main keeps (guardBlocks the full count, guardBySession only the last MAX_SESSIONS sessions): the replay merges into the FULL map, which a caller
+// passes as `full` ({ map } it owns, never persisted) so a later booking for a session that fell out of the stored map still merges; without `full` the merge starts from the stored map.
+export function setGuardBlocks(cost, n, bySession, { merge = false, full } = {}) {
   const next = structuredClone(isPlainObject(cost) ? { ...emptyCost(), ...cost } : emptyCost());
   next.guardBlocks = n === null ? null : amount(n, 'guard blocks', { integer: true });
-  if (n === null) next.guardBySession = null;
-  else if (bySession !== undefined) {
+  if (n === null) {
+    next.guardBySession = null;
+    if (full) full.map = null;
+  } else if (merge && isPlainObject(bySession)) {
+    // a Map: `merged[id]` on a plain object reads an inherited member for an id like `toString` and drops `__proto__` (#1037)
+    const merged = new Map(Object.entries(isPlainObject(full?.map) ? full.map : isPlainObject(cost?.guardBySession) ? cost.guardBySession : {}));
+    for (const [id, v] of Object.entries(bySession)) {
+      if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
+      // the guard log only grows, so a session's count never falls: the larger one is the later reading, whichever booking is replayed first (a summary of a workspace whose log lacks the session says 0)
+      merged.set(id, Math.max(amount(v, 'guard blocks', { integer: true }), Number(merged.get(id)) || 0));
+    }
+    if (full) full.map = Object.fromEntries(merged);
+    next.guardBySession = Object.fromEntries([...merged].slice(-MAX_SESSIONS));
+    if (merged.size > 0) next.guardBlocks = [...merged.values()].reduce((a, b) => a + (Number(b) || 0), 0);
+  } else if (bySession !== undefined) {
     next.guardBySession = Object.fromEntries(Object.entries(bySession ?? {}).slice(-MAX_SESSIONS).map(([id, v]) => {
       if (!SESSION_RE.test(id)) throw new Error(`session id ${JSON.stringify(id.slice(0, 20))}… is not a plain id`);
       return [id, amount(v, 'guard blocks', { integer: true })];
@@ -178,7 +227,108 @@ export function costShapeProblem(cost) {
   if (cost.byRound !== undefined) {
     if (!isPlainObject(cost.byRound)) return 'bad cost';
     for (const [k, v] of Object.entries(cost.byRound)) if (!/^[1-9]\d{0,8}$/.test(k) || !isPlainObject(v)) return 'bad cost';
+    if (Object.keys(cost.byRound).length > MAX_PRINTED_KEYS) return 'bad cost';
   }
+  // costLines prints these two maps' keys in full: only the keys the writers make (a date), and no more of them than a run books, keep the status block under GitHub's size limit (#1024).
+  if (isPlainObject(cost.priceTables) && (Object.keys(cost.priceTables).length > MAX_PRINTED_KEYS || !Object.keys(cost.priceTables).every((d) => TABLE_DATE_RE.test(d)))) return 'bad cost';
+  // costLines Number()s and formats every amount below: an object (or an array holding one) would throw in the status block (#1010). The writers
+  // (amount / addTotals) store numbers only; null / absent stays allowed.
+  const bad = (v) => v != null && typeof v !== 'number';
+  const badTotals = (t) => ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'].some((k) => bad(t[k]));
+  if (bad(cost.retries) || badTotals(cost.total)) return 'bad cost amount';
+  for (const map of [cost.byPhase, cost.byRole, cost.byRound]) if (isPlainObject(map) && Object.values(map).some((e) => isPlainObject(e) && badTotals(e))) return 'bad cost amount';
+  if (isPlainObject(cost.guardBySession)) {
+    // printed key by key too: the writer's own rules (setGuardBlocks: a plain session id, at most MAX_SESSIONS of them)
+    const ids = Object.keys(cost.guardBySession);
+    if (ids.length > MAX_SESSIONS || !ids.every((id) => SESSION_RE.test(id))) return 'bad cost';
+    if (Object.values(cost.guardBySession).some(bad)) return 'bad cost amount';
+  }
+  if (isPlainObject(cost.priceTables) && Object.values(cost.priceTables).some(bad)) return 'bad cost amount';
+  // The unprinted fields the writers read back (#1027): addSessions / readGuardLog iterate `sessions`, mergeByPrice / deductBookedTranscript Number() every bucket and ledger amount; an object there throws on every booking.
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((id) => typeof id === 'string' && SESSION_RE.test(id)))) return 'bad cost sessions';
+  // Token counts are whole numbers (addCostEntry / mergeByPrice refuse a fractional delta, so a ledger or bucket with one could never be booked against again); USD may be fractional. All finite, none negative.
+  const badCount = (v) => bad(v) || (typeof v === 'number' && !(Number.isInteger(v) && v >= 0));
+  const badUsd = (v) => bad(v) || (typeof v === 'number' && !(Number.isFinite(v) && v >= 0));
+  // a bucket that is not an object would read as an empty prior bucket, so a re-booking would add the whole of it again
+  const badBuckets = (m) => isPlainObject(m) && Object.values(m).some((b) => !isPlainObject(b) || BUCKET_FIELDS.some((k) => b[k] === null || badCount(b[k])));
+  if (badBuckets(cost.byPrice)) return 'bad cost amount';
+  if (cost.transcripts !== undefined) {
+    if (!isPlainObject(cost.transcripts)) return 'bad cost';
+    for (const e of Object.values(cost.transcripts)) {
+      if (!isPlainObject(e)) return 'bad cost'; // an array / number entry would read as "no booking yet" and the transcript's tokens would be counted twice
+      // a ledger amount is a number or absent: a null reads as zero, so the same transcript would be booked again in full
+      if (['input', 'output', 'cacheRead', 'cacheWrite', 'usd'].some((k) => e[k] === null) || ['input', 'output', 'cacheRead', 'cacheWrite'].some((k) => badCount(e[k])) || badUsd(e.usd) || (e.byPrice !== undefined && !isPlainObject(e.byPrice)) || badBuckets(e.byPrice)) return 'bad cost amount';
+    }
+  }
+  return null;
+}
+
+// The strict check for the cost path (frozen bases and replays): everything the replay or `costLines` reads must be absent, null or a finite number >= 0, so a string ("40"), NaN or
+// Infinity in a legacy cost section can never turn into a wrong total. null when usable, else why not. `costShapeProblem` is not changed (it is also the merge gate's resumed check).
+const isAmount = (v) => v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+const TOTAL_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite', 'usd', 'calls'];
+const TRANSCRIPT_KEY_RE = /^[\w.-]{1,120}$/;
+function amountsProblem(o, fields, what) {
+  if (!isPlainObject(o)) return `${what} is not an object`;
+  for (const k of fields) if (!isAmount(o[k])) return `${what}.${k} is not a number`;
+  return null;
+}
+function byPriceProblem(by, what) {
+  if (by === undefined || by === null) return null;
+  if (!isPlainObject(by)) return `${what} is not an object`;
+  for (const [key, b] of Object.entries(by)) {
+    if (!BUCKET_KEY_RE.test(key)) return `${what} has a malformed key`;
+    const bad = amountsProblem(b, BUCKET_FIELDS, `${what} bucket`);
+    if (bad) return bad;
+  }
+  return null;
+}
+export function costMoneyProblem(cost) {
+  const shape = costShapeProblem(cost);
+  if (shape) return shape;
+  if (cost === undefined || cost === null) return null;
+  let bad = amountsProblem(cost.total, TOTAL_FIELDS, 'total');
+  if (bad) return bad;
+  for (const part of ['byPhase', 'byRole', 'byRound']) {
+    if (cost[part] === undefined) continue;
+    for (const [k, v] of Object.entries(cost[part])) {
+      bad = amountsProblem(v, TOTAL_FIELDS, `${part}.${k.slice(0, 40)}`);
+      if (bad) return bad;
+    }
+  }
+  // The aggregate must agree with the breakdown it was added up from (every entry reaches total, byPhase and byRole alike, addCostEntry): a missing or smaller total.usd would freeze a smaller balance than the breakdown shows (a larger total can only show more, never less).
+  const usdOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.usd) || 0), 0) : 0);
+  // byRound only holds the entries booked with --round, so it may be smaller than the total, never larger.
+  const breakdownUsd = Math.max(usdOf(cost.byPhase), usdOf(cost.byRole), usdOf(cost.byRound));
+  // Every booked call adds one call to the total, its phase and its role (addCostEntry): when the counts are there they must agree, so total.calls cannot be inflated to widen the slack below.
+  const callsOf = (map) => (isPlainObject(map) ? Object.values(map).reduce((a, v) => a + (Number(v?.calls) || 0), 0) : 0);
+  if (cost.total.calls !== undefined && cost.total.calls !== null) {
+    if (isPlainObject(cost.byPhase) && Object.keys(cost.byPhase).length > 0 && callsOf(cost.byPhase) !== cost.total.calls) return 'total.calls is not the sum of the per-phase calls';
+    if (isPlainObject(cost.byRole) && Object.keys(cost.byRole).length > 0 && callsOf(cost.byRole) !== cost.total.calls) return 'total.calls is not the sum of the per-role calls';
+  }
+  // addTotals rounds usd to 6 decimals on every add: a breakdown may exceed the total by about a micro-dollar per booked call, not more, and never by a cent whatever the count says.
+  const slack = Math.min(Math.max(1e-6 * (Number(cost.total.calls) || 1), 1e-9), 0.01) + 1e-9;
+  if (cost.total.usd === undefined || cost.total.usd === null) {
+    if (breakdownUsd !== 0) return 'total.usd is missing but the breakdown holds money';
+  } else if (breakdownUsd - cost.total.usd > slack) return 'the per-phase, per-role or per-round usd is more than total.usd';
+  bad = byPriceProblem(cost.byPrice, 'byPrice');
+  if (bad) return bad;
+  if (cost.transcripts !== undefined && cost.transcripts !== null) {
+    if (!isPlainObject(cost.transcripts)) return 'transcripts is not an object';
+    for (const [key, v] of Object.entries(cost.transcripts)) {
+      if (!TRANSCRIPT_KEY_RE.test(key)) return 'transcripts has a malformed key';
+      bad = amountsProblem(v, ['input', 'output', 'cacheRead', 'cacheWrite', 'usd'], 'a transcript ledger entry') ?? byPriceProblem(v.byPrice, 'a transcript ledger byPrice');
+      if (bad) return bad;
+    }
+  }
+  if (!isAmount(cost.retries)) return 'retries is not a number';
+  if (!isAmount(cost.guardBlocks)) return 'guardBlocks is not a number';
+  if (cost.guardBySession !== undefined && cost.guardBySession !== null) {
+    if (!isPlainObject(cost.guardBySession)) return 'guardBySession is not an object';
+    for (const v of Object.values(cost.guardBySession)) if (!isAmount(v)) return 'guardBySession holds a non-number';
+  }
+  if (cost.priceTables !== undefined) for (const v of Object.values(cost.priceTables)) if (!isAmount(v)) return 'priceTables holds a non-number';
+  if (cost.sessions !== undefined && !(Array.isArray(cost.sessions) && cost.sessions.every((s) => typeof s === 'string' && SESSION_RE.test(s)))) return 'sessions is not a list of session ids';
   return null;
 }
 
@@ -197,7 +347,8 @@ export function readGuardLog(file, sessions) {
     return { present: false, blocks: 0, bySession: {}, skipped: 0 };
   }
   const wanted = new Set((sessions ?? []).map(String));
-  const bySession = {};
+  // a Map, not a plain object: a session id like `toString` (SESSION_RE allows it) would read the inherited function (#1037)
+  const counts = new Map();
   let skipped = 0;
   for (const raw of text.split('\n')) {
     if (!raw.trim()) continue;
@@ -212,9 +363,10 @@ export function readGuardLog(file, sessions) {
       skipped += 1;
       continue;
     }
-    if (wanted.has(e.session)) bySession[e.session] = (bySession[e.session] ?? 0) + 1;
+    if (wanted.has(e.session)) counts.set(e.session, (counts.get(e.session) ?? 0) + 1);
   }
-  for (const id of wanted) bySession[id] ??= 0; // (a session with no denies is listed with 0)
+  for (const id of wanted) if (!counts.has(id)) counts.set(id, 0); // (a session with no denies is listed with 0)
+  const bySession = Object.fromEntries(counts); // own data properties, even for `__proto__`
   return { present: true, blocks: Object.values(bySession).reduce((a, b) => a + b, 0), bySession, skipped };
 }
 
@@ -300,8 +452,9 @@ export const listPriceUsd = (model, t, opts) => priceMessage(model, t, opts).usd
 // no model of their own (a message's own model always wins). `byPrice` ("<model id>|<tier>|<speed>" -> token sums and a message count)
 // holds every dimension the price depends on, so a later table can re-price the run exactly; `cacheWrite` stays the 5 m + 1 h total.
 export function usageFromTranscript(text, { defaultModel } = {}) {
+  // One notion of a usable token count for the has-usage check and the sums: a non-negative safe integer (a fraction, negative, NaN, Infinity, huge or non-number is missing).
+  const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
   const byId = new Map();
-  let anon = 0;
   for (const raw of String(text).split('\n')) {
     if (!raw.trim()) continue;
     let e;
@@ -312,11 +465,17 @@ export function usageFromTranscript(text, { defaultModel } = {}) {
     }
     const u = e?.message?.usage;
     if (!isPlainObject(u)) continue;
-    byId.set(e.message.id ?? `anon-${anon++}`, { u, model: e.message.model });
+    // Two questions. Which line is an id's snapshot: the last line with at least one token count (zero or more; `{}`, negative, fractional, NaN or huge fields are not counts), so a later all-zero line replaces an earlier snapshot.
+    // Whether the id is a call: only if its final snapshot has some positive count (a real API call always has tokens; 1e-400 parses to 0), so a transcript of only all-zero ids is empty and its re-run is the one booking.
+    const cc0 = isPlainObject(u.cache_creation) ? u.cache_creation : {};
+    const counts = [u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, cc0.ephemeral_5m_input_tokens, cc0.ephemeral_1h_input_tokens].filter(isCount);
+    if (counts.length === 0) continue;
+    byId.set(e.message.id ?? Symbol('id-less'), { u, model: e.message.model, positive: counts.some((v) => v > 0) });
   }
+  for (const [id, m] of byId) if (!m.positive) byId.delete(id);
   // usd: each message at its own model's list price; unpricedMessages: messages the price table cannot price
   const sum = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, messages: byId.size, unpricedMessages: 0, byPrice: {} };
-  const n = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+  const n = (v) => (isCount(v) ? v : 0);
   for (const { u, model } of byId.values()) {
     const cc = isPlainObject(u.cache_creation) ? u.cache_creation : {};
     const total = n(u.cache_creation_input_tokens);
@@ -363,7 +522,7 @@ export function costLines(cost) {
     if (!keys.length) return;
     out.push(`- **${label}:** ${keys.map((k) => `${k} ${usd(map[k].usd)} (${num((Number(map[k].input) || 0) + (Number(map[k].output) || 0))} tok)`).join(' · ')}`);
   };
-  rows('By phase', PHASES, cost.byPhase);
+  rows('By phase', COST_PHASES, cost.byPhase);
   rows('By role', ROLES, cost.byRole);
   if (isPlainObject(cost.byRound)) {
     const keys = Object.keys(cost.byRound).filter((k) => isPlainObject(cost.byRound[k])).sort((a, b) => Number(a) - Number(b));

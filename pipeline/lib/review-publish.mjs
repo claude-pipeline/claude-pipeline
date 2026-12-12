@@ -19,7 +19,7 @@ import { Fail } from './cmd-common.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
-import { canonicalJson, compareHistory, historyDiff, historyPreserved, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
+import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
 export const reviewContentHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
 
@@ -118,9 +118,29 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
-  const published = readPublished(gh, pr);
-  if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-  const mine = reviewContentHash(state);
+  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the upsert below is not retried:
+  // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
+  const check = () => {
+    const published = readPublished(gh, pr);
+    if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
+    const mine = reviewContentHash(state);
+    checkPublication({ published, mine, root, pr, state, replaceGrants });
+    return { published, mine };
+  };
+  const { published, mine } = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
+  let result;
+  if (published.state !== null && published.hash === mine) {
+    result = { action: 'unchanged' };
+  } else {
+    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
+    result = { action: r.action, url: r.url, id: r.id };
+  }
+  writeBaseline(root, pr, mine);
+  return result;
+}
+
+// The history-loss and stale-publication checks of publishTriage (they throw Fail).
+function checkPublication({ published, mine, root, pr, state, replaceGrants }) {
   if (published.state !== null && published.hash !== mine) {
     // Before the baseline question, and on both paths: a baseline equal to the PR's hash proves only that this copy saw it, not that it kept it.
     const kept = historyPreserved(state, published.state);
@@ -143,15 +163,6 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
       });
     }
   }
-  let result;
-  if (published.state !== null && published.hash === mine) {
-    result = { action: 'unchanged' };
-  } else {
-    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state), { retry: true });
-    result = { action: r.action, url: r.url, id: r.id };
-  }
-  writeBaseline(root, pr, mine);
-  return result;
 }
 
 /**
@@ -183,6 +194,17 @@ export function assertPublishedHistory({ gh, pr, state }) {
     ok: false, error: 'stale-history',
     message: `this copy's review history is not the published one${kept.ok ? '' : ` (the PR holds ${lossText(kept)} that this copy lacks or holds differently)`}: run \`pipeline state show --pr ${pr}\` to restore the published state here, then run the round again`,
   });
+}
+
+/**
+ * Does the PR's triage comment hold the same item decisions as `state` (review-context.mjs#decisionsDiff)? A PR with no triage comment holds none to differ from (true); a comment that cannot be read does not
+ * confirm anything (false). Read only; GhError is the caller's. Why: assertPublishedHistory passes a copy whose round identities and grants match whatever decisions it holds.
+ */
+export function decisionsArePublished({ gh, pr, state }) {
+  const published = readPublished(gh, pr);
+  if (published.undecodable) return false;
+  if (published.state === null) return true;
+  return decisionsDiff(state, published.state).same;
 }
 
 /**

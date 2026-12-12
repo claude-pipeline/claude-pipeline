@@ -108,7 +108,11 @@ describe('R13-F2: a \\r only inside a heredoc body stays decidable', () => {
     assert.equal(cmds.truncated, false);
     assert.deepEqual(cmds.map((c) => c.argv[0]), ['cat', 'ls']);
   });
-  allows('F2', [['the files policy allows it', LINE]]);
+  test('#288 R13 F2 refused under #1073: the files policy refuses the carriage return, even inside a heredoc body', () => {
+    const r = run(LINE, PROJ);
+    assert.equal(r.decision, 'deny', `${JSON.stringify(LINE)} -> ${r.decision}`);
+    assert.match(r.reason, /carriage return/);
+  });
 });
 
 describe('R13-F3 (1): E is a safe set flag', () => {

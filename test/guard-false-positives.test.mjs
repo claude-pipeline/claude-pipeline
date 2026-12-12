@@ -378,7 +378,7 @@ test('I: a helper named from the script\'s own directory (or by names the line s
 test('J: an unknown psql line is refused only with protected text around, also when a startup file cannot be followed', () => {
   const env = { env: { HOME: '/home/u', ZDOTDIR: '/home/u' } };
   const spec = { '/home/u/.zshenv': 'source "$(echo x)"\n' }; // (a sourced file that cannot be followed: every name is unknown)
-  const run = (cmd) => files(cmd, fakeFs(PROJ, spec, DIRS), env);
+  const run = (cmd) => files(cmd, fakeFs(PROJ, spec, DIRS), { ...env, now: () => 5 });
   // (#262 B1b: the psql line itself is refused by the live-database guard now, so the unknown line is read from a sqlite3 meta-command; the psql scanner's unknown line is asserted at the scanner entry point)
   assert.match(sqlShellEscapes("select ':x'", { family: 'psql' }).join('\n'), /SQL_UNKNOWN_SHELL_LINE/);
   assert.match(run(`psql -c "select ':x'"`).reason ?? '', /live database:/);

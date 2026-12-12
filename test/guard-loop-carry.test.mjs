@@ -59,8 +59,8 @@ function allows(what, cmd, files) {
 }
 
 test('#352 R5-B1: a branch switched BEFORE the loop does not hide what the loop body leaves for its next iteration', () => {
-  denies('line', `git switch agent/x; for s in setup other; do ${PB} origin HEAD; npm run $s; done`, pkg(SWITCH_MAIN), BRANCH);
-  denies('script', RUN_SH, script(SWITCH_MAIN, `git switch agent/x; for s in setup other; do ${PB} origin HEAD; npm run $s; done`), BRANCH);
+  denies('line', `git switch agent/x || exit 1; for s in setup other; do ${PB} origin HEAD; npm run $s; done`, pkg(SWITCH_MAIN), BRANCH);
+  denies('script', RUN_SH, script(SWITCH_MAIN, `git switch agent/x || exit 1; for s in setup other; do ${PB} origin HEAD; npm run $s; done`), BRANCH);
   denies('prefix alias', `git config alias.st status; for s in setup other; do git ship; npm run $s; done`, pkg(SHIP), ALIAS);
 });
 
@@ -76,7 +76,7 @@ test('#352 R5-F2: a loop with no variable that reaches a command is judged for i
 
 test('#352 R5-F2: a state change made directly late in the body reaches the early commands of the next iteration', () => {
   denies('switch', `for i in 1 2; do ${PB} origin HEAD; git switch ${MAIN}; done`, {}, BRANCH);
-  denies('checkout', `while true; do ${PB} origin HEAD; git checkout ${MAIN}; done`, {}, BRANCH);
+  denies('checkout', `while true; do ${PB} origin HEAD; git switch ${MAIN}; done`, {}, BRANCH);
   denies('alias', `for i in 1 2; do git ship; ${SHIP}; done`, {}, ALIAS);
   denies('alias, in a script', RUN_SH, script('echo', `while true; do git ship; ${SHIP}; done`), ALIAS);
   denies('push.default', `for i in 1 2; do ${PB}; git config push.default upstream; done`, {}, CONFIG);
@@ -95,7 +95,7 @@ test('#352 R5-F1 allow twins: a change made before or after the loop is not carr
 });
 
 test('#352 R5 allow twins: a branch made before the loop, a switch inside it, or a loop that leaves no git state is not refused', () => {
-  allows('checkout -b before, push after', `git checkout -b agent/x; for f in a b; do git add $f; done; ${PB} -u origin HEAD`);
+  allows('checkout -b before, push after', `git checkout -b agent/x || exit 1; for f in a b; do git add $f; done; ${PB} -u origin HEAD`);
   allows('switch and push in the body', `for b in agent/a agent/b; do git switch $b && ${PB} origin HEAD; done`);
   allows('switch and push in the body, then a switch after', `for b in agent/a agent/b; do git switch $b && ${PB} origin HEAD; done; git switch ${MAIN}`);
   allows('no git state', 'for f in a b; do echo $f; done');
@@ -300,6 +300,8 @@ test('#352 R36-B1/F2: no redirection on a cd or state change is trusted (the R35
     ['straight line: switch with 2>/dev/null (R35 allow flipped)', `cd /work/other; git switch agent/x 2>/dev/null; ${PB} origin HEAD`],
     ['straight line: cd back with 2>/dev/null (R35 allow flipped)', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null; ${PB} origin HEAD`],
     ['straight line: cd back with >&2 (R35 allow flipped)', `cd /work/other; cd ${GIT_ROOT} >&2; ${PB} origin HEAD`],
+    // (#529: was an allow above. dash reads `cd D &>/dev/null && P` as `cd D &` then `>/dev/null && P`: the cd ran in a child, the push runs from the old directory)
+    ['straight line: cd back with &>/dev/null && push (#529: dash reads the cd as a background job)', `cd /work/other && cd ${GIT_ROOT} &>/dev/null && ${PB} origin HEAD`],
     ['straight line: cd back with 2>/dev/null, then another command, then ;', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null && true; ${PB} origin HEAD`],
   ]) {
     denies(what, line, {}, DIRS);
@@ -311,9 +313,8 @@ test('#352 R36-B1/F2: no redirection on a cd or state change is trusted (the R35
     ['cd back with 2>/dev/null || exit 1, then ;', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null || exit 1; ${PB} origin HEAD`],
     ['cd back with 2>/dev/null && push', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null && ${PB} origin HEAD`],
     ['cd back with >&2 && push', `cd /work/other; cd ${GIT_ROOT} >&2 && ${PB} origin HEAD`],
-    ['cd back with &>/dev/null && push', `cd /work/other && cd ${GIT_ROOT} &>/dev/null && ${PB} origin HEAD`],
     ['failing redirection on the cd back, then && push', `cd /work/other && cd ${GIT_ROOT} > /missing/f && ${PB} origin HEAD`],
-    ['failing redirection on the checkout, then && push', `cd /work/other && git checkout agent/x > /missing/f && ${PB} origin HEAD`],
+    ['failing redirection on the checkout, then && push', `cd /work/other && git switch agent/x > /missing/f && ${PB} origin HEAD`],
     ['cd back with 2>/dev/null || { exit 1; }, then ;', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null || { exit 1; }; ${PB} origin HEAD`],
     ['cd back with 2>/dev/null || { echo; exit 1; }, then ;', `cd /work/other; cd ${GIT_ROOT} 2>/dev/null || { echo no >&2; exit 1; }; ${PB} origin HEAD`],
     ['quiet pushd && push', `pushd ${GIT_ROOT} >/dev/null && ${PB} origin HEAD`],
@@ -505,7 +506,7 @@ test('#352 R38-F2: a subshell / command substitution never hands a state change 
   const levels = [
     '( exit 0; git switch agent/x ); PUSH', '( [ -f s ] && exit 0; git switch agent/x ) && PUSH', 'x=$(exit 0; git switch agent/x); PUSH', 'echo "$( [ -f s ] && exit 0; git switch agent/x )"; PUSH',
     'echo `exit 0; git switch agent/x`; PUSH', '( git switch agent/x ); PUSH', 'x=$(git switch agent/x); PUSH', '( cd /work/repo && git switch agent/x ); PUSH',
-    'git switch agent/x; ( git switch main; exit 0; git switch agent/x ); PUSH', 'git switch agent/x; x=$(git switch main; exit 0; git switch agent/x); PUSH',
+    'git switch agent/x || exit 1; ( git switch main; exit 0; git switch agent/x ); PUSH', 'git switch agent/x || exit 1; x=$(git switch main; exit 0; git switch agent/x); PUSH',
   ];
   const HEAD = `${PB} origin HEAD`;
   for (const l of levels) {
@@ -597,7 +598,7 @@ test('#570: a `!` git alias / gh shell alias that switches or rewrites an alias 
   const SET_STATUS = 'git config alias.ship status';
   const p = { 'p.sh': `${PB} origin HEAD\n` };
   denies('alias written and put back by a ! git alias', `${SET_STATUS}; git config alias.x '!${SHIP}; exit 0; ${SET_STATUS}'; git x; git ship`, {}, ALIAS);
-  denies('branch switched and put back by a ! git alias', `git switch agent/x; git config alias.x '!git switch ${MAIN}; exit 0; git switch agent/x'; git x; bash ./p.sh`, p, BRANCH);
+  denies('branch switched and put back by a ! git alias', `git switch agent/x || exit 1; git config alias.x '!git switch ${MAIN}; exit 0; git switch agent/x'; git x; bash ./p.sh`, p, BRANCH);
   denies('alias written and put back by a gh shell alias', `${SET_STATUS}; gh alias set x '!${SHIP}; exit 0; ${SET_STATUS}'; gh x; git ship`, {}, ALIAS);
   denies('R38-F2: the same text given as -c alias.x=', `git -c alias.x='!git switch ${MAIN}; exit 0; git switch agent/x' x; ${PB} origin HEAD`, {}, BRANCH);
   allows('a ! git alias that changes nothing', `${SET_STATUS}; git config alias.x '!echo hi'; git x; git ship`);
@@ -611,9 +612,9 @@ test('#571: the expansion of a gh alias definition is judged, but what it would 
   const p = { 'p.sh': `${PB} origin HEAD\n` };
   const MAINPUSH = /pushing to main/;
   denies('a definition would rewrite an alias: not believed', `git config alias.ship '${PUSH} origin ${MAIN}'; gh alias set x '!git config alias.ship status'; git ship`, {}, MAINPUSH);
-  denies('a definition would switch branch: not believed', `git switch ${MAIN}; gh alias set x '!git switch agent/x'; bash ./p.sh`, p, MAINPUSH);
-  denies('the same alias run: the use site is a child text, the branch is unknown', `git switch agent/x; gh alias set x '!git switch ${MAIN}'; gh x; ${PB} origin HEAD`, {}, BRANCH);
-  allows('a definition only (nothing ran): the push is on agent/x', `git switch agent/x; gh alias set x '!git switch ${MAIN}'; ${PB} origin HEAD`);
+  denies('a definition would switch branch: not believed', `git switch ${MAIN} || exit 1; gh alias set x '!git switch agent/x'; bash ./p.sh`, p, MAINPUSH);
+  denies('the same alias run: the use site is a child text, the branch is unknown', `git switch agent/x || exit 1; gh alias set x '!git switch ${MAIN}'; gh x; ${PB} origin HEAD`, {}, BRANCH);
+  allows('a definition only (nothing ran): the push is on agent/x', `git switch agent/x || exit 1; gh alias set x '!git switch ${MAIN}'; ${PB} origin HEAD`);
   allows('a definition with a plain expansion', `${SET_STATUS}; gh alias set x 'pr view'; git ship`);
   allows('a definition with a harmless shell expansion', `${SET_STATUS}; gh alias set x '!echo hi'; git ship`);
   // (the logs of the simulated writes are cut back: a definition in a subshell / a branch that never runs does not leave `ship` unsure)
@@ -624,7 +625,7 @@ test('#571: the expansion of a gh alias definition is judged, but what it would 
 // #572 / #573 (the branch-log half of stateChanged, shipped in #362; R40-B1 pins the alias half): a branch switched away and back by an eval'd text in a subshell (an exit between) is unknown after the subshell. Caught:
 // the subshell's end state equals the one before it, so without the branch-log clause the line believes agent/x and pushes main.
 test('#572 / #573: a branch switched and put back by an eval\'d text in a subshell (an exit between) is unknown after it', () => {
-  const line = (script) => `git switch agent/x; ( eval "$(cat ./f.sh)" ); bash ./${script}`;
+  const line = (script) => `git switch agent/x || exit 1; ( eval "$(cat ./f.sh)" ); bash ./${script}`;
   const p = { 'p.sh': `${PB} origin HEAD\n`, 'pn.sh': `${PB} origin agent/x\n` };
   const away = `git switch ${MAIN}\nexit 0\ngit switch agent/x\n`;
   denies('file-fed eval in a subshell switches main and back', line('p.sh'), { ...p, 'f.sh': away }, BRANCH);
@@ -637,23 +638,25 @@ test('#572 / #573: a branch switched and put back by an eval\'d text in a subshe
 test('C: a branch switch in a directory the walk cannot name makes the tracked branch unknown', () => {
   const TOP = '"$(git rev-parse --show-toplevel)"';
   const H = `${PB} origin HEAD`;
-  denies('-C with a toplevel substitution, push on the line', `git switch agent/x; git -C ${TOP} switch ${MAIN}; ${H}`, {}, BRANCH);
-  denies('the same, the push in a script', `git switch agent/x; git -C ${TOP} switch ${MAIN}; bash ./p.sh`, { 'p.sh': `${H}\n` }, BRANCH);
-  denies('a switch after a cd to a directory not named', `git switch agent/x; cd "$(mktemp -d)"; git switch ${MAIN}; cd ${GIT_ROOT}; ${H}`, {}, BRANCH);
-  denies('F8: a child script switches in a directory it cannot name', `git switch agent/x; bash ./s.sh; ${H}`, { 's.sh': `git -C ${TOP} switch ${MAIN}\n` }, BRANCH);
-  allows('a literal other repository', `git switch agent/x; git -C /work/other switch ${MAIN}; ${H}`);
-  allows('an unnamed directory, no branch move', `git switch agent/x; git -C ${TOP} status; ${H}`);
+  denies('-C with a toplevel substitution, push on the line', `git switch agent/x || exit 1; git -C ${TOP} switch ${MAIN}; ${H}`, {}, BRANCH);
+  denies('the same, the push in a script', `git switch agent/x || exit 1; git -C ${TOP} switch ${MAIN}; bash ./p.sh`, { 'p.sh': `${H}\n` }, BRANCH);
+  denies('a switch after a cd to a directory not named', `git switch agent/x || exit 1; cd "$(mktemp -d)"; git switch ${MAIN}; cd ${GIT_ROOT}; ${H}`, {}, BRANCH);
+  denies('F8: a child script switches in a directory it cannot name', `git switch agent/x || exit 1; bash ./s.sh; ${H}`, { 's.sh': `git -C ${TOP} switch ${MAIN}\n` }, BRANCH);
+  allows('a literal other repository', `git switch agent/x || exit 1; git -C /work/other switch ${MAIN} || exit 1; ${H}`);
+  allows('an unnamed directory, no branch move', `git switch agent/x || exit 1; git -C ${TOP} status; ${H}`);
 });
 
 // D: in a loop body a cd / switch followed by a plain `|| exit 1` is proven (the exit leaves when the move failed), so the commands after it in the SAME body run where the cd went: `for d in …; do cd d || exit 1; git push origin HEAD;
 // cd ..; done` was refused (the next `;` forgot the move). The move is still unknown once the body is left (a break / continue before the cd skips it, a loop over no words), and the next iteration still starts where the body ended.
-// (The `|| { …; exit 1; }` group form is not read in a text with a loop: no shape events there; it stays refused, the deny rows below pin that it does not become an allow by accident.)
+// (`|| continue` / `|| break` are the next test, #694; the `|| { …; exit 1; }` group form stays refused in a loop text, #699.)
 test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
   for (const [what, line] of [
     ['cd sub1 || exit 1; push; cd ..', `for d in sub1 sub2; do cd sub1 || exit 1; ${H}; cd ..; done`],
     ['switch agent/x || exit 1; push', `for b in a b; do git switch agent/x || exit 1; ${H}; done`],
+    // (#694 R5-F1: a one-command exit group is a plain exit one level down; main's loop-end rule counts it, so the loop ends where the cd went)
+    ['cd sub1 || { exit 1; }; push; cd ..', `for d in sub1 sub2; do cd sub1 || { exit 1; }; ${H}; cd ..; done`],
   ]) {
     allows(what, line, sub);
     allows(`${what}, in a script`, RUN_SH, script('echo', line));
@@ -688,6 +691,161 @@ test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for
   denies('next iteration starts on main', `for d in a b; do ${H}; git switch ${MAIN} || exit 1; done`, {}, DIRS);
 });
 
+// #1055: the exit that proves a failed cd left the shell must be an exit of THIS shell. `cd /work/repo || coproc { exit 1; }` / `|| ( exit 1 )` end only a child, so when the cd fails the loop stays in the directory
+// before it (/work/other, on main) and the NEXT iteration's push there must be judged. loopEndDirs read the bare `exit` and ignored the level it sits in, so the next iteration was taken to start in /work/repo.
+test('#1055: a coprocess / subshell exit after a cd at the end of a loop body does not drop the directory the failed cd leaves', () => {
+  const H = `${PB} origin HEAD`;
+  const files = { '/work/other/.keep': '' };
+  const body = (leave) => `for d in a b; do ${H}; cd /work/other; cd ${GIT_ROOT} || ${leave}; done`;
+  for (const [what, leave] of [['coproc { exit 1; }', 'coproc { exit 1; }'], ['( exit 1 )', '( exit 1 )'], ['{ coproc { exit 1; }; }', '{ coproc { exit 1; }; }'], ['{ ( exit 1 ); }', '{ ( exit 1 ); }']]) {
+    denies(`cd back || ${what}, the next iteration pushes from the old directory`, body(leave), files, DIRS);
+    denies(`cd back || ${what}, in a script`, RUN_SH, { ...script('echo', body(leave)), ...files }, DIRS);
+  }
+  // (control: an exit of this shell, bare or in a brace group, proves the cd, so the next iteration starts where it went)
+  for (const leave of ['exit 1', '{ exit 1; }']) {
+    allows(`cd back || ${leave}`, body(leave), files);
+    allows(`cd back || ${leave}, in a script`, RUN_SH, { ...script('echo', body(leave)), ...files });
+  }
+});
+
+// #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
+// not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
+// (The issue's `cd "$d"` form stays refused for another reason: the walk does not follow a loop variable into a cd, with `|| exit 1` too.)
+test('#694: a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
+  const sub = { 'sub1/x': '', 'sub2/x': '' };
+  const H = `${PB} origin HEAD`;
+  const body = (cd, rest = `${H}; cd ..`) => `for d in sub1 sub2; do ${cd}; ${rest}; done`;
+  for (const [what, line] of [
+    ['#694 cd || continue', body('cd sub1 || continue')],
+    ['#694 cd || break', body('cd sub1 || break')],
+    ['#694 switch || continue', `for b in a b; do git switch agent/x || continue; ${H}; done`],
+  ]) {
+    allows(what, line, sub);
+    allows(`${what}, in a script`, RUN_SH, script('echo', line));
+  }
+  const at = (cmd, cwd = '/work/other') => evaluateGitCommand(cmd, {
+    cwd, home: '/home/u', currentBranch: (d) => (unwin(d).startsWith(GIT_ROOT) ? 'agent/x' : MAIN), pushDestination: () => null, issueLabels: () => [], realpath: (p) => p, ...fakeFs(cwd, { [`${GIT_ROOT}/.keep`]: '', [`${GIT_ROOT}/sub/.keep`]: '', '/work/other/.keep': '' }),
+  });
+  const denied = (what, line, reason, cwd) => {
+    const r = at(line, cwd);
+    assert.equal(r.decision, 'deny', `${what}: allowed`);
+    assert.match(r.reason, reason, `${what}: ${r.reason}`);
+  };
+  const R = GIT_ROOT;
+  // (after the loop: the loop may have continued / broken out before or at the cd, a pass over no words; the group's snapshot must not be put back past the body's end)
+  for (const [what, line] of [
+    ['cd || continue, push after done', `for d in a; do cd ${R} || continue; echo hi; done; ${H}`],
+    ['cd || break, push after done', `for d in a; do cd ${R} || break; echo hi; done; ${H}`],
+    ['group ending in continue, the group last in the body', `for d in a; do cd ${R} || { echo no >&2; continue; }; done; ${H}`],
+    ['group ending in break, the group last in the body', `for d in a; do cd ${R} || { echo no >&2; break; }; done; ${H}`],
+    ['an early continue skips the cd', `for d in a; do [ -d x ] || continue; cd ${R} || continue; done; ${H}`],
+    ['an early break skips the cd', `for d in a; do break; cd ${R} || break; echo hi; done; ${H}`],
+    ['the proven cd, push after done', `for d in a; do cd ${R} || continue; ${H}; done; ${H}`],
+  ]) denied(what, line, BRANCH);
+  // (the next iteration starts where the body ended; a start the cd failed in is a start too)
+  for (const [what, line] of [
+    ['cd other || continue', `for d in a b; do ${H}; cd /work/other || continue; done`],
+    ['cd other || break', `for d in a b; do ${H}; cd /work/other || break; done`],
+    ['cd other, group ending in continue', `for d in a b; do ${H}; cd /work/other || { echo no >&2; continue; }; done`],
+    ['switch main || continue', `for d in a b; do ${H}; git switch ${MAIN} || continue; done`],
+    ['switch main, group ending in exit', `for d in a b; do ${H}; git switch ${MAIN} || { echo no >&2; exit 1; }; done`],
+    // (what the failure group itself switches reaches the next iteration through its continue)
+    ['the group switches on its way to continue', `for d in a b; do ${H}; git switch agent/x || { git switch ${MAIN}; continue; }; done`],
+  ]) denied(what, line, DIRS, R);
+  // (the wrappers the plain exit rows already refuse: the jump / exit may not leave, or runs in a child)
+  for (const [what, line] of [
+    ['command continue', body('cd sub1 || command continue')],
+    ['noglob break', body('cd sub1 || noglob break')],
+    ['coproc continue', body('cd sub1 || coproc continue')],
+    ['coproc { break; }', body('cd sub1 || coproc { break; }')],
+    ['group ending in command exit', body('cd sub1 || { echo no >&2; command exit 1; }')],
+    ['group ending in coproc exit', body('cd sub1 || { echo no >&2; coproc exit 1; }')],
+    ['continue with a redirect', body('cd sub1 || continue 2>/dev/null')],
+    ['redirect on the closer of the group', body('cd sub1 || { echo no >&2; exit 1; } < f')],
+    ['the group joined by &&: the exit may not run', body('cd sub1 || { echo no && exit 1; }')],
+    ['the group in the background', `for d in sub1 sub2; do cd sub1 || { echo no >&2; exit 1; } & ${H}; cd ..; done`],
+    ['the group does not end in a leaving command', body('cd sub1 || { echo no >&2; true; }')],
+    ['an if is no group', body('cd sub1 || if false; then exit 1; fi')],
+    ['a nested if in the group', body('cd sub1 || { if true; then exit 1; fi; }')],
+    ['exit with two words', body('cd sub1 || { echo no >&2; exit 1 2; }')],
+  ]) denied(what, line, DIRS, R);
+  // (continue / break outside a loop and return outside a function leave nothing; N > 1 leaves an outer loop's turn, not this body)
+  for (const [what, line] of [
+    ['continue outside a loop', `cd ${R} || continue; ${H}`],
+    ['break outside a loop', `cd ${R} || break; ${H}`],
+    ['return outside a function', `cd ${R} || return; ${H}`],
+    ['switch || continue outside a loop', `git switch agent/x || continue; ${H}`],
+    ['continue 2', `for d in a b; do cd ${R} || continue 2; ${H}; done`],
+    ['break 2', `for d in a b; do cd ${R} || break 2; ${H}; done`],
+  ]) denied(what, line, BRANCH);
+  // (a cd in an inner loop is proven for the inner body only)
+  denied('inner continue, push in the outer body', `for d in a b; do for e in c; do cd ${R} || continue; ${H}; done; ${H}; done`, BRANCH);
+  // (review round 1) a jump inside a subshell / substitution / `bash -c` text of the body does not leave the body (Bash 5 resets the loop state there): no proof, the push meets main
+  for (const [what, line] of [
+    ['switch || continue inside ( )', `for b in a b; do ( git switch agent/x || continue; ${H} ); done`],
+    ['switch || continue inside $( )', `for b in a b; do x=$( git switch agent/x || continue; ${H} ); done`],
+    ['switch || continue inside bash -c', `for b in a b; do bash -c 'git switch agent/x || continue; ${H}'; done`],
+    ['switch || break inside ( )', `for b in a b; do ( git switch agent/x || break; ${H} ); done`],
+    // (the group's exit in the background leaves only a child; the group's closer is read as `;`, but the exit before it is not)
+    ['group exit in the background', `for b in a b; do git switch agent/x || { echo failed; exit 1 & }; ${H}; done`],
+    ['group exit in a pipeline', `for b in a b; do git switch agent/x || { echo failed; exit 1 | cat; }; ${H}; done`],
+  ]) denied(what, line, DIRS);
+  // (a group that ends in break / continue lets its own switch live on: the snapshot put back after the group must not forget it, after the loop and for the next iteration)
+  denied('group switches main, break, push after done', `for d in a; do cd ${R} || { ${SWITCH_MAIN}; break; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH);
+  denied('group switches main, continue, next iteration', `for d in a b; do ${H}; cd /work/other || { ${SWITCH_MAIN}; continue; }; echo hi; done`, DIRS, R);
+  // (a directory-led group of inert commands keeps the branch names and the every-branch mark: only the directory is unknown. The line is on origin/main allowed too)
+  const other = { '../repo2/.keep': '' };
+  const GF = `git -C /work/repo2 ${PUSH} origin HEAD`;
+  for (const [what, line, files] of [
+    ['cd, exit group last in the body, push in another worktree after done', `for d in a b; do cd ${R} || { echo missing; exit 1; }; done; ${GF}`, other],
+    ['cd, continue group last in the body', `for d in a b; do cd ${R} || { echo missing; continue; }; done; ${GF}`, other],
+    ['redirected cd, exit group (tracker unknown)', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; ${GF}; done`, other],
+    ['redirected cd, exit group, push after done', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; done; ${GF}`, other],
+    ['redirected pushd, exit group', `for d in a b; do pushd ${R} >/dev/null || { echo no >&2; exit 1; }; ${GF}; popd; done`, other],
+    ['in a script, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} 2>/dev/null || { echo no >&2; exit 1; }; done`) }],
+    ['in a script, a logging group ending in continue', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; continue; }; done') }],
+    ['in a script, a logging group ending in break', `${RUN_SH} && ${H}`, { ...sub, ...script('echo', 'for d in sub1 sub2; do cd sub1 || { echo missing >&2; break; }; done') }],
+  ]) allows(what, line, files);
+  // (round 2, B1: a handler that is not inert but ends in continue / break gets the merge-base reading, what its commands did stays as walked: it forgets no branch of another repository, on the line and in a script. Allowed on origin/main too)
+  for (const [what, line, files] of [
+    ['cd, pwd then break, push in another worktree in the body', `for d in a; do cd ${R} || { pwd; break; }; ${GF}; done`, other],
+    ['cd, a log write then continue, push in another worktree after done', `for d in a b; do cd ${R} || { echo x >> log; continue; }; done; ${GF}`, other],
+    ['in a script, a pwd handler ending in break, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; break; }; done`) }],
+  ]) allows(what, line, files);
+  // (round 2, F1: an exit under a ( ) subshell or a coproc ends only that child: the handler's switch of main is the repository's, and the push after it meets main)
+  for (const [what, line] of [
+    ['( loop with an exit group ); push', `( for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done ); ${H}`],
+    ['the subshell inside the body, push after done', `for d in a; do ( cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi ); done; git -C ${R} ${PUSH} origin HEAD`],
+    ['coproc { loop with an exit group; }', `coproc { for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; }; ${H}`],
+  ]) denied(what, line, BRANCH, R);
+  denies('in a script, ( loop with an exit group ); push', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `( for d in a b; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done )`) }, BRANCH);
+  // (round 3, F1: a loop that is the LAST stage of a pipeline runs in a child too: its exit ends only that child, the handler's switch of main is the repository's)
+  denied('loop as the last pipeline stage, push after done', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; git -C ${R} ${PUSH} origin HEAD`, BRANCH, R);
+  denies('in a script, loop as the last pipeline stage, push after done', `${RUN_SH}; ${H}`, { [`${R}/sub/.keep`]: '', ...script('echo', `echo x | for d in a; do cd ${R}/sub || { ${SWITCH_MAIN}; exit 1; }; echo hi; done; ${H}`) }, BRANCH);
+  // (round 3, B2: a handler ending in a plain jump is the group form, refused in a loop text: no proof after done either)
+  denied('switch, a handler that switches main then breaks, push after done', `for b in a b; do git switch agent/x || { ${SWITCH_MAIN}; break; }; ${H}; done; ${H}`, BRANCH);
+  denied('switch, pwd then break, push after done', `for b in a b; do git switch agent/x || { pwd; break; }; ${H}; done; ${H}`, BRANCH);
+  // (round 4, B1: the push inside the failure handler runs on the OLD branch (main), whatever the switch / cd did when it succeeded)
+  denied('R4-B1 switch, push in the handler, break', `for b in a; do git switch agent/x || { ${PB} origin HEAD; break; }; done`, DIRS);
+  denied('R4-B1 cd, push in the handler, break', `for b in a; do cd ${R}/sub || { ${PB} origin HEAD; break; }; done`, DIRS);
+  // (round 4, B2: an early break may skip the switch; the loop's end forgets it and no cd handler's snapshot may put it back after done)
+  denied('R4-B2 stop-file break, switch, cd with a pwd exit handler, -C push after done', `for d in a; do [ -e stop ] && break; git switch agent/x; cd /work/other || { pwd; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
+  denied('R4-B2 stop-file break, exit, cd with a pwd exit handler, -C push after done', `for d in a; do [ -e stop ] && break; git switch agent/x || exit 1; cd /work/other || { pwd; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
+  // (round 4, F1: the switch proven soft by `|| continue`, an inert exit handler as the body's last command: after done the switch is not trusted)
+  denied('R4-F1 switch || continue, cd with an inert exit handler last, push after done', `for b in a b; do git switch agent/x || continue; cd /work/other || { echo no; exit 1; }; done; git -C /work/other ${PUSH} origin HEAD`, DIRS);
+  // (round 3, B1 / F2: a handler that is not inert and ends in a plain exit opens no failure group unless that exit ends everything the walk judges (level 0, not under a child): the merge-base reading,
+  // what its commands did stays as walked, no branch of another repository is forgotten. Allowed on origin/main too)
+  for (const [what, line, files] of [
+    ['( loop with a pwd exit group ); push in another worktree', `( for d in a; do cd ${R}/sub || { pwd; exit 1; }; echo ok; done ); ${GF}`, other],
+    ['the subshell inside the body, a pwd exit group', `for d in a; do ( cd ${R}/sub || { pwd; exit 1; }; echo ok ); done; ${GF}`, other],
+    ['in a script, a pwd exit group mid-body, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; exit 1; }; echo hi; done`) }],
+    ['in a script, a pwd exit group last in the body, the caller pushes', `${RUN_SH} && ${GF}`, { ...other, ...script('echo', `for d in a b; do cd ${R} || { pwd; exit 1; }; done`) }],
+    ['on the line, a pwd exit group last in the body, push in another worktree after done', `for d in a b; do cd ${R} || { pwd; exit 1; }; done; ${GF}`, other],
+    ['on the line, an ls exit group last in the body', `for d in a b; do cd ${R} || { ls; exit 1; }; done; ${GF}`, other],
+    ['on the line, a log write exit group last in the body', `for d in a b; do cd ${R} || { echo msg >> build.log; exit 1; }; done; ${GF}`, other],
+  ]) allows(what, line, files);
+});
+
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);
 // the same two files with no loop do (the switch is believed). Guards the loop-carry rule against a later refactor.
 test('#569: a switch made by a file eval\'d inside a literal loop in an eval\'d file is not handed to the caller', () => {
@@ -704,10 +862,10 @@ test('#569: a switch made by a file eval\'d inside a literal loop in an eval\'d 
 // R39-F3 / F4 (the arbiter's reading: a memo hit replays an end state without the writes of the first judgement): the same text run a second time in the same state is still unknown afterwards
 test('#362 R39-F3 / F4: a startup file or a line-written script judged once in a state is still unknown to its caller the second time', () => {
   const rc = { rc: `git switch ${MAIN}\nexit 0\ngit switch agent/x\n`, 'noop.sh': 'echo hi\n' };
-  denies('F3: BASH_ENV startup file, twice', `git switch agent/x; BASH_ENV=./rc bash ./noop.sh; git switch agent/x; BASH_ENV=./rc bash ./noop.sh; ${PB} origin HEAD`, rc, BRANCH);
+  denies('F3: BASH_ENV startup file, twice', `git switch agent/x || exit 1; BASH_ENV=./rc bash ./noop.sh; git switch agent/x || exit 1; BASH_ENV=./rc bash ./noop.sh; ${PB} origin HEAD`, rc, BRANCH);
   const n = `echo '${SWITCH_MAIN}' > n.sh`;
   denies('F4: a script written on the line, run twice, push on the line', `${n}; git switch agent/x; bash n.sh; git switch agent/x; bash n.sh; ${PB} origin HEAD`, {}, /may have been written by an earlier command on the line/);
-  denies('F4: the same, the push in a named script', `${n}; git switch agent/x; bash n.sh; git switch agent/x; bash n.sh; bash p.sh`, { 'p.sh': `${PB} origin HEAD\n` }, BRANCH);
+  denies('F4: the same, the push in a named script', `${n}; git switch agent/x || exit 1; bash n.sh; git switch agent/x || exit 1; bash n.sh; bash p.sh`, { 'p.sh': `${PB} origin HEAD\n` }, BRANCH);
 });
 
 test('#362 R40-B1: an alias written and put back by an eval\'d text in a subshell (an exit between) is unsure after the subshell', () => {
@@ -820,9 +978,9 @@ test('T1: `coproc cd` and `coproc { cd; }` run in a background child: the parent
 
 test('T1 F8: a branch switched by a `coproc` child may not have happened when the next command runs', () => {
   // (allowed on main: the switch was believed, the push judged on agent/y)
-  refused('coproc git checkout; P', `coproc git checkout agent/y; ${PH}`, BRANCH);
-  refused('coproc { git checkout; }; P', `coproc { git checkout agent/y; }; ${PH}`, BRANCH);
-  refused('coproc { git checkout; } && P', `coproc { git checkout agent/y; } && ${PH}`, BRANCH);
+  refused('coproc git checkout; P', `coproc git switch agent/y; ${PH}`, BRANCH);
+  refused('coproc { git checkout; }; P', `coproc { git switch agent/y; }; ${PH}`, BRANCH);
+  refused('coproc { git checkout; } && P', `coproc { git switch agent/y; } && ${PH}`, BRANCH);
 });
 
 // ---- review round 1 (#761): R1-B1, a cd behind `builtin` / `command` / `time` leaves the directory unknown, and the package scripts / runner bins the line then runs must not be skipped ----

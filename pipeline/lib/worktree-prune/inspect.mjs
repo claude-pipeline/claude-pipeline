@@ -59,7 +59,7 @@ function lockedReason(entry, nowMs) {
 // Direct children of <root>/<worktreeDir> only. Dot-named children (the quarantine dir, dotfiles) are ignored silently;
 // every other worktree that is not a candidate is reported with the reason it was skipped.
 export function listCandidates(root, { worktreeDir, protect, nowMs = Date.now() }) {
-  const wtDir = path.join(root, worktreeDir);
+  const wtDir = path.resolve(root, worktreeDir);
   const candidates = [];
   const skipped = [];
   for (const entry of listWorktrees(root).slice(1)) {
@@ -481,13 +481,14 @@ export function pathSpellings(p) {
 
 // Paths of Claude transcripts (*.jsonl) modified at or after sinceMs with a line showing a session working in `paths`,
 // under any of their spellings (lineShowsWork, pathSpellings), or that cannot be read. Paths only: a branch name also appears
-// in every PR list.
-export function transcriptMentions(paths, { dirs, sinceMs }) {
+// in every PR list. `skip(file)` leaves a transcript out (the calling session's own, in `worktrees prune --just-merged`).
+export function transcriptMentions(paths, { dirs, sinceMs, skip }) {
   const wanted = [...new Set(paths.filter(Boolean).flatMap(pathSpellings))];
   if (!wanted.length) return [];
   const hits = [];
   for (const dir of dirs) {
     for (const file of transcriptFiles(dir)) {
+      if (skip?.(file)) continue;
       const st = tolerant(() => lstatSync(file), null);
       if (st && st.mtimeMs >= sinceMs && recentTranscriptMentions(file, wanted)) hits.push(file);
     }

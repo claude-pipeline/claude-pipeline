@@ -9,6 +9,8 @@ import { isClean } from './git.mjs';
 import { run, codexCommand } from './proc.mjs';
 import { createGitHub } from './github.mjs';
 import { claudeCodeStatus } from './claude-code-version.mjs';
+import { clickConfigRefusal } from './click-ask.mjs';
+import { CLICK_BUILDS } from '../hooks/lib/owner-go-click.mjs';
 import { evaluateBashForFiles } from '../hooks/lib/files-policy.mjs';
 import { MIN_FABLE, readFloor, readableAllowedIds, standingBypasses } from './model-floor.mjs';
 import { readDbRefs } from '../hooks/lib/db-refs.mjs';
@@ -143,6 +145,11 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   if (claudeCode.stale === true) {
     warnings.push(`this terminal runs Claude Code ${claudeCode.running} but ${claudeCode.installed} is installed: restart it before a review's Fable pass`);
   }
+  // #714: a Claude Code update moves the running build out of CLICK_BUILDS and the recorder then refuses every click, so the owner's one-click answers go off without a word. Same config
+  // reasons as clickGate (click-ask.mjs); an unknown build says nothing.
+  if (config.ok && cfg && clickConfigRefusal(cfg) === null && claudeCode.running !== null && !CLICK_BUILDS.includes(claudeCode.running)) {
+    warnings.push(`clicks off on this build (${claudeCode.running}) [verified builds: ${CLICK_BUILDS.join(', ')}]: the owner types the closing words meanwhile; to verify the build, run \`node scripts/click-spike.mjs\` in their own terminal (not inside Claude Code) from a claude-pipeline source checkout`);
+  }
 
   // #161: the guard refuses a script an agent runs when the script's text spells the config-root path (even in a comment) and writes. The rule stays strict (no
   // comment exemption), so say so BEFORE an agent is refused: run the guard on verify.quick from the repo root and carry its line-and-reword reason. Informational:
@@ -150,7 +157,7 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   if (config.ok && typeof cfg?.verify?.quick === 'string') {
     try {
       const home = env.HOME || env.USERPROFILE || undefined;
-      const verdict = evaluateBashForFiles(cfg.verify.quick, { cwd: root, env, ...(home ? { home } : {}) });
+      const verdict = evaluateBashForFiles(cfg.verify.quick, { cwd: root, env, typedLine: true, ...(home ? { home } : {}) });
       if (verdict.decision === 'deny') warnings.push(`verify.quick (\`${cfg.verify.quick}\`) would be refused by the guard when an agent runs it: ${verdict.reason}`);
     } catch { /* the guard could not judge it: nothing to warn about */ }
   }

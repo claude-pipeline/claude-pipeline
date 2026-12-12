@@ -3,7 +3,7 @@
 // deletes it afterwards (t.after, and at process exit for a test that died before t.after ran). A random temp-repo head never matches anything else.
 // ISOLATION (#122): the folder is shared by every test and every concurrent run of the suite, and a ruling or a round grant matches on
 // repository, PR and item (or round) only. A test that records those must build its world with a repository name of its own
-// (test/cli-review.test.mjs ownerWorld: a unique slug per test), so its records can never match another test's or another process's.
+// (test/helpers/cli-review-world.mjs ownerWorld: a unique slug per test), so its records can never match another test's or another process's.
 // Approval records are bound to a head instead; the temp repos use fixed author details, so identical fixtures made in the same second
 // can share heads - callers of ownerSays keep that known risk (tracked in a follow-up issue).
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -155,6 +155,9 @@ export const mergeRequest = (pr, head, items, repo = 'acme/widgets', areas = [])
 // A reply that asks the owner to rule on review items, as the ship skill ends it (review-loop.md, Owner rules in chat).
 // #110: the line carries the content digest `P triage ruling-request` prints (a placeholder unless a test passes the real one).
 export const rulingRequest = (pr, ids, repo = 'acme/widgets', content = 'c0ffee000000') => `R1-B1 is waiting for your decision.\n⚖️ Owner ruling needed #${pr}: ${ids.join(', ')}${content === null ? '' : ` · content ${content}`} · repo ${repo}`;
+
+// The ruling request as a v2 (recommended) dialog's block carries it: the CLI's fixed recommendation row sits just before the binding last line (cp #771).
+export const rulingRequestWithRow = (row, pr, ids, repo = 'acme/widgets', content = 'c0ffee000000') => { const [first, last] = rulingRequest(pr, ids, repo, content).split('\n'); return `${first}\n${row}\n${last}`; };
 
 // A reply that asks for one more counted review round, as `P triage round-request` prints it (k = the counted ordinal; head >= 12 hex).
 export const roundRequest = (pr, k, head, repo = 'acme/widgets') => `Round ${k - 1} left items open.\n🔁 Extra review round needed #${pr}: round ${k} · head ${head.slice(0, 12)} · repo ${repo}`;

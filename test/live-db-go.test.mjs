@@ -6,14 +6,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf, runHook } from './helpers/owner-go.mjs';
 import { run } from '../pipeline/commands/live-db.mjs';
 import { runOwnerCli, seedRegistry } from './helpers/db-refs-owner.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
-import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, liveDbGoOutcome, liveDbRecords, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
-import { queuedNudge } from '../pipeline/hooks/lib/owner-go.mjs';
+import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, migrationVersionOf, liveDbGoOutcome, liveDbRecords, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { lastReply, queuedNudge } from '../pipeline/hooks/lib/owner-go.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { matchCatalogQuery } from '../pipeline/hooks/lib/live-db-catalog.mjs';
 
@@ -57,7 +57,11 @@ const GO = `go migration ${NAME}`;
 test('parseGo: only the two shapes, case-insensitive on the two words, nothing else', () => {
   assert.deepEqual(parseGo('go migration abc_1'), { op: 'migration', arg: 'abc_1' });
   assert.deepEqual(parseGo('  GO Data 0123456789ab.'), { op: 'data', arg: '0123456789ab' });
-  for (const bad of ['go migration x?', 'go migration', 'go migration a b', 'please go data abc', 'go migrate x', 'go data ' + 'a'.repeat(121), '', 'go\nmigration x', null, 'go data x; rm']) assert.equal(parseGo(bad), null, String(bad));
+  // #681 (extend): the owner's prompt arrived as `"go migration\n  20270111100800_close_legacy_linker"`: one pair of quotes and a line wrap between the op and the name
+  assert.deepEqual(parseGo('"go migration\n  20270111100800_close_legacy_linker"'), { op: 'migration', arg: '20270111100800_close_legacy_linker' });
+  assert.deepEqual(parseGo('“go data 0123456789ab”'), { op: 'data', arg: '0123456789ab' });
+  assert.deepEqual(parseGo('`go migration abc_1`'), { op: 'migration', arg: 'abc_1' });
+  for (const bad of ['"go migration x', 'go migration x"', '“go migration x"', '""go migration x""', '"go migration x" please', '"go migration x y"', '"go migration\n\nx and y"', 'go migration x?', 'go migration', 'go migration a b', 'please go data abc', 'go migrate x', 'go data ' + 'a'.repeat(121), '', 'go\nmigration x', null, 'go data x; rm']) assert.equal(parseGo(bad), null, String(bad));
 });
 
 test('a presented migration block + the typed go records once, with every field; the hook cwd need not be a repo', async (t) => {
@@ -236,6 +240,97 @@ test('the real hook script records the go and prints one line; a go it cannot re
   assert.match(bad.stdout, /NOT recorded: the typed "other" is not/);
 });
 
+// ---- #741: the typed go reads a turn the harness started ----------------------------------------------------------------------
+
+const NOTICE = { origin: { kind: 'task-notification' }, promptSource: 'system', entrypoint: 'cli' };
+const notice = (over = {}) => ({ type: 'user', message: { content: '<task-notification>background job finished</task-notification>' }, ...NOTICE, ...over });
+const textOf = (text) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+const toolUse = (id, name, input, over = {}) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] }, ...over });
+const toolResult = (id, content, over = {}) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content }] }, ...over });
+// the owner's turn, `middle`, then the owner's typed `prompt`; the outcome of the recorder, and the transcript for a reader
+function goAfter(w, t, prompt, middle) {
+  const dir = mkdtempSync(join(tmpdir(), 'cp-live-db-go-n-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const transcript = join(dir, 'projects', '-repo', 't.jsonl');
+  mkdirSync(join(dir, 'projects', '-repo'), { recursive: true });
+  const promptId = `pid-${randomUUID()}`;
+  writeFileSync(transcript, linesOf([
+    { type: 'user', message: { content: 'start the job' }, promptId: `pid-${randomUUID()}`, ...OWNER_ENTRY },
+    textOf('Started it.'),
+    ...middle,
+    { type: 'user', message: { content: prompt }, promptId, ...OWNER_ENTRY },
+  ]));
+  const input = { hook_event_name: 'UserPromptSubmit', session_id: w.session, transcript_path: transcript, cwd: w.repo.dir, prompt, prompt_id: promptId };
+  return { out: liveDbGoOutcome(input, { home: w.home }), transcript, input };
+}
+const otherSql = 'update t set a = 2 where id = 7';
+const goData = (sql) => `go data ${sha256Of(sql).slice(0, 12)}`;
+
+test('B1b: owner prompt P2 shows block A as text while the still-open visible turn P1 shows block B only in a tool result after it: neither go records', async (t) => {
+  // Failure caught: another visible turn printed a second block in a tool box after the reply, and the typed-go reader still took block A as the last thing the owner was shown.
+  const w = world(t);
+  await setup(w);
+  const shownB = JSON.stringify({ ok: true, block: dataBlock(w, { sql: otherSql }).join('\n') });
+  const middle = [
+    { type: 'user', message: { content: 'status?' }, promptId: 'pid-p1', uuid: 'u-p1', ...OWNER_ENTRY },
+    { type: 'user', message: { content: 'ok' }, promptId: 'pid-ok', ...OWNER_ENTRY }, textOf(dataBlock(w).join('\n')),
+    toolUse('tu2', 'Bash', { command: 'node x present' }, { parentUuid: 'u-p1', uuid: 'u-tu2' }), toolResult('tu2', shownB, { parentUuid: 'u-tu2' }),
+  ];
+  assert.equal(goAfter(w, t, goData(dataSql), middle).out?.record, undefined, 'a go for A');
+  assert.equal(goAfter(w, t, goData(otherSql), middle).out?.record, undefined, 'a go for B');
+});
+
+test('R4-B1: the owner turn shows data block A, a tool-only task notice then shows the same SQL for another project in a tool result: the typed go records nothing', async (t) => {
+  // Failure caught: a visible notice turn with no text and no ruling words left the earlier owner-turn block selected, so `go data <sha12>` (same SQL hash for both projects) was recorded for project A.
+  const w = world(t);
+  await setup(w);
+  const shownB = JSON.stringify({ ok: true, block: dataBlock(w, { ref: 'qqqqqqqqqqqqqqqqqqqq', label: 'Other prod' }).join('\n') });
+  const middle = [textOf(dataBlock(w).join('\n')), notice(), toolUse('tu9', 'Bash', { command: 'node x present' }), toolResult('tu9', shownB)];
+  assert.equal(goAfter(w, t, goData(dataSql), middle).out?.record, undefined);
+});
+
+test('a block shown only in a turn a task notice started is no reply: the typed go is refused (it must be shown again in the owner\'s own turn, #916)', async (t) => {
+  // Failure caught: the typed go recorded against a block a notice turn printed, which the owner may never have read.
+  const w = world(t);
+  await setup(w);
+  const { out, transcript } = goAfter(w, t, goData(dataSql), [notice(), textOf(dataBlock(w).join('\n'))]);
+  assert.equal(out?.record, undefined);
+  // Failure caught: the refusal said only "the reply does not end with a block", so Claude re-presented the block in the same kind of turn and was refused again.
+  assert.match(out?.reason ?? '', /only a block in Claude's reply to the owner's own message is read/);
+  assert.match(out.reason, /task notification|background notice|hand-back/i);
+  assert.deepEqual(lastReply(transcript, { prompt: goData(dataSql), skipSynthetic: true }), { text: '', promoted: false });
+});
+
+// ---- #811: a numbered migration is never presented, verified or applied through apply_migration ---------------------------------------------------------------------------
+
+test('migrationVersionOf: a version is a timestamp only when it is 14 digits starting with a valid date; every other digit run is numbered, an empty suffix too', () => {
+  // Failure caught: DRMed's 0261_x.sql read as a timestamp (or EagleWatch's counter-style 20260907240000_x.sql read as numbered and refused), so apply_migration recorded the wrong version or a real file was blocked.
+  const kind = (n, o) => migrationVersionOf(n, o).kind;
+  for (const n of ['20261117000000_add_col.sql', '20260907240000_x.sql', '20260513006000_x.sql', '20240229000000_leap.sql']) assert.equal(kind(n), 'timestamp', n);
+  for (const n of ['0261_x.sql', '0261_.sql', '2026111700000_x.sql', '202611170000000_x.sql', '20261332000000_x.sql', '00000000000001_x.sql', '20230229000000_not_leap.sql']) assert.equal(kind(n), 'numbered', n);
+  for (const n of ['abc.sql', 'add_col.sql', '_x.sql', '0261.sql']) assert.equal(kind(n), 'none', n);
+  assert.equal(migrationVersionOf('0261_x.sql').version, '0261');
+  assert.equal(kind('0261_', { stem: true }), 'numbered');
+  assert.equal(kind('20261117000000_add_col', { stem: true }), 'timestamp');
+  assert.equal(kind('add_col', { stem: true }), 'none');
+});
+
+test('#811: present refuses a numbered migration (also with an empty suffix) with reason numbered-migration, and an old block for one fails verification', async (t) => {
+  // Failure caught: a numbered file presented, clicked or typed, then applied by apply_migration under a generated timestamp version, leaving 0261 pending and breaking every later db push.
+  for (const stem of ['0261_x', '0261_']) {
+    const file = `supabase/migrations/${stem}.sql`;
+    const w = world(t, { file });
+    await setup(w);
+    const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+    assert.equal(r.exitCode, 1, stem);
+    assert.equal(r.output.reason, 'numbered-migration');
+    assert.match(r.output.message, /numbered migration.*The owner runs `supabase db push` by hand/s);
+    const old = say(w, t, `go migration ${stem}`, migBlock(w, { name: stem, file }));
+    assert.equal(old.record, undefined, `an old block for ${stem}`);
+    assert.match(old.reason, /numbered migration/);
+  }
+});
+
 // ---- the guard keeps the recorder out of an agent's hands ----------------------------------------------------------------------------
 
 const LINUX = { home: '/home/u', env: {}, platform: 'linux', realpath: (p) => p, existsSync: () => false, cwd: '/repo' };
@@ -251,6 +346,8 @@ test('guard: running or importing live-db-go.mjs by hand is refused at every che
     `node --input-type=module <<< "import '${LIB}'"`,
     `echo "import '${LIB}'" | node --input-type=module`,
     `node ./pipeline/hooks/lib/live-db-go.mjs`,
+    `node ${LIB.replace('live-db-go', 'live-db-auto')}`, // (the attempt-history writer: run by hand it would write markers in the protected tree)
+    `node -e "import('${LIB.replace('live-db-go', 'live-db-auto')}')"`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
   for (const cmd of [`cat ${LIB}`, 'node ~/.claude/pipeline/bin/pipeline.mjs live-db catalog tables public', 'git add pipeline/hooks/lib/live-db-go.mjs']) assert.equal(bash(cmd), 'allow', cmd);
 });
@@ -270,4 +367,39 @@ test('checkedTopLevel: POSIX needs the exact string; the Windows branch accepts 
   assert.equal(checkedTopLevel(dir, { git: gitSays(winTop), platform: 'win32', realpath: () => { throw new Error('gone'); } }), null, 'an unresolvable path fails closed');
   assert.equal(checkedTopLevel('relative/dir', { git: gitSays(dir), platform: 'win32', realpath }), null, 'still absolute only');
   assert.equal(checkedTopLevel(join(dir, 'nope'), { git: gitSays(dir), platform: 'win32', realpath }), null, 'still a real directory only');
+});
+
+test('auto-log lists each allowed call once, a lost reservation as reserved, an imported go as imported, and an unreadable record', async (t) => {
+  // Failure caught: an allowed call missing from the log (or counted twice for its two files), a lost race shown as an apply, or one unreadable file hiding the rest.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-autolog-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.claude', 'pipeline-state', 'owner-go', 'live-db-attempts');
+  mkdirSync(dir, { recursive: true });
+  const NOW = Date.parse('2026-11-27T12:00:00Z');
+  const id = (kind, key) => createHash('sha256').update(`${kind}|${REF}|${kind === 'name' ? key : sha256Of(key)}`).digest('hex').slice(0, 32);
+  const put = (kind, key, n, body) => writeFileSync(join(dir, `${kind}-${id(kind, key)}-${n}.json`), body === '' ? '' : `${JSON.stringify(body)}\n`);
+  const both = (key, name, n, event, ageMs, extra) => { for (const kind of ['name', 'sql']) put(kind, kind === 'name' ? name : `${SQL}-- ${name}`, n, { v: 1, event, at: new Date(NOW - ageMs).toISOString(), ref: REF, name, ...extra }); };
+  const H = 3_600_000;
+  both(null, NAME, 1, 'e-auto', 3 * H, { via: 'auto', pr: 42, commit: 'c'.repeat(40), file: FILE, repo: 'acme/widgets', label: 'EagleWatch prod', session: 's1' });
+  both(null, NAME, 2, 'e-go', 1 * H, { via: 'go', session: 's2' });
+  put('name', '20261117000009_lost', 1, { v: 1, event: 'e-lost', at: new Date(NOW - 4 * H).toISOString(), via: 'auto', ref: REF, name: '20261117000009_lost' });
+  both(null, '20261117000008_imp', 1, 'e-imp', 5 * H, { via: 'go-import' });
+  both(null, '20261101000000_old', 1, 'e-old', 40 * 24 * H, { via: 'auto' });
+  writeFileSync(join(dir, `name-${'0'.repeat(32)}-1.json`), '');
+  const ctx = { home, now: () => NOW };
+  const r = (await run(['auto-log'], ctx)).output;
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.events.map((e) => [e.name, e.via, e.outcome, e.generation]), [
+    [NAME, 'go', 'attempted', 2],
+    [NAME, 'auto', 'attempted', 1],
+    ['20261117000009_lost', 'auto', 'reserved', 1],
+    ['20261117000008_imp', 'go-import', 'imported', 1],
+  ]);
+  assert.deepEqual([r.events[1].pr, r.events[1].commit, r.events[1].repo, r.events[1].session], [42, 'c'.repeat(40), 'acme/widgets', 's1']);
+  assert.deepEqual(r.unreadable, [join(dir, `name-${'0'.repeat(32)}-1.json`)]);
+  const wide = (await run(['auto-log', '--days', '60'], ctx)).output;
+  assert.equal(wide.events.length, 5);
+  assert.equal(wide.events[4].name, '20261101000000_old');
+  for (const days of ['0', 'x', '1.5']) await assert.rejects(() => run(['auto-log', '--days', days], ctx), UsageError, days);
+  await assert.rejects(() => run(['auto-log', '--op', 'data'], ctx), UsageError);
 });

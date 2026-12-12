@@ -133,9 +133,9 @@ export const run = guarded(async (argv, ctx) => {
       patch.resumed = { at: new Date().toISOString(), host: hostname(), head: local };
     }
 
-    const existing = readSummaryComment(gh, pr);
+    const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local });
+    const base = baseRecordFor(existing, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
     warnings.push(...base.warnings);
     let record;
     try {
@@ -150,7 +150,18 @@ export const run = guarded(async (argv, ctx) => {
       postResumedEvent(gh, pr, patch.resumed);
     }
     // (the guarded writer re-reads first, which only narrows the window for a concurrent writer's `resumed` mark: the run-resumed event is the durable evidence)
-    const posted = writeRunRecord(gh, pr, { record, skipResumedEvent: Boolean(values.resumed), retry: true });
+    // The writer gets a builder, not the record above (which only validated the patch): it builds on the comment as the writer reads it, and when it has to replace a record that
+    // cannot be written back it builds again, so this call's own round, tasks, request and verify are not lost with the old record.
+    const build = (fresh) => {
+      const b = baseRecordFor(fresh, { repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: local, repoName: (old) => gh.apiText(`repos/${old}`, '.full_name') });
+      for (const w of b.warnings) if (!warnings.includes(w)) warnings.push(w);
+      try {
+        return applyCheckpoint(b.record, patch, { host: hostname(), now: Date.now() });
+      } catch (err) {
+        throw new UsageError(err.message);
+      }
+    };
+    const posted = writeRunRecord(gh, pr, { record: build, firstRead: existing, skipResumedEvent: Boolean(values.resumed), retry: true, prNode: view.id });
     // The writer's own re-read can find the record unreadable and stamp it resumed (#407); baseRecordFor may have said the same already.
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     return { exitCode: EXIT.OK, output: { ok: true, url: posted.url, action: posted.action, record: posted.record, warnings } };

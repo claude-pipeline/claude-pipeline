@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import { cpuTimed } from './helpers/timing.mjs';
 import assert from 'node:assert/strict';
 import { splitArgs, simpleCommands, commandName, allRedirects, scriptFileOf, implicitBindsOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import * as SP from '../pipeline/hooks/lib/shell-parse.mjs';
 
 const argvs = (s, o) => simpleCommands(s, o).map((c) => c.argv.join(' '));
 const sorted = (a) => [...a].sort();
@@ -1351,4 +1352,487 @@ test('T4: a brace body after for / select / repeat / foreach (no do) is not trus
     'for x in a; do :; done; while { true; }; do break; done; cd /r && P']) { // (the last: a closed loop leaves no stale head marker)
     assert.ok(!simpleCommands(line).ctlBroken, `${JSON.stringify(line)}: marks refused`);
   }
+});
+
+// #529: dash / Debian sh / ash read `A && B &>f` as `A && B &` then `>f`. maybeBg marks every command of the and-or list up to AND INCLUDING the one that carries the `&>` (never `bg`: bash reads a redirect); maybeBgEnds says where
+// the span ends, so a reader tells "inside" from "after" (C in `A && B &>f && C` is not in it). Failure caught: a reader that treats the cd of `cd d &>/dev/null && P` as certain for P, or marks the commands after the span.
+// A word after the target (an assignment word too) is a different command in the two readings: the parse is cut short (truncated).
+test('#529: `&>` / `&>>` mark the and-or list up to the command that carries it as maybeBg, with the end of the span; a word after the target is refused', () => {
+  const marks = (s) => simpleCommands(s).map((c) => [c.argv.join(' '), c.maybeBg === true, c.maybeBgEnds ?? null, c.bg === true]);
+  assert.deepEqual(marks('cd X && P &>/dev/null && C'), [['cd X', true, [1], false], ['P', true, [1], false], ['C', false, null, false]]);
+  assert.deepEqual(marks('cd X; P &>>/tmp/l'), [['cd X', false, null, false], ['P', true, [1], false]]);
+  assert.deepEqual(marks('a &>f && b &>g; c'), [['a', true, [0, 1], false], ['b', true, [1], false], ['c', false, null, false]]); // two spans: each settles at its own end
+  assert.deepEqual(marks('{ cd X; } &>/dev/null; P'), [['cd X', true, [1], false], ['', true, [1], false], ['P', false, null, false]]); // a group closed by the redirect is the whole span
+  assert.deepEqual(marks('cd X & P'), [['cd X', false, null, true], ['P', false, null, false]]); // a real `&` is bg, not maybeBg
+  assert.equal(simpleCommands('cd X &>/dev/null').truncated, false);
+  for (const line of ['cd X &>/dev/null foo', 'x=1 &>/dev/null F=22', 'cd X &>>f g']) assert.equal(simpleCommands(line).truncated, true, line);
+});
+
+// #662: the pipeline record on the command of the LAST stage. Failure caught: a switch judged "proven" in a pipeline whose stages the parser could not tell apart (a `|&`, a wrapper, a stage that is a group, a heredoc that waits).
+test('#662: pipeRec names the stages, the operators and wrappers of a pipeline; none when the parser cannot tell', () => {
+  const rec = (s) => { const out = simpleCommands(s); const c = out.find((x) => x.pipeRec); return c ? { last: c.argv.join(' '), from: c.pipeRec.from, ops: c.pipeRec.ops, wrapped: c.pipeRec.wrapped, stages: c.pipeRec.stages.map((st) => st.map((y) => y.argv.join(' '))) } : null; };
+  assert.deepEqual(rec('a; echo x | cat | git switch b && P'), { last: 'git switch b', from: 1, ops: ['|', '|'], wrapped: false, stages: [['echo x'], ['cat'], ['git switch b']] });
+  assert.deepEqual(rec('echo x |& git switch b').ops, ['|&']);
+  assert.equal(rec('command echo x | git switch b').wrapped, true);
+  assert.equal(rec('echo "$(git checkout main)" | git switch b').from, 0); // the commands of a first-stage substitution come out BEFORE the stage: they are inside [from, last]
+  assert.equal(simpleCommands('echo "$(git checkout main)" | git switch b')[0].argv.join(' '), 'git checkout main');
+  for (const line of ['echo x | { git switch b; } && P', 'cat <<EOF | git switch b && P\nbody\nEOF', 'echo x', '(echo x) | git switch b']) assert.equal(rec(line), null, line);
+});
+
+// #746 C1. Failure caught: `npx playwright test -c /abs/x.config.ts` is read as `sh -c /abs/x.config.ts` (npx's own -c), so a real TypeScript config is parsed as shell and the harmless run is refused.
+test('#746 C1: `npx playwright test` with one config option runs playwright; every other npx shape keeps the -c / --call shell reading', () => {
+  for (const line of ['npx playwright test -c /abs/x.config.ts', 'npx playwright test --config /abs/x.config.ts', 'npx playwright test --config=/abs/x.config.ts', 'command npx playwright test -c /abs/x.config.ts', 'env npx playwright test -c /abs/x.config.ts']) {
+    const cmds = simpleCommands(line);
+    assert.equal(cmds.length, 1, `${line} -> ${JSON.stringify(argvs(line))}`);
+    assert.deepEqual(cmds[0].argv.slice(0, 2), ['playwright', 'test'], line);
+    assert.equal(cmds[0].viaRunner, true, line); // (still a package runner's tool: looked up in node_modules/.bin)
+  }
+  const G = ['gi' + 't', 'pu' + 'sh', '--for' + 'ce', 'orig' + 'in', 'ma' + 'in'].join(' ');
+  // [line, the shell text npx runs, as today]. Each of these must still read the -c text as a shell command line
+  const SHELL_READ = [
+    ['/dir/npx playwright test -c f.sh', 'f.sh'], // (a path, not the bare word npx: any program)
+    ['PATH=/dir:$PATH npx playwright test -c f.sh', 'f.sh'],
+    ['export PATH=/dir:$PATH; npx playwright test -c f.sh', 'f.sh'],
+    ['"export" "P""ATH=/dir:$PATH"; npx playwright test -c f.sh', 'f.sh'],
+    ['export $N=/dir; npx playwright test -c f.sh', 'f.sh'], // (a name built at run time may be PATH)
+    ['npx(){ echo x; }; npx playwright test -c f.sh', 'f.sh'],
+    ['function npx { echo x; }; npx playwright test -c f.sh', 'f.sh'],
+    ['alias npx=foo; npx playwright test -c f.sh', 'f.sh'],
+    ['hash -p /dir/npx npx; npx playwright test -c f.sh', 'f.sh'],
+    ['npx playwright test --config=ok.ts -c bad.ts', 'bad.ts'], // (playwright uses the LAST config: two config options fail the single-config test)
+    ['npx playwright test -c ok -c bad', 'ok'],
+    ['npx playwright test --grep -c ok --config=bad', 'ok'],
+    ['npx playwright test $X -c f.ts', 'f.ts'], // (an expanded word may be one more config option)
+    [`npx -c '${G}'`, G],
+    [`npx --call='${G}'`, G],
+    [`npx -y playwright test -c '${G}'`, G],
+    [`npx playwright@1 test -c '${G}'`, G],
+    [`npx $P test -c '${G}'`, G],
+    [`npm exec foo -c '${G}'`, G],
+    [`npx playwright show-report -c '${G}'`, G], // (only `playwright test`)
+  ];
+  for (const [line, text] of SHELL_READ) assert.ok(argvs(line).includes(text), `${line} -> ${JSON.stringify(argvs(line))}`);
+  // a cluster or attached form is not a config the guard can name: the line keeps today's reading (no shell text is run from it, the tool gets the words)
+  for (const line of ['npx playwright test -cbad.ts', 'npx playwright test -xc bad.ts']) assert.deepEqual(argvs(line), [line.replace('npx ', '')], line);
+});
+
+// #746 C2. Failure caught: the config file named by `playwright test -c F` / `--config F` / `--config=F` is run by node, but the guards never read it, so a config holding a forbidden command is allowed (guard-git allows `--config=F` and `-c F` today).
+// Review R1-B1..B4 (same failure, other spellings): a config DIRECTORY (Playwright loads the config file inside it), `--config=$CFG` (the value itself must be a candidate, not only the word `--config=ci.config.ts`),
+// a `'login.*'` filter or another expanding word, and several config options (the last one runs) must all leave every literal config a candidate.
+test('#746 C2: scriptFileOf names the config of a bare `playwright test` as a program node runs; other spellings and shapes keep today\'s record', () => {
+  const f = (s) => scriptFileOf(s.split(' '));
+  const dirsOf = (d) => ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs'].map((e) => `${d}/playwright.config.${e}`);
+  assert.deepEqual({ ...f('playwright test -c /abs/x.config.ts') }, { kind: 'interp', file: '/abs/x.config.ts', ambiguous: true, words: ['/abs/x.config.ts', ...dirsOf('/abs/x.config.ts')], needExt: false });
+  assert.equal(f('playwright test --config /abs/x.config.ts').file, '/abs/x.config.ts');
+  assert.equal(f('playwright test --config=/abs/x.config.ts --workers 2 a.spec.ts').file, '/abs/x.config.ts');
+  // R1-B1: a directory config: the file inside it (in Playwright's order) is a candidate, a trailing slash included
+  assert.deepEqual(f('playwright test --config=e2e').words, ['e2e', ...dirsOf('e2e')]);
+  assert.deepEqual(f('playwright test --config e2e/').words, ['e2e/', ...dirsOf('e2e')]);
+  // R1-B2: the extracted value is a word of its own
+  assert.ok(f('playwright test --config=$C').words.includes('$C'));
+  // R1-B3: a wildcard in another word keeps the literal config a candidate
+  assert.ok(f("playwright test --config=ci.config.ts --grep login.*").words.includes('ci.config.ts'));
+  assert.ok(f('playwright test $X -c ci.config.ts').words.includes('ci.config.ts'));
+  // R1-B4: several config options: every literal one is a candidate (the last one runs)
+  for (const s of ['playwright test --config=default.ts --config=ci.ts', 'playwright test -c default.ts -c ci.ts', 'playwright test --config=default.ts -c ci.ts']) {
+    const w = f(s).words;
+    assert.ok(w.includes('default.ts') && w.includes('ci.ts') && w.includes('ci.ts/playwright.config.ts'), s);
+    assert.equal(f(s).file, 'ci.ts', s);
+  }
+  // not the bare word: today's records stay (an exec of that path / of the PATH lookup)
+  assert.equal(f('/dir/playwright test -c ok.ts').kind, 'exec');
+  assert.equal(f('./node_modules/.bin/playwright test --config=ok.ts').kind, 'exec');
+  assert.equal(f('=playwright test -c ok.ts').kind, 'exec');
+  // a config that cannot be named exactly
+  for (const s of ['playwright test', 'playwright test -c', 'playwright test --config=', 'playwright test -cbad.ts', 'playwright test -xc bad.ts', 'playwright show-report -c a.ts', 'playwright -c a.ts test']) assert.equal(f(s), null, s);
+});
+
+// ---- #903 B: a bare package runner (no command word, no -c text) starts npm's script shell, which reads its stdin ---------------------------------------------------------
+// The mark `runnerStdin` ({ workspace, fed }, not enumerable) is on the runner command whose stdin is read as shell text. The failure it guards: `echo '<push to main>' | npx` was not read by either guard.
+test('#903 B: which package runner commands read their stdin as shell text', () => {
+  const mark = (line) => simpleCommands(line).find((c) => c.runnerStdin)?.runnerStdin ?? null;
+  for (const line of ['echo x | npx', 'echo x | npx -y', 'echo x | npx --', 'echo x | npx -p pkg', 'echo x | npm exec --package x', 'echo x | npm --silent exec', 'echo x | npm exec', 'echo x | npm x', 'echo x | npm exe',
+    'echo x | npx --foo bar', 'echo x | npx --foo', 'echo x | timeout 30 npx', 'echo x | env FOO=1 npx', 'echo x | sudo npx', "echo x | npx -c ''", 'echo x | npx --call=', 'echo x | npx --loglevel error', 'echo x | npx --prefix -v',
+    'echo x | npx --version=false', 'echo x | npx --no-version', 'echo x | npx --no-install', 'echo x | npx --yes --quiet', "npx <<< 'x'", 'npx < f', 'echo x | npx -w packages/a']) {
+    assert.ok(mark(line), `${line}: the runner's stdin is shell text`);
+  }
+  for (const line of ['echo x | npx --version', 'echo x | npx -v', 'echo x | npx --help', 'echo x | npx -h', 'echo x | npx -H', 'echo x | npx --usage', 'echo x | npx -?', 'echo x | npm exec --help', 'echo x | npm exec -H', 'echo x | npm help exec',
+    'echo x | npx prettier .', 'echo x | npx -y create-thing app', 'echo x | npx --no-install prettier --stdin-filepath x.js', 'echo x | npx --loglevel error tool', 'echo x | npx --foo hi there', "echo x | npx -c 'echo hi'",
+    'echo x | npm run lint', 'echo x | npm exec -- tool', 'echo x | npx --offline tool', 'echo x | xargs npx', 'echo x | npx playwright test -c /abs/x.ts', 'echo x | npm --version', 'echo x | npm ls', 'echo x | pnpm exec prettier .']) {
+    assert.equal(mark(line), null, `${line}: nothing is read as shell text`);
+  }
+  assert.deepEqual({ ...mark('echo x | npx -w packages/a') }, { workspace: true, fed: true });
+  for (const ws of ['npx --workspace=packages/a', 'npx -ws', 'npm exec --workspaces', 'npm exec -w a']) assert.equal(mark(`echo x | ${ws}`).workspace, true, ws);
+  assert.deepEqual({ ...mark('echo x | npx --prefix packages/a') }, { workspace: false, fed: true }, '--prefix keeps the current directory');
+  assert.deepEqual({ ...mark('npx -y') }, { workspace: false, fed: false }, 'nothing feeds it');
+  // the argv reading is kept as it is: `-w` is not in the unwrap's value-option list, so its value is still read as the command (more readings, never fewer)
+  assert.ok(argvs('echo x | npx -w packages/a').includes('packages/a'));
+});
+
+// ---- #904: a program run by path is marked with every path-run word the parser read BY NAME ----------------------------------------------------------------------------
+// The mark `pathRuns` ([{ rec, chdir }], not enumerable) is on the emitted command. The failure it guards: `./env foo` became `foo` before any record named `./env`, so neither guard ever read the file
+// (and `./bash`, `./node`, `./source` were taken by the shell / interpreter branch before the path branch).
+test('#904: pathRuns names each path-run program the parser read by name, with the directory it is looked up in', () => {
+  const runs = (line) => simpleCommands(line).find((c) => c.pathRuns)?.pathRuns ?? [];
+  const files = (line) => runs(line).map((e) => e.rec.file);
+  assert.deepEqual(files('./env FOO=1 ./bash -c x'), ['./env', './bash'], 'a wrapper and the shell behind it');
+  assert.deepEqual(files('nohup ./env x'), ['./env']);
+  assert.deepEqual(files('sudo ./time x'), ['./time']);
+  assert.deepEqual(files('./node x.mjs'), ['./node'], 'an interpreter');
+  assert.deepEqual(files('./sh x.sh'), ['./sh'], 'a shell');
+  assert.deepEqual(files('./source x.sh'), ['./source']);
+  assert.deepEqual(files('bin/npx foo'), ['bin/npx']);
+  assert.deepEqual(files('echo hi | ./sh'), ['./sh']);
+  // a Windows path word (the parser keeps its backslashes) is a path too: `.\node.cmd --version` has no script operand, so only the mark names it
+  assert.deepEqual(files('.\\node.cmd --version'), ['.\\node.cmd']);
+  assert.deepEqual(files('.\\env foo'), ['.\\env']);
+  // not marked: a system bin, a bare name, and a plain program run by path (its own record already names it)
+  for (const line of ['/usr/bin/env x', 'env ./tool', 'env FOO=1 ls', './tool x', 'npx prettier .', '/bin/bash -c x']) assert.deepEqual(files(line), [], line);
+  // chdir is where the word itself is looked up: before this wrapper's own -C applies, after an earlier wrapper's
+  assert.equal(runs('./env -C sub x')[0].chdir, undefined);
+  assert.deepEqual(runs('env -C sub ./env x').map((e) => [e.rec.file, e.chdir]), [['./env', 'sub']]);
+  // an expanding word is a candidate record, still marked (the policies decide what to do with it)
+  assert.equal(runs('$D/env x')[0]?.rec.ambiguous, true);
+});
+
+// ---- #902: a wrapper's own output file (script log, time -o, screen log, flock lock, nohup.out) is recorded as a write target, never as a redirect -------------------------------
+// The mark `wrapperOuts` ([{ target, wrapper, chdir }], not enumerable) is on the emitted command, kept OUT of `redirects` (git-policy reads `redirects` in ~28 places that must keep their verdicts).
+// The failure it guards: the parser unwrapped `script -q <protected file> ls` to `ls` and dropped the wrapper's own words, so no guard ever judged the file the wrapper writes.
+// Platform facts the rows rest on (macOS, checked 11-28): `script -q F -- cmd` fails but still creates F; stock macOS `screen` has no -Logfile; `/usr/bin/time` has no --output / -f; `nohup` writes nohup.out only under a pty.
+const outsOf = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).map((o) => o.target));
+
+test('#902: script records its log file: the BSD file operand, the util-linux log options, the default name; a child\'s own -c or input file is no output', () => {
+  assert.deepEqual(outsOf('script -q /tmp/x.log ls'), ['/tmp/x.log']);
+  for (const opts of ['-a', '-qa', '-F', '-t 0', '-k -r -d -e -p']) assert.deepEqual(outsOf(`script ${opts} /tmp/x.log ls`), ['/tmp/x.log'], opts);
+  // `-T` is BSD's format and util-linux's timing file: the guard cannot tell which, so both words are candidates
+  for (const opts of ['-T fmt']) assert.deepEqual(outsOf(`script ${opts} /tmp/x.log ls`), ['/tmp/x.log', 'fmt'], opts);
+  assert.deepEqual(outsOf('script -q /dev/null grep -c x /tmp/in'), ['/dev/null'], 'a BSD child\'s own -c and input file are the child\'s');
+  assert.deepEqual(outsOf('script -q -- /tmp/x.log ls'), ['/tmp/x.log', 'typescript'], 'BSD: the file after the --; util-linux: the command after it, the default name for the log');
+  // util-linux: the log options are outputs wherever they stand, and whatever stands after `--` (R4-4: the words after `--` are the command, not operands)
+  for (const line of ['script -q --log-out=/tmp/l -- env ls', 'script -q -O/tmp/l -- env ls', 'script -q -O /tmp/l -- env ls', 'script --log-in=/tmp/l -- time ls', 'script -B /tmp/l -- nice ls', 'script --log-o /tmp/l -c ls', 'script -c ls --log-timing=/tmp/l']) {
+    assert.ok(outsOf(line).includes('/tmp/l'), line);
+  }
+  assert.ok(outsOf('script -t/tmp/l -c ls').includes('/tmp/l'), 'an attached timing file');
+  assert.ok(outsOf('script --timing=/tmp/l -c ls').includes('/tmp/l'));
+  assert.ok(outsOf('script -q -c ls').includes('typescript'), 'no file operand: the default name');
+  assert.ok(outsOf('script -c ls /tmp/x.log').includes('/tmp/x.log'), 'util-linux operand');
+  // a run-time word as the file: the word after it may be the file as well (it can expand to an option or to nothing)
+  assert.deepEqual(outsOf('script -q $X /tmp/x.log ls'), ['$X', '/tmp/x.log']);
+  // (PR #1163 R2-B1) a script with no child starts the default shell and still opens its files: the log and the default typescript are recorded
+  assert.deepEqual(outsOf('script -O /tmp/l'), ['/tmp/l']); // (R3-B2: the -O log replaces the default name)
+});
+
+test('#902: time records its -o file in each spelling; -fo is a format, not an output; a word after the program is the program\'s', () => {
+  for (const line of ['time -o /tmp/t ls', 'time -o/tmp/t ls', 'time --output=/tmp/t ls', 'time --output /tmp/t ls', 'time --out=/tmp/t ls', 'time --o /tmp/t ls', 'time -ao /tmp/t ls', 'time -a -o /tmp/t ls', 'time -lo /tmp/t ls', 'time -f %e -o /tmp/t ls', '/usr/bin/time -l -o /tmp/t ls', 'command time -o /tmp/t ls', 'env time -o /tmp/t ls', 'sudo time -o /tmp/t ls', 'nohup time -o /tmp/t ls', 'time -o /tmp/t -- ls']) {
+    assert.ok(outsOf(line).includes('/tmp/t'), line);
+  }
+  for (const line of ['time -fo /tmp/t ls', 'time --format /tmp/t ls', 'time --format=/tmp/t ls', 'time -p ls', 'time ls -o /tmp/t', 'time -- ls -o /tmp/t', 'time npm test', '\\time make']) assert.ok(!outsOf(line).includes('/tmp/t'), line);
+  assert.deepEqual(outsOf('time -p ls'), []);
+  assert.deepEqual(outsOf('time -o /tmp/t'), [], 'no command: nothing unwrapped, no record');
+  // a run-time word among the options: the next word may be an option's value (R4-6: `time VAR=$X cmd arg` records `cmd`; harmless outside a protected directory)
+  assert.ok(outsOf('time VAR=$X cmd arg').includes('cmd'));
+});
+
+test('#902: flock records its lock file in both forms; screen its -Logfile, or the default screenlog.* with -L; nohup its nohup.out', () => {
+  for (const line of ['flock /tmp/k ls', 'flock -n /tmp/k ls', 'flock -w 5 /tmp/k ls', 'flock /tmp/k -c ls', 'flock -c ls /tmp/k', 'flock -n -c ls /tmp/k']) assert.deepEqual(outsOf(line), ['/tmp/k'], line);
+  assert.deepEqual(outsOf('screen -dmS x -L -Logfile /tmp/s.log ls'), ['/tmp/s.log']);
+  assert.deepEqual(outsOf('screen -L -logfile /tmp/s.log ls'), ['/tmp/s.log']);
+  assert.deepEqual(outsOf('screen -dmS x -L npm run dev'), ['screenlog.*'], 'a name only known at run time, in the command\'s directory');
+  assert.deepEqual(outsOf('screen -dmS s ls'), []);
+  assert.deepEqual(outsOf('nohup ls'), ['nohup.out']);
+  assert.deepEqual(outsOf('env ls'), []);
+  assert.deepEqual(outsOf('ls'), []);
+});
+
+test('#902: a wrapper output is not a redirect (the redirect readers keep their input), it is not enumerable, and repeats are recorded once', () => {
+  const [c] = simpleCommands('script -q /tmp/x.log ls');
+  assert.deepEqual(c.redirects ?? [], []);
+  assert.ok(!Object.keys(c).includes('wrapperOuts'));
+  assert.deepEqual(c.wrapperOuts.map((o) => o.wrapper), ['script']);
+  assert.deepEqual(outsOf('time -o /tmp/t -o /tmp/t -o /tmp/t ls'), ['/tmp/t']);
+  // behind each wrapper in the chain, the record names the wrapper that owns the file
+  assert.deepEqual(simpleCommands('env time -o /tmp/t flock /tmp/k ls')[0].wrapperOuts.map((o) => [o.wrapper, o.target]), [['time', '/tmp/t'], ['flock', '/tmp/k']]);
+});
+
+test('#902: each wrapper output keeps the directory change that came BEFORE its wrapper (a log lands where its wrapper starts)', () => {
+  const at = (line) => simpleCommands(line)[0].wrapperOuts.map((o) => [o.target, o.chdir]);
+  assert.deepEqual(at('env -C sub script -q x.log ls'), [['x.log', 'sub']]);
+  assert.deepEqual(at('script -q x.log env -C sub ls'), [['x.log', undefined]]);
+  assert.deepEqual(at('env -C a env -C b time -o x.log ls'), [['x.log', null]], 'two changes of directory: unknown');
+  assert.deepEqual(at('time -o x.log env -C sub ls'), [['x.log', undefined]]);
+});
+
+test('#902: more than 16 distinct output words on one command is refused (truncated, with its own reason); 16 and any number of repeats are not', () => {
+  const many = (n) => `time ${Array.from({ length: n }, (_, i) => `-o /tmp/t${i}`).join(' ')} ls`;
+  const over = simpleCommands(many(17));
+  assert.equal(over.truncated, true);
+  assert.match(over.refused ?? '', /more than 16 possible output files/);
+  assert.equal(simpleCommands(many(16)).truncated, false);
+  assert.equal(simpleCommands(`time ${Array.from({ length: 40 }, () => '-o /tmp/t').join(' ')} ls`).truncated, false);
+});
+
+// Failure caught: a wrapper added to the parser's WRAPPERS table later that writes a file of its own would be unwrapped and its file never judged, with nothing to say so. Every name needs an answer.
+test('#902: every wrapper the parser unwraps has an output disposition (a reader, none, or its text is sh -c)', () => {
+  assert.ok(SP.WRAPPER_NAMES.length >= 36, `${SP.WRAPPER_NAMES.length} wrappers`);
+  assert.equal(typeof SP.WRAPPER_OUTPUTS, 'object');
+  const missing = SP.WRAPPER_NAMES.filter((n) => !(SP.WRAPPER_OUTPUTS && Object.hasOwn(SP.WRAPPER_OUTPUTS, n)));
+  assert.deepEqual(missing, [], 'wrappers with no disposition');
+  for (const n of SP.WRAPPER_NAMES) assert.ok(typeof SP.WRAPPER_OUTPUTS[n] === 'function' || ['none', 'shell'].includes(SP.WRAPPER_OUTPUTS[n]), n);
+  for (const n of ['script', 'time', 'flock', 'screen']) assert.equal(typeof SP.WRAPPER_OUTPUTS[n], 'function', n);
+  for (const n of ['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn']) assert.equal(typeof SP.WRAPPER_OUTPUTS[n], 'function', `#991: ${n} answers with its directory reader`);
+});
+
+// ---- #990: `script -- CMD` (util-linux) runs CMD; the child split read only the BSD form (the first word after `--` was taken as the log file) ------------------------------------
+// The failure: `script -- git push origin main` was read as a command named `push`, so the guard never saw the push. Both readings are children now.
+test('#990: the words after `script ... --` are a command too, when util-linux would run them (at most one operand before the `--`); the BSD reading stays', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  for (const line of [`script -- ${G}`, `script -q -- ${G}`, `script -q --log-out=/tmp/x.log -- ${G}`, `script -q /tmp/x.log -- ${G}`, `script -q -O /tmp/x.log -- ${G}`]) {
+    assert.ok(argvs(line).includes(G), line);
+  }
+  // main parity: the BSD reading (the first word after `--` is the file) is still a child
+  assert.ok(argvs(`script -q /dev/null ${G}`).includes(G));
+  // two operands before the `--` is no util-linux command (it refuses), and a child's own `--` is the child's: no extra command
+  assert.ok(!argvs('script -q /dev/null grep -- hooks').includes('hooks'));
+  assert.ok(!argvs('script -q /dev/null cat -- /tmp/x').includes('/tmp/x'));
+});
+
+// ---- #991: a package runner's own cache / logs / store directory is a write the RUNNER makes, whatever its child does ---------------------------------------------------------------
+// The failure: `npx --cache <protected dir> ls` left the parser with `ls` only (skipOpts dropped the option and its value, WRAPPER_OUTPUTS said the runners write 'none'), so the runner filled the
+// protected directory with its debug log / cache and no guard ever saw the path. Records are `{ target, wrapper, dir: true, layout, via }` on the emitted command's wrapperOuts; the child argv is unchanged.
+// Platform facts the rows rest on (npm 11.11.0, macOS, 12-01): `--cache D` writes D/_logs/<ts>-debug-0.log; `--prefix D` writes NOTHING in D; an EMPTY `--cache=` / `--logs-dir=` writes into the current directory;
+// an empty env value is skipped; `HOME=D` writes D/.npm/_logs; `npx --foo bar --cache D` and `npm exe --cache D` use D; `npx --cach D` is refused by npm (ambiguous) but kept as a reading.
+const dirRecs = (line) => simpleCommands(line).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true).map((o) => ({ target: o.target, wrapper: o.wrapper, dir: o.dir, layout: o.layout })));
+const rec = (target, wrapper, layout) => ({ target, wrapper, dir: true, layout });
+
+test('#991: each runner family records its own directory option (exact { target, wrapper, dir, layout }) and the child argv stays what main gave', () => {
+  const rows = [
+    ['npx --cache /x ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npx --cache=/x ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npm exec ls --cache /x', [rec('/x', 'npm', 'npm-cache')], 'ls --cache /x'], // (npm exec: the child keeps every word after it, as on main)
+    ['npm exec --cache /x -- ls', [rec('/x', 'npm', 'npm-cache')], 'ls'],
+    ['npx --logs-dir=/x ls', [rec('/x', 'npx', 'logs')], 'ls'],
+    ['npx --logs-d=/x ls', [rec('/x', 'npx', 'logs')], 'ls'],
+    ['pnpm dlx --store-dir=/x ls', [rec('/x', 'pnpm', 'unknown')], 'ls'],
+    ['pnpm dlx --cache-dir=/x ls', [rec('/x', 'pnpm', 'unknown')], 'ls'],
+    ['yarn dlx --cache-folder=/x ls', [rec('/x', 'yarn', 'unknown')], 'ls'],
+    ['bunx --cache-dir=/x ls', [rec('/x', 'bunx', 'unknown')], 'ls'],
+    ['pnpx --prefix /x ls', [rec('/x', 'pnpx', 'prefix')], 'ls'],
+    ['npx -C /x ls', [rec('/x', 'npx', 'prefix')], null], // (null: main's own child reading of this option is its quirk, unchanged and not pinned here)
+    ['npm exec --prefi /x ls', [rec('/x', 'npm', 'prefix')], null],
+    ['npm_config_prefix=/x npx ls', [rec('/x', 'npx', 'prefix')], 'ls'],
+    ['npm_config_cache=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['NPM_CONFIG_CACHE=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['env npm_config_cache=/x npx ls', [rec('/x', 'npx', 'npm-cache')], 'ls'],
+    ['npm_config_logs_dir=/x npx ls', [rec('/x', 'npx', 'logs')], 'ls'],
+  ];
+  for (const [line, want, child] of rows) {
+    assert.deepEqual(dirRecs(line), want, line);
+    if (child !== null) assert.ok(argvs(line).includes(child), `${line}: child argv ${JSON.stringify(argvs(line))}`);
+  }
+});
+
+// Failure caught (R2-1): the records were taken only for a runner that unwraps, so `npm --cache D exec ls` (npm is not unwrapped before `exec`), `npm exe ls` and `npm view r --cache D` filled D unseen.
+test('#991: a runner that does not unwrap (npm view, npm before exec, exe, pnpm --store-dir dlx) is read too, and its argv is untouched', () => {
+  for (const [line, want] of [
+    ['npm --cache /x exec ls', rec('/x', 'npm', 'npm-cache')], ['npm exe --cache /x ls', rec('/x', 'npm', 'npm-cache')], ['npm view r --cache /x', rec('/x', 'npm', 'npm-cache')],
+    ['npm install --cache /x', rec('/x', 'npm', 'npm-cache')], ['pnpm --store-dir /x dlx ls', rec('/x', 'pnpm', 'unknown')], ['npx --foo bar --cache /x ls', rec('/x', 'npx', 'npm-cache')],
+  ]) assert.deepEqual(dirRecs(line), [want], line);
+  assert.ok(argvs('npm view r --cache /x').includes('npm view r --cache /x'), 'a runner that does not unwrap is still the emitted command');
+  assert.ok(argvs('npm --cache /x exec ls').includes('npm --cache /x exec ls'), 'npm with an option before exec is not unwrapped (as on main)');
+});
+
+// Failure caught: an option of the CHILD read as the runner's (`npx eslint --cache .` would record `.`), `--global` read as an abbreviation of `--global-dir` (`npm install --global typescript` recorded `typescript`),
+// and an exact `--cache` read ALSO as an abbreviation of `--cache-dir` (two records, the second judged as an unknown layout: `npx --cache ~/.claude ls` refused, the cap row off by one).
+test('#991: option matching: the child\'s option is no record; an exact name is that option only; a word that is itself an option of the runner is never an abbreviation', () => {
+  for (const line of ['npx eslint --cache .', 'npx node -e 0 --cache /x', 'npm install --global typescript', 'npm install --globalconfig /x', 'npm install --global-style', 'npm install --prefer-offline x', 'npm install --cache-min 5 y',
+    'npm ls --logs-max 3', 'npm ls --loglevel silent', 'npx -c "echo --cache /x"', 'pnpm eslint --cache-dir /x', 'npm run lint -- --cache /x', 'npx ls', 'ls --cache /x']) assert.deepEqual(dirRecs(line), [], line);
+  assert.deepEqual(dirRecs('npx --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], 'exactly one record: --cache is not also --cache-dir');
+  assert.deepEqual(dirRecs('pnpm dlx --cache /x ls'), [rec('/x', 'pnpm', 'unknown')], 'pnpm has no npm-cache layout');
+  assert.deepEqual(dirRecs('bunx --cache /x ls'), [rec('/x', 'bunx', 'unknown')]);
+  // --cach is not a real npm abbreviation (ambiguous) but is kept as more readings: the npm layout is among them
+  assert.ok(dirRecs('npx --cach /x ls').some((r) => r.target === '/x' && r.layout === 'npm-cache'));
+});
+
+// Failure caught: an EMPTY option value was dropped, but npm resolves it to the current directory: `cd <hooks> && npx --logs-dir= ls` wrote the debug log into the hooks directory unseen. An empty ENV value is skipped by npm: no record.
+test('#991: an empty option value is the current directory ("."); an empty environment value gives no record', () => {
+  for (const [line, layout] of [['npx --logs-dir= ls', 'logs'], ['npx --cache= ls', 'npm-cache'], ['npx --cache "" ls', 'npm-cache'], ["npm ls --logs-dir ''", 'logs']]) assert.deepEqual(dirRecs(line), [rec('.', line.startsWith('npm ') ? 'npm' : 'npx', layout)], line);
+  for (const line of ['npm_config_cache= npx ls', 'npm_config_logs_dir= npx ls', 'HOME= npx ls']) assert.deepEqual(dirRecs(line), [], line);
+});
+
+// Failure caught (edit 7): `npx --cach --cache H ls` — a walk that lets the unknown-looking `--cach` take `--cache` as its value never read H (npm uses H).
+test('#991: the walk: a dash-leading word after a directory option is also read as an option; npx stops at its first positional, npm reads past it up to `--`, pnpm / yarn read nothing after another subcommand', () => {
+  assert.ok(dirRecs('npx --cach --cache /x ls').some((r) => r.target === '/x' && r.layout === 'npm-cache'));
+  assert.deepEqual(dirRecs('npx --foo bar --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], 'an unknown option may take `bar`; the walk goes on');
+  assert.deepEqual(dirRecs('npx -c "echo hi" --cache /x ls'), [rec('/x', 'npx', 'npm-cache')], '-c text is the child\'s');
+  assert.deepEqual(dirRecs('npx -p typescript --cache /x tsc'), [rec('/x', 'npx', 'npm-cache')], 'a RUN_VALUE option skips its value');
+  assert.deepEqual(dirRecs('npx eslint --cache /x'), [], 'npx stops at the first positional');
+  assert.deepEqual(dirRecs('npm exec node --cache /x -- -e 0'), [rec('/x', 'npm', 'npm-cache')], 'npm reads past positionals');
+  assert.deepEqual(dirRecs('npm exec -- ls --cache /x'), [], 'and stops at --');
+  assert.deepEqual(dirRecs('pnpm ls --store-dir /x'), [], 'pnpm: nothing after another subcommand');
+  assert.deepEqual(dirRecs('pnpm exec --store-dir /x ls'), [rec('/x', 'pnpm', 'unknown')]);
+});
+
+// Failure caught (#1054 item 2): pnpm's own working-directory option was no record at all (and a glued `-CD` made the walk skip the subcommand word as its value): `pnpm -C D install` fills D/node_modules unseen.
+test('#1054: pnpm -C / --dir (separate, `=`, glued) of an install-family subcommand records the directory and its node_modules; another subcommand records nothing', () => {
+  for (const line of ['pnpm -C /x install', 'pnpm --dir /x install', 'pnpm -C=/x install', 'pnpm -C/x install', 'pnpm --dir=/x i', 'pnpm install -C /x', 'pnpm add y --dir=/x']) {
+    assert.deepEqual(dirRecs(line).map((r) => r.target), ['/x', '/x/node_modules'], line);
+    assert.ok(dirRecs(line).every((r) => r.wrapper === 'pnpm' && r.layout === 'prefix'), line);
+  }
+  for (const line of ['pnpm -C /x ls', 'pnpm -C /x exec ls', 'pnpm -C /x run build', 'pnpm install -- -C /x', 'yarn -C /x install']) assert.deepEqual(dirRecs(line), [], line);
+});
+
+// Failure caught (R2-B3 / R2-B4 / R2-B2 / R2-B1): pnpm's `-r` took `install` as its value (no record at all); a shell variable named `constructor` threw out of the line's assignment table; the session's own npm_config_cache
+// was never read; a plain `npm ci` had no node_modules record.
+test('#991 R2: pnpm no-value flags keep the subcommand; a variable named like an Object member does not throw; the session env is read below the line\'s own; plain `npm ci` records ./node_modules', () => {
+  for (const line of ['pnpm -C /x -r install', 'pnpm -C /x --recursive install', 'pnpm -w -C /x install', 'pnpm -C /x --workspace-root add y']) assert.deepEqual(dirRecs(line).map((r) => r.target), ['/x', '/x/node_modules'], line);
+  for (const line of ['export constructor=x; npm --version', 'export __proto__=x toString=y; npx ls', 'valueOf=1; npm view r']) assert.doesNotThrow(() => simpleCommands(line), line);
+  const sess = (line, env) => simpleCommands(line, { env }).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true).map((o) => ({ target: o.target, layout: o.layout })));
+  assert.deepEqual(sess('npm view react', { npm_config_cache: '/x' }), [{ target: '/x', layout: 'npm-cache' }]);
+  assert.deepEqual(sess('npm_config_cache=/y npm view react', { npm_config_cache: '/x' }), [{ target: '/y', layout: 'npm-cache' }], 'the line\'s own value replaces the session\'s');
+  assert.deepEqual(sess('export npm_config_cache=/y; npm view react', { npm_config_cache: '/x' }), [{ target: '/y', layout: 'npm-cache' }]);
+  assert.deepEqual(sess('npm view react', { HOME: '/x', PATH: '/bin' }), [], 'HOME of the session is npm\'s default place, no setting');
+  assert.deepEqual(dirRecs('npm view react'), [], 'no env given: nothing read');
+  assert.deepEqual(dirRecs('npm ci').map((r) => r.target), ['node_modules']);
+  assert.deepEqual(dirRecs('npm ci --prefix /x').map((r) => r.target), ['/x', '/x/node_modules']);
+});
+
+// Failure caught (edit 6): env keys the list did not hold (`pnpm_config_cache_dir`, `npm_config_virtual_store_dir`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`) and `HOME`, under which npm writes <HOME>/.npm/_logs.
+test('#991: environment keys: every [p]npm_config_<directory option>, the yarn / bun keys, and HOME for npx / npm (<HOME>/.npm, the npm layout); removal by env -u / -i is honoured; an unsure env option keeps it', () => {
+  for (const [line, want] of [
+    ['pnpm_config_cache_dir=/x pnpm dlx ls', rec('/x', 'pnpm', 'unknown')], ['npm_config_virtual_store_dir=/x npx ls', rec('/x', 'npx', 'unknown')], ['npm_config_global_dir=/x npx ls', rec('/x', 'npx', 'unknown')],
+    ['NPM_CONFIG_STORE_DIR=/x npx ls', rec('/x', 'npx', 'unknown')], ['YARN_CACHE_FOLDER=/x yarn dlx ls', rec('/x', 'yarn', 'unknown')], ['YARN_GLOBAL_FOLDER=/x yarn dlx ls', rec('/x', 'yarn', 'unknown')],
+    ['BUN_INSTALL_CACHE_DIR=/x bunx ls', rec('/x', 'bunx', 'unknown')], ['HOME=/x npx ls', rec('/x/.npm', 'npx', 'npm-cache')], ['HOME=/x/ npm ls', rec('/x/.npm', 'npm', 'npm-cache')], ['env HOME=/x npx ls', rec('/x/.npm', 'npx', 'npm-cache')],
+  ]) assert.deepEqual(dirRecs(line), [want], line);
+  assert.deepEqual(dirRecs('HOME=/x pnpm dlx ls'), [], 'HOME is npm\'s: no pnpm record');
+  assert.deepEqual(dirRecs('HOME=/x ls'), [], 'only a runner is read');
+  assert.deepEqual(dirRecs('npm_config_cache=/x env -u npm_config_cache npx ls'), [{ target: '/x', wrapper: 'npx', dir: true, layout: undefined }], 'removed again before the runner: no npm-cache record of this reading, but the unwrap reading (#1042) still reads the setting: its layout-less record stays (more readings, never fewer)');
+  assert.deepEqual(dirRecs('env -i npm_config_cache=/x npx ls'), [rec('/x', 'npx', 'npm-cache')], '-i clears the environment, then the assignment is set');
+  assert.deepEqual(dirRecs('npm_config_cache=/x env --foo npx ls'), [rec('/x', 'npx', 'npm-cache')], 'an unknown env option: the removal may not have happened');
+});
+
+// Failure caught: the file-record dedupe merged a file and a directory of one name (`time -o c npx --cache c ls`), hiding one of them; a repeated directory must count once for the cap.
+test('#991: a directory record and a file record of one name are two records; a repeated directory is one', () => {
+  const c = simpleCommands('time -o c npx --cache c ls')[0];
+  assert.deepEqual(c.wrapperOuts.map((o) => [o.target, o.dir === true]).sort(), [['c', false], ['c', true]]);
+  assert.equal(simpleCommands('npx --cache /x --cache /x ls')[0].wrapperOuts.length, 1);
+});
+
+// Failure caught: the shared cap of 16 was off by one for a `--cache` (two records) or the dir records escaped it; the over-cap text names "output files" and the git guard refuses a truncated line too.
+test('#991: the 16-record cap counts directory records: 15 files + 1 --logs-dir is allowed, 15 files + 2 directories is truncated; a `--cache` is one record', () => {
+  const t15 = Array.from({ length: 15 }, (_, i) => `time -o /tmp/t${i}`).join(' ');
+  assert.equal(simpleCommands(`${t15} npx --logs-dir /tmp/l ls`).truncated, false);
+  assert.equal(simpleCommands(`${t15} npx --cache /tmp/c ls`).truncated, false, 'one record, not two');
+  const over = simpleCommands(`${t15} npx --logs-dir /tmp/l --cache /tmp/c ls`);
+  assert.equal(over.truncated, true);
+  assert.match(over.refused ?? '', /more than 16 possible output files/);
+  assert.equal(simpleCommands(`npx ${Array.from({ length: 17 }, (_, i) => `--logs-dir=/tmp/l${i}`).join(' ')} ls`).truncated, true);
+});
+
+// #1004: on macOS `script [opts] file cmd...` a -c after the file is the child's (git -c k=v), not util-linux's `-c TEXT`; both readings are judged
+test('#1004: a -c after script\'s typescript file is the child\'s; the util-linux `sh -c` reading stays an extra child', () => {
+  const G = ['git', 'pu' + 'sh', 'origin', 'ma' + 'in'].join(' ');
+  const gc = `git -c k=v ${['pu' + 'sh', 'origin', 'ma' + 'in'].join(' ')}`;
+  for (const line of [`script -q /dev/null ${gc}`, `script /dev/null ${gc}`]) {
+    const a = argvs(line);
+    assert.ok(a.includes(gc), line);
+    assert.ok(a.includes('sh -c k=v'), line);
+  }
+  // a -c among script's own options (before the file) is util-linux's alone, as before
+  assert.ok(!argvs(`script -qc 'git status' /dev/null`).includes('git status /dev/null'));
+  assert.ok(argvs(`script -qc '${G}' /dev/null`).includes(G));
+});
+
+// Failure caught (R3-S2): a repeated directory record dropped the `tree` flag of the second (`--prefix x/node_modules --prefix x`, a runner read twice), so `npm ci`'s emptying of x/node_modules was judged as a plain directory.
+test('#991 R3-S2: a repeated record keeps the tree flag; plain `npm ci` walks up, an exact CLI prefix does not, an env prefix or an abbreviation is one more reading', () => {
+  const trees = (line, env) => simpleCommands(line, env ? { env } : {}).flatMap((c) => (c.wrapperOuts ?? []).filter((o) => o.dir === true && o.tree === true).map((o) => ({ target: o.target, up: o.up === true })));
+  assert.deepEqual(trees('npm ci --prefix x/node_modules --prefix x').map((r) => r.target), ['x/node_modules', 'x/node_modules/node_modules']);
+  assert.deepEqual(trees('npx --prefix x/node_modules npm ci --prefix x').map((r) => r.target), ['x/node_modules']);
+  assert.deepEqual(trees('npm ci'), [{ target: 'node_modules', up: true }]);
+  assert.deepEqual(trees('npm ci --pref x').map((r) => r.up), [false, true], 'an abbreviation is read as a prefix too, and the walk up stays');
+  assert.deepEqual(trees('npm_config_prefix=x npm ci').map((r) => r.up), [false, true]);
+  assert.deepEqual(trees('npm ci -C x'), [{ target: 'x/node_modules', up: false }]);
+});
+
+// #1028: a line holding a util-linux-only long option has no BSD reading. Failure caught: `script --log-timing timing.log ./session.log -c true` took `timing.log` for the BSD typescript and judged
+// `./session.log -c true` as a command (a path-run of the transcript), so an old push in that transcript refused recording `true`.
+test('#1028: a script line with a literal util-linux long option yields only the -c child, no BSD path-run child', () => {
+  const a = argvs('script --log-timing timing.log ./session.log -c true');
+  assert.ok(a.includes('sh -c true'));
+  assert.ok(!a.includes('./session.log -c true'), a.join(' | '));
+  assert.ok(argvs('script -q /dev/null ./run.sh -c true').includes('./run.sh -c true'), 'control: the BSD line keeps its child');
+});
+
+// #1029: `c` inside a short-option cluster takes the rest of the word (util-linux reads it so). Failure caught: `script -qc"git push origin main" /dev/null` emitted only the outer `script`, the push was never judged.
+test('#1029: a glued -qc"TEXT" / -qcTEXT cluster emits TEXT as the child command', () => {
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'));
+  assert.ok(argvs('script -qcgit\\ status /dev/null').includes('git status'));
+  assert.ok(argvs('script -qc"git status"').includes('git status'));
+  assert.ok(!argvs('script -qc"git status" /dev/null').includes('git status /dev/null'));
+});
+
+// PR #1163 round 1 (R1-B1..B5): leftovers of the script option reading. Failures caught: (B1) a literal long option with no -c child dropped both log files from the write checks; (B2) an expansion inside an option
+// cluster (`-q"$FLAGS"`) discarded the timing log already read; (B3) a dash-prefixed log name (`--log-out -capture.log`) was read as a glued -c and hid the real `-c date`; (B4) an expansion in a long option's VALUE
+// kept the BSD reading, so `-q` became a candidate output file; (B5) `-qctsc /dev/null` took `/dev/null` for the command.
+test('PR #1163 R1: script wrapper outputs and -c child across literal long options, expansions and dash-prefixed values', () => {
+  assert.deepEqual(outsOf('script --log-timing timing.log session.log'), ['timing.log', 'session.log']); // B1
+  assert.ok(outsOf('script --log-timing timing.log -q"$FLAGS" -c true /dev/null').includes('timing.log')); // B2
+  assert.ok(argvs('script --log-out -capture.log -c date').includes('sh -c date')); // B3
+  assert.ok(!argvs('script --log-out -capture.log -c date').includes('sh -c apture.log'));
+  assert.ok(!outsOf('script --command="echo $HOME" -q /dev/null').includes('-q')); // B4
+  assert.ok(outsOf('script --$X -q /dev/null ls').includes('-q'), 'control (#1009): an expansion in the option NAME keeps the BSD candidates');
+  assert.ok(argvs('script -qctsc /dev/null').includes('tsc')); // B5
+  assert.ok(argvs('script -qc"git status" /dev/null').includes('git status'), 'control (#1029)');
+});
+
+// PR #1163 round 2 (R2-B1..B3). Failures caught: (B1) `script -q session.log` (no child: it starts the default shell and opens session.log) recorded no output, so a protected file went unchecked; (B2) an abbreviated
+// `--comm=date` / `--co TEXT` consumed the child text without judging it, and with two -c the FIRST was judged where getopt keeps the LAST; (B3) `script --help` / `--version` exit before opening any file, they must record none.
+test('PR #1163 R2: script outputs for a child-less short-option line, help / version early exits, and a -c child by long-option prefix or as the last -c', () => {
+  assert.deepEqual(outsOf('script -q session.log'), ['session.log']); // B1
+  for (const l of ['script --help', 'script --version', 'script --he', 'script --vers', 'script -h', 'script -V', 'script -qh']) assert.deepEqual(outsOf(l), [], l); // B3
+  assert.ok(outsOf('script -q').includes('typescript'), 'control: no help option, the default file is written');
+  assert.ok(argvs('script --comm=date /dev/null').includes('sh -c date')); // B2
+  assert.ok(argvs("script --co 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(argvs("script -c true -c 'git push origin main' /dev/null").includes('git push origin main'));
+  assert.ok(!argvs("script -c true -c 'git push origin main' /dev/null").includes('sh -c true'));
+});
+
+// PR #1163 round 3 (R3-B1). Failure caught: a CHILD's help / version flag (`script -q session.log du -h`, `git --version`) looked like script's own early exit, so the BSD transcript file the macOS script writes before
+// running the child was dropped from the record and a protected file went unchecked.
+test('PR #1163 R3-B1: a child\'s -h / -V / --version never hides the BSD transcript file; script\'s own help / version still records none', () => {
+  assert.deepEqual(outsOf('script -q session.log du -h'), ['session.log']);
+  assert.deepEqual(outsOf('script -q x.log git --version'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log df -h'), ['x.log']);
+  assert.deepEqual(outsOf('script -q x.log python -V'), ['x.log']);
+  for (const l of ['script --help', 'script --version', 'script --he', 'script -h', 'script -V', 'script -qh', 'script -h x.log', 'script -qV x.log']) assert.deepEqual(outsOf(l), [], l);
+  // (R5-B1) a letter inside an expanded variable NAME is no option: `-q"$OPTIONS"` may run as `-q`, the BSD file stays recorded; a literal letter BEFORE the expansion still counts
+  for (const l of ['script -q"$OPTIONS" session.log ls', 'script -q$VERBOSE session.log ls', 'script -q${HOME} session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.deepEqual(outsOf('script -O$X session.log ls'), ['$X']);
+  // (the t / T / c step reading is unchanged by an expansion: a trailing t still takes the next word, so the file is the one after it)
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls');
+  // (R6-B1) a trailing t / T / c after an expansion is an unknown: `$opt` may be a variable named `opt` (unset: BSD runs `-q session.log ls`), so the next word stays a transcript candidate beside the one a t value would leave
+  for (const l of ['script -q$opt session.log ls', 'script -q"$opt" session.log ls', 'script -q${X}T session.log ls', 'script -q$Xc session.log ls']) assert.ok(outsOf(l).includes('session.log'), l);
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0'), 'script -q$Xt 0 session.log ls (the variable-name reading: 0 is the file)');
+  assert.ok(!outsOf('script -qt session.log ls').includes('session.log'), 'a literal trailing t still takes its value');
+  // (R7-B1) the variable-name reading goes on reading options from the next word, so a following -t / -T value cannot hide the file; a chain of such forks reaches the file each reading reaches
+  for (const l of ['script -q"$opt" -t 1 session.log ls', 'script -q"$opt" -t 1 -q"$opt" -T x out.log ls']) assert.ok(outsOf(l).includes(l.includes('out.log') ? 'out.log' : 'session.log'), l); // (R8-S1: the second line forks twice, each trailing t / T after an expansion; an implementation following only the first fork stops at `x`)
+  // (R8-B1) the variable-name reading continues only the BSD option walk: util-linux never sees the suffix, so the full line's -k (util-linux refuses) leaves `-T .env` the child's own option, no write
+  assert.ok(!outsOf('script -k -q"$opt" /dev/null ls -T .env').includes('.env'), 'script -k -q"$opt" /dev/null ls -T .env');
+  assert.ok(outsOf('script -k -q"$opt" /dev/null ls').includes('/dev/null'), 'control: the BSD transcript stays recorded');
+  // (R8-W1 / #1166) the BSD walk reads each word once, however many ambiguous words follow each other (it was Fibonacci in their number)
+  { const line = 'script ' + Array.from({ length: 40 }, () => '-q$opt').join(' ') + ' out.log ls'; const t0 = Date.now(); const o = outsOf(line); assert.ok(Date.now() - t0 < 1000, 'linear'); assert.ok(o.includes('out.log'), 'still reaches the file'); }
+  assert.ok(outsOf('script -q$Xt 0 session.log ls').includes('0') && outsOf('script -q$Xt 0 session.log ls').includes('session.log'), 'script -q$Xt 0 session.log ls keeps both');
+  // (R9-B1) a literal long option AFTER the file never hides the variable-name reading's file: `-q"$opt"` unset is `-q`, BSD opens `.env` as the transcript and only then fails to run `--help`
+  assert.ok(outsOf('script -q"$opt" .env --help').includes('.env'), 'script -q"$opt" .env --help');
+  // (a literal long option among the leading options is util-linux's alone: no BSD file is added)
+  assert.deepEqual(outsOf('script --quiet out.log'), ['out.log']);
+  assert.deepEqual(outsOf('script --log-out x'), ['x']);
+});
+
+// (R3-B2) util-linux opens the default `typescript` only when no out / in log option was given; a timing-only log leaves it.
+test('PR #1163 R3-B2: an explicit out / in log option replaces the default typescript; a timing-only log keeps it', () => {
+  // (R4-B1) an attached -O / -I / -B value: BSD rejects the option (writes nothing), util-linux records only that path, never the default `typescript`
+  for (const [l, want] of [['script -O/tmp/session.log -c true', ['/tmp/session.log']], ['script -I/tmp/in.log -c true', ['/tmp/in.log']], ['script -B/tmp/io.log -c true', ['/tmp/io.log']],
+    ['script -q -t0 x.log ls', ['x.log', '0']], ['script -q x.log', ['x.log']], ['script -q', ['typescript']]]) assert.deepEqual(outsOf(l), want, l);
+  for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
+    ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
 });

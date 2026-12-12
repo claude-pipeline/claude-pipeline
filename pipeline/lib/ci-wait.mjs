@@ -16,6 +16,9 @@
 // A ready-era failure of an attempt the suite has already superseded (a re-run of the workflow run started after it) is
 // `superseded`: the wait goes on for the newer attempt's own result (#195). If that attempt never reports, the same deadlines
 // as for a stale failure apply (--appear-timeout, or --timeout while a ready-era run holds the wait) and the old failure stands.
+// The same holds for a failed commit STATUS whose target_url is an Actions run that a newer run of the same workflow (same workflow_id,
+// higher run id) on the head has superseded while that newer run is still active: the cancelled guards run's fail-closed `error`
+// is waited on, not reported (#1158). Unreadable run data leaves it `fail`; if the newer run never posts, the same deadlines apply.
 // The `Cross-model review` status has a second freshness rule. On an already-READY PR a new head makes the guards run post it as
 // a FAILURE until `pipeline review-complete` posts the marker comment for that head; the recheck then re-posts it. That failure
 // postdates the ready event, so the ready rule alone calls it fresh and ends the wait before the re-post. With the optional reader
@@ -63,6 +66,10 @@
 // run is not created yet (seconds after `gh pr ready`) counts as pass. The window is narrow: the skipped job of the same workflow
 // keeps the wait open until that workflow's ready run exists, and the live gate re-reads CI before any merge. Requiring a
 // ready-era run for every identity would hang on checks whose workflows do not trigger on `ready_for_review`.
+// The residual is REPORTED instead: a `checks[]` entry that passed on a run (or status) dated before `readyAt` carries
+// `predatesReady: true` (absent otherwise; an unreadable time never sets it). A passing status dated after ready also counts when the
+// Actions run it links to started before ready (read lazily, only on the pass path); a run whose read threw reports `predatesReady: null`
+// (unresolved, flagged for the hand-off). The verdict is unchanged.
 import { EXIT } from './cli.mjs';
 import { requiredFromRules } from './protection.mjs';
 import { REVIEW_CONTEXT, parseReviewRecord } from './review-marker.mjs';
@@ -145,7 +152,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   let lastError = null;
   let readyAtMemo;
   let markerAtMemo; // ms of the newest review-complete marker of the head, or null; per poll, like readyAtMemo
-  let runStartMemo = new Map(); // Actions run id -> ms the run started, or null (unreadable); per poll, like markerAtMemo
+  let runStartMemo = new Map(); // Actions run id -> ms the run started (number) | null (no readable start time, no reader, or not an Actions run) | undefined (the read threw: never normalise it to null); per poll, like markerAtMemo
+  let headRunsMemo = null; // the head's workflow runs read for a failed status's supersession check (#1158): an array, or undefined when unreadable; null until read; per poll
   let held = null; // the run that last kept an absent required check waiting past --appear-timeout
   let heldSignature = null;
   let mergeRetried = false; // the one extra read of a mergeability GitHub had not computed yet
@@ -180,7 +188,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   };
 
   // ms a GitHub Actions run started (run_started_at, else created_at) for a status's target_url, or null: no run reader, a url
-  // that is not `.../actions/runs/<id>` (a job suffix is ignored), an unreadable run, or an unreadable time. Never throws.
+  // that is not `.../actions/runs/<id>` (a job suffix is ignored), or an unreadable time. undefined: the read of a recognised run
+  // threw (a 503 may be transient, a 404 permanent), told apart so a pass is never reported fresh on it. Never throws.
   const getRunStartedAt = async (targetUrl) => {
     const id = /\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(String(targetUrl ?? ''))?.[1];
     if (!id || !readers.workflowRun) return null;
@@ -191,7 +200,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const t = Date.parse(run?.run_started_at ?? run?.created_at);
       at = Number.isFinite(t) ? t : null;
     } catch {
-      at = null;
+      at = undefined;
     }
     runStartMemo.set(id, at);
     return at;
@@ -280,6 +289,37 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       return 'fresh';
     }
   };
+  // A failed commit status posted by an Actions run that a NEWER run of the same workflow on the head has superseded, while that newer
+  // run is still active (#1158): a cancelled guards run's fail-closed step posts `error`, the newer run re-posts `pending` seconds later.
+  // The run relationship is the evidence (the description text is never read). Any unreadable input (no reader, a throw, a url that is not
+  // an Actions run, an unknown workflow, no newer active run) is false: the failure stands. It can only lengthen the wait, never pass.
+  const statusSuperseded = async (status, pr) => {
+    const id = /\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(String(status.target_url ?? ''))?.[1];
+    if (!id || !readers.headRuns) return false;
+    try {
+      if (headRunsMemo === null) {
+        try {
+          const list = await readers.headRuns(pr.head);
+          headRunsMemo = Array.isArray(list) ? list : undefined;
+        } catch {
+          headRunsMemo = undefined;
+        }
+      }
+      if (headRunsMemo === undefined) return false;
+      const newer = headRunsMemo.filter((w) => w && ACTIVE_WORKFLOW_RUN.has(w.status) && Number(w.id) > Number(id));
+      if (newer.length === 0) return false; // nothing newer is running: the run itself is not read
+      let workflowId = headRunsMemo.find((w) => String(w?.id) === id)?.workflow_id;
+      if (workflowId === undefined || workflowId === null) {
+        // the single-run read is repository-wide: only a run of this head counts
+        const run = readers.workflowRun ? await readers.workflowRun(id) : undefined;
+        workflowId = run?.head_sha === pr.head ? run.workflow_id : undefined;
+      }
+      if (workflowId === undefined || workflowId === null) return false;
+      return newer.some((w) => w.workflow_id === workflowId);
+    } catch {
+      return false;
+    }
+  };
   // A failed status is stale when it predates the ready event, or (the review context only) the head's review-complete marker.
   const statusPredatesReady = async (status, pr) => {
     try {
@@ -293,7 +333,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       // A guards run that started before the marker can publish its failure after it (the recheck cancels it only later):
       // dated by when the run that posted it started, strictly before the marker.
       const started = await getRunStartedAt(status.target_url);
-      return started !== null && started < marker;
+      return typeof started === 'number' && started < marker;
     } catch {
       return false;
     }
@@ -309,11 +349,18 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     return era === 'stale' ? 'stale-fail' : era === 'superseded' ? 'superseded' : bad;
   };
 
+  // Report only (see RESIDUAL): did a PASSING check start before the ready event? Dated by its own started_at (a re-run is a new check
+  // run with its own start), noted here per check and judged in result() against the same readyAt the report prints, so one failed
+  // timeline read cannot leave a pass dated before readyAt unflagged.
+  const passStarts = new WeakMap(); // evaluate() result -> ms each passing producer started (NaN when unreadable)
+  const passStatuses = new WeakMap(); // evaluate() result -> its passing commit statuses (their Actions run is read lazily, see markStatusRuns)
+  const passUnresolved = new WeakSet(); // evaluate() results with a passing status whose Actions run could not be read (predatesReady: null)
   const statusBasis = new WeakMap(); // evaluate() result -> the commit status it rests on (for the status re-read and its evidence)
   const evaluate = async (identity, obs, pr) => {
     const producers = [];
     for (const run of latestRuns(obs.checkRuns, identity.name, identity.appId)) {
-      producers.push({ state: await runState(run, pr), url: run.html_url ?? null });
+      const state = await runState(run, pr);
+      producers.push({ state, url: run.html_url ?? null, ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
     }
     const status = latestStatus(obs.statuses, identity.name);
     if (status) {
@@ -322,14 +369,35 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       if (counts) {
         let state = statusState(status);
         if (state === 'fail' && (await statusPredatesReady(status, pr))) state = 'stale-fail';
-        producers.push({ state, url: status.target_url ?? null, status });
+        else if (state === 'fail' && (await statusSuperseded(status, pr))) state = 'superseded';
+        producers.push({ state, url: status.target_url ?? null, status, ...(state === 'pass' ? { at: Date.parse(status.created_at) } : {}) });
       }
     }
     if (producers.length === 0) return { name: identity.name, appId: identity.appId, state: 'missing', url: null, ...(identity.source ? { source: identity.source } : {}) };
     const worst = producers.reduce((a, b) => (RANK[b.state] > RANK[a.state] ? b : a));
     const out = { name: identity.name, appId: identity.appId, state: worst.state, url: worst.url, ...(identity.source ? { source: identity.source } : {}) };
     if (worst.status) statusBasis.set(out, worst.status);
+    if (isGood(out.state)) {
+      passStarts.set(out, producers.filter((p) => p.state === 'pass').map((p) => p.at));
+      passStatuses.set(out, producers.filter((p) => p.state === 'pass' && p.status).map((p) => p.status));
+    }
     return out;
+  };
+
+  // A guards run can evaluate before ready and post its success after it (see statusPredatesReady), so a passing status dated at or after
+  // ready is also dated by the Actions run it links to: one that started before ready is a draft-era pass. Read only on the pass path,
+  // and only for a status not already dated before ready. A run with no readable start time adds nothing (the status time alone
+  // stands); a run whose read threw leaves the pass unresolved (predatesReady: null), like a timeline read that fails.
+  const markStatusRuns = async (states, readyMs) => {
+    if (!Number.isFinite(readyMs)) return;
+    for (const s of states) {
+      for (const status of passStatuses.get(s) ?? []) {
+        if (Date.parse(status.created_at) < readyMs) continue;
+        const started = await getRunStartedAt(status.target_url);
+        if (started === undefined) passUnresolved.add(s);
+        else if (started !== null) passStarts.get(s)?.push(started);
+      }
+    }
   };
 
   // The run (check run or workflow run of the head, not finished) that keeps an absent required check waiting past
@@ -429,6 +497,14 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (readyAt === null && last.pr) {
       try { readyAt = await getReadyAt(last.pr); } catch { readyAt = null; }
     }
+    const readyMs = readyAt === null ? NaN : Date.parse(readyAt);
+    const checks = last.states.map((s) => {
+      const starts = passStarts.get(s);
+      if (!starts) return s;
+      const { predatesReady: _drop, ...rest } = s;
+      if (Number.isFinite(readyMs) && starts.some((at) => Number.isFinite(at) && at < readyMs)) return { ...rest, predatesReady: true };
+      return passUnresolved.has(s) ? { ...rest, predatesReady: null } : rest;
+    });
     return {
       exitCode,
       output: {
@@ -437,7 +513,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
         head,
         readyAt,
         requiredSource: { classic: sources.classic?.kind ?? null, rules: sources.rules?.kind ?? null },
-        checks: last.states,
+        checks,
         ...extra,
       },
     };
@@ -449,6 +525,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     readyAtMemo = undefined;
     markerAtMemo = undefined;
     runStartMemo = new Map();
+    headRunsMemo = null;
     const pr = await readers.pr();
     last = { ...last, pr };
     if (head === null) {
@@ -484,6 +561,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const reread = async () => {
       markerAtMemo = undefined; // a review marker posted since the snapshot must be seen
       runStartMemo = new Map();
+      headRunsMemo = null; // a newer run that started since the snapshot must be seen before a status failure is reported (#1158)
       return { checkRuns: await readers.checkRuns(pr.head), statuses: await readers.statuses(pr.head) };
     };
     const decide = async (obs, confirmed) => {
@@ -621,6 +699,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const owedNote = notOwed.length > 0 ? { notOwed } : {};
     // --wait-others: the required checks are green but a non-required check of the run-e2e suite is still running: keep waiting for it (a red or finished one ends the wait as `passed` with `others`, as before).
     if (waitOthers && others !== null && others.some((o) => RUNNING_OTHER.has(o.status)) && elapsed() < timeoutMs) return null;
+    await markStatusRuns(states, Date.parse(await getReadyAt(pr))); // a failed timeline read throws into the poll loop and is retried (like the label read below): the pass is dated against ready, never reported without readyAt / predatesReady
     if (others !== null && others.length > 0) {
       return result(EXIT.OK, 'passed', { ...owedNote, others, message: `passed, but ${others.length} other check(s) on this run-e2e PR are not green: ${others.map((o) => `${o.name}=${o.status}`).join(', ')}: do not hand off before they are` });
     }

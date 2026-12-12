@@ -675,6 +675,87 @@ test('a superseded-only absence is not held by a pre-ready run in progress: fail
   assert.equal(r.output.heldBy, undefined, 'a pre-ready run holds only a MISSING identity');
 });
 
+// ---- a failed STATUS posted by a run a newer run of the same workflow superseded waits for the newer run (#1158) -------------------
+
+// A cancelled guards run's fail-closed step posts `error`; the newer run of the same workflow on the same head posts `pending` about
+// 10 s later and passes. Reading inside that window must not end the wait `failed`.
+const guardRun = (id, status, over = {}) => ({ id, workflow_id: 7, name: 'Pipeline guards', status, created_at: `2026-01-01T12:00:${id === 100 ? '00' : '10'}Z`, ...over });
+const guardStatus = (state, id, runId, createdAt) => st('Test integrity', state, 'github-actions[bot]', { id, created_at: createdAt, target_url: RUN_URL(runId) });
+const supersededGuardWorld = (over = {}) => ({
+  classic: present(pin('Test integrity', ACTIONS)), timeline: readyTimeline,
+  statuses: (t) => [
+    guardStatus('error', 10, 100, '2026-01-01T12:00:05Z'),
+    ...(t >= 15 ? [guardStatus('pending', 11, 101, '2026-01-01T12:00:15Z')] : []),
+    ...(t >= 30 ? [guardStatus('success', 12, 101, '2026-01-01T12:00:30Z')] : []),
+  ],
+  headRuns: [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress')],
+  ...over,
+});
+
+test('a cancelled guards run\'s fail-closed `error` status, with a newer active run of the same workflow, is waited on: the newer run passing ends it ok, not failed (#1158)', async () => {
+  const s = sim(supersededGuardWorld());
+  const r = await s.run();
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.verdict, 'passed');
+  assert.equal(s.elapsed(), 30_000, 'not at t=0 on the superseded error; when the newer run posted success');
+  assert.ok(s.progress.some((l) => /Test integrity=superseded/.test(l)), s.progress.join(' | '));
+});
+
+test('a failed status stays failed at once when no newer ACTIVE run of the SAME workflow exists: other workflow, newer run already done, only an older run, unreadable headRuns (#1158)', async () => {
+  const worlds = {
+    'other workflow': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress', { workflow_id: 8 })],
+    'newer run completed': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'completed', { conclusion: 'success' })],
+    'only an older run active': [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(99, 'in_progress')],
+    'run 100 not listed and unreadable': [guardRun(101, 'in_progress')],
+    'no workflow_id on run 100': [guardRun(100, 'completed', { workflow_id: undefined }), guardRun(101, 'in_progress')],
+  };
+  for (const [name, headRuns] of Object.entries(worlds)) {
+    const s = sim(supersededGuardWorld({ headRuns }));
+    const r = await s.run();
+    assert.equal(r.output.verdict, 'failed', `${name}: ${JSON.stringify(r.output)}`);
+    assert.equal(s.elapsed(), 0, name);
+  }
+  const throwing = sim(supersededGuardWorld({ headRuns: () => { throw new Error('HTTP 503'); } }));
+  assert.equal((await throwing.run()).output.verdict, 'failed', 'a headRuns read that throws leaves the failure as is');
+  // a status whose target_url is not an Actions run is never relaxed
+  const external = sim(supersededGuardWorld({ statuses: [st('Test integrity', 'error', 'github-actions[bot]', { created_at: '2026-01-01T12:00:05Z', target_url: 'https://ci.example/build/100' })] }));
+  assert.equal((await external.run()).output.verdict, 'failed');
+  assert.equal(external.elapsed(), 0);
+});
+
+test('a superseded status failure whose newer run never posts is never ok: failed as soon as that run ended, timeout while it is still running (#1158)', async () => {
+  const ended = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')], headRuns: (t) => [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, t < 60 ? 'in_progress' : 'completed', t < 60 ? {} : { conclusion: 'cancelled' })] }));
+  const e = await ended.run();
+  assert.equal(e.output.verdict, 'failed', JSON.stringify(e.output));
+  assert.equal(ended.elapsed(), 60_000, 'waited while the newer run was active, failed once it ended without posting');
+  assert.match(e.output.message, /Test integrity=fail /);
+  const running = sim(supersededGuardWorld({ statuses: [guardStatus('error', 10, 100, '2026-01-01T12:00:05Z')] }), { timeoutMs: 900_000 });
+  const r = await running.run();
+  assert.equal(r.output.verdict, 'timeout', JSON.stringify(r.output));
+  assert.equal(running.elapsed(), 900_000);
+  assert.equal(r.output.heldBy.id, 101);
+});
+
+test('the confirming pass re-reads the head\'s runs: a newer run that appeared after the first read still holds a superseded status failure (#1158)', async () => {
+  let reads = 0;
+  const s = sim(supersededGuardWorld({ headRuns: () => ((reads += 1) === 1 ? [guardRun(100, 'completed', { conclusion: 'cancelled' })] : [guardRun(100, 'completed', { conclusion: 'cancelled' }), guardRun(101, 'in_progress')]) }));
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(s.elapsed(), 30_000, 'not failed on the first poll from the stale run list');
+});
+
+test('the single-run fallback for a run missing from the head list only trusts a run of THIS head (#1158)', async () => {
+  const headRuns = [guardRun(101, 'in_progress')];
+  const allow = sim(supersededGuardWorld({ headRuns, workflowRun: (t, id) => ({ id: Number(id), workflow_id: 7, head_sha: HEAD }) }));
+  const a = await allow.run();
+  assert.equal(a.output.verdict, 'passed', JSON.stringify(a.output));
+  assert.equal(allow.elapsed(), 30_000, 'run 100 read by id, its workflow 7 has a newer active run: waited on');
+  const deny = sim(supersededGuardWorld({ headRuns, workflowRun: (t, id) => ({ id: Number(id), workflow_id: 7, head_sha: 'b'.repeat(40) }) }));
+  const d = await deny.run();
+  assert.equal(d.output.verdict, 'failed', JSON.stringify(d.output));
+  assert.equal(deny.elapsed(), 0, 'a run of another head says nothing about this head: the failure stands');
+});
+
 test('a check run first seen pending and later completed refreshes the suite once: a re-run whose run read lagged is not judged by the stale start (#176, #168 R4-F1)', async () => {
   const s = sim({
     classic: present('ci', 'other'), timeline: readyTimeline,
@@ -1637,4 +1718,99 @@ test('e2e label (R1-F4): a failed label read is retried on the next poll like ev
   const b = await broken.run();
   assert.equal(b.output.verdict, 'github');
   assert.equal(broken.reads.labels, MAX_READ_FAILURES);
+});
+
+// ---- a passing check that ran before the ready event is flagged, never second-guessed (#642) ---------------------------------
+
+// Catches: `ci-wait` passing within seconds of `gh pr ready` on a guard run from the draft era with nothing telling the agent
+// the pass is old (DRMed #436). Report only: the verdict stays `passed`.
+test('a passing check run that started before ready is flagged predatesReady on its checks[] entry; a ready-era pass, a pass with no start time and a status pass are judged alike; verdict unchanged (#642)', async () => {
+  const world = {
+    classic: present('old', 'fresh', 'unknown', 'oldstatus', 'freshstatus'),
+    timeline: readyTimeline,
+    checkRuns: [
+      cr('old', 'success', { started_at: '2026-01-01T11:00:00Z' }),
+      cr('fresh', 'success', { started_at: '2026-01-01T12:01:00Z' }),
+      cr('unknown', 'success'),
+    ],
+    statuses: [st('oldstatus', 'success', 'github-actions[bot]', { created_at: '2026-01-01T11:00:00Z' }), st('freshstatus', 'success', 'github-actions[bot]', { created_at: '2026-01-01T12:05:00Z' })],
+  };
+  const s = sim(world);
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(r.exitCode, 0);
+  const flag = Object.fromEntries(r.output.checks.map((c) => [c.name, c.predatesReady]));
+  assert.deepEqual(flag, { old: true, fresh: undefined, unknown: undefined, oldstatus: true, freshstatus: undefined });
+  assert.equal(s.suiteCalls.length, 0, 'no extra workflow-run reads to date a pass');
+});
+
+// Catches: one failed timeline read turning a draft-era pass into an unflagged one while the report still prints the readyAt a later
+// read found (the skill reads a missing predatesReady as "not a draft-era pass").
+test('a timeline read that fails once does not hide predatesReady: the flag is judged against the readyAt the report prints', async () => {
+  let reads = 0;
+  const s = sim({
+    classic: present('old'),
+    timeline: () => { reads += 1; if (reads === 1) throw new Error('HTTP 502'); return readyTimeline; },
+    checkRuns: [cr('old', 'success', { started_at: '2026-01-01T11:00:00Z' })],
+  });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  // the one failed read is retried by the poll loop, so the pass still carries readyAt and the draft-era flag
+  assert.notEqual(r.output.readyAt, null, JSON.stringify(r.output));
+  assert.equal(r.output.checks[0].predatesReady, true, JSON.stringify(r.output));
+});
+
+// Catches (R1-B2): a name with a draft-era success status AND a same-name check run skipped by a ready-era workflow: the fresh skip
+// outranks the pass, so the status's age was dropped and the entry read as a clean pass.
+test('#642 R1-B2: a fresh skip under the same name does not hide a draft-era passing status', async () => {
+  const s = sim({
+    classic: present('both'),
+    timeline: readyTimeline,
+    checkRuns: [cr('both', 'skipped', { check_suite: { id: 9 } })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:10Z' }],
+    statuses: [st('both', 'success', 'github-actions[bot]', { created_at: '2026-01-01T11:00:00Z' })],
+  });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(r.output.checks[0].state, 'fresh-skip');
+  assert.equal(r.output.checks[0].predatesReady, true, JSON.stringify(r.output));
+});
+
+// Catches (R1-B1): a draft-era guards run that finishes evaluating before ready but posts its success AFTER ready: the status is
+// dated after ready, so only the Actions run it links to shows the verdict is old. Without the run read it passes unflagged.
+test('#642 R1-B1: a passing status created after ready by an Actions run that started before ready is flagged predatesReady; the run is read only when needed', async () => {
+  const world = (over) => ({
+    classic: present('late', 'fresh', 'norun'),
+    timeline: readyTimeline,
+    statuses: [
+      st('late', 'success', 'github-actions[bot]', { created_at: '2026-01-01T12:01:00Z', target_url: RUN_URL(77, '/job/3') }),
+      st('fresh', 'success', 'github-actions[bot]', { created_at: '2026-01-01T12:01:00Z', target_url: RUN_URL(78) }),
+      st('norun', 'success', 'github-actions[bot]', { created_at: '2026-01-01T12:01:00Z' }),
+    ],
+    workflowRun: (t, id) => ({ id, run_started_at: id === '77' ? '2026-01-01T11:59:00Z' : '2026-01-01T12:00:30Z' }),
+    ...over,
+  });
+  const s = sim(world());
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(r.exitCode, 0);
+  const flag = Object.fromEntries(r.output.checks.map((c) => [c.name, c.predatesReady]));
+  assert.deepEqual(flag, { late: true, fresh: undefined, norun: undefined });
+  assert.deepEqual([...new Set(s.reads.runs)].sort(), ['77', '78'], 'a status without an Actions run url reads nothing');
+  // a run with no readable start time falls back to the status time alone: no flag, same verdict
+  for (const workflowRun of [{ id: 77 }, null]) {
+    const u = await sim(world({ workflowRun })).run();
+    assert.equal(u.output.verdict, 'passed', String(workflowRun));
+    assert.equal(u.output.checks.some((c) => c.predatesReady !== undefined), false, String(workflowRun));
+  }
+  // Catches (R2-B1): a THROWN read of a recognised Actions run (a 503 on a draft-era guard's run) must not read as an unflagged pass:
+  // it is reported unresolved (predatesReady: null, flagged for the hand-off), the verdict unchanged; a status with no run url stays clean
+  const failed = await sim(world({ workflowRun: () => { throw new Error('HTTP 503'); } })).run();
+  assert.equal(failed.output.verdict, 'passed', JSON.stringify(failed.output));
+  assert.equal(failed.exitCode, 0);
+  const unresolved = Object.fromEntries(failed.output.checks.map((c) => [c.name, c.predatesReady]));
+  assert.deepEqual(unresolved, { late: null, fresh: null, norun: undefined });
+  // no run reader: the same fallback; and a failure never reads a run on this path
+  const none = await sim(world({ workflowRun: undefined })).run();
+  assert.equal(none.output.checks.some((c) => c.predatesReady !== undefined), false);
 });

@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GUARD_FILES_MATCHER, GUARD_GIT_MATCHER } from '../pipeline/lib/installer.mjs';
 import { parseYaml } from '../pipeline/lib/yaml.mjs';
-import { BRIEFS } from '../pipeline/lib/fix-verify.mjs';
+import { BRIEFS, OPUS_AGENTS } from '../pipeline/lib/fix-verify.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(join(root, rel), 'utf8');
@@ -90,9 +90,10 @@ test('the owner-granted extra round: the review skill asks with round-request an
   assert.match(readme, /nested `claude -p`, `claude --resume` or\s+`claude --continue`.*see #132 \/ PR #133/s);
 });
 
-test('agents: implementer and verifier inherit effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
+test('agents: implementer pins high and verifier inherits effort (spec 5.4); judge (Sonnet), arbiter (Fable) and Explore (Haiku) pin theirs', () => {
   const front = (doc) => read(doc).split('---')[1];
-  assert.ok(!/^effort:/m.test(front('agents/implementer.md')));
+  assert.match(front('agents/implementer.md'), /^effort: high$/m);
+  assert.match(front('agents/implementer.md'), /^model: sonnet$/m);
   assert.ok(!/^effort:/m.test(front('agents/verifier.md')));
   assert.match(front('agents/judge.md'), /^effort: medium$/m);
   assert.match(front('agents/judge.md'), /^model: sonnet$/m);
@@ -123,13 +124,13 @@ test('agents: arbiter-fix is the arbiter (same Fable pin, same body) at the lowe
   assert.equal(BRIEFS.full.effort, 'high');
 });
 
-test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only at effort high', () => {
+test('agents: the two substitute reviewers share one body and differ in the model they pin (opus / fable), both read-only (opus at effort medium, fable at high)', () => {
   const front = (doc) => read(doc).split('---')[1];
   const body = (doc) => read(doc).split('---').slice(2).join('---');
   for (const [name, model] of [['substitute-opus', 'opus'], ['substitute-fable', 'fable']]) {
     assert.match(front(`agents/${name}.md`), new RegExp(`^name: ${name}$`, 'm'));
     assert.match(front(`agents/${name}.md`), new RegExp(`^model: ${model}$`, 'm'));
-    assert.match(front(`agents/${name}.md`), /^effort: high$/m);
+    assert.match(front(`agents/${name}.md`), new RegExp(`^effort: ${model === 'opus' ? 'medium' : 'high'}$`, 'm')); // #1019: the proof (proofEfforts) expects the same per agent
     assert.match(front(`agents/${name}.md`), /^tools: Read, Grep, Glob$/m);
   }
   assert.equal(body('agents/substitute-opus.md'), body('agents/substitute-fable.md'));
@@ -140,7 +141,7 @@ test('agents: the two substitute reviewers share one body and differ in the mode
 });
 
 test('agents: the arbiter defers to the input\'s Threat model section (no bare "prefer ACCEPT" or "Review as an attacker"), the skill never pastes one, and the output example shows scope', () => {
-  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     const text = read(doc).replace(/\s+/g, ' ');
     assert.match(text, /prefer ACCEPT unless the evidence clearly shows the issue is not real\. When the input has a "Threat model" section/, doc);
     assert.match(text, /Review as an attacker \(within the input's "Threat model" section when it has one for the file; that section overrides this paragraph\)/, doc);
@@ -180,7 +181,7 @@ test('R2-F2 review.threat_models: the template and the config defaults say the C
 
 // Failure caught: the arbiter agent files never learn the same-on-base scope (the model never emits it, so the bar is dead text), or the skill / template / README forget the key and an owner cannot find it.
 test('A2 review.regression_only_paths: both arbiter agents, the skill, its arbiter reference, the README and the template name the bar and its scope; SKILL.md still fits', () => {
-  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const doc of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     const text = read(doc);
     assert.match(text, /A "Regression-only bar" section works the same way for the files it\s+lists: a finding the same on the merge base is FOLLOW-UP with `scope`/, doc);
     assert.match(text, /"same-on-base"/, doc);
@@ -239,6 +240,7 @@ test('extra-round discipline: the ask shows rounds, cost and severity; "follow u
   const implementer = read('agents/implementer.md');
   assert.match(implementer, /the whole change of a PR \(or one part of a big one\)/);
   assert.match(implementer, /Work through the task list in order, commit per step/);
+  assert.match(implementer, /ALWAYS as a managed job[^]*job start verify-quick --/);
   const cli = read('docs/cli.md');
   assert.match(cli, /Follow up instead of a round/);
   assert.match(cli, /pipeline triage defer-fixes --pr N --ids/);
@@ -295,7 +297,22 @@ test('#475: every agent that writes findings names the category list exactly as 
   for (const rel of ['agents/substitute-fable.md', 'agents/substitute-opus.md']) {
     assert.ok(flat(rel).includes(`\`category\` must be exactly one of: ${list}.`), `${rel} names the category list`);
   }
-  for (const rel of ['agents/arbiter.md', 'agents/arbiter-fix.md']) {
+  for (const rel of ['agents/arbiter.md', 'agents/arbiter-fix.md', 'agents/arbiter-opus.md', 'agents/arbiter-opus-fix.md']) {
     assert.ok(flat(rel).includes(`\`category\` (one of ${list})`), `${rel} names the category list`);
   }
+});
+
+// Failure caught: the Opus arbiter agents drift from the arbiter (a different instruction text, or a Fable pin that makes the Opus pass fail its own proof), or lose their effort.
+test('agents: arbiter-opus / arbiter-opus-fix are the arbiter body on Opus at the efforts the briefs expect, and fix-verify.mjs names them', () => {
+  const front = (doc) => read(doc).split('---')[1];
+  const body = (doc) => read(doc).split('---').slice(2).join('---');
+  for (const [name, effort] of [['arbiter-opus', 'high'], ['arbiter-opus-fix', 'medium']]) {
+    const doc = `agents/${name}.md`;
+    assert.match(front(doc), new RegExp(`^name: ${name}$`, 'm'));
+    assert.match(front(doc), /^model: opus$/m);
+    assert.match(front(doc), new RegExp(`^effort: ${effort}$`, 'm'));
+    assert.match(front(doc), /^tools: Read, Grep, Glob$/m);
+    assert.equal(body(doc), body('agents/arbiter.md'), 'one instruction text for every arbiter agent');
+  }
+  assert.deepEqual({ ...OPUS_AGENTS }, { full: 'arbiter-opus', 'fix-verify': 'arbiter-opus-fix' });
 });

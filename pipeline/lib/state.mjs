@@ -36,8 +36,16 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // and would leave it out of the owner's bound items.
 // Version 10: a final carries `postMax.rule === 'cap-low'` (an unbuilt low-severity ACCEPT deferred at the round cap, the owner-approval route): a pipeline of version 9 reads it as an ordinary post-limit follow-up and would merge it
 // with no owner "merge" and no Rulings block shown.
+// Version 11: a round's `reviewBaseKind` is 'conflict' (#423): its Fable / Codex input depends on the conflict records and the sides file, which a pipeline of version 10 does not write, so an older reader would diff the cached marker tree and certify the round with a kept modify/delete or binary choice unseen.
+// Version 12: the state carries `capLoweredFrom` (review.max_rounds was lowered after the state was created, #923): a pipeline of version 11 reads the lowered `maxRounds` as the cap the rounds ran under and
+// would accept a legacy round (no admission field) at max + 1 as the automatic extra round, although it ran as an ordinary round under the higher cap.
+// Version 13: a round's `arbiter.reviewer` is 'opus' (the later-rounds Opus arbiter, review.later_rounds_reviewer): a pipeline of version 12 would complete that review under the Fable-only rules and read an Opus proof as a Fable one.
+// Version 14: a round carries `catchUp` (#716: a conflict round with no own commit that is not counted): a pipeline of version 13 counts it, so its ordinal k is one higher, a grant it consumes is stored with that k and fails verification
+// here, and a normal round at the cap reads there as an unadmitted past-cap round.
+// Version 15: an item carries `implementedVia: 'base-merge'` (#1155: marked fixed by a clean merge of the default branch, to be confirmed by the next round): a pipeline of version 14 filters confirmations on 'other-files' only, so it reads the item as implemented with nothing to confirm and
+// could complete the review after any ordinary round without ever asking about the merge fix.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 10;
+export const SUPPORTED_STATE_VERSION = 15;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -46,6 +54,21 @@ export const STATE_VERSION_POST_MAX = 6;
 export const STATE_VERSION_OWNER_DEFERRAL = 7;
 export const STATE_VERSION_SAME_ON_BASE = 9;
 export const STATE_VERSION_CAP_LOW = 10;
+export const STATE_VERSION_CONFLICT = 11;
+export const STATE_VERSION_CAP_LOWERED = 12;
+export const STATE_VERSION_OPUS_REVIEWER = 13;
+// Does any round store an Opus arbiter pass (arbiter.reviewer 'opus', pending, proven or restored)? Then the writer lifts the state to STATE_VERSION_OPUS_REVIEWER (and only then: a Fable-only state stays readable by old CLIs).
+export const stateNeedsOpusVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.arbiter?.reviewer === 'opus');
+export const STATE_VERSION_BASE_MERGE = 15;
+// Does any item of the state carry implementedVia 'base-merge'? Then the writer lifts the state to STATE_VERSION_BASE_MERGE (and only then).
+export const stateNeedsBaseMergeVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => i?.implementedVia === 'base-merge'));
+export const STATE_VERSION_CATCH_UP = 14;
+// Does any round of the state hold a catch-up round (catchUp: true)? Then the writer lifts the state to STATE_VERSION_CATCH_UP (and only then).
+export const stateNeedsCatchUpVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.catchUp === true);
+// Did review.max_rounds get lowered under this state (lowerCapTo recorded the higher cap it ran under)? Then the writer lifts the state to STATE_VERSION_CAP_LOWERED (and only then).
+export const stateNeedsCapLoweredVersion = (state) => state?.capLoweredFrom !== undefined;
+// Does any round of the state hold a 'conflict' review base? Then the writer lifts the state to STATE_VERSION_CONFLICT (and only then).
+export const stateNeedsConflictVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.reviewBaseKind === 'conflict');
 // Does any final of the state carry the cap-low rule on its post-max marker (a cached copy too)? Then the writer lifts the state to STATE_VERSION_CAP_LOW (and only then). The rule's name is triage.mjs CAP_LOW_RULE (not imported: that module imports this one).
 export const stateNeedsCapLowVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => i?.final?.postMax?.rule === 'cap-low'));
 // Does any final of the state carry the same-on-base mark (a cached copy too)? Then the writer lifts the state to STATE_VERSION_SAME_ON_BASE (and only then).
@@ -71,9 +94,14 @@ export const isSubstituteRound = (round) => round?.firstReviewer === 'substitute
 // Who gave a second review: 'codex' (no `by`, the first kind), or the pinned Claude substitute that did (R5-5). Anything else that starts with `substitute` reads as plain `substitute`.
 export const secondReviewerOf = (sr) => (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute') ? 'codex' : sr.by === 'substitute-opus' || sr.by === 'substitute-fable' ? sr.by : 'substitute');
 const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'string' && item.secondReview.by.startsWith('substitute');
-// The lowest version that may hold this state, the HIGHEST any feature in it needs: 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
+// The lowest version that may hold this state, the HIGHEST any feature in it needs: 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
+  if (stateNeedsBaseMergeVersion(state)) return STATE_VERSION_BASE_MERGE;
+  if (stateNeedsCatchUpVersion(state)) return STATE_VERSION_CATCH_UP;
+  if (stateNeedsOpusVersion(state)) return STATE_VERSION_OPUS_REVIEWER;
+  if (stateNeedsCapLoweredVersion(state)) return STATE_VERSION_CAP_LOWERED;
+  if (stateNeedsConflictVersion(state)) return STATE_VERSION_CONFLICT;
   if (stateNeedsCapLowVersion(state)) return STATE_VERSION_CAP_LOW;
   if (stateNeedsSameOnBaseVersion(state)) return STATE_VERSION_SAME_ON_BASE;
   if (stateNeedsClickDialogVersion(state)) return STATE_VERSION_CLICK_DIALOG;
@@ -101,10 +129,24 @@ export function maxRiskOf(state) {
 }
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-export function emptyState({ repo, pr, branch, risk, lightLane = false, maxRounds = 3 }) {
+// The review.max_rounds in the config may be LOWERED after a state was created (the state copies it once, at creation): a stored cap above
+// the configured one is lowered to it, so admission and outcome use the new limit. Never raised; anything else is returned unchanged (#923).
+// The cap the rounds ran under is kept as `capLoweredFrom` (the highest one seen, never removed): once the lowered cap is saved, the stored cap alone no longer says an old round ran under a higher one.
+export function lowerCapTo(state, configuredMax) {
+  const stored = state?.maxRounds;
+  if (!Number.isInteger(configuredMax) || configuredMax < 1) return state;
+  if (!Number.isInteger(stored) || stored <= configuredMax) return state;
+  const from = state.capLoweredFrom;
+  // A recorded capLoweredFrom that is present but not an integer in 1..5 is corrupt: it stays as it is, so verifyOwnerGrants refuses it instead of it being replaced by a valid-looking value.
+  if (from !== undefined && !(Number.isInteger(from) && from >= 1 && from <= 5)) return { ...state, maxRounds: configuredMax };
+  return { ...state, maxRounds: configuredMax, capLoweredFrom: Math.max(stored, from ?? 0) };
+}
+
+export function emptyState({ repo, host, pr, branch, risk, lightLane = false, maxRounds = 3 }) {
   return {
     version: 1,
     repo,
+    ...(typeof host === 'string' && host !== '' ? { host } : {}), // the GitHub server `repo` is on (owner/name alone is another repository on another server); older states have none
     pr,
     branch,
     risk: risk ?? null,
@@ -235,20 +277,23 @@ export function newerFormatInComment(body) {
 // reviewBase / reviewBaseKind: what the round was actually diffed against (see git.mjs#effectiveReviewBase); baseOnly: the
 // round only merged the base branch in, so Codex did not run. Each is recorded only when given.
 // resolutionOnly: the round is only how a conflict with the base branch was resolved (git.mjs#resolutionReviewBase); it is a
-// real review but does not count toward the round cap. conflicted (at most 50 paths) / conflictedCount / blocks (at most 50:
+// real review but does not count toward the round cap. reviewBaseKind 'conflict' (git.mjs#conflictReviewBase): a COUNTED round on the PR's own changes plus the evidence of how each
+// conflict was resolved; it keeps conflicted / conflictedCount and records (the conflicts that are not plain text) the same way and has no resolutionOnly. conflicted (at most 50 paths) / conflictedCount / blocks (at most 50:
 // { path, block, droppedTheirs }, dropped blocks first) describe that resolution, with blockCount / blocksWithDrops /
 // droppedTheirsTotal counted over ALL blocks (the stored list may be cut); ensureReviewBase needs conflicted to rebuild the base elsewhere.
 // fableRefresh: the round only re-runs the Fable pass on a head whose Fable proof is below MIN_FABLE (commands/state.mjs fable-refresh): no Codex, no items of its own
 // until Fable raises findings, and it never counts toward the round cap. Its Fable pass reviews the whole PR (arbiter.mjs#writeFableDiff).
+// catchUp (#716): a fully reviewed 'conflict' round that only caught the PR up with the base branch (no own commit since the last reviewed head); like resolutionOnly it never counts toward the cap.
+// Unlike fableRefresh it lifts the state to STATE_VERSION_CATCH_UP: an older installation that ignored the key would count the round, and its ordinal k (owner grants, the gate) would then disagree with this one's.
 // fableRequired: the round's second reviewer is the Fable pass (triage.mjs#fablePendingRounds), with fableReasons and the
 // sensitivePaths it was told to attack. forkPoint: the PR's merge base at this round (the whole-PR range starts there).
 // codexModel: the model Codex was run with. promptSha256: sha256 (hex) of the exact prompt bytes sent to Codex (the round's prompt.md).
 // admission: which rule let a COUNTED round start, 'normal' | 'auto-extra' | 'owner' (recorded on every new counted round, never on a
 // baseOnly / resolutionOnly / fableRefresh one; an ownerGrant implies 'owner'). ownerGrant: { grantId, k, quote, ownerTs } of the owner's extra-round
 // record that admitted it (hooks/lib/owner-go.mjs claimGrantMarkers; the final gate re-verifies it against the record and its marker).
-// confirmFixed: the ids of accepted items marked implemented through other files (item.implementedVia 'other-files') that this round's prompt
+// confirmFixed: the ids (a base-merge item as '<id>@<pinned merge sha>', so only the mark the prompt named is confirmed) of accepted items marked implemented through other files (item.implementedVia 'other-files', or 'base-merge') that this round's prompt
 // asked Codex to confirm; recorded only when there are some, so an ordinary round is unchanged. review-complete needs every such item to appear
-// in the confirmFixed of a LATER round (triage.mjs#reviewEligibilityProblems).
+// in the confirmFixed of a round later than the item's implementedAfterRound (triage.mjs#reviewEligibilityProblems).
 // firstReviewer: 'substitute' when the Claude stand-in reviewed the round instead of Codex; substitute: { agent, models, reason, resetAt, outageAt, proof ... }
 // (no codexModel then). wholePr: the round reviewed the whole PR (reviewBase is its merge base), patchSha256: sha256 of the patch it reviewed. risk: this round's
 // risk assessment (the state's maxRisk is the highest of them). governor / budget: the Codex-spend decision that sent the round to the substitute, or (governor)
@@ -262,12 +307,12 @@ export function newerFormatInComment(body) {
 // trustedConfigSha: the commit whose committed .claude/pipeline.yml is the TRUSTED config of this round (the default branch's fork point, risk.mjs#trustedBase), which
 // review.threat_models are read from; null = pinned as unavailable (no model applies). Absent only on a round written before it existed (arbiter needed then pins it once).
 export function addRound(state, {
-  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh,
+  n, fromHead, toHead, contentHashAtToHead, items, reviewBase, reviewBaseKind, baseOnly, resolutionOnly, conflicted, conflictedCount, records, blocks, blockCount, blocksWithDrops, droppedTheirsTotal, forkPoint, codexModel, promptSha256, fableRequired, fableReasons, sensitivePaths, admission, ownerGrant, confirmFixed, fableRefresh, catchUp,
   firstReviewer, substitute, wholePr, patchSha256, risk, governor, budget, effort, trustedConfigSha, resolutionIneligible, escalated,
 }) {
   if (!Array.isArray(items)) throw new Error(`round ${n}: items must be an array`);
   if (state.rounds.some((r) => r.n === n)) throw new Error(`round ${n} already exists in the review state`);
-  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true;
+  const counted = baseOnly !== true && resolutionOnly !== true && fableRefresh !== true && catchUp !== true;
   const how = ownerGrant === undefined ? admission : 'owner';
   // maxRisk: what the state knew (legacy states: maxRiskOf, fail toward high) raised by this round; a brand-new state with no risk anywhere records none.
   const seen = state.rounds.length > 0 || isRisk(state.maxRisk) || isRisk(state.risk) ? maxRiskOf(state) : undefined;
@@ -292,6 +337,7 @@ export function addRound(state, {
       ...(escalated === true ? { escalated: true } : {}),
       ...(baseOnly === true ? { baseOnly: true } : {}),
       ...(fableRefresh === true ? { fableRefresh: true } : {}),
+      ...(catchUp === true ? { catchUp: true } : {}),
       ...(Array.isArray(confirmFixed) && confirmFixed.length > 0 ? { confirmFixed: [...confirmFixed] } : {}),
       ...(counted && how !== undefined ? { admission: how } : {}),
       ...(counted && ownerGrant !== undefined ? { ownerGrant: structuredClone(ownerGrant) } : {}),
@@ -301,6 +347,10 @@ export function addRound(state, {
           blocks: structuredClone(blocks ?? []),
           ...(Number.isInteger(blockCount) ? { blockCount, blocksWithDrops, droppedTheirsTotal } : {}),
         }
+        : {}),
+      // A 'conflict' round (git.mjs#conflictReviewBase): the conflicted paths (at most 50), their count and the records of the conflicts that are not plain text; ensureReviewBase re-runs the full admission from the round's commits, not from these.
+      ...(reviewBaseKind === 'conflict' && reviewBase !== undefined
+        ? { conflicted: structuredClone(conflicted ?? []), conflictedCount: conflictedCount ?? (conflicted ?? []).length, records: structuredClone(records ?? []) }
         : {}),
       ...(fableRequired === true ? { fableRequired: true, fableReasons: [...(fableReasons ?? [])], sensitivePaths: [...(sensitivePaths ?? [])] } : {}),
       items: structuredClone(items),

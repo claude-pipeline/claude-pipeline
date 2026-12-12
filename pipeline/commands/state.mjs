@@ -2,11 +2,13 @@
 // facts only the skill knows (an item was implemented, a follow-up issue exists, how the run ended). The state is the
 // only memory of the review loop, so a lost local copy is rebuilt from the PR's triage comment, which embeds it.
 import { EXIT, UnavailableError, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
-import { mkdirSync, existsSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, existsSync, lstatSync, readdirSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } from '../lib/cmd-common.mjs';
 import { GhError } from '../lib/proc.mjs';
-import { GitError, effectiveReviewBase, git, headSha, isAncestor, mergeBase, revParse } from '../lib/git.mjs';
+import { jobMayBeRunning } from '../lib/jobs.mjs';
+import { shQuote } from './update.mjs';
+import { GitError, currentBranch, displayRef, effectiveReviewBase, git, headSha, isAncestor, mergeBase, mergeTree, revParse } from '../lib/git.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
 import { fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantedRounds, ownerPastRoundHistory, ownerPastRoundRecords, verifyOwnerGrant } from '../hooks/lib/owner-go.mjs';
@@ -18,12 +20,12 @@ import { readReviewGate } from '../lib/model-floor.mjs';
 import { wholePrOwed } from '../lib/review-route.mjs';
 import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
-import { addRound, loadState, saveState, updateItems } from '../lib/state.mjs';
-import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
+import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
+import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
 import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
 import {
   allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef,
-  adoptPublishedGrants, roundDir, stateExtends, withStateLock,
+  adoptPublishedGrants, roundDir, setAsideRemedy, stateExtends, withStateLock,
 } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -55,30 +57,38 @@ export const meta = {
     '  automatic extra round took, or null',
     'pipeline state fix-scope --round R [--head HEAD] [--pr N] [--repo DIR]',
     '  -> {ok, round, from, head, fixScope: {nonTestLines, newFiles, newExports, limit, flagged, reasons}, flagged, reasons, advisory, warnings, baseKind, baseNote?}: what the fix commits since round R (R\'s reviewed head .. HEAD, or --head) add, measured',
-    '     from the base the next review round would use (#490: what the default branch brought in with a clean merge since R is left out), and never stored. baseKind (\'previous\' | \'synthetic\' | \'round-head\') says which base was used;',
-    '     it falls back to the round head (baseKind \'round-head\', with baseNote saying why) for a stacked PR, an unanchored default branch (both exact: the review round does the same), a conflicting merge, or when GitHub cannot be read (may over-count; retry',
+    '     from the base the next review round would use (#490: what the default branch brought in with a clean merge since R is left out), and never stored. baseKind (\'previous\' | \'synthetic\' | \'own-change\' | \'round-head\') says which base was used;',
+    '     a base merge that conflicted is measured as the PR\'s own change (baseKind \'own-change\': its diff against the default branch now minus its diff at round R, so what the default branch brought in is left out and what the resolution adds stays; baseNote says so); it falls back to the round head (baseKind \'round-head\', with baseNote saying why) for a stacked PR, an unanchored default branch (both exact: the review round does the same), or when GitHub or the base cannot be read (may over-count; retry',
     '     when GitHub answers). It does a best-effort fetch of origin/<default branch> and one `gh pr view` read, so "read-only" means it writes no review state. flagged = more non-test added lines than the smaller review.fix_round_max_lines of the working-tree and fork-point configs, or a new non-test SOURCE file (not a document / review.docs_exempt_paths file);',
     '     a file counts as a test only when the working-tree, fork-point and trusted configs ALL classify it so (a renamed file is new unless both paths are tests). New exports are advisory text only.',
     '     The review skill runs it before the push and asks the owner (own PR / plan first / push as is) when flagged; it is a prompt, never a gate. Exit 2 {error: no-round | not-descendant | bad-head}',
-    'pipeline state mark-implemented --ids a,b [--pr N] [--repo DIR]',
+    'pipeline state mark-implemented --ids a,b [--fixed-by-base-merge] [--pr N] [--repo DIR]',
     '  --pr N (here and on fix-scope, as on discard-round): when given it must be the PR the review state belongs to, else exit 2 {error:state-pr-mismatch} before anything is changed; absent it is ignored',
     '  -> exit 2 {error:no-code-change} unless the branch content differs from what the accepting round reviewed',
     '     and a non-test file changed since (a test file counts for a testing finding or the finding\'s own file)',
     '  -> a forced or Claude-ruled ACCEPT whose named file is empty or was not changed is still marked, with implementedVia \'other-files\': the next codex-review',
     '     round asks Codex to confirm it (round.confirmFixed) and review-complete waits for that round. Ordinary ACCEPTs get no such field',
+    '  --fixed-by-base-merge (#1155): the fix is a clean merge of the default branch into the PR (the hash leaves such a merge out, so no-code-change would refuse it). Instead of the content checks it',
+    '     requires a merge commit on HEAD\'s first-parent chain after the accepting round\'s head (which must itself be on that chain): exactly two parents, the second on the refreshed default branch and new since that head, and its committed tree equal to the clean merge of its parents:',
+    '     exit 2 {error:no-base-merge} when there is none, {error:base-merge-conflicted} when the only candidates conflicted or were edited. The mark gets implementedVia \'base-merge\' and pins that merge as baseMergeSha (state version 15): the next codex-review round is then a confirm round',
+    '     (counted; never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD, even when it is already behind the head of the last round) over the classified range; the prompt names the merge by its sha as default-branch code to check at HEAD; review-complete waits for a confirmation made after the mark',
     '  -> every mark records item.implementedAfterRound, the newest round number at that time (triage defer-fixes uses it to tell a fix made before the last reviewed round from a later one)',
     '  -> exit 3 {ok:false, unavailable:true, reason:base-refresh} and nothing is marked when the trusted default branch (GitHub\'s default) cannot be fetched (offline, remote down) while the',
     '     hash would be measured from it - also with no origin remote but a leftover origin/<branch> ref: a stale base would count the default branch\'s commits as the fix',
     '  -> exit 3 {ok:false, unavailable:true, reason:untrusted-anchor, error:untrusted-anchor, message} and nothing is marked when the default branch cannot be anchored on the remote (the hash would be measured from the PR-editable default_branch); the message names the fix `git remote set-head origin -a`',
     'pipeline state fable-refresh --pr N [--repo DIR]',
     '  -> {ok, round, staleRounds, scope: "whole-pr"}: opens an uncounted Fable-only round (no Codex, not counted against review.max_rounds, allowed past it and with no new commit) on the pushed head, so a Fable pass proven with',
-    '     a Fable older than MIN_FABLE (or the lower hold of model-floor reset --hold) is re-reviewed. Refused (exit 2) unless a proven Fable round - or a substitute-fable review that stood in for Codex - is below that and no later whole-PR pass at or above it replaced it (error nothing-stale), every earlier round is finished',
+    '     a Fable older than MIN_FABLE (or the lower hold of model-floor reset --hold) is re-reviewed. Refused (exit 2) unless a proven Fable round - or a substitute-fable review that stood in for Codex - is below that, or an Opus round needs a re-review (an Opus model below MIN_OPUS, or a range or round kind apply would refuse), and no later whole-PR pass at or above it replaced it (error nothing-stale), every earlier round is finished',
     '     (error unfinished-round: a Fable pass owed, an undecided, human-owed, unimplemented or newly accepted item), HEAD is the head of PR N on GitHub (error head-not-pushed; exit 3 when GitHub is unreachable)',
     '     and the content is what the last round reviewed, or only ledger rows were added since (review.docs_exempt_paths; the round then stays pinned at the last reviewed head) (error content-moved: run a normal codex-review round instead, its Fable pass already reads the whole PR). Then: arbiter needed --round R, the arbiter, arbiter apply',
     '     an untrusted anchor (the default branch cannot be anchored on the remote) is refused before the round is recorded: exit 3 {ok:false, unavailable:true, error:untrusted-anchor, reason:untrusted-anchor, message}',
     '     the whole-PR range starts at the PR\'s merge base with its base branch at the time of the call (a base branch merged in since the last round moves it); as a defensive guard only, should the anchor become untrusted between the two reads (a ref changing concurrently), the fork point the last round recorded is kept instead',
     'pipeline state record-followup --id ID --url URL [--repo DIR]',
     'pipeline state set-outcome --outcome TEXT [--repo DIR]',
+    'pipeline state set-aside --pr OLD [--repo DIR]',
+    '  -> {ok, movedTo, moved}: a worktree reused for a new PR still holds the review files of the merged PR OLD (every command then refuses with state-pr-mismatch): moves everything in .review/ except archive/ into',
+    '     .review/archive/pr<OLD>-<UTC time>/ (nothing is deleted). Exit 2 {ok:false, error, message} and nothing moved unless .review is a real directory (review-not-a-directory), the state belongs to PR OLD (state-pr-mismatch) and to the repository gh resolves now (state-repo-mismatch; a state with no repository is refused; the GitHub host the state records must equal the one gh resolves, a state with no host is refused and its files are moved by hand, only after confirming PR OLD is merged or closed and no job in .review/jobs is starting or running: pipeline job read --repo <worktree root> NAME for each job, finished only when it shows state done and a finishedAt time, or state lost and a number for elapsedMs and the runnerPid in <worktree root>/.review/jobs/NAME/meta.json is not a live process (ps -p <pid> -o pid= prints nothing; on Windows tasklist /FI "PID eq <pid>" lists none): the runner died, e.g. after a reboot),',
+    '     GitHub says PR OLD is merged or closed (pr-not-finished), the branch\'s open PR is not OLD (branch-pr-is-old), .review/archive is a real directory (archive-not-a-directory) and no pipeline job in .review/jobs is running or starting (job-running; a start lock left by a crash is removed by hand); a run killed between two renames is resumed into its own archive folder (not when that is a link or already holds an entry of the same name: a new folder is started); exit 1 set-aside-failed when a rename fails (what moved is moved back); exit 3 when GitHub cannot be reached. Runs under the review state lock',
     'pipeline state past-round-grant --pr N --round n [--repo DIR]',
     '  -> {ok, round, k, grantId, claimed, saved, published, remaining}: records the owner\'s approval of round n, which ALREADY ran (before owner grants were recorded, so it carries none): the owner typed',
     '     "approve round" (or "extra round", "grant round K", optionally with #N) after a reply ending with the line `triage round-request --pr N --past` printed (`🔂 Approve past review round #N: round K · head <head12> · repo owner/name`;',
@@ -312,7 +322,7 @@ async function showLocked(values, n, pr, root, ctx) {
     recovered = true;
     source = 'published';
   } else if (pr !== undefined && state.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
   } else if (pr !== undefined) {
     // The triage comment is what survives the machine: when the two disagree the published one wins, unless the local
     // state only goes further (its extra rounds were never published).
@@ -389,7 +399,7 @@ async function showLocked(values, n, pr, root, ctx) {
 function assertStatePr(values, state) {
   const pr = intOption(values, 'pr', { min: 1 });
   if (pr !== undefined && state.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
   }
 }
 
@@ -405,7 +415,7 @@ async function discardRound(rest, ctx) {
   const local = requireState(root);
   pr ??= local.pr;
   if (local.pr !== pr) {
-    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}` });
+    throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${local.pr}, not #${pr}.${setAsideRemedy(local.pr)}` });
   }
   return withStateLock(root, ctx, async () => {
     const state = requireState(root);
@@ -503,7 +513,7 @@ async function outcome(rest, ctx) {
   const { values } = parseCommandArgs(rest, { repo: { type: 'string' } }, { allowPositionals: false });
   const root = resolveRepo(values, ctx);
   const { config } = await requireConfig(root);
-  const state = requireState(root);
+  const state = lowerCapTo(requireState(root), config.review?.max_rounds); // one cap for the decision and the report (#923)
   // Best effort: a stale origin/<trusted default branch> (after update-branch + a plain pull) only makes coverage look invalid; offline keeps the cached ref.
   refreshBaseRef(root, config);
   const hash = currentContentHash(root, config);
@@ -536,18 +546,55 @@ async function outcome(rest, ctx) {
 // take the first whose own review base is exact (effectiveReviewBase from that merge: 'previous', or 'synthetic' when the default branch
 // was merged in again cleanly later, which leaves main's later files out). A merge counts only when its second parent is part of the
 // default branch (a merge of any other branch says nothing about what main brought in). A merge whose own base is still 'whole-pr'
-// (a second conflict) is skipped in favour of the next one. null when none gives an exact base: the caller refuses. Throws on a git error.
+// (a second conflict) is skipped in favour of the next one. -> { base, merge, first } (merge: the chosen merge commit; first: it is the FIRST default-branch merge after `toHead`),
+// or null when none gives an exact base: the caller refuses. Throws on a git error.
 function baseAfterConflictMerge({ root, config, toHead, forkPoint }) {
   const o = { cwd: root };
   const baseRef = reviewBaseRef(root, config);
   const merges = git(['rev-list', '--first-parent', '--merges', '--reverse', `${revParse(toHead, o)}..HEAD`], o).split('\n').filter(Boolean);
+  let seen = 0; // default-branch merges passed so far
   for (const m of merges) {
     const parents = git(['rev-list', '--parents', '-n', '1', m], o).trim().split(/\s+/).slice(1);
     if (parents.length !== 2 || !isAncestor(parents[1], baseRef, o)) continue;
+    seen += 1;
     const since = effectiveReviewBase({ from: m, forkPoint }, o);
-    if (since.kind === 'previous' || since.kind === 'synthetic') return since.base;
+    if (since.kind === 'previous' || since.kind === 'synthetic') return { base: since.base, merge: m, first: seen === 1 };
   }
   return null;
+}
+
+// #158: the PR's own fix commits made BEFORE the conflict-resolving merge `m` (the non-merge commits of the first-parent line `toHead..m^1`) are not in `m..HEAD`, so the
+// measurement from `m` never sees them. A path they changed is credited when its change survived to HEAD untouched: it differs from `toHead` at `m^1` and HEAD still holds
+// `m^1`'s entry there (the merge did not touch it and nothing replaced it since; added, deleted and changed all count; the entry is mode + id, so a symlink or submodule is told apart
+// by git's own record). A later ordinary commit is counted by the measurement from `m`.
+// Fails closed: nothing is credited unless `m` is the first default-branch merge after `toHead`, `toHead` is the start of the line, and no commit on the line is a merge; a git
+// error or unreadable output also credits nothing (the caller then measures from `m` alone, as before). -> the credited paths (without the agent log).
+function preMergeFixPaths({ root, config, toHead, merge }) {
+  const o = { cwd: root };
+  try {
+    const anchor = revParse(toHead, o);
+    const mergeParent = revParse(`${merge}^1`, o);
+    const chain = git(['rev-list', '--first-parent', '--parents', `${anchor}..${mergeParent}`], o).split('\n').filter(Boolean);
+    if (chain.length === 0) return []; // the merge directly follows the reviewed head: no commit in between
+    if (chain.at(-1).split(' ')[1] !== anchor) return []; // the line does not start at the reviewed head
+    if (chain.some((line) => line.split(' ').length !== 2)) return []; // a merge (or a root) on the line
+    // the same `^<default branch>` as ownAuthored: the default branch's own commits are not the PR's work
+    const log = git(['log', '--first-parent', '--no-merges', '--no-show-signature', '--no-renames', '--raw', '--no-abbrev', '-z', '--format=', `${anchor}..${mergeParent}`, `^${reviewBaseRef(root, config)}`], o);
+    // paths whose entry (mode + id) differs between two revisions
+    const differing = (from, to) => new Set(parseRawZ(git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', `${from}..${to}`], o)).map((c) => c.path));
+    const atMergeParent = differing(anchor, mergeParent); // what the line left different from the reviewed head
+    const sinceMergeParent = differing(mergeParent, 'HEAD'); // what the merge or anything after it changed again
+    const credited = [];
+    for (const p of new Set(parseRawZ(log).map((c) => c.path))) {
+      if (p === config.agent_log) continue;
+      if (!atMergeParent.has(p)) continue; // never differed from what the round reviewed (or is gone again before the merge)
+      if (sinceMergeParent.has(p)) continue; // the merge touched it (its content is the merge's, not the fix's) or something replaced it since
+      credited.push(p);
+    }
+    return credited;
+  } catch {
+    return [];
+  }
 }
 
 // ---- small updates --------------------------------------------------------------------------
@@ -601,8 +648,47 @@ function ownAuthored({ root, config, toHead, changes }) {
 const notWritten = (paths) => (paths.length === 0 ? ''
   : ` (their current content was not written by an ordinary commit of this PR — it came from a merge or from the default branch: ${paths.slice(0, 3).join(', ')}; commit any further change to those files after the merge, or fix another file)`);
 
+// --fixed-by-base-merge (#1155): the fix of an accepted item is a clean merge of the default branch into the PR. The default-branch merge is left out of
+// the content hash by design, so the hash / own-authored checks cannot see it; instead the merge commit itself must qualify: on the first-parent chain AFTER the reviewed head
+// (which must be on HEAD's first-parent history), exactly two parents, the second one on the refreshed default branch and not already part of the reviewed head, and its committed tree
+// equal to the clean trial merge of its parents (an edited or conflict-resolved merge makes the resolution the PR's own work, which only an ordinary fix commit proves).
+// -> { sha } (the newest qualifying merge: pinned on the item as baseMergeSha) or { fail } (the Fail to throw).
+function baseMergeRefusal(root, config, round, item) {
+  const o = { cwd: root };
+  const ref = reviewBaseRef(root, config);
+  const refuse = (error, message) => ({ fail: new Fail(EXIT.USAGE, { ok: false, error, message: `${item.id} cannot be marked fixed by a base merge: ${message}` }) });
+  try {
+    const anchor = revParse(round.toHead, o);
+    const chain = git(['rev-list', '--first-parent', '--parents', `${anchor}..HEAD`], o).split('\n').filter(Boolean);
+    // The reviewed head is on HEAD's first-parent history exactly when the oldest listed commit's first parent is it (a HEAD that reached it only through a second parent, or a rewritten one, is not).
+    if (!(chain.length > 0 && chain.at(-1).split(' ')[1] === anchor)) {
+      if (revParse('HEAD', o) !== anchor) return refuse('base-unresolved', `round ${round.n}'s reviewed head is not on HEAD's first-parent history, so a merge made after it cannot be told from an older one`);
+    }
+    let conflicted = false;
+    for (const line of chain) {
+      const [sha, p1, p2, ...more] = line.split(' ');
+      if (p2 === undefined || more.length > 0 || !isAncestor(p2, ref, o) || isAncestor(p2, anchor, o)) continue;
+      const trial = mergeTree(p1, p2, o);
+      if (trial.clean && trial.tree === revParse(`${sha}^{tree}`, o)) return { sha };
+      conflicted = true;
+    }
+    return conflicted
+      ? refuse('base-merge-conflicted', `the default branch was merged into the PR since round ${round.n} with a conflict or an edit, and that resolution is the PR's own work: commit the fix itself and mark without --fixed-by-base-merge`)
+      : refuse('no-base-merge', `no merge of ${displayRef(ref)} was committed after round ${round.n} (merge the default branch into the PR first, or commit the fix and mark without --fixed-by-base-merge)`);
+  } catch (err) {
+    return refuse('base-unresolved', `could not tell whether the default branch was merged in since round ${round.n} (${err.message})`);
+  }
+}
+
+// The round number a mark records as implementedAfterRound: the newest round now, except for a re-mark that changes nothing (same way, same pinned merge, the content the last round reviewed): that keeps its earlier number,
+// so a confirmation already recorded for it still counts (a moved number would leave the item unconfirmed while the next round is refused as empty-range).
+function markRound(state, item, via, mergeSha, hash) {
+  const unchanged = item.implemented === true && Number.isInteger(item.implementedAfterRound) && item.implementedVia === via && item.baseMergeSha === mergeSha && hash === state.rounds.at(-1)?.contentHashAtToHead;
+  return unchanged ? item.implementedAfterRound : Math.max(...state.rounds.map((r) => r.n));
+}
+
 async function markImplemented(rest, ctx) {
-  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const { values } = parseCommandArgs(rest, { ids: { type: 'string' }, pr: { type: 'string' }, repo: { type: 'string' }, 'fixed-by-base-merge': { type: 'boolean' } }, { allowPositionals: false });
   const ids = [...new Set(requireOption(values, 'ids').split(',').map((s) => s.trim()).filter(Boolean))];
   if (ids.length === 0) throw new UsageError('--ids must list at least one item id');
   const root = resolveRepo(values, ctx);
@@ -632,6 +718,18 @@ async function markImplemented(rest, ctx) {
         message: `origin/${hashBranch(root, config)} could not be refreshed${refresh.reason ? ` (${refresh.reason})` : ''}, and a stale base would count the default branch's new commits as the fix: nothing was marked; retry when the remote is reachable`,
       });
     }
+    if (values['fixed-by-base-merge'] === true) {
+      const merges = found.map(({ round, item }) => baseMergeRefusal(root, config, round, item));
+      for (const m of merges) if (m.fail !== undefined) throw m.fail;
+      const mergedHash = currentContentHash(root, config);
+      // Nobody has seen the merge fix the item, so it is confirm-needed ('base-merge'): the next review round is a confirm round over the pinned merge (review-round.mjs).
+      found.forEach(({ round, item }, k) => {
+        const { implementedVia: _earlier, ...rest } = item;
+        state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, 'base-merge', merges[k].sha, mergedHash), implementedVia: 'base-merge', baseMergeSha: merges[k].sha }]);
+      });
+      saveState(root, state);
+      return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
+    }
     // An accepted item is only "implemented" by a change to the code: the branch content must differ from what the
     // round that accepted it reviewed. Otherwise an empty fix and an empty review round would clear a BLOCKING finding.
     const hash = currentContentHash(root, config);
@@ -640,17 +738,18 @@ async function markImplemented(rest, ctx) {
       if (hash === round.contentHashAtToHead) {
         throw new Fail(EXIT.USAGE, {
           ok: false, error: 'no-code-change',
-          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed)`,
+          message: `${item.id} cannot be marked implemented: the branch content is identical to what round ${round.n} reviewed (no fix has been committed; if the fix is a clean merge of the default branch into the PR, use --fixed-by-base-merge)`,
         });
       }
       // A settle-by-test commit changes the hash too, so also require a non-test file to have changed since then.
       // Measured from the round's head, minus whatever was merged in from the default branch since (those are not the PR's
-      // change). This gate fails closed: if that range cannot be worked out exactly (git failed, or a conflicting merge
+      // change), plus the PR's own fix commits made before a conflict-resolving merge when that merge left their files as they were (preMergeFixPaths, #158). This gate fails closed: if that range cannot be worked out exactly (git failed, or a conflicting merge
       // whose resolution is not recorded as a merge commit), the mark is refused rather than counting files the fix did not touch.
       let changed;
       let dropped = []; // changed since the base, but the current content was written by a merge or by the default branch
       let netEmpty = false;
       let wholePr = false;
+      let preMerge = []; // paths credited from before a conflict-resolving merge (#158)
       try {
         const forkPoint = mergeBase(reviewBaseRef(root, config), 'HEAD', { cwd: root });
         const since = effectiveReviewBase({ from: round.toHead, forkPoint }, { cwd: root });
@@ -659,10 +758,12 @@ async function markImplemented(rest, ctx) {
           wholePr = true;
           // The trial merge conflicted (or is unsupported), and it will never change: both of its inputs are fixed. The PR's
           // own work since then is measured from the merge commit that resolved the conflict.
-          base = baseAfterConflictMerge({ root, config, toHead: round.toHead, forkPoint });
-          if (base === null) {
+          const after = baseAfterConflictMerge({ root, config, toHead: round.toHead, forkPoint });
+          if (after === null) {
             throw new Error(`the default branch was merged into the PR since round ${round.n} with a conflict, and no merge commit of the default branch after that round records the resolution, so the PR's own changes cannot be told apart from the default branch's`);
           }
+          base = after.base;
+          if (after.first) preMerge = preMergeFixPaths({ root, config, toHead: round.toHead, merge: after.merge });
         } else if (since.kind !== 'previous' && since.kind !== 'synthetic') {
           throw new Error(`unexpected review base kind ${since.kind}`);
         }
@@ -670,7 +771,7 @@ async function markImplemented(rest, ctx) {
         netEmpty = net.length === 0;
         // The authorship filter covers every changed path, test files too, so a test hand-edited inside a merge cannot satisfy testFix.
         const authored = new Set(ownAuthored({ root, config, toHead: round.toHead, changes: net }).map((c) => c.path));
-        changed = net.filter((c) => authored.has(c.path)).map((c) => c.path);
+        changed = [...new Set([...net.filter((c) => authored.has(c.path)).map((c) => c.path), ...preMerge])];
         dropped = net.filter((c) => !authored.has(c.path) && c.path !== config.agent_log).map((c) => c.path);
       } catch (err) {
         throw new Fail(EXIT.USAGE, {
@@ -687,7 +788,7 @@ async function markImplemented(rest, ctx) {
       if (code.length === 0 && !testFix) {
         throw new Fail(EXIT.USAGE, {
           ok: false, error: 'no-code-change',
-          message: `${item.id} cannot be marked implemented: since round ${round.n} only test files changed (${changed.join(', ') || 'nothing'}); commit the fix itself (a test-only fix counts only for a testing finding or one about that test file)${notWritten(dropped)}${wholePr && netEmpty ? '; a fix committed before the conflict-resolving merge must be committed again after it' : ''}`,
+          message: `${item.id} cannot be marked implemented: since round ${round.n} only test files changed (${changed.join(', ') || 'nothing'}); commit the fix itself (a test-only fix counts only for a testing finding or one about that test file)${notWritten(dropped)}${wholePr && netEmpty && preMerge.length === 0 ? '; a fix committed before the conflict-resolving merge counts only when the merge left that file unchanged: otherwise commit it again after the merge' : ''}`,
         });
       }
       // A forced or Claude-ruled ACCEPT whose named file is empty or was not changed: the mark stands, but nobody has seen that the named problem is
@@ -697,9 +798,9 @@ async function markImplemented(rest, ctx) {
       if (claudeOrForced && (itemFile === '' || !own.includes(itemFile))) otherFiles.add(item.id);
     }
     for (const { round, item } of found) {
-      const { implementedVia: _earlier, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since
+      const { implementedVia: _earlier, baseMergeSha: _pin, ...rest } = item; // an earlier mark is judged again: the named file may have been changed since, and a merge pinned by an earlier base-merge mark is not this mark's
       // implementedAfterRound: the newest round number at the time of the mark, so a later deferral can tell a fix made before the last reviewed round from one made after it (triage.mjs deferEligibility).
-      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: Math.max(...state.rounds.map((r) => r.n)), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
+      state = updateItems(state, round.n, [{ ...rest, implemented: true, implementedAfterRound: markRound(state, item, otherFiles.has(item.id) ? 'other-files' : undefined, undefined, hash), ...(otherFiles.has(item.id) ? { implementedVia: 'other-files' } : {}) }]);
     }
     saveState(root, state);
     return { exitCode: EXIT.OK, output: { ok: true, marked: ids } };
@@ -745,15 +846,16 @@ async function fableRefresh(rest, ctx) {
   return withStateLock(root, ctx, async () => {
     const state = requireState(root);
     if (state.pr !== pr) {
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `the review state belongs to PR #${state.pr}, not #${pr}` });
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'state-pr-mismatch', message: `the review state belongs to PR #${state.pr}, not #${pr}.${setAsideRemedy(state.pr)}` });
     }
     const gate = readReviewGate({ env: ctx.env ?? process.env });
-    // The arbiter's Fable passes below the floor, plus the substitute-fable reviews below it (a substitute stood in for Codex): one whole-PR Fable pass replaces both.
+    // The arbiter's Fable passes below the floor, the substitute-fable reviews below it (a substitute stood in for Codex) and the Opus rounds that need a re-review: one whole-PR Fable pass replaces all.
     const staleByRound = new Map();
-    for (const e of [...staleFableRounds(state, gate), ...staleSubstituteFableRounds(state, gate)]) staleByRound.set(e.round, [...new Set([...(staleByRound.get(e.round) ?? []), ...e.models])].sort());
+    const opusStale = opusRoundsNeedingReview(state, gate);
+    for (const e of [...staleFableRounds(state, gate), ...staleSubstituteFableRounds(state, gate), ...opusStale]) staleByRound.set(e.round, [...new Set([...(staleByRound.get(e.round) ?? []), ...e.models])].sort());
     const stale = [...staleByRound].sort((a, b) => a[0] - b[0]).map(([round, models]) => ({ round, models }));
     if (stale.length === 0) {
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'nothing-stale', message: `no proven Fable round is below ${gate.threshold} (or a later whole-PR pass already replaced it): there is nothing to refresh` });
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'nothing-stale', message: `no proven Fable round is below ${gate.threshold} and no Opus round needs a re-review (or a later whole-PR pass already replaced it): there is nothing to refresh` });
     }
     const last = state.rounds.at(-1);
     const o = { cwd: root };
@@ -808,7 +910,9 @@ async function fableRefresh(rest, ctx) {
       ...(typeof forkPoint === 'string' && forkPoint !== '' ? { forkPoint } : {}),
       ...(typeof last.codexModel === 'string' ? { codexModel: last.codexModel } : {}),
       fableRefresh: true, fableRequired: true,
-      fableReasons: [`fable-refresh: rounds ${stale.map((s) => s.round).join(',')} proven with ${models.join(', ')} below ${gate.threshold}`],
+      fableReasons: [opusStale.length === 0
+        ? `fable-refresh: rounds ${stale.map((s) => s.round).join(',')} proven with ${models.join(', ')} below ${gate.threshold}`
+        : `fable-refresh: rounds ${stale.map((s) => s.round).join(',')} re-reviewed (${models.join(', ')}; an Opus proof that needs a whole-PR Fable review, or a Fable below ${gate.threshold})`],
       sensitivePaths: Array.isArray(last.sensitivePaths) ? last.sensitivePaths : [],
     });
     saveState(root, next);
@@ -841,7 +945,7 @@ async function pastRoundGrant(rest, ctx) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   return guardGh(() => withStateLock(root, ctx, () => {
     const local = requireState(root);
-    if (local.pr !== pr) throw refuse('state-pr-mismatch', `the review state here belongs to PR #${local.pr}, not #${pr}`);
+    if (local.pr !== pr) throw refuse('state-pr-mismatch', `the review state here belongs to PR #${local.pr}, not #${pr}.${setAsideRemedy(local.pr)}`);
     const { slug, host } = gh.repo();
     if (host !== 'github.com') throw refuse('host', `gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded approval names a repository on github.com`);
     const found = readPublished(gh, pr);
@@ -932,8 +1036,102 @@ async function pastRoundGrant(rest, ctx) {
   }, pr));
 }
 
+// ---- set-aside ---------------------------------------------------------------------------------
+
+// #470: a worktree reused for a new PR still holds the review files of the PR that was merged, so every command refuses with state-pr-mismatch. Moves everything in .review/ (except
+// archive/) into .review/archive/pr<old>-<UTC time>/, so the new PR starts clean and nothing is deleted. Refused (exit 2, nothing moved) unless the state belongs to PR <old> (and to the
+// repository gh resolves now: a state with no recorded repository is refused; the state's recorded GitHub host must be the one gh resolves, and a state with no host (made before it was recorded) is refused: its files are moved by hand), GitHub says <old> is MERGED or CLOSED,
+// the branch's open PR is not <old>, .review and .review/archive are real directories (not links), and no pipeline job of this worktree is still running or starting (its output lives in
+// .review/jobs; that scan runs last, right before the move, and again on the moved folder: a job that slipped in between puts everything back and is refused). GitHub unreachable: exit 3,
+// nothing moved. The state file moves last; a rename that fails moves back what already moved (best effort) and exits 1, so a retry finds the review files where they were. A run killed
+// between two renames leaves .review/archive/pr<old>-<time>/ without a state file: the next run moves the rest into that folder instead of starting a second one (unless it is not a real directory or already holds an entry with the name of one about to move: then it starts a new folder and leaves that one untouched).
+async function setAside(rest, ctx) {
+  const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, repo: { type: 'string' } }, { allowPositionals: false });
+  const old = intOption(values, 'pr', { required: true, min: 1 });
+  const root = resolveRepo(values, ctx);
+  const refuse = (error, message) => new Fail(EXIT.USAGE, { ok: false, error, message });
+  const gh = createGitHub({ cwd: root, env: ctx.env });
+  const exists = (file) => { try { lstatSync(file); return true; } catch { return false; } }; // a link counts, even a dangling one
+  return guardGh(() => withStateLock(root, ctx, () => {
+    // before anything is read: a linked .review would send the state read, the archive and every rename into another worktree's files
+    if (exists(path.join(root, '.review')) && !lstatSync(path.join(root, '.review')).isDirectory()) throw refuse('review-not-a-directory', '.review is not a real directory (a link or a file): nothing was moved');
+    const state = requireState(root);
+    if (state.pr !== old) throw refuse('state-pr-mismatch', `.review/state.json belongs to PR #${state.pr}, not #${old}: nothing to set aside for #${old}`);
+    // the GitHub answers below are about a number in the repository gh resolves now: it must be the one the state was made for (owner/name and the GitHub host)
+    if (typeof state.repo !== 'string' || state.repo === '') throw refuse('state-repo-mismatch', `the review state records no repository, so GitHub cannot say whether PR #${old} there is the one these files belong to: nothing was moved`);
+    const { slug, host } = gh.repo();
+    if (String(slug).toLowerCase() !== state.repo.toLowerCase()) throw refuse('state-repo-mismatch', `the review state belongs to ${state.repo}, but gh now resolves ${slug}: PR #${old} there says nothing about these files`);
+    // owner/name is only a repository within one server: a state records the host it was made on; an older state records none, so nothing says which server its number belongs to: it is never archived automatically
+    const recordedHost = typeof state.host === 'string' && state.host !== '' ? state.host.toLowerCase() : null;
+    if (recordedHost === null) throw refuse('state-repo-mismatch', `the review state records no GitHub host (it was made before the host was recorded), so GitHub cannot say whether PR #${old} on ${host ?? 'an unknown host'} is the one these files belong to: nothing was moved; move the files of .review/ (except archive/) into .review/archive/pr${old}-<time>/ by hand, but only after you confirm PR #${old} is merged or closed and that no job in .review/jobs is starting or running (pipeline job read --repo ${shQuote(root)} NAME for each job there: a job is finished only when it shows state done AND a finishedAt time, or state lost AND a number for elapsedMs AND the runnerPid in ${shQuote(path.join(root, '.review', 'jobs', 'NAME', 'meta.json'))} is not a live process (ps -p <pid> -o pid= prints nothing; on Windows tasklist /FI "PID eq <pid>" lists none) (the runner died, e.g. after a reboot); anything else is still running; a .starting lock counts) (create the folder, move every entry but archive/, state.json last)`);
+    if (host !== recordedHost) throw refuse('state-repo-mismatch', `the review state was made on ${recordedHost}, but gh now resolves ${slug} on ${host ?? 'an unknown host'}: PR #${old} there says nothing about these files`);
+    // both lookups name the repository that just passed the check, not whatever gh would resolve at the moment it runs them
+    const pinned = { repo: `${host}/${slug}` };
+    const view = gh.prView(old, ['state'], pinned);
+    if (view.state !== 'MERGED' && view.state !== 'CLOSED') throw refuse('pr-not-finished', `PR #${old} is ${view.state ?? 'in an unknown state'} on GitHub, not merged or closed: its review files stay where they are`);
+    const branch = currentBranch({ cwd: root });
+    if (branch !== 'HEAD' && gh.openPrsForBranch(branch, pinned).includes(old)) throw refuse('branch-pr-is-old', `the open PR of branch ${branch} is #${old} itself: its review files stay where they are`);
+    const review = path.join(root, '.review');
+    const archive = path.join(review, 'archive');
+    if (exists(archive) && !lstatSync(archive).isDirectory()) throw refuse('archive-not-a-directory', '.review/archive is not a real directory (a link or a file): nothing was moved');
+    // a job that started during the GitHub calls above counts too (its start lock is a <name>.starting entry)
+    const jobProblem = (jobsDir) => {
+      const shown = path.relative(root, jobsDir).split(path.sep).join('/');
+      for (const name of existsSync(jobsDir) ? readdirSync(jobsDir) : []) {
+        if (name.endsWith('.starting')) return `a pipeline job is starting in ${shown} (${name}): wait for it before setting the review files aside (a start lock left by a crash stays until it is removed by hand)`;
+        let running = { running: false };
+        try { running = jobMayBeRunning(name, { cwd: root, dir: path.relative(root, jobsDir) }); } catch { continue; } // not a job name (a stray file)
+        if (running.running) return `the pipeline job "${name}" in ${shown} may still be running: wait for it (pipeline job wait ${name}) before setting the review files aside`;
+      }
+      return null;
+    };
+    const problem = jobProblem(path.join(review, 'jobs'));
+    if (problem) throw refuse('job-running', problem);
+    // an earlier run killed between two renames left its folder without the state file: resume into it, so one PR's files never sit in two folders
+    const earlierRe = new RegExp(`^pr${old}-\\d{8}T\\d{6}Z(-\\d+)?$`);
+    const isRealDir = (file) => { try { return lstatSync(file).isDirectory(); } catch { return false; } }; // a link there would carry the moved files out of the worktree
+    const earlier = (existsSync(archive) ? readdirSync(archive) : []).filter((n) => earlierRe.test(n) && isRealDir(path.join(archive, n)) && !exists(path.join(archive, n, 'state.json'))).sort();
+    const names = readdirSync(review).filter((name) => name !== 'archive').sort();
+    // resuming must never put a file over one already archived there (a regenerated final-gate.json) or into a same-named folder (a recreated jobs/): then a second folder is started
+    const resumeDir = earlier.length > 0 ? path.join(archive, earlier[earlier.length - 1]) : null;
+    let dir;
+    if (resumeDir && !names.some((n) => exists(path.join(resumeDir, n)))) dir = resumeDir;
+    else {
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+      dir = path.join(archive, `pr${old}-${stamp}`);
+      for (let k = 2; exists(dir); k += 1) dir = path.join(archive, `pr${old}-${stamp}-${k}`);
+      mkdirSync(archive, { recursive: true });
+      mkdirSync(dir);
+    }
+    const moved = [];
+    try {
+      // the state file last: while it is still in .review a retry works, and no round folder is left behind without it
+      for (const name of [...names.filter((n) => n !== 'state.json'), ...names.filter((n) => n === 'state.json')]) {
+        renameSync(path.join(review, name), path.join(dir, name));
+        moved.push(name);
+        if (name === 'jobs') { // a job that started after the scan above lives in this folder now: nothing may keep it
+          const late = jobProblem(path.join(dir, 'jobs'));
+          if (late) throw Object.assign(new Error(late), { lateJob: true });
+        }
+      }
+    } catch (err) {
+      const stuck = [];
+      for (const name of moved.reverse()) {
+        try { renameSync(path.join(dir, name), path.join(review, name)); } catch { stuck.push(name); }
+      }
+      if (stuck.length === 0) { // nothing is left in the archive: take back the empty folders too (rmdir refuses a folder that is not empty)
+        try { rmdirSync(dir); rmdirSync(archive); } catch { /* leave them */ }
+      }
+      const where = path.relative(root, dir).split(path.sep).join('/');
+      if (err.lateJob && stuck.length === 0) throw refuse('job-running', `${err.message}; everything that had moved was moved back`);
+      throw new Fail(EXIT.FAILED, { ok: false, error: 'set-aside-failed', message: `could not move the review files aside (${err.message}); ${stuck.length === 0 ? 'everything that had moved was moved back, so run it again' : `these could not be moved back and are in ${where}: ${stuck.join(', ')}`}` });
+    }
+    return { exitCode: EXIT.OK, output: { ok: true, movedTo: path.relative(root, dir).split(path.sep).join('/'), moved: names } };
+  }));
+}
+
 const SUBCOMMANDS = {
-  show, 'discard-round': discardRound, 'fix-scope': fixScope, outcome, 'mark-implemented': markImplemented, 'fable-refresh': fableRefresh, 'record-followup': recordFollowup, 'set-outcome': setOutcome, 'past-round-grant': pastRoundGrant,
+  'set-aside': setAside, show, 'discard-round': discardRound, 'fix-scope': fixScope, outcome, 'mark-implemented': markImplemented, 'fable-refresh': fableRefresh, 'record-followup': recordFollowup, 'set-outcome': setOutcome, 'past-round-grant': pastRoundGrant,
 };
 
 export const run = guarded(async (argv, ctx) => {

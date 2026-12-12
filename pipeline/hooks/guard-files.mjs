@@ -64,11 +64,11 @@ async function main() {
     const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
     const opts = { home: os.homedir(), env: process.env, platform: process.platform, ...HOOK_CLOCK }; // one wall cap for the whole process, counted from its start (an MCP call judges one evaluation per command field)
     const verdict = isShell
-      ? evaluateBashForFiles(input.tool_input?.command, { ...opts, cwd, shell: tool === 'PowerShell' ? 'powershell' : 'bash' })
+      ? evaluateBashForFiles(input.tool_input?.command, { ...opts, cwd, shell: tool === 'PowerShell' ? 'powershell' : 'bash', typedLine: tool === 'Bash' }) // (#1112: only the Bash tool's own command is a typed line)
       : evaluateFileTool({ ...input, cwd }, opts);
     if (verdict?.decision === 'deny') {
       deny(verdict.reason);
-      if (isShell) await recordDeny(input, verdict.reason);
+      if (isShell) await recordDeny(input, verdict.logReason ?? verdict.reason); // the unhinted text: a working-folder name must not recode the logged reason (#874)
     }
     else if (verdict?.decision !== 'allow') throw new TypeError('the policy returned no decision');
   } catch (err) {

@@ -17,6 +17,8 @@ const bin = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'pipeline'
 export const PR = 12;
 // The merge commands take a per-PR lock: the CLI runs get a private lock directory and machine id, never the developer's real ones.
 export const LOCK_DIR = mkdtempSync(join(tmpdir(), 'gate-env-locks-'));
+// The queue's first-removal notice (queue-removal-notices.log + a macOS banner) goes to a private log directory, never the developer's, and shows no banner.
+export const LOG_DIR = mkdtempSync(join(tmpdir(), 'gate-env-logs-'));
 // The agent-log line ends with the weekly Codex figure from the account's usage ledger: these tests (and the in-process summary runs, which read
 // process.env) get an empty ledger of their own, never the developer's real one or one other test files fill.
 process.env.PIPELINE_CODEX_USAGE_FILE = join(LOCK_DIR, 'codex-usage.jsonl');
@@ -39,7 +41,7 @@ export function cliEnv(fake, env = {}) {
   for (const k of ['PIPELINE_LEASE_HOLDER', 'PIPELINE_REVIEW_LEASE_DIR', 'PIPELINE_ADMISSION_WAIT_MS']) delete ambient[k];
   ambient.NODE_TEST_CONTEXT ??= 'child-v8';
   // PIPELINE_MERGEABLE_PAUSE_MS shortens the 2 s wait between `mergeable: UNKNOWN` re-reads (it can never lengthen it).
-  return { ...ambient, PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_LOCK_DIR: LOCK_DIR, PIPELINE_MACHINE_ID: 'gate-env-test-machine', ...(fake?.env ?? {}), ...createFakeCodex().env, ...env };
+  return { ...ambient, PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_LOCK_DIR: LOCK_DIR, PIPELINE_MACHINE_ID: 'gate-env-test-machine', PIPELINE_NO_BANNER: '1', PIPELINE_PRUNE_LOG_DIR: LOG_DIR, ...(fake?.env ?? {}), ...createFakeCodex().env, ...env };
 }
 
 // Spawns the real CLI inside `dir` against a fake gh. PIPELINE_* switches of the caller are scrubbed so a developer
@@ -59,9 +61,10 @@ export function cli(args, { dir, fake, env = {} }) {
 // ---- scenario: a PR branch with a full evidence trail ---------------------------------------------
 
 const FAKE_MERGE = [
-  "import { appendFileSync, copyFileSync, mkdirSync } from 'node:fs';",
+  "import { appendFileSync, copyFileSync, mkdirSync, readFileSync } from 'node:fs';",
   "mkdirSync('.review', { recursive: true });",
   "appendFileSync('.review/merge-calls.log', `${process.argv.slice(2).join(' ')}\\n`);",
+  "if (process.env.FAKE_MERGE_STATE_FILE) appendFileSync('.review/merge-state.log', `${readFileSync(process.env.FAKE_MERGE_STATE_FILE, 'utf8')}\\n`);",
   "if (process.env.FAKE_MERGE_PATH_FILE) appendFileSync(process.env.FAKE_MERGE_PATH_FILE, `${process.env.PATH}\\n`);",
   "if (process.env.FAKE_MERGE_SWAP) copyFileSync(process.env.FAKE_MERGE_SWAP, process.env.PIPELINE_FAKE_GH_SCRIPT);",
   "if (process.env.FAKE_MERGE_EXIT) { process.stderr.write('merge gate refused: base moved\\n'); process.exit(Number(process.env.FAKE_MERGE_EXIT)); }",
@@ -118,15 +121,16 @@ export function ghEntries(o) {
     ...(typeof o.extra === 'function' ? o.extra(o) : (o.extra ?? [])),
     { match: '^pr view 12 --json state,headRefOid', stdoutJson: pr },
     // The run record merge / update-branch keep in the summary comment: no comment yet, and writing one succeeds.
-    { match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: { headRefOid: o.prHead, headRefName: 'agent/feature', baseRefName: o.base ?? 'main' } },
+    { match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: { headRefOid: o.prHead, headRefName: 'agent/feature', baseRefName: o.base ?? 'main', id: 'PR_node_12' } },
+    { match: '^pr view 12 --json id$', stdoutJson: { id: 'PR_node_12' } },
     { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJson: o.comments ?? [] },
     { match: '-X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },
     { match: '-X PATCH repos/acme/widgets/issues/comments/', stdoutJson: { id: 501, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-501' } },
-    { match: '^pr view 12 --json state,mergeCommit', stdoutJson: { labels: [], ...(o.baseOid ? { baseRefOid: o.baseOid } : {}), ...(o.mergeView ?? { state: 'MERGED', mergeCommit: { oid: MERGE_SHA } }) } },
+    { match: '^pr view 12 --json state,mergeCommit', stdoutJson: { labels: [], ...(o.baseOid ? { baseRefOid: o.baseOid } : {}), baseRefName: o.base ?? 'main', ...(o.mergeView ?? { state: 'MERGED', mergeCommit: { oid: MERGE_SHA } }) } },
     { match: '^pr merge 12 --disable-auto', code: o.disableAutoCode ?? 0 },
     // `autoMergeRequest`: what the look after a failed --disable-auto sees (null = never armed); absent = that read finds no answer (fails).
     ...('autoMergeRequest' in o ? [{ match: '^pr view 12 --json autoMergeRequest$', stdoutJson: { autoMergeRequest: o.autoMergeRequest } }] : []),
-    // `behindBy`: how many base commits the PR head lacks (compare); 0 = up to date, which is what merge's update step expects.
+    // `behindBy`: how many base commits the PR head lacks (compare); 0 = up to date, which is what merge's update step expects. An up-to-date PR's compare names the PR's base commit (baseOid) as the base tip, because the --owner-go live check holds that tip against the scan (#625); a behind PR's names BASE_SHA unless `compareBase` says otherwise.
     // `update`: what PUT pulls/12/update-branch answers: accepted (default) | conflict | head-moved (the two 422s) | forbidden.
     UPDATE_REPLIES[o.update ?? 'accepted'],
     // `queueAware`: the commit the base's .claude/merge-queue-aware names (GitHub's contents API); absent = no such file (404). `queueAwareFile: 'error'` = GitHub cannot answer (502).
@@ -148,7 +152,7 @@ export function ghEntries(o) {
       : o.queueAwareIn === 'unknown'
       ? { match: `repos/acme/widgets/compare/${o.queueAware}\\.\\.\\.`, code: 1, stderr: 'gh: Not Found (HTTP 404)' }
       : { match: `repos/acme/widgets/compare/${o.queueAware}\\.\\.\\.`, stdoutJson: { status: o.queueAwareIn === false ? 'diverged' : 'ahead', behind_by: 0, ahead_by: 1, base: BASE_SHA } }] : []),
-    { match: 'repos/acme/widgets/compare/', stdoutJson: { status: o.behindBy ? 'diverged' : 'ahead', behind_by: o.behindBy ?? 0, ahead_by: 1, base: o.compareBase ?? BASE_SHA } },
+    { match: 'repos/acme/widgets/compare/', stdoutJson: { status: o.behindBy ? 'diverged' : 'ahead', behind_by: o.behindBy ?? 0, ahead_by: 1, base: o.compareBase ?? (o.behindBy ? BASE_SHA : (o.baseOid ?? BASE_SHA)) } },
     // `commitParents`: { <sha>: [parent shas] } for GET commits/<sha> (the update-branch result is bound to its parents).
     ...Object.entries(o.commitParents ?? {}).map(([commit, parents]) => ({ match: `commits/${commit} --jq`, stdoutJson: parents })),
     // GET pulls/12/files (the --owner-go cross-check of the scanned file list): [{ filename, previous_filename?, status }]

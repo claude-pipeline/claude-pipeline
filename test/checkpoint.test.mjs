@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { hostname } from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { createFakeCodex } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
-import { decodeRecord } from '../pipeline/lib/run-record.mjs';
+import { decodeRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { run as mergeRun } from '../pipeline/commands/merge.mjs';
@@ -554,6 +555,20 @@ test('P checkpoint: a record that turns unreadable after the command\'s read and
   assert.ok(recordWrites(s.fake).at(-1).record.resumed, 'the record written carries the resumed mark');
 });
 
+// R2-B1 / R2-F1: `P checkpoint` read the record as INVALID (baseRecordFor stamps its replacement resumed) and a stale writer PATCHed an ordinary record before the writer's
+// re-read. The builder builds on that ordinary record, so the mark must come from the first read: written back, with the run-resumed event posted.
+test('P checkpoint: a first read that saw an invalid record still ends marked resumed with the run-resumed event posted, when a stale writer PATCHed an ordinary record in between', () => {
+  const s = scenario();
+  const comments = { match: 'repos/acme/widgets/issues/12/comments --paginate', stdoutJsonSeq: [[invalidSummary()], [existingSummary({ record: baseRecord() })]] };
+  s.fake.setScript(ghEntries({ prHead: s.head, extra: [comments, PATCH_77] }));
+  const r = checkpoint(s, ['--step', 'review']);
+  assertExit(r, 0);
+  assert.equal(eventWrites(s.fake).length, 1, 'the run-resumed event was posted');
+  const written = recordWrites(s.fake);
+  assert.equal(written.length, 1);
+  assert.deepEqual(written[0].record.resumed, eventWrites(s.fake)[0].event.data, 'the record written carries the mark the event records');
+});
+
 const RESUMED_EVENT = () => ({ id: 78, user: { login: 'me' }, body: renderEvent('run-resumed', `pr${PR}-aaaaaaaaaaaa`, 'This run was taken over from an earlier session.', RESUMED) });
 // the interleaving of R9-B1: the event is there, the record was then overwritten by a writer that had not seen the mark
 const withEventOnly = () => {
@@ -666,4 +681,59 @@ test('merge: no run record at all (absent) is an ordinary run and merges without
   const s = mergeScenario({});
   assertExit(s.gate(), 0);
   assertExit(mergeWith(s), 0);
+});
+
+// ---- review round 1 of #1113: a record that cannot be written back, answered at the commands ------------------------------------
+
+// A summary comment as a hand-edit left it: it fits GitHub's 65,536 characters, but a write of it (status block added) does not.
+const hostileSummary = () => {
+  const junk = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`junk${i}`, randomBytes(3010).toString('base64')]));
+  junk.junkX = randomBytes(230).toString('base64');
+  return { id: 77, user: { login: 'me' }, html_url: 'u', body: `${MARKERS.summary}\n\n${encodeRecord(baseRecord({ step: 'gate', ...junk }))}` };
+};
+
+// Failure caught (R1-B2): the replacement of an unwritable stored record kept only five printed fields of the checkpoint's ready-made record, so --round, --tasks-file and the
+// like were dropped and the command still said ok.
+test('checkpoint: a stored record that cannot be written back is replaced WITH this call\'s round and tasks', () => {
+  const s = scenario();
+  const stored = hostileSummary();
+  assert.ok(stored.body.length < 65536);
+  withComment(s, stored);
+  const tasks = reviewFile(s, 'tasks.json', JSON.stringify([{ id: 'T1', title: 'schema', spec: 'add the table' }]));
+  const r = checkpoint(s, ['--step', 'review', '--round', '7', '--tasks-file', tasks]);
+  assertExit(r, 0);
+  assert.equal(r.json.record.round, 7);
+  assert.deepEqual(r.json.record.tasks.map((t) => t.id), ['T1']);
+  const written = recordWrites(s.fake).at(-1).record;
+  assert.deepEqual([written.round, written.tasks.map((t) => t.id), written.junk0], [7, ['T1'], undefined]);
+  assert.ok(written.resumed, 'the replacement is marked resumed');
+});
+
+// Failure caught (R1-B2, summary side): the same replacement dropped the outcome and the agent log line of `P summary`.
+test('P summary: a stored record that cannot be written back is replaced WITH the outcome and the agent log line', () => {
+  const s = scenario();
+  const views = [
+    { match: '^pr view 12 --json title,headRefName,baseRefName,headRefOid', stdoutJson: { title: 'Feature', headRefOid: s.head, headRefName: 'agent/feature', baseRefName: 'main' } },
+    { match: '^pr view 12 --json headRefName,baseRefName,headRefOid', stdoutJson: { headRefOid: s.head, headRefName: 'agent/feature', baseRefName: 'main' } },
+  ];
+  s.fake.setScript(ghEntries({ prHead: s.head, comments: [hostileSummary()], extra: [PATCH_77, ...views] }));
+  const r = cli(['summary', '--pr', String(PR), '--outcome', 'merged'], { dir: s.repo.dir, fake: s.fake, env: s.env });
+  assertExit(r, 0);
+  const written = recordWrites(s.fake).at(-1).record;
+  assert.equal(written.outcome, 'merged');
+  assert.equal(typeof written.agentLogLine, 'string');
+  assert.equal(written.junk0, undefined);
+});
+
+// Failure caught (R1-B1 + R1-F1): a first checkpoint whose tasks do not fit one comment was answered by a record with NO tasks and ok:true; and the refusal that is right
+// reached the shell as an `internal` crash with a stack trace.
+test('checkpoint: tasks that do not fit one comment are refused cleanly (error record-unwritable, exit 1), nothing is written', () => {
+  const s = scenario();
+  const cjk = () => Array.from({ length: 1024 }, () => String.fromCharCode(0x4e00 + (randomBytes(2).readUInt16BE(0) % 20000))).join('');
+  const tasks = reviewFile(s, 'tasks.json', JSON.stringify(Array.from({ length: 50 }, (_, i) => ({ id: `T${i}`, title: 't', spec: cjk() }))));
+  const r = checkpoint(s, ['--step', 'build', '--tasks-file', tasks]);
+  assertExit(r, 1);
+  assert.equal(r.json.error, 'record-unwritable');
+  assert.match(r.json.message, /over the 65000 limit/);
+  assert.deepEqual(commentWrites(s.fake), []);
 });

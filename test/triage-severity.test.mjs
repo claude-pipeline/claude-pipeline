@@ -53,6 +53,7 @@ test('severity: BLOCKING, a bug, a security kind, an unknown bucket or category,
 
 test('severity: a fix made in other files, or a file that also holds an accepted BLOCKING or security finding, is high', () => {
   assert.equal(sev(item({ implementedVia: 'other-files' })).level, 'high');
+  assert.equal(sev(item({ implementedVia: 'base-merge' })).level, 'high');
   const low = item({ file: 'src/big.js' });
   const blocking = item({ bucket: 'BLOCKING', category: 'bug', file: 'src/big.js' });
   assert.equal(itemSeverity(low, { state: stateOf([low, blocking]), config: CONFIG, files: FILES }).level, 'high');

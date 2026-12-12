@@ -20,21 +20,22 @@ import { EXIT } from './cli.mjs';
 import { assignIds, buildReviewPrompt, largeBinaryNote, renderFindingsMarkdown } from './codex.mjs';
 import { Fail } from './cmd-common.mjs';
 import {
-  GitError, NETWORK_TIMEOUT_MS, diffFiles, effectiveReviewBase, git, headSha, mergeBase, resolutionReviewBase, reviewPatch, showFile,
+  GitError, NETWORK_TIMEOUT_MS, conflictReviewBase, diffFiles, effectiveReviewBase, git, headSha, isAncestor, mergeBase, resolutionReviewBase, reviewPatch, showFile,
 } from './git.mjs';
 import { createGitHub } from './github.mjs';
-import { assertPublishedHistory } from './review-publish.mjs';
+import { assertPublishedHistory, decisionsArePublished } from './review-publish.mjs';
 import { GhError } from './proc.mjs';
 import { isSensitivePath, prBaseBranch, rateBranch, regressionOnlyFor, threatModelsFor, trustedBase } from './risk.mjs';
 import { DEFAULTS, EFFORTS, EFFORT_LANES, baseConfigAt } from './config.mjs';
-import { addRound, emptyState, higherRisk, loadState, maxRiskOf, saveState } from './state.mjs';
+import { addRound, emptyState, higherRisk, loadState, lowerCapTo, maxRiskOf, saveState } from './state.mjs';
 import { baseEffort, codexSpend, decideRoute, protectedKindsFor, wholePrOwed } from './review-route.mjs';
 import { readWeeklyUsage } from './codex-usage.mjs';
-import { linkDeferredFollowups, reuseRuled, reviewedRoundCount, roundAdmission, roundOutcome, ruledCacheFrom } from './triage.mjs';
+import { pastApprovalFirst } from './owner-grants.mjs';
+import { confirmedAfterMark, linkDeferredFollowups, reuseRuled, reviewedRoundCount, roundAdmission, roundOutcome, ruledCacheFrom } from './triage.mjs';
 import { clickNotes } from '../hooks/lib/owner-go-click.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGrantConfigDirHint, ownerGrantedRounds, ownerGrantGap } from '../hooks/lib/owner-go.mjs';
 import {
-  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
+  allItems, currentContentHash, ensureRoundDir, excerptWindow, refreshTrustedDefault, reviewBaseRef, roundDir, setAsideRemedy, withReviewLock, withRouteLock, writeFileAtomic, writeJson,
 } from './review-context.mjs';
 
 // What the prompt and the stored round carry of a proven resolution. The lists are cut to 50 (dropped blocks first, so a cut never
@@ -53,7 +54,7 @@ export const unavailable = (reason, extra = {}) => new Fail(EXIT.UNAVAILABLE, { 
 
 // A COUNTED round builds on the PUBLISHED history: refuse before the reviewer runs (and again under the final lock) when this copy lacks a published round
 // or grant (stale-history), holds rounds the PR lacks (unpublished-history), or the triage comment cannot be read (history-unreadable). A PR with no triage
-// comment passes; a base-only or resolution-only round (it does not count) is not checked.
+// comment passes; a base-only or resolution-only round (it does not count, and its waiver rests on the git history alone) is not checked. A catch-up round is: its waiver is read from the local state's accepted items, so it rests on the published history.
 export const checkPublished = ({ gh, pr, state, flags }) => {
   if (flags.baseOnly || flags.resolutionOnly) return;
   try {
@@ -63,6 +64,32 @@ export const checkPublished = ({ gh, pr, state, flags }) => {
     throw err;
   }
 };
+
+// The catch-up waiver also rests on the local item decisions (isCatchUp reads no accepted or unruled item); a copy whose decisions are not the PR's published ones (another checkout ruled meanwhile) cannot prove that,
+// so its round counts (false). GhError is exit 3, as checkPublished.
+export const decisionsPublished = ({ gh, pr, state }) => {
+  try {
+    return decisionsArePublished({ gh, pr, state });
+  } catch (err) {
+    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
+    throw err;
+  }
+};
+
+// Is the next round's catch-up prediction the one admission would make (#716)? The prediction (round-status.mjs#predictNextRound) models the PR as targeting the trusted default branch with no judge-to-Fable escalation and
+// reads only its own copy of the decisions; admission (admitRound) reads the PR's real base branch, the escalation and the published history. True only when all of those agree, with the same inputs admission uses; anything
+// unreadable is false (the ask then stays, worded as conditional). Reads git and GitHub, writes nothing.
+export async function catchUpIsCertain({ root, config, gh, pr, state, head }) {
+  try {
+    const view = gh.prView(pr, ['baseRefName']);
+    const { prBase, forkPoint } = resolveForkPoint({ root, config, view, head });
+    const rated = await rateBranch({ root, head, config, prBase, base: forkPoint });
+    const escalated = state.rounds.length > 0 && state.reviewer === 'judge' && rated.reviewer === 'fable';
+    return prBase === rated.defaultBranch && rated.untrusted === null && !escalated && decisionsArePublished({ gh, pr, state });
+  } catch {
+    return false;
+  }
+}
 
 export const headMoved = () => new Fail(EXIT.USAGE, { ok: false, error: 'head-moved', message: 'HEAD moved while Codex was reviewing; run the round again' });
 
@@ -79,7 +106,7 @@ export const readReviewState = (root) => {
 export const checkRound = (st, { pr, round }) => {
   if (st && st.pr !== pr) {
     throw new Fail(EXIT.USAGE, {
-      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}`,
+      ok: false, error: 'state-pr-mismatch', message: `.review/state.json belongs to PR #${st.pr}, not #${pr}.${setAsideRemedy(st.pr)}`,
     });
   }
   const expected = (st?.rounds.length ?? 0) + 1;
@@ -128,9 +155,9 @@ const ownerRecords = (c, k) => {
   if (c.ghRepo.host !== 'github.com') return [];
   return ownerGrantedRounds({ repo: c.ghRepo.slug, pr: c.pr, k, anyHead: true }).map((r) => ({ grantId: grantIdOf(r), head: r.head, quote: r.prompt }));
 };
-const reviewedAdmission = ({ baseOnly, resolutionOnly }) => (baseOnly || resolutionOnly ? 'uncounted' : 'normal');
+const reviewedAdmission = ({ baseOnly, resolutionOnly, catchUp }) => (baseOnly || resolutionOnly || catchUp ? 'uncounted' : 'normal');
 const admit = (c, st, flags) => (st
-  ? roundAdmission(st, c.round, { ...flags, head: c.head, grants: (k) => ownerRecords(c, k) })
+  ? roundAdmission(lowerCapTo(st, c.config.review.max_rounds), c.round, { ...flags, head: c.head, grants: (k) => ownerRecords(c, k) })
   : { admission: reviewedAdmission(flags), problem: null });
 // Why (#472): the round-cap refusal also says what became of an owner click on the extra-round dialog (waiting for its transcript entry, refused, or recorded for a round already used), so the agent
 // neither asks again for a click that is only waiting nor reads "no grant" over it. '' when there is nothing to say; never throws.
@@ -158,6 +185,11 @@ const unconfirmedGrant = (c, st) => {
 // Returns the admission ('normal' | 'uncounted' | 'extraRound' | 'owner'); a refused round is exit 2 round-cap.
 export const checkCap = (c, st, flags, { already = false } = {}) => {
   const { admission, problem } = admit(c, st, flags);
+  // An owner's extra round is not admitted (and its grant not consumed) while an earlier round that ran under a higher cap still needs the owner's approval: that history would keep failing the gate (#923).
+  if (st && c.config.owner_approval === 'chat' && (problem || admission === 'owner')) {
+    const first = pastApprovalFirst(st, { maxRounds: c.config.review.max_rounds, repo: c.ghRepo?.slug, pr: c.pr, round: c.round });
+    if (first !== null) throw new Fail(EXIT.USAGE, { ok: false, error: 'round-cap', message: first });
+  }
   // resolutionIneligible: why the free (resolution-only) round was refused, when one was tried (it is computed before the cap).
   if (problem) {
     throw new Fail(EXIT.USAGE, {
@@ -207,35 +239,113 @@ export function defaultRoundRange({ root, config, ctx, pr, state }) {
 
 // Which review base and kind a round would get (the classification admitRound makes; the cap and the written artifacts are not part of it, so the display paths
 // - `codex-review --plan`'s siblings and `triage round-request`'s prediction - call it too). `trusted`: the PR targets the trusted default branch (only then are the base
-// branch's commits left out); `escalated`: a judge PR that now needs Fable (reviews the whole PR); `tryResolution`: the resolution-only proof, run only when the
-// trial merge fell back to whole-PR. Reads git; writes at most the trial merge's objects, no ref and no state.
-// -> { review: {base, kind}, resolution (the proven resolution | null), resolutionIneligible (the proof's refusal, when it was tried and refused) }
-export function classifyReview({ state, wholePr, base, forkPoint, trusted, escalated = false, tryResolution }, o) {
+// branch's commits are left out); `escalated`: a judge PR that now needs Fable (reviews the whole PR); `tryResolution`: the resolution-only proof, run only when the
+// trial merge fell back to whole-PR; `tryConflict`: after that proof refused, the counted 'conflict' round (git.mjs#conflictReviewBase: the PR's own changes plus the evidence of each
+// conflict's resolution), whose refusal leaves the whole-PR range. Reads git; writes at most the trial merge's objects, no ref and no state.
+// -> { review: {base, kind}, resolution (the proven resolution | null), conflict ({ conflicted, conflictedCount, records } | null), resolutionIneligible (the proof's refusal, when it was tried and refused) }
+export function classifyReview({ state, wholePr, base, forkPoint, trusted, escalated = false, head, tryResolution, tryConflict }, o) {
   let review = { base: forkPoint, kind: 'merge-base' };
   let resolution = null;
+  let conflict = null;
   let resolutionIneligible;
+  const baseMergeOwed = baseMergeConfirmItems(state, head, o);
   if (state?.rounds.length > 0 && !wholePr) {
     review = trusted ? effectiveReviewBase({ from: base, forkPoint }, o) : { base, kind: 'previous' };
     if (review.kind === 'whole-pr') {
       const found = tryResolution();
+      // A pending base-merge confirmation makes this a counted confirm round, never the uncounted resolution-only one (#1155): the proof is set aside like a refused one.
+      if (found.ineligible === undefined && baseMergeOwed.length > 0) found.ineligible = 'base-merge confirmation owed: a counted confirm round, not a resolution-only one';
       if (found.ineligible === undefined) {
         resolution = found;
         review = { base: found.base, kind: 'resolution' };
       } else {
         resolutionIneligible = found.ineligible;
+        const proven = tryConflict ? tryConflict() : { unavailable: 'not tried' };
+        if (proven.unavailable === undefined) {
+          conflict = { conflicted: proven.conflicted, conflictedCount: proven.conflictedCount, records: proven.records, ownCommits: proven.ownCommits, spans: proven.spans };
+          review = { base: proven.base, kind: 'conflict' };
+        }
       }
     }
   }
   if (escalated) {
     review = { base: forkPoint, kind: 'whole-pr' };
     resolution = null;
+    conflict = null;
   }
-  return { review, resolution, resolutionIneligible };
+  return { review, resolution, conflict, resolutionIneligible, baseMergeOwed };
+}
+
+// Items marked fixed by a clean merge of the default branch (state mark-implemented --fixed-by-base-merge: implementedVia 'base-merge', the merge pinned as baseMergeSha) that no round has asked about since the
+// mark, while the pinned merge is in `head`'s history (a rewritten head that lost it owes nothing and confirms nothing). A round with such an item is a counted confirm round: never base-only, catch-up or
+// empty-range, whatever the classified range holds (the merge may already be behind the last round's head). The shared rule: admitRound and predictNextRound both read it from classifyReview (#1155).
+// What round.confirmFixed records for an item the prompt asked about: its id, and for a base-merge mark also the merge the prompt named ("R1-B1@<sha>"), so a mark made while the round ran does not borrow the confirmation (triage.mjs#confirmedAfterMark).
+export const confirmedEntry = (i) => (i.implementedVia === 'base-merge' && typeof i.baseMergeSha === 'string' ? `${i.id}@${i.baseMergeSha}` : i.id);
+
+export function baseMergeConfirmItems(state, head, o) {
+  if (!state || typeof head !== 'string') return [];
+  const rounds = state.rounds ?? [];
+  return allItems(state).filter((i) => {
+    if (i.implementedVia !== 'base-merge' || typeof i.baseMergeSha !== 'string' || confirmedAfterMark(rounds, i)) return false;
+    try {
+      return isAncestor(i.baseMergeSha, head, o);
+    } catch {
+      return false;
+    }
+  });
+}
+
+// #716: a 'conflict' round that only catches the PR up with its base branch is reviewed in full but does not count: the history since the last reviewed head is merges of the base branch only (no own
+// commit), no conflict is a non-text one (records), no large binary was left out of the patch, no item still waits for a ruling or for its fix (pending / needsHuman: a ruling made after the round would leave an accepted item beside
+// a free round; newAccepted: the last counted round's accepts; unimplemented: any round's, a typed fix could ride along free) and the merge adds and removes at most CATCH_UP_MAX_LINES lines: the lines it adds, plus the lines it
+// removes outside the conflict blocks of the conflicted files (resolving a conflict drops its markers and the side not kept, so the removals INSIDE a block are free; deleting or gutting anything else, in a conflicted file too, is PR
+// work). A binary change counts as unbounded. A range git cannot measure is no catch-up.
+export const CATCH_UP_MAX_LINES = 20;
+
+// How many lines of file `file` the change from..to removes OUTSIDE the conflict blocks: the removals of the hunks (-U0), minus the lines that fall inside a block. `spans` are the [first, last] marker-blob lines of the blocks
+// as the stage- and label-verified parse of the conflict admission found them (git.mjs#conflictReviewBase); with none (the parse failed or was not exact) nothing is free. The diff is read as LF-delimited records (git's own: a
+// content line always has a prefix, so only a real header starts with @@) and a hunk that removes more lines than the file lost is no hunk of this change: everything is then charged.
+function removedOutsideBlocks(from, to, file, removed, spans, o) {
+  if (spans === undefined || spans.length === 0) return removed;
+  let outside = 0;
+  const diff = git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `${from}..${to}`, '--', `:(literal)${file}`], o);
+  for (const rec of diff.split('\n')) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+/.exec(rec);
+    if (m === null) continue;
+    const first = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    if (!(count <= removed)) return removed;
+    const inside = spans.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, first + count - 1) - Math.max(a, first) + 1), 0);
+    outside += count - inside;
+  }
+  return Math.min(outside, removed);
+}
+// `spans`: path -> its conflict block spans (a conflicted file with none charges all its removals).
+export function catchUpLines(from, to, spans, o) {
+  let lines = 0;
+  for (const rec of git(['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', `${from}..${to}`], o).split('\0').filter(Boolean)) {
+    const [added, removed, ...rest] = rec.split('\t');
+    if (added === '-' || removed === '-') return Number.POSITIVE_INFINITY;
+    const file = rest.join('\t');
+    lines += Number(added) + removedOutsideBlocks(from, to, file, Number(removed), spans.get(file), o);
+  }
+  return lines;
+}
+export function isCatchUp({ state, review, conflict, largeBinaries = [], head, baseMergeOwed = [] }, o) {
+  if (!state || review.kind !== 'conflict' || conflict?.ownCommits !== 0 || conflict.records.length !== 0 || largeBinaries.length !== 0 || baseMergeOwed.length > 0) return false;
+  const outcome = roundOutcome(state);
+  if (outcome.pending.length > 0 || outcome.needsHuman.length > 0 || outcome.newAccepted.length > 0 || outcome.unimplemented.length > 0) return false;
+  try {
+    return catchUpLines(review.base, head, conflict.spans ?? new Map(), o) <= CATCH_UP_MAX_LINES;
+  } catch (err) {
+    if (err instanceof GitError) return false;
+    throw err;
+  }
 }
 
 // Phase one. `base` and `head` are full SHAs (head is the checked-out HEAD). Returns the admitted round (opaque to the caller except
 // for these fields): { state, view, slug, ghRepo, forkPoint, level, rated, lane, fable, lightLane, review: {base, kind}, resolution,
-// resolutionOnly, resolutionView, resolutionIneligible, escalated, baseOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
+// resolutionOnly, resolutionView, conflict ({ conflicted, conflictedCount, records } of a 'conflict' round | null), resolutionIneligible, escalated, baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems,
 // hashAtHead, dir } plus the inputs it was given.
 export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const o = { cwd: root };
@@ -248,10 +358,11 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   const gh = createGitHub({ cwd: root, env: ctx.env });
   let view;
   let slug;
+  let host;
   try {
     view = gh.prView(pr, ['title', 'body', 'headRefName', 'baseRefName']);
     if (config.owner_approval === 'chat') c.ghRepo = gh.repo();
-    if (!state) slug = gh.repo().slug;
+    if (!state) ({ slug, host } = gh.repo());
   } catch (err) {
     if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
     throw err;
@@ -285,18 +396,23 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // two sides had, the range is the resolution alone and the round is free of the cap (resolutionReviewBase has every rule).
   const baseBranchRef = reviewBaseRef(root, config, prBase);
   c.tryResolution = () => resolutionReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef }, o);
+  // The conflict case when the resolution proof refused (typed text, an own commit after the merge, a conflict that is not plain text): a COUNTED round on the PR's own changes plus
+  // the evidence of how each conflict was resolved, where conflictReviewBase can show it all; anywhere else the whole-PR range stays.
+  c.tryConflict = () => conflictReviewBase({ from: base, forkPoint, head, baseRef: baseBranchRef }, o);
   // A PR the judge has been reviewing that now needs Fable (it gained a hit or a sensitive path, or grew past risk.high_lines): this round reviews the
   // WHOLE PR, so the Fable pass sees everything the judge-only rounds covered (never a resolution-only round: that is a slice by definition).
   const escalated = state?.rounds.length > 0 && state.reviewer === 'judge' && lane.reviewer === 'fable';
-  const { review, resolution, resolutionIneligible } = classifyReview({
-    state, wholePr, base, forkPoint, trusted: prBase === rated.defaultBranch && rated.untrusted === null, escalated, tryResolution: c.tryResolution,
+  // baseMergeOwed: items marked fixed by a merge of the default branch that this round must ask about (#1155). The range stays the classified one (the PR's own changes); the merge is named in the prompt
+  // by its sha, as default-branch code to check at HEAD. Such a round is counted: not base-only, not catch-up, and an empty range is no reason to refuse it.
+  const { review, resolution, conflict, resolutionIneligible, baseMergeOwed } = classifyReview({
+    state, wholePr, base, forkPoint, trusted: prBase === rated.defaultBranch && rated.untrusted === null, escalated, head, tryResolution: c.tryResolution, tryConflict: c.tryConflict,
   }, o);
   c.resolutionIneligible = resolutionIneligible;
   const resolutionOnly = resolution !== null;
   // Large binary documents would overflow the buffer; they are named at the end of the patch and in the prompt instead.
   const { patch, skipped: largeBinaries } = reviewPatch(review.base, head, o);
   // Only the base branch was merged in since the last round: there is nothing of the PR's own to review.
-  const baseOnly = review.kind === 'synthetic' && patch === '' && largeBinaries.length === 0;
+  const baseOnly = baseMergeOwed.length === 0 && review.kind === 'synthetic' && patch === '' && largeBinaries.length === 0;
   // A later round exists to review the fixes for what earlier rounds accepted. An empty range (or no change in the branch content
   // since the last round) reviews nothing, and would let an unfixed accepted item look resolved. It is judged HERE, once baseOnly
   // is known: a round that only merged the base branch in is never refused (it is recorded below, without Codex, and does not
@@ -307,7 +423,7 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   // An escalated round (judge to Fable) reviews the whole PR whatever changed since the last round, so with no accepted item waiting for its fix it is
   // never empty: review-complete needs that Fable round and nothing else can produce it (a config change merged in from main moves no content).
   const waiting = state ? roundOutcome(state).newAccepted : [];
-  if (state && hasAccepted && !baseOnly && !wholePr && !(escalated && waiting.length === 0) && (base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead)) {
+  if (state && hasAccepted && !baseOnly && !wholePr && !(escalated && waiting.length === 0) && baseMergeOwed.length === 0 && (base === head || currentContentHash(root, config) === state.rounds.at(-1)?.contentHashAtToHead)) {
     const last = state.rounds.at(-1).n;
     throw new Fail(EXIT.USAGE, {
       ok: false, error: 'empty-range',
@@ -316,8 +432,9 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
         : `round ${round} would review nothing: nothing new to review: the content is what round ${last} reviewed; if that round was clean, review-complete uses it`,
     });
   }
-  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly });
-  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly } });
+  const catchUp = isCatchUp({ state, review, conflict, largeBinaries, head, baseMergeOwed }, o) && decisionsPublished({ gh, pr, state });
+  const preAdmission = checkCap(c, state, { baseOnly, resolutionOnly, catchUp });
+  checkPublished({ gh, pr, state, flags: { baseOnly, resolutionOnly, catchUp } });
   const resolutionView = resolutionOnly ? resolutionSummary(resolution) : null;
   ensureRoundDir(root, round);
   const note = largeBinaryNote(largeBinaries);
@@ -331,10 +448,10 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     id: item.id, title: item.title, ruling: `${cache[fp].decision ?? 'unknown'}: ${cache[fp].reason ?? ''}`,
   }));
   // Accepted items a forced or Claude ruling marked fixed through OTHER files than the one they name (state mark-implemented, implementedVia
-  // 'other-files'), not yet asked about in an earlier round: this round's prompt asks whether they are really fixed, and the round records the ids
+  // 'other-files'; or by a merge of the default branch, 'base-merge'), not yet asked about in an earlier round: this round's prompt asks whether they are really fixed, and the round records the ids
   // (round.confirmFixed) so review-complete can see they were asked. A base-only round asks nothing, so it consumes none.
-  const confirmed = new Set((state?.rounds ?? []).flatMap((r) => (Array.isArray(r.confirmFixed) ? r.confirmFixed : [])));
-  const confirmItems = baseOnly ? [] : priorItems.filter((i) => i.implementedVia === 'other-files' && !confirmed.has(i.id));
+  const owedIds = new Set(baseMergeOwed.map((i) => i.id));
+  const confirmItems = baseOnly ? [] : priorItems.filter((i) => (i.implementedVia === 'other-files' && !confirmedAfterMark(state?.rounds ?? [], i)) || (i.implementedVia === 'base-merge' && owedIds.has(i.id)));
   // The trusted default-branch config this round is rated under (F7): pinned on the round (trustedConfigSha; null = unavailable) and the source of the threat models in the prompt.
   const trustedConfigSha = rated.baseConfig?.ok === true && typeof rated.trustedFork === 'string' ? rated.trustedFork : null;
   // Shown to Codex (and the substitute) only on a Fable round: a threat-model finding they downgrade to a SUGGESTION is routed to a filed issue or a human only by
@@ -347,7 +464,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
     const trustedRead = baseConfigAt(trustedConfigSha, root);
     try {
       if (trustedRead.ok) {
-        const files = diffFiles(review.base, head, o);
+        // A 'conflict' round's base is a tree: the files the models and the regression bar are read from are the whole PR's (fork point..head), as a whole-PR round's.
+        const files = diffFiles(review.kind === 'conflict' ? c.forkPoint : review.base, head, o);
         threatModels = threatModelsFor(files, trustedRead.config);
         const globs = regressionOnlyFor(files, trustedRead.config);
         if (globs.length > 0) regressionOnly = { globs, forkPoint: c.forkPoint };
@@ -356,8 +474,8 @@ export async function admitRound({ root, config, ctx, pr, round, base, head }) {
   }
 
   return {
-    ...c, state, view, slug, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView,
-    baseOnly, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
+    ...c, state, view, slug, host, level, rated, lane, fable, lightLane, review, resolution, resolutionOnly, resolutionView, conflict,
+    baseOnly, catchUp, patch, largeBinaries, preAdmission, priorRulings, confirmItems, trustedConfigSha, threatModels, regressionOnly, hashAtHead: currentContentHash(root, config), escalated,
   };
 }
 
@@ -367,8 +485,9 @@ export const roundPrompt = (adm) => buildReviewPrompt({
   lightLane: adm.lightLane, priorRulings: adm.priorRulings, rulesRef: adm.forkPoint, largeBinaries: adm.largeBinaries, baseKind: adm.review.kind,
   sensitivePaths: adm.lane.sensitivePaths, threatModels: adm.threatModels,
   ...(adm.regressionOnly ? { regressionOnly: adm.regressionOnly } : {}),
-  ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail })) } : {}),
+  ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => ({ id: i.id, title: i.title, file: i.file, detail: i.detail, via: i.implementedVia, merge: i.baseMergeSha })) } : {}),
   ...(adm.resolutionOnly ? { resolution: { from: adm.base, forkPoint: adm.forkPoint, ...adm.resolutionView } } : {}),
+  ...(adm.conflict ? { conflict: { from: adm.base, forkPoint: adm.forkPoint, ...adm.conflict } } : {}),
 });
 
 // The facts of the reviewed range that decide "a small fix-check" (review-route.mjs): changed lines (binary = unbounded), whether it adds a file, whether it
@@ -400,7 +519,7 @@ export function rangeFacts(from, to, config, o) {
 export function protectedKindsOf(adm) {
   const { state, round } = adm;
   const risen = state ? higherRisk(maxRiskOf(state), adm.level) !== maxRiskOf(state) : false;
-  return protectedKindsFor({ state, round, resolutionOnly: adm.resolutionOnly, confirmCount: adm.confirmItems.length, risen });
+  return protectedKindsFor({ state, round, resolutionOnly: adm.resolutionOnly, conflictRound: adm.review.kind === 'conflict', confirmCount: adm.confirmItems.length, risen });
 }
 
 // The routing knobs planRound reads, as the STRICTER of the working-tree config and the trusted base config (the one committed at the PR's fork point): a PR
@@ -524,7 +643,7 @@ export const baseOnlyFindings = () => ({
 export async function recordRound({ adm, findings, roundFields = {}, gate, afterSave, locked = false, routeLock = false }) {
   const { root, ctx, pr, round, base, head, config, dir } = adm;
   const o = { cwd: root };
-  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly };
+  const flags = { baseOnly: adm.baseOnly, resolutionOnly: adm.resolutionOnly, catchUp: adm.catchUp };
 
   const fileCache = new Map();
   const excerptFor = (file, line) => {
@@ -559,6 +678,16 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
     if (adm.resolutionOnly && adm.tryResolution().base !== adm.review.base) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'resolution-changed', message: 'the conflict resolution can no longer be proven while Codex was reviewing; run the round again' });
     }
+    // The catch-up waiver rests on facts of the local state (no accepted item waits for its fix) and on the conflict proof: both are read again on the fresh state and the fresh base branch, and the very range it was shown must still qualify.
+    if (adm.catchUp) {
+      const proven = adm.tryConflict();
+      const again = proven.unavailable === undefined && proven.base === adm.review.base
+        && isCatchUp({ state: fresh, review: adm.review, conflict: proven, largeBinaries: adm.largeBinaries, head }, o)
+        && decisionsPublished({ gh: createGitHub({ cwd: root, env: ctx.env }), pr, state: fresh });
+      if (!again) {
+        throw new Fail(EXIT.USAGE, { ok: false, error: 'catch-up-changed', message: 'the round no longer qualifies as a catch-up round (a ruling or the base branch changed while Codex was reviewing); run the round again' });
+      }
+    }
     if (!fresh && adm.slug === undefined) {
       throw new Fail(EXIT.USAGE, { ok: false, error: 'state-changed', message: '.review/state.json disappeared while Codex was reviewing; run the round again' });
     }
@@ -585,7 +714,7 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
         }
       };
     }
-    const base0 = fresh ?? emptyState({ repo: adm.slug, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
+    const base0 = fresh ? lowerCapTo(fresh, config.review.max_rounds) : emptyState({ repo: adm.slug, host: adm.host, pr, branch: adm.view.headRefName ?? 'HEAD', risk: adm.level, lightLane: adm.lightLane, maxRounds: config.review.max_rounds });
     const ruled = linkDeferredFollowups(reuseRuled(assignIds(findings, round, excerptFor, { contentHash: adm.hashAtHead }), ruledCacheFrom(allItems(base0)), { round }), allItems(base0));
     const reviewer = adm.fable || fresh?.reviewer === 'fable' ? 'fable' : 'judge';
     const reasons = adm.lane.reasons.length > 0 ? adm.lane.reasons : ['reviewed by Fable in an earlier round'];
@@ -594,10 +723,12 @@ export async function recordRound({ adm, findings, roundFields = {}, gate, after
       n: round, fromHead: base, toHead: head, contentHashAtToHead: adm.hashAtHead, items: ruled, risk: adm.level,
       reviewBase: adm.review.base, reviewBaseKind: adm.review.kind, ...(adm.resolutionIneligible === undefined ? {} : { resolutionIneligible: String(adm.resolutionIneligible).split(':')[0] }), forkPoint: adm.forkPoint, trustedConfigSha: adm.trustedConfigSha, ...roundFields, ...(adm.baseOnly ? { baseOnly: true } : {}),
       ...(admission === 'uncounted' ? {} : { admission }), ...(ownerGrant === undefined ? {} : { ownerGrant }),
-      ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map((i) => i.id) } : {}),
+      ...(adm.confirmItems.length > 0 ? { confirmFixed: adm.confirmItems.map(confirmedEntry) } : {}),
       ...(adm.wholePr ? { wholePr: true } : {}),
       ...(adm.escalated ? { escalated: true } : {}),
       ...(adm.resolutionOnly ? { resolutionOnly: true, ...adm.resolutionView } : {}),
+      ...(adm.catchUp ? { catchUp: true } : {}),
+      ...(adm.conflict ? { conflicted: adm.conflict.conflicted, conflictedCount: adm.conflict.conflictedCount, records: adm.conflict.records } : {}),
       ...(reviewer === 'fable' && !adm.baseOnly ? { fableRequired: true, fableReasons: reasons, sensitivePaths: adm.lane.sensitivePaths.slice(0, 50) } : {}),
     });
     writeJson(path.join(dir, 'codex.json'), { findings, items: ruled });
