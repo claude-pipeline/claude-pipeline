@@ -635,7 +635,7 @@ Exit: 0 proven · 1 mismatch · 2 transcript not found / usage.
 
 ## owner-go
 
-click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, run in your own terminal)
+click-to-approve: show the hooks that run on the choice dialog (dialog-hooks) or list them as approved (approve-dialog-hooks, owner only: the usage says how)
 
 ```
 pipeline owner-go dialog-hooks   -> {ok, reason, hookLayersSha256, handlers, offenders, approvedAt, file}
@@ -645,6 +645,7 @@ pipeline owner-go dialog-hooks   -> {ok, reason, hookLayersSha256, handlers, off
 pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, approvedAt}
   Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not
   one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks.
+  Shows the hooks it would list and writes only after you type `approve` at a terminal (no terminal, an empty answer or anything else writes nothing).
   Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.
 ```
 

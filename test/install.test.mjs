@@ -661,6 +661,19 @@ test('the approve-dialog-hooks launcher is shipped executable and the installer 
   assert.ok(Object.hasOwn(readManifest(home).files, rel), 'listed in the manifest');
 });
 
+// R1-B5: a refused approval must not end the window with exit 0 (the closing echo used to decide the status).
+test('the approve-dialog-hooks launcher exits with the command\'s own status', { skip: process.platform === 'win32' || spawnSync('zsh', ['-c', 'true']).status !== 0 }, () => {
+  const fakeHome = scratch('cp-launcher');
+  mkdirSync(join(fakeHome, '.claude', 'pipeline', 'bin'), { recursive: true });
+  const launcher = join(REPO, 'pipeline', 'bin', 'approve-dialog-hooks.command');
+  for (const code of [0, 1]) {
+    writeFileSync(join(fakeHome, '.claude', 'pipeline', 'bin', 'pipeline.mjs'), `process.exit(${code});\n`);
+    const r = spawnSync('zsh', [launcher], { env: { ...process.env, HOME: fakeHome }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    assert.equal(r.status, code, r.stdout + r.stderr);
+    assert.match(r.stdout, code === 0 ? /OK: the dialog hooks are approved/ : /FAILED: the dialog hooks were NOT approved/);
+  }
+});
+
 test('install.sh runs the Node installer (sh wrapper)', { skip: process.platform === 'win32' }, () => {
   const home = newHome({ space: true });
   const r = run(['--claude-home', home, '--source', FIXTURE], { script: join(REPO, 'install.sh'), command: 'sh' });

@@ -10,7 +10,7 @@ import { run, codexCommand } from './proc.mjs';
 import { createGitHub } from './github.mjs';
 import { claudeCodeStatus } from './claude-code-version.mjs';
 import { clickConfigRefusal } from './click-ask.mjs';
-import { APPROVE_DIALOG_HOOKS_STEP, checkDialogHooks } from '../hooks/lib/dialog-hooks.mjs';
+import { approveStepFor, checkDialogHooks } from '../hooks/lib/dialog-hooks.mjs';
 import { CLICK_BUILDS } from '../hooks/lib/owner-go-click.mjs';
 import { evaluateBashForFiles } from '../hooks/lib/files-policy.mjs';
 import { MIN_FABLE, readFloor, readableAllowedIds, standingBypasses } from './model-floor.mjs';
@@ -156,8 +156,9 @@ export async function runPreflight({ cwd, env = process.env, gh = createGitHub({
   // check (that has its own warning above). Warning only: it never changes canMerge, and a check that cannot run says nothing here (clickGate reports it at the ask).
   if (config.ok && cfg && clickConfigRefusal(cfg) === null) {
     try {
-      const hooks = checkDialogHooks({ home: env.HOME || env.USERPROFILE || undefined, cwd: root, projectDirs: [env.CLAUDE_PROJECT_DIR] });
-      if (!hooks.ok) warnings.push(`clicks off: dialog hooks not approved: ${hooks.reason}; the owner types the closing words meanwhile. The owner approves them again: ${APPROVE_DIALOG_HOOKS_STEP}`);
+      const where = { home: env.HOME || env.USERPROFILE || undefined, cwd: root, projectDirs: [env.CLAUDE_PROJECT_DIR] };
+      const hooks = checkDialogHooks(where);
+      if (!hooks.ok) warnings.push(`clicks off: dialog hooks not approved: ${hooks.reason}; the owner types the closing words meanwhile. The owner approves them again: ${approveStepFor(hooks.offenders, where)}`);
     } catch { /* the hooks could not be checked: nothing to warn about */ }
   }
 

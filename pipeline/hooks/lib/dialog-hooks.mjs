@@ -18,9 +18,27 @@ import { readFrontmatter } from './frontmatter.mjs';
 
 export const DIALOG_HOOKS_FILE = 'dialog-hooks.json';
 // The owner step that re-approves the dialog hooks, worded once for every message that names it (click-ask askSkipped, preflight warning, the owner-go refusal). The launcher comes first because a
-// terminal opened from VS Code or Claude counts as inside Claude Code, where the command refuses; a double-click starts a fresh Terminal window outside it (#1219).
+// terminal opened from VS Code or Claude counts as inside Claude Code, where the command refuses; a double-click starts a fresh Terminal window outside it (#1219). Finder hides the .claude folder, so the
+// step says how to reach the file; the command in brackets is the route on any system. The launcher and the command both list the hooks first and write only after the owner types `approve`.
 export const APPROVE_LAUNCHER_REL = '~/.claude/pipeline/bin/approve-dialog-hooks.command';
-export const APPROVE_DIALOG_HOOKS_STEP = `double-click ${APPROVE_LAUNCHER_REL} (or run \`node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks\` in a Terminal window not opened from VS Code or Claude)`;
+const APPROVE_COMMAND = 'node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks';
+export const APPROVE_DIALOG_HOOKS_STEP = `on a Mac, double-click ${APPROVE_LAUNCHER_REL} (Finder hides .claude: choose Go > Go to Folder and paste ~/.claude/pipeline/bin), read the hooks it lists and type approve; or run \`${APPROVE_COMMAND}\` in a Terminal window not opened from VS Code or Claude`;
+
+// The step that can actually repair these offenders (checkDialogHooks().offenders). A hook the approval refuses (not one script, or an unreadable source) cannot be repaired by approving again; a hook
+// from a project folder is invisible to the launcher (it runs from the home folder), so the command is run from that folder; everything else is the launcher step above.
+export function approveStepFor(offenders, { home, cwd = null, projectDirs = [] } = {}) {
+  const list = Array.isArray(offenders) ? offenders : [];
+  if (list.some((o) => o.kind === 'unresolvable' || o.kind === 'unreadable')) {
+    return 'approving cannot list a hook that is not one script (sh -c, npx, inline code, pipes) or a settings file that cannot be read: replace it with one plain script, or keep typing the closing words';
+  }
+  const userRoot = path.join(home ?? accountHome(), '.claude');
+  const inside = (file, dir) => { const r = path.relative(dir, file); return r !== '' && !r.startsWith('..') && !path.isAbsolute(r); };
+  const projectRoots = [cwd, ...projectDirs].filter((d) => typeof d === 'string' && d !== '');
+  if (list.some((o) => typeof o.source === 'string' && !inside(o.source, userRoot) && projectRoots.some((d) => inside(o.source, d)))) {
+    return `that hook lives in a project folder, which the launcher cannot see: in a Terminal window not opened from VS Code or Claude, cd to that project folder, run \`${APPROVE_COMMAND}\`, read the hooks it lists and type approve`;
+  }
+  return APPROVE_DIALOG_HOOKS_STEP;
+}
 export const OWNER_GO_STATE_REL = '.claude/pipeline-state/owner-go';
 const DIALOG_TOOL = 'AskUserQuestion';
 const DIALOG_EVENTS = Object.freeze(['PreToolUse', 'PermissionRequest']);
@@ -490,9 +508,11 @@ export const hookCheck = ({ home, input, env = process.env } = {}) => {
 // Writes the list from what is installed now. Refuses (nothing written) when any source cannot be read or any untrusted handler does not resolve to one script.
 // Also refuses (nothing written, `refused: true`) inside Claude Code: an agent must not approve its own hooks (#273; the owner's admin switch lifts it). `ctx.hasClaudeCodeAncestor` is the process-tree test seam.
 // -> { ok: true, file, hooks, approvedAt } | { ok: false, reason, offenders, refused? }
-export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {} } = {}) {
+// `confirm(hooks)` (the command passes it; a library caller may omit it): called with the list about to be written, after every refusal and before the write; anything but `true` writes nothing
+// and returns { ok: false, declined: true } (#1219: a launch the owner did not start must not approve blind).
+export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {}, confirm = null } = {}) {
   const inside = insideClaudeCode(env, ctx);
-  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); run it in your own terminal`, offenders: [], refused: true };
+  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); a terminal opened from VS Code or Claude counts as inside, so instead: ${APPROVE_DIALOG_HOOKS_STEP}`, offenders: [], refused: true };
   const found = dialogHandlers({ home, cwd, projectDirs, ...(managedPaths ? { managedPaths } : {}) });
   const bad = [
     ...found.errors.map((e) => ({ kind: 'unreadable', text: `dialog hook source ${tilde(e.source, home)} ${e.why}` })),
@@ -511,6 +531,7 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
   }
   hooks.sort(byJson);
   if (!realDirChain(home, OWNER_GO_STATE_REL)) return { ok: false, reason: `${path.join(home, ...OWNER_GO_STATE_REL.split('/'))} is not a real folder`, offenders: [] };
+  if (confirm !== null && confirm(hooks) !== true) return { ok: false, reason: 'not confirmed: nothing was written', offenders: [], declined: true };
   const file = dialogHooksFile(home);
   const approvedAt = new Date(now()).toISOString();
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;

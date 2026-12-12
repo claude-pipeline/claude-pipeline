@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { approveDialogHooks, checkDialogHooks, commandTarget, dialogHandlers, dialogHooksFile, hookCheck, matcherMatchesDialog, resolveCommand, scriptTarget, tilde } from '../pipeline/hooks/lib/dialog-hooks.mjs';
+import { approveDialogHooks, approveStepFor, checkDialogHooks, commandTarget, dialogHandlers, dialogHooksFile, hookCheck, matcherMatchesDialog, resolveCommand, scriptTarget, tilde } from '../pipeline/hooks/lib/dialog-hooks.mjs';
 import { run } from '../pipeline/commands/owner-go.mjs';
 import { toPosix as posix } from '../pipeline/lib/paths.mjs';
 
@@ -382,8 +382,9 @@ test('R2-B1 / R2-F4: the inventory reads an indented root mapping, a bare-CR hoo
 
 // ---- the command ------------------------------------------------------------------------------------------------------------------
 
-const go = (argv, w, { env = {}, ancestor = false } = {}) =>
-  run(argv, { env, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => ancestor });
+// confirmAnswer is the typed-answer seam (#1219): by default the owner "types approve"; a test passes another answer (or null = no terminal) to see nothing written.
+const go = (argv, w, { env = {}, ancestor = false, answer = 'approve' } = {}) =>
+  run(argv, { env, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => ancestor, confirmAnswer: () => answer });
 
 test('owner-go dialog-hooks: read-only status, allowed anywhere', async () => {
   const w = world();
@@ -444,7 +445,7 @@ test('approveDialogHooks refuses inside Claude Code in the function itself (#273
   const a = w.approve({ env: { CLAUDECODE: '1' }, ctx: outside });
   assert.equal(a.ok, false);
   assert.equal(a.refused, true);
-  assert.match(a.reason, /^refused: .*CLAUDECODE=1.*own terminal/);
+  assert.match(a.reason, /^refused: .*CLAUDECODE=1.*counts as inside[\s\S]*approve-dialog-hooks\.command/);
   assert.deepEqual(a.offenders, []);
   const b = w.approve({ env: {}, ctx: { hasClaudeCodeAncestor: () => true } });
   assert.equal(b.refused, true);
@@ -577,4 +578,39 @@ test('#269 R31-B1 (parser defect): a quoted `~/` or a single-quoted $HOME / ${HO
   assert.equal(commandTarget('~/.claude/hooks/x.mjs --flag', o), '/h/.claude/hooks/x.mjs');
   assert.equal(commandTarget('node "$HOME/.claude/hooks/x.mjs"', o), '/h/.claude/hooks/x.mjs');
   assert.equal(commandTarget('node "${HOME}/.claude/hooks/x.mjs"', o), '/h/.claude/hooks/x.mjs');
+});
+
+// #1219: a launch the owner did not start (an agent opening the launcher through the OS) reaches this command with a terminal nobody types in.
+test('owner-go approve-dialog-hooks: only a typed `approve` writes; no terminal, an empty answer or anything else leaves the list untouched', async () => {
+  const w = world();
+  w.settings(hookEntry(`node ${posix(w.script('.claude/hooks/a.mjs'))}`));
+  for (const answer of [null, '', '   ', 'yes', 'y', 'Approve!', 'no']) {
+    const r = await go(['approve-dialog-hooks'], w, { answer });
+    assert.equal(r.exitCode, 1, String(answer));
+    assert.equal(r.output.error, 'not-confirmed');
+    assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/, `nothing written for ${JSON.stringify(answer)}`);
+  }
+  let shown = null;
+  const ok = await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: (hooks) => { shown = hooks; return ' approve\n'; } });
+  assert.equal(ok.exitCode, 0);
+  assert.equal(shown.length, 1, 'the typed answer is asked for with the hooks that would be listed');
+  assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1);
+});
+
+test('approveStepFor: a hook approval refuses is not sent to the launcher; a project-folder hook is approved from that folder; an account hook gets the launcher (#1219)', () => {
+  const w = world();
+  const offendersOf = (file, value) => { w.json(file, value); return w.check().offenders; };
+  const here = { home: w.home, cwd: w.cwd };
+  const userSettings = join(w.home, '.claude', 'settings.json');
+  const inline = offendersOf(userSettings, hookEntry(`sh -c 'true'`));
+  assert.match(approveStepFor(inline, here), /replace it with one plain script/);
+  assert.doesNotMatch(approveStepFor(inline, here), /double-click/);
+  const script = w.script('.claude/hooks/a.mjs');
+  const account = offendersOf(userSettings, hookEntry(`node ${posix(script)}`));
+  assert.match(approveStepFor(account, here), /double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command[\s\S]*Go to Folder/);
+  w.json(userSettings, {});
+  const project = offendersOf(join(w.cwd, '.claude', 'settings.json'), hookEntry(`node ${posix(script)}`));
+  assert.equal(project.length, 1);
+  assert.match(approveStepFor(project, here), /lives in a project folder[\s\S]*cd to that project folder/);
+  assert.doesNotMatch(approveStepFor(project, here), /double-click/);
 });
