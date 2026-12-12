@@ -1991,6 +1991,19 @@ test('#1186 R3-B1: a cancelled non-required check of an earlier attempt neither 
   }
 });
 
+// R4-B2: a completed run with an unknown / null conclusion is never a pass (runState), so a superseded one is promoted like a failure
+test('#1186 R4-B2: a superseded non-required check with a null or unknown conclusion and a finished later attempt fails the wait, not passes it', async () => {
+  for (const conclusion of [null, 'mystery']) {
+    const r = await sim({
+      classic: present('A'), timeline: readyTimeline,
+      checkRuns: [cr('A', 'success', { id: 1 }), cr('Embed probe', conclusion, { id: 2, status: 'completed', check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' })],
+      suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status: 'completed' }],
+    }).run();
+    assert.equal(r.output.verdict, 'failed', `${conclusion}: ${JSON.stringify(r.output)}`);
+    assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['Embed probe', 'unrequired']], String(conclusion));
+  }
+});
+
 // R3-B2: the failure is read from the poll's snapshot but the suite is read fresh; a re-run that posts a higher-id success and finishes
 // in between would make the old failure look current. A promoted failure is confirmed by one more read of the head's check runs first.
 test('#1186 R3-B2: a superseded failure replaced by a re-run success that landed after the snapshot is not reported', async () => {

@@ -88,7 +88,6 @@ export const KNOWN_APP_BOTS = Object.freeze({ 15368: 'github-actions[bot]', 8329
 export const MAX_READ_FAILURES = 5;
 
 const GOOD = new Set(['success', 'neutral']);
-const BAD = new Set(['failure', 'timed_out', 'action_required', 'startup_failure', 'stale']);
 // fail > cancelled > pending > missing / stale-skip / stale-fail / superseded > fresh-skip > pass: the worst producer decides the identity.
 const RANK = { fail: 7, cancelled: 6, pending: 5, missing: 4, 'stale-skip': 4, 'stale-fail': 4, superseded: 4, 'fresh-skip': 2, pass: 1 };
 const isGood = (s) => s === 'pass' || s === 'fresh-skip';
@@ -366,7 +365,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     const producers = [];
     for (const run of latestRuns(obs.checkRuns, identity.name, identity.appId)) {
       let state = await runState(run, pr);
-      if (state === 'superseded' && promote !== null && BAD.has(run.conclusion)) state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
+      if (state === 'superseded' && promote !== null && run.conclusion !== 'cancelled') state = await promote(run); // before the worst producer is picked: a pending / cancelled one ranks above 'superseded'
       producers.push({ state, url: run.html_url ?? null, ...(state === 'pass' ? { at: Date.parse(run.started_at) } : {}) });
     }
     const status = latestStatus(obs.statuses, identity.name);
