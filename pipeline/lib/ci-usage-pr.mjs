@@ -35,7 +35,9 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     const listing = pages(gh, `repos/${slug}/actions/runs?event=pull_request&branch=${encodeURIComponent(branch)}`, undefined, cut('workflow runs'), { key: 'workflow_runs', onBadPage: bad('workflow runs'), onPage: (r) => { totalRuns ??= Number.isFinite(r?.total_count) ? r.total_count : null; } });
     if (totalRuns !== null && totalRuns > listing.length && listing.length < MAX_PAGES * PAGE) { incomplete = true; warnings.push(`pushed-while-ready check: GitHub lists ${totalRuns} workflow runs for this branch but returned ${listing.length} (it caps a search at 1000 results): the PR could not be checked, so no head is named`); }
     // a merge between the PR read above and the listing unlinks every run in it: the PR is read again, and a PR that closed meanwhile is judged as the closed one
-    if (gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state !== 'open') return closed;
+    const again = gh.api('GET', `repos/${slug}/pulls/${pr}`)?.state;
+    if (again === 'closed') return closed;
+    if (again !== 'open') return { warnings: ['pushed-while-ready check: the PR state could not be read: its pushes could not be checked'], noVerdict: true };
     const timeline = pages(gh, `repos/${slug}/issues/${pr}/timeline`, undefined, cut('timeline events'), { onBadPage: bad('timeline events') });
     const commits = pages(gh, `repos/${slug}/pulls/${pr}/commits`, undefined, cut('commits'), { onBadPage: bad('commits') });
     if (incomplete) return { warnings, noVerdict: true };
@@ -45,8 +47,8 @@ export async function pushedWhileReadyOf({ root, gh, pr }) {
     // a branch name can have been used by an earlier PR, or by a PR from another fork: only the runs since this one was created count, and of those only the ones GitHub linked to this PR
     const sinceCreated = listing.filter((r) => Date.parse(r.created_at) >= created);
     const runs = sinceCreated.filter((r) => (r.pull_requests ?? []).some((p) => p?.number === pr));
-    // runs since this PR was created, none of them linked to any PR: they were read while the PR was not open (closed and reopened between the reads), so nothing can be judged
-    if (sinceCreated.length > 0 && !sinceCreated.some((r) => (r.pull_requests ?? []).length > 0)) { warnings.push('pushed-while-ready check: none of the workflow runs since the PR was created is linked by GitHub to a PR (they were read while the PR was not open): its pushes could not be checked'); return { warnings, noVerdict: true }; }
+    // none of the runs since this PR was created is linked to it while some are linked to no PR: they were read while the PR was not open (closed and reopened between the reads), so nothing can be judged (a run linked to another PR does not change that)
+    if (runs.length === 0 && sinceCreated.some((r) => (r.pull_requests ?? []).length === 0)) { warnings.push('pushed-while-ready check: none of the workflow runs since the PR was created is linked by GitHub to this PR, and some are linked to no PR (they were read while the PR was not open): its pushes could not be checked'); return { warnings, noVerdict: true }; }
     // an unlinked run on a head makes "the first run of that head came while the PR was ready" unprovable (that run may be the first): such heads are left out and counted
     const unlinkedHeads = new Set(sinceCreated.filter((r) => (r.pull_requests ?? []).length === 0 && r.head_sha).map((r) => r.head_sha));
     const found = pushedWhileReady({ pr: { createdAt: pull.created_at, draft: pull.draft === true, baseRef: pull.base?.ref, baseRepo: pull.base?.repo?.full_name }, timeline, commits, runs });

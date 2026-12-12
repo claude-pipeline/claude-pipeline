@@ -268,3 +268,25 @@ test('R2-B2: runs since the PR was created that GitHub linked to no PR at all (c
   assertExit(r2, 0, r2.stderr + r2.stdout);
   assert.match(r2.json.warnings.join('\n'), /none of the workflow runs since the PR was created/);
 });
+
+test('R3-B1: runs unlinked by a close and reopen stay no verdict when the listing also holds a run linked to ANOTHER open PR on the branch name', () => {
+  // failure caught: the guard accepted a link to any PR, so #13's run made the listing look conclusive, no run was this PR's, and the clean empty result erased the earlier line
+  const other = run(7, sha('d'), T('10:35'), { pull_requests: [{ number: 13 }] });
+  const fake = gh({ runs: [...unlinked, other], pullSeq: ['open', 'open'], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R3-S1/S2: a PR re-read that answers no state with an EMPTY run listing keeps the earlier line and says the state could not be read, not that the PR closed', () => {
+  // failure caught: a revert of the re-read to `=== "closed"` erases the line when no run guard can fire; an unreadable state was reported as "merged or closed"
+  const fake = gh({ runs: [], pullSeq: ['open', undefined], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+  const bare = gh({ runs: [], pullSeq: ['open', undefined], comments: [] });
+  const r2 = summary(true, bare);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.match(r2.json.warnings.join('\n'), /the PR state could not be read/);
+  assert.doesNotMatch(r2.json.warnings.join('\n'), /no longer open/);
+});
