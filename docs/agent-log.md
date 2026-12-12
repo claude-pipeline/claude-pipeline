@@ -486,3 +486,4 @@ full record.
 - 2026-12-12 · #1237 · Auto-update installs between steps: an idle open review no longer holds it back · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1194 runs (397 high)
 - 2026-12-12 · #1246 · Approving dialog hooks from one project keeps other projects' approvals (#1223) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1205 runs (400 high)
 - 2026-12-12 · #1226 · Pipeline marks the issues a PR builds as in-progress (#1160) · risk high · rounds 10 · arbiter 10 (fix-verify 6, opus 8) · substitute 4 · awaiting-owner-merge · Codex 7d: 1205 runs (400 high)
+- 2026-12-12 · #1251 · A cancelled CI check no longer counts as passed (#1210) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1207 runs (400 high)
