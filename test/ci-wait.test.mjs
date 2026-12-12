@@ -918,7 +918,11 @@ test('real same-suite re-runs (PR 1599, PR 1617): the later run has the larger i
 
 test('the same name from two apps: a pin picks its app; an unpinned identity takes the worst of both', async () => {
   const runs = [cr('build', 'success', { id: 10, app: { id: 1 } }), cr('build', 'failure', { id: 11, app: { id: 2 } })];
-  assert.equal((await sim({ classic: present(pin('build', 1)), checkRuns: runs }).run()).output.verdict, 'passed');
+  // the pin covers app 1 only: app 2's current failure of the same name is judged by no required identity, so it is an unrequired failure (#1186 R1-B1)
+  const pinned = await sim({ classic: present(pin('build', 1)), checkRuns: runs }).run();
+  assert.equal(pinned.output.verdict, 'failed');
+  assert.deepEqual(pinned.output.failures.map((f) => [f.name, f.source]), [['build', 'unrequired']]);
+  assert.equal((await sim({ classic: present(pin('build', 1)), checkRuns: [runs[0]] }).run()).output.verdict, 'passed');
   assert.equal((await sim({ classic: present(pin('build', 2)), checkRuns: runs }).run()).output.verdict, 'failed');
   const unpinned = await sim({ classic: present('build'), checkRuns: runs }).run();
   assert.equal(unpinned.output.verdict, 'failed');
@@ -1894,4 +1898,33 @@ test('#1186: a pending, cancelled or skipped non-required check never changes th
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
   assert.equal(s.elapsed(), 0);
+});
+
+// R1-B1: a required pin covers its own app's producers only. A failing status of the same name from a creator that is not the pinned
+// app's known bot is never counted by the required evaluation, so it must be judged as an unrequired failure; the pinned bot's own
+// failing status is the required path's, never doubled.
+test('#1186 R1-B1: a failing status from a non-pinned creator of a pinned name is an unrequired failure; the pinned app\'s own bot is judged as required', async () => {
+  const world = (login) => ({ classic: present(pin('build', ACTIONS)), checkRuns: [cr('build', 'success', { id: 1 })], statuses: [st('build', 'failure', login, { id: 2, created_at: '2026-01-01T12:01:00Z' })], timeline: readyTimeline });
+  const other = await sim(world('some-other-ci')).run();
+  assert.equal(other.output.verdict, 'failed', JSON.stringify(other.output));
+  assert.deepEqual(other.output.failures.map((f) => [f.name, f.source]), [['build', 'unrequired']]);
+  const bot = await sim(world('github-actions[bot]')).run();
+  assert.equal(bot.output.verdict, 'failed');
+  assert.equal(bot.output.failures[0].source, undefined, 'the pinned bot is the required check\'s own producer');
+});
+
+// R1-B3: a failure of attempt 1 that a LATER attempt of the same workflow run never re-ran (a partial re-run of other jobs) stands
+// once that run has finished, as it does for a required check ("superseded by a newer attempt that never reported"); while the later
+// attempt is still running it may yet replace the failure, so it is not counted.
+test('#1186 R1-B3: an unrequired failure superseded by a finished later attempt that never re-ran it is failed; with that attempt still running it is not', async () => {
+  const world = (status) => ({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Embed probe', 'failure', { id: 2, check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status }],
+  });
+  const done = await sim(world('completed')).run();
+  assert.equal(done.output.verdict, 'failed', JSON.stringify(done.output));
+  assert.deepEqual(done.output.failures.map((f) => [f.name, f.source]), [['Embed probe', 'unrequired']]);
+  const running = await sim(world('in_progress')).run();
+  assert.equal(running.output.verdict, 'passed', JSON.stringify(running.output));
 });
