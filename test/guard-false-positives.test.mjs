@@ -68,6 +68,14 @@ const allowBoth = (command, spec, o) => {
   assert.equal(r.files.decision, 'allow', `files: ${command} -> ${r.files.reason}`);
 };
 
+// refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the files guard refuses a line whose eval / source text comes from a command that is no known env tool; guard-git still allows it.
+const refusedBy807 = (command, spec, o) => {
+  const r = both(command, spec, o);
+  assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
+  assert.equal(r.files.decision, 'deny', `files: ${command}`);
+  assert.match(r.files.reason ?? '', /live database:/, command);
+};
+
 const SPEC = { 'f.sh': 'bad', 'ok.sh': 'ok', 'x.sh': 'ok', 'f.txt': 'bad' };
 // JS text a shell cannot lex (a `(` glued to a word, an apostrophe): what a test file holds
 const JS = "// it's a test (not shell)\ndescribe('suite', () => {\n  it('works', () => { expect(a(1)).toBe(2) })\n})\n";
@@ -184,11 +192,13 @@ test('C: the real-home verdict is computed once per evaluation (many shells, one
 test('D: regex and sed programs quoted in a producer are not candidate scripts', () => {
   for (const c of [
     'eval "$(supabase status -o env | grep -E \'^(API_URL|SERVICE_ROLE_KEY)=\')"',
+  ]) allowBoth(c, SPEC);
+  for (const c of [
     "source <(grep -E '^(A|B)=' .env.local | head -1)",
     "source <(grep X .env | sed 's/^/export /')",
     'source <(sed -n "/^DIR=/,/^}/p" ok.sh | sed "s|a|b|")',
     "eval $(grep '^[A-Z_]*=' .env | cut -d: -f2-)",
-  ]) allowBoth(c, SPEC);
+  ]) refusedBy807(c, SPEC);
 });
 
 test('D: a file operand of a computed producer is still judged; an unquoted unresolvable pattern is still refused', () => {
@@ -221,7 +231,7 @@ test('D: producers that read files nobody names are unknown; quoted patterns of 
   denyBoth("sed -e p 'f*.sh' | sh", SPEC);
   denyBoth("eval \"$(grep -h '' --include='*.sh' f.sh)\"", SPEC);
   // without a guarded word on the line an unbounded producer alone is fine
-  allowBoth("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
+  refusedBy807("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
 });
 
 // ---- E: arithmetic expansion ----------------------------------------------------------------------------------------------------
@@ -504,4 +514,9 @@ test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal t
     "gh issue comment 1 -R o/r --body '$X' --title \"$X\"", 'gh issue create -R o/r --title "t" --body-file "/lit/$X.md"']) {
     assert.equal(gitOf(cmd, opts).decision, 'deny', cmd);
   }
+});
+
+// #860: a log-file redirect before and after an xargs that reads a file list and runs a literal program is not a program the line hides (a false refusal would stop the owner's `xargs -n1 node --check` syntax sweep)
+test('#860: echo >> log; xargs -n1 node --check < files.txt; echo >> log is allowed', () => {
+  allowBoth('echo checking >> run.log; xargs -n1 node --check < files.txt; echo done >> run.log', SPEC);
 });
