@@ -145,7 +145,7 @@ test('R2-B4: the default runner hands the SQL to a real child as a regular file 
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.stdout, String(text.length));
   assert.deepEqual(readdirSync(dir), [], 'the SQL file is unlinked before the child runs');
-  // R3-B2 (failure caught: a same-user process opening the file for writing before the unlink and changing the SQL after the byte check): nothing but the creating descriptor can write it, so a reopen for writing is refused (Linux reopens through /proc/self/fd and honours the mode; a macOS /dev/stdin is a dup of the read-only descriptor, which refuses anyway)
+  // R3-B2 / R4-B1 (failure caught: a same-user process opening the file, for reading too, before the unlink and later changing its mode and rewriting the SQL after the byte check): the name is created with mode 0000 so no other open can succeed, unlinked at once, and set to 0400 only after the check, so a reopen for writing is refused (Linux reopens through /proc/self/fd and honours the mode; macOS /dev/stdin is a dup of the descriptor)
   if (process.getuid?.() !== 0) {
     const writer = "let c = 'opened'; try { require('fs').closeSync(require('fs').openSync('/dev/stdin', 'r+')); } catch (e) { c = e.code; } process.stdout.write(c);";
     const w = defaultSupabase.run(process.execPath, ['-e', writer], { cwd: dir, env: process.env, replaceEnv: true, input: 'select 1;\n', timeoutMs: 20_000, maxBuffer: 1 << 20 });

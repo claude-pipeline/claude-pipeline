@@ -4,7 +4,7 @@
 // `apply` (#1190) runs the committed migration file itself once the owner's go (click or typed) or auto-apply admits it: the bytes come from the git object, so no SQL is ever retyped into a tool call.
 // `auto-log` lists the migration attempts the guard recorded for projects whose owner switched auto-apply on (read-only).
 // `catalog` prints the fixed catalog look-up SQL that execute_sql may run on a live project without a go (hooks/lib/live-db-catalog.mjs). Both only read: neither applies anything.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fchmodSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,22 +64,21 @@ export const defaultSupabase = {
 
 // R2-B4: the CLI is given `-f /dev/stdin`, which it OPENS BY PATH. Node's `input` makes the child's stdin a socketpair, and Linux cannot reopen a socket by path (ENXIO), so the text is handed over as a regular file instead: made in the
 // private run directory, opened, unlinked at once, and passed as the child's stdin. No path holds the bytes any more, and a reopen of /dev/stdin (macOS: a dup, Linux: /proc/self/fd/0) reads the same unlinked file from its start.
-// R3-B2: the file is created exclusive with mode 0400 and unlinked BEFORE the bytes are written: this process holds the only writable descriptor (any later open for writing is refused by the mode, and no name is left to open), so a writer
-// cannot have kept a descriptor from before the unlink. (A same-user process that wins a chmod race on the random name in the 0700 directory, or ptraces this one, is the residual in docs/cli.md.)
+// R4-B1: the file is created exclusive with mode 0000 and read+write on the creating descriptor, and unlinked at once: while the name exists nothing can open it (not even for reading, so no one keeps a descriptor to chmod and rewrite later), and
+// after the unlink no name is left. The bytes are written and read back through that one descriptor, and only then is it set to 0400, so a reopen of /dev/stdin works for the child but never for writing. (ptrace of this process, or root, is the residual in docs/cli.md.)
 function runWithStdin(file, args, opts) {
   if (typeof opts?.input !== 'string') return runProcess(file, args, opts);
   let fd = null;
   try {
     const name = path.join(opts.cwd, `stdin-${randomBytes(8).toString('hex')}`);
-    const w = openSync(name, 'wx', 0o400);
-    try {
-      fd = openSync(name, 'r');
-      unlinkSync(name);
-      writeSync(w, opts.input);
-    } finally { closeSync(w); }
+    fd = openSync(name, 'wx+', 0o000);
+    unlinkSync(name);
+    // positional reads and writes: the descriptor's own offset stays at 0, where the child (a macOS dup of it) starts reading
+    writeSync(fd, opts.input, 0);
     const want = Buffer.from(opts.input, 'utf8');
     const got = Buffer.alloc(want.length + 1);
     if (readSync(fd, got, 0, got.length, 0) !== want.length || !got.subarray(0, want.length).equals(want)) throw new Error('the bytes written are not the bytes read back');
+    fchmodSync(fd, 0o400);
   } catch (err) {
     if (fd !== null) closeSync(fd);
     return { code: 1, stdout: '', stderr: `the SQL could not be handed to the CLI (${String(err?.message ?? err).split('\n')[0]}): nothing was run`, timedOut: false, overBuffer: false, signal: null, pid: null };
