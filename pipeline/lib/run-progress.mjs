@@ -71,14 +71,30 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // A retry re-runs the READ and the build (re-read, build, resumed stamp), so a wait of up to a minute never leaves a body built on a comment another writer has since changed (#276).
 // A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
+// A summary comment another writer created between this read and the write (an absent read, then one found at the last lookup) is a 'summary-changed' conflict from writeSummaryComment: the
+// read and the build run again on it (the body built on the absent read is never written over it). The run-resumed event of the first pass is not posted twice.
+// Only a record BUILDER is re-run: a ready-made record object cannot take the winner's tasks and history into account, so the conflict goes up for it. What the last lookup saw is not forgotten:
+// an unreadable (invalid) record, or a resumed mark, it found becomes the `firstRead` of the rebuild, so a healthy-looking re-read cannot hide it (the rebuild stamps it and posts the event).
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
   const read = () => {
     const fresh = readSummaryComment(gh, pr, { prNode });
     if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
-    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead }) };
+    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead: seen }) };
   };
-  const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
-  return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent });
+  let skip = skipResumedEvent;
+  let seen = firstRead;
+  for (let attempt = 1; ; attempt += 1) {
+    const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
+    try {
+      return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent: skip, retry });
+    } catch (err) {
+      if (err?.code !== 'summary-changed' || attempt >= 3 || typeof record !== 'function') throw err;
+      skip ||= Boolean(out.resumed);
+      const found = err.found;
+      if (found?.status === 'unsupported') throw new Error(UNSUPPORTED); // a newer-version record the last lookup saw is refused like one the read saw
+      if (found?.status === 'invalid' || (found?.status === 'ok' && found.record?.resumed)) seen = found;
+    }
+  }
 }
 
 // The record to write on the fresh read `fresh`, with the resumed stamp when the read or the caller's first read was unreadable. -> { out, warnings }
@@ -99,7 +115,7 @@ function buildRecord({ fresh, record, host, now, firstRead }) {
 }
 
 // The event post and the write of the record built on `fresh`: one pass, never retried.
-function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent }) {
+function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent, retry }) {
   let eventPosted = false;
   const postEventFor = (r) => {
     if (r.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
@@ -109,7 +125,7 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
   };
   postEventFor(out);
   try {
-    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
     // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
@@ -164,7 +180,7 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
-    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
   }
 }
 

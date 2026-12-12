@@ -186,20 +186,22 @@ function fmtModels(p) {
 }
 
 function outliersSection(entries, modelProofs, state) {
+  // `rows`: the item lines with the round they belong to; `out`: the owner and grant lines (with the model proofs, fitted ahead of them). They are fitted apart (fitList), so a proof never takes a kept-in-full place of a ruling.
+  const rows = [];
   const out = [];
   const arbitrated = entries.filter(({ item }) => item.arbiter);
-  for (const { item } of unique(arbitrated)) {
+  for (const { item, n } of unique(arbitrated)) {
     const a = item.arbiter;
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${a.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
+    rows.push({ n, text: `- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${a.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}` });
   }
-  for (const { item } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
+  for (const { item, n } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
     const j = item.judge;
     const decision = item.final?.decision ?? j.decision;
     const strong = item.bucket === 'BLOCKING' && (j.decision === 'REJECT' || j.decision === 'FOLLOW-UP');
     const closeCall = item.final?.by !== 'test' && decision === 'REJECT' && j.confidence !== 'high';
     if (!strong && !closeCall) continue;
     const settled = item.final ? `final: ${line(item.final.decision ?? 'unknown')} by ${line(item.final.by)}` : 'final: pending';
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${settled} _(${strong ? 'strong disagreement' : 'close call'})_`);
+    rows.push({ n, text: `- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${settled} _(${strong ? 'strong disagreement' : 'close call'})_` });
   }
   for (const { item } of unique(entries.filter(({ item: i }) => i.final?.ownerQuote))) {
     const deferral = isPlainOwnerDeferral(item.final) ? ` (deferral of the ${line(item.final.ownerDeferral.accepted, 20)}'s ACCEPT, not fixed)` : '';
@@ -208,10 +210,13 @@ function outliersSection(entries, modelProofs, state) {
   for (const g of grantedRounds(state)) {
     out.push(`- Owner (chat) granted ${grantLabel(g)} - "${line(g.quote, 300)}"`);
   }
-  for (const p of modelProofs) {
-    out.push(`- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
-  }
-  return out.length ? out.join('\n') : '_None_';
+  // The model proofs come FIRST in the fitted list: fitList shortens and drops from the front, so over the side budget the proofs go before any owner ruling or grant.
+  const proofs = modelProofs.map((p) => `- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
+  // Over budget, the item lines are ordered by round (stable) first, so the entries that stay in full are the newest rounds', not whichever kind was listed last.
+  const byRound = rows.map((r) => r.text);
+  const items = listSize(byRound) <= LIST_BUDGET ? byRound : fitList(rows.map((r, i) => [r, i]).sort((a, b) => (Number(a[0].n) || 0) - (Number(b[0].n) || 0) || a[1] - b[1]).map(([r]) => r.text));
+  const all = [...items, ...fitList([...proofs, ...out], { budget: SIDE_BUDGET })];
+  return all.length ? all.join('\n') : '_None_';
 }
 
 // A follow-up becomes a link only when the URL is plainly a github.com one (no spaces, brackets,
@@ -222,14 +227,14 @@ const GITHUB_URL = /^https:\/\/github\.com\/[^\s()<>[\]@]*$/;
 function followupLine(f, fallbackItem) {
   if (typeof f === 'string') return `- ${line(f)}`;
   const rawUrl = f.url ?? null;
-  const url = typeof rawUrl === 'string' && GITHUB_URL.test(rawUrl) ? rawUrl : null;
+  const url = typeof rawUrl === 'string' && rawUrl.length <= 300 && GITHUB_URL.test(rawUrl) ? rawUrl : null; // a longer one is shown as the same bounded non-link as any other URL, so one entry never outgrows the list
   const title = f.title ?? fallbackItem?.title ?? (f.number ? `#${f.number}` : (rawUrl ?? 'follow-up'));
   const label = line(title, 100).replace(/[[\]]/g, '');
   const id = f.id ?? fallbackItem?.id;
   // Not a link: show it in a code span so it can neither autolink nor carry markdown of its own.
-  const shown = rawUrl ? ` — \`${line(rawUrl).replace(/`/g, "'")}\`` : '';
+  const shown = rawUrl ? ` — \`${line(rawUrl, 300).replace(/`/g, "'")}\`` : '';
   const text = url ? `[${label}](${url})` : `${label}${shown}`;
-  return `- ${id ? `**${line(id)}** ` : ''}${text}`;
+  return `- ${id ? `**${line(id, 60)}** ` : ''}${text}`;
 }
 
 function followupsSection(entries, followups) {
@@ -241,7 +246,37 @@ function followupsSection(entries, followups) {
     );
   }
   if (lines.length === 0) return '_None_';
-  return [...lines, '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+  return [...fitList(lines, { cut: false }), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+}
+
+// The summary comment must fit GitHub's 65,536 characters beside the status block and the encoded run record, and the generated lists grow with every review round (#1185).
+// Each list gets a budget: when its entries (oldest first) do not fit, the newest few stay (cut at a generous length), the older ones are cut to one short line, and when even
+// the short lines do not fit the oldest are left out, with a visible note that counts what really changed. `cut: false` (follow-up entries: a cut would break their link or code span)
+// never cuts a line: the oldest are left out whole. Only these human-readable lists are shortened; the record marker is never touched.
+const LIST_BUDGET = 10000;
+const SIDE_BUDGET = 4000; // the owner, grant and model-proof lines of the Outliers section, fitted apart from its item lines
+const KEEP_FULL = 3;
+const KEEP_MAX = 2500;
+const SHORT_ENTRY = 200;
+
+const listSize = (ls) => ls.reduce((n, l) => n + l.length + 1, 0);
+const entriesText = (n) => `${n} ${n === 1 ? 'entry' : 'entries'}`;
+
+function fitList(lines, { budget = LIST_BUDGET, cut = true } = {}) {
+  if (listSize(lines) <= budget) return lines;
+  const original = [...lines];
+  const shown = [...lines];
+  if (cut) {
+    const keepFrom = Math.max(0, shown.length - KEEP_FULL);
+    for (let i = keepFrom; i < shown.length; i += 1) shown[i] = clip(shown[i], KEEP_MAX);
+    for (let i = 0; i < keepFrom && listSize(shown) > budget; i += 1) shown[i] = clip(shown[i], SHORT_ENTRY);
+  }
+  let dropped = 0;
+  while (dropped < shown.length && listSize(shown.slice(dropped)) > budget) dropped += 1;
+  const kept = shown.slice(dropped);
+  const changed = kept.filter((l, i) => l !== original[dropped + i]).length;
+  const what = [dropped > 0 ? `${dropped} older ${dropped === 1 ? 'entry' : 'entries'} left out` : null, changed > 0 ? `${entriesText(changed)} shortened` : null].filter(Boolean);
+  return [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
 }
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
@@ -261,11 +296,11 @@ export function summarySections(state, { outcome, built, followups = [], modelPr
     '',
     section('### What was built', (built ? defuse(String(built).trim()) : '_Not provided_') + (typeof testsAdded === 'string' && testsAdded !== '' ? `\n\n${line(testsAdded)}` : '')),
     '',
-    section('### Suggestions implemented', implemented.length ? implemented.join('\n') : '_None_'),
+    section('### Suggestions implemented', implemented.length ? fitList(implemented).join('\n') : '_None_'),
     '',
     section('### Follow-up issues', followupsSection(entries, followups)),
     '',
-    section('### Rejected ideas', rejected.length ? rejected.join('\n') : '_None_'),
+    section('### Rejected ideas', rejected.length ? fitList(rejected).join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
     ...(ciNote ? ['', line(ciNote)] : []),

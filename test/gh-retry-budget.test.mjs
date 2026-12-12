@@ -54,12 +54,12 @@ test('R1-F1: upsertComment retries only with { retry: true }', () => {
   assert.ok(on.waits.length > 0);
 });
 
-test('R1-F1: writeSummaryComment passes its retry option on to upsertComment', () => {
+test('R1-F1: writeSummaryComment never passes a retry option to the upsert write (retry only waits out the last lookup)', () => {
   const seen = [];
   const gh = { viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b, opts) => { seen.push(opts); return { id: 1, url: 'u', action: 'created' }; } };
   writeSummaryComment(gh, 4, { sections: 'x', retry: true });
   writeSummaryComment(gh, 4, { sections: 'x' });
-  assert.deepEqual(seen, [{ retry: true }, undefined]);
+  assert.deepEqual(seen, [undefined, undefined]);
 });
 
 test('R1-F2: two rate-limited operations on one gh instance never sleep more than 100 s together', () => {
@@ -72,8 +72,8 @@ test('R1-F2: two rate-limited operations on one gh instance never sleep more tha
   assert.ok(total <= 100_000, `slept ${total} ms in total`);
 });
 
-// After main's #396 the summary writer edits the comment it just read (updateComment) instead of upserting: the retry choice must reach that path too,
-// or `P summary` / `comment --kind summary` / `checkpoint` stop waiting out a limit once the comment exists, and the recorder must still never sleep on it.
+// After main's #396 the summary writer edits the comment it just read (updateComment) instead of upserting. The retry choice reaches only the last lookup before an absent-read write (summary-comment.test.mjs):
+// the PATCH itself is never retried (it may have landed; the command is re-run, re-reading first, #276), and the recorder must never sleep on it.
 const SUMMARY = '<!-- claude-pipeline:summary -->';
 const mkExisting = () => {
   const calls = [];
@@ -104,13 +104,13 @@ test('updateComment retries only with { retry: true }', () => {
   assert.ok(on.waits.reduce((a, b) => a + b, 0) <= 100_000);
 });
 
-test('writeRunRecord (via writeSummaryComment) passes retry to updateComment when the comment exists; the run recorder never sleeps on it', () => {
+test('writeSummaryComment never passes a retry option to updateComment, with or without retry; the run recorder never sleeps on it', () => {
   const seen = [];
   const existing = { viewer: () => 'me', listComments: () => [{ id: 7, body: `${SUMMARY}\n\nold`, user: { login: 'me' } }] };
   const gh = { ...existing, updateComment: (id, m, b, opts) => { seen.push([id, opts]); return { id, url: 'u', action: 'updated' }; } };
   writeSummaryComment(gh, 4, { sections: 'x', retry: true });
   writeSummaryComment(gh, 4, { sections: 'x' });
-  assert.deepEqual(seen, [[7, { retry: true }], [7, undefined]]);
+  assert.deepEqual(seen, [[7, undefined], [7, undefined]]);
 
   const { gh: real, waits, patches } = mkExisting();
   const recorder = createRunRecorder({ gh: real, pr: 4 });
