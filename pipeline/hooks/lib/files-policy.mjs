@@ -4113,9 +4113,13 @@ function findDbRefsWrite(cmds, raw) {
 // the hook from agent_id / the transcript path); only the main session runs it. A child process that is not a Claude call is the documented residual.
 const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
 
-// #1217: a command whose head is known to start no other program (the NON_RUNNERS idea, plus git) only names `pipeline` as an argument: `git grep -e pipeline -e live-db -e apply`, `rg -e pipeline -e 'live-db\s+apply' docs`.
+// #1217: a command whose head is known to start no other program (the NON_RUNNERS idea) only names `pipeline` as an argument: `rg -e pipeline -e 'live-db\s+apply' docs`. `git` counts only for a read-only
+// subcommand written right after it (GIT_READ_ONLY, plus grep): `git bisect run`, `git rebase -x`, `git submodule foreach`, and `-c alias.x=!…` before the subcommand all run commands.
 // Any other head may launch the CLI (`mise exec --`, `gtimeout 600 node …`, `node --env-file-if-exists .env …/pipeline.mjs`), so it keeps the any-word match.
-const namesOnly = (argv) => { const n = baseOf(argv[0] ?? ''); return NON_RUNNERS.has(n) || n === 'git'; };
+const namesOnly = (argv) => {
+  const n = baseOf(argv[0] ?? '');
+  return n === 'git' ? GIT_READ_ONLY.has(argv[1]) || argv[1] === 'grep' : NON_RUNNERS.has(n);
+};
 
 function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
@@ -4125,7 +4129,7 @@ function findLiveDbApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
-    } else if (c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true;
+    } else if ((c.raw.includes('\\') || baseOf(c.argv[0] ?? '') === 'git') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true; // (a git runner takes the command as ONE quoted word: `git rebase -x 'pipeline live-db apply'`)
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }

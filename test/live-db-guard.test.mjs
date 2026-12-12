@@ -1608,6 +1608,11 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     'node --no-warnings /abs/path/pipeline.mjs live-db apply --pr 3',
     'cd /repo && pipeline live-db apply --pr 3',
     'env X=1 pipeline live-db apply --pr 3',
+    // Failure caught: a git subcommand that runs a command (or an alias / -c that does) hiding the CLI behind the git head
+    'git bisect run pipeline live-db apply --pr 3',
+    `git rebase -x 'pipeline live-db apply' main`,
+    'git submodule foreach pipeline live-db apply',
+    `git -c alias.x='!pipeline live-db apply' x`,
     // Failure caught: a launcher the parser does not unwrap, or a node option value before the script, hiding the CLI from the refusal
     'mise exec -- pipeline live-db apply --pr 3',
     'gtimeout 600 node /abs/path/pipeline.mjs live-db apply --pr 3',
