@@ -26,7 +26,7 @@ const MAX_BYTES = 64 * 1024;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}(?:\/[A-Za-z0-9._-]{1,100}){0,2}$/;
 
 const lineFor = (status) => {
-  if (status.state === 'behind') return 'pipeline update available — installs automatically when no review is running';
+  if (status.state === 'behind') return 'pipeline update available — installs automatically when no pipeline step or job is running';
   if (status.state === 'deferred-by-review') {
     // Only a fixed reason code picks the wording (never free text): the other deferrals are not a review.
     if (status.deferReason === 'deadline') return 'pipeline update waiting: the check for running reviews did not finish in time, it will retry';
@@ -35,9 +35,11 @@ const lineFor = (status) => {
     // A scan that could not look is not a review: fixed text keyed on the kind (the detail is free text and is never printed).
     if (held.length > 0 && held.every((d) => d.kind === 'scan-error')) return 'pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why';
     const by = Array.isArray(status.deferredBy) ? status.deferredBy.find((d) => d && typeof d === 'object' && d.kind !== 'scan-error' && typeof d.repo === 'string' && REPO_RE.test(d.repo)) : null;
-    if (by && Number.isSafeInteger(by.pr) && by.pr > 0) return `pipeline update waiting on a review in ${by.repo} #${by.pr}`;
-    if (by) return `pipeline update waiting on a review in ${by.repo}`;
-    return 'pipeline update waiting on a running review';
+    // The blocker's kind (a fixed code) picks the noun: an unfinished merge-queue record and a running job are not a pipeline step.
+    const what = by?.kind === 'queue-record' ? 'an unfinished merge' : by?.kind === 'job' ? 'a running job' : 'a running pipeline step';
+    if (by && Number.isSafeInteger(by.pr) && by.pr > 0) return `pipeline update waiting on ${what} in ${by.repo} #${by.pr}`;
+    if (by) return `pipeline update waiting on ${what} in ${by.repo}`;
+    return 'pipeline update waiting on a running pipeline step or job';
   }
   return 'pipeline update needs you: run pupdate';
 };

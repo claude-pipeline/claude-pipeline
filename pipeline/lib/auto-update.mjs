@@ -6,7 +6,9 @@
 //   current and unmodified            -> nothing at all (silent, exit 0)
 //   behind main                       -> download main, run its installer with --require-no-live-reviews and --expect-installed <sha>
 //     installed                       -> notify "pipeline updated to <sha7> (<PR title>)"
-//     deferred (a review is live)     -> exit 0, one log line naming what is live; retried every run. Deferred for more than 24 h
+//     deferred (work is in flight)    -> exit 0, one log line naming what is live; retried every run. "In flight" = a pipeline command or detached job running at that
+//                                        moment, a held lock, a merge-queue record (live-work-scan.mjs); a session sitting BETWEEN commands does not defer (owner
+//                                        decision 2026-12-13: its open review continues on the new install at its next command). Deferred for more than 24 h
 //                                        (wall clock, from the first deferral; a clock that jumps backwards starts the count again) -> ONE notice
 //                                        naming the lease holders
 //     installed copy changed meanwhile (an owner edit, a manual install: the installer's expect-installed-mismatch) -> nothing written;
@@ -183,7 +185,7 @@ export function composeNotice({ head: head0, cause: cause0, action }) {
 }
 
 export function describeLive(by) {
-  if (!by.length) return 'a review is live';
+  if (!by.length) return 'a pipeline step or job is running';
   // An entry with no PR (a job, a held state or merge lock) is only told apart by its detail, so that follows it.
   const named = (b) => [b.repo ?? b.what ?? b.kind ?? 'a review', b.pr != null ? `#${b.pr}` : null, b.worktree ? `(${b.worktree})` : null].filter(Boolean).join(' ');
   const one = (b) => (b.kind === 'scan-error' ? `could not check (${b.detail ?? b.repo ?? b.worktree ?? 'scan-error'})` : b.pr == null && b.detail ? `${named(b)}: ${b.detail}` : named(b));
@@ -349,7 +351,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
       const cause = dreason === 'live' ? describeLive(by) : (o.message || dreason);
       const unchecked = dreason === 'live' && onlyScanErrors(by); // could not look: not a running review
       const message = unchecked ? `main ${sha7(sha)} deferred: could not check for running reviews: ${scanDetail(by)}`
-        : dreason === 'live' ? `main ${sha7(sha)} waits for a live review: ${cause}` : `main ${sha7(sha)} deferred (${dreason}): ${cause}`;
+        : dreason === 'live' ? `main ${sha7(sha)} waits while a pipeline step or job is running: ${cause}` : `main ${sha7(sha)} deferred (${dreason}): ${cause}`;
       let streakTold;
       if (dreason === 'live') state = carried;
       else {
@@ -370,7 +372,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
           const { pointer, fallbacks } = recoveryPointer(by, { leases: leasesCommand(home), statusPath });
           const tail = `run in your own terminal: ${command}`;
           const n = unchecked ? composeNotice({ head: `${waiting}: could not check for running reviews:`, cause: scanDetail(by), action: { lead: 'Fix that', hintLead: 'Fix that: ', hints, tail, pointer, fallbacks } })
-            : dreason === 'live' ? composeNotice({ head: `${waiting} for live reviews:`, cause, action: { lead: 'Finish or close them', hintLead: 'Finish or close them; ', hints, tail, pointer, fallbacks } })
+            : dreason === 'live' ? composeNotice({ head: `${waiting} for running work:`, cause, action: { lead: 'Finish or close them', hintLead: 'Finish or close them; ', hints, tail, pointer, fallbacks } })
             : composeNotice({ head: `pipeline update to ${sha7(sha)} has been deferred for more than 24 hours (${dreason}):`, cause, action: { plain: `Run in your own terminal: ${command}` } });
           await notifier(n.text, { banner: n.banner });
           state = { ...state, deferNotified: since };

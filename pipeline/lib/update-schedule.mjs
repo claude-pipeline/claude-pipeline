@@ -37,7 +37,7 @@ export function parseEvery(raw) {
 
 export const cronExpression = (every) => (every === 60 ? `${ONCE_AN_HOUR_MINUTE} * * * *` : `*/${every} * * * *`);
 
-const NOTE = (every) => `runs every ${every} minutes: installs main when this machine is behind it and no review is running, does nothing when current, and tells you only when it needs you. Check with \`pipeline update schedule --status\`; remove with \`--remove\`.`;
+const NOTE = (every) => `runs every ${every} minutes: installs main when this machine is behind it and no pipeline command or job is running at that moment (a session between steps does not hold it back), does nothing when current, and tells you only when it needs you. Check with \`pipeline update schedule --status\`; remove with \`--remove\`.`;
 
 // Every path built here is for cron or launchd (Linux/macOS), so it is POSIX-joined whatever host runs it.
 export const installedBin = (userHome = os.homedir()) => path.posix.join(userHome, '.claude', 'pipeline', 'bin', 'pipeline.mjs');

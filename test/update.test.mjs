@@ -984,16 +984,22 @@ test('scheduled, real installer: a different version installed during the downlo
 test('scheduled, real installer: a live review lease defers (exit 0), names the holder, writes nothing and tells nobody', async () => {
   const w = await scheduledWorld();
   const { openOrRenewLease } = await import('../pipeline/lib/review-lease.mjs');
-  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 });
+  const leaseOpts = { dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 };
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, ...leaseOpts });
+  const { psStarts } = await import('../pipeline/lib/worktree-prune/live-sessions.mjs');
+  // the session's running command: this very test process, as its own process lease (what the installer waits for; an idle session's entry does not block)
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...leaseOpts, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
   const before = readFileSync(w.manifestFile, 'utf8');
   const { r, notices, status } = await scheduledOver(w);
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.action, 'deferred');
-  assert.match(r.output.message, /acme\/app #7/);
+  // a host without `ps` (Windows) cannot confirm the marker's process, so the blocker is a `scan-error` whose message names the lease, not the PR: repo and PR are read from the status record
+  assert.ok(status.deferredBy.some((b) => b.repo === 'acme/app' && b.pr === 7), JSON.stringify(status.deferredBy));
   assert.equal(readFileSync(w.manifestFile, 'utf8'), before, 'nothing was installed');
   assert.equal(notices.length, 0);
   assert.equal(status.state, 'deferred-by-review');
   assert.equal(status.deferredBy[0].repo, 'acme/app');
+  assert.equal(status.deferredBy[0].pr, 7);
 });
 
 // R2-F4: on Windows an environment name is case-insensitive, so a mixed-case spelling reaches the child's PIPELINE_TEST_MODE lookup all the same.

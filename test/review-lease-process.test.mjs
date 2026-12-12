@@ -206,7 +206,7 @@ test('judge: ESRCH from kill(pid, 0) is dead even with ps stubbed away; alive-by
   const e = scan.live[0];
   assert.equal(e.unchecked, true);
   assert.match(e.why, /cannot confirm that terminal process 4242 \(pipeline codex-review\) has ended: ps unavailable/);
-  assert.equal(e.hint, `delete ${path.join(w.dir, `${p.sessionId}.json`)} if no pipeline command is running in a terminal`);
+  assert.equal(e.hint, `delete ${path.join(w.dir, `${p.sessionId}.json`)} if no pipeline command is running in a terminal or a session`);
   assert.deepEqual(blocking(scan).map((b) => [b.unchecked, b.hint, b.command, b.holder, b.pid]), [[true, e.hint, 'codex-review', 'process', 4242]]);
   // Not swept at any age.
   const swept = await sweepDeadLeases(w.opts({ ...noPs, now: T0 + 90 * DAY }));
@@ -239,7 +239,7 @@ test('judge: a process holder from another host / machine is uncertain (never ju
   const e = w.scan().live[0];
   assert.equal(e.unchecked, true);
   assert.match(e.why, /other-box/);
-  assert.match(e.hint, /^delete .*proc-4242-0123abcd\.json if no pipeline command is running in a terminal$/);
+  assert.match(e.hint, /^delete .*proc-4242-0123abcd\.json if no pipeline command is running in a terminal or a session$/);
   // The same machine id under another hostname is the same machine.
   putFile(w.dir, 'proc-4242-0123abcd', procBody(4242, '0123abcd', '/work/a', { host: 'renamed-box', machineId: 'test-machine-id' }));
   assert.equal(w.scan().live[0].unchecked, undefined);
@@ -423,7 +423,7 @@ test('an unreadable proc-/job- file is listed with the delete hint and an unchec
   const by = Object.fromEntries(scan.unreadable.map((u) => [u.sessionId, u]));
   for (const id of ['proc-4242-0123abcd', 'job-0123456789abcdef']) {
     assert.equal(by[id].unchecked, true);
-    assert.equal(by[id].hint, `delete ${path.join(w.dir, `${id}.json`)} if no pipeline command is running in a terminal`);
+    assert.equal(by[id].hint, `delete ${path.join(w.dir, `${id}.json`)} if no pipeline command is running in a terminal or a session`);
   }
   assert.equal(by['sess-odd'].unchecked, undefined);
   assert.equal(by['sess-odd'].hint, undefined);

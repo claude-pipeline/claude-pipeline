@@ -307,8 +307,9 @@ test('R2-F1: a job holder naming another PR or repo for the worktree leaves the 
   for (const extra of [{ pr: 99999 }, { repoId: 'evil/other' }, { pr: undefined, branch: 'other-branch' }]) {
     const r = await open(w.inJob(handed), wt, extra);
     assert.equal(r.generation, lease.generation, JSON.stringify(extra));
-    const { renewedAt, ...rest } = leaseOf(w, 'sess-b', wt); // a renewal is all a job may do
-    const { renewedAt: was, ...restBefore } = before;
+    const { renewedAt, markersAt, ...rest } = leaseOf(w, 'sess-b', wt); // a renewal (and its stamp) is all a job may do
+    const { renewedAt: was, markersAt: wasStamp, ...restBefore } = before;
+    assert.equal(markersAt, renewedAt);
     assert.deepEqual(rest, restBefore, `${JSON.stringify(extra)}: B's lease is exactly as it was`);
     assert.ok(Date.parse(renewedAt) >= Date.parse(was));
   }

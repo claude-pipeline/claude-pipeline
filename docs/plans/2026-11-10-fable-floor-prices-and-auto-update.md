@@ -202,7 +202,7 @@ Base: origin/main **after #226 merges** (interval LaunchAgents in `lib/schedule.
   lock → `admission`; a review command takes `admission` (brief, released) → per-PR state lock → `model-floor`. Nothing
   the installer runs while holding `admission` opens a lease (a test pins it). No cycle.
 - Dead-holder files are swept by the installer's scan. A live but idle session holding a lease blocks updates; that is
-  the B2 24 h notice's job. An unreadable lease file counts as live.
+  the B2 24 h notice's job. (Superseded 2026-12-13: the installer's scan is in-flight-only, so a session between pipeline commands no longer blocks; see docs/cli.md "In flight only".) An unreadable lease file counts as live.
 
 ### B2. `pipeline update --scheduled` (what the job runs; ported from #67)
 - Current and unmodified ⇒ exit 0, silent. Behind ⇒ download main, then run the installer with
