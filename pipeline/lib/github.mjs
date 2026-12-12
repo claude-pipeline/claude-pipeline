@@ -238,6 +238,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     prClosingIssues: (n) => getJson(['pr', 'view', prNumber(n), '--json', 'closingIssuesReferences']).closingIssuesReferences ?? [],
     // Add one label to an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
     addIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--add-label', label]); },
+    // Remove one label from an ISSUE (the claim sweep releases a stranded in-progress mark, lib/issue-claim.mjs).
+    removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },
 
     // REST DELETE of one label of a PR (not `pr edit`): `P merge --owner-go` lifts the needs-human hold the owner's "merge" named with it
     // (lib/hold.mjs). A label that is not on the PR answers 404 and throws, like any other failure.
