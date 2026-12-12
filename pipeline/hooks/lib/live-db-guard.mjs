@@ -1356,7 +1356,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path reads text the line does not hold
     let at = 0;
     while (at < argv.length - 1 && ['builtin', 'command'].includes(commandName(argv[at]))) { at += 1; while (/^-/.test(argv[at] ?? '') && at < argv.length - 1) at += 1; }
-    if (['source', '.'].includes(commandName(argv[at])) && argv.slice(at + 1).some(stdinDescriptorTarget)) return UNREADABLE;
+    if (['source', '.'].includes(commandName(argv[at])) && argv.slice(at + 1).some((w) => stdinDescriptorTarget(w) && !(/^\/dev\/stdin$/.test(path.posix.normalize(w)) && !stdinTextUnreadable(c, cmds, raw)))) return UNREADABLE; // (`/dev/stdin` is the line's own stdin: seen when a plain `< file` feeds it)
     if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
