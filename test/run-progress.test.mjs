@@ -10,7 +10,7 @@ import { createGitHub } from '../pipeline/lib/github.mjs';
 import { MARKERS, summarySections } from '../pipeline/lib/render.mjs';
 import { addRound, emptyState } from '../pipeline/lib/state.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
-import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { readSummaryComment, sectionsOf, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
@@ -757,4 +757,28 @@ test('summary fitted beside a ~58,000-character record leaves room for the next 
   const updated = recorder.update({ proofs });
   assert.notEqual(updated, null, recorder.warnings.join('; '));
   assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+});
+
+// Failure caught (#1202 review, R3-B1): the reserve is a fixed number, but a proof keeps a workflow / job of up to 200 characters and config caps neither, so 20 proofs with long distinct names outgrew it.
+// The record-only write that stores them then went over the limit only because of the KEPT lists and was refused, so `P merge` stopped. It now writes with the kept lists replaced by a one-line note.
+test('a record-only write that only the kept lists push over the limit drops them to a note instead of being refused (#1202)', () => {
+  const record = bigRecord(49000);
+  const state = rejectedState();
+  const gh = memoryGh();
+  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
+  assert.match(mineBody(gh), /### Rejected ideas/, 'the lists were written first');
+  const recorder = recorderFor(gh);
+  const word = (n) => randomBytes(Math.ceil(n * 0.75)).toString('base64').replace(/[+/=]/g, 'x').slice(0, n);
+  const proofs = Array.from({ length: 20 }, (_, i) => ({
+    step: `${word(60)}-${String(i).padStart(3, '0')}`, source: 'ci',
+    run: { id: 1234567890 + i * 7, attempt: 1 + (i % 3), jobId: 9876543210 + i * 13, workflow: `.github/workflows/${word(175)}-${i}.yml`.slice(0, 200), job: word(200), url: `https://github.com/acme/widgets/actions/runs/${1234567890 + i * 7}/job/${9876543210 + i * 13}` },
+  }));
+  const updated = recorder.update({ proofs });
+  assert.notEqual(updated, null, recorder.warnings.join('; '));
+  const after = readSummaryComment(gh, PR);
+  assert.equal(after.status, 'ok');
+  assert.equal(after.record.proofs.length, 20, 'the record is complete');
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  assert.doesNotMatch(mineBody(gh), /### Rejected ideas/, 'the kept lists were replaced');
+  assert.match(sectionsOf(mineBody(gh)), /Lists removed to make room for the run record; the next `P summary` re-renders them/);
 });

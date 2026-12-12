@@ -114,6 +114,9 @@ function buildRecord({ fresh, record, host, now, firstRead }) {
   return { out, warnings };
 }
 
+// What a record-only write puts in place of kept lists that leave no room for the record (the next `P summary` renders the lists again).
+const KEPT_LISTS_NOTE = '_(Lists removed to make room for the run record; the next `P summary` re-renders them.)_';
+
 // The event post and the write of the record built on `fresh`: one pass, never retried.
 function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent, retry }) {
   let eventPosted = false;
@@ -128,6 +131,18 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
+    // A record-only write (sections kept from the comment) that only those kept lists push over the limit is written with them replaced by a note, not refused: a proof or a heartbeat added
+    // after the lists were fitted must still be stored (`P merge` stops when it cannot, #1202). When the record does not fit even beside the note, the refusal below stands.
+    if (sections === undefined && fresh.sections?.trim()) {
+      let fits = true;
+      try {
+        summaryBody(fresh, { record: out, sections: KEPT_LISTS_NOTE });
+      } catch (probe) {
+        if (probe?.code !== 'record-unwritable') throw probe;
+        fits = false;
+      }
+      if (fits) return { ...writeSummaryComment(gh, pr, { record: out, sections: KEPT_LISTS_NOTE, existing: fresh, retry }), warnings, fresh };
+    }
     // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
     // are what is too big (a large --built, or large kept sections) the healthy record stays and the error goes up.
     let recordIsCause = false;
