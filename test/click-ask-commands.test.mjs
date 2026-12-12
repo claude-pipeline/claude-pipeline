@@ -546,6 +546,20 @@ test('triage ruling-request --ask --recommend reject: a BLOCKING waiting item ge
   }
 });
 
+test('triage ruling-request --ask --recommend reject --why owner-decided: a waiting item gets ruling-v2-reject with the owner-decided row, and the installed verifier reads it', async () => {
+  // failure caught (cp #1172): a researched "the owner chose this behaviour" had no truthful reject code, so the dialog went out neutral (no recommendation) or with a false not-a-bug / already-handled claim
+  const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
+  const home = newHome();
+  const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'reject', '--why', 'owner-decided');
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'owner-decided', 'ruling-v2-reject', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual(labelsOf(r), ['Reject all (Recommended)', 'Accept all', 'Follow-up all', 'Not now']);
+  assert.match(r.output.ask.questions[0].question, /\nClaude recommends Reject all \(when asked\): Claude checked each item: what it describes is behaviour the owner chose on purpose[^\n]*so there is nothing to fix\.\n⚖️ Owner ruling needed/);
+  const raw = readAsk(r.output.ask.askId, { home });
+  assert.equal(raw.ok, true, 'the installed verifier reads what the command issued');
+  assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v2-reject', 'R1-B1: reject']);
+});
+
 test('triage ruling-request --ask --recommend follow-up --why fix-separately: a BLOCKING waiting item gets ruling-v2-follow-up-any; minor-later on it is still refused and the refusal names fix-separately', async () => {
   // failure caught (#944): the only follow-up row was minor-later, refused for a BLOCKING item, so the controller had no recommended dialog for a follow-up it had researched
   const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
@@ -570,7 +584,7 @@ test('triage ruling-request --recommend: Reject of an open deferrable ACCEPT is 
   assert.deepEqual(labelsOf(r), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
   const waiting = triageWorld(CHAT(), { final: WAITING_ACCEPT });
   const home = newHome();
-  for (const more of [['--recommend', 'follow-up', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'fix-separately'], ['--recommend', 'reject', '--why', 'minor-later'], ['--recommend', 'reject', '--why', 'real-problem'], ['--recommend', 'delete', '--why', 'not-a-bug']]) {
+  for (const more of [['--recommend', 'follow-up', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'fix-separately'], ['--recommend', 'reject', '--why', 'minor-later'], ['--recommend', 'reject', '--why', 'real-problem'], ['--recommend', 'delete', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'owner-decided'], ['--recommend', 'follow-up', '--why', 'owner-decided']]) {
     await assert.rejects(() => triage(waiting, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', ...more), /--recommend|--why/, more.join(' '));
   }
   assert.deepEqual(asks(home), []);

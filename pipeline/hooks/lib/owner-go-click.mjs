@@ -150,7 +150,7 @@ const RULING_VARIANTS = Object.freeze({
   'ruling-v2-accept': { order: ['accept', 'followUp', 'reject', 'notNow'], recommended: 'accept', decision: 'accept', codes: ['real-problem', 'unclear-safe'] },
   'ruling-v2-follow-up': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'] },
   'ruling-v2-follow-up-any': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'] },
-  'ruling-v2-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact'] },
+  'ruling-v2-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'] },
 });
 export const RULING_VARIANT_IDS = Object.freeze(Object.keys(RULING_VARIANTS));
 export const RULING_VARIANT_LEGACY = 'ruling-v1';
@@ -169,6 +169,7 @@ export const RULING_WHY = Object.freeze({
     'not-a-bug': 'Claude checked the code for each item: what it describes does not happen, so there is nothing to fix.',
     'already-handled': 'Claude checked the code for each item: another part of the code already prevents what it describes, so a change here adds nothing.',
     'no-user-impact': 'Claude checked the code for each item: what it describes can only happen in a case users never reach (for example while an update is being installed), so it is not worth changing.',
+    'owner-decided': 'Claude checked each item: what it describes is behaviour the owner chose on purpose (a dated owner decision in the plan or an earlier ruling), so there is nothing to fix.',
   }),
 });
 // The dialogs whose recommendation rests on Claude's reading of the CODE (a recommended Reject or fix-separately): their ask file also records the heads it was issued at (`head`: the checkout's, `prHead`: the PR's on GitHub), so a click is not applied once either moved.

@@ -655,7 +655,7 @@ const RULING_PINNED = {
 const RULING_WHY_PINNED = {
   accept: { 'real-problem': 'bedbb087555c67825bd714cd9ef9bfaa3dbd4655e5056c94f5e20607341da843', 'unclear-safe': '063b76e939c71fa71bae04a9c2e79ffff41531d6cd6f5903e4c270bdbf6357b1' },
   'follow-up': { 'minor-later': 'ace2983540416429b2b5a589b2b7c6cfbe0a872a7a9eff3984a5481c746fb606', 'fix-separately': 'dc222ff96117061973ef29a229a8f5f441e219a8973b3eb6e5585f78bee33c35' },
-  reject: { 'not-a-bug': '3feeaca6df8cc8090578cdbd6839fc223eeb52732e2892cdb1aecb0ca2628957', 'already-handled': '8d36980a858d392f729afbd436bd5c6301c07dc6065139effd98be2ecf5c6a83', 'no-user-impact': '84a9b11ad18095acc729d059bdbec1eae38242f7214a1b009d976b87b5f10976' },
+  reject: { 'not-a-bug': '3feeaca6df8cc8090578cdbd6839fc223eeb52732e2892cdb1aecb0ca2628957', 'already-handled': '8d36980a858d392f729afbd436bd5c6301c07dc6065139effd98be2ecf5c6a83', 'no-user-impact': '84a9b11ad18095acc729d059bdbec1eae38242f7214a1b009d976b87b5f10976', 'owner-decided': '38cda9b47609f43f44897e9482864bf81405332cbbc492568be80dd90bae0f37' },
 };
 // The whole table as it was before #944 (accept x2, follow-up minor-later): its three texts must still hash to it, so none was edited.
 const RULING_WHY_BEFORE_944 = '0f9554f4100d61cdc9c24b6fb7ed8067eafa986847d7c293954bd8f3b9fd312f';
