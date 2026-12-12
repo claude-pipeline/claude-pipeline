@@ -773,11 +773,13 @@ test('stopOverdueFiles: a failed stop of a confirmed overdue file calls the runn
 test('startWatchdog hands its fallback to the stop of a confirmed overdue file (#1189)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   let dog;
+  let guard;
   try {
     const registry = join(dir, 'deadlines.jsonl');
     writeFileSync(registry, JSON.stringify({ file: 'hung.test.mjs', pid: 4242, startedAt: 1000 }) + '\n');
     let fallbacks = 0;
-    const stopped = await new Promise((resolve) => {
+    const stopped = await new Promise((resolve, reject) => {
+      guard = setTimeout(() => reject(new Error('the watchdog never reported the file')), 10000); // the watchdog's own timer is unref'd: a referenced one keeps the loop (and this test) alive until it reports
       dog = startWatchdog({
         registryFile: registry, limitMs: 1000, intervalMs: 5, rootPid: 1, fallback: () => { fallbacks += 1; }, onStopped: resolve,
         now: 61000, platform: 'win32', alive: () => true, startMs: () => 1000,
@@ -787,6 +789,7 @@ test('startWatchdog hands its fallback to the stop of a confirmed overdue file (
     assert.deepEqual(stopped.map((x) => x.pid), [4242]);
     assert.equal(fallbacks, 1);
   } finally {
+    clearTimeout(guard);
     dog?.stop();
     rmSync(dir, { recursive: true, force: true });
   }
