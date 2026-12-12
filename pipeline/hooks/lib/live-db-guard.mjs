@@ -867,7 +867,7 @@ function singleQuotedIn(raw, t) {
 }
 
 // the checks both shapes share on a parsed command line; `host` picks the text rules
-function psqlArgsRefusal(r, c, host) {
+function psqlArgsRefusal(r, c, host, scanRaw) {
   for (const v of r.set) {
     const eq = v.indexOf('=');
     if (eq < 0 || !(SET_NAME.test(v.slice(0, eq)) || v.slice(0, eq) === 'ON_ERROR_STOP') || !SET_VALUE.test(v.slice(eq + 1))) return `the variable \`-v ${v}\` is not \`name=plain value\``;
@@ -879,7 +879,24 @@ function psqlArgsRefusal(r, c, host) {
     const why = psqlTextRefusal(t, { host });
     if (why) return `the \`-c\` text holds ${why}`;
   }
+  // an `&` outside the `-c` texts just proven single-quoted is a background job or `&&` (an `&` inside one is SQL: bit and, array overlap)
+  let rest = String(scanRaw ?? '');
+  for (const t of r.command) rest = withoutSingleQuoted(rest, t);
+  if (hasBareAmp(rest)) return 'the psql command is run in the background or joined with `&&`';
   return null;
+}
+
+// the raw text without the plain single-quoted copies of `t` (a `$'…'` one is not removed: the parser decodes it by its own reader)
+function withoutSingleQuoted(raw, t) {
+  const q = `'${t}'`;
+  let out = '';
+  let from = 0;
+  for (let at = raw.indexOf(q); at >= 0; at = raw.indexOf(q, from)) {
+    if (raw[at - 1] === '$') { out += raw.slice(from, at + 1); from = at + 1; continue; }
+    out += raw.slice(from, at);
+    from = at + q.length;
+  }
+  return out + raw.slice(from);
 }
 
 // the strict host URI: `postgresql://user[:pw]@127.0.0.1|localhost|[::1]:port/db`, no query, no percent-encoding, one host
@@ -899,7 +916,6 @@ function aloneRefusal(c, x) {
   if (x.depth > 0) return 'psql inside script text the guard reads again (a here-doc or piped shell, a script, eval, a held command line) cannot be judged';
   if (x.cmds.length !== 1) return 'the psql command is not the only command on the line (a separator, pipe, substitution or redirect-only command is around it)';
   if (c.pipe === true || stdinFed(c)) return 'the psql command is in a pipe';
-  if (hasBareAmp(String(x.scanRaw ?? ''))) return 'the psql command is run in the background or joined with `&&`';
   if (Object.keys(c.env ?? {}).length) return 'the psql command carries an environment assignment';
   return null;
 }
@@ -938,7 +954,7 @@ function hostPsqlRefusal(c, x, p) {
   if (hasInputRedirect(c)) return 'psql reads input from a redirect or here-doc';
   const env = x.io.env ?? {};
   for (const n of ['PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGSYSCONFDIR', 'PGOPTIONS']) if (Object.hasOwn(env, n)) return `the hook's environment sets ${n}, which can move the host`;
-  return psqlArgsRefusal(r, c, true);
+  return psqlArgsRefusal(r, c, true, x.scanRaw);
 }
 
 // ---- docker psql: the Docker endpoint is proven local from the files Docker itself reads ----
@@ -1005,7 +1021,7 @@ function dockerPsqlRefusal(c, x, p) {
   for (const v of [...r.dbname, ...r.username, ...r.pos]) if (!IDENT.test(v)) return `\`${v}\` is not a plain identifier`;
   if (r.dbname.length > 1 || r.username.length > 1 || r.pos.length > 2) return 'psql names a database or user more than once';
   if (r.file.length > 1 || (r.file.length === 1 && r.file[0] !== '-')) return 'psql reads a file other than stdin (`-f -`); a path would be inside the container';
-  const bad = psqlArgsRefusal(r, c, false);
+  const bad = psqlArgsRefusal(r, c, false, x.scanRaw);
   if (bad) return bad;
   const endpoint = dockerEndpointRefusal(x.io);
   if (endpoint) return endpoint;
@@ -1141,7 +1157,7 @@ function programTail(w) {
   return depth > 0 ? w : w.slice(cut + 1);
 }
 // `$NAME`, `${NAME}` or `${NAME:-plain default}` (the default is read like any literal word by the name checks)
-const PLAIN_VAR = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::?-[A-Za-z0-9_./ -]*)?\})$/;
+const PLAIN_VAR = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::?-([A-Za-z0-9_./ -]*))?\})$/;
 // the names the line can write (see above): `all` any name, `blocked` a name written in a way that is not one plain assignment, `once` a name a single plain `NAME=literal` assignment sets (the program is that visible word)
 const WRITES_ALL = new Set(['eval', 'source', '.', 'trap']);
 const WRITES_NAMES = new Set(['read', 'declare', 'typeset', 'local', 'export', 'readonly', 'mapfile', 'readarray', 'for', 'select', 'getopts', 'let', 'integer', 'float', 'vared', 'coproc', 'zparseopts', 'wait', 'unset']);
@@ -1158,8 +1174,8 @@ function writtenNames(cmds, text) {
     if (WRITES_ALL.has(n)) all = true;
     else if (WRITES_NAMES.has(n) || (n === 'printf' && c.argv.some((w) => /^-v/.test(w)))) for (const w of c.argv.slice(1)) for (const x of names(w)) blocked.add(x);
   }
-  // (linear on a long line: a name starts only where a word does, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
-  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<![A-Za-z_])([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  // (linear on a long line: a name starts only where a word does, after a non-word character, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
+  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
   if (/\w\[[^\]]{1001}/.test(text)) all = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) all = true;
@@ -1182,7 +1198,7 @@ function arithRegions(text) {
 const count = (text, w) => { let n = 0; for (let i = text.indexOf(w); i >= 0; i = text.indexOf(w, i + w.length)) n += 1; return n; };
 const insideArith = (w, text, regions) => regions.length > 0 && w !== '' && count(text, w) === regions.reduce((n, r) => n + count(r, w), 0);
 // a lookup of a literal program (`$(which node)`, `$(command -v node)`) names the program it finds
-const LOOKUP = /^\$\(\s*(?:which|command\s+-v|type\s+-p)\s+[A-Za-z0-9_.+-]+\s*\)$/;
+const LOOKUP = /^\$\(\s*(?:which|command\s+-v|type\s+-p)\s+([A-Za-z0-9_.+-]+)\s*\)$/;
 // `exec {fd}>file`: the parser lists the named descriptor word as a command head
 const FD_WORD = /^\{[A-Za-z_]\w*(?:\[[^\]]*\])?\}$/;
 // a word the program name cannot be read from: its last path segment holds an expansion, a replace token or brace, or is a plain $NAME the line can write
@@ -1190,6 +1206,13 @@ const FD_WORD = /^\{[A-Za-z_]\w*(?:\[[^\]]*\])?\}$/;
 // `foo(bash ok.sh)` (the parser reads the body as commands of their own), cannot spell a name; the `e:$X:` word of a zsh glob qualifier is the code `$X`, which the line lists as a command of its own)
 const FILLER = /^(?:`+|(?:\$\{)+)$/;
 const GLUED_GROUP = /\((?:[^A-Za-z()|~^#@*?[\]$`{}]*|[^()|~^#@*?[\]$`{}\s]*\s[^()|~^#@*?[\]$`{}]*)\)$/;
+// the program a readable-by-rule head word names: the operand of a lookup, or the last path segment of a `${NAME:-default}` default (judged by the name checks like a written word)
+const namedProgram = (w) => {
+  const t = programTail(String(w));
+  const m = LOOKUP.exec(t) ?? PLAIN_VAR.exec(t);
+  const name = m ? (LOOKUP.test(t) ? m[1] : m[3]) : undefined;
+  return name ? name.split('/').pop() : '';
+};
 const unreadableWord = (w, written) => {
   if (FILLER.test(String(w))) return false;
   const t0 = programTail(String(w));
@@ -1202,10 +1225,10 @@ const unreadableWord = (w, written) => {
 };
 // the text a runner runs (eval, a shell's -c script): literal, or with plain readable $NAME expansions only, none of them first (`bash -c "$X"` is a whole command line from outside)
 const readableText = (c, w, written) => c.litWords?.has(w) === true || (!/^\s*[$`]/.test(w) && !/[$`]/.test(String(w).replace(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/g, (m, x, y) => (readableVar(x ?? y, written) ? '' : m))));
-// stdin text that is not on the line: a pipe, or a here-string with an expansion (a file or a literal here-string / here-doc is read by the parser)
+// stdin text that is not on the line: a pipe, a here-string with an expansion, a process substitution or a descriptor (`< <(…)`, `<&3`) (a file or a literal here-string / here-doc is read by the parser)
 const stdinTextUnreadable = (c) => {
   const into = (c.redirects ?? []).filter((r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0));
-  return into.length ? into.some((r) => r.op === '<<<' && /[$`]/.test(String(r.target ?? ''))) : /^\|/.test(c.sep ?? '');
+  return into.length ? into.some((r) => (r.op === '<<<' && /[$`]/.test(String(r.target ?? ''))) || (r.op === '<' && /^<\(/.test(String(r.target ?? ''))) || (r.op === '<&' && String(r.target ?? '') !== '-')) : /^\|/.test(c.sep ?? '');
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
@@ -1236,7 +1259,32 @@ function literalStages(text) {
   end();
   return stages.every((s) => s.length) ? stages : null;
 }
-const envStages = (stages) => stages !== null && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]));
+// a filter reads the tool's output only when its words are options (and grep's one pattern): a file operand makes it read that file (`head -n 1 f.txt`), and `grep -r` with none reads the folder
+const FILTER_VALUE = { grep: 'efmABC', cut: 'dfcb', head: 'nc', tail: 'nc' };
+function filterReadsStdin(s) {
+  const values = FILTER_VALUE[s[0]];
+  let operands = 0;
+  let patterns = s[0] === 'grep' ? 1 : 0;
+  for (let i = 1; i < s.length; i += 1) {
+    const w = s[i];
+    if (w === '-') continue;
+    if (w === '--') return false;
+    if (w.startsWith('--')) { if (/^--(?:recursive|dereference-recursive)\b/.test(w)) return false; continue; }
+    if (w.startsWith('-')) {
+      for (let k = 1; k < w.length; k += 1) {
+        if (s[0] === 'grep' && /[rR]/.test(w[k])) return false;
+        if (!values.includes(w[k])) continue;
+        if (w[k] === 'e' || w[k] === 'f') patterns = 0; // (the pattern is the option's value)
+        if (k === w.length - 1) i += 1; // (a separate value word)
+        break;
+      }
+      continue;
+    }
+    operands += 1;
+  }
+  return operands <= patterns;
+}
+const envStages = (stages) => stages !== null && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s));
 // `$(TOOL …)` / `<(TOOL …)` as one word
 const envWord = (w, open) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)));
 // `TOOL … | bash`: the plain shell's stdin is a pipe whose stages (same depth, all literal, no redirect or assignment) are an env tool and filters only
@@ -1289,7 +1337,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (fan === undefined) { if (name === 'xargs') continue; return UNREADABLE; }
     const parallel = commandName(fan[0]) === 'parallel';
     const words = parallel ? parallelProgram(fan) : argv;
-    const tokens = parallel ? null : replaceTokens(fan);
+    const tokens = parallel ? null : replaceTokens(fan.slice(0, Math.max(0, fan.length - argv.length))); // (xargs's own words only: the launched program's `-I` / `-i` options, `grep -ir`, `cp -ip`, are not replace options)
     const hasToken = (w) => (parallel ? /\{[^{}\s]*\}/.test(w) : [...tokens].some((t) => w.includes(t)));
     if (!words.length || wrapperWithoutProgram(words) || /[$`{}()]/.test(programTail(words[0])) || hasToken(words[0])) return UNREADABLE; // (a program a launcher starts takes no $NAME exception)
     if (SHELLS.has(commandName(words[0]))) {
@@ -1321,7 +1369,7 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
   // (a later word of a command that is not data-only is judged too, by its first token as a bare program name: `kubectl exec db -- /usr/bin/pg_repack -h x`, `ssh host 'pg_repack -h x'`; a file with an extension, `supabase/migrations/pg_cron.sql`, is no program name; a command whose operands are data, `git switch pg_repack`, `mkdir pg_dumps`, is skipped)
 
   const token = PG_TOKEN.test(seen) || reading.some((c) => {
-    if (pgWord(c.argv[0]) || pgWord(typedWords(c)[0] ?? '') || globPg(c.argv[0], 0) || globPg(typedWords(c)[0] ?? '', 0)) return true;
+    if (pgWord(namedProgram(c.argv[0])) || pgWord(namedProgram(typedWords(c)[0] ?? '')) || pgWord(c.argv[0]) || pgWord(typedWords(c)[0] ?? '') || globPg(c.argv[0], 0) || globPg(typedWords(c)[0] ?? '', 0)) return true;
     if (envPg(c)) return true;
     const runs = runsProgram(c); // once per command, not per word
     const words = [...c.argv, ...typedWords(c)];
