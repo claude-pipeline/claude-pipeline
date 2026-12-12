@@ -63,7 +63,7 @@ test('merge --ask: a say-merge issues the ask; the question is the title and EXA
   assert.equal(q.question, `Merge #${PR}? (${ask.askId})\n\n${ownerStep.closing}`);
   assert.equal(q.multiSelect, false);
   assert.deepEqual(q.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet'], 'a dry run that says wouldMerge gets the recommended dialog (cp #1172)');
-  assert.match(q.options[0].description, /^Recommended: the merge dry run found nothing blocking this head \(the PR is open, its CI checks are passing, it has no blocking label, and no pipeline pause or rollback issue is open\)\. /);
+  assert.match(q.options[0].description, /^Recommended: the merge dry run found nothing blocking this head \(the PR is open, the CI checks the pipeline requires are satisfied, it has no blocking label, and no pipeline pause or rollback issue is open\)\. /);
   assert.ok(q.options.every((o) => !('preview' in o)));
   // what the owner-go hook reads from the question is the request this dry run printed
   const { requests } = presentedRequests(q.question);
@@ -181,14 +181,16 @@ test('withAsk: an ownerStep that is not a say-merge, or a closing that binds not
   assert.deepEqual(asks(home), []);
 });
 
-test('withAsk: the recommended merge dialog needs wouldMerge === true; without it (or false) the neutral dialog is issued, Not yet first, no recommendation', () => {
-  // failure caught (cp #1172): a "(Recommended)" Merge shown on a dry run that did not say the merge would go through, so the dialog recommends what the gate does not support
+test('withAsk: the recommended merge dialog needs wouldMerge === true and no needs-human hold; without them the neutral dialog is issued, Not yet first, no recommendation', () => {
+  // failure caught (cp #1172): a "(Recommended)" Merge shown on a dry run that did not say the merge would go through, so the dialog recommends what the gate does not support; or one on a PR carrying an eligible needs-human hold, whose fixed why says "no blocking label" while the closing asks the owner to lift that hold (R1-B1)
   const home = newHome();
   const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
   const labels = (wouldMerge) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(), blockers: [], ...(wouldMerge === undefined ? {} : { wouldMerge }) } }, args).output.ask.questions[0].options.map((o) => o.label);
   assert.deepEqual(labels(true), ['Merge (Recommended)', 'Not yet']);
   assert.deepEqual(labels(false), ['Not yet', 'Merge']);
   assert.deepEqual(labels(undefined), ['Not yet', 'Merge']);
+  const held = withAsk({ exitCode: 0, output: { ownerStep: stepOf({ hold: 'Hold LE_1 by jamila at 2026-11-05T09:00:00Z' }), blockers: [], wouldMerge: true } }, args);
+  assert.deepEqual(held.output.ask.questions[0].options.map((o) => o.label), ['Not yet', 'Merge'], 'wouldMerge true with a hold to lift: no recommendation');
 });
 
 test('merge: --ask and --prs are usage errors without --dry-run --owner-go, and --prs excludes --pr and needs 2-4 distinct PRs', () => {
