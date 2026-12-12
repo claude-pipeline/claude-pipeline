@@ -1628,7 +1628,7 @@ test('e2e label: `passed` lists a still-running non-required check as others [{n
   assert.equal(s.reads.labels, 1);
 });
 
-test('e2e label: a current failed non-required check ends the wait failed (#1186; it used to be passed with others); a cancelled one and a pending status are only listed in others', async () => {
+test('e2e label: a current failed non-required check ends the wait failed (#1186; it used to be passed with others); a cancelled one with no newer run does too (#1210); a pending status is only listed in others', async () => {
   const red = await sim({
     classic: present('A'), labels: ['run-e2e'],
     checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', 'failure', { id: 2, html_url: 'https://github.example/runs/pw' })],
@@ -1642,11 +1642,15 @@ test('e2e label: a current failed non-required check ends the wait failed (#1186
     statuses: [st('deploy/e2e', 'pending', 'x', { target_url: 'https://github.example/s/1' })],
   }, E2E);
   const r = await s.run();
-  assert.equal(r.output.verdict, 'passed');
-  assert.deepEqual(r.output.others, [
-    { name: 'Playwright suite', status: 'cancelled', url: 'https://github.example/runs/pw' },
-    { name: 'deploy/e2e', status: 'pending', url: 'https://github.example/s/1' },
-  ]);
+  assert.equal(r.output.verdict, 'failed');
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.state, f.source]), [['Playwright suite', 'cancelled', 'unrequired']]);
+  const pending = await sim({
+    classic: present('A'), labels: ['run-e2e'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', 'success', { id: 2 })],
+    statuses: [st('deploy/e2e', 'pending', 'x', { target_url: 'https://github.example/s/1' })],
+  }, E2E).run();
+  assert.equal(pending.output.verdict, 'passed');
+  assert.deepEqual(pending.output.others, [{ name: 'deploy/e2e', status: 'pending', url: 'https://github.example/s/1' }]);
 });
 
 test('e2e label: a re-run decides (highest id): a green re-run of a red suite is not listed; an empty `others` is still reported on a labelled PR', async () => {
@@ -1889,15 +1893,124 @@ test('#1186: a non-required failure that predates ready, or that a newer green r
   assert.equal(superseded.output.verdict, 'passed', JSON.stringify(superseded.output));
 });
 
-test('#1186: a pending, cancelled or skipped non-required check never changes the verdict (no waiting forever on optional jobs)', async () => {
+test('#1186: a pending or skipped non-required check never changes the verdict (no waiting forever on optional jobs)', async () => {
   const s = sim({
     classic: present('A'), timeline: readyTimeline,
-    checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional slow job', null, { id: 2 }), cr('Cancelled job', 'cancelled', { id: 3 }), cr('Path-gated job', 'skipped', { id: 4 }), cr('Neutral job', 'neutral', { id: 5 })],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional slow job', null, { id: 2 }), cr('Path-gated job', 'skipped', { id: 4 }), cr('Neutral job', 'neutral', { id: 5 })],
     statuses: [st('deploy/preview', 'pending', 'x', { id: 6, created_at: '2026-01-01T12:01:00Z' })],
   });
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
   assert.equal(s.elapsed(), 0);
+});
+
+// #1210: the merge gate of a consuming repo blocks on cancelled as well as failed, so a non-required check whose LATEST result is
+// cancelled (by hand, or by a job timeout) with no newer run of its workflow must not end `passed`. A guards workflow is cancelled by
+// design on every label change, though: a newer run of the same workflow (check run of the same name, or a workflow run of the head
+// with the same workflow_id and a higher id) replaces it, so then it is not a failure.
+const cancelledWorld = (over = {}) => ({
+  classic: present('A'), timeline: readyTimeline,
+  checkRuns: [cr('A', 'success', { id: 1 }), cr('Guard', 'cancelled', { id: 2, check_suite: { id: 7 }, html_url: 'https://github.example/runs/guard' })],
+  suiteRuns: () => (suite) => (suite === 7 ? [{ id: 100, workflow_id: 5, created_at: '2026-01-01T12:00:30Z', status: 'completed' }] : []),
+  headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }],
+  ...over,
+});
+
+test('#1210 (a): a non-required check whose latest result is cancelled, with no newer run, ends the wait failed and is listed in failures (source unrequired)', async () => {
+  const s = sim(cancelledWorld());
+  const r = await s.run();
+  assert.equal(r.exitCode, 1, JSON.stringify(r.output));
+  assert.equal(r.output.verdict, 'failed');
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.state, f.source, f.url]), [['Guard', 'cancelled', 'unrequired', 'https://github.example/runs/guard']]);
+  assert.match(r.output.message, /Guard=cancelled/);
+  assert.equal(s.elapsed(), 0, 'reported at once');
+  // a pinned required identity covers only its own app's runs: another app's cancelled run of that name counts as well (app 99's own
+  // Guard is green, so only the cancellation can fail the wait)
+  const pinned = await sim(cancelledWorld({
+    classic: present('A', pin('Guard', 99)),
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Guard', 'success', { id: 3, app: { id: 99 } }), cr('Guard', 'cancelled', { id: 2, check_suite: { id: 7 } })],
+  })).run();
+  assert.equal(pinned.output.verdict, 'failed', JSON.stringify(pinned.output));
+  assert.deepEqual(pinned.output.failures.map((f) => [f.name, f.state, f.source]), [['Guard', 'cancelled', 'unrequired']]);
+});
+
+test('#1210 (b): a cancelled non-required check with a newer ACTIVE run of the same workflow keeps the wait going (the replacement may still appear); a different workflow does not hold it', async () => {
+  const stuck = sim(cancelledWorld({ headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 5, status: 'in_progress' }] }), { timeoutMs: 60_000 });
+  const t = await stuck.run();
+  assert.equal(t.output.verdict, 'timeout', JSON.stringify(t.output));
+  assert.match(t.output.message, /Guard/);
+  assert.equal(stuck.elapsed(), 60_000, 'it waited rather than failing');
+  const queued = await sim(cancelledWorld({ headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 5, status: 'queued' }] }), { timeoutMs: 30_000 }).run();
+  assert.equal(queued.output.verdict, 'timeout', JSON.stringify(queued.output));
+  const other = await sim(cancelledWorld({ headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 6, status: 'in_progress' }] }), { timeoutMs: 60_000 }).run();
+  assert.equal(other.output.verdict, 'failed', JSON.stringify(other.output));
+  // the replacement posts its own check run: the wait ends on its result
+  const replaced = sim(cancelledWorld({
+    headRuns: (t) => [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 5, status: t < 30 ? 'in_progress' : 'completed' }],
+    checkRuns: (t) => [cr('A', 'success', { id: 1 }), cr('Guard', 'cancelled', { id: 2, check_suite: { id: 7 } }), ...(t < 30 ? [] : [cr('Guard', 'success', { id: 9, check_suite: { id: 8 } })])],
+  }));
+  const p = await replaced.run();
+  assert.equal(p.output.verdict, 'passed', JSON.stringify(p.output));
+  assert.equal(replaced.elapsed(), 30_000);
+});
+
+test('#1210 (c): a cancelled non-required check followed by a newer successful run of the same check is passed', async () => {
+  const rerun = await sim(cancelledWorld({
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Guard', 'cancelled', { id: 2, check_suite: { id: 7 } }), cr('Guard', 'success', { id: 9, check_suite: { id: 8 } })],
+  })).run();
+  assert.equal(rerun.output.verdict, 'passed', JSON.stringify(rerun.output));
+  // a cancelled run that predates ready is draft-era, not a current failure
+  const draftEra = await sim(cancelledWorld({ suiteRuns: () => () => [{ id: 100, workflow_id: 5, created_at: '2026-01-01T11:00:00Z', status: 'completed' }] })).run();
+  assert.equal(draftEra.output.verdict, 'passed', JSON.stringify(draftEra.output));
+});
+
+// R1-F1 / R1-B4 / R1-B5: a newer FINISHED run of the same workflow that produced no check run of the name (a no-op run whose jobs skip, e.g. after
+// a label change; one cancelled before its first job; an older run re-run later, so its id is lower) replaces nothing: the merge gate
+// still sees the cancellation, so the wait must not end `passed` over it.
+test('#1210 (F1): a newer FINISHED run of the same workflow (successful no-op, or cancelled before any job) never dismisses a cancelled non-required check', async () => {
+  for (const conclusion of ['success', 'cancelled', undefined]) {
+    const r = await sim(cancelledWorld({ headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 5, status: 'completed', conclusion }] })).run();
+    assert.equal(r.output.verdict, 'failed', `${conclusion}: ${JSON.stringify(r.output)}`);
+    assert.deepEqual(r.output.failures.map((f) => [f.name, f.state, f.source]), [['Guard', 'cancelled', 'unrequired']], String(conclusion));
+  }
+});
+
+// R2-B2 / R2-B3: a re-run attempt keeps its run id, so the active run that may replace the cancelled job is judged by activity, not by a
+// higher id: the cancelled job's own run re-run (attempt 2, no job yet), or a LOWER-id run of the same workflow re-run, holds the wait.
+test('#1210 (R2-B2/B3): the cancelled job\'s own run re-run, or a lower-id run of its workflow re-run, holds the wait until it ends; with no replacement check it then fails', async () => {
+  const cases = {
+    'own run (B2)': [{ id: 100, workflow_id: 5 }],
+    'lower-id run (B3)': [{ id: 100, workflow_id: 5 }, { id: 90, workflow_id: 5 }],
+  };
+  for (const [label, runs] of Object.entries(cases)) {
+    const active = runs[runs.length - 1].id;
+    const s = sim(cancelledWorld({ headRuns: (t) => runs.map((w) => ({ ...w, status: w.id === active && t < 30 ? 'in_progress' : 'completed' })) }), { timeoutMs: 60_000 });
+    const r = await s.run();
+    assert.equal(r.output.verdict, 'failed', `${label}: ${JSON.stringify(r.output)}`);
+    assert.deepEqual(r.output.failures.map((f) => [f.name, f.state]), [['Guard', 'cancelled']], label);
+    assert.equal(s.elapsed(), 30_000, `${label}: it waited for the active run, then reported`);
+  }
+});
+
+// R1-B1: two producers of one name (Actions and an external app) both cancelled; the Actions one has the higher id and a newer finished
+// run of its workflow. The external app's cancellation is nobody's replacement target, so the name still ends failed.
+test('#1210 (B1): a second app\'s cancelled run of the same name is not hidden by the other producer', async () => {
+  const r = await sim(cancelledWorld({
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Guard', 'cancelled', { id: 2, app: { id: 77 } }), cr('Guard', 'cancelled', { id: 3, check_suite: { id: 7 } })],
+    headRuns: [{ id: 100, workflow_id: 5, status: 'completed' }, { id: 101, workflow_id: 5, status: 'completed' }],
+  })).run();
+  assert.equal(r.output.verdict, 'failed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.failures.map((f) => f.name), ['Guard']);
+});
+
+test('#1210 (d): a cancelled non-required check is reported in failures with or without the e2e label, never only in others', async () => {
+  const plain = await sim(cancelledWorld({ labels: ['bug'] }), E2E).run();
+  assert.equal(plain.output.verdict, 'failed', JSON.stringify(plain.output));
+  assert.deepEqual(plain.output.failures.map((f) => f.name), ['Guard']);
+  const labelled = await sim(cancelledWorld({ labels: ['run-e2e'] }), E2E).run();
+  assert.equal(labelled.output.verdict, 'failed', JSON.stringify(labelled.output));
+  assert.deepEqual(labelled.output.failures.map((f) => f.name), ['Guard']);
+  assert.equal('others' in labelled.output, false);
 });
 
 // R1-B1: a required pin covers its own app's producers only. A failing status of the same name from a creator that is not the pinned
@@ -1977,18 +2090,24 @@ test('#1186 R2-B3: an older failing status from a non-pinned creator replaced by
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
 });
 
-// R3-B1: a CANCELLED attempt-1 run is 'superseded' by the era rules too, but a cancelled non-required check never changes the verdict
-test('#1186 R3-B1: a cancelled non-required check of an earlier attempt neither fails nor holds the wait, whether the later attempt runs or has finished', async () => {
-  for (const status of ['in_progress', 'completed']) {
-    const s = sim({
-      classic: present('A'), timeline: readyTimeline,
-      checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional job', 'cancelled', { id: 2, check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' })],
-      suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status }],
-    }, { timeoutMs: 60_000 });
-    const r = await s.run();
-    assert.equal(r.output.verdict, 'passed', `${status}: ${JSON.stringify(r.output)}`);
-    assert.equal(s.elapsed(), 0, status);
-  }
+// R3-B1 (reversed by #1210 R1-B2): a CANCELLED attempt-1 run is 'superseded' by the era rules like a failure: while the later attempt of its
+// workflow run is active it may yet re-run the job (the wait goes on); once it has finished without re-running it the cancellation counts.
+test('#1210 R1-B2: a cancelled non-required check of an earlier attempt holds the wait while the later attempt runs, and fails it (state cancelled) once that attempt finished', async () => {
+  const world = (status) => ({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Optional job', 'cancelled', { id: 2, check_suite: { id: 4 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' })],
+    suiteRuns: (t) => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status: typeof status === 'function' ? status(t) : status }],
+  });
+  const running = await sim(world('in_progress'), { timeoutMs: 60_000 }).run();
+  assert.equal(running.output.verdict, 'timeout', JSON.stringify(running.output));
+  assert.match(running.output.message, /Optional job/);
+  const done = await sim(world('completed')).run();
+  assert.equal(done.output.verdict, 'failed', JSON.stringify(done.output));
+  assert.deepEqual(done.output.failures.map((f) => [f.name, f.state, f.source]), [['Optional job', 'cancelled', 'unrequired']]);
+  const finishes = sim(world((t) => (t < 30 ? 'in_progress' : 'completed')));
+  const later = await finishes.run();
+  assert.equal(later.output.verdict, 'failed', JSON.stringify(later.output));
+  assert.equal(finishes.elapsed(), 30_000, 'it kept polling until the later attempt finished');
 });
 
 // R4-B2: a completed run with an unknown / null conclusion is never a pass (runState), so a superseded one is promoted like a failure
