@@ -261,23 +261,43 @@ test('publishTriage: a rate-limited upsert is sent once and thrown (it may have 
   assert.equal(readBaseline(root, 7), reviewContentHash(s0), 'the baseline did not move');
 });
 
-// Failure caught (#1138): publishTriage listed the PR's comments a second time (inside upsertComment) to pick its target, outside the retried read; a rate limit on that
-// second GET threw although the checked read had succeeded and nothing was written. The target comes out of the checked read: PATCH by id, or POST when there is none.
+// Failure caught (#1138): publishTriage let upsertComment list the comments a second time, outside the retried read, so a rate limit on that GET threw although nothing was written.
+// The lookup of the write's target now runs inside the retried read and is waited out; the write is one PATCH by that id, or one POST when there is none.
 for (const [name, existing] of [['an existing triage comment is PATCHed by id', true], ['no triage comment yet is POSTed', false]]) {
-  test(`publishTriage: ${name} without listing the comments a second time`, (t) => {
+  test(`publishTriage: ${name}; a rate limit on the target lookup is waited out, not thrown`, (t) => {
     const root = tmpRoot(t);
     const s0 = mk([it('R1-B1')]);
     const gh = memGh(existing ? [mine(s0)] : []);
     if (existing) writeBaseline(root, 7, reviewContentHash(s0));
+    gh.retrying = (fn) => retrying(fn, { sleep: () => {}, log: () => {}, now: () => 0 });
     const list = gh.listComments;
     let reads = 0;
-    gh.listComments = (...a) => { reads += 1; if (reads > 1) throw RATE_LIMIT(); return list(...a); };
+    gh.listComments = (...a) => { reads += 1; if (reads === 2) throw RATE_LIMIT(); return list(...a); };
     const r = publishTriage({ gh, root, pr: 7, state: existing ? change(s0, 'R1-B1', { reason: 'mine' }) : s0 });
     assert.equal(r.action, existing ? 'updated' : 'created');
-    assert.equal(reads, 1, 'the comments were read once, by the checked read');
-    assert.equal(gh.upserts, 1);
+    assert.equal(gh.upserts, 1, 'exactly one write was sent');
   });
 }
+
+// Failure caught (#1200 R1-B5): the target was chosen by the first read and PATCHed by id, so a triage comment whose author replaced its body with an ordinary note after that read was overwritten.
+test('publishTriage: a target whose marker was removed after the first read is not PATCHed; the triage comment is created instead', (t) => {
+  const root = tmpRoot(t);
+  const s0 = mk([it('R1-B1')]);
+  const gh = memGh([mine(s0)]);
+  writeBaseline(root, 7, reviewContentHash(s0));
+  const list = gh.listComments;
+  let reads = 0;
+  gh.listComments = (...a) => {
+    const out = list(...a);
+    reads += 1;
+    if (reads === 1) gh.comments[0].body = 'An ordinary note, not a triage comment.';
+    return out;
+  };
+  const r = publishTriage({ gh, root, pr: 7, state: change(s0, 'R1-B1', { reason: 'mine' }) });
+  assert.equal(r.action, 'created');
+  assert.equal(gh.comments[0].body, 'An ordinary note, not a triage comment.', 'the note was not overwritten');
+  assert.equal(gh.comments.length, 2);
+});
 
 // ---- published history: rounds and owner grants are add-only (plan 2026-11-12-legacy-round-grants.md, A) ---------------------------------
 

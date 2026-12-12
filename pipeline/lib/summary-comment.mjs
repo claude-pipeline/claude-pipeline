@@ -60,15 +60,21 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
     throw new Error('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI before rewriting it');
   }
   const { body, useRecord, shownCost } = summaryBody(current, { record, sections });
-  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396). The read found no comment: POST directly, no second listing
-  // that a rate limit could fail with nothing written (#1138). A gh without updateComment / createComment, or a `retry` write (a POST that landed before the limit answer must be PATCHed on the
-  // re-run, so the upsert re-lists inside its own retry), uses the upsert.
+  // `current` is a fresh read of the newest own marker comment: edit that id instead of listing every comment again (#396). The read found no comment: look once more, last of all, in a retried
+  // read (a rate limit there is waited out, nothing has been written yet), then send ONE write to what that lookup found: a PATCH by its id when a writer created the comment meanwhile, else a POST (#1138).
+  // A gh without updateComment / createComment, or a `retry` write (a POST that landed before the limit answer must be PATCHed on the re-run, so the upsert re-lists inside its own retry), uses the upsert.
   // `retry` reaches the write only (both are safe to re-run: the PATCH is idempotent, the upsert re-lists before it writes).
   const opts = retry ? [{ retry: true }] : [];
   let posted;
-  if (current.id != null && typeof gh.updateComment === 'function') posted = gh.updateComment(current.id, MARKERS.summary, body, ...opts);
-  else if (current.id == null && !retry && typeof gh.createComment === 'function') posted = { ...gh.createComment(pr, body), action: 'created' };
-  else posted = gh.upsertComment(pr, MARKERS.summary, body, ...opts);
+  if (current.id != null && typeof gh.updateComment === 'function') {
+    posted = gh.updateComment(current.id, MARKERS.summary, body, ...opts);
+  } else if (current.id == null && !retry && typeof gh.createComment === 'function' && typeof gh.updateComment === 'function') {
+    const lookup = () => readSummaryComment(gh, pr); // (the lazy cost is never read here)
+    const last = typeof gh.retrying === 'function' ? gh.retrying(lookup) : lookup();
+    posted = last.id != null ? gh.updateComment(last.id, MARKERS.summary, body) : { ...gh.createComment(pr, body), action: 'created' };
+  } else {
+    posted = gh.upsertComment(pr, MARKERS.summary, body, ...opts);
+  }
   return { ...posted, record: useRecord, cost: shownCost };
 }
 

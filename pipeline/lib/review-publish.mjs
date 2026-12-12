@@ -120,22 +120,30 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
-  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the upsert below is not retried:
+  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
-  const check = () => {
-    const published = readPublished(gh, pr);
+  // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
+  // comment, which still starts with the marker, or none), so a comment emptied of its marker or a triage comment another writer created meanwhile is seen, never patched over or doubled (#1138).
+  const mine = reviewContentHash(state);
+  const judge = (published) => {
     if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-    const mine = reviewContentHash(state);
     checkPublication({ published, mine, root, pr, state, replaceGrants });
-    return { published, mine };
   };
-  const { published, mine } = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
+  const check = () => {
+    let published = readPublished(gh, pr);
+    judge(published);
+    if (!(published.state !== null && published.hash === mine)) {
+      published = readPublished(gh, pr); // the lookup of the write's target, as close to the write as a read can be
+      judge(published);
+    }
+    return published;
+  };
+  const published = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
   let result;
   if (published.state !== null && published.hash === mine) {
     result = { action: 'unchanged' };
   } else {
-    // The target comes out of the checked read (`targetId`): PATCH it by id, or POST when the read found none, so no second listing can hit a rate limit with nothing written.
-    // A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
+    // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
     const body = triageComment(state);
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
