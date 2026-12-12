@@ -207,8 +207,8 @@ working exactly as before.
   `blocked-modified` or `failed`; when it last checked; the installed and `main` shas; the command
   to run). The `update-notice` hook reads only that file when a session starts and prints one line,
   nothing when you are current:
-  - `pipeline update available — installs automatically when no review is running`
-  - `pipeline update waiting on a review in <repo> #N` (or just the repo, or `a running review`)
+  - `pipeline update available — installs automatically when no pipeline step or job is running`
+  - `pipeline update waiting on a running pipeline step in <repo> #N` (or just the repo, or `a running pipeline step or job`)
   - `pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why` (every blocker is a scan error, not a review)
   - `pipeline update needs you: run pupdate` (blocked or failed)
 - **A stated limit.** The swap replaces the guard hooks one by one. A guard hook that Claude Code

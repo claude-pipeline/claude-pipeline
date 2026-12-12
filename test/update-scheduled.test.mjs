@@ -460,7 +460,7 @@ test('normalizeLive / describeLive: repo, PR and worktree are named; unknown sha
   assert.deepEqual(normalizeLive([{ repoId: 'r', branch: 'feat', worktree: '/w' }, 'a held lock']), [
     { repo: 'r', pr: 'feat', worktree: '/w' }, { repo: null, pr: null, worktree: null, what: 'a held lock' },
   ]);
-  assert.equal(describeLive([]), 'a review is live');
+  assert.equal(describeLive([]), 'a pipeline step or job is running');
   assert.equal(describeLive(normalizeLive(LIVE)), 'acme/app #12 (/work/app-12); acme/web #7 (/work/web-7)');
   assert.match(describeLive(normalizeLive(Array.from({ length: 7 }, (_, i) => ({ repo: `r${i}`, pr: i })))), /and 2 more$/);
 });
@@ -691,7 +691,7 @@ test('a scan deadline overrun is deferred with its own reason and wording: never
     t.w.clock += 60 * 1000;
     const r = await t.go();
     assert.deepEqual([r.exitCode, r.output.action, r.output.reason], [0, 'deferred', 'deadline'], `run ${i}`);
-    assert.doesNotMatch(r.output.message, /review is live|waits for a live review/, `run ${i}`);
+    assert.doesNotMatch(r.output.message, /pipeline step or job is running|waits while a pipeline step/, `run ${i}`);
     assert.match(r.output.message, /deadline/);
     assert.equal(t.status().state, 'deferred-by-review');
     assert.equal(t.status().deferReason, 'deadline');
@@ -699,7 +699,7 @@ test('a scan deadline overrun is deferred with its own reason and wording: never
     assert.equal(t.calls.notify.length, i < TRANSIENT_RUNS ? 0 : 1, `notices after run ${i}`);
   }
   assert.match(t.calls.notify[0], /3 runs in a row \(deadline\)/);
-  assert.doesNotMatch(t.calls.notify[0], /a review is live|running review/);
+  assert.doesNotMatch(t.calls.notify[0], /a pipeline step or job is running|running review/);
   assert.ok(t.calls.notify[0].includes(ownerCommand(t.home)));
   await t.go();
   assert.equal(t.calls.notify.length, 1, 'one notice per streak');
@@ -733,7 +733,7 @@ test('a deadline deferral longer than 24 hours earns ONE notice that names the r
   const day = t.calls.notify.filter((n) => /more than 24 hours/.test(n));
   assert.equal(day.length, 1);
   assert.match(day[0], /live-work scan did not finish before its deadline/);
-  assert.doesNotMatch(day[0], /Finish or close them|a review is live/);
+  assert.doesNotMatch(day[0], /Finish or close them|a pipeline step or job is running/);
   assert.equal(t.status().deferredSince, new Date(T0).toISOString());
 });
 
@@ -762,7 +762,7 @@ test('R2-F3: every blocker a scan-error: the log line, the status and the 24 h n
   const r = await t.go();
   assert.equal(r.output.action, 'deferred');
   assert.match(r.output.message, /could not check for running reviews: .*queue-sweep-repos\.json/);
-  assert.doesNotMatch(r.output.message, /waits for a live review/);
+  assert.doesNotMatch(r.output.message, /waits while a pipeline step or job is running/);
   assert.match(t.status().deferredBy[0].detail, /queue-sweep-repos\.json/);
   t.w.clock = T0 + DEFER_NOTICE_MS + 60 * 1000;
   await t.go();
@@ -775,7 +775,7 @@ test('R2-F3: every blocker a scan-error: the log line, the status and the 24 h n
 test('R2-F3: a scan-error next to a real review keeps the review wording and still shows the detail', async () => {
   const t = rig({ install: { exitCode: 1, output: { ok: false, error: 'deferred', deferred: true, live: [...LIVE, ...SCAN_ERR], message: 'x' } } });
   const r = await t.go();
-  assert.match(r.output.message, /waits for a live review: acme\/app #12/);
+  assert.match(r.output.message, /waits while a pipeline step or job is running: acme\/app #12/);
   assert.match(r.output.message, /could not check.*queue-sweep-repos\.json/);
 });
 
@@ -911,7 +911,7 @@ test('defaultNotify takes { text, banner }: stderr and the log get the whole tex
 test('R4-1: composeNotice reserves head + action, gives the cause the rest, and steps down hints+tail -> hints -> pointer+tail -> pointer -> pointer without its path; the text is always whole', () => {
   const tail = 'run in your own terminal: node ~/p update';
   const action = (hint, pointer) => ({ lead: 'Finish or close them', hintLead: 'Finish or close them; ', hints: [hint], tail, pointer });
-  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for live reviews:';
+  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for running work:';
   const cause = 'c'.repeat(400);
   const small = 'remove .review/jobs/x in that worktree if it is stale';
   const big = `delete /${'h'.repeat(140)} if no pipeline command is running in a terminal`;
@@ -969,7 +969,7 @@ test('R1-B1: the 24 h banner for an uncertain lease points at the full node comm
 });
 
 test('R1-B1: the shortest fallbacks keep a runnable command, then the status file path, inside BANNER_MAX', () => {
-  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for live reviews:';
+  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for running work:';
   const cmd = leasesCommand('/Users/x/.claude', '/Users/x');
   const hint = `delete /${'h'.repeat(140)} if no pipeline command is running in a terminal`;
   const status = '/Users/x/.claude/pipeline-state/update-status.json';
@@ -1048,7 +1048,7 @@ test('R2-B1: a status file path too long for the banner is never cut: a lease bl
 });
 
 test('R2-B1: with every wording too long for the budget, the last tier is the path-free fallback, whatever the hint kind', () => {
-  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for live reviews:';
+  const head = 'pipeline update to aaaaaaa has been waiting more than 24 hours for running work:';
   const hint = `delete /${'h'.repeat(140)} if no pipeline command is running in a terminal`;
   const longStatus = `/${'s'.repeat(200)}/update-status.json`;
   const hugeCmd = `node '/${'d'.repeat(200)}/pipeline/bin/pipeline.mjs' leases`;

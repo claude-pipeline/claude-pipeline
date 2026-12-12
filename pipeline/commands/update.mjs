@@ -284,7 +284,7 @@ async function performUpdate({ home, main, before, relation, env, say, expectIns
       // Only 'live' is about a review; the others keep the installer's own message.
       const deferReason = ['live', 'deadline', 'admission-busy'].includes(install.json.reason) ? install.json.reason : 'live';
       const why = typeof install.json.message === 'string' ? install.json.message.slice(0, 300) : '';
-      const message = deferReason === 'live' ? `a review is live, so the update waits (${live.length} live)`
+      const message = deferReason === 'live' ? `a pipeline step or job is running, so the update waits (${live.length} running)`
         : `${why || (deferReason === 'deadline' ? 'the live-work scan did not finish before its deadline' : 'another update or a review start holds admission')}, so the update waits (${deferReason})`;
       return fail('deferred', message, { deferred: true, live, deferReason });
     }

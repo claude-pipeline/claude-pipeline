@@ -185,7 +185,7 @@ export function composeNotice({ head: head0, cause: cause0, action }) {
 }
 
 export function describeLive(by) {
-  if (!by.length) return 'a review is live';
+  if (!by.length) return 'a pipeline step or job is running';
   // An entry with no PR (a job, a held state or merge lock) is only told apart by its detail, so that follows it.
   const named = (b) => [b.repo ?? b.what ?? b.kind ?? 'a review', b.pr != null ? `#${b.pr}` : null, b.worktree ? `(${b.worktree})` : null].filter(Boolean).join(' ');
   const one = (b) => (b.kind === 'scan-error' ? `could not check (${b.detail ?? b.repo ?? b.worktree ?? 'scan-error'})` : b.pr == null && b.detail ? `${named(b)}: ${b.detail}` : named(b));
@@ -351,7 +351,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
       const cause = dreason === 'live' ? describeLive(by) : (o.message || dreason);
       const unchecked = dreason === 'live' && onlyScanErrors(by); // could not look: not a running review
       const message = unchecked ? `main ${sha7(sha)} deferred: could not check for running reviews: ${scanDetail(by)}`
-        : dreason === 'live' ? `main ${sha7(sha)} waits for a live review: ${cause}` : `main ${sha7(sha)} deferred (${dreason}): ${cause}`;
+        : dreason === 'live' ? `main ${sha7(sha)} waits while a pipeline step or job is running: ${cause}` : `main ${sha7(sha)} deferred (${dreason}): ${cause}`;
       let streakTold;
       if (dreason === 'live') state = carried;
       else {
@@ -372,7 +372,7 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
           const { pointer, fallbacks } = recoveryPointer(by, { leases: leasesCommand(home), statusPath });
           const tail = `run in your own terminal: ${command}`;
           const n = unchecked ? composeNotice({ head: `${waiting}: could not check for running reviews:`, cause: scanDetail(by), action: { lead: 'Fix that', hintLead: 'Fix that: ', hints, tail, pointer, fallbacks } })
-            : dreason === 'live' ? composeNotice({ head: `${waiting} for live reviews:`, cause, action: { lead: 'Finish or close them', hintLead: 'Finish or close them; ', hints, tail, pointer, fallbacks } })
+            : dreason === 'live' ? composeNotice({ head: `${waiting} for running work:`, cause, action: { lead: 'Finish or close them', hintLead: 'Finish or close them; ', hints, tail, pointer, fallbacks } })
             : composeNotice({ head: `pipeline update to ${sha7(sha)} has been deferred for more than 24 hours (${dreason}):`, cause, action: { plain: `Run in your own terminal: ${command}` } });
           await notifier(n.text, { banner: n.banner });
           state = { ...state, deferNotified: since };
