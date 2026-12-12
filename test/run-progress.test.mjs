@@ -761,12 +761,13 @@ test('summary fitted beside a ~58,000-character record leaves room for the next 
 
 // Failure caught (#1202 review, R3-B1): the reserve is a fixed number, but a proof keeps a workflow / job of up to 200 characters and config caps neither, so 20 proofs with long distinct names outgrew it.
 // The record-only write that stores them then went over the limit only because of the KEPT lists and was refused, so `P merge` stopped. It now writes with the kept lists replaced by a one-line note.
-test('a record-only write that only the kept lists push over the limit drops them to a note instead of being refused (#1202)', () => {
+test('a record-only write that only the kept lists push over the limit replaces just the list bodies with a note, keeps the rest, and warns (#1202 R3-B1, R4-B1, R4-F1)', () => {
   const record = bigRecord(49000);
   const state = rejectedState();
   const gh = memoryGh();
-  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
-  assert.match(mineBody(gh), /### Rejected ideas/, 'the lists were written first');
+  const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
+  writeRunRecord(gh, PR, { record, sections: (room) => summarySections(state, { outcome: 'merged', built, room }), host: 'pc-1', now: NOW });
+  assert.match(mineBody(gh), /not a bug/, 'the lists were written first');
   const recorder = recorderFor(gh);
   const word = (n) => randomBytes(Math.ceil(n * 0.75)).toString('base64').replace(/[+/=]/g, 'x').slice(0, n);
   const proofs = Array.from({ length: 20 }, (_, i) => ({
@@ -779,6 +780,26 @@ test('a record-only write that only the kept lists push over the limit drops the
   assert.equal(after.status, 'ok');
   assert.equal(after.record.proofs.length, 20, 'the record is complete');
   assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
-  assert.doesNotMatch(mineBody(gh), /### Rejected ideas/, 'the kept lists were replaced');
-  assert.match(sectionsOf(mineBody(gh)), /Lists removed to make room for the run record; the next `P summary` re-renders them/);
+  assert.doesNotMatch(mineBody(gh), /not a bug/, 'the kept list was replaced');
+  assert.match(sectionsOf(mineBody(gh)), /### Rejected ideas\n\n_\(Lists removed to make room for the run record; the next `P summary` re-renders them/);
+  assert.match(mineBody(gh), /### What was built\n\nA distinctive hand-written paragraph/, 'the --built text survives');
+  assert.match(mineBody(gh), /### Outcome\n\n\*\*merged\*\*/, 'the outcome survives');
+  assert.ok(recorder.warnings.some((w) => /lists of the summary comment were replaced/.test(w)), recorder.warnings.join('; '));
+});
+
+// Failure caught (#1202 review, R4-B2): a record that fits with empty sections but not beside the ~100-character note was still refused, so `P merge` stopped. Scanning record sizes up to the limit,
+// every write whose record fits must succeed, and the sizes where even the note does not fit must end with the summary removed and a warning.
+test('a record-only write whose record fits only with empty sections writes them empty and warns, never refuses (#1202 R4-B2)', () => {
+  const state = rejectedState();
+  let emptied = 0;
+  for (let target = 64880; target <= 65000; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: (room) => summarySections(state, { outcome: 'merged', built: 'x', room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue; // the record alone (plus the heartbeat and history entry this write adds) would not fit: the refusal stands
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    assert.ok(mineBody(gh).length <= 65000, `target ${target}: posted ${mineBody(gh).length} chars`);
+    if (warnings.some((w) => /was removed to make room/.test(w))) { emptied += 1; assert.equal(sectionsOf(mineBody(gh)), ''); }
+  }
+  assert.ok(emptied > 0, 'some record size leaves room for the record but not for the note');
 });
