@@ -3415,3 +3415,27 @@ test('#1141: a node script file whose only call is closeSync(openSync(<protected
   const allow = verdictOf('node plain.cjs', { ...o, cwd: '/repo' });
   assert.equal(allow.decision, 'allow', allow.reason ?? '');
 });
+
+// #1142: a hard link made with `fs.linkSync(src, <protected file>)` creates the protected entry when both sit on one filesystem; a script whose only call is that link must read as a write (`readlink` only reads)
+test('#1142: a script file that hard-links onto a protected file (node linkSync / fs.link / python os.link) is refused; readlink and an unprotected destination stay allowed', () => {
+  const prot = '/home/u/.claude/pipeline-state/owner-go/state.json';
+  const o = withFiles746({
+    '/repo/sync.cjs': `const fs=require('fs');fs.linkSync('/repo/src.json','${prot}')`,
+    '/repo/cb.cjs': `const fs=require('fs');fs.link('/repo/src.json','${prot}',()=>{})`,
+    '/repo/prom.cjs': `const fs=require('fs');fs.promises.link('/repo/src.json','${prot}')`,
+    '/repo/hl.py': `import os\nos.link('/repo/src.json', '${prot}')`,
+    '/repo/hlt.py': `from pathlib import Path\nPath('/repo/src.json').hardlink_to('${prot}')`,
+    '/repo/read.cjs': `const fs=require('fs');console.log(fs.readlinkSync('${prot}'))`,
+    '/repo/read.py': `import os\nprint(os.readlink('${prot}'))`,
+    '/repo/plain.cjs': `const fs=require('fs');fs.linkSync('/repo/src.json','/repo/out.json')`,
+  });
+  for (const cmd of ['node sync.cjs', 'node cb.cjs', 'node prom.cjs', 'python3 hl.py', 'python3 hlt.py']) {
+    const deny = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(deny.decision, 'deny', cmd);
+    assert.match(deny.reason, /refers to a protected pipeline file and writes/, cmd);
+  }
+  for (const cmd of ['node read.cjs', 'python3 read.py', 'node plain.cjs']) {
+    const allow = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(allow.decision, 'allow', `${cmd}: ${allow.reason ?? ''}`);
+  }
+});
