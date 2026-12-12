@@ -1162,7 +1162,8 @@ pipeline update [--claude-home DIR] [--check] [--json]
   Refuses inside Claude Code (run it in your own terminal) unless --check or PIPELINE_ADMIN=1.
 pipeline update --scheduled [--claude-home DIR] [--json]
   What the unattended auto-update job runs (also refused inside Claude Code): nothing when current (silent); when behind, downloads
-  main and installs it only if no pipeline command or detached job is running right then (a session between steps does not wait the update; the installer decides under its lock: --require-no-live-reviews) and the
+  main and installs it only if no pipeline command or detached job is running right then (a session between steps does not wait the update;
+  the installer decides under its lock: --require-no-live-reviews) and the
   install is still the one it looked at (--expect-installed). A modified, incomplete, ahead or diverged install is never touched:
   the owner is told once per (reason, main sha) with the exact command. Also writes <home>/.claude/pipeline-state/update-status.json.
   One compact JSON line per run; exit 0 current / updated / deferred by a live review / paused, 1 failed.
