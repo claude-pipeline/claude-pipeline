@@ -803,3 +803,24 @@ test('a record-only write whose record fits only with empty sections writes them
   }
   assert.ok(emptied > 0, 'some record size leaves room for the record but not for the note');
 });
+
+// Failure caught (#1202 review, R5-B1): the list replacement matched every "### Rejected ideas" heading, so one the author typed inside the --built text lost its prose (which no later `P summary` brings back) to the note.
+// R5-B2: a body shorter than the note (the 6-character `_None_`) was swapped for the note too, so tier 1 came out larger than needed and the write fell through to dropping the whole summary.
+test('tier 1 replaces only the generated list sections, and only bodies longer than the note (#1202 R5-B1 R5-B2)', () => {
+  const state = rejectedState();
+  const built = 'Intro.\n\n### Rejected ideas\n\nWe kept the old API for compatibility.';
+  let kept = 0;
+  for (let target = 64600; target <= 64900; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
+    kept += 1;
+    assert.match(mineBody(gh), /### Rejected ideas\n\nWe kept the old API for compatibility\./, 'the author text under a list heading survives');
+    assert.match(mineBody(gh), /### Suggestions implemented\n\n_None_\n/, 'a body shorter than the note stays');
+    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated Rejected ideas list was replaced');
+  }
+  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
+});

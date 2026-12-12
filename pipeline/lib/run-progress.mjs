@@ -118,7 +118,15 @@ function buildRecord({ fresh, record, host, now, firstRead }) {
 const KEPT_LISTS_NOTE = '_(Lists removed to make room for the run record; the next `P summary` re-renders them.)_';
 const KEPT_SUMMARY_NOTE = '_(Summary removed to make room for the run record; run `P summary --built ...` to write it again.)_';
 // The three generated lists of the kept summary with their bodies replaced by the note; the rest of the readable summary (Outliers, What was built, Outcome) stays.
-const withoutListBodies = (text) => text.replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)[\s\S]*?(?=\n### |$)/g, `$1${KEPT_LISTS_NOTE}\n`);
+// Only the generated block is touched: it runs from the LAST "### Suggestions implemented" to the last "### Outcome" (a heading typed inside the --built text comes earlier), and a body
+// no longer than the note (`_None_`) stays, so the result is never larger than needed.
+const withoutListBodies = (text) => {
+  const end = text.lastIndexOf('\n### Outcome');
+  const start = end < 0 ? -1 : text.lastIndexOf('### Suggestions implemented', end);
+  if (start < 0) return text;
+  const lists = text.slice(start, end).replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)([\s\S]*?)(?=\n### |$)/g, (whole, heading, body) => (body.trim().length > KEPT_LISTS_NOTE.length ? `${heading}${KEPT_LISTS_NOTE}\n` : whole));
+  return text.slice(0, start) + lists + text.slice(end);
+};
 
 // The event post and the write of the record built on `fresh`: one pass, never retried.
 function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent, retry }) {
