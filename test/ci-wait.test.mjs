@@ -1525,13 +1525,16 @@ test('merge_checks: a pending merge check holds the wait like a required one, th
   assert.ok(s.progress.some((l) => /Replay from zero=pending/.test(l)), s.progress.join(' | '));
 });
 
-test('merge_checks: a failing merge check fails the wait at once, naming it; without the option the same head passes', async () => {
+test('merge_checks: a failing merge check fails the wait at once, naming it; without the option it still fails, as an unrequired check (#1186)', async () => {
   const world = { classic: present('A'), checkRuns: [cr('A', 'success'), cr('Replay from zero', 'failure')] };
   const withIt = await sim(world, { mergeChecks: ['Replay from zero'] }).run();
   assert.equal(withIt.exitCode, 1);
   assert.equal(withIt.output.verdict, 'failed');
   assert.match(withIt.output.message, /Replay from zero=fail/);
-  assert.equal((await sim(world).run()).output.verdict, 'passed');
+  assert.equal(withIt.output.failures[0].source, 'merge_checks');
+  const without = await sim(world).run();
+  assert.equal(without.output.verdict, 'failed');
+  assert.equal(without.output.failures[0].source, 'unrequired');
 });
 
 test('merge_checks (R1-F3): a merge check with no producer at all (a path-filtered workflow that did not run) is not owed: passed at the appear deadline with notOwed, never `missing`', async () => {
@@ -1621,16 +1624,23 @@ test('e2e label: `passed` lists a still-running non-required check as others [{n
   assert.equal(s.reads.labels, 1);
 });
 
-test('e2e label: a failed non-required check (check run or commit status) is listed with its conclusion / state; the verdict stays passed', async () => {
-  const s = sim({
+test('e2e label: a current failed non-required check ends the wait failed (#1186; it used to be passed with others); a cancelled one and a pending status are only listed in others', async () => {
+  const red = await sim({
     classic: present('A'), labels: ['run-e2e'],
     checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', 'failure', { id: 2, html_url: 'https://github.example/runs/pw' })],
+    statuses: [st('deploy/e2e', 'pending', 'x', { target_url: 'https://github.example/s/1' })],
+  }, E2E).run();
+  assert.equal(red.output.verdict, 'failed');
+  assert.deepEqual(red.output.failures.map((f) => [f.name, f.source]), [['Playwright suite', 'unrequired']]);
+  const s = sim({
+    classic: present('A'), labels: ['run-e2e'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', 'cancelled', { id: 2, html_url: 'https://github.example/runs/pw' })],
     statuses: [st('deploy/e2e', 'pending', 'x', { target_url: 'https://github.example/s/1' })],
   }, E2E);
   const r = await s.run();
   assert.equal(r.output.verdict, 'passed');
   assert.deepEqual(r.output.others, [
-    { name: 'Playwright suite', status: 'failure', url: 'https://github.example/runs/pw' },
+    { name: 'Playwright suite', status: 'cancelled', url: 'https://github.example/runs/pw' },
     { name: 'deploy/e2e', status: 'pending', url: 'https://github.example/s/1' },
   ]);
 });
@@ -1645,8 +1655,14 @@ test('e2e label: a re-run decides (highest id): a green re-run of a red suite is
   assert.equal(r.output.message, undefined);
 });
 
-test('e2e label (R1-B1): a green check run and a pending / failed commit status of the same name are separate producers: the status is still listed', async () => {
-  for (const state of ['pending', 'failure']) {
+test('e2e label (R1-B1): a green check run and a pending / cancelled-like commit status of the same name are separate producers: the status is still listed; a failed one fails the wait (#1186)', async () => {
+  const failed = await sim({
+    classic: present('A'), labels: ['run-e2e'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('deploy/e2e', 'success', { id: 2 })],
+    statuses: [st('deploy/e2e', 'failure', 'x', { target_url: 'https://github.example/s/9' })],
+  }, E2E).run();
+  assert.equal(failed.output.verdict, 'failed');
+  for (const state of ['pending']) {
     const s = sim({
       classic: present('A'), labels: ['run-e2e'],
       checkRuns: [cr('A', 'success', { id: 1 }), cr('deploy/e2e', 'success', { id: 2 })],
@@ -1658,8 +1674,14 @@ test('e2e label (R1-B1): a green check run and a pending / failed commit status 
   }
 });
 
-test('e2e label (R1-F1): a newer skipped no-op run of the suite does not hide the older run that is still running or failed; a name with only skipped runs stays unlisted', async () => {
-  for (const [conclusion, status] of [[null, 'in_progress'], ['failure', 'failure']]) {
+test('e2e label (R1-F1): a newer skipped no-op run of the suite does not hide the older run that is still running (listed) or failed (fails the wait); a name with only skipped runs stays unlisted', async () => {
+  const red = await sim({
+    classic: present('A'), labels: ['run-e2e'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', 'failure', { id: 2, html_url: 'https://github.example/runs/real' }), cr('Playwright suite', 'skipped', { id: 3 })],
+  }, E2E).run();
+  assert.equal(red.output.verdict, 'failed');
+  assert.equal(red.output.failures[0].url, 'https://github.example/runs/real');
+  for (const [conclusion, status] of [[null, 'in_progress']]) {
     const r = await sim({
       classic: present('A'), labels: ['run-e2e'],
       checkRuns: [cr('A', 'success', { id: 1 }), cr('Playwright suite', conclusion, { id: 2, html_url: 'https://github.example/runs/real' }), cr('Playwright suite', 'skipped', { id: 3 })],
@@ -1672,7 +1694,7 @@ test('e2e label (R1-F1): a newer skipped no-op run of the suite does not hide th
 
 // A run-e2e PR whose required checks are green returned `passed` with the Playwright suite still running; the hand-off then needed the same ci-wait job re-run by hand every few minutes.
 // --wait-others keeps polling until no `others` entry is running; without it the verdict is unchanged.
-test('e2e label + waitOthers: a still-running non-required check is waited for; a red one ends the wait as passed with others; without the option the first read answers', async () => {
+test('e2e label + waitOthers: a still-running non-required check is waited for; a red one ends the wait failed at once (#1186); without the option the first read answers', async () => {
   const world = (suite) => ({ classic: present('A'), labels: ['run-e2e'], checkRuns: (t) => [cr('A', 'success', { id: 1 }), suite(t)] });
   const running = (t) => (t < 100 ? cr('Playwright suite', null, { id: 2 }) : cr('Playwright suite', 'success', { id: 2 }));
   const waited = sim(world(running), { ...E2E, waitOthers: true });
@@ -1686,8 +1708,8 @@ test('e2e label + waitOthers: a still-running non-required check is waited for; 
   assert.equal(plain.elapsed(), 0);
   const red = sim(world(() => cr('Playwright suite', 'failure', { id: 2 })), { ...E2E, waitOthers: true });
   const r = await red.run();
-  assert.equal(r.output.verdict, 'passed');
-  assert.equal(r.output.others[0].status, 'failure');
+  assert.equal(r.output.verdict, 'failed');
+  assert.equal(r.output.failures[0].source, 'unrequired');
   assert.equal(red.elapsed(), 0);
   const stuck = sim(world(() => cr('Playwright suite', null, { id: 2 })), { ...E2E, waitOthers: true, timeoutMs: 60_000 });
   const s = await stuck.run();

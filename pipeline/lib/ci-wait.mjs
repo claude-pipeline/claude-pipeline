@@ -48,9 +48,13 @@
 // `failed` (a --wait-all `failed` carries `notOwed` too).
 // They never decide `unverified` / `no-required-checks`: those speak about the policy sources alone.
 // `options.e2eLabel` (config ci.e2e_label): on a PR carrying that label (`readers.labels()`, read once at the end) a `passed` result
-// also reports `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or red, so a
-// green required set never hides a pending or failed e2e suite. Report only: the verdict is not changed. A failed label read is
-// retried like every other read and ends `github` after repeated failures; it never leaves the plain result.
+// also reports `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green, so
+// a green required set never hides a pending e2e suite. Report only; a CURRENT failed one never reaches it (see the next paragraph).
+// A failed label read is retried like every other read and ends `github` after repeated failures; it never leaves the plain result.
+// A check nobody requires can still be required by the repo's own merge script (EW's path-gated `Embed probe`, #1186). So before
+// `passed`, a CURRENT failed non-required check run or status of the head (same bad set as a required one, judged by the same era
+// helpers: the latest non-skipped run per name; a failure that predates ready or was superseded is not current) ends the wait
+// `failed`, its `failures` entry marked source: 'unrequired'. Pending, cancelled, skipped and neutral ones never change the verdict.
 // Freshness of a check run = its workflow run's created_at (else the run's own completed_at / started_at); of a status = its
 // created_at. Freshness that cannot be read counts as fresh (fail fast).
 // A needs:-gated aggregate (EW "Typecheck + Vitest") is only created when its shard jobs finish, ~8-12 min after ready, so a
@@ -487,6 +491,21 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     return out;
   };
 
+  // The head's non-required checks (not an identity) whose latest result is a CURRENT failure, judged by evaluate() like a required
+  // one: only state 'fail' counts (stale-fail = predates ready, superseded = a newer run replaced it, cancelled, pending and skips do
+  // not). Skipped runs are left out before the latest run per name is taken, as in otherChecks: a later no-op run must not hide a red one.
+  const unrequiredFailures = async (obs, identities, pr) => {
+    const known = new Set(identities.map((i) => i.name));
+    const judged = { checkRuns: obs.checkRuns.filter((r) => !(r?.status === 'completed' && r.conclusion === 'skipped')), statuses: obs.statuses };
+    const names = [...new Set([...judged.checkRuns.map((r) => r?.name), ...obs.statuses.map((x) => x?.context)])].filter((n) => typeof n === 'string' && !known.has(n));
+    const out = [];
+    for (const name of names) {
+      const s = await evaluate({ name, appId: null, source: 'unrequired' }, judged, pr);
+      if (s.state === 'fail') out.push(s);
+    }
+    return out;
+  };
+
   const statusEvidenceOf = (failures) => failures.map((f) => statusBasis.get(f)).filter(Boolean).map((x) => ({ context: x.context, id: x.id ?? null, state: x.state, createdAt: x.created_at ?? null }));
 
   const describe = (states) => states.map((s) => `${s.name}=${s.state}`).join(', ');
@@ -695,9 +714,15 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (again.isDraft) return result(EXIT.FAILED, 'draft', { message: 'the PR went back to draft' });
     if ((again.base ?? null) !== base) return baseChanged(again.base);
     if (unverified) return unverifiedResult();
+    const unrequired = await unrequiredFailures(obs, identities, pr);
+    if (unrequired.length > 0) {
+      const rechecked = await confirmStatusFailures(unrequired);
+      if (rechecked !== undefined) return rechecked;
+      return failedResult(`failed: ${unrequired.map((s) => `${s.name}=${s.state}${s.url ? ` (${s.url})` : ''}`).join('; ')} (not a required check on this branch: a check the repo's own merge command may require)`, unrequired);
+    }
     const others = await otherChecks(obs, identities);
     const owedNote = notOwed.length > 0 ? { notOwed } : {};
-    // --wait-others: the required checks are green but a non-required check of the run-e2e suite is still running: keep waiting for it (a red or finished one ends the wait as `passed` with `others`, as before).
+    // --wait-others: the required checks are green but a non-required check of the run-e2e suite is still running: keep waiting for it (a current red one has already ended the wait `failed`; a finished one ends it as `passed` with `others`).
     if (waitOthers && others !== null && others.some((o) => RUNNING_OTHER.has(o.status)) && elapsed() < timeoutMs) return null;
     await markStatusRuns(states, Date.parse(await getReadyAt(pr))); // a failed timeline read throws into the poll loop and is retried (like the label read below): the pass is dated against ready, never reported without readyAt / predatesReady
     if (others !== null && others.length > 0) {
