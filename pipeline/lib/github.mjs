@@ -236,6 +236,8 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
 
     // The issues the PR closes on merge (GitHub's own closing references, from its `Closes #N.` lines): [{number, repository: {name, owner: {login}}}].
     prClosingIssues: (n) => getJson(['pr', 'view', prNumber(n), '--json', 'closingIssuesReferences']).closingIssuesReferences ?? [],
+    // The PRs GitHub lists as closing the issue (open, closed or merged: the caller reads each one's state): [{number, repository: {name, owner: {login}}}].
+    issueClosingPrs: (n) => getJson(['issue', 'view', prNumber(n), '--json', 'closedByPullRequestsReferences']).closedByPullRequestsReferences ?? [],
     // Add / remove one label on an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
     addIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--add-label', label]); },
     removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },

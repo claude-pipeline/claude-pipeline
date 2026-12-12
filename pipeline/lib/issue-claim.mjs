@@ -20,17 +20,30 @@ function ownIssues(gh, pr) {
   return [...new Set(nums)];
 }
 
-function relabel(gh, pr, verb, edit) {
+// True when ANOTHER open PR of this repository still closes the issue (its claim is that PR's, not ours to remove). A closing PR in another
+// repository cannot be read cheaply: it counts as open, so the label stays.
+function heldByOtherPr(gh, issue, pr) {
+  const slug = gh.repo().slug.toLowerCase();
+  return gh.issueClosingPrs(issue).some((r) => {
+    if (r?.number === pr) return false;
+    if (`${r?.repository?.owner?.login}/${r?.repository?.name}`.toLowerCase() !== slug) return true;
+    return gh.prView(r.number, ['state']).state === 'OPEN';
+  });
+}
+
+// `recorded`: the issues the claim labelled (the run record's `claimed`); `release` skips an issue another open PR closes and keeps the label when that cannot be read.
+function relabel(gh, pr, verb, edit, { recorded = [], release = false } = {}) {
   const done = [];
   const warnings = [];
-  let issues = [];
+  let current = [];
   try {
-    issues = ownIssues(gh, pr);
+    current = ownIssues(gh, pr);
   } catch (err) {
     warnings.push(`${CLAIM_LABEL}: could not read the issues PR #${pr} closes: ${clip(err)}`);
   }
-  for (const n of issues) {
+  for (const n of new Set([...recorded, ...current])) {
     try {
+      if (release && heldByOtherPr(gh, n, pr)) continue;
       edit(n, CLAIM_LABEL);
       done.push(n);
     } catch (err) {
@@ -41,4 +54,4 @@ function relabel(gh, pr, verb, edit) {
 }
 
 export const claimIssues = (gh, pr) => relabel(gh, pr, 'add the label to', (n, l) => gh.addIssueLabel(n, l));
-export const releaseIssues = (gh, pr) => relabel(gh, pr, 'remove the label from', (n, l) => gh.removeIssueLabel(n, l));
+export const releaseIssues = (gh, pr, recorded = []) => relabel(gh, pr, 'remove the label from', (n, l) => gh.removeIssueLabel(n, l), { recorded, release: true });

@@ -47,13 +47,15 @@ const summaryGh = (existing = [], before = []) => createFakeGh([
 ]);
 
 const closingRefs = { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [{ number: 170, repository: { name: 'widgets', owner: { login: 'acme' } } }] } };
-function releaseRun(outcome, extra = []) {
+// the issue's closing PRs as GitHub lists them: by default only this PR
+const closedBy = (n, prs = [PR]) => ({ match: `^issue view ${n} --json closedByPullRequestsReferences`, stdoutJson: { closedByPullRequestsReferences: prs.map((number) => ({ number, repository: { name: 'widgets', owner: { login: 'acme' } } })) } });
+function releaseRun(outcome, extra = [], comments = []) {
   const repo = createTmpRepo();
   repo.write('.claude/pipeline.yml', pipelineYml());
   repo.write('.gitignore', '.review/\n');
   repo.commit('init');
   saveState(repo.dir, summaryState());
-  const fake = summaryGh([], [...extra, closingRefs, { match: '^issue edit ', code: 0 }]);
+  const fake = summaryGh(comments, [...extra, closingRefs, closedBy(170), { match: '^issue edit ', code: 0 }]);
   return { r: cli(['summary', '--pr', String(PR), '--outcome', outcome], { dir: repo.dir, fake }), edits: () => fake.lines().filter((l) => l.startsWith('issue edit')) };
 }
 
@@ -69,6 +71,29 @@ test('summary: a parked / stopped / closed outcome removes in-progress from the 
     assertExit(r, 0, `${outcome}: ${r.stderr}`);
     assert.deepEqual(edits(), [], outcome);
   }
+});
+
+test('summary: release keeps in-progress on an issue another open PR still closes (a closed one does not count); an unreadable check keeps it too', () => {
+  // failure caught: parking PR A takes the claim off an issue PR B is building, so a third terminal picks it
+  const open = releaseRun('needs-human', [closedBy(170, [PR, 30]), { match: '^pr view 30 --json state', stdoutJson: { state: 'OPEN' } }]);
+  assertExit(open.r, 0, open.r.stderr);
+  assert.deepEqual(open.edits(), []);
+  const closed = releaseRun('needs-human', [closedBy(170, [PR, 30]), { match: '^pr view 30 --json state', stdoutJson: { state: 'CLOSED' } }]);
+  assert.deepEqual(closed.edits(), ['issue edit 170 --remove-label in-progress']);
+  const unreadable = releaseRun('needs-human', [{ match: '^issue view 170 ', code: 1, stderr: 'HTTP 502' }]);
+  assertExit(unreadable.r, 0, unreadable.r.stderr);
+  assert.deepEqual(unreadable.edits(), []);
+  assert.ok(unreadable.r.json.warnings.some((w) => /issue #170/.test(w)), unreadable.r.json.warnings.join('\n'));
+});
+
+test('summary: release also covers an issue the claim recorded but the PR body no longer references', () => {
+  // failure caught: the body is edited from Closes #169 to Closes #170 after the claim, so #169 stays in-progress for good
+  const rec = { ...emptyRecord({ repo: 'acme/widgets', pr: PR, branch: 'agent/feature', baseRef: 'main' }), claimed: [169, 170] };
+  const comment = { id: 9, body: `${MARKERS.summary}\n\n${encodeRecord(rec)}`, user: { login: 'me' } };
+  const view = { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feature', baseRefName: 'main', headRefOid: 'a'.repeat(40), id: 'PR_1' } };
+  const { r, edits } = releaseRun('stopped', [view, closedBy(169)], [comment]);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual(edits().sort(), ['issue edit 169 --remove-label in-progress', 'issue edit 170 --remove-label in-progress']);
 });
 
 test('summary: a failed label removal is a warning, the summary is still written (exit 0)', () => {

@@ -162,7 +162,7 @@ export const run = guarded(async (argv, ctx) => {
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
     // A run that stopped without a merge gives its issues back (the in-progress claim of `P issues claim`); a failure here is only a warning.
-    if (RELEASE_OUTCOMES.includes(outcome)) warnings.push(...releaseIssues(gh, pr).warnings);
+    if (RELEASE_OUTCOMES.includes(outcome)) warnings.push(...releaseIssues(gh, pr, existing.status === 'ok' ? existing.record.claimed ?? [] : []).warnings);
     const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;
     const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: shown === null ? null : costReport(shown), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
     if (ciUsage.field) output.pushedWhileReady = ciUsage.field;

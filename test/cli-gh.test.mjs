@@ -120,6 +120,13 @@ test('labels: anything other than "ensure" is a usage error; a gh failure is exi
 
 // ---- issues claim -----------------------------------------------------------------------------
 
+// what the claim needs to record its issue numbers in the PR's run record (summary comment): the PR's view, no comment yet, one POST
+const recordRules = [
+  { match: '^pr view 12 --json headRefOid', stdoutJson: { headRefOid: 'a'.repeat(40), headRefName: 'agent/x', baseRefName: 'main', id: 'PR_1' } },
+  ME,
+  { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: [] },
+  { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
+];
 const ref = (number, repo = 'widgets', owner = 'acme') => ({ number, repository: { name: repo, owner: { login: owner } } });
 
 test('issues claim: labels each issue the PR closes in-progress, skips another repository\'s issue', () => {
@@ -129,10 +136,13 @@ test('issues claim: labels each issue the PR closes in-progress, skips another r
     REPO,
     { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171), ref(5, 'other')] } },
     { match: '^issue edit ', code: 0 },
+    ...recordRules,
   ]);
   const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
+  const posted = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
+  assert.deepEqual(decodeRecord(posted).record.claimed, [170, 171], 'the claimed numbers ride in the run record');
   assert.deepEqual(fake.lines().filter((l) => l.startsWith('issue edit')), ['issue edit 170 --add-label in-progress', 'issue edit 171 --add-label in-progress']);
 });
 
@@ -144,6 +154,7 @@ test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
     { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171)] } },
     { match: '^issue edit 170 ', code: 1, stderr: "'in-progress' not found" },
     { match: '^issue edit 171 ', code: 0 },
+    ...recordRules,
   ]);
   const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
   assertExit(r, 0);
