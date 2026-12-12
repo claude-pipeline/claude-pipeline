@@ -62,7 +62,8 @@ async function main() {
     const { evaluateFileTool, evaluateBashForFiles } = await import('./lib/files-policy.mjs');
     const { HOOK_CLOCK } = await import('./lib/script-candidates.mjs');
     const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-    const opts = { home: os.homedir(), env: process.env, platform: process.platform, ...HOOK_CLOCK }; // one wall cap for the whole process, counted from its start (an MCP call judges one evaluation per command field)
+    const subagent = (typeof input.agent_id === 'string' && input.agent_id !== '') || /\/subagents\//.test(String(input.transcript_path ?? '').replaceAll('\\', '/')); // (a call made by a subagent: `live-db apply` is the main session's alone)
+    const opts = { home: os.homedir(), env: process.env, platform: process.platform, subagent, ...HOOK_CLOCK }; // one wall cap for the whole process, counted from its start (an MCP call judges one evaluation per command field)
     const verdict = isShell
       ? evaluateBashForFiles(input.tool_input?.command, { ...opts, cwd, shell: tool === 'PowerShell' ? 'powershell' : 'bash', typedLine: tool === 'Bash' }) // (#1112: only the Bash tool's own command is a typed line)
       : evaluateFileTool({ ...input, cwd }, opts);

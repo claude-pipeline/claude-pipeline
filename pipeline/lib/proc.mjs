@@ -144,11 +144,12 @@ function baseOptions({ cwd, env, timeoutMs, replaceEnv, maxBuffer = MAX_BUFFER }
 // `maxBuffer` (bytes of stdout / stderr kept) is for the rare caller whose output is legitimately huge; past it the child is
 // killed (spawnSync's own rule) and toResult reports a failure even if the child exited 0 first, so a limit that is too small
 // is a failure, never a truncated answer.
-export function run(cmd, args = [], { cwd, env, input, timeoutMs, maxBuffer, replaceEnv } = {}) {
+// `stdinFd`: an open file descriptor given to the child as its stdin (`live-db apply` on Linux: a read-only descriptor of an unlinked regular file that the child may reopen as /dev/stdin; `input` makes a socket there, which cannot be reopened by path).
+export function run(cmd, args = [], { cwd, env, input, timeoutMs, maxBuffer, replaceEnv, stdinFd } = {}) {
   const plan = planSpawn(cmd, args);
   const r = spawnSync(plan.file, plan.args, {
     ...baseOptions({ cwd, env, timeoutMs, maxBuffer, replaceEnv }),
-    input,
+    ...(stdinFd === undefined ? { input } : { stdio: [stdinFd, 'pipe', 'pipe'] }),
     windowsVerbatimArguments: plan.windowsVerbatimArguments,
   });
   return toResult(r);

@@ -4109,6 +4109,22 @@ function findDbRefsWrite(cmds, raw) {
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
 
+// R1-B4: `pipeline live-db apply` spends the owner's go for the session named in its environment; a subagent inherits that session id, so the guard refuses the command from a subagent's call (opts.subagent, set by
+// the hook from agent_id / the transcript path); only the main session runs it. A child process that is not a Claude call is the documented residual.
+const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
+
+function findLiveDbApply(cmds, raw) {
+  for (const c of cmds) {
+    const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
+    if (i >= 0) {
+      const rest = c.argv.slice(i + 1);
+      const at = rest.indexOf('live-db');
+      if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
+    } else if (c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true;
+  }
+  return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
+}
+
 function findProtectApply(cmds, raw) {
   for (const c of cmds) {
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -5499,6 +5515,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse); // #262: an agent-run supabase CLI line or Management API call that can reach a non-local database
     if (dbCli) return deny(dbCli);
   }
+  if (opts.subagent === true && findLiveDbApply(cmds, raw)) return deny('pipeline live-db apply spends the owner\'s go of the session that holds it; a subagent never runs it: the main session does, in the PR\'s checkout');
   if (findProtectApply(cmds, raw)) return deny('pipeline protect --apply changes branch protection and the global hooks; only the owner may run it, from a terminal or with PIPELINE_ADMIN=1');
 
   // 6: the job runner executes its inner command on the agent's behalf

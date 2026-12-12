@@ -421,15 +421,17 @@ function takeRegistryLock({ home, leftMs, io = {} }) {
 
 // Is this migration a file a merged PR added to the registered repo's default branch, identical to the call, recent, and not attempted before? Then the next attempt generation of both keys is claimed.
 // -> { status: 'claimed', facts } | { status: 'not-eligible' | 'spent' | 'error' | 'no-time', reason } (`reason` is one plain sentence; never a throw)
-export function autoApply({ home, entry, server, name, query, session, now, leftMs, env, io = {} }) {
+// `carrier`: 'mcp' (the default: the call came through an MCP server, `server`, which must still be on the owner's trusted list at the claim) or 'cli' (#1190: `pipeline live-db apply` runs the file itself against the
+// explicit project, there is no server, so only that one re-check is skipped; every other check is the same).
+export function autoApply({ home, entry, server, name, query, session, now, leftMs, env, carrier = 'mcp', io = {} }) {
   try {
-    return autoCheck({ home, entry, server, name, query, session, now, leftMs, env, io });
+    return autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io });
   } catch {
     return { status: 'error', reason: 'the auto-apply check failed unexpectedly' };
   }
 }
 
-function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, io }) {
+function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
   const marked = AFTER_DEPLOY_RE.test(query);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';
@@ -499,7 +501,7 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
       return notEligible('the owner\'s db-refs command is changing the registry (or no time was left to wait for it): call again, or ask for the owner\'s go');
     }
     const freshState = readDbRefs(home, io);
-    if (!trustedServer(server, freshState)) return notEligible('the owner removed the MCP server this call came through from the trusted list during the check: call again, or ask for the owner\'s go');
+    if (carrier !== 'cli' && !trustedServer(server, freshState)) return notEligible('the owner removed the MCP server this call came through from the trusted list during the check: call again, or ask for the owner\'s go');
     const fresh = autoEntry(entry.ref, freshState).entry;
     if (!fresh || fresh.repo !== entry.repo || fresh.autoSince !== entry.autoSince) return notEligible('the owner changed the auto-apply settings of this project during the check: call again, or ask for the owner\'s go');
     if (marked && (fresh.deployEnv !== entry.deployEnv || fresh.deployBot !== entry.deployBot)) return notEligible('the owner changed the after-deploy registration during the check: call again, or ask for the owner\'s go');

@@ -26,7 +26,8 @@ const SQL = 'alter table t add column c int;\n';
 function world(t, { sql = SQL, file = FILE } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-go-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false };
+  // R4-B3: the platform is fixed (a summary layout is refused from Windows), so the file runs the same on every CI job
+  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false, platform: 'linux' };
   const repo = createTmpRepo();
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
   repo.write(file, sql);
@@ -122,15 +123,77 @@ test('dir must be an absolute real top-level directory: relative, a subfolder, a
   }
 });
 
-test('a 301-line migration: present refuses and a hand-written block records nothing', async (t) => {
+test('#1190 a 301-line migration: present builds a summary block the recorder accepts; an all-lines block for it is not what the pipeline builds', async (t) => {
+  // Failure caught: a long migration with no click or go path at all, or a hand-written block that shows other SQL than the file for a long file being accepted.
   const big = `${Array.from({ length: 301 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
   const w = world(t, { sql: big });
   await setup(w);
-  assert.equal(say(w, t, GO, migBlock(w, { sql: big })).record, undefined);
   const gh = { prView: () => ({ headRefOid: w.head }) };
   const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.equal(lines[3], `SQL not shown (302 lines, ${Buffer.byteLength(big)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${w.head}/${FILE}`);
+  assert.ok(!r.output.block.includes('-- line 5'), 'no SQL line is in the block');
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  const full = [...lines.slice(0, 3), '```sql', ...big.trimEnd().split('\n'), '```', ...lines.slice(4)];
+  assert.equal(say(w, t, GO, full).record, undefined);
+});
+
+test('R1-B8: a statement-heavy summary block lists counts per kind (flags kept) and verifies; a full-layout block still lists every statement', async (t) => {
+  // Failure caught: a bulk migration (thousands of statements) whose Statements line is one entry per statement, so the block is too long to show or to click (the 64 KiB ask limit).
+  const bulk = `${Array.from({ length: 4000 }, (_, i) => `insert into t values (${i});`).join('\n')}\nupdate t set a = 1;\ndelete from t;\n`;
+  const w = world(t, { sql: bulk });
+  await setup(w);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'bulk'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.match(lines[2], /^Statements: INSERT x4000, UPDATE, DELETE {3}⚠ /);
+  assert.ok(r.output.block.length < 2000, `the block is short (${r.output.block.length})`);
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  // the full layout is unchanged: one entry per statement
+  const few = world(t, { sql: 'insert into t values (1);\ninsert into t values (2);\n' });
+  await setup(few);
+  assert.ok(migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' }).includes('Statements: INSERT, INSERT'));
+  assert.ok(say(few, t, GO, migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' })).record);
+});
+
+test('#1190 summary layout: a short file dressed as a summary, a hash that is not the file at its head, a data block and a 1 MiB+ file all record nothing', async (t) => {
+  // Failure caught: hiding a short file's SQL behind the summary layout; approving one file and applying another (a byte changed after the go); a data fix with no SQL shown; an unbounded file.
+  const big = `${Array.from({ length: 305 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
+  const w = world(t, { sql: big });
+  await setup(w);
+  assert.ok(say(w, t, GO, migBlock(w, { sql: big })).record);
+  const short = world(t, { sql: SQL });
+  await setup(short);
+  const hidden = migBlock(short).filter((l) => l !== '```sql' && l !== SQL.trimEnd() && l !== '```');
+  hidden.splice(3, 0, `SQL not shown (1 lines, ${Buffer.byteLength(SQL)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${short.head}/${FILE}`);
+  assert.equal(hidden.length, 7);
+  assert.equal(say(short, t, GO, hidden).record, undefined);
+  const b = world(t, { sql: `${big}-- one more byte\n` });
+  await setup(b);
+  assert.equal(say(b, t, GO, migBlock(b, { sql: big })).record, undefined, 'the block binds file A, the file at that head is B');
+  const data = dataBlock(w);
+  const dataSummary = [...data.slice(0, 3), 'SQL not shown (1 lines, 30 bytes; over 300 lines): https://github.com/acme/widgets/blob/x', ...data.slice(6)];
+  assert.equal(say(w, t, `go data ${sha256Of(dataSql).slice(0, 12)}`, dataSummary).record, undefined);
+  const huge = `${'-- padding line of text\n'.repeat(45000)}select 1;\n`;
+  assert.ok(Buffer.byteLength(huge) > 1024 * 1024);
+  assert.match(migrationSqlProblem(huge), /1 MiB/);
+  const h = world(t, { sql: huge });
+  await setup(h);
+  assert.equal(say(h, t, GO, migBlock(h, { sql: huge })).record, undefined);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'huge'], { ...h.ownerCtx, cwd: h.repo.dir, gh: { prView: () => ({ headRefOid: h.head }) } });
   assert.equal(r.exitCode, 1);
-  assert.match(r.output.message, /too long to show in full/);
+  assert.match(r.output.message, /1 MiB/);
+  const noOrigin = world(t, { sql: big });
+  noOrigin.repo.git(['remote', 'remove', 'origin']);
+  await setup(noOrigin);
+  const r2 = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...noOrigin.ownerCtx, cwd: noOrigin.repo.dir, gh: { prView: () => ({ headRefOid: noOrigin.head }) } });
+  assert.equal(r2.exitCode, 1);
+  assert.match(r2.output.message, /no origin remote/);
 });
 
 test('not the owner: a subagent, a queued prompt (with its nudge), a synthetic entry, a prompt over the cap', async (t) => {
@@ -198,6 +261,32 @@ test('present: refuses a dirty file, a CRLF file, a 61-line data fix, trailing w
   assert.match((await data('select 1;\r\nselect 2;')).output.message, /carriage return/);
   assert.match((await data('select 1;\n```\nselect 2;')).output.message, /three backticks/);
   await assert.rejects(() => run(['present', '--op', 'data', '--project', REF, '--summary', 'a\nb', '--sql-file', sqlFile], ctx()), UsageError);
+});
+
+test('present: refuses a migration with transaction control in the middle (R1-B5 check at presentation), and a file over 300 lines whose name apply cannot record (R2-B8)', async (t) => {
+  // Failure caught: the owner asked for a go on a file whose mid-file COMMIT keeps half the change, or on a long file named with a hyphen that no apply path accepts (a go that can never be spent).
+  const present = async (file, sql, platform = 'linux') => {
+    const w = world(t, { file, sql });
+    await setup(w);
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, platform, gh: { prView: () => ({ headRefOid: w.head }) } });
+  };
+  const mid = await present(FILE, 'update t set a = 1;\ncommit;\nalter table t add column c int;\n');
+  assert.equal(mid.exitCode, 1);
+  assert.match(mid.output.message, /ends the transaction before the last statement/);
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const hyphen = await present('supabase/migrations/20261117000000_add-index.sql', long);
+  assert.equal(hyphen.exitCode, 1);
+  assert.equal(hyphen.output.reason, 'migration-name');
+  const fine = await present(FILE, long);
+  assert.equal(fine.exitCode, 0, JSON.stringify(fine.output));
+  assert.equal(fine.output.layout, 'summary');
+  const shortHyphen = await present('supabase/migrations/20261117000000_add-index.sql', SQL);
+  assert.equal(shortHyphen.exitCode, 0, 'a short file keeps the apply_migration fallback');
+  // R3-F1: on Windows apply refuses a long file, so no go is asked for it; a short one still is
+  const win = await present(FILE, long, 'win32');
+  assert.equal(win.exitCode, 1);
+  assert.equal(win.output.reason, 'windows');
+  assert.equal((await present(FILE, SQL, 'win32')).exitCode, 0, 'a short file is applied by apply_migration, not apply');
 });
 
 test('SQL the block could not show in full is refused: an indented closing fence, control characters, bidi controls', () => {
