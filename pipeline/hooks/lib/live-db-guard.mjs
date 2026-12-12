@@ -9,7 +9,7 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, wrapperWithoutProgram } from './shell-parse.mjs';
+import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
@@ -1168,10 +1168,15 @@ function writtenNames(cmds, text) {
   let all = false;
   let scanAll = false; // (the text scans below: a name they cannot read is any name)
   const allCmds = []; // (the eval / source / trap commands that write any name)
+  const onceCmd = new Map(); // (R17-B2: the command that sets a `once` name, and the commands that plainly run in line order at the top level: not in a group, loop, branch, function or pipeline, not conditional or in the background)
+  const plain = new Set();
+  const pos = new Map();
   const names = (v) => String(v).match(/[A-Za-z_]\w*/g) ?? [];
-  for (const c of cmds) {
+  for (const [i, c] of cmds.entries()) {
+    pos.set(c, i);
+    if ((c.depth ?? 0) === 0 && !(c.grp?.length > 0) && !Object.values(c.ctl ?? {}).some(Boolean) && !['&&', '||', '|', '&'].includes(c.sep) && !['|', '&'].includes(cmds[i + 1]?.sep) && c.maybeBg !== true) plain.add(c);
     for (const [k, v] of Object.entries(c.env ?? {})) {
-      for (const n of names(k)) { once.set(n, once.has(n) || /[*?[{(]/.test(String(v)) ? null : String(v)); if (c.argv?.length) scoped.add(n); }
+      for (const n of names(k)) { if (!once.has(n)) onceCmd.set(n, c); once.set(n, once.has(n) || /[*?[{(]/.test(String(v)) ? null : String(v)); if (c.argv?.length) scoped.add(n); }
     }
     const n = commandName(c.argv?.[0] ?? '');
     if (WRITES_ALL.has(n)) { all = true; allCmds.push(c); }
@@ -1182,7 +1187,7 @@ function writtenNames(cmds, text) {
   if (/\w\[[^\]]{1001}/.test(text)) scanAll = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) scanAll = true;
-  return { all: all || scanAll, blocked, once, scoped, allCmds, scanAll };
+  return { all: all || scanAll, blocked, once, scoped, allCmds, scanAll, onceCmd, plain, pos };
 }
 // a plain NAME the environment holds: nothing on the line writes it, or exactly one plain assignment of a literal does (a command with `X=\"bash -c true\"; $X` runs the visible words)
 // (`head`: the name is run as the program, so only the last path segment of its one assignment has to be literal: `NEW="$P/x/tool"; "$NEW" version`; text a runner runs needs the whole value literal)
@@ -1250,7 +1255,10 @@ const sourceVarValue = (w, written, self) => {
   if (!written.once.has(n) && !written.blocked.has(n)) return undefined;
   const v = written.once.get(n);
   const anyName = written.scanAll || written.allCmds.some((c) => c !== self); // (that `source` command alone does not write the name before it is read)
-  return !anyName && !written.blocked.has(n) && !written.scoped.has(n) && typeof v === 'string' ? v : null;
+  if (anyName || written.blocked.has(n) || written.scoped.has(n) || typeof v !== 'string') return null;
+  // (R17-B2: the value counts only when that one assignment runs before this `source` at the top level; `source "$X"; X=f.sh` reads the incoming value, like a bare `source $X`)
+  const a = written.onceCmd.get(n);
+  return written.plain.has(a) && written.pos.get(a) < written.pos.get(self) ? v : undefined;
 };
 // a file a shell reads (a `< path` target, a `source` operand) is a plain literal path: no descriptor segment, no glob, brace, backslash or quote game, no process substitution, no expansion
 // (R16: no variable is resolved. A `< path` target (`stdin`) is judged whole: any expansion makes it unreadable; a `source` operand may hold an expansion, or a glob (`source s*.sh`), while nothing on the line can hand it a descriptor (`hidden`))
@@ -1282,6 +1290,16 @@ const WRAPPERS = new Set(['builtin', 'command', 'time', 'nohup', 'env', 'nice'])
 const rawWord = (w) => String(w ?? '').replace(/^(['"])(.*)\1$/, '$2');
 const calledFn = (w, fns) => fns instanceof Set && fns.size > 0 && (fns.has(rawWord(w)) || fns.has(rawWord(w).split(/[\\/]/).pop()));
 const expandedWord = (w) => /^~|[$`]/.test(String(w ?? ''));
+// (R19-B1: a command word holding `$` or a backtick may be a shell (`runner=bash; "$runner" < "$INPUT"`); a `~` word is always a file path)
+const possibleShell = (w) => /[$`]/.test(String(w ?? ''));
+// (a lone `$NAME` the line sets once to a single plain program that starts no other program (`Q=jq; cat q.sql | $Q .`) is that program: not a shell, its stdin is data)
+const STARTS_PROGRAMS = new Set(['exec', 'eval', 'source', '.', 'find', 'tmux', 'watch', 'trap', 'cmd', 'pwsh', 'powershell', 'iex', 'invoke-expression', 'start', 'start-process', 'saps']);
+const namedNonShell = (argv, written) => {
+  const m = LONE_VAR.exec(rawWord(argv[0]));
+  const v = m ? written.once.get(m[1] ?? m[2]) : undefined;
+  const n = typeof v === 'string' && /^[\w./+-]+$/.test(v) ? commandName(v) : '';
+  return n !== '' && !written.all && !written.blocked.has(m[1] ?? m[2]) && !written.scoped.has(m[1] ?? m[2]) && !SHELLS.has(n) && !STARTS_PROGRAMS.has(n) && !WRAPPER_NAMES.includes(n) && !argv.slice(1).some((w) => SHELLS.has(commandName(w)));
+};
 const passesDescriptors = (c, fns) => {
   if (!skipAssignments(c.argv ?? []).length) return true;
   return [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
@@ -1302,6 +1320,7 @@ const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensDescri
   || reachesHiddenFd(r, c, fns)
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
+const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensDescriptor(r) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3)));
 const hiddenFdCache = new WeakMap();
 const lineOpensHiddenFd = (cmds) => {
   let v = hiddenFdCache.get(cmds);
@@ -1309,12 +1328,12 @@ const lineOpensHiddenFd = (cmds) => {
   return v;
 };
 // a command that runs a shell or a `source` / `.` (also after `builtin` / `command` / `exec`, or typed through a wrapper the parser unwrapped)
-const launchesShell = (c) => [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
+const launchesShell = (c, literalOnly = false) => [skipAssignments(c.argv ?? []), typedWords(c)].some((argv) => {
   if (!argv.length) return false;
   let at = afterBuiltins(argv);
   if (commandName(argv[at]) === 'exec') { at += 1; while (/^-/.test(argv[at] ?? '')) at += argv[at] === '-a' ? 2 : 1; }
   const n = commandName(argv[at] ?? '');
-  return SHELLS.has(n) || n === 'source' || n === '.';
+  return SHELLS.has(n) || n === 'source' || n === '.' || (!literalOnly && possibleShell(argv[at]));
 });
 // R14 (controller): once the line opens a hidden descriptor ANYWHERE (also in the commands the guard reparses from literal `eval` / `-c` text), any shell, `source` or `.` on the line may reach it through a path
 // (a symlink to /dev/fd): refused whatever its operand. A shell is judged by the descriptors opened outside its own `-c` text. The parser already lists the commands of a literal `-c` / eval text in `cmds`: each is counted
@@ -1344,7 +1363,8 @@ function hiddenFdWithShell(cmds, reparse) {
         }
         inside += own;
       }
-      if (launchesShell(c)) shells.push(own);
+      // (a variable command word is a possible shell, but its own redirects to an expanded OUTPUT file (`"$NODE" x.js > "$LOG"`) are no descriptor it can read)
+      if (launchesShell(c)) shells.push(own + (depth === 0 && !launchesShell(c, true) && outputOnlyHidden(c, fns) ? 1 : 0));
     }
     return inside;
   };
@@ -1468,6 +1488,8 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
+    // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : /^\|/.test(c.sep ?? ''))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
