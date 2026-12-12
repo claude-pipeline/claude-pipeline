@@ -185,7 +185,7 @@ function fmtModels(p) {
   return 'unknown';
 }
 
-function outliersSection(entries, modelProofs, state) {
+function outliersSection(entries, modelProofs, state, scale = 1) {
   // `rows`: the item lines with the round they belong to; `out`: the owner and grant lines (with the model proofs, fitted ahead of them). They are fitted apart (fitList), so a proof never takes a kept-in-full place of a ruling.
   const rows = [];
   const out = [];
@@ -214,8 +214,8 @@ function outliersSection(entries, modelProofs, state) {
   const proofs = modelProofs.map((p) => `- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
   // Over budget, the item lines are ordered by round (stable) first, so the entries that stay in full are the newest rounds', not whichever kind was listed last.
   const byRound = rows.map((r) => r.text);
-  const items = listSize(byRound) <= LIST_BUDGET ? byRound : fitList(rows.map((r, i) => [r, i]).sort((a, b) => (Number(a[0].n) || 0) - (Number(b[0].n) || 0) || a[1] - b[1]).map(([r]) => r.text));
-  const all = [...items, ...fitList([...proofs, ...out], { budget: SIDE_BUDGET })];
+  const items = listSize(byRound) <= scaled(LIST_BUDGET, scale) ? byRound : fitList(rows.map((r, i) => [r, i]).sort((a, b) => (Number(a[0].n) || 0) - (Number(b[0].n) || 0) || a[1] - b[1]).map(([r]) => r.text), { budget: scaled(LIST_BUDGET, scale) });
+  const all = [...items, ...fitList([...proofs, ...out], { budget: scaled(SIDE_BUDGET, scale) })];
   return all.length ? all.join('\n') : '_None_';
 }
 
@@ -237,7 +237,7 @@ function followupLine(f, fallbackItem) {
   return `- ${id ? `**${line(id, 60)}** ` : ''}${text}`;
 }
 
-function followupsSection(entries, followups) {
+function followupsSection(entries, followups, scale = 1) {
   let lines = followups.map((f) => followupLine(f));
   if (lines.length === 0) {
     // Fall back to the issues recorded on the items themselves.
@@ -246,19 +246,21 @@ function followupsSection(entries, followups) {
     );
   }
   if (lines.length === 0) return '_None_';
-  return [...fitList(lines, { cut: false }), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+  return [...fitList(lines, { cut: false, budget: scaled(LIST_BUDGET, scale) }), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
 }
 
 // The summary comment must fit GitHub's 65,536 characters beside the status block and the encoded run record, and the generated lists grow with every review round (#1185).
 // Each list gets a budget: when its entries (oldest first) do not fit, the newest few stay (cut at a generous length), the older ones are cut to one short line, and when even
 // the short lines do not fit the oldest are left out, with a visible note that counts what really changed. `cut: false` (follow-up entries: a cut would break their link or code span)
 // never cuts a line: the oldest are left out whole. Only these human-readable lists are shortened; the record marker is never touched.
+// The budgets are the most each list may take; summarySections shrinks them all by one scale factor to the room left beside the status block and the record (#1202).
 const LIST_BUDGET = 10000;
 const SIDE_BUDGET = 4000; // the owner, grant and model-proof lines of the Outliers section, fitted apart from its item lines
 const KEEP_FULL = 3;
 const KEEP_MAX = 2500;
 const SHORT_ENTRY = 200;
 
+const scaled = (budget, scale) => Math.floor(budget * scale);
 const listSize = (ls) => ls.reduce((n, l) => n + l.length + 1, 0);
 const entriesText = (n) => `${n} ${n === 1 ? 'entry' : 'entries'}`;
 
@@ -276,12 +278,28 @@ function fitList(lines, { budget = LIST_BUDGET, cut = true } = {}) {
   const kept = shown.slice(dropped);
   const changed = kept.filter((l, i) => l !== original[dropped + i]).length;
   const what = [dropped > 0 ? `${dropped} older ${dropped === 1 ? 'entry' : 'entries'} left out` : null, changed > 0 ? `${entriesText(changed)} shortened` : null].filter(Boolean);
-  return [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
+  const fitted = [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
+  return listSize(fitted) < listSize(original) ? fitted : original; // never longer than the list itself (a note can outweigh a short list)
 }
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
 // record marker; see summary-comment.mjs).
-export function summarySections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null }) {
+// `room` (optional): the characters the sections may take; over it the list budgets shrink by the largest common scale whose render fits (#1202). Without it the lists keep their full budgets.
+export function summarySections(state, { room, ...opts }) {
+  const full = renderSections(state, opts, 1);
+  if (room === undefined || full.length <= room) return full;
+  const floor = renderSections(state, opts, 0);
+  if (floor.length > room) return floor; // not even empty lists fit (a huge --built): the writer refuses it as before
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 12; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (renderSections(state, opts, mid).length <= room) lo = mid; else hi = mid;
+  }
+  return renderSections(state, opts, lo);
+}
+
+function renderSections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null }, scale) {
   const entries = entriesOf(state);
   const implemented = unique(entries.filter(({ item }) => item.final?.decision === 'ACCEPT' && item.implemented)).map(
     ({ item, n }) => `- ${findingLabel(item)} (round ${n})`,
@@ -292,15 +310,15 @@ export function summarySections(state, { outcome, built, followups = [], modelPr
   });
   const section = (heading, body) => `${heading}\n\n${body}`;
   return [
-    section('### Outliers', outliersSection(entries, modelProofs, state)),
+    section('### Outliers', outliersSection(entries, modelProofs, state, scale)),
     '',
     section('### What was built', (built ? defuse(String(built).trim()) : '_Not provided_') + (typeof testsAdded === 'string' && testsAdded !== '' ? `\n\n${line(testsAdded)}` : '')),
     '',
-    section('### Suggestions implemented', implemented.length ? fitList(implemented).join('\n') : '_None_'),
+    section('### Suggestions implemented', implemented.length ? fitList(implemented, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
-    section('### Follow-up issues', followupsSection(entries, followups)),
+    section('### Follow-up issues', followupsSection(entries, followups, scale)),
     '',
-    section('### Rejected ideas', rejected.length ? fitList(rejected).join('\n') : '_None_'),
+    section('### Rejected ideas', rejected.length ? fitList(rejected, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
     ...(ciNote ? ['', line(ciNote)] : []),

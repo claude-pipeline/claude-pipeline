@@ -805,6 +805,24 @@ test('summarySections: a PR with 16 long review rounds still fits one comment, n
   assert.ok(outliers.includes('**R16-B3**') && outliers.includes('arbiter because the reviewer'), 'the newest ruling is still shown in full');
 });
 
+// Failure caught (#1202 review, R1-B1): at list budget 0 the fitter returned only its "left out" note, longer than a list of one short entry, so the scale-0 render was not the shortest and a
+// room just under it got an oversized summary (the writer then threw record-unwritable) although a render with that short entry kept would have fitted.
+test('summarySections: a room just under the all-notes render still gets a fitting summary (a note never replaces a shorter list)', () => {
+  const state = stateWith([[
+    item({ title: 'short', final: final('ACCEPT', 'judge', 'ok'), implemented: true }),
+    item({ title: 'long', final: final('REJECT', 'judge', `not a bug ${'x'.repeat(300)}`) }),
+  ]]);
+  const opts = { outcome: 'merged', built: 'x' };
+  const full = summarySections(state, opts);
+  const entry = full.match(/^- .* \(round 1\)$/m)[0];
+  const long = full.match(/^- .*not a bug .*$/m)[0];
+  const note = "_(1 older entry left out, to fit GitHub's comment size limit)_";
+  assert.ok(note.length > entry.length, 'a note is longer than the short entry');
+  const room = full.length - entry.length - long.length + 2 * note.length - 1; // just under the render where both lists are only their note
+  const got = summarySections(state, { ...opts, room }).length;
+  assert.ok(got <= room, `summary is ${got} characters, room ${room}`);
+});
+
 // Failure caught (#1185 review, R1-B2): the budget cut a follow-up entry mid-line, so a long non-GitHub URL lost the closing backtick of its code span (the rest became live markdown
 // and autolinked) and a long GitHub link lost its closing parenthesis. An entry is bounded inside its code span and, when the list is over budget, left out whole.
 test('summarySections: follow-up entries are never cut mid-line, a long URL stays inside its code span', () => {

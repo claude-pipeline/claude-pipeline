@@ -7,9 +7,10 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { createGitHub } from '../pipeline/lib/github.mjs';
-import { MARKERS } from '../pipeline/lib/render.mjs';
+import { MARKERS, summarySections } from '../pipeline/lib/render.mjs';
+import { addRound, emptyState } from '../pipeline/lib/state.mjs';
 import { applyCheckpoint, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
-import { readSummaryComment, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { readSummaryComment, sectionsOf, summaryBody, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { DRIFT, baseRecordFor, createRunRecorder, resumedRunState, writeRunRecord } from '../pipeline/lib/run-progress.mjs';
 import { parseEvent, renderEvent } from '../pipeline/lib/run-events.mjs';
 import { postCostBooking } from '../pipeline/lib/cost-booking.mjs';
@@ -701,4 +702,125 @@ test('writeRunRecord { retry: true }: a rate-limited run-resumed event POST is p
   assert.equal(calls.POST, 1, 'the event is not posted a second time');
   assert.equal(calls.PATCH, 0, 'the record was not written without its event');
   assert.equal(comments[0].body, INVALID_BODY, 'the unreadable comment stays unreadable, which the merge gate reads as unchecked');
+});
+
+// Failure caught (#1202): the lists were capped by a fixed budget that ignored the room left beside the status block and the record, so a Rejected ideas list of 8,000 characters passed its own
+// cap, the assembled body went over 65,000 and `P summary` failed with record-unwritable. The sections are now a function of the room the writer leaves, and the lists shrink to it.
+// A record that decodes (every field under the 4,096-character limit) whose status block + record take about `target` characters of the comment.
+function bigRecord(target) {
+  const withJunk = (n) => {
+    const chunks = Array.from({ length: Math.ceil(n / 2200) }, (_, i) => randomBytes(Math.min(2200, n - i * 2200)).toString('base64'));
+    return { ...plain(), ...Object.fromEntries(chunks.map((c, i) => [`junk${i}`, c])) };
+  };
+  const bare = (record) => summaryBody({ status: 'absent', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
+  const n = 30000 + Math.round((target - bare(withJunk(30000))) / ((bare(withJunk(31000)) - bare(withJunk(30000))) / 1000));
+  return withJunk(n);
+}
+const bareLength = (record) => summaryBody({ status: 'absent', sections: '' }, { record, sections: '', limit: 1e9 }).body.length;
+const rejectedState = () => addRound(emptyState({ repo: 'o/r', pr: 123, branch: 'agent/x', risk: 'low', lightLane: false, maxRounds: 3 }), {
+  n: 1, fromHead: 'f', toHead: 't', contentHashAtToHead: 'h', items: Array.from({ length: 60 }, (_, i) => ({
+    id: `R1-B${i + 1}`, round: 1, bucket: 'BLOCKING', category: 'logic', title: `finding ${i + 1}`, file: 'src/a.js', line: 10, detail: 'd', codexReasoning: 'c', testable: false, fingerprint: `fp-${i}`,
+    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
+  })),
+});
+
+test('writeRunRecord: sections given as a function of the room shrink the lists to fit beside a ~58,000-character record (#1202)', () => {
+  const record = bigRecord(58000);
+  const recordLength = bareLength(record);
+  assert.ok(recordLength > 57500 && recordLength < 58500, `status block + record take about 58,000 characters (${recordLength})`);
+  const state = rejectedState();
+  const opts = { outcome: 'merged', built: 'x' };
+  const list = summarySections(state, opts).split('### Rejected ideas')[1].split('### Outcome')[0];
+  assert.ok(list.length > 7500 && list.length < 9500, `the list is about 8,000 characters and passes its own cap (${list.length})`);
+  // pre-rendered, as \`P summary\` did before: over the limit
+  assert.throws(() => writeRunRecord(memoryGh(), PR, { record, sections: summarySections(state, opts), host: 'pc-1', now: NOW }), (err) => err.code === 'record-unwritable');
+  const gh = memoryGh();
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { ...opts, room }), host: 'pc-1', now: NOW });
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  assert.match(mineBody(gh).split('### Rejected ideas')[1].split('### Outcome')[0], /(left out|shortened), to fit GitHub's comment size limit/);
+});
+
+// Failure caught (#1202 review, R1-F1): the fitted summary filled the comment to the limit, so the next record-only write (a checkpoint, or `P merge` setting inFlight / mergeSha / proofs, each adding a
+// history entry and a heartbeat) pushed the body over 65,000: record-unwritable, and a merge that must store proofs was refused (R2-B1: 20 proofs of 64-character steps, the most a config may name, outgrew a flat reserve of 2,000).
+test('summary fitted beside a ~58,000-character record leaves room for the next record-only update (#1202)', () => {
+  const record = bigRecord(58000);
+  const state = rejectedState();
+  const gh = memoryGh();
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { outcome: 'merged', built: 'x', room }), host: 'pc-1', now: NOW });
+  assert.equal(readSummaryComment(gh, PR).status, 'ok', 'the posted record decodes');
+  const recorder = recorderFor(gh);
+  // `P merge` first sets inFlight (and the merge step), then stores the proofs: the most a supported config allows is 20 steps of 64 characters (MAX_PROOFS / MAX_PROOF_STEP)
+  const stepName = (i) => `${randomBytes(48).toString('base64').replace(/[+/=]/g, 'x').slice(0, 60)}-${String(i).padStart(3, '0')}`;
+  const proofs = Array.from({ length: 20 }, (_, i) => ({ step: stepName(i), source: 'ci', run: { id: 1234567890 + i * 7, attempt: 1 + (i % 3), jobId: 9876543210 + i * 13, workflow: 'ci.yml', job: `e2e-${i}`, url: `https://github.com/acme/widgets/actions/runs/${1234567890 + i * 7}/job/${9876543210 + i * 13}` } }));
+  assert.ok(proofs.every((p) => p.step.length === 64));
+  assert.notEqual(recorder.update({ step: 'merge', mergeSha: 'a1b2c3d4'.repeat(5), inFlight: { kind: 'merge', host: 'pc-1', startedAt: '2026-11-13T09:00:00.000Z', maxMinutes: 30 } }), null, recorder.warnings.join('; '));
+  const updated = recorder.update({ proofs });
+  assert.notEqual(updated, null, recorder.warnings.join('; '));
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+});
+
+// Failure caught (#1202 review, R3-B1): the reserve is a fixed number, but a proof keeps a workflow / job of up to 200 characters and config caps neither, so 20 proofs with long distinct names outgrew it.
+// The record-only write that stores them then went over the limit only because of the KEPT lists and was refused, so `P merge` stopped. It now writes with the kept lists replaced by a one-line note.
+test('a record-only write that only the kept lists push over the limit replaces just the list bodies with a note, keeps the rest, and warns (#1202 R3-B1, R4-B1, R4-F1)', () => {
+  const record = bigRecord(49000);
+  const state = rejectedState();
+  const gh = memoryGh();
+  const built = 'A distinctive hand-written paragraph that a later `P summary` would not bring back.';
+  writeRunRecord(gh, PR, { record, sections: () => (room) => summarySections(state, { outcome: 'merged', built, room }), host: 'pc-1', now: NOW });
+  assert.match(mineBody(gh), /not a bug/, 'the lists were written first');
+  const recorder = recorderFor(gh);
+  const word = (n) => randomBytes(Math.ceil(n * 0.75)).toString('base64').replace(/[+/=]/g, 'x').slice(0, n);
+  const proofs = Array.from({ length: 20 }, (_, i) => ({
+    step: `${word(60)}-${String(i).padStart(3, '0')}`, source: 'ci',
+    run: { id: 1234567890 + i * 7, attempt: 1 + (i % 3), jobId: 9876543210 + i * 13, workflow: `.github/workflows/${word(175)}-${i}.yml`.slice(0, 200), job: word(200), url: `https://github.com/acme/widgets/actions/runs/${1234567890 + i * 7}/job/${9876543210 + i * 13}` },
+  }));
+  const updated = recorder.update({ proofs });
+  assert.notEqual(updated, null, recorder.warnings.join('; '));
+  const after = readSummaryComment(gh, PR);
+  assert.equal(after.status, 'ok');
+  assert.equal(after.record.proofs.length, 20, 'the record is complete');
+  assert.ok(mineBody(gh).length <= 65000, `posted ${mineBody(gh).length} chars`);
+  assert.doesNotMatch(mineBody(gh), /not a bug/, 'the kept list was replaced');
+  assert.match(sectionsOf(mineBody(gh)), /### Rejected ideas\n\n_\(Lists removed to make room for the run record; the next `P summary` re-renders them/);
+  assert.match(mineBody(gh), /### What was built\n\nA distinctive hand-written paragraph/, 'the --built text survives');
+  assert.match(mineBody(gh), /### Outcome\n\n\*\*merged\*\*/, 'the outcome survives');
+  assert.ok(recorder.warnings.some((w) => /lists of the summary comment were replaced/.test(w)), recorder.warnings.join('; '));
+});
+
+// Failure caught (#1202 review, R4-B2): a record that fits with empty sections but not beside the ~100-character note was still refused, so `P merge` stopped. Scanning record sizes up to the limit,
+// every write whose record fits must succeed, and the sizes where even the note does not fit must end with the summary removed and a warning.
+test('a record-only write whose record fits only with empty sections writes them empty and warns, never refuses (#1202 R4-B2)', () => {
+  const state = rejectedState();
+  let emptied = 0;
+  for (let target = 64880; target <= 65000; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built: 'x', room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue; // the record alone (plus the heartbeat and history entry this write adds) would not fit: the refusal stands
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    assert.ok(mineBody(gh).length <= 65000, `target ${target}: posted ${mineBody(gh).length} chars`);
+    if (warnings.some((w) => /was removed to make room/.test(w))) { emptied += 1; assert.equal(sectionsOf(mineBody(gh)), ''); }
+  }
+  assert.ok(emptied > 0, 'some record size leaves room for the record but not for the note');
+});
+
+// Failure caught (#1202 review, R5-B1): the list replacement matched every "### Rejected ideas" heading, so one the author typed inside the --built text lost its prose (which no later `P summary` brings back) to the note.
+// R5-B2: a body shorter than the note (the 6-character `_None_`) was swapped for the note too, so tier 1 came out larger than needed and the write fell through to dropping the whole summary.
+test('tier 1 replaces only the generated list sections, and only bodies longer than the note (#1202 R5-B1 R5-B2)', () => {
+  const state = rejectedState();
+  const built = 'Intro.\n\n### Rejected ideas\n\nWe kept the old API for compatibility.';
+  let kept = 0;
+  for (let target = 64600; target <= 64900; target += 2) {
+    const gh = memoryGh();
+    writeRunRecord(gh, PR, { record: plain(), sections: () => (room) => summarySections(state, { outcome: 'merged', built, room: Math.min(room, 3000) }), host: 'pc-1', now: NOW });
+    const big = bigRecord(target);
+    if (bareLength(big) > 64980) continue;
+    const { warnings } = writeRunRecord(gh, PR, { record: big, host: 'pc-1', now: NOW });
+    if (!warnings.some((w) => /lists of the summary comment were replaced/.test(w))) continue;
+    kept += 1;
+    assert.match(mineBody(gh), /### Rejected ideas\n\nWe kept the old API for compatibility\./, 'the author text under a list heading survives');
+    assert.match(mineBody(gh), /### Suggestions implemented\n\n_None_\n/, 'a body shorter than the note stays');
+    assert.doesNotMatch(mineBody(gh), /not a bug/, 'the generated Rejected ideas list was replaced');
+  }
+  assert.ok(kept > 0, 'some record size is fitted by replacing the lists only');
 });

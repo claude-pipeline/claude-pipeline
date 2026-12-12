@@ -172,6 +172,7 @@ export const run = guarded(async (argv, ctx) => {
     // earlier first. A check that finds fewer heads, none, or reaches no verdict (PR closed, read error, cut list) therefore never erases a head; with no earlier line the check's own line is used.
     // `carried` is set when only the earlier line is kept for a check with no verdict: the check's warnings are then dropped; with no earlier line it warns as before.
     let carried;
+    const modelProofs = readModelProofs(root, state);
     const sections = (fresh) => {
       const earlierLine = carriedLine(fresh.sections);
       // an earlier sha12 and a found head are the same head only when the found whole sha starts with it, each earlier entry matching at most one found head (two heads that share a prefix stay two)
@@ -181,7 +182,8 @@ export const run = guarded(async (argv, ctx) => {
       const heads = [...earlierHeads, ...foundNew.map((f) => f.slice(0, 12))];
       carried = earlierLine !== undefined && ciUsage.noVerdict === true ? earlierLine : undefined;
       const ciNote = heads.length > 0 ? readyLine(heads) : undefined;
-      return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote });
+      // a function of the room the writer leaves beside the status block and the record: the lists shrink to fit it (#1202)
+      return (room) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs, testsAdded: testsAddedLine, ciNote, room });
     };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     if (carried === undefined) warnings.push(...ciUsage.warnings);

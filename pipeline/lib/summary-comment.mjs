@@ -3,12 +3,15 @@
 // supply (the run record, or the summary sections) is kept from the comment already on the PR instead of being lost.
 import { MARKERS } from './render.mjs';
 import { prCost } from './cost-booking.mjs';
-import { STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
+import { MAX_PROOFS, MAX_PROOF_STEP, STATUS_END, STATUS_START, decodeRecord, encodeRecord, renderStatusBlock } from './run-record.mjs';
 
 // GitHub refuses a comment over 65,536 characters; a body over this is not posted (a margin for the count GitHub keeps).
 const MAX_BODY = 65000;
 // GitHub's real limit: a stored record that fits it was written by someone, so only one over THIS is proven unwritable (the margin above is for posting, not proof).
 export const GITHUB_MAX_BODY = 65536;
+// What a record-only write may add after the sections were fitted, worst case a config allows: MAX_PROOFS proofs, each a status line ("- <step> proof: GitHub run <id> attempt <n>": the step name + 45
+// characters) and about 160 characters of the encoded record (measured ~100 with 64-character step names, plus margin), and 1,500 for the inFlight / mergeSha / history / heartbeat / cost lines (measured ~400).
+const RECORD_GROWTH_RESERVE = MAX_PROOFS * (MAX_PROOF_STEP + 45 + 160) + 1500;
 const RECORD_MARKER_ANY = /<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->/g;
 
 const unwritable = (message) => Object.assign(new Error(message), { code: 'record-unwritable' });
@@ -81,19 +84,27 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
 
 // The body writeSummaryComment would post (same defaults: an omitted record / sections are kept from `current`), without posting it: throws the
 // 'record-unwritable' error when it cannot be built or is over the limit. writeRunRecord uses it to find out WHAT is too big before it replaces anything.
+// `sections` may be a function `(room) => string`: it is called once with the characters left for the sections beside the marker, the status block and the record (it may be <= 0), so the
+// generated lists can shrink to fit (#1202). A string is used as given.
 export function summaryBody(current, { record, sections, limit = MAX_BODY } = {}) {
   const useRecord = record !== undefined ? record : (current.status === 'ok' ? current.record : null);
-  const useSections = sections !== undefined ? sections : current.sections;
-  const parts = [MARKERS.summary, ''];
   const shownCost = useRecord ? current.cost : undefined;
+  const head = [MARKERS.summary, ''];
+  let encoded = null;
   try {
-    if (useRecord) parts.push(renderStatusBlock(useRecord, { cost: shownCost }), '');
-    if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
-    if (useRecord) parts.push(encodeRecord(useRecord));
+    if (useRecord) head.push(renderStatusBlock(useRecord, { cost: shownCost }), '');
+    if (useRecord) encoded = encodeRecord(useRecord);
   } catch (err) {
     if (err instanceof RangeError || err instanceof TypeError) throw unwritable(`the summary comment cannot be built from this record (${err.message})`);
     throw err;
   }
+  let useSections = sections !== undefined ? sections : current.sections;
+  // Fitted sections leave RECORD_GROWTH_RESERVE for the record's later growth (a record-only write keeps them as a fixed string); the limit check below stays at `limit`.
+  // The sections add their text plus two separators ('\n' before and after the empty line that follows them) to the body without them.
+  if (typeof useSections === 'function') useSections = useSections(limit - [...head, ...(encoded ? [encoded] : [])].join('\n').trimEnd().length - 2 - RECORD_GROWTH_RESERVE);
+  const parts = [...head];
+  if (String(useSections).trim()) parts.push(String(useSections).trim(), '');
+  if (encoded) parts.push(encoded);
   const body = parts.join('\n').trimEnd();
   if (body.length > limit) throw unwritable(`the summary comment would be ${body.length} characters, over the ${limit} limit`);
   return { body, useRecord, shownCost };

@@ -67,7 +67,7 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //    leave the run unmarked and without an event.
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
-// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased. `sections` may likewise be a function of the fresh read (P summary carries a line over from it).
+// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased. `sections` may likewise be a function of the fresh read (P summary carries a line over from it), returning the sections or a function of the room left for them (summary-comment.mjs, #1202).
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // A retry re-runs the READ and the build (re-read, build, resumed stamp), so a wait of up to a minute never leaves a body built on a comment another writer has since changed (#276).
 // A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
@@ -114,6 +114,20 @@ function buildRecord({ fresh, record, host, now, firstRead }) {
   return { out, warnings };
 }
 
+// What a record-only write puts in place of kept lists that leave no room for the record (the next `P summary` renders the lists again).
+const KEPT_LISTS_NOTE = '_(Lists removed to make room for the run record; the next `P summary` re-renders them.)_';
+const KEPT_SUMMARY_NOTE = '_(Summary removed to make room for the run record; run `P summary --built ...` to write it again.)_';
+// The three generated lists of the kept summary with their bodies replaced by the note; the rest of the readable summary (Outliers, What was built, Outcome) stays.
+// Only the generated block is touched: it runs from the LAST "### Suggestions implemented" to the last "### Outcome" (a heading typed inside the --built text comes earlier), and a body
+// no longer than the note (`_None_`) stays, so the result is never larger than needed.
+const withoutListBodies = (text) => {
+  const end = text.lastIndexOf('\n### Outcome');
+  const start = end < 0 ? -1 : text.lastIndexOf('### Suggestions implemented', end);
+  if (start < 0) return text;
+  const lists = text.slice(start, end).replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)([\s\S]*?)(?=\n### |$)/g, (whole, heading, body) => (body.trim().length > KEPT_LISTS_NOTE.length ? `${heading}${KEPT_LISTS_NOTE}\n` : whole));
+  return text.slice(0, start) + lists + text.slice(end);
+};
+
 // The event post and the write of the record built on `fresh`: one pass, never retried.
 function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent, retry }) {
   let eventPosted = false;
@@ -128,8 +142,29 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
-    // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
-    // are what is too big (a large --built, or large kept sections) the healthy record stays and the error goes up.
+    // A record-only write (sections kept from the comment) that only those kept sections push over the limit is written with less of them, not refused: a proof or a heartbeat added
+    // after the lists were fitted must still be stored (`P merge` stops when it cannot, #1202). Tiers, each only when the one before does not fit: the bodies of the three lists become a note
+    // (the `--built` text and a hand-written summary are not re-rendered by a later `P summary`, so they stay while they can), then the whole summary becomes a note, then it is empty.
+    // The caller is warned of what was dropped. When the record does not fit even with empty sections, the refusal below stands.
+    if (sections === undefined && fresh.sections?.trim()) {
+      const tiers = [
+        [withoutListBodies(fresh.sections), 'the lists of the summary comment were replaced by a note to make room for the run record'],
+        [KEPT_SUMMARY_NOTE, 'the whole summary of the summary comment was replaced by a note to make room for the run record: run `P summary --built ...` again'],
+        ['', 'the whole summary of the summary comment was removed to make room for the run record: run `P summary --built ...` again'],
+      ];
+      for (const [kept, warning] of tiers) {
+        try {
+          summaryBody(fresh, { record: out, sections: kept });
+        } catch (probe) {
+          if (probe?.code !== 'record-unwritable') throw probe;
+          continue;
+        }
+        warnings.push(warning);
+        return { ...writeSummaryComment(gh, pr, { record: out, sections: kept, existing: fresh, retry }), warnings, fresh };
+      }
+    }
+    // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the caller's own
+    // SECTIONS are what is too big (a large --built) the healthy record stays and the error goes up (kept sections were already reduced above).
     let recordIsCause = false;
     try {
       summaryBody(fresh, { record: out, sections: '' });
