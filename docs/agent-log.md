@@ -488,3 +488,4 @@ full record.
 - 2026-12-12 · #1226 · Pipeline marks the issues a PR builds as in-progress (#1160) · risk high · rounds 10 · arbiter 10 (fix-verify 6, opus 8) · substitute 4 · awaiting-owner-merge · Codex 7d: 1205 runs (400 high)
 - 2026-12-12 · #1251 · A cancelled CI check no longer counts as passed (#1210) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1207 runs (400 high)
 - 2026-12-12 · #1252 · Database changes that cannot run in a transaction are refused before the approval is used (#1199) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1207 runs (400 high)
+- 2026-12-12 · #1226 · Pipeline marks the issues a PR builds as in-progress (#1160) · risk high · rounds 10 · arbiter 10 (fix-verify 6, opus 8) · substitute 4 · merged · Codex 7d: 1207 runs (400 high)
