@@ -62,15 +62,21 @@ export const defaultSupabase = {
   run: (file, args, opts) => runWithStdin(file, args, opts),
 };
 
-// R2-B4: the CLI is given `-f /dev/stdin`, which it OPENS BY PATH. Node's `input` makes the child's stdin a socketpair, and Linux cannot reopen a socket by path (ENXIO), so the text is handed over as a regular file instead: written into the
+// R2-B4: the CLI is given `-f /dev/stdin`, which it OPENS BY PATH. Node's `input` makes the child's stdin a socketpair, and Linux cannot reopen a socket by path (ENXIO), so the text is handed over as a regular file instead: made in the
 // private run directory, opened, unlinked at once, and passed as the child's stdin. No path holds the bytes any more, and a reopen of /dev/stdin (macOS: a dup, Linux: /proc/self/fd/0) reads the same unlinked file from its start.
+// R3-B2: the file is created exclusive with mode 0400 and unlinked BEFORE the bytes are written: this process holds the only writable descriptor (any later open for writing is refused by the mode, and no name is left to open), so a writer
+// cannot have kept a descriptor from before the unlink. (A same-user process that wins a chmod race on the random name in the 0700 directory, or ptraces this one, is the residual in docs/cli.md.)
 function runWithStdin(file, args, opts) {
   if (typeof opts?.input !== 'string') return runProcess(file, args, opts);
   let fd = null;
   try {
     const name = path.join(opts.cwd, `stdin-${randomBytes(8).toString('hex')}`);
-    const w = openSync(name, 'wx', 0o600);
-    try { writeSync(w, opts.input); fd = openSync(name, 'r'); } finally { closeSync(w); unlinkSync(name); }
+    const w = openSync(name, 'wx', 0o400);
+    try {
+      fd = openSync(name, 'r');
+      unlinkSync(name);
+      writeSync(w, opts.input);
+    } finally { closeSync(w); }
     const want = Buffer.from(opts.input, 'utf8');
     const got = Buffer.alloc(want.length + 1);
     if (readSync(fd, got, 0, got.length, 0) !== want.length || !got.subarray(0, want.length).equals(want)) throw new Error('the bytes written are not the bytes read back');

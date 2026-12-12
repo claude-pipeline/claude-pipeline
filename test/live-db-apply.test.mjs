@@ -145,6 +145,13 @@ test('R2-B4: the default runner hands the SQL to a real child as a regular file 
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.stdout, String(text.length));
   assert.deepEqual(readdirSync(dir), [], 'the SQL file is unlinked before the child runs');
+  // R3-B2 (failure caught: a same-user process opening the file for writing before the unlink and changing the SQL after the byte check): nothing but the creating descriptor can write it, so a reopen for writing is refused (Linux reopens through /proc/self/fd and honours the mode; a macOS /dev/stdin is a dup of the read-only descriptor, which refuses anyway)
+  if (process.getuid?.() !== 0) {
+    const writer = "let c = 'opened'; try { require('fs').closeSync(require('fs').openSync('/dev/stdin', 'r+')); } catch (e) { c = e.code; } process.stdout.write(c);";
+    const w = defaultSupabase.run(process.execPath, ['-e', writer], { cwd: dir, env: process.env, replaceEnv: true, input: 'select 1;\n', timeoutMs: 20_000, maxBuffer: 1 << 20 });
+    assert.equal(w.code, 0, w.stderr);
+    assert.equal(w.stdout, 'EACCES');
+  }
 });
 
 test('R1-B5: transaction control inside the file is refused before the claim (mid-file COMMIT, ROLLBACK, BEGIN not first, PREPARE TRANSACTION); a self-wrapped file and savepoints run', async (t) => {
