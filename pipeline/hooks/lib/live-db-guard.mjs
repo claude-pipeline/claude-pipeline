@@ -1159,7 +1159,8 @@ function writtenNames(cmds, text) {
     else if (WRITES_NAMES.has(n) || (n === 'printf' && c.argv.some((w) => /^-v/.test(w)))) for (const w of c.argv.slice(1)) for (const x of names(w)) blocked.add(x);
   }
   for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]*\])?:?=|([A-Za-z_]\w*)(?:\[[^\]]*\])?\+=/g)) blocked.add(m[1] ?? m[2]);
-  if (/\(\([^]*=/.test(text)) all = true;
+  const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
+  if (arith >= 0 && text.lastIndexOf('=') > arith + 1) all = true;
   return { all, blocked, once };
 }
 // a plain NAME the environment holds: nothing on the line writes it, or exactly one plain assignment of a literal does (a command with `X=\"bash -c true\"; $X` runs the visible words)
