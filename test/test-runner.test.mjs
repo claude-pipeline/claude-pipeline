@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shardFiles } from '../scripts/lib/shard.mjs';
-import { fileLimitMs, handleStopped, limitMessage, pidAlive, stopOverdueFiles, stopRunTree } from '../scripts/lib/file-watchdog.mjs';
+import { fileLimitMs, handleStopped, limitMessage, pidAlive, stopOverdueFiles } from '../scripts/lib/file-watchdog.mjs';
 import { RUN_MARKER, gitVersionWarning, makeRunRoot, sweepStaleRunRoots, testRunEnv } from '../scripts/lib/test-env.mjs';
 import { buildManifest, collectFileTimes, extractManifest, extractTimes, fileListHash, medianWeights, validateRun, MANIFEST_BEGIN, MANIFEST_END, MARK_BEGIN, MARK_END } from '../scripts/lib/file-times.mjs';
 
@@ -699,18 +699,6 @@ test('stopOverdueFiles still stops an overdue file that the process table shows 
   }
 });
 
-// Catches: the run-wide stop needing ps (a missing ps leaves the hung file and its grandchildren alive) or, on Windows, signalling a process group that does not exist.
-test('stopRunTree ends the tree and then the whole process group on POSIX, only the tree on Windows (#1162)', () => {
-  const calls = [];
-  const fns = { killTree: (pid) => calls.push(['tree', pid]), killGroup: (pid) => calls.push(['group', pid]) };
-  stopRunTree(77, { platform: 'linux', ...fns });
-  assert.deepEqual(calls, [['tree', 77], ['group', 77]]);
-  calls.length = 0;
-  stopRunTree(77, { platform: 'win32', ...fns });
-  assert.deepEqual(calls, [['tree', 77]]);
-  assert.doesNotThrow(() => stopRunTree(77, { platform: 'linux', killTree: () => {}, killGroup: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } }));
-});
-
 // Catches: the runner dropping its run-wide stop for an unverified file (the helper tests above stay green), so a hung file whose pid cannot be confirmed holds the run forever (#1162).
 test('handleStopped prints the unverified FAIL line and stops the whole run once; a confirmed file gets the plain line and no run-wide stop (#1162)', () => {
   const run = (stopped) => {
@@ -768,8 +756,8 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
   }
 });
 
-// Catches: scripts/test.mjs losing the run-wide stop for an unverified file (no `detached` child, no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the hung file survives or the run waits for the file to end by itself (#1162).
-test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line, exits non-zero and ends the hung file well before it ends by itself (#1162)', { skip: process.platform === 'win32' }, async () => {
+// Catches: scripts/test.mjs losing the run stop for an unverified file (no rootPid, or no handleStopped call): every other test stays green while, with ps missing, the run waits for the hung file to end by itself (#1162).
+test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it prints the unverified FAIL line and exits non-zero well before the hung file ends by itself (#1162)', { skip: process.platform === 'win32' }, async () => {
   const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
   const emptyBin = mkdtempSync(join(tmpdir(), 'cp-nops-'));
   let pid;
@@ -783,10 +771,32 @@ test('scripts/test.mjs with no ps on PATH cannot identify the overdue file: it p
     assert.notEqual(r.status, 0, r.stdout + r.stderr);
     assert.ok(r.stderr.includes(limitMessage('runner-env-probe.test.mjs', 1000, { unverified: true })), r.stderr);
     assert.ok(took < 25000, `the run took ${took} ms: it waited for the probe's own 30 s end`);
-    await waitFor('the hung file to be gone', () => !pidAlive(pid));
   } finally {
+    // with ps missing there is no tree walk, so the probe may outlive the run: end it here. It was read from this run's own output and has only been dead for the moment since, so reuse of its pid is not a practical risk
+    if (Number.isInteger(pid) && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); await waitFor('the hung file to be gone', () => !pidAlive(pid)); } catch { /* already gone */ } }
     rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     rmSync(emptyBin, { recursive: true, force: true });
+  }
+});
+
+// Catches: the test tree being spawned outside the runner's process group (detached): a group stop of the runner (verify's step timeout, a closed terminal) then kills the runner and leaves the hung test files running (#1162).
+test('a group kill of scripts/test.mjs also ends the test files it started: the tree stays in the runner\'s process group (#1162)', { skip: process.platform === 'win32' }, async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'cp-hang-'));
+  let out = '';
+  let runnerPid;
+  let pid;
+  try {
+    const env = nestedEnv({ TMPDIR: parent, TMP: parent, TEMP: parent, CP_PROBE_HANG: '1', CP_TEST_FILE_LIMIT_MS: '600000' });
+    const runnerChild = spawn(process.execPath, [runner, 'runner-env-probe.test.mjs'], { env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] }); // detached: the runner leads its own group, as under verify's step runner
+    runnerPid = runnerChild.pid;
+    runnerChild.stdout.on('data', (d) => { out += d; });
+    await waitFor('the probe to print its pid', () => /PROBE hang pid=\d+/.test(out), 30000);
+    pid = Number(/PROBE hang pid=(\d+)/.exec(out)[1]);
+    process.kill(-runnerPid, 'SIGKILL');
+    await waitFor('the hung file to be gone after the group kill', () => !pidAlive(pid), 5000);
+  } finally {
+    if (runnerPid) { try { process.kill(-runnerPid, 'SIGKILL'); } catch { /* already gone */ } }
+    rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 

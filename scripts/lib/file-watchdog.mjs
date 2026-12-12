@@ -84,15 +84,6 @@ export function killTree(pid, { platform = process.platform } = {}) {
   }
 }
 
-// Stop the whole run: the `node --test` process the runner spawned (pid) and everything under it. The runner owns that child and has not reaped it, so its
-// pid cannot belong to anyone else. POSIX: the tree by the process table first (it also finds grandchildren that left the group), then the child's own
-// process group (the runner spawns it detached), which needs no `ps`. Windows: taskkill /T walks the tree itself.
-export function stopRunTree(pid, { platform = process.platform, killTree: tree = killTree, killGroup = (p) => process.kill(-p, 'SIGKILL') } = {}) {
-  tree(pid);
-  if (platform === 'win32') return;
-  try { killGroup(pid); } catch { /* the group is already gone */ }
-}
-
 // One check: stop every registered file that is alive and has run longer than limitMs. Returns what it found: [{ file, pid, ranMs }] for a file it stopped,
 // [{ file, pid, ranMs, unverified: true }] for an overdue file it did NOT signal because it could not confirm the pid still belongs to that file.
 // A file that crashes or is killed writes no end record, and the OS may give its pid to an unrelated program before the deadline passes, so:
@@ -101,8 +92,10 @@ export function stopRunTree(pid, { platform = process.platform, killTree: tree =
 //  - with `rootPid` (the runner's `node --test` process; POSIX only) it must also descend from it, by the process table.
 // A file is stopped only when its identity is confirmed: a readable start time that is not later than its registration, or (POSIX with rootPid) a readable
 // process table that shows the pid under the runner. When neither can be had (ps or PowerShell missing or denied) the pid is NOT signalled, since it may be an
-// unrelated program that was handed a dead file's pid: the file is returned as `unverified` (once) and the runner stops the whole run through its own child
-// handle instead (stopRunTree), so the limit stays a hard limit.
+// unrelated program that was handed a dead file's pid: the file is returned as `unverified` (once) and the runner fails the run through the `node --test`
+// process it spawned itself (its pid cannot be reused while the runner has not reaped it), so the limit stays a hard limit. With ps unusable on POSIX that
+// stops the root only (no tree walk); what the root started stays in the runner's process group, so an outer group stop (verify's step timeout, a closed
+// terminal) still reaches it. On Windows taskkill /T walks the tree from that root.
 // `skip` holds pids already stopped: a killed file can stay visible for a moment as a zombie until its parent reaps it.
 export function stopOverdueFiles({ registryFile, limitMs, now = Date.now(), alive = pidAlive, kill = killTree, skip = new Set(), gone = new Set(), rootPid, platform = process.platform, ps = psTable, startMs = (pid) => processStartMs(pid, { platform }) }) {
   const stopped = [];
@@ -141,9 +134,9 @@ export function limitMessage(file, limitMs, { unverified = false } = {}) {
   return unverified ? `FAIL: ${what}; its process could not be identified safely, so the whole run was stopped` : `FAIL: ${what} and was stopped`;
 }
 
-// What the runner does with a check's result: records each entry in `overdue`, prints its FAIL line, and, when any entry is unverified, stops the whole run
+// What the runner does with a check's result: records each entry in `overdue`, prints its FAIL line, and, when any entry is unverified, stops the run
 // through the runner's own child (rootPid), the one process it knows is its own.
-export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = stopRunTree, log = console.error }) {
+export function handleStopped(stopped, { limitMs, rootPid, overdue, stopRun = killTree, log = console.error }) {
   for (const f of stopped) { overdue.push(f); log(limitMessage(f.file, limitMs, { unverified: f.unverified })); }
   if (stopped.some((f) => f.unverified)) stopRun(rootPid);
 }

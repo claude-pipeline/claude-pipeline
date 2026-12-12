@@ -23,9 +23,10 @@
 // killed with everything it started, the run prints `FAIL: <file> passed the per-file limit of N min and was stopped` and exits non-zero. Every file
 // registers itself through scripts/lib/file-deadline-preload.mjs; the runner checks every 5 s. When the runner cannot confirm that the overdue file's pid
 // still belongs to that file (ps or PowerShell unavailable), it does not signal that pid (it may be an unrelated program); it prints a FAIL line saying so
-// and stops the whole run through its own `node --test` child instead (spawned in its own process group on POSIX, so `ps` is not needed).
+// and stops the run through its own `node --test` child instead (without `ps` that is the root only: what it started stays in the runner's process group, so an
+// outer group stop still reaches it).
 // Run environment (scripts/lib/test-env.mjs): each run makes its own temp root (cp-test-XXXXXX under the real temp dir) and points TMPDIR, TMP
-// and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM/SIGHUP); a root a killed run left
+// and TEMP at it, so everything the test files leave in os.tmpdir() is removed when the run ends (also on SIGINT/SIGTERM); a root a killed run left
 // behind is swept by the next run once it is a day old. PIPELINE_LEASE_HOLDER is dropped from the files' environment (a run started by `job start`
 // inside a session must not hand that session's identity to the tests; CLAUDECODE is left alone, tests use test/helpers/no-claude-session.mjs).
 // On macOS Homebrew's git (/opt/homebrew/bin) goes first on PATH when installed, and ONE warning is printed when the git the tests use is older than
@@ -42,7 +43,7 @@ import { MAX_SHARDS, parseShard, shardFiles, weigh } from './lib/shard.mjs';
 import { changedFiles, describeSelection, describeSelectionDetail, parseBudget, parseChangedCap, relatedTests } from './lib/related-tests.mjs';
 import { selectTestFiles } from './lib/select-tests.mjs';
 import { buildManifest, collectFileTimes } from './lib/file-times.mjs';
-import { fileLimitMs, handleStopped, startWatchdog, stopRunTree } from './lib/file-watchdog.mjs';
+import { fileLimitMs, handleStopped, killTree, startWatchdog } from './lib/file-watchdog.mjs';
 import { gitVersionWarning, makeRunRoot, removeRunRoot, sweepStaleRunRoots, testRunEnv } from './lib/test-env.mjs';
 import { realRegistryFile, registryChange, snapshotRegistry } from './lib/registry-snapshot.mjs';
 
@@ -165,12 +166,12 @@ if (linesFile) env.CP_TEST_TIMES_LINES = linesFile;
 if (timesOut) writeFileSync(`${timesOut}.manifest`, JSON.stringify(buildManifest({ shard: shard ? `${shard.i}/${shard.n}` : null, files: names, full: fullNames })));
 // The suite must not touch the account's real Fable floor registry (tests use a scratch PIPELINE_MODEL_FLOOR_DIR): compare before and after.
 const registryBefore = snapshotRegistry();
-const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env, detached: process.platform !== 'win32' }); // POSIX: its own process group, so stopRunTree can end it without `ps`; Ctrl-C then reaches it only through the handler below
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) { // the child is detached, so a closed terminal (SIGHUP) no longer reaches it either
+const child = spawn(process.execPath, [...nodeArgs, '--test', ...files], { stdio: 'inherit', env });
+for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    stopRunTree(child.pid); // the node --test process and every test file it started
+    killTree(child.pid); // the node --test process and every test file it started
     removeRunRoot(runRoot);
-    process.exit(sig === 'SIGINT' ? 130 : sig === 'SIGHUP' ? 129 : 143);
+    process.exit(sig === 'SIGINT' ? 130 : 143);
   });
 }
 const overdue = [];
