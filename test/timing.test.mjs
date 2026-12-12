@@ -66,7 +66,10 @@ test('assertLinear factor 4: the slack is measured over 4x the baseline', () => 
 test('bestOf takes the minimum; cpuTime measures a callback in ms', () => {
   const xs = [5, 2, 9];
   assert.equal(bestOf(3, () => xs.shift()), 2);
-  const ms = cpuTime(() => { const end = Date.now() + 30; while (Date.now() < end) { /* burn CPU */ } });
+  // Burn until the CPU clock itself has read 20 ms (not for 30 ms of wall time): a coarse Windows clock (~15 ms tick) or a core shared with
+  // other test files can give a wall-timed loop under one tick of CPU, and cpuTime then reads 0 (#1250).
+  const clock = typeof process.threadCpuUsage === 'function' ? (p) => process.threadCpuUsage(p) : (p) => process.cpuUsage(p);
+  const ms = cpuTime(() => { const t0 = clock(); for (;;) { const d = clock(t0); if (d.user + d.system >= 20_000) return; } });
   assert.ok(ms > 0);
 });
 
