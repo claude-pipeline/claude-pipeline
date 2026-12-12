@@ -21,7 +21,7 @@ const PIPELINE_YML = (flag) => `version: 1\nproject: demo\nenforcement: github\n
 
 // one PR (#7): opened as a draft 09:00, ready 10:00, back to draft 11:00 (by me), ready again 12:00
 const PR7 = { number: 7, created_at: T('09:00'), draft: false };
-const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
+const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
 const COMMITS7 = [
   { sha: sha('1'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } },
   { sha: sha('3'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work', committer: { date: T('10:25') } } }, // the head pushed while ready (dated inside the period)
@@ -81,7 +81,7 @@ const round4 = (v) => Math.round(v * 1e4) / 1e4;
 test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and the cost quantities of a private repository', () => {
   const r = usage(world(), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.classifierVersion, 2);
+  assert.equal(r.json.classifierVersion, 3);
   assert.equal(r.json.since, '2026-11-05T00:00:00Z');
   const [repo] = r.json.repos;
   assert.deepEqual([repo.slug, repo.private, repo.billing, repo.draftWhileIterating, repo.partial], ['acme/widgets', true, 'estimate-private', true, false]);
@@ -328,7 +328,7 @@ test('ci-usage: without --json it prints a plain-text table with the warnings; G
   const r = usage(world({ flag: null }), ['--since', '2026-11-05']);
   assertExit(r, 0, r.stderr);
   assert.equal(r.json, null);
-  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v2\)/);
+  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v3\)/);
   assert.match(r.stdout, /#7 +2 +1 +1 +1 +1 +4 /);
   assert.match(r.stdout, /Pushed while ready 1 · missed redrafts unknown/);
   assert.match(r.stdout, /Warnings:\n- acme\/widgets: \.claude\/pipeline\.yml could not be read/);
@@ -473,7 +473,7 @@ test('#794 (no own run left): a PR whose only heavy run predates it gets no row 
     { match: '^api repos/acme/widgets/actions/runs/2201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
     { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
     { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
-    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('converted_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('convert_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
   ];
   const r = usage(world({ runs: [earlier], extra }), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
