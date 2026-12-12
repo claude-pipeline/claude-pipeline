@@ -493,3 +493,4 @@ full record.
 - 2026-12-12 · #1257 · Summary squeeze keeps the prose and the ready-push line (#1244, #1245) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1236 runs (411 high)
 - 2026-12-12 · #1258 · Keep the approval of a plugin hook only another project enables (#1247) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1246 runs (412 high)
 - 2026-12-12 · #1260 · Files guard refuses a protected write built from a copied variable (#1076) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1247 runs (412 high)
+- 2026-12-12 · #1261 · Subagent live-db apply refusal judges the program, not any word (#1217, #1233) · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 1260 runs (415 high)
