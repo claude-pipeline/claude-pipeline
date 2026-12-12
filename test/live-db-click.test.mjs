@@ -475,12 +475,30 @@ test('R3-B1: apply claims a click that was still pending at its first lookup onl
   const apply = () => runLiveDb(['apply', '--project', REF, '--file', FILE], { home: w.home, cwd: w.repo.dir, env: { CLAUDE_CODE_SESSION_ID: w.session }, supabase, io: { gh }, platform: 'linux', now: () => w.t });
   const refused = await apply();
   assert.equal(refused.exitCode, 1, JSON.stringify(refused.output));
-  assert.match(refused.output.reason, /^go-/);
+  assert.match(refused.output.reason, /^(go-|link-unverified)/);
   assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 0, 'supabase never applied');
   published.push(w.head);
   const ok = await apply();
   assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
   assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 1, 'the refusal burnt nothing: the click applies once its own link opens');
+});
+
+test('R4-B2: a click on commit A still pending when apply runs from commit B is applied when A\'s own link serves the same blob', async (t) => {
+  // Failure caught: only the checkout's commit B verified for a pending click, so the claim dropped the click made on A (A absent from the verified links) and the owner was told "no go" though A's link opens the approved file.
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { sql: big });
+  assert.ok((await w.hook()).pending, 'the click is a pending pointer');
+  w.flush();
+  const blob = String(w.repo.git(['rev-parse', `${w.head}:${FILE}`])).trim();
+  w.repo.write('README.md', 'later\n');
+  const later = w.repo.commit('a later commit with the same migration');
+  const published = [w.head, later];
+  const gh = (args) => { const ref = args.at(-1).split('?ref=')[1]; return published.includes(ref) ? { code: 0, stdout: JSON.stringify({ sha: blob }), stderr: '' } : { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }; };
+  const ran = [];
+  const supabase = { resolve: () => '/fake/bin/supabase', run: (file, args) => { ran.push(args); return { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false }; } };
+  const ok = await runLiveDb(['apply', '--project', REF, '--file', FILE], { home: w.home, cwd: w.repo.dir, env: { CLAUDE_CODE_SESSION_ID: w.session }, supabase, io: { gh }, platform: 'linux', now: () => w.t });
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 1);
 });
 
 test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {

@@ -390,11 +390,11 @@ export function liveDbGoOutcome(input, { home = accountHome(), now = Date.now, i
 export const recordLiveDbGo = (input, opts) => liveDbGoOutcome(input, opts)?.record ?? null;
 
 // The session's recorded go records the guard may claim from: kind live-db-go, whose prompt_sha256 matches its prompt, deduplicated by prompt_id (a re-delivered hook writes the same
-// prompt twice: first wins). `settle: false`: the guard must not write anything while reading. The 2 h age is judged by the claim from the transcript entry's own timestamp, not here.
-export function liveDbRecords({ home = accountHome(), session, now = Date.now } = {}) {
+// prompt twice: first wins). `settle` (default false): the guard must not write anything while reading; the apply command passes true so a click still pending is a record before its link is checked (R4-B2). The 2 h age is judged by the claim from the transcript entry's own timestamp, not here.
+export function liveDbRecords({ home = accountHome(), session, now = Date.now, settle = false } = {}) {
   const seen = new Set();
   const out = [];
-  for (const r of readRecords({ home, session, now, maxAgeMs: READ_WINDOW_MS, settle: false })) {
+  for (const r of readRecords({ home, session, now, maxAgeMs: READ_WINDOW_MS, settle })) {
     if (r.kind !== LIVE_DB_KIND || typeof r.prompt !== 'string') continue;
     if (createHash('sha256').update(r.prompt).digest('hex') !== r.prompt_sha256) continue;
     if (typeof r.prompt_id === 'string' && r.prompt_id !== '') { if (seen.has(r.prompt_id)) continue; seen.add(r.prompt_id); }

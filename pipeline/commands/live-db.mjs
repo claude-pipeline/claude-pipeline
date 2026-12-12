@@ -172,13 +172,14 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   // R1-B9: a file the owner saw as a summary (over 300 lines) was approved by its link: GitHub must serve exactly this blob at the link the owner was shown, or the owner could not have opened what they approved. Before the claim: a link that
   // does not resolve to this file is exit 1, GitHub not answering is exit 3.
   // R2-B3: the link is the one in the go's own record (repository, commit and path of the block the owner saw), not the apply checkout's: a published commit B holding the same file cannot stand in for the link of commit A. Only a go
-  // with a verified link is claimed (`links`); with no go record (the auto path, or a click still pending) the checkout's own repository, commit and path are checked, and a click settled later counts only at that link.
+  // with a verified link is claimed (`links`); with no go record (the auto path) the checkout's own repository, commit and path are checked, and a click settled later counts only at that link.
+  // R4-B2: a click still pending is settled first (settle: true), so its record's own link, not the checkout's, is the one verified.
   let links = null;
   if (migrationLayout(sql) === 'summary') {
     let blob;
     try { blob = git(['rev-parse', `${commit}:${file}`], { cwd: dir }).trim(); } catch { return refuse(`cannot read ${file} at ${commit.slice(0, 12)}`); }
     const want = new Map();
-    const goRecords = liveDbRecords({ home, session, now: ctx.now ?? Date.now }).filter((r) => r.op === 'migration' && r.projectRef === values.project && r.name === name && r.sqlSha256 === sqlSha256);
+    const goRecords = liveDbRecords({ home, session, now: ctx.now ?? Date.now, settle: true }).filter((r) => r.op === 'migration' && r.projectRef === values.project && r.name === name && r.sqlSha256 === sqlSha256);
     for (const r of goRecords) if (typeof r.repo === 'string' && COMMIT_RE.test(String(r.head)) && typeof r.file === 'string' && FILE_RE.test(r.file)) want.set(`${r.repo}@${r.head}:${r.file}`, { repo: r.repo, head: r.head, file: r.file });
     if (want.size === 0) {
       const slug = repoOf(dir);
