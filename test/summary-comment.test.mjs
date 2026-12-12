@@ -7,6 +7,7 @@ import { MARKERS } from '../pipeline/lib/render.mjs';
 import { OUTCOMES, OUTCOME_STEP, applyCheckpoint, decodeRecord, emptyRecord, encodeRecord, recordForOutcome } from '../pipeline/lib/run-record.mjs';
 import { readSummaryComment, sectionsOf, writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
 import { writeRunRecord } from '../pipeline/lib/run-progress.mjs';
+import { parseEvent } from '../pipeline/lib/run-events.mjs';
 import { createFakeGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 
 const ID = { repo: 'acme/widgets', pr: 4, branch: 'feat/x', baseRef: 'main' };
@@ -244,11 +245,49 @@ test('writeRunRecord: a summary comment another writer created after the read is
     return out;
   };
   const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
-  const r = writeRunRecord(gh, 4, { record: rec, host: 'pc-1', now: CTX.now });
+  const r = writeRunRecord(gh, 4, { record: () => rec, host: 'pc-1', now: CTX.now });
   assert.deepEqual([r.id, r.action], [50, 'updated']);
   assert.equal(mine(gh).length, 1);
   assert.ok(mine(gh)[0].body.includes(SECTIONS), 'the other writer\'s sections are kept');
   assert.deepEqual(decodeRecord(mine(gh)[0].body).record.step, 'verify');
+});
+
+// Failure caught (#1200 R3-B2): a ready-made record object was reused by the conflict retry and PATCHed onto the winner's comment, dropping the tasks and history the winner had recorded.
+// Only a builder (which sees the winner's record) is re-run; the object form fails with the conflict and the winner's comment is left alone.
+test('writeRunRecord: a ready-made record is not written over a record another writer created meanwhile (summary-changed)', () => {
+  const gh = memoryGh();
+  const theirs = applyCheckpoint(emptyRecord(ID), { step: 'review', head: 'b'.repeat(40), tasks: [{ id: 't1', title: 'their task', status: 'done' }] }, CTX);
+  const theirBody = `${MARKERS.summary}\n\n${encodeRecord(theirs)}`;
+  const list = gh.listComments;
+  let reads = 0;
+  gh.listComments = (...a) => {
+    reads += 1;
+    const out = list(...a);
+    if (reads === 1) gh.comments.push({ id: 50, body: theirBody, user: { login: 'me' }, html_url: 'https://x/50' });
+    return out;
+  };
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  assert.throws(() => writeRunRecord(gh, 4, { record: rec, host: 'pc-1', now: CTX.now }), { code: 'summary-changed' });
+  assert.equal(mine(gh)[0].body, theirBody);
+});
+
+// Failure caught (#1200 R3-B3): the conflict retry forgot that the last lookup had seen an UNREADABLE record; when that record was replaced by an ordinary unmarked one before the re-read, the rebuild
+// wrote an unmarked record and posted no run-resumed event, so the merge gate read the run as ordinary. The invalid read is carried into the rebuild: stamped resumed, event posted.
+test('writeRunRecord: an invalid record seen by the last lookup still marks the run resumed after the retry re-reads a healthy-looking one', () => {
+  const gh = memoryGh();
+  const list = gh.listComments;
+  const ordinary = applyCheckpoint(emptyRecord(ID), { step: 'review', head: 'b'.repeat(40) }, CTX);
+  let reads = 0;
+  gh.listComments = (...a) => {
+    reads += 1;
+    if (reads === 2) gh.comments.push({ id: 50, body: `${MARKERS.summary}\n\nsome text\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->`, user: { login: 'me' }, html_url: 'https://x/50' });
+    if (reads === 3) gh.comments.find((c) => c.id === 50).body = `${MARKERS.summary}\n\n${encodeRecord(ordinary)}`;
+    return list(...a);
+  };
+  const rec = applyCheckpoint(emptyRecord(ID), { step: 'verify', head: 'a'.repeat(40) }, CTX);
+  writeRunRecord(gh, 4, { record: () => rec, host: 'pc-1', now: CTX.now });
+  assert.ok(decodeRecord(mine(gh)[0].body).record.resumed, 'the written record is marked resumed');
+  assert.equal(gh.comments.filter((c) => parseEvent(c.body)?.kind === 'run-resumed').length, 1, 'exactly one run-resumed event');
 });
 
 // Failure caught (#1200 R2-F1): the last lookup was always wrapped in gh.retrying, so the run recorder (merge, update-branch, cost: no `retry`) could sleep on a rate limit. Only a caller that opted in waits.

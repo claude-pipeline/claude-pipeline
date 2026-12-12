@@ -52,7 +52,7 @@ export function readSummaryComment(gh, pr, { prNode } = {}) {
 // A body that cannot be built (a record too deeply nested to serialise) or is over MAX_BODY is not posted: this throws an error with code 'record-unwritable'
 // (writeRunRecord answers it with a fresh record, #1035).
 // `retry`: the caller opted in to waiting out a rate limit, which here is the last lookup before the write only (a read: nothing has been written yet). The write itself is never retried (it may have landed: the command fails and is re-run, re-reading first, #276); the run recorder never passes it, so merge, update-branch and cost never sleep.
-// A summary comment that appeared after the caller's read (`existing`) throws a 'summary-changed' error instead of being written over: the body was built from the older read (writeRunRecord re-reads and rebuilds).
+// A summary comment that appeared after the caller's read (`existing`) throws a 'summary-changed' error (carrying what the last lookup found, `found`) instead of being written over: the body was built from the older read (writeRunRecord re-reads and rebuilds).
 // The status block shows the cost as of THIS read (`current.cost`, a prCost result): the encoded record keeps only its own cost section, so a later write never counts a booking twice.
 // Returns { id, url, action, record, cost } (`cost`: what the block showed, a prCost result; undefined without a record).
 export function writeSummaryComment(gh, pr, { record, sections, existing, retry = false } = {}) {
@@ -71,7 +71,7 @@ export function writeSummaryComment(gh, pr, { record, sections, existing, retry 
   } else if (current.id == null && typeof gh.createComment === 'function' && typeof gh.updateComment === 'function') {
     const lookup = () => readSummaryComment(gh, pr); // (the lazy cost is never read here)
     const last = retry && typeof gh.retrying === 'function' ? gh.retrying(lookup) : lookup();
-    if (last.id != null) throw Object.assign(new Error('the summary comment was created by another writer while this one was being built'), { code: 'summary-changed' });
+    if (last.id != null) throw Object.assign(new Error('the summary comment was created by another writer while this one was being built'), { code: 'summary-changed', found: last });
     posted = { ...gh.createComment(pr, body), action: 'created' };
   } else {
     posted = gh.upsertComment(pr, MARKERS.summary, body);

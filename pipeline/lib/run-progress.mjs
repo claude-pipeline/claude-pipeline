@@ -73,20 +73,25 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 // A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
 // A summary comment another writer created between this read and the write (an absent read, then one found at the last lookup) is a 'summary-changed' conflict from writeSummaryComment: the
 // read and the build run again on it (the body built on the absent read is never written over it). The run-resumed event of the first pass is not posted twice.
+// Only a record BUILDER is re-run: a ready-made record object cannot take the winner's tasks and history into account, so the conflict goes up for it. What the last lookup saw is not forgotten:
+// an unreadable (invalid) record, or a resumed mark, it found becomes the `firstRead` of the rebuild, so a healthy-looking re-read cannot hide it (the rebuild stamps it and posts the event).
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
   const read = () => {
     const fresh = readSummaryComment(gh, pr, { prNode });
     if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
-    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead }) };
+    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead: seen }) };
   };
   let skip = skipResumedEvent;
+  let seen = firstRead;
   for (let attempt = 1; ; attempt += 1) {
     const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
     try {
       return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent: skip, retry });
     } catch (err) {
-      if (err?.code !== 'summary-changed' || attempt >= 3) throw err;
+      if (err?.code !== 'summary-changed' || attempt >= 3 || typeof record !== 'function') throw err;
       skip ||= Boolean(out.resumed);
+      const found = err.found;
+      if (found?.status === 'invalid' || (found?.status === 'ok' && found.record?.resumed)) seen = found;
     }
   }
 }
