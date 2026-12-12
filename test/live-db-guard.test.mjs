@@ -33,7 +33,7 @@ const STATE = (home) => join(home, '.claude', 'pipeline-state');
 // one session: registry, repo, a transcript under the scratch home's config dir, the block shown, and the owner's go typed at `typedAt`
 // `flag`: the owner switched auto-apply on for REF (the attempt history applies); `home`: a second session in a home that already exists (its registry is the first scene's).
 // `middle`: (block) -> the transcript entries between the owner's first prompt and the typed go (default: the reply that shows the block)
-async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = SQL, flag = false, home: shared = null, middle = null, name: mName = NAME, record = true } = {}) {
+async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = SQL, flag = false, home: shared = null, middle = null, name: mName = NAME, record = true, fileSql = SQL } = {}) {
   const FILE = `supabase/migrations/${mName}.sql`; // (shadows the module's: the migration this scene shows)
   const NAME = mName;
   const home = shared ?? mkdtempSync(join(tmpdir(), 'cp-live-db-guard-'));
@@ -43,7 +43,7 @@ async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = S
   }
   const repo = createTmpRepo();
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
-  repo.write(FILE, SQL);
+  repo.write(FILE, fileSql);
   const head = repo.commit('init');
   const session = `test-${randomUUID()}`;
   const transcript = join(home, '.claude-t', 'projects', '-repo', `${session}.jsonl`);
@@ -1584,4 +1584,15 @@ test('R1-B4: through the real hook entry, `pipeline live-db apply` is refused fr
   // wrapped in the job runner it is still the subagent's command
   const wrapped = bash({ agent_id: 'agent-1', tool_input: { command: `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}` } });
   assert.equal(wrapped.decision, 'deny');
+});
+
+test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refused with a pointer to `live-db apply`, and the owner\'s go is not spent', async (t) => {
+  // Failure caught: a go approved by a link nobody checked (a local-only commit gives a 404) being spent through apply_migration, which cannot check that the link opens.
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const s = await scene(t, { fileSql: long, shownSql: long });
+  const call = (query) => evaluateSupabaseMcp(`${TOOL}apply_migration`, { project_id: REF, name: NAME, query }, s.ctx);
+  const d = call(long);
+  assert.equal(d.decision, 'deny');
+  assert.match(d.reason, /over 300 lines.*live-db apply --project/);
+  assert.deepEqual(markers(s), [], 'the go was not claimed');
 });

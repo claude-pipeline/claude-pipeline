@@ -359,3 +359,32 @@ test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase
   assert.equal(ghEnv.SUPABASE_API_URL, undefined);
 });
 
+test('R1-B9: a summary-layout file applies only when GitHub serves its blob at the commit; a 404 or another blob is exit 1, GitHub down is exit 3, and the go stays unused', async (t) => {
+  // Failure caught: a go approved through a link that returns 404 (a local-only commit) or another file being spent, and a GitHub outage burning the go.
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const s = scene(t, { sql: long });
+  const blob = String(s.repo.git(['rev-parse', `${s.head}:${FILE}`])).trim();
+  const asked = [];
+  const answer = (r) => ({ gh: (args, opts) => { asked.push({ args, env: opts.env }); return { ...OK_RUN, ...r }; } });
+  const tries = [
+    [{ code: 1, stderr: 'gh: Not Found (HTTP 404)' }, 1, 'link-unverified'],
+    [{ stdout: JSON.stringify({ sha: 'f'.repeat(40) }) }, 1, 'link-unverified'],
+    [{ stdout: 'not json' }, 1, 'link-unverified'],
+    [{ code: 1, stderr: 'error connecting to api.github.com' }, 3, undefined],
+    [{ code: 124, timedOut: true }, 3, undefined],
+  ];
+  for (const [reply, exitCode, reason] of tries) {
+    const r = await apply(s, [], { io: answer(reply) });
+    assert.equal(r.exitCode, exitCode, JSON.stringify([reply, r.output]));
+    assert.equal(r.output.reason, reason);
+    assert.equal(r.output.attempted, false);
+    assert.equal(s.supabase.calls.length + s.supabase.probes.length, 0, 'supabase never ran');
+  }
+  assert.match(asked[0].args.join(' '), new RegExp(`api --hostname github.com repos/acme/widgets/contents/supabase/migrations/${NAME}.sql\\?ref=${s.head}$`));
+  const ok = await apply(s, [], { io: answer({ stdout: JSON.stringify({ sha: blob }) }) });
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(s.supabase.calls.length, 1, 'the go was still unused after every refusal');
+  // a short file is never checked against GitHub
+  const short = scene(t);
+  assert.equal((await apply(short, [], { io: { gh: () => assert.fail('no GitHub call for a short file') } })).exitCode, 0);
+});
