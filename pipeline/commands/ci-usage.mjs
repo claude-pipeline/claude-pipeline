@@ -20,7 +20,7 @@ export const meta = {
     '     missedRedrafts (= pushesWhileReady when the repository\'s .claude/pipeline.yml has ci.draft_while_iterating: true, 0 when false, null when it could not be read), wastedRedrafts (null when the viewer login could not be read: whose redraft it was cannot be told), catchupsPerPr, churnRuns, churnMinutes, uncheckedHeads (heads pushed while ready that were left out: the head also has an unlinked run, or a run no single PR owns (linked to several PRs, or to a PR that was not read), is not in the PR\'s commit list, or its commit may predate the period), attribution {unlinkedRuns, linkedHeavyRuns, linkedHeavyElapsedMin, unlinkedHeavyRuns, unlinkedHeavyElapsedMin}};',
     '     class of a run: ready-for-review | opening (the head the PR was opened with) | push-while-ready | push-while-draft | converted-cancel | catch-up | rerun | other (not a pull_request run, by event in byEvent; or a pull_request run GitHub did not link to a PR (a PR from a fork, or a PR merged or closed: GitHub unlinks the runs of a PR that is no longer open, so the per-PR rows and the pushed-while-ready and missed-redraft counts cover the PRs still open when the command runs), counted once under event pull_request and in attribution.unlinkedRuns) | unclassified (its PR was not read, or no single PR owns the run: it is linked to several PRs that existed when it started, or every PR it is linked to was opened after it, or it is linked to a PR that was not read);',
     '     prs [{pr, readyCycles, pushesWhileReady, pushedHeads, pushesWhileDraft, wastedRedrafts, catchups, heavyRuns, workflowElapsedMin, jobMinutes, estimatedUsd, churnRuns, churnMinutes, uncheckedHeads}];',
-    '     unexcludable: what the numbers cannot tell apart. Rates (USD per minute, default linux 0.006, windows 0.010, macos 0.062) are overridden with --rate key=usd, key: linux | windows | macos (the OS rate), self-hosted (every provider / self-hosted job no label rate prices; default 0) or a runner label (e.g. --rate ubicloud-standard-2=0.0008; a label rate beats the other two and also prices a GitHub larger runner such as ubuntu-latest-4-cores).',
+    '     unexcludable: what the numbers cannot tell apart. Rates (USD per minute, default linux 0.006, windows 0.010, macos 0.062) are overridden with --rate key=usd, key: linux | windows | macos (the OS rate), self-hosted (every provider / self-hosted job no label rate prices; default 0) or a runner label, matched whole (letters, digits, - _ . / =; the rate follows the LAST =: e.g. --rate ubicloud-standard-2=0.0008, --rate runner=2cpu-linux-x64=0.01; a label rate beats the other two and also prices a GitHub larger runner such as ubuntu-latest-4-cores).',
     '     Budget: --max-calls GitHub calls (one per page; the PRs\' reads stop at 60% of it so the biggest runs get their jobs read) and a stop when fewer than 1000 rate-limit calls are left (checked at the start and every 50 calls): `partial: true`',
     '     with `skipped` counts and a warning (also `partial`: a list GitHub cut or capped); coverage then says how much of the cost is measured. Without --json the same numbers print as a plain-text table. Read-only; no billing endpoint, nothing is cached.',
   ].join('\n'),
@@ -29,7 +29,8 @@ export const meta = {
 const SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 86_400_000;
 const RATE_OS = ['linux', 'windows', 'macos'];
-const RATE_LABEL = /^[a-z0-9][a-z0-9._-]*$/;
+const RATE_LABEL = /^[a-z0-9][a-z0-9._/=-]*$/;
+const RATE_USD = /^\d+(?:\.\d+)?$/;
 
 // `YYYY-MM-DD` (UTC midnight) | `Nd` (now - N x 24 h) -> ms. Anything else is a usage error.
 export function parseSince(raw, now) {
@@ -50,11 +51,12 @@ export function parseRates(list) {
   const rates = {};
   const labels = {};
   for (const item of list ?? []) {
-    const m = /^([A-Za-z0-9._-]+)=(\d+(?:\.\d+)?)$/.exec(item);
-    const key = m?.[1].toLowerCase();
-    if (!m || !RATE_LABEL.test(key)) throw new UsageError(`--rate ${asciiLine(item, 40)}: expected key=usd with key one of ${RATE_OS.join(', ')}, self-hosted, or a runner label of letters, digits, - _ . (e.g. linux=0.006, ubicloud-standard-2=0.0008)`);
-    if (RATE_OS.includes(key) || key === 'self-hosted') rates[key] = Number(m[2]);
-    else labels[key] = Number(m[2]);
+    const at = item.lastIndexOf('='); // a label may hold `=` itself (runner=2cpu-linux-x64=0.01): the usd is what follows the LAST one
+    const key = item.slice(0, at).toLowerCase();
+    const usd = item.slice(at + 1);
+    if (at < 1 || !RATE_LABEL.test(key) || !RATE_USD.test(usd)) throw new UsageError(`--rate ${asciiLine(item, 40)}: expected key=usd (split at the last =) with key one of ${RATE_OS.join(', ')}, self-hosted, or a runner label of letters, digits, - _ . / = (e.g. linux=0.006, ubicloud-standard-2=0.0008, runner=2cpu-linux-x64=0.01)`);
+    if (RATE_OS.includes(key) || key === 'self-hosted') rates[key] = Number(usd);
+    else labels[key] = Number(usd);
   }
   return { ...DEFAULT_RATES, ...rates, ...(Object.keys(labels).length > 0 ? { labels } : {}) };
 }
