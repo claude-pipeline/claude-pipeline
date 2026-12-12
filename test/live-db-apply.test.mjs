@@ -2,7 +2,7 @@
 // so nothing here depends on a real CLI or a POSIX shell: the seam records what it was asked to run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { buildBlock, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
-import { run } from '../pipeline/commands/live-db.mjs';
+import { defaultSupabase, run } from '../pipeline/commands/live-db.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 
 const REF = 'abcdefghij0123456789';
@@ -274,3 +274,33 @@ test('auto path: auto-apply on and a merged-PR stub runs the committed file with
   assert.equal(edited.supabase.calls.length, 0);
   assert.deepEqual(readdirSync(join(edited.home, '.claude', 'pipeline-state')).includes('tmp') ? readdirSync(join(edited.home, '.claude', 'pipeline-state', 'tmp')) : [], [], 'no temp dir is left behind');
 });
+
+test('R1-B2/B3: a repo-local or relative PATH entry is not used to find supabase or gh, and no SUPABASE_* variable but the access token reaches the child', async (t) => {
+  // Failure caught: a `supabase` / `gh` planted in the repository's bin folder standing in for the real one, and SUPABASE_API_URL sending the approved ref and file to another endpoint.
+  const s = scene(t, { typed: false, flag: true });
+  const ext = mkdtempSync(join(tmpdir(), 'cp-live-db-ext-'));
+  t.after(() => rmSync(ext, { recursive: true, force: true }));
+  const planted = join(s.repo.dir, 'bin');
+  mkdirSync(planted);
+  for (const d of [planted, ext]) { writeFileSync(join(d, 'supabase'), '#!/bin/sh\nexit 0\n'); chmodSync(join(d, 'supabase'), 0o755); }
+  let resolved = null;
+  const fake = fakeSupabase();
+  s.supabase = { ...fake, resolve: (e) => { resolved = defaultSupabase.resolve(e); return '/fake/bin/supabase'; } };
+  const env = { CLAUDE_CODE_SESSION_ID: s.session, PATH: [planted, 'bin', '', ext].join(':'), SUPABASE_API_URL: 'https://elsewhere.invalid', SUPABASE_DB_PASSWORD: 'x', SUPABASE_ACCESS_TOKEN: 'tok', HOME: '/h' };
+  let ghEnv = null;
+  const io = { gh: (args, opts) => { ghEnv = opts.env; return { ...OK_RUN, stdout: JSON.stringify(ghAnswer(SQL)) }; } };
+  const r = await apply(s, ['--commit', s.head], { env, io, now: () => NOW });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(resolved, join(ext, 'supabase'), 'the planted supabase is skipped, the absolute folder outside the repository is used');
+  for (const call of [fake.probes[0], fake.calls[0]]) {
+    assert.equal(call.opts.replaceEnv, true);
+    assert.equal(call.opts.env.SUPABASE_API_URL, undefined);
+    assert.equal(call.opts.env.SUPABASE_DB_PASSWORD, undefined);
+    assert.equal(call.opts.env.SUPABASE_ACCESS_TOKEN, 'tok');
+    assert.equal(call.opts.env.HOME, '/h');
+    assert.equal(call.opts.env.PATH, ext);
+  }
+  assert.equal(ghEnv.PATH, ext, 'the GitHub evidence is gathered with the same trusted PATH');
+  assert.equal(ghEnv.SUPABASE_API_URL, undefined);
+});
+
