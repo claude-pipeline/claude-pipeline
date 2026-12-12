@@ -10,7 +10,8 @@
 //   jobs      actions/runs/{id}/jobs?filter=all (every attempt): { run_attempt, conclusion, started_at, completed_at, labels }
 import { asciiLine } from './triage.mjs';
 
-export const classifierVersion = 2;
+// 2: a run linked to a PR opened after it is unclassified, not given to that PR. 3: a run shared by several PRs that started after the PR's own first run on that head no longer hides the head.
+export const classifierVersion = 3;
 
 // A run created this long after `ready_for_review` is the run that event started; a run cancelled this long after `converted_to_draft` was cancelled by it.
 export const WINDOW_MS = 120_000;

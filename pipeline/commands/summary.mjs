@@ -31,8 +31,9 @@ export const meta = {
 // These stops never reach a review round (verify red three times, Codex out in round 1) or happen after the run's state
 // is no longer the point (a stop on a gate, the owner closing the PR, an outside merge), so there may be no state.json to
 // render from. They still get a comment and a log line: rounds are empty, the verify report (if any) names where it stopped.
-// The line render.mjs#summarySections writes for a push made to a ready PR (ci-usage-pr.mjs), as read back from the summary comment already on the PR.
-const READY_PUSH_LINE = /^Pushed to the ready PR without `pipeline redraft` first .*$/m;
+// The generated note render.mjs#summarySections writes last in the sections for a push made to a ready PR (ci-usage-pr.mjs): `once|N times: <sha12 list>`. Read back only from the END of the comment, in that exact shape.
+const READY_PUSH_LINE = /^Pushed to the ready PR without `pipeline redraft` first (?:once|\d+ times): [0-9a-f]{12}(?:, [0-9a-f]{12})* \(a push to a ready PR starts the full CI suite\)\.$/;
+const carriedLine = (sections) => { const last = String(sections).trimEnd().split('\n').at(-1); return READY_PUSH_LINE.test(last) ? last : undefined; };
 const NO_STATE_OUTCOMES = new Set(['blocked', 'awaiting-review', 'stopped', 'closed', 'merged-externally']);
 
 async function verifyDetail(root) {
@@ -138,10 +139,6 @@ export const run = guarded(async (argv, ctx) => {
     // The run record rides in the same comment: keep the one a checkpoint wrote, set how the run ended.
     const existing = readSummaryComment(gh, pr, { prNode: view.id });
     if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-    // A check that reached no verdict (PR closed, read error, cut list) keeps the pushed-while-ready line the earlier summary wrote, and says nothing; with no earlier line it warns as before.
-    const carried = ciUsage.noVerdict === true ? READY_PUSH_LINE.exec(existing.sections)?.[0] : undefined;
-    const sections = summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note ?? carried });
-    const ciWarnings = carried === undefined ? ciUsage.warnings : [];
     const known = knownSessions(existing);
     const guard = known === null ? { blocks: undefined, bySession: undefined, warnings: [] } : guardBlocksFor(known, values.session ?? [], ctx);
     const outcomeOpts = {
@@ -151,7 +148,7 @@ export const run = guarded(async (argv, ctx) => {
     const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
     // (the writer builds again on the comment it re-reads, and on a replacement record: the outcome and the agent log line are not lost with the old record)
     const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
-    warnings.push(...guard.warnings, ...ciWarnings);
+    warnings.push(...guard.warnings);
     // The run's sessions and guard-deny counts are a cost booking (never the record's cost section), posted only when this run really updates them: --session given, or the guard log yields a count (a measured 0
     // counts). An outcome-only summary posts nothing. A booking that cannot be made is a warning here, never the exit code: the summary is written anyway.
     const bookingPatch = { ...(values.session?.length ? { sessions: values.session } : {}), ...(guard.blocks !== undefined ? { guardBlocks: guard.blocks, guardBySession: guard.bySession } : {}) };
@@ -161,7 +158,15 @@ export const run = guarded(async (argv, ctx) => {
       const ws = (b.ok && b.confirmed === true ? b.warnings : [`${prefix}: ${b.warnings.join('; ')}`]).map((w) => w.slice(0, 400));
       for (const w of ws) if (!warnings.includes(w)) warnings.push(w);
     }
+    // A check that reached no verdict (PR closed, read error, cut list) keeps the pushed-while-ready line the summary comment already holds, read from the writer's FRESH read of it, and says nothing;
+    // with no earlier line it warns as before.
+    let carried;
+    const sections = (fresh) => {
+      carried = ciUsage.noVerdict === true && ciUsage.note === undefined ? carriedLine(fresh.sections) : undefined;
+      return summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs: readModelProofs(root, state), testsAdded: testsAddedLine, ciNote: ciUsage.note ?? carried });
+    };
     const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    if (carried === undefined) warnings.push(...ciUsage.warnings);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);

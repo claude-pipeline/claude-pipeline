@@ -17,14 +17,14 @@ const run = (id, head, created, over = {}) => ({
 // PR 12 opened as a draft at 09:00, marked ready at 10:00
 const TIMELINE = [ev('ready_for_review', T('10:00'))];
 const commitOf = (c) => ({ sha: sha(c), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } });
-const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state, comments = [] } = {}) => createFakeGh([
+const gh = ({ runs, timelineFail = false, pullCommits, commits = [commitOf('a'), commitOf('b')], totalRuns, state, comments = [], commentsSeq, runsReply, pullSeq } = {}) => createFakeGh([
   { match: '^pr view 12 --json title', stdoutJson: { title: 'Add widget', headRefName: 'agent/feat', baseRefName: 'main', headRefOid: sha('b') } },
   ME, REPO,
   { match: '^api repos/acme/widgets/pulls/12/commits', stdoutJson: commits },
-  { match: '^api repos/acme/widgets/pulls/12\\b', stdoutJson: { number: PR, created_at: T('09:00'), draft: false, ...(state === undefined ? {} : { state }), ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } } },
+  { match: '^api repos/acme/widgets/pulls/12\\b', ...(pullSeq === undefined ? {} : { stdoutJsonSeq: pullSeq.map((st) => ({ number: PR, created_at: T('09:00'), draft: false, state: st, head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } })) }), stdoutJson: { number: PR, created_at: T('09:00'), draft: false, ...(state === undefined ? {} : { state }), ...(pullCommits === undefined ? {} : { commits: pullCommits }), head: { ref: 'agent/feat', repo: { full_name: 'acme/widgets' } } } },
   timelineFail ? { match: '^api repos/acme/widgets/issues/12/timeline', code: 1, stderr: 'gh: HTTP 502' } : { match: '^api repos/acme/widgets/issues/12/timeline', stdoutJson: TIMELINE },
-  { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
-  { match: '^api repos/acme/widgets/issues/12/comments --paginate', stdoutJson: comments },
+  { match: '^api repos/acme/widgets/actions/runs\\?event=pull_request&branch=agent%2Ffeat', stdoutJson: runsReply ?? { total_count: totalRuns ?? runs?.length ?? 0, workflow_runs: runs ?? [] } },
+  { match: '^api repos/acme/widgets/issues/12/comments --paginate', ...(commentsSeq === undefined ? { stdoutJson: comments } : { stdoutJsonSeq: commentsSeq }) },
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/9', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-9' } },
   { match: '^api -X POST repos/acme/widgets/issues/12/comments', stdoutJson: { id: 5, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-5' } },
 ]);
@@ -200,4 +200,51 @@ test('#832: a merged PR with no earlier summary line still gets the one "could n
   const r = summary(true, fake, 'merged-externally');
   assertExit(r, 0, r.stderr + r.stdout);
   assert.match(r.json.warnings.join('\n'), /the PR is no longer open/);
+});
+
+test('R1-B1: a "What was built" text that quotes the warning line is not carried into Outcome on a read error', () => {
+  // failure caught: the unanchored line match took a line quoted from an earlier --built text and republished it as the PR's pushed-while-ready finding, silencing the read warning
+  const quoted = EARLIER_LINE.replace(sha('b').slice(0, 12), sha('c').slice(0, 12));
+  const fake = gh({ runs: pushedReady, timelineFail: true, comments: [{ ...earlier, body: `${MARKERS.summary}\n\n### What was built\n\n${quoted}\n\n### Outcome\n\n**awaiting-owner-merge**` }] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.doesNotMatch(body(fake), /Pushed to the ready PR/);
+  assert.match(r.json.warnings.join('\n'), /pushed-while-ready check skipped/);
+});
+
+test('R1-B2: a PR that merges between the PR read and the run listing (every run comes back unlinked) keeps the earlier line', () => {
+  // failure caught: the PR read said open, the merge then unlinked every run, the empty list was judged conclusive and the earlier line was erased for good
+  const fake = gh({ runs: unlinked, pullSeq: ['open', 'closed'], comments: [earlier] });
+  const r = summary(true, fake, 'merged-externally');
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R1-B3: a run-list reply that is not a list (no workflow_runs) is no verdict: the earlier line is kept', () => {
+  // failure caught: pages() ended silently on the malformed reply, the empty list was judged conclusive and the earlier line was erased with no read warning
+  const fake = gh({ runsReply: {}, comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+  const bare = gh({ runsReply: {}, comments: [] });
+  const r2 = summary(true, bare);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.match(r2.json.warnings.join('\n'), /could not be read|could not be checked/);
+});
+
+test('R1-B4: the carried line comes from the writer\'s fresh read, so a line another summary added since the first read is not erased', () => {
+  // failure caught: the sections were built from the first comment read (no line yet), so a read-error summary overwrote the proven line a concurrent summary wrote in between
+  const plain = { ...earlier, body: `${MARKERS.summary}\n\n### Outcome\n\n**awaiting-owner-merge**` };
+  const fake = gh({ runs: pushedReady, timelineFail: true, commentsSeq: [[plain], [earlier]] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
+});
+
+test('R1-F2: a rebase that drops the pushed head from the commit list (only unprovable heads left) keeps the earlier line', () => {
+  // failure caught: the heads found were all unprovable after a force push, the check said nothing conclusive, and the earlier line was erased after the rebase
+  const fake = gh({ runs: pushedReady, commits: [commitOf('a')], comments: [earlier] });
+  const r = summary(true, fake);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.ok(body(fake).includes(EARLIER_LINE), body(fake));
 });

@@ -81,7 +81,7 @@ const round4 = (v) => Math.round(v * 1e4) / 1e4;
 test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and the cost quantities of a private repository', () => {
   const r = usage(world(), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.classifierVersion, 2);
+  assert.equal(r.json.classifierVersion, 3);
   assert.equal(r.json.since, '2026-11-05T00:00:00Z');
   const [repo] = r.json.repos;
   assert.deepEqual([repo.slug, repo.private, repo.billing, repo.draftWhileIterating, repo.partial], ['acme/widgets', true, 'estimate-private', true, false]);
@@ -328,7 +328,7 @@ test('ci-usage: without --json it prints a plain-text table with the warnings; G
   const r = usage(world({ flag: null }), ['--since', '2026-11-05']);
   assertExit(r, 0, r.stderr);
   assert.equal(r.json, null);
-  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v2\)/);
+  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v3\)/);
   assert.match(r.stdout, /#7 +2 +1 +1 +1 +1 +4 /);
   assert.match(r.stdout, /Pushed while ready 1 · missed redrafts unknown/);
   assert.match(r.stdout, /Warnings:\n- acme\/widgets: \.claude\/pipeline\.yml could not be read/);
