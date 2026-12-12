@@ -4113,24 +4113,14 @@ function findDbRefsWrite(cmds, raw) {
 // the hook from agent_id / the transcript path); only the main session runs it. A child process that is not a Claude call is the documented residual.
 const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
 
-// #1217: the index of the word that is the pipeline CLI in a command, or -1 when the command does not run it: `pipeline` is the program (argv[0], past the wrappers the parser already removed) or the script
-// of an interpreter line (`node [options] …/pipeline.mjs`, found as the guard finds any script file; an unreadable script word counts when any word the parser could not place names it). A search that
-// only names `pipeline` as an argument (`git grep -e pipeline -e live-db -e apply`) runs something else.
-function pipelineWordAt(argv) {
-  if (!argv.length) return -1;
-  if (PIPELINE_BIN_NAMES.has(baseOf(argv[0]))) return 0;
-  const sf = scriptFileOf(argv);
-  if (!sf || sf.kind !== 'interp') return -1;
-  if (typeof sf.file === 'string' && PIPELINE_BIN_NAMES.has(baseOf(sf.file))) return argv.indexOf(sf.file, 1);
-  if (sf.ambiguous) {
-    return argv.findIndex((a, n) => n > 0 && PIPELINE_BIN_NAMES.has(baseOf(a)));
-  }
-  return -1;
-}
+// #1217: a command whose head is known to start no other program (the NON_RUNNERS idea, plus git) only names `pipeline` as an argument: `git grep -e pipeline -e live-db -e apply`, `rg -e pipeline -e 'live-db\s+apply' docs`.
+// Any other head may launch the CLI (`mise exec --`, `gtimeout 600 node …`, `node --env-file-if-exists .env …/pipeline.mjs`), so it keeps the any-word match.
+const namesOnly = (argv) => { const n = baseOf(argv[0] ?? ''); return NON_RUNNERS.has(n) || n === 'git'; };
 
 function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
-    const i = pipelineWordAt(c.argv);
+    if (namesOnly(c.argv)) continue;
+    const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');

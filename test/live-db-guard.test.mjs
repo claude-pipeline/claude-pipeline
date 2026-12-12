@@ -1599,7 +1599,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
-  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply']) {
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
     assert.equal(verdict(command).decision, 'allow', command);
   }
   for (const command of [
@@ -1608,6 +1608,10 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     'node --no-warnings /abs/path/pipeline.mjs live-db apply --pr 3',
     'cd /repo && pipeline live-db apply --pr 3',
     'env X=1 pipeline live-db apply --pr 3',
+    // Failure caught: a launcher the parser does not unwrap, or a node option value before the script, hiding the CLI from the refusal
+    'mise exec -- pipeline live-db apply --pr 3',
+    'gtimeout 600 node /abs/path/pipeline.mjs live-db apply --pr 3',
+    'node --env-file-if-exists .env /abs/path/pipeline.mjs live-db apply --pr 3',
     `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
   ]) {
     const r = verdict(command);
