@@ -1599,7 +1599,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
-  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
     assert.equal(verdict(command).decision, 'allow', command);
   }
   for (const command of [

@@ -408,7 +408,7 @@ const runsProgram = (c) => {
   return false;
 };
 // the git subcommand after the global options that only move or quiet it (`-C dir`, `--no-pager`); `-c`, `--exec-path`, `--config-env` and any other option stay unread (null: not a read)
-const gitReadSub = (argv) => {
+export const gitReadSub = (argv) => {
   let i = 1;
   while (argv[i] === '--no-pager' || argv[i] === '-C') i += argv[i] === '-C' ? 2 : 1;
   return argv[i];
