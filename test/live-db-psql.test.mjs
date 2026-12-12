@@ -440,7 +440,7 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     // (2) a launcher with no literal program, a replace token inside the program, a shell without a literal script
     'echo psql | xargs env', 'xargs sudo < f', 'echo sql | xargs -I@ p@ -h prod', 'echo psql | xargs nohup', 'echo psql | xargs timeout 5', 'echo psql | xargs bash', 'echo x | xargs -I@ sh -c \'@ -h prod\'', 'echo x | xargs -I@ sh -c "$X"', 'echo ps | xargs -I@ env @ql -h prod', 'parallel {1} ::: ps', 'parallel "$X" ::: a', 'cat cmds.txt | parallel', 'parallel ::: ps ql',
     // (3) text a runner runs that is not on the line
-    'eval "$CMD"', 'bash -c "$X"', 'eval "$(printf \'ps%s -h x\' ql)"', 'bash <<< "$X"', "printf 'ps%s' ql | sh", "printf 'ps%s -h x' ql | at now", "echo '* * * * * ps\\x71l' | crontab -", 'sh -c "p$(echo sql) -h prod"', 'bash -c "$(rev <<< "dorp h- lqsp")"', 'eval "$(brew shellenv)"',
+    'eval "$CMD"', 'bash -c "$X"', 'eval "$(printf \'ps%s -h x\' ql)"', 'bash <<< "$X"', "printf 'ps%s' ql | sh", "printf 'ps%s -h x' ql | at now", "echo '* * * * * ps\\x71l' | crontab -", 'sh -c "p$(echo sql) -h prod"', 'bash -c "$(rev <<< "dorp h- lqsp")"',
     // 4: a command built from a substitution
     '$(echo ps)ql -h prod', 'eval ps$(echo ql) -h prod', `bash -c "$(printf 'ps\\x71l -h x')"`, "ssh host '$(echo ps)ql -h x'",
     // 6: globs in the program position
@@ -486,4 +486,28 @@ test('sweep bypass classes 4-5 and 9-10: expansion-built command names, deferred
     'crontab -l | grep psql', 'at -l', "sed -n '/psql/p' f", "sed 's/psql/pg/' f", "sed -e 's/psql/x/' f",
     '${HOME}/bin/tool x', '$HOME/bin/tool x', '"$npm_execpath" run x',
   ]) mustAllow(line);
+});
+
+// Catches (owner decision 2026-11-24, "allow known env tools only"): the visible-program rule refusing the owner's daily shell setup lines (`eval "$(brew shellenv)"`, `eval "$(supabase status -o env | grep …)"`,
+// `eval $(ssh-agent -s)`), or the exception growing past its list: eval / source / pipe-to-shell of any other text, a family program anywhere on the line (an env tool's output can set PGHOST), a non-literal word.
+test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head or tail) passes; any other text, a family name on the line or a non-literal word is refused', () => {
+  dockerConfig(null);
+  const tools = ['supabase status -o env', 'brew shellenv', 'ssh-agent -s', 'direnv export bash', 'fnm env', 'pyenv init -', 'rbenv init -'];
+  const allowed = [];
+  for (const t of tools) {
+    for (const t2 of [t, `${t} | grep -E '^(API_URL|SERVICE_ROLE_KEY)='`, `${t} | cut -d= -f1`, `${t} | grep X | head -3`, `${t} | tail -n 2`]) {
+      allowed.push(`eval "$(${t2})"`, `eval $(${t2})`, `source <(${t2})`, `. <(${t2})`, `${t2} | bash`, `${t2} | sh`, `${t2} | zsh`);
+    }
+  }
+  for (const line of allowed) mustAllow(line);
+  for (const line of [
+    // another tool, or text from a file, a variable or a find / node: still text the line does not hold
+    'eval "$X"', 'cat x.sh | bash', 'eval "$(find . -name x)"', 'eval "$(node -e \'console.log(1)\')"', 'X=$(cat x.sh); eval "$X"', 'eval "$(cat env.sh)"', 'source <(cat x.sh)', 'bash <(brew shellenv)', 'eval "$(brew shellenv | sed s/a/b/)"',
+    // a filter or the tool given a non-literal word, a redirect, a second command or a program to run
+    'eval "$(brew shellenv | grep "$X")"', 'eval "$(ssh-agent -s $X)"', 'eval "$(ssh-agent bash)"', 'eval "$(brew shellenv > f)"', 'eval "$(brew shellenv; id)"', 'eval "$(brew shellenv | head -$N)"', 'eval "$(supabase status -o env --workdir $D)"', 'eval "$(brew shellenv)" "$Y"', '$(brew shellenv)',
+    'brew shellenv | bash -s', 'brew shellenv | sudo bash', 'brew shellenv > f | bash', 'X=1 brew shellenv | bash', 'brew shellenv | grep $X | bash',
+    // a family name anywhere on the line (the tool's output can set PGHOST), also as a lookalike
+    'eval "$(brew shellenv)"; psql -X -c \'select 1\'', 'eval "$(supabase status -o env)"; psql -h db.example.org', 'supabase status -o env; psql -h db.example.org', 'brew shellenv | psql', 'eval "$(brew shellenv | psql)"', 'eval "$(supabase status -o env | grep psql)"',
+    'brew shellenv | bash; pg_dump x', 'source <(fnm env); docker exec supabase_db_x psql -c \'select 1\'', 'eval "$(direnv export bash)" && psql "postgresql://u@db.example.org/x" -c 1',
+  ]) mustRefuse(line);
 });

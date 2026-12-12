@@ -1196,25 +1196,77 @@ const stdinTextUnreadable = (c) => {
   const into = (c.redirects ?? []).filter((r) => String(r.op).startsWith('<') && (r.fd === null || r.fd === undefined || r.fd === 0));
   return into.length ? into.some((r) => r.op === '<<<' && /[$`]/.test(String(r.target ?? ''))) : /^\|/.test(c.sep ?? '');
 };
+// Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
+// eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
+const ENV_TOOLS = [/^supabase status -o env(?: --?[\w-]+(?:=[\w./-]+)?)*$/, /^brew shellenv(?: (?:bash|zsh|sh|fish|csh|tcsh|ksh))?$/, /^ssh-agent(?: -[A-Za-z])*$/, /^direnv export [a-z]+$/, /^fnm env(?: --[\w-]+(?:=[\w./-]+)?)*$/, /^(?:pyenv|rbenv) init -$/];
+const ENV_FILTERS = new Set(['grep', 'cut', 'head', 'tail']);
+// the stages of a command text as word lists, or null when anything in it is not literal (an expansion, a redirect, a list operator, a glob character outside quotes)
+function literalStages(text) {
+  const stages = [[]];
+  let word = null;
+  const end = () => { if (word !== null) { stages.at(-1).push(word); word = null; } };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"') {
+      const e = text.indexOf(ch, i + 1);
+      if (e < 0 || (ch === '"' && /[$`\\]/.test(text.slice(i + 1, e)))) return null;
+      word = (word ?? '') + text.slice(i + 1, e);
+      i = e;
+    } else if (ch === '|') {
+      end();
+      if (!stages.at(-1).length || text[i + 1] === '|') return null;
+      stages.push([]);
+    } else if (/\s/.test(ch)) {
+      if (ch === '\n') return null;
+      end();
+    } else if (/[$`\\;&<>(){}*?[\]~!#]/.test(ch)) return null;
+    else word = (word ?? '') + ch;
+  }
+  end();
+  return stages.every((s) => s.length) ? stages : null;
+}
+const envStages = (stages) => stages !== null && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]));
+// `$(TOOL …)` / `<(TOOL …)` as one word
+const envWord = (w, open) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)));
+// `TOOL … | bash`: the plain shell's stdin is a pipe whose stages (same depth, all literal, no redirect or assignment) are an env tool and filters only
+function envPipedShell(cmds, c) {
+  const typed = typedWords(c); // (a wrapper the parser unwrapped, `sudo bash`, is not a plain shell)
+  if (c.argv.length !== 1 || typed.length !== 1 || !['bash', 'sh', 'zsh'].includes(typed[0])) return false;
+  const stages = [];
+  let at = cmds.indexOf(c);
+  for (let cur = c; /^\|/.test(cur.sep ?? ''); cur = cmds[at]) {
+    at -= 1;
+    const p = cmds[at];
+    if (!p?.argv?.length || p.depth !== c.depth || p.redirects?.length || Object.keys(p.env ?? {}).length || !p.argv.every((w) => p.litWords?.has(w))) return false;
+    stages.unshift(p.argv);
+  }
+  return stages.length > 0 && envStages(stages);
+}
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   const written = writtenNames(cmds, lineText);
   const raw = String(scanRaw ?? '');
   const regions = arithRegions(raw);
   const lit = (c, w) => c.litWords?.has(w) === true;
   const text = (c, w) => readableText(c, w, written);
+  const family = PG_TOKEN.test(lineText) || SDB_TEXT.test(lineText); // (an env tool's output may set PGHOST and the like: no exception on a line that names a family program)
+  const envSubs = new Set(); // the `$(TOOL …)` words an eval takes: the parser also lists each as a command head
   for (const c of reading) {
     const argv = c.argv;
-    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions)) return UNREADABLE;
+    if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(')) envSubs.add(w);
+  }
+  for (const c of reading) {
+    const argv = c.argv;
+    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1)) return UNREADABLE;
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
-    if (name === 'eval' && argv.slice(1).some((w) => !text(c, w))) return UNREADABLE;
+    if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c)) return UNREADABLE;
-    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
+    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
       for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
         if (q.kind === 'script' && !text(c, q.text)) return UNREADABLE;
-        if (q.kind === 'stdin' && stdinTextUnreadable(c)) return UNREADABLE;
+        if (q.kind === 'stdin' && stdinTextUnreadable(c) && !(!family && envPipedShell(cmds, c))) return UNREADABLE;
       }
     }
     if (c.fan !== true) continue;
