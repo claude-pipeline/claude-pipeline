@@ -793,12 +793,30 @@ test('summarySections: a PR with 16 long review rounds still fits one comment, n
     final: final('ACCEPT', 'arbiter', long('final')), implemented: true,
   })));
   const state = stateWith(rounds);
-  const sections = summarySections(state, { outcome: 'blocked', built: 'process-review' });
+  // `P summary` passes one model proof per reviewed round: they must not take the kept-in-full places of the newest rulings (R1-B3)
+  const modelProofs = Array.from({ length: 16 }, (_, i) => ({ round: i + 1, transcript: `/t/arb-${i + 1}.jsonl`, models: { 'claude-fable-5-2': 1 }, effort: 'high' }));
+  const sections = summarySections(state, { outcome: 'blocked', built: 'process-review', modelProofs });
   const record = applyCheckpoint(emptyRecord({ repo: 'o/r', pr: 123, branch: 'agent/x', baseRef: 'main' }), { step: 'review', round: 16, head: 'a'.repeat(40) }, { host: 'pc-1', now: Date.UTC(2026, 11, 10) });
   const { body } = summaryBody({ status: 'absent', sections: '' }, { record, sections });
   assert.ok(body.length <= 65000, `body is ${body.length} characters`);
   assert.deepEqual(decodeRecord(body).record, record, 'the encoded record is not shortened');
   const outliers = section(body, '### Outliers');
-  assert.match(outliers, /older entries? (shortened|left out)/);
+  assert.match(outliers, /(shortened|left out), to fit GitHub's comment size limit/);
   assert.ok(outliers.includes('**R16-B3**') && outliers.includes('arbiter because the reviewer'), 'the newest ruling is still shown in full');
+});
+
+// Failure caught (#1185 review, R1-B2): the budget cut a follow-up entry mid-line, so a long non-GitHub URL lost the closing backtick of its code span (the rest became live markdown
+// and autolinked) and a long GitHub link lost its closing parenthesis. An entry is bounded inside its code span and, when the list is over budget, left out whole.
+test('summarySections: follow-up entries are never cut mid-line, a long URL stays inside its code span', () => {
+  const state = stateWith([[item()]]);
+  const long = summarySections(state, { outcome: 'merged', built: 'x', followups: [{ id: 'R1-S3', title: 'Later', url: `https://evil.example/${'a'.repeat(12000)}` }] });
+  const fu = section(long, '### Follow-up issues');
+  const urlLine = fu.split('\n').find((l) => l.includes('Later'));
+  assert.equal(urlLine.split('`').length - 1, 2, 'the code span is still closed');
+  assert.ok(urlLine.length < 1000, 'the URL is bounded');
+  const many = Array.from({ length: 150 }, (_, i) => ({ id: `R1-S${i}`, title: `Follow-up ${i} ${'t'.repeat(90)}`, url: `https://github.com/o/r/issues/${i + 1}` }));
+  const lines = section(summarySections(state, { outcome: 'merged', built: 'x', followups: many }), '### Follow-up issues').split('\n').filter((l) => l.startsWith('- '));
+  assert.ok(lines.length > 0 && lines.length < 150, 'over budget: some entries are left out');
+  for (const l of lines) assert.match(l, /^- \*\*R1-S\d+\*\* \[[^\]]+\]\(https:\/\/github\.com\/o\/r\/issues\/\d+\)$/, 'every shown entry is whole');
+  assert.ok(lines.at(-1).includes('R1-S149'), 'the newest entry is kept');
 });
