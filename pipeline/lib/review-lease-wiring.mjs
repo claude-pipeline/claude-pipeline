@@ -4,9 +4,11 @@
 //
 // WHICH COMMANDS. Every command that reads or writes a worktree's review state or the run that goes with it: the review loop (codex-review, triage,
 // arbiter, state, comment, followups, review-complete, verify), the gate and merge steps (final-gate, merge, merge-hold, redraft, update-branch, ci-wait, smoke),
-// the run record (checkpoint, cost, summary, agent-log) and the detached jobs (job). A lease is opened-or-renewed by each of them (renew opens when
+// the run record (checkpoint, cost, summary, agent-log), the detached jobs (job) and `vendor`, which stamps the install's identity and then copies its files into a
+// project: an install swapped in between the two would leave a stamp that does not describe the copied files (`vendor --check` is leased too: the lease is by
+// command name, and a swap mid-check would report drift that is not there). A lease is opened-or-renewed by each of them (renew opens when
 // absent, so a review begun on an older install gets one at its next command). NOT leased: commands that only compute or only talk to the machine
-// (preflight, config, labels, update, version, vendor, model-floor, model-proof, risk, hardstops, integrity, queue-sweep, stacks, worktrees, protect,
+// (preflight, config, labels, update, version, model-floor, model-proof, risk, hardstops, integrity, queue-sweep, stacks, worktrees, protect,
 // repo-move, guard-log, artifacts): they never read a worktree's review state, so they neither keep an update away nor wait for one.
 //
 // ORDER (the lock order of B1): admission (taken briefly INSIDE openOrRenewLease and released before it returns) -> the per-PR state lock -> model-floor.
@@ -44,7 +46,7 @@ import { claudeCodeAncestorPid } from './claude-ancestry.mjs';
 
 export const LEASED_COMMANDS = new Set([
   'agent-log', 'arbiter', 'checkpoint', 'ci-wait', 'codex-review', 'comment', 'cost', 'final-gate', 'followups', 'job', 'merge', 'merge-hold',
-  'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'verify',
+  'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'vendor', 'verify',
 ]);
 export const ADMISSION_WAIT_ENV = 'PIPELINE_ADMISSION_WAIT_MS';
 
