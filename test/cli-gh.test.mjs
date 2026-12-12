@@ -6,7 +6,7 @@ import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
-import { emptyState, saveState } from '../pipeline/lib/state.mjs';
+import { addRound, emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
@@ -248,6 +248,22 @@ test('comment summary: passes outcome and built text into the body', () => {
   assert.deepEqual(r.json.warnings, []);
   // --outcome is required for a summary
   assertExit(cli(['comment', '--pr', '4', '--kind', 'summary'], { repo, fake: commentWorld() }), 2);
+});
+
+// Failure caught (#1202 review, R7-B1): the writer calls a function `sections` with the fresh comment read, so `P comment --kind summary` passing `(room) => …` directly got that object as `room`: every list
+// longer than the omission note was cut to the note even with plenty of room.
+test('comment summary: a list that fits easily is posted whole, not cut to the omission note (#1202)', () => {
+  const repo = repoWith();
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: `R1-B${i + 1}`, round: 1, bucket: 'BLOCKING', category: 'logic', title: `finding ${i + 1}`, file: 'src/a.js', line: 10, detail: 'd', codexReasoning: 'c', testable: false, fingerprint: `fp-${i}`,
+    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
+  }));
+  saveState(repo.dir, addRound(emptyState({ repo: 'acme/widgets', pr: 4, branch: 'feat/x' }), { n: 1, fromHead: 'f', toHead: 't', contentHashAtToHead: 'h', items }));
+  const fake = commentWorld();
+  assertExit(cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'merged', '--built', 'Added the widget'], { repo, fake }), 0);
+  const body = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
+  for (let i = 1; i <= 6; i++) assert.match(body, new RegExp(`finding ${i}\\b`), `entry ${i} is listed`);
+  assert.doesNotMatch(body, /to fit GitHub's comment size limit/);
 });
 
 test('comment summary: keeps the run record a checkpoint wrote (tasks survive) and PATCHes the one comment', () => {

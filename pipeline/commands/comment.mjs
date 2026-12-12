@@ -130,7 +130,7 @@ export const run = guarded(async (argv, ctx) => {
     const outcome = requireOption(values, 'outcome');
     const state = requireState(root, kind);
     const modelProofs = readModelProofs(root, state);
-    body = (room) => summarySections(state, { outcome, built: values.built, modelProofs, room }); // a function of the room beside the status block and the record (#1202)
+    body = () => (room) => summarySections(state, { outcome, built: values.built, modelProofs, room }); // read the fresh comment, return a function of the room beside the status block and the record (#1202)
   } else if (kind === 'blocked' && values.reason !== undefined) {
     body = blockedReasonComment(values.reason);
   } else if (kind === 'blocked') {
