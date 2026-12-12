@@ -20,6 +20,9 @@ const NAME = '20261117000000_add_col';
 const FILE = `supabase/migrations/${NAME}.sql`;
 const SQL = 'alter table t add column c int;\n';
 const GO = `go migration ${NAME}`;
+// R1-B7: what the apply sends for a file named NAME: the migration-history stamp right after BEGIN, the file, a terminating `;`, COMMIT. Spelled out here, not rebuilt from the module.
+const STAMP = "DO $pipeline_stamp$ BEGIN IF to_regclass('supabase_migrations.schema_migrations') IS NOT NULL THEN INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col') ON CONFLICT (version) DO NOTHING; END IF; END $pipeline_stamp$;";
+const wrapOf = (sql) => `BEGIN;\n${STAMP}\n${sql}${sql.endsWith('\n') ? '' : '\n'};\nCOMMIT;\n`;
 const OK_RUN = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
 
 // A fake supabase: records every apply run (with the content of the file it was given, read before the command returns) and answers `answer`; the read-only probe that comes before the claim is recorded apart in `probes` and answers `probe`.
@@ -83,7 +86,7 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   const [c] = s.supabase.calls;
   assert.equal(c.file, '/fake/bin/supabase');
   assert.deepEqual(c.args.slice(0, 6), ['db', 'query', `--remote=${REF}`, '--yes', '-f', '/dev/stdin']);
-  assert.equal(c.content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  assert.equal(c.content, wrapOf(SQL));
   assert.notEqual(c.opts.cwd, s.repo.dir, 'run from a private temp dir: no repo config is read');
   assert.equal(c.opts.timeoutMs, 15 * 60 * 1000);
   assert.equal(existsSync(c.opts.cwd), false, 'the temp dir is removed');
@@ -91,7 +94,7 @@ test('a typed go of this session: supabase runs once with the exact args and a f
   // a file with no final newline: COMMIT is never on the file's last line
   const bare = scene(t, { sql: 'select 1;' });
   assert.equal((await apply(bare)).exitCode, 0);
-  assert.equal(bare.supabase.calls[0].content, 'BEGIN;\nselect 1;\n;\nCOMMIT;\n');
+  assert.equal(bare.supabase.calls[0].content, wrapOf('select 1;'));
   // the probe ran first, read-only, against the same project from the same temp dir, before the one apply
   assert.equal(s.supabase.probes.length, 1);
   assert.deepEqual(s.supabase.probes[0].args.slice(0, 6), ['db', 'query', '--read-only', `--remote=${REF}`, '-f', '/dev/stdin']);
@@ -105,7 +108,7 @@ test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file h
   const base = fakeSupabase();
   s.supabase = { calls: base.calls, probes: base.probes, resolve: base.resolve, run: (file, args, opts) => { if (!args.includes('--read-only')) seenFiles = readdirSync(opts.cwd); return base.run(file, args, opts); } };
   assert.equal((await apply(s, [], { platform: 'linux' })).exitCode, 0);
-  assert.equal(base.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  assert.equal(base.calls[0].content, wrapOf(SQL));
   assert.equal(base.calls[0].args.at(-1), '/dev/stdin');
   assert.equal(base.probes[0].args.at(-1), '/dev/stdin');
   assert.equal(base.probes[0].opts.input, 'select 1;\n');
@@ -122,7 +125,7 @@ test('R1-B1: on POSIX the apply and the probe get the SQL on stdin and no file h
   // Windows: a temp file; unchanged = fine, changed during the run = not trustworthy
   const calm = scene(t);
   assert.equal((await apply(calm, [], { platform: 'win32' })).exitCode, 0);
-  assert.equal(calm.supabase.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  assert.equal(calm.supabase.calls[0].content, wrapOf(SQL));
   const raced = scene(t);
   const plain = fakeSupabase();
   raced.supabase = { ...plain, run: (file, args, opts) => { const r = plain.run(file, args, opts); if (!args.includes('--read-only')) writeFileSync(args[5], 'drop table t;\n'); return r; } };
@@ -169,14 +172,30 @@ test('R1-B5: transaction control inside the file is refused before the claim (mi
   }
 });
 
+test('R1-B7: the run records the migration in the history inside its transaction (right after BEGIN, version and name from the file name); a name outside [0-9a-z_] or without a date-time version is refused before the claim', async (t) => {
+  // Failure caught: a later `supabase db push` seeing the applied version as pending and running a non-idempotent migration a second time; a hostile file name reaching the stamp's SQL text.
+  const s = scene(t);
+  assert.equal((await apply(s)).exitCode, 0);
+  const text = s.supabase.calls[0].content;
+  assert.ok(text.startsWith(`BEGIN;\n${STAMP}\n${SQL}`), 'the stamp is the first statement after BEGIN');
+  assert.ok(text.endsWith('COMMIT;\n'));
+  for (const bad of ['supabase/migrations/20261117000000_Add-Col.sql', 'supabase/migrations/20261117000000_a\'b.sql', 'supabase/migrations/20261117000000_.sql', 'supabase/migrations/notadate.sql']) {
+    const x = scene(t, { file: bad, typed: false });
+    const r = await run(['apply', '--project', REF, '--file', bad], { home: x.home, cwd: x.repo.dir, env: { CLAUDE_CODE_SESSION_ID: x.session }, supabase: x.supabase });
+    assert.equal(r.exitCode, 1, bad);
+    assert.equal(r.output.reason, 'migration-name', bad);
+    assert.equal(x.supabase.calls.length + x.supabase.probes.length, 0, bad);
+  }
+});
+
 test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
   // Failure caught: `... WHERE id = 7\nCOMMIT;` reaching the database as one unterminated statement, a syntax error after the go is spent.
   const open = scene(t, { sql: 'update t set c = 1 where id = 7' });
   assert.equal((await apply(open)).exitCode, 0);
-  assert.equal(open.supabase.calls[0].content, 'BEGIN;\nupdate t set c = 1 where id = 7\n;\nCOMMIT;\n');
+  assert.equal(open.supabase.calls[0].content, wrapOf('update t set c = 1 where id = 7'));
   const comment = scene(t, { sql: 'update t set c = 1 where id = 7 -- done;\n' });
   assert.equal((await apply(comment)).exitCode, 0);
-  assert.equal(comment.supabase.calls[0].content, 'BEGIN;\nupdate t set c = 1 where id = 7 -- done;\n;\nCOMMIT;\n');
+  assert.equal(comment.supabase.calls[0].content, wrapOf('update t set c = 1 where id = 7 -- done;\n'));
 });
 
 test('deny: a changed byte after the go, a second use, another project, another session, a subagent transcript: supabase is never run; the go survives the refusals that come before the claim', async (t) => {
@@ -296,7 +315,7 @@ test('auto path: auto-apply on and a merged-PR stub runs the committed file with
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.via, 'auto');
   assert.equal(s.supabase.calls.length, 1);
-  assert.equal(s.supabase.calls[0].content, `BEGIN;\n${SQL};\nCOMMIT;\n`);
+  assert.equal(s.supabase.calls[0].content, wrapOf(SQL));
   const again = await apply(s, ['--commit', s.head], { now: () => NOW, io });
   assert.equal(again.exitCode, 1);
   assert.match(again.output.message, /already attempted/);
