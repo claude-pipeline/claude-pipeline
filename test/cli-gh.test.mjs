@@ -78,7 +78,7 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
     ['agent-build', '1d76db', 'Ask the pipeline to build this'],
     ['human-approved', '0e8a16', 'Owner approved this head (hard-stop)'],
     ['test-change-approved', '0e8a16', 'Owner approved a test change'],
-    ['in-progress', 'fef2c0', 'Being built: picks skip it (added by the review skill, removed by hand)'],
+    ['in-progress', 'fef2c0', 'Being built: picks skip it (a merge closes it; the sweep clears a closed-unmerged PR within ~6 h)'],
     ['pipeline-recheck', 'c5def5', 'Added and removed by review-complete to re-run the guards'],
   ].map(([name, color, description]) => ({ name, color, description }));
   const fake = createFakeGh([{ match: '^label list', stdoutJson: all }]);
