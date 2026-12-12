@@ -3871,15 +3871,28 @@ function assignReadings(command, opts) {
   // and the real `settings.json` was allowed. A name whose value reads a name that holds more than one value (several plain assignments, or the words of a loop variable's loops) is judged with EACH of
   // those values, whatever the pin of the name it reads (`$F` is written out as every value of F): the readings then cover each pair of values the copy and its source can hold at a use.
   // A name read with an operator (`${F%x}`) is left as it was (the pin of F).
+  // A single loop is not written out (round 2): loopReadings pins its variable per word, and the copies follow the pin as on main (two copies of a 5-word loop would be 25 readings, a 17-word loop 17).
+  // A name with a case, width or integer attribute is not written out either: its value at the use is not the text it was given (`declare -l j=BUILD; s=$j.sh` runs build.sh), so the copy keeps the pin.
   const loopWords = new Map();
+  const loopCount = new Map();
+  const attrNames = new Set();
   for (const c of cmds) {
+    if (['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''))) {
+      const d = declAttrs(c.argv);
+      if (d.transform || d.unknown) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.add(k);
+    }
     if (c.argv[0] !== 'for' || !/^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
+    loopCount.set(c.argv[1], (loopCount.get(c.argv[1]) ?? 0) + 1);
     loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...(c.argv[2] === 'in' ? c.argv.slice(3) : ['$@'])])]);
   }
   let vals = values;
   for (let pass = 0; pass < 4; pass++) {
     const prev = vals;
-    const many = (n) => { const u = [...new Set([...(prev.get(n) ?? []), ...(loopWords.get(n) ?? [])])]; return u.length > 1 ? u : null; };
+    const many = (n) => {
+      if (attrNames.has(n)) return null;
+      const u = [...new Set([...(prev.get(n) ?? []), ...((loopCount.get(n) ?? 0) > 1 || prev.has(n) ? loopWords.get(n) ?? [] : [])])];
+      return u.length > 1 ? u : null;
+    };
     const next = new Map();
     for (const [k, rs] of values) {
       const outs = [];

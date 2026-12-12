@@ -162,3 +162,14 @@ allow('dir=build; src="$dir/report.txt"; dir=archive; cp "$src" archive/report.t
 // ...and the combination of two values is still judged: a copy of one value next to another value of its source
 deny(`for v in a settings; do X=$v; done; for v in .json d; do cp /work/x ~/${CL}/$X$v; done`);
 deny(`if true; then F=settings; else F=safe; fi; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+// Failure caught (round 2): two names copied from ONE single-loop variable multiplied to 25 readings (> 16) and were refused; a single loop of 17+ words did the same with one copy.
+// A single loop is already pinned per word (loopReadings), so its words are not written out; only a name with more than one loop, or a plain assignment too, is.
+allow('for f in a b c d e; do log=logs/$f.log; report=out/$f.txt; touch "$log" "$report"; done');
+allow(`for f in ${Array.from({ length: 17 }, (_, i) => `a${i}`).join(' ')}; do out=dist/$f.js; cp src/$f.ts "$out"; done`);
+// ...a copy of a loop variable is still judged for every word of a single loop of a few words
+deny(`for f in settings safe; do g=$f; cp /work/x ~/${CL}/$g.json; done`);
+// Failure caught (round 2): a source that carries a case attribute was written out raw (`BUILD`), so `script=$job.sh` was judged as BUILD.sh while bash runs build.sh (the
+// attribute lowercases what job holds). The mirror case: the protected write sits in build.sh only.
+const CASE_SCRIPTS = { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' };
+deny('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', CASE_SCRIPTS);
+allow('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', { 'build.sh': 'echo hi', 'BUILD.sh': BAD, 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
