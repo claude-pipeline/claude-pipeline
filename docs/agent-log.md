@@ -475,3 +475,4 @@ full record.
 - 2026-12-12 · #1197 · One-click approval for long database changes, and a pipeline step that runs the exact committed file (#1190) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 3) · blocked · Codex 7d: 1114 runs (374 high)
 - 2026-12-12 · #1224 · Review skill offers the merge click; guard test no longer depends on /tmp/x · risk low · rounds 2 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1128 runs (380 high)
 - 2026-12-12 · #1227 · Guard: a script that hard-links onto a protected file (linkSync / link( / os.link) counts as a write (#1142) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1135 runs (381 high)
+- 2026-12-12 · #1197 · One-click approval for long database changes, and a pipeline step that runs the exact committed file (#1190) · risk high · rounds 7 · arbiter 7 (fix-verify 4, opus 4) · substitute 1 · blocked · Codex 7d: 1146 runs (382 high)
