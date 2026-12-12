@@ -3424,11 +3424,12 @@ test('#1142: a script file that hard-links onto a protected file (node linkSync 
     '/repo/cb.cjs': `const fs=require('fs');fs.link('/repo/src.json','${prot}',()=>{})`,
     '/repo/prom.cjs': `const fs=require('fs');fs.promises.link('/repo/src.json','${prot}')`,
     '/repo/hl.py': `import os\nos.link('/repo/src.json', '${prot}')`,
+    '/repo/hlt.py': `from pathlib import Path\nPath('/repo/src.json').hardlink_to('${prot}')`,
     '/repo/read.cjs': `const fs=require('fs');console.log(fs.readlinkSync('${prot}'))`,
     '/repo/read.py': `import os\nprint(os.readlink('${prot}'))`,
     '/repo/plain.cjs': `const fs=require('fs');fs.linkSync('/repo/src.json','/repo/out.json')`,
   });
-  for (const cmd of ['node sync.cjs', 'node cb.cjs', 'node prom.cjs', 'python3 hl.py']) {
+  for (const cmd of ['node sync.cjs', 'node cb.cjs', 'node prom.cjs', 'python3 hl.py', 'python3 hlt.py']) {
     const deny = verdictOf(cmd, { ...o, cwd: '/repo' });
     assert.equal(deny.decision, 'deny', cmd);
     assert.match(deny.reason, /refers to a protected pipeline file and writes/, cmd);
