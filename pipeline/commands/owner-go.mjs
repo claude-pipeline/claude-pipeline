@@ -15,7 +15,7 @@ export const meta = {
     '  ok is true only when none is an offender; a click on a choice dialog counts as your approval only then, otherwise the typed words are needed.',
     'pipeline owner-go approve-dialog-hooks   -> {ok, file, hooks, kept, approvedAt}',
     '  Writes ~/.claude/pipeline-state/owner-go/dialog-hooks.json from the hooks installed now (command, script path, sha256 of the script). Refuses (nothing written) when a hook command is not',
-    '  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks. Hooks an earlier approval listed from another project folder stay listed while the settings file they came from exists (each entry records its layer and source file); the rest is rebuilt each time.',
+    '  one script (sh -c, npx, inline code, pipes) or a settings / plugin / skill file cannot be read. Run it again after you change one of those hooks. Hooks an earlier approval listed from another project folder stay listed while that folder still declares them with the same bytes, a plugin only that folder enables included (each entry records its layer, source file and, for such a plugin, the enabling folder); the rest is rebuilt each time.',
     '  Shows the hooks it would list and writes only after you type `approve` at a terminal (no terminal, an empty answer or anything else writes nothing).',
     '  Refuses inside Claude Code (a terminal opened from VS Code or Claude counts as inside: double-click ~/.claude/pipeline/bin/approve-dialog-hooks.command instead) unless the owner launched Claude Code with the admin switch.',
   ].join('\n'),
@@ -45,7 +45,7 @@ function confirmFromOwner(ctx) {
   return (hooks, kept = []) => {
     process.stderr.write(hooks.length === 0 ? `No dialog hooks need approval from here${kept.length === 0 ? ': the list will be empty' : ''}.\n` : `These dialog hooks would be listed as approved:\n${hooks.map(hookLines).join('\n')}\n`);
     // #1223: approvals made from other project folders stay listed (their files must still exist); shown here so the owner sees what the list keeps
-    if (kept.length > 0) process.stderr.write(`Still listed from other project folders:\n${kept.map((h) => `${hookLines(h)}\n      from: ${showSafe(tilde(h.source, ctx.home))}`).join('\n')}\n`);
+    if (kept.length > 0) process.stderr.write(`Still listed from other project folders:\n${kept.map((h) => `${hookLines(h)}\n      from: ${showSafe(tilde(h.source, ctx.home))}${typeof h.enabledIn === 'string' ? `\n      enabled in: ${showSafe(tilde(h.enabledIn, ctx.home))}` : ''}`).join('\n')}\n`);
     process.stderr.write('Only your account-wide hooks are listed when this runs from the home folder; a hook that lives in a project folder is approved by running this command from that folder. Approvals you made from other project folders are kept.\n');
     process.stderr.write('Type approve and press Enter to list them (anything else cancels): ');
     const typed = ctx.confirmAnswer ? ctx.confirmAnswer(hooks) : readTypedLine();
