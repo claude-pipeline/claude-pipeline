@@ -512,3 +512,4 @@ full record.
 - 2026-12-13 · #1330 · Guard lets harmless git colour settings and patch file names through (#1297 #1314 #1324) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1420 runs (459 high)
 - 2026-12-13 · #807 · Guard psql-family lines that can reach a non-local database (#262) · risk high · rounds 29 · arbiter 29 (fix-verify 20, opus 15) · substitute 1 · awaiting-owner-merge · Codex 7d: 1451 runs (465 high)
 - 2026-12-13 · #1328 · Guard: git log --output and git grep -o are no longer refused (#1309, #1300) · risk high · rounds 7 · arbiter 7 (opus 5) · awaiting-owner-merge · Codex 7d: 1454 runs (465 high)
+- 2026-12-13 · #1341 · Guard checks heredocs fed to git shortcuts and push settings from the environment; lets a coloured-off patch check through (#1336 #1337 #706) · risk high · rounds 5 · arbiter 5 (opus 4) · needs-human · Codex 7d: 1468 runs (469 high)
