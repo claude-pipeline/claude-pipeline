@@ -4335,14 +4335,15 @@ const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has
 // a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
 // so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group). The one grouped runner that is let go lies wholly before a flat git command that follows it after a `&&` / `||` / `;` (R3-B2: `(python3 -V) && git … apply …`).
 // R4-B1: that exemption holds only when the group really ended before git began. The parser emits a substitution's commands BEFORE the command that holds it (`git … > >(sh)`: the `sh` comes first, git's sep defaulted to `;`), so git's own text must hold no
-// process / command substitution (hasProcSub, `$(`, a backtick), and a `;` counts only when a flat command also stands before git (the first command's `;` is a default, not a separator written on the line); `&&` / `||` are always written
+// process substitution (hasProcSub, `<(` `>(` `=(`), and a `;` counts only when some command stands before git (the first command's `;` is a default, not a separator written on the line; with no process substitution in git's text, anything before git is a
+// real earlier command, a group included: R5-B1 `(python3 -V); git …`); `&&` / `||` are always written. A command substitution in git's words (`git -C "$(…)" …`, R5-B2) finishes before git runs and cannot read git's output, so it does not count
 const feedsFrom = (cmds, c, feeds) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
   const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
   if (at < 0 || !flat(c)) return true;
-  const groupEndedBeforeGit = !hasProcSub(c) && !/[<>]\(|\$\(|`|(?:^|[\s;&|(])=\(/.test(c.raw ?? '')
-    && (c.sep === '&&' || c.sep === '||' || (c.sep === ';' && cmds.some((x, k) => k < at && flat(x))));
+  const groupEndedBeforeGit = !hasProcSub(c) && !/[<>]\(|(?:^|[\s;&|(])=\(/.test(c.raw ?? '')
+    && (c.sep === '&&' || c.sep === '||' || (c.sep === ';' && at > 0));
   return cmds.some((r, j) => {
     if (j === at || !feedsShell([r])) return false;
     if (!flat(r)) return !(j < at && groupEndedBeforeGit);
