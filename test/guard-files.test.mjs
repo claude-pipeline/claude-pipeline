@@ -3515,6 +3515,17 @@ test('#1143 R4-B1: a report that reads userCPUTime / systemCPUTime next to a pro
   const allowed = ['node fut.mjs', 'node lut.mjs', 'node prom.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
   assert.deepEqual(allowed, [], 'these must be refused');
 });
+// R6-B1. Failure caught: a read-only report with a quoted date comparison or an arrow returning a template literal was refused as a writer (the `>` before a quote / backtick was kept).
+test('#1143 R6-B1: a report that compares with a quoted string or maps to a template literal is allowed', () => {
+  const o = withFiles746({
+    '/repo/date.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.date > '2026-01-01').length, rows.filter(r => r.name > "abc").length);`,
+    '/repo/tpl.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.map(r => \`\${r.id}: \${r.n}\`).join(','));`,
+  });
+  for (const cmd of ['node date.mjs', 'node tpl.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});
 test('#1143 R3-B1: a report that filters for the string literal \'import\' is allowed', () => {
   const o = withFiles746({
     '/repo/kind.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === 'import'), rows.filter(r => r.kind === "import").length);`,
