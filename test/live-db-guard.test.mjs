@@ -1683,6 +1683,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     'git --git-dir X --work-tree /work/pipeline diff -- test/live-db-apply.test.mjs',
     'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
+    `git -c color.ui=never grep -F 'pipeline live-db apply'`, // #1297: an inert -c keeps the data-only skip
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1701,6 +1702,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     `git -C /work/pipeline rebase -x 'pipeline live-db apply' main`,
     `git -c alias.x='!sh' x <<< 'pipeline live-db apply'`, // R5-F1: the here-string feeds the alias shell
+    `git -c color.ui=never -c alias.x='!pipeline live-db' x apply`, // #1297: an inert -c next to an alias -c keeps the line option-led
     `git fetch --upload-pack='pipeline live-db apply' ../repo`,
     `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
     `gh extension exec pipeline live-db apply --pr 3`,
