@@ -4293,6 +4293,7 @@ const GIT_INERT_GLOBALS = new Set(['--no-pager', '--literal-pathspecs', '--glob-
 // #1297 #1314 #1324: a `-c <key>` whose key can never make git run a program (colour, quote-path and advice settings) is no reason to read the line as option-led; the allow-list fails closed (alias.*, core.pager / editor / sshCommand / fsmonitor / hooksPath, pager.*,
 // diff.external, include*, sequence.editor, credential.helper, gpg.program, filter.* … all stay), and only the separate-word `-c <key>[=<value>]` form counts (`--config-env`, a glued `-cfoo` stay as before)
 const GIT_INERT_CONFIG = /^(?:color(?:\.[A-Za-z0-9-]+){1,2}|core\.quotepath|advice\.[A-Za-z0-9-]+)$/i;
+// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3)
 const GIT_VALUE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 // argv with every inert `-c <key>` pair of the leading global-option run removed; a value-taking global is stepped over with its value word, so a value is never read as an option
 const withoutInertConfig = (argv) => {
@@ -4333,14 +4334,14 @@ const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has
 // #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
 // `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
 const gitRunsWord = (argv) => {
-  const sub = gitReadSub(withoutInertConfig(argv));
+  const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return !((GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !runsProgram({ argv }));
 };
 // the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
-// so these keep the whole-line match (an inert `-c <key>` is no unread option, #1297 #1314: the subcommand after it decides): an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+// so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
 const gitJoinsWords = (argv) => {
-  const sub = gitReadSub(withoutInertConfig(argv));
+  const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
 };
@@ -4363,8 +4364,8 @@ const wordRuns = (c, re) => {
         if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
       }
     }
-    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<(…)` process substitution; a `<` input file name and an output redirect target are only file names)
-    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^<\(/.test(r.target ?? ''))).map((r) => r.target ?? '');
+    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (`<(…)`, zsh `=(…)`, `$…`, a backtick); a plain `<` input file name and an output redirect target are only file names)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /[$`(]/.test(r.target ?? ''))).map((r) => r.target ?? '');
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
