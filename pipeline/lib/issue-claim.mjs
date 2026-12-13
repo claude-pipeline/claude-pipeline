@@ -209,10 +209,10 @@ export function sweepClaims(gh) {
             noMarker = 'the sweep\'s own login could not be read';
           }
           if (me !== null) {
-            // No marker only when the author rule would count EVERY open PR as the sweep's own (claimVerdict's filter: this repository, a trusted association, the sweep's login).
+            // No marker when the author rule would count ANY open PR as the sweep's own (it releases the put-back once that PR closes) (claimVerdict's filter: this repository, a trusted association, the sweep's login).
             const own = (p) => String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase() && TRUSTED_AUTHORS.has(p.authorAssociation) && String(p.author?.login).toLowerCase() === me;
-            const others = after.closedByPullRequestsReferences.nodes.some((p) => p?.state === 'OPEN' && !own(p));
-            noMarker = others ? null : '';
+            const ownOpen = after.closedByPullRequestsReferences.nodes.some((p) => p?.state === 'OPEN' && own(p));
+            noMarker = ownOpen ? '' : null;
           }
         }
       } catch {

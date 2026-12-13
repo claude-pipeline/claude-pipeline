@@ -330,10 +330,12 @@ test('issues sweep: an add that threw is judged by a re-read of the label (R2-B3
 test('issues sweep: an open PR of the sweep\'s login still gets the marker unless the author rule would count it (R3-B3)', () => {
   // failure caught: an open same-login PR from another repository, or by an untrusted association, skips the marker, and when it closes the author rule ignores it so the put-back is never released
   const open = (n, over) => issueNode(n, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'sweeper' }, ...over })], OLD);
-  const nodes = [110, 111, 112].map((n) => issueNode(n, [CLOSED], OLD));
-  const { r, posts } = sweepWith(nodes, { after: { 110: open(110, {}), 111: open(111, { repository: { nameWithOwner: 'other/elsewhere' } }), 112: open(112, { authorAssociation: 'NONE' }) } });
+  const nodes = [110, 111, 112, 113].map((n) => issueNode(n, [CLOSED], OLD));
+  // R4-B1: one own PR beside another person's open PR: the own one is released by the author rule when it closes, so no marker
+  const mixed = issueNode(113, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'sweeper' } }), prNode(62, 'OPEN', null, 'OWNER', { author: { login: 'bob' } })], OLD);
+  const { r, posts } = sweepWith(nodes, { after: { 110: open(110, {}), 111: open(111, { repository: { nameWithOwner: 'other/elsewhere' } }), 112: open(112, { authorAssociation: 'NONE' }), 113: mixed } });
   assertExit(r, 0);
-  assert.deepEqual(posts.map((c) => c.route), ['repos/acme/widgets/issues/111/comments', 'repos/acme/widgets/issues/112/comments'], 'own repository + trusted + sweep login: none needed');
+  assert.deepEqual(posts.map((c) => c.route), ['repos/acme/widgets/issues/111/comments', 'repos/acme/widgets/issues/112/comments'], 'own repository + trusted + sweep login: none needed; 113: an own PR plus another person\'s open PR needs none either');
 });
 
 test('issues sweep: the marker is posted only for a put-back caused by an open PR of ANOTHER login (R2-B1)', () => {
