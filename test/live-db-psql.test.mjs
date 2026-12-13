@@ -587,16 +587,16 @@ test('eval / source / pipe-to-shell of a known env tool (through grep, cut, head
 test('visible-program rule: a line whose programs are all written on it is allowed; the dynamic form of the same shape is still refused', () => {
   for (const line of [
     'time VAR=$X cmd arg', 'P=/tmp/h; NEW="$P/x/tool"; "$NEW" version', 'print(1)', 'foo(bash ok.sh)', '{(echo hi); }', 'u{E9}', '${${${${', '``````', "ls *(e:'$X':)",
-    // a nested group inside a word in ARGUMENT position is one glob pattern, not a command whose name is unwritten (`pipeline job start` reads its argv unquoted too: a node -e script with nested parentheses)
-    'node -e console.log(JSON.stringify({a:1}))', "node -e console.log(process.argv.slice(1).join(' ')) -- --help -h", 'echo a(b(c))',
   ]) mustAllow(line);
   for (const line of [
     // the program after the assignment word, a variable that is only a directory, a glued group or a brace that can spell a family name or hold several words, the find token, a substitution as the qualifier code
     'time VAR=1 bash -c "$X"', 'time VAR=1 $(echo ok) arg', 'P=/tmp/h; NEW="$P"; "$NEW" version', 'ps(q)l -h x', 'ps(q|x)l -h x', 'psq(l) -h x', 'u{a,b}{1..3} x', '${a:-{}', 'find . -execdir {} ;', "ls *(e:'$(evil)':)", "ls *(e:'$X$Y':)",
     // the nested group is still a program when it runs: a head word, a wrapped program, a substitution, a process substitution, `-c` text, or the code of a glob qualifier (whatever its delimiter)
     'nohup a(b(c))', 'bash -c a(b(c))', 'echo $(ps(q)l)', 'cat =(ps(q)l)', 'cat <(ps(q)l)', 'echo *(e:ps(q)l:)', 'echo *(.e(ps(q)l))',
-    // push review of 7296d3f6 (owner 2026-12-13): only the body the parser marks as a glob group in argument position is exempt; an eval / trap / -c text or qualifier code on a line that ALSO has a glued group is not
-    "eval 'ps(q)l -h db' a(b)", "trap 'p(s)ql x' EXIT y(z)", "bash -c 'ps(q)l' w(v)", 'echo *(+ps(q)l)', 'echo *(#qe:ps(q)l:)',
+    // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24); job start no longer judges the unquoted join of several arguments
+    'node -e console.log(JSON.stringify({a:1}))', "node -e console.log(process.argv.slice(1).join(' ')) -- --help -h", 'echo a(b(c))',
+    // code of a glob qualifier with any opener or delimiter, and eval / trap / -c text beside a glued group (R25-B1, R25-F1)
+    "eval 'ps(q)l -h db' a(b)", "trap 'p(s)ql x' EXIT y(z)", "bash -c 'ps(q)l' w(v)", 'echo *(+ps(q)l)', 'echo *(#qe:ps(q)l:)', 'echo *(u[alice]e:ps(q)l:)', 'echo *(eX$YX)',
   ]) mustRefuse(line);
 });
 
