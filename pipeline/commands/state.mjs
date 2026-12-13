@@ -141,7 +141,7 @@ const continuesPublished = (mine, theirs) => {
   const target = canonicalJson(published);
   // A published final that is neither protected nor waiting for a human (a plain ACCEPT) is continued only by the owner's deferral as the single step onto it.
   if (!isProtectedFinal(theirs) && published.needsHuman !== true
-    && !((isDeferrableAccept(theirs) || isBuiltDeferrableAccept(theirs)) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
+    && !((isDeferrableAccept(theirs) || (isBuiltDeferrableAccept(theirs) && mine.implemented === false && Number.isInteger(mine.final.ownerDeferral?.restoredRound))) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
   let cur = mine.final;
   for (;;) {
     const prev = replacedBy(cur);
