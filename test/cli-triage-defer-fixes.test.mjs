@@ -884,7 +884,7 @@ test('owner-ruling (#1146): a marked-implemented item of the reverted range left
   assert.match(asked.json.reason, /no owner ruling can be recorded for R2-B1.*R1-B1/);
   // the owner answered a request that named R2-B1 only (digest taken from the item itself): the ruling is refused as well
   const quote = 'R2-B1: follow-up';
-  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R2-B1'], w.slug, rulingContentDigest([w.item('R2-B1')]))), 'the owner answered');
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R2-B1'], w.slug, rulingContentDigest([w.item('R2-B1')], 1))), 'the owner answered');
   const ruled = ruleOne(w, 2, 'R2-B1', quote);
   assert.equal(ruled.code, 1, ruled.stdout);
   assert.match(ruled.json.reason, /R2-B1 is already implemented.*R1-B1/);

@@ -794,14 +794,16 @@ export function applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt, 
 // a request leaves the digest of the others alone. First 12 hex of sha256 over one tuple per item, sorted by id.
 const DEFERS_ACCEPTED_FIX = 'defers-accepted-fix';
 const DEFERS_BUILT_FIX = 'defers-built-fix';
-export function rulingContentDigest(items) {
+export function rulingContentDigest(items, restoredN = null) {
   const tuples = [...items]
     .map((i) => [String(i.id).toUpperCase(), i.source, i.bucket, i.category, i.title, i.file, i.line, i.detail, i.codexReasoning, i.arbiter?.reasoning].map((v) => v ?? null)
       // An ACCEPTED fix the owner is asked to defer (or already deferred) is a different question from the same text waiting for a human: an answer recorded for the one cannot
       // rule the other. Only these items carry the marker, so every other digest is byte-identical, and it holds once one id of a multi-id request is applied.
       // A BUILT accept (cp #1146: its fix was reverted, so the owner may defer it) carries its own marker, kept on its deferral (restoredRound): an answer given while the same text waited for a human
-      // (no marker) or for an unbuilt accept must not rule the deferral of a built fix either.
-      .concat(isBuiltDeferrableAccept(i) || (isOwnerDeferral(i) && Number.isInteger(i.final.ownerDeferral.restoredRound)) ? [DEFERS_BUILT_FIX]
+      // (no marker) or for an unbuilt accept must not rule the deferral of a built fix either. The marker also names the restored round the answer was asked for (`restoredN`: the round whose tree the branch holds
+      // now; a deferral keeps the one it was ruled at), so one answer cannot defer a second fix at a different restoration target.
+      .concat(isBuiltDeferrableAccept(i) || (isOwnerDeferral(i) && Number.isInteger(i.final.ownerDeferral.restoredRound))
+        ? [`${DEFERS_BUILT_FIX}:${isOwnerDeferral(i) ? i.final.ownerDeferral.restoredRound : restoredN ?? '-'}`]
         : isDeferrableAccept(i) || isOwnerDeferral(i) ? [DEFERS_ACCEPTED_FIX] : []))
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return createHash('sha256').update(JSON.stringify(tuples)).digest('hex').slice(0, 12);
