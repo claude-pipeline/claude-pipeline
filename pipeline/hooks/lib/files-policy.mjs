@@ -4234,8 +4234,9 @@ const wordRuns = (c, re) => {
         if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
       }
     }
-    // (R5-F1: a redirect / here-string target is text the alias shell may read, as in wholeLineTexts)
-    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...(c.redirects ?? []).map((r) => r.target ?? '')].join(' ')))) return true;
+    // (R5-F1, R6-B1: a here-string or input-redirect target is text the alias shell may read, as in wholeLineTexts; an output redirect target is only a file name)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || r.op === '<').map((r) => r.target ?? '');
+    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
     const x = toPosix(w);

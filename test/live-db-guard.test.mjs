@@ -1665,6 +1665,8 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     'git -c color.ui=never -C pipeline diff -- test/live-db-apply.test.mjs', // R4-B1: -C after a -c
     'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/live-db-apply.test.mjs', // R5-B1: a global option with a separate value
     'git --git-dir X --work-tree /work/pipeline diff -- test/live-db-apply.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,

@@ -198,6 +198,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -c color.ui=never -C /work/pipeline diff -- test/db-refs.test.mjs', // R4-B1: -C after a -c
     'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/db-refs.test.mjs', // R5-B1: a global option with a separate value
     'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> db-refs.err',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
