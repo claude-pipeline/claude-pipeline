@@ -4209,7 +4209,13 @@ const gitRunsWord = (argv) => {
 };
 // a git line whose ONE quoted word may be the command it runs: any subcommand outside the data-only list above, and the pattern is matched against each word, never the whole line (R1-F1: `-C …/claude-pipeline add test/db-refs.test.mjs` joins two unrelated words);
 // a command spread over several words (`bisect run pipeline db-refs set`) is the argv branch's (an env assignment that names a program is envRunsHit's)
-const wordRuns = (c, re) => baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv) && c.argv.some((w) => re.test(toPosix(w)));
+// (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
+const wordRuns = (c, re) => baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv) && c.argv.some((w) => {
+  const x = toPosix(w);
+  const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;
+  for (let i = 0; i <= run; i += 1) if (i === 0 || i >= 2) if (re.test(x.slice(i))) return true;
+  return false;
+});
 
 function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
