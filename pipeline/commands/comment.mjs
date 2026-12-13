@@ -7,7 +7,7 @@ import { EXIT, UsageError, parseCommandArgs, intOption, requireOption } from '..
 import { guarded } from '../lib/cmd-common.mjs';
 import { loadConfig, DEFAULTS } from '../lib/config.mjs';
 import { loadState } from '../lib/state.mjs';
-import { MARKERS, summarySections, needsHumanComment, blockedComment, blockedReasonComment, awaitingReviewComment } from '../lib/render.mjs';
+import { MARKERS, summarySections, carriedLine, needsHumanComment, blockedComment, blockedReasonComment, awaitingReviewComment } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
 import { readSummaryComment } from '../lib/summary-comment.mjs';
@@ -130,7 +130,7 @@ export const run = guarded(async (argv, ctx) => {
     const outcome = requireOption(values, 'outcome');
     const state = requireState(root, kind);
     const modelProofs = readModelProofs(root, state);
-    body = () => (room) => summarySections(state, { outcome, built: values.built, modelProofs, room }); // read the fresh comment, return a function of the room beside the status block and the record (#1202)
+    body = (fresh) => (room) => summarySections(state, { outcome, built: values.built, modelProofs, ciNote: carriedLine(fresh.sections), room }); // from the fresh read: keep its ready-PR push line (#1259), return a function of the room beside the status block and the record (#1202)
   } else if (kind === 'blocked' && values.reason !== undefined) {
     body = blockedReasonComment(values.reason);
   } else if (kind === 'blocked') {

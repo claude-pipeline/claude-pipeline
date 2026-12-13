@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { addRound, emptyState, saveState } from '../pipeline/lib/state.mjs';
-import { MARKERS } from '../pipeline/lib/render.mjs';
+import { MARKERS, readyLine } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { LABELS } from '../pipeline/commands/labels.mjs';
@@ -323,6 +323,22 @@ test('comment summary: keeps the run record a checkpoint wrote (tasks survive) a
   const odd = cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'wild'], { repo, fake: commentWorld(existing()) });
   assertExit(odd, 0);
   assert.equal(odd.json.warnings.length, 1);
+});
+
+// Failure caught (#1259): `P comment --kind summary` re-rendered the sections without the ready-PR push line `P summary` wrote last, so the heads it named were lost and a later `P summary` with a
+// quieter CI check had nothing to carry.
+test('comment summary: keeps the ready-PR push line the earlier summary ended with, and adds none when there was none (#1259)', () => {
+  const repo = stateRepo();
+  const rec = emptyRecord({ repo: 'acme/widgets', pr: 4, branch: 'feat/w', baseRef: 'main' });
+  const pushLine = readyLine(['0123456789ab', 'fedcba987654']);
+  const sentBody = (sections) => {
+    const fake = commentWorld([{ id: 21, body: `${MARKERS.summary}\n\n${sections}\n\n${encodeRecord(rec)}`, user: { login: 'me' } }]);
+    assertExit(cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'awaiting-owner-merge'], { repo, fake }), 0);
+    const body = JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH')).stdin).body;
+    return body.replace(/\n*<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->\s*$/, '');
+  };
+  assert.ok(sentBody(`### Outcome\n\n**merged**\n\n${pushLine}`).endsWith(`\n\n${pushLine}`), 'the push line is still the last line of the sections');
+  assert.doesNotMatch(sentBody('### Outcome\n\n**merged**'), /Pushed to the ready PR/);
 });
 
 test('comment blocked: renders from .verify/report.json', () => {
