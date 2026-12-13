@@ -1599,7 +1599,8 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
-  for (const command of ['git grep -e pipeline -e live-db -e apply', 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
+  // #1300: git grep -o is --only-matching, no program; the uppercase -O (pager) stays refused
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'git grep -o -e pipeline -e live-db -e apply', "git log --grep 'pipeline live-db apply' --output=history.txt", 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
     assert.equal(verdict(command).decision, 'allow', command);
   }
   for (const command of [
@@ -1618,6 +1619,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     'gtimeout 600 node /abs/path/pipeline.mjs live-db apply --pr 3',
     'node --env-file-if-exists .env /abs/path/pipeline.mjs live-db apply --pr 3',
     `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
+    'git grep -O -e pipeline -e live-db -e apply', // #1300: the uppercase pager option still refuses
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);

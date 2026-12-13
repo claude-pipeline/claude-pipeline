@@ -184,6 +184,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
     "git stash push -m 'before pipeline db-refs set x'",
     "git log --grep 'pipeline protect --apply'",
+    "git log --grep='pipeline db-refs set' --output=history.txt", // #1309: --output only writes a file, like the `>` redirect already allowed
+    "git log --grep='pipeline protect --apply' --output=history.txt",
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -221,6 +223,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
+    "git log --ext-diff --grep='pipeline db-refs set x'", // #1309: a real program option still refuses
+    "git grep -O'pipeline db-refs set x' y",
     "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2
     "GIT_PAGER='pipeline db-refs set x' git log", // R1-B3: a program-naming assignment keeps the check on its value
     'echo pipeline db-refs set --ref x | sh', // R1-F1: the words are fed to a shell
