@@ -556,21 +556,22 @@ test('file-deadline preload registers each file as it starts and as it ends: wit
 test('stopOverdueFiles stops a file past the limit together with the child it started: a stuck file must not keep a shared machine busy (#717)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   let parent;
-  let childPid;
   try {
     const childPidFile = join(dir, 'child.pid');
+    const stopFile = join(dir, 'stop'); // cleanup's private way to end the child: a pid signal could hit an unrelated program that was handed the pid after the tree stop
     const script = join(dir, 'stuck.mjs');
     writeFileSync(script, [
       "import { spawn } from 'node:child_process';",
       "import { writeFileSync } from 'node:fs';",
-      "const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+      `const childCode = ${JSON.stringify(`const fs = require('node:fs'); setInterval(() => { if (fs.existsSync(${JSON.stringify(stopFile)})) process.exit(0); }, 100);`)};`,
+      "const c = spawn(process.execPath, ['-e', childCode], { stdio: 'ignore' });",
       `writeFileSync(${JSON.stringify(childPidFile)}, String(c.pid));`,
       'setInterval(() => {}, 1000);',
     ].join('\n'));
     parent = spawn(process.execPath, [script], { stdio: 'ignore' });
     const parentGone = new Promise((resolve) => parent.on('exit', resolve));
     await waitFor('the stuck file to start its child', () => existsSync(childPidFile) && readFileSync(childPidFile, 'utf8') !== '');
-    childPid = Number(readFileSync(childPidFile, 'utf8'));
+    const childPid = Number(readFileSync(childPidFile, 'utf8'));
     assert.ok(pidAlive(parent.pid) && pidAlive(childPid));
     const registry = join(dir, 'deadlines.jsonl');
     const startedAt = Date.now();
@@ -587,7 +588,7 @@ test('stopOverdueFiles stops a file past the limit together with the child it st
     await waitFor('the file\'s child to be gone', () => !pidAlive(childPid));
   } finally {
     if (parent?.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
-    if (childPid && pidAlive(childPid)) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
+    writeFileSync(stopFile, ''); // ends the child if the tree stop did not (it exits by itself within ~100 ms)
     // Windows keeps a folder busy while a process runs from it: it is gone (waited for above) before the folder is removed
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
