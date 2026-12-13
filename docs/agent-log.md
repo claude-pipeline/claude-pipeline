@@ -497,3 +497,4 @@ full record.
 - 2026-12-12 · #1262 · Sweep clears in-progress marks a closed unmerged PR stranded (#1229) · risk high · rounds 4 · arbiter 4 (fix-verify 2, opus 3) · awaiting-owner-merge · Codex 7d: 1260 runs (415 high)
 - 2026-12-13 · #1279 · test: run-record size fixture bisects on the write's own growth (#1269) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1262 runs (415 high)
 - 2026-12-13 · #1284 · P comment --kind summary keeps the ready-PR push line (#1259) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 1280 runs (420 high)
+- 2026-12-13 · #1296 · Guard: searches, commit messages and PR comments that only mention the db-refs / protect / live-db commands are no longer refused (#1265 #1267 #1280 #1283) · risk high · rounds 2 · arbiter 2 · awaiting-owner-merge · Codex 7d: 1307 runs (427 high)
