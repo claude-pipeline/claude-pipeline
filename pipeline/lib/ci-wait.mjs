@@ -339,7 +339,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   // run of the same workflow (same workflow_id) is active on the head (read fresh), so a replacement may yet appear (the wait goes on).
   // Judged by activity, not by run id: a re-run attempt keeps its run id, so the cancelled job's own run, or a lower-id run of the
   // workflow, can be the one that replaces it; 'stands' = anything else, also an unreadable input (no reader, a throw, a run of no Actions suite): the cancellation
-  // counts. As for a failed status (statusSuperseded, #1158) a run only holds while it is active: once it has ended, a check run of
+  // counts. As for a failed status (statusSuperseded, #1158) a run only holds while it is active (and, #1253, only as a LATER
+  // attempt / run than the cancelled job's own, see below): once it has ended, a check run of
   // that name it produced would be the latest of the name and be judged itself, and one it did not produce (a no-op run whose jobs
   // skip, a run cancelled before its first job) replaces nothing, so a finished run never dismisses the cancellation.
   const cancelledSupersession = async (run, pr) => {
@@ -352,7 +353,17 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const own = [...(suiteCache.get(suite)?.workflowRuns ?? []), ...list.filter((w) => w?.check_suite_id === suite)].filter((w) => w && w.id !== undefined && w.workflow_id !== undefined);
       if (own.length === 0) return 'stands';
       const workflows = new Set(own.map((w) => w.workflow_id));
-      return list.some((w) => w && workflows.has(w.workflow_id) && ACTIVE_WORKFLOW_RUN.has(w.status)) ? 'holding' : 'stands';
+      // An active run holds only as evidence of a LATER attempt / run (#1253): a sibling job keeping the cancelled job's own run (same
+      // attempt) busy replaces nothing. Later = a higher run id than the cancelled job's own run(s), or a run (attempt) that started at or
+      // after the cancelled check run ended (a re-run moves run_started_at). A run or check run that cannot be dated holds (fail closed).
+      const ownMax = Math.max(...own.map((w) => Number(w.id)));
+      const endedAt = Date.parse(run.completed_at ?? run.started_at);
+      const later = (w) => {
+        if (Number(w.id) > ownMax) return true;
+        const startedAt = Date.parse(w.run_started_at ?? w.created_at);
+        return !Number.isFinite(ownMax) || !Number.isFinite(endedAt) || !Number.isFinite(startedAt) || startedAt >= endedAt;
+      };
+      return list.some((w) => w && workflows.has(w.workflow_id) && ACTIVE_WORKFLOW_RUN.has(w.status) && later(w)) ? 'holding' : 'stands';
     } catch {
       return 'stands';
     }
