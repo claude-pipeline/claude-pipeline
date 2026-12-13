@@ -3798,13 +3798,21 @@ function substitutionSpan(text, at) {
 // Why (#1264): a loop that writes a protected file through a name it copies from its own variable AFTER the use (`for F in a b; do <write using $G>; G=$F; done`) writes the joined words on the second pass
 // (G holds the previous pass's word), but G followed the one pin of F per reading, so only the diagonal was judged. The names a loop body assigns from the loop variable (or from themselves) after reading them
 // carry a word from one pass to the next: they are only known at run time.
+// (CI H2: each loop is read to its `done`, so a line of nested `for i in for i in …` costs loops x words: past MAX_CARRIED_LOOPS loops, or MAX_CARRIED_TOKENS words read in all, the answer is null and the
+// caller counts every name the line gives as only known at run time: fail closed, never a longer scan)
+const MAX_CARRIED_LOOPS = 64;
+const MAX_CARRIED_TOKENS = 20_000;
 function carriedLoopNames(text) {
   const out = new Set();
-  for (const m of text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)) {
+  const loops = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
+  if (loops.length > MAX_CARRIED_LOOPS) return null;
+  let tokens = 0;
+  for (const m of loops) {
     const rest = text.slice(m.index + m[0].length);
     const reads = new Set();
     let depth = 0;
     for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<![\w$.\/-])done\b/g)) {
+      if (++tokens > MAX_CARRIED_TOKENS) return null;
       if (t[3]) depth++;
       else if (t[0].startsWith('done')) { if (--depth < 0) break; }
       else if (t[2]) reads.add(t[2]);
@@ -3925,7 +3933,7 @@ function collectVars(cmds, ctx) {
     for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1]) && (lit(k)?.has(m[1]) ?? true)))) unknown.add(k);
   }
   // (#1264: a name a loop assigns from its own variable after reading it carries the previous pass's word into the next, see carriedLoopNames)
-  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine)) if (given.has(k)) unknown.add(k);
+  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine) ?? given.keys()) if (given.has(k)) unknown.add(k);
   // Why (#76 / #81 t7 and the security follow-up): a name an arithmetic assigns (or appends to) holds a value the text does not give (see arithAssignedNames), whether or not the line gave it one
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);
