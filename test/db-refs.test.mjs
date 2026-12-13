@@ -182,6 +182,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     `gh pr comment 5 --body "see ${BT}pipeline protect --apply${BT}"`,
     "GIT_PAGER=cat git log -S'pipeline db-refs set x'", // R1-B3: an env assignment that cannot name a program does not switch the skip off
     "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
+    "git stash push -m 'before pipeline db-refs set x'",
+    "git log --grep 'pipeline protect --apply'",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -190,6 +192,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git rebase -x 'pipeline protect --apply'",
     "git --literal-pathspecs rebase -x 'pipeline db-refs set x'",
     "git -c alias.x='!pipeline protect --apply' x",
+    "git difftool -x 'pipeline db-refs set x'", // #1282: a subcommand outside the data-only list fails closed
+    "git filter-branch --tree-filter 'pipeline db-refs set x' HEAD",
+    "git rebase --exe 'pipeline protect --apply' main",
+    "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
     "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2

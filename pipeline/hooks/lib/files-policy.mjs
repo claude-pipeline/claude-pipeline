@@ -4200,13 +4200,14 @@ const envRunsHit = (c, re) => {
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')));
-// the git forms that run a command given as ONE quoted word (`git rebase -x 'pipeline live-db apply'`): `rebase -x/--exec`, `bisect run`, `submodule foreach`, and an alias / core.* set by `-c` before the subcommand
+// #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
+// `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
 const gitRunsWord = (argv) => {
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
-  return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
+  return !((GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash') && !runsProgram({ argv }));
 };
-// a git line whose quoted words may hold the command it runs: one of the git forms above (an env assignment that names a program is envRunsHit's)
+// a git line whose quoted words may hold the command it runs: any subcommand outside the data-only list above (an env assignment that names a program is envRunsHit's)
 const mayRunWord = (c) => baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv);
 
 function findLiveDbApply(cmds, raw) {
