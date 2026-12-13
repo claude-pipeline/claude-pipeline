@@ -15,7 +15,7 @@ import { Fail, guarded, requireConfig, resolveRepo, untrustedAnchorRefusal } fro
 import { CATEGORIES, SECOND_REVIEW_SCHEMA_PATH, buildCodexArgs, buildSecondReviewPrompt } from '../lib/codex.mjs';
 import { execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
 import { GitError, diffFiles, git, headSha, isAncestor, isClean, mergeBase, revParse, reviewContentHash, showFile } from '../lib/git.mjs';
-import { hashBranch, regressionOnlyFor } from '../lib/risk.mjs';
+import { hashBranch, prBaseBranch, regressionOnlyFor } from '../lib/risk.mjs';
 import { matchAny } from '../lib/glob.mjs';
 import { GhError, runShellAsync } from '../lib/proc.mjs';
 import { findSubagentTranscript, proveModel, extractJsonBlock } from '../lib/transcript.mjs';
@@ -396,9 +396,12 @@ const CLAIMS = Object.freeze({
 // A tree is not the whole of what a round reviewed: the PR's diff is measured from the merge base, so (after the base ref is refreshed) the content hash AT THE PINNED HEAD must equal the round's too (a branch put back to
 // the tree after main was merged in would otherwise delete main's newer work unreviewed), and the review proofs of the history up to that round must stand on their own (a later pass that read another tree does not vouch for it).
 // `hash` is that pinned content hash: the coverage round records it, never a hash of whatever HEAD is by then.
-function restoredRound({ root, config, gate, state, named = null }) {
+function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
   const o = { cwd: root };
   try {
+    // A PR whose GitHub base is another branch (a stacked PR) can merge that branch in and restore the tree; its diff is measured against that base, not the default branch the content hash uses here: refused.
+    const base = prBaseBranch(gh.prView(pr, ['baseRefName']), root, config);
+    if (base.untrusted !== null || base.branch !== hashBranch(root, config)) return null;
     const head = headSha(o);
     const tree = revParse(`${head}^{tree}`, o);
     const rounds = state.rounds ?? [];
@@ -416,7 +419,7 @@ function restoredRound({ root, config, gate, state, named = null }) {
       return r.contentHashAtToHead === hash;
     };
     const round = rounds.find(same);
-    return round === undefined ? null : { n: round.n, head, hash, range: builtFixRange(state, round.n), named };
+    return round === undefined ? null : { n: round.n, tree, head, hash, range: builtFixRange(state, round.n), named };
   } catch {
     return null;
   }
@@ -467,7 +470,7 @@ async function ownerRuling(rest, ctx) {
     const item = findRound(state, n).items.find((i) => i.id === id);
     // cp #1146: a built accept is deferred only with the tree proof (the branch is back at an earlier reviewed round's exact tree).
     // `proof` is the restoration target of the branch as it is now (also asked for when only a sibling is built: the digest of the owner's answer names it, R1-B4).
-    const proof = (state.rounds ?? []).some((r) => (r.items ?? []).some(isBuiltDeferrableAccept)) ? restoredRound({ root, config, gate: readReviewGate({ env: ctx.env ?? process.env }), state }) : null;
+    const proof = (state.rounds ?? []).some((r) => (r.items ?? []).some(isBuiltDeferrableAccept)) ? restoredRound({ root, config, gate: readReviewGate({ env: ctx.env ?? process.env }), state, gh, pr: state.pr }) : null;
     const restored = decision === 'FOLLOW-UP' && isBuiltDeferrableAccept(item) ? proof : null;
     const why = ownerRulingRefusal(item, id, n, decision, restored);
     if (why) return refuse(why);
@@ -478,7 +481,7 @@ async function ownerRuling(rest, ctx) {
     const prNum = state.pr ?? pr;
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded ruling names a repository on github.com`);
     const asked = { repo: slug, pr: prNum, id, quote: ownerQuote, decision, ...(ctx.home ? { home: ctx.home } : {}) }; // (ctx.home: the test seam the other triage commands have)
-    const answers = ownerRulingRecords({ ...asked, contentOf: contentOfState(state, proof?.n ?? null) });
+    const answers = ownerRulingRecords({ ...asked, contentOf: contentOfState(state, proof) });
     if (answers.length === 0) {
       const again = `ask again: end the reply with the line \`pipeline triage ruling-request --pr ${prNum} --ids ${id}\` prints (Owner rules in chat, review-loop.md), wait for the owner's answer, and pass all of it as --owner-quote`;
       // #110: the owner's answer exists but is bound to other text (or to none): say which.
@@ -1032,9 +1035,9 @@ const clickNotesText = (repo, pr) => {
   const notes = clickNotes({ repo, prs: [pr], kinds: ['ruling'] });
   return notes.length > 0 ? `; ${notes.join('; ')}` : '';
 };
-const contentOfState = (state, restoredN = null) => (ids) => {
+const contentOfState = (state, restored = null) => (ids) => {
   const items = itemsFor(state, ids);
-  return items ? rulingContentDigest(items, restoredN) : null;
+  return items ? rulingContentDigest(items, restored) : null;
 };
 
 // One item's row in the ruling question (unverified text: the hook reads only the last line and the one recommendation row). The waiting cause is fixed text (needsHumanCause is one of a fixed list), never
@@ -1088,7 +1091,7 @@ async function rulingRequest(rest, ctx) {
       return refuse(`no item ${missing.join(', ')} in the review state`);
     }
     // cp #708: an id no decision could be recorded for (owner-ruling would refuse ACCEPT, FOLLOW-UP and REJECT alike: settled, or implemented) is not offered to the owner.
-    const restored = items.some(isBuiltDeferrableAccept) ? restoredRound({ root, config, gate: readReviewGate({ env: ctx.env ?? process.env }), state, named: ids }) : null;
+    const restored = items.some(isBuiltDeferrableAccept) ? restoredRound({ root, config, gate: readReviewGate({ env: ctx.env ?? process.env }), state, gh, pr, named: ids }) : null;
     const unaskable = items.flatMap((i) => {
       const round = (state.rounds ?? []).find((r) => (r.items ?? []).includes(i))?.n ?? null;
       const refusals = ['FOLLOW-UP', 'ACCEPT', 'REJECT'].map((d) => ownerRulingRefusal(i, i.id, round, d, restored)); // (FOLLOW-UP first: the only decision a built accept may get, so its refusal is the informative one)
@@ -1101,7 +1104,7 @@ async function rulingRequest(rest, ctx) {
     }
     const { slug, host } = gh.repo();
     if (host !== 'github.com') return refuse(`gh resolves this repository on ${host ?? 'an unknown host'}, not github.com, and the owner's recorded ruling names a repository on github.com`);
-    const line = `⚖️ Owner ruling needed #${pr}: ${items.map((i) => i.id).join(', ')} · content ${rulingContentDigest(items, restored?.n ?? null)} · repo ${slug}`;
+    const line = `⚖️ Owner ruling needed #${pr}: ${items.map((i) => i.id).join(', ')} · content ${rulingContentDigest(items, restored)} · repo ${slug}`;
     // F1: an item that is an ACCEPT (not fixed) is said so, in the CLI's own words, so the owner knows "follow-up" defers an accepted fix (the closing line keeps its fixed shape: the owner-go hook parses it).
     const notes = items.filter((i) => isDeferrableAccept(i) || isBuiltDeferrableAccept(i) || isOwnerDeferral(i)).map((i) => deferNote(i));
     // May the recommendation be shown? Refused => the neutral legacy dialog and the reason, never a retry (exit 0).

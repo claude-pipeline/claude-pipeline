@@ -11,8 +11,10 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, rulingRequest } from './helpers/owner-go.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
+import { REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { addOrigin, breakOrigin } from './helpers/origin.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
+import { reviewContentHash } from '../pipeline/lib/git.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { rulingContentDigest, staleFableRounds } from '../pipeline/lib/triage.mjs';
 import { asksDir, issueAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
@@ -884,7 +886,7 @@ test('owner-ruling (#1146): a marked-implemented item of the reverted range left
   assert.match(asked.json.reason, /no owner ruling can be recorded for R2-B1.*R1-B1/);
   // the owner answered a request that named R2-B1 only (digest taken from the item itself): the ruling is refused as well
   const quote = 'R2-B1: follow-up';
-  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R2-B1'], w.slug, rulingContentDigest([w.item('R2-B1')], 1))), 'the owner answered');
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R2-B1'], w.slug, rulingContentDigest([w.item('R2-B1')], { n: 1, tree: w.repo.git(['rev-parse', 'HEAD^{tree}']).trim() }))), 'the owner answered');
   const ruled = ruleOne(w, 2, 'R2-B1', quote);
   assert.equal(ruled.code, 1, ruled.stdout);
   assert.match(ruled.json.reason, /R2-B1 is already implemented.*R1-B1/);
@@ -1026,4 +1028,54 @@ test('owner-ruling (#1146): a restored round that only an Opus substitute read i
     Object.assign(s.rounds[1], { risk: 'high', wholePr: true });
   });
   splitNotOffered(w, 'Opus-only review of the restored tree at high risk');
+});
+
+// cp #1146 round 2 (R2-B1, R2-B3, R2-B4): the base the PR targets, the agent-log path, and what the answer's digest names.
+test('owner-ruling (#1146): a PR whose GitHub base is not the default branch is not offered the split', (t) => {
+  // Failure caught: a stacked PR (base `release`) can merge that branch in and restore round 1's tree; its diff against `release` then deletes the new file, yet the proof hashes against the default branch and offers the split.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'release', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim(), id: 'PR_node_7' } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  splitNotOffered(w, 'PR based on release');
+});
+
+test('owner-ruling (#1146): an agent log the restored tree lacks, though the round\'s tree held it, is not the reviewed tree', (t) => {
+  // Failure caught: the content hash leaves the agent-log path out, so deleting that file after the revert leaves hash and fixes matching while the tree is no longer the one a round reviewed.
+  const w = roundWorld(t);
+  w.repo.write('docs/agent-log.md', 'log\n');
+  const hA = w.repo.commit('agent log');
+  const build = (n, from, to) => {
+    assertExit(w.codex(n, findingsOf([blocking(`Blocker ${n}`)], []), { from, to }), 0);
+    assertExit(w.judge(n, { [`R${n}-B1`]: ['ACCEPT'] }), 0);
+    w.repo.write(`src/fix${n}.js`, `export const fix${n} = ${n};\n`);
+    const fixed = w.repo.commit(`fix ${n}`);
+    assertExit(w.cli(['state', 'mark-implemented', '--ids', `R${n}-B1`]), 0);
+    return fixed;
+  };
+  const h1 = build(1, w.base, hA);
+  const h2 = build(2, hA, h1);
+  w.revert(h2, h1);
+  w.repo.rm('docs/agent-log.md');
+  w.repo.commit('drop the agent log');
+  splitNotOffered(w, 'agent log removed');
+});
+
+test('owner-ruling (#1146): an answer given at round 1\'s tree does not apply once round 1 is rebuilt at another tree under the same number', (t) => {
+  // Failure caught: the digest names only the restored round's number, so a rebuilt round 1 with the same finding text but a different verified tree reuses the old answer.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  w.repo.git(['reset', '-q', '--hard', w.head]);
+  w.repo.write('src/rebuilt.js', 'export const rebuilt = 1;\n');
+  const rebuilt = w.repo.commit('round 1 rebuilt');
+  const hash = reviewContentHash({ branch: 'main', agentLog: 'docs/agent-log.md', head: rebuilt }, { cwd: w.repo.dir });
+  w.edit((s) => Object.assign(s.rounds[0], { toHead: rebuilt, contentHashAtToHead: hash }));
+  const before = w.stateText();
+  const ruled = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(ruled.code, 1, `${ruled.stdout}${ruled.stderr}`);
+  assert.match(ruled.json.reason, /changed since the owner was asked/);
+  assert.equal(w.stateText(), before, 'untouched');
 });

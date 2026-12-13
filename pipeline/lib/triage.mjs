@@ -782,7 +782,7 @@ export function applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt, 
   }
   const next = structuredClone(item);
   next.final = { decision, by: 'owner', needsHuman: false, reason, ownerQuote, ruledAt, overruled: structuredClone(item.final) };
-  if (deferrable) next.final.ownerDeferral = { accepted: item.final.by, ruledAt, ...(built ? { restoredRound: restored.n } : {}) };
+  if (deferrable) next.final.ownerDeferral = { accepted: item.final.by, ruledAt, ...(built ? { restoredRound: restored.n, restoredTree: restored.tree } : {}) };
   // Nothing was built that a round would have to confirm (as applyRoundCapDefer).
   if (built) {
     for (const key of ['implementedVia', 'implementedAfterRound', 'baseMergeSha']) delete next[key];
@@ -798,16 +798,18 @@ export function applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt, 
 // a request leaves the digest of the others alone. First 12 hex of sha256 over one tuple per item, sorted by id.
 const DEFERS_ACCEPTED_FIX = 'defers-accepted-fix';
 const DEFERS_BUILT_FIX = 'defers-built-fix';
-export function rulingContentDigest(items, restoredN = null) {
+export function rulingContentDigest(items, restored = null) {
   const tuples = [...items]
     .map((i) => [String(i.id).toUpperCase(), i.source, i.bucket, i.category, i.title, i.file, i.line, i.detail, i.codexReasoning, i.arbiter?.reasoning].map((v) => v ?? null)
       // An ACCEPTED fix the owner is asked to defer (or already deferred) is a different question from the same text waiting for a human: an answer recorded for the one cannot
       // rule the other. Only these items carry the marker, so every other digest is byte-identical, and it holds once one id of a multi-id request is applied.
       // A BUILT accept (cp #1146: its fix was reverted, so the owner may defer it) carries its own marker, kept on its deferral (restoredRound): an answer given while the same text waited for a human
-      // (no marker) or for an unbuilt accept must not rule the deferral of a built fix either. The marker also names the restored round the answer was asked for (`restoredN`: the round whose tree the branch holds
-      // now; a deferral keeps the one it was ruled at), so one answer cannot defer a second fix at a different restoration target.
+      // (no marker) or for an unbuilt accept must not rule the deferral of a built fix either. The marker also names the restoration target the answer was asked for (`restored`: the round whose tree the branch holds
+      // now and that tree; a deferral keeps the ones it was ruled at), so one answer cannot defer a second fix at a different target, nor a rebuilt round of the same number at another tree.
       .concat(isBuiltDeferrableAccept(i) || (isOwnerDeferral(i) && Number.isInteger(i.final.ownerDeferral.restoredRound))
-        ? [`${DEFERS_BUILT_FIX}:${isOwnerDeferral(i) ? i.final.ownerDeferral.restoredRound : restoredN ?? '-'}`]
+        ? [isOwnerDeferral(i)
+          ? `${DEFERS_BUILT_FIX}:${i.final.ownerDeferral.restoredRound}:${i.final.ownerDeferral.restoredTree ?? '-'}`
+          : `${DEFERS_BUILT_FIX}:${restored?.n ?? '-'}:${restored?.tree ?? '-'}`]
         : isDeferrableAccept(i) || isOwnerDeferral(i) ? [DEFERS_ACCEPTED_FIX] : []))
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return createHash('sha256').update(JSON.stringify(tuples)).digest('hex').slice(0, 12);
