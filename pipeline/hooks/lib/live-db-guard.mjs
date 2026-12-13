@@ -1401,14 +1401,31 @@ const closersOf = (cmds) => {
   closerCache.set(cmds, m);
   return m;
 };
+// the shell or eval command whose text holds `c` at level k of its `up` chain: the nearest earlier command one level out
+const holderOf = (c, k, cmds) => {
+  const up = c.up ?? [];
+  const want = up.slice(0, k).filter((u) => u.kind === 'sub' || u.kind === 'text').length;
+  for (let j = cmds.indexOf(c) - 1; j >= 0; j -= 1) {
+    const d = cmds[j];
+    if (d.argv?.length && d.depth === want && (d.up ?? []).length === k && up.slice(0, k).every((u, m) => u === d.up[m]) && (launchesShell(d) || commandName(skipAssignments(d.argv)[0]) === 'eval')) return d;
+  }
+  return undefined;
+};
 const stdinInherited = (c, cmds, seen = new Set()) => {
   if (seen.has(c)) return false;
   seen.add(c);
   const up = c.up ?? [];
   const closers = closersOf(cmds);
-  let text = c.depth ?? 0; // (the innermost `depth` levels of kind sub / text are the substitutions and `-c` / eval texts the command sits in, whose stdin is a stream judged elsewhere (`tee >(bash)`): not constructs)
+  // (a `-c` / eval text level (kind `text`) inherits its holder command's stdin: the holder is judged below. A substitution (`$( )`, `<( )`, `>( )`: all kind `sub`, like a subshell; `depth` counts each text and each substitution)
+  // has a stream of its own that is judged elsewhere (`tee >(bash)`): the innermost `depth` minus the texts of the `sub` levels are skipped)
+  let subs = (c.depth ?? 0) - up.filter((u) => u.kind === 'text').length;
   for (let k = up.length - 1; k >= 0; k -= 1) {
-    if (text > 0 && (up[k].kind === 'sub' || up[k].kind === 'text')) { text -= 1; continue; }
+    if (subs > 0 && up[k].kind === 'sub') { subs -= 1; continue; }
+    if (up[k].kind === 'text') {
+      const h = holderOf(c, k, cmds);
+      const own = (h?.redirects ?? []).filter(stdinFd);
+      if (own.length) return !own.every((r) => stdinRedirectReadable(r)); // (a redirect on the holder replaces the pipe and everything outside it)
+    }
     const cl = closers.get(up[k]);
     if (cl) {
       if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true;
