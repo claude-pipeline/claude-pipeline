@@ -54,10 +54,13 @@ export function quoteCommand(args, platform = process.platform) {
 // who passed ONE argument holding a whole command line (`-- "git push origin main"`) MEANT the unquoted reading, which
 // the hooks also judge. With several arguments the unquoted join is not what runs (each is quoted), so it is not judged:
 // `node -e 'f(g({a:1}))'` joined unquoted would read as a zsh glob group the job never runs.
-// Either reading denying is a refusal (same rule as the hooks' job-start unwrapping).
-function readings(args, platform) {
+// The platform's quoted line is judged on every platform, plus the POSIX-quoted one: on win32 the platform line is
+// cmd.exe caret-escaped text (`bash -c ^"git^ push^ origin^ main^"`) which the POSIX guards cannot parse, so the POSIX
+// reading is the one they can. Any reading denying is a refusal. (The hooks' jobStartCommands still judges the unquoted
+// join of several arguments too, so the hook can refuse what this runner starts.)
+export function readings(args, platform = process.platform) {
   const unquoted = args.length === 1 ? [args[0]] : [];
-  return [...new Set([quoteCommand(args, platform), ...unquoted])].filter((s) => s.trim() !== '');
+  return [...new Set([quoteCommand(args, platform), quoteCommand(args, 'linux'), ...unquoted])].filter((s) => s.trim() !== '');
 }
 
 function jobError(err) {
