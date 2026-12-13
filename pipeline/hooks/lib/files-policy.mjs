@@ -4267,17 +4267,17 @@ const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b
 
 function findDbRefsWrite(cmds, raw) {
   const feeds = feedsShell(cmds);
-  const reads = feeds && feedsShell(cmds, true);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
-    if (!feeds && namesOnly(c.argv)) continue;
+    const read = outputRead(cmds, c);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, reads)) return true;
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read)) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4311,12 +4311,20 @@ const envRunsHit = (c, re) => {
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
-// (`reads`: only a runner that can read ANOTHER command's output counts: one fed by a pipe or a process substitution, or whose place in the line is unknown (a group, subshell, loop, branch); a runner after `&&` / `;` that reads its own heredoc does not, R2-B1)
-const feedsShell = (cmds, reads) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'))
-  && (!reads || c.sep === '|' || hasProcSub(c) || (c.depth ?? 0) > 0 || (c.grp?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean)));
+const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
+const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
+// Does anything read what THIS git read prints with `-o` / `--output` (which gitRunsProgram ignores, so such a read is otherwise a names-only form)? Fail closed, decided per git read, against the pipeline it sits in (R1-B1, R2-B1, R3-B1/B2/F1):
+// a bare runner or a fan-out (`xargs`, `parallel`) after it in the same pipeline; a runner anywhere that reads a `<` file, a here-string or an unquoted heredoc (the shell may be reading the file git wrote); a runner fed by a process substitution
+// or placed in a group, subshell, loop or branch. A runner in another pipeline (`&& cat x | sh -n`) or on a quoted heredoc of its own never sees it.
+const outputRead = (cmds, c) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
+  for (let j = cmds.indexOf(c) + 1; j < cmds.length && cmds[j].sep === '|'; j += 1) if (bareRunner(cmds[j]) || FAN_OUT_RE.test(cmds[j].raw)) return true;
+  return cmds.some((d) => bareRunner(d) && (hasProcSub(d) || (d.depth ?? 0) > 0 || (d.grp?.length ?? 0) > 0 || Object.values(d.ctl ?? {}).some(Boolean)
+    || (d.redirects ?? []).some((r) => r.op === '<' || r.op === '<<<' || (/^<<-?$/.test(r.op ?? '') && !/<<-?\s*['"\\]/.test(d.raw)))));
+};
 // #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
 // `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
-// (`feeds`: a bare shell reads what git prints, so a read that prints or writes its matches, `grep -o` / `--output`, keeps the quoted-word match: `git grep -h -o 'pipeline protect --apply' docs | sh`, R1-B1)
+// (`feeds`: something reads what git prints (outputRead), so a read that prints or writes its matches, `grep -o` / `--output`, keeps the quoted-word match: `git grep -h -o 'pipeline protect --apply' docs | sh`, R1-B1)
 const gitRunsWord = (argv, feeds) => {
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
@@ -4362,33 +4370,33 @@ const wordRuns = (c, re, feeds) => {
 
 function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
-  const reads = feeds && feedsShell(cmds, true);
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
-    if (!feeds && namesOnly(c.argv)) continue;
+    const read = outputRead(cmds, c);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, reads)) return true; 
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read)) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
 
 function findProtectApply(cmds, raw) {
   const feeds = feedsShell(cmds);
-  const reads = feeds && feedsShell(cmds, true);
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
-    if (!feeds && namesOnly(c.argv)) continue;
+    const read = outputRead(cmds, c);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, reads)) return true;
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read)) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
