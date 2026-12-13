@@ -4335,10 +4335,21 @@ const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
 // (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere;
-//     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`). Anything else keeps the quoted-word check.
+//     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
+//     setup steps end before git writes, see gitOutputAfterSetup). Anything else keeps the quoted-word check.
+const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
+// #1346: git is the last command at top level, every other command is a plain top-level `cd` / `pushd` / `mkdir` (no env, no group, loop, trap, function body, substitution or background), and the separators are only `&&`, `;`, `||`, newline.
+// Nothing on such a line can read the file git writes: the setup steps are done before git starts, and none of them registers a later reader (an EXIT trap, a `zshexit` / `TRAPEXIT` function, a background job all show up as a non-listed head or as a command with trap / fn / grp / bg set).
+// (NON_RUNNERS stays out: `rg --pre`, `man -P`, `bat --pager`, `less` start programs, `export` / `hash` change what later runs)
+const gitOutputAfterSetup = (cmds, c, raw) => {
+  if (cmds[cmds.length - 1] !== c || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
+  const top = (d) => d.depth === 0 && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean) && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && !(d.wrapperOuts?.length);
+  return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
+    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
+};
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
-  if (cmds.length === 1) return false;
+  if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
   const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
