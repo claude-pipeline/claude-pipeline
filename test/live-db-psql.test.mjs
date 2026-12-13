@@ -624,9 +624,14 @@ test('a stdin-reading shell inside a construct takes the construct\'s stdin: pip
     'cat x | foo $(bash)', 'cat x | foo <(bash)', 'cat x | foo >(bash)', 'cat x.sh | tee >(bash)',
     // R22-B1: zsh's MULTIOS (on by default) feeds a pipe AND a readable `< file` to the same stdin: a readable redirect never hides the pipe
     'cat x.sh | { bash; } < empty.txt', 'cat x.sh | bash < empty.txt', 'cat x.sh | sh -c bash < empty.txt', 'cat x | while read l; do bash; done < y.txt',
+    // R23-B1: a subshell's readable closer redirect never ends the walk (the parser cannot tell it from a lone `< f`): fail closed
+    'cat x | ( bash ) < y',
   ]) mustRefuse(line);
   for (const line of [
-    'false || "$EDITOR" notes.txt', '{ false || bash ok.sh; }', 'cat x | { grep a; }', '{ bash; } < x.sh', 'bash < x.sh', 'while read l; do echo $l; done < <(cat x.sh)',
+    'false || "$EDITOR" notes.txt', '{ false || bash ok.sh; }', 'cat x | { grep a; }', '{ bash; } < x.sh', 'bash < x.sh',
+    // R23-B1: MULTIOS merges a pipe with a redirect only on the SAME command: a readable `<` on an inner group or holder replaces the stdin it inherits from the pipe outside
+    'cat f | { { bash; } < /dev/null; }', 'cat f | { bash -c bash < x.sh; }',
+    'while read l; do echo $l; done < <(cat x.sh)',
     // a substitution that runs no shell, a text that runs no shell, a holder with a readable redirect: no pipe reaches a shell
     'echo $(date)', 'diff <(sort a) <(sort b)', 'cat x | grep $(echo a)', "bash -c 'echo hi' < x.sh", "cat x | bash -c 'grep a'", 'bash -c bash < x.sh',
   ]) mustAllow(line);
