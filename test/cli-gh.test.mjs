@@ -306,7 +306,7 @@ const afterAddFailure = (reread) => {
 };
 
 test('issues sweep: an add that threw is judged by a re-read of the label (R2-B3)', () => {
-  // failure caught: a 403 on the add (label still off) posts "the sweep put the label back" on the issue, or a landed add is reported as a release
+  // failure caught: a 403 on the add (label still off) posts "the sweep put the label back" on the issue, a landed add is reported as a release, or a hand claim made after the failure is marked as the sweep's restore
   const off = afterAddFailure('off');
   assertExit(off.r, 0);
   assert.deepEqual(off.r.json.released, [84], 'the label is off: released');
@@ -317,13 +317,23 @@ test('issues sweep: an add that threw is judged by a re-read of the label (R2-B3
   assertExit(on.r, 0);
   assert.deepEqual(on.r.json.released, []);
   assert.deepEqual(on.r.json.kept.map((k) => k.issue), [84], 'the add landed (a timeout after GitHub applied it): kept');
-  assert.equal(on.posts.length, 1, 'a landed restore for another person\'s open PR still gets its marker');
+  assert.deepEqual(on.posts, [], 'whose event the label is cannot be told after a failed add (R3-B1): no marker');
+  assert.match(on.r.json.warnings[0], /without a restore comment/);
   const unknown = afterAddFailure('throws');
   assertExit(unknown.r, 0);
   assert.deepEqual(unknown.r.json.released, []);
   assert.deepEqual(unknown.r.json.kept, []);
   assert.match(unknown.r.json.warnings[0], /unknown outcome/);
   assert.deepEqual(unknown.posts, []);
+});
+
+test('issues sweep: an open PR of the sweep\'s login still gets the marker unless the author rule would count it (R3-B3)', () => {
+  // failure caught: an open same-login PR from another repository, or by an untrusted association, skips the marker, and when it closes the author rule ignores it so the put-back is never released
+  const open = (n, over) => issueNode(n, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'sweeper' }, ...over })], OLD);
+  const nodes = [110, 111, 112].map((n) => issueNode(n, [CLOSED], OLD));
+  const { r, posts } = sweepWith(nodes, { after: { 110: open(110, {}), 111: open(111, { repository: { nameWithOwner: 'other/elsewhere' } }), 112: open(112, { authorAssociation: 'NONE' }) } });
+  assertExit(r, 0);
+  assert.deepEqual(posts.map((c) => c.route), ['repos/acme/widgets/issues/111/comments', 'repos/acme/widgets/issues/112/comments'], 'own repository + trusted + sweep login: none needed');
 });
 
 test('issues sweep: the marker is posted only for a put-back caused by an open PR of ANOTHER login (R2-B1)', () => {

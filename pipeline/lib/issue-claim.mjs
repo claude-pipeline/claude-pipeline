@@ -209,7 +209,9 @@ export function sweepClaims(gh) {
             noMarker = 'the sweep\'s own login could not be read';
           }
           if (me !== null) {
-            const others = after.closedByPullRequestsReferences.nodes.some((p) => p?.state === 'OPEN' && String(p.author?.login).toLowerCase() !== me);
+            // No marker only when the author rule would count EVERY open PR as the sweep's own (claimVerdict's filter: this repository, a trusted association, the sweep's login).
+            const own = (p) => String(p.repository?.nameWithOwner).toLowerCase() === slug.toLowerCase() && TRUSTED_AUTHORS.has(p.authorAssociation) && String(p.author?.login).toLowerCase() === me;
+            const others = after.closedByPullRequestsReferences.nodes.some((p) => p?.state === 'OPEN' && !own(p));
             noMarker = others ? null : '';
           }
         }
@@ -238,7 +240,9 @@ export function sweepClaims(gh) {
           // stays unknown
         }
         if (state === 'on') {
+          // The label is there, but a write that landed late and a hand claim made meanwhile look the same: no marker (the put-back counts as a claim).
           kept.push({ issue: n, why });
+          if (noMarker === null) noMarker = 'the label was found on after the add failed, so whose event it is cannot be told';
         } else if (state === 'off') {
           warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} and the restore (${reason}) failed, the label is off: ${clip(err)}`);
           released.push(n);
