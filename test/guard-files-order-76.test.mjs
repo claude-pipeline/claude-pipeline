@@ -198,3 +198,7 @@ allow('for F in a b; do G=$F; cp /work/x /work/$G; done');
 // Failure caught (#1268): the pre-check stopped at the space inside the quoted value (`X="x $v"`), so the two-loop copy was judged on the diagonal only and the script `x settings.sh` (which
 // writes a protected file) was run unjudged.
 deny('for v in a settings; do X="x $v"; done; for v in .sh d; do bash "$X$v"; done', { 'x settings.sh': BAD, 'settings.sh': 'echo hi' });
+// Failure caught (#1287 R1-B1): the word was cut at `(`, so `token=$(basename "$name")` read as a value with no reads and the script `task-web-dev.sh`, picked by the copy and the second loop's word, was run unjudged.
+deny(`${MANY}; for name in api web; do token=$(basename "$name"); done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-web-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R1-F1): the word was cut at the blank inside `${pfx:-a b}`, so the `$name` after it was never read and the same cross-loop script was run unjudged.
+deny(`${MANY}; for name in api web; do token=\${pfx:-a b}$name; done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-a bweb-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });

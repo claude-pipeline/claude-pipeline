@@ -3723,29 +3723,36 @@ function rsyncNamesSure(cmds, idx, ctx) {
   return true;
 }
 
-// The word of an assignment value starting at `at` in the raw text: its quoted spans kept, ended by the first unquoted blank or command separator.
+// The word of an assignment value starting at `at` in the raw text: its quoted spans kept, ended by the first unquoted blank or command separator outside a `${…}`.
+// (#1287: null when the word cannot be cut by this scan: an array or subshell `(`, a `$(` or backtick outside single quotes, or a `${` that is never closed: its callers then count every read, as the base did)
 function assignmentWord(text, at) {
   let i = at;
   let q = null;
+  let brace = 0;
   for (; i < text.length; i++) {
     const ch = text[i];
     if (q === "'") { if (ch === "'") q = null; continue; }
     if (ch === '\\') { i++; continue; }
+    if (ch === '`' || (ch === '$' && text[i + 1] === '(')) return null;
+    if (ch === '$' && text[i + 1] === '{') { brace++; i++; continue; }
+    if (brace && ch === '}') { brace--; continue; }
     if (q === '"') { if (ch === '"') q = null; continue; }
     if (ch === '"' || ch === "'") { q = ch; continue; }
-    if (/[\s;&|<>()`]/.test(ch)) break;
+    if (ch === '(') return null;
+    if (!brace && /[\s;&|<>)]/.test(ch)) break;
   }
-  return text.slice(at, i);
+  return brace ? null : text.slice(at, i);
 }
 // Why (#1263): the value of an assignment reaches collectVars with its quotes removed, so a single-quoted `token='$name'` looked like a read of `name`. The names the RAW text of every assignment of `k` reads
-// outside single quotes (an escaped `$` is a literal too), or null when that cannot be told (no plain assignment of `k` found, an array, a command substitution or a backtick in a value): every name read then counts, as it did.
+// outside single quotes (an escaped `$` is a literal too), or null when that cannot be told (no plain assignment of `k` found, `k` not an identifier, a word assignmentWord cannot cut: an array, a command substitution, a backtick, an unclosed `${`): every name read then counts, as it did.
 function readsOutsideSingleQuotes(text, k) {
+  if (!/^[A-Za-z_]\w*$/.test(k)) return null; // (#1287: a positional name from `set --` is no assignment in the text)
   const found = new Set();
   let any = false;
   for (const m of text.matchAll(new RegExp(`(?<![\\w$.\\/-])${k.replace(/\W/g, '')}\\+?=`, 'g'))) {
     any = true;
     const w = assignmentWord(text, m.index + m[0].length);
-    if (w.startsWith('(') || /\$\(|`/.test(w)) return null;
+    if (w === null) return null;
     let q = null;
     for (let i = 0; i < w.length; i++) {
       const ch = w[i];
@@ -3772,8 +3779,9 @@ function carriedLoopNames(text) {
       else if (t[0].startsWith('done')) { if (--depth < 0) break; }
       else if (t[2]) reads.add(t[2]);
       else if (t[1]) {
-        const own = [...assignmentWord(rest, t.index + t[0].length).matchAll(/\$\{?(\w+)/g)].map((r) => r[1]);
-        if (reads.has(t[1]) && (own.includes(m[1]) || own.includes(t[1]))) out.add(t[1]);
+        const word = assignmentWord(rest, t.index + t[0].length);
+        const own = word === null ? null : [...word.matchAll(/\$\{?(\w+)/g)].map((r) => r[1]);
+        if (reads.has(t[1]) && (own === null || own.includes(m[1]) || own.includes(t[1]))) out.add(t[1]);
       }
     }
   }
