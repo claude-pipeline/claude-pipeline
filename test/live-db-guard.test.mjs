@@ -1620,24 +1620,31 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     'node --env-file-if-exists .env /abs/path/pipeline.mjs live-db apply --pr 3',
     `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
     'git grep -O -e pipeline -e live-db -e apply', // #1300: the uppercase pager option still refuses
-    "git grep -h -o 'pipeline live-db apply' docs | sh", // R1-B1: -o prints the quoted match and a bare shell runs it
-    "git grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'", // R3-F1
     "git grep -h -o 'pipeline live-db apply' docs > f && sh < f", // R3-B1
-    "git grep -h -o 'pipeline live-db apply' docs > f && cat f | sh", // R4-B1
     "git grep -h -o 'pipeline live-db apply' docs > f && bash f", // R4-F1
     "git grep -h -o 'pipeline live-db apply' docs > f && . f",
     "git grep -h -o 'pipeline live-db apply' docs > f && source f",
-    "git grep -h -o 'pipeline live-db apply' docs > f && sh -c \"$(cat f)\"",
-    "sh -c \"$(git grep -h -o 'pipeline live-db apply' docs)\"",
     "{ git grep -h -o 'pipeline live-db apply' docs; } > f && sh f",
     "exec > f; git grep -h -o 'pipeline live-db apply' docs; sh f",
     "nohup git grep -h -o 'pipeline live-db apply' docs; sh nohup.out", // R5-B1
     "script -q f git grep -h -o 'pipeline live-db apply' docs; sh f",
-    "coproc git grep -h -o 'pipeline live-db apply' docs; sh <&\"${COPROC[0]}\"", // R5-F1
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);
     assert.match(r.reason, /live-db apply|job start would run/, command);
+  }
+  // Refused since the #807 visible-program rule (owner-accepted 2026-11-24): a pipe into a shell, a generated `sh -c` text or a shell reading a coprocess runs text the line does not hold, so the files guard refuses the line before the live-db-apply check names it.
+  for (const command of [
+    "git grep -h -o 'pipeline live-db apply' docs | sh", // R1-B1: -o prints the quoted match and a bare shell runs it
+    "git grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'", // R3-F1
+    "git grep -h -o 'pipeline live-db apply' docs > f && cat f | sh", // R4-B1
+    "git grep -h -o 'pipeline live-db apply' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline live-db apply' docs)\"",
+    "coproc git grep -h -o 'pipeline live-db apply' docs; sh <&\"${COPROC[0]}\"", // R5-F1
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live database: the line runs a program whose name is not written on the line/, command);
   }
 });
 
