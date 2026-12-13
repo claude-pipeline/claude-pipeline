@@ -184,6 +184,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
     "git stash push -m 'before pipeline db-refs set x'",
     "git log --grep 'pipeline protect --apply'",
+    "git log --grep='pipeline db-refs set' --output=history.txt", // #1309: --output only writes a file, like the `>` redirect already allowed
+    "git log --grep='pipeline protect --apply' --output=history.txt",
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -200,6 +202,13 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
     'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> db-refs.err',
+    // R1-B1: a data-only git read next to a shell reader that is not fed by it stays open (the base refused only the -o / --output forms)
+    "git commit -m 'Document pipeline db-refs set x' && python3 - <<'EOF'\nprint(1)\nEOF",
+    // R2-B1: a runner after `&&` that reads its own heredoc never sees git's output, even with an -o search
+    "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
+    "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
+    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
+    "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -244,11 +253,34 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
+    "git log --ext-diff --grep='pipeline db-refs set x'", // #1309: a real program option still refuses
+    "git grep -O'pipeline db-refs set x' y",
     "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2
     "GIT_PAGER='pipeline db-refs set x' git log", // R1-B3: a program-naming assignment keeps the check on its value
     'echo pipeline db-refs set --ref x | sh', // R1-F1: the words are fed to a shell
     'echo pipeline protect --apply | sh',
     "printf 'pipeline protect --apply' | bash",
+    // R1-B1: `git grep -o` prints the quoted match and a bare shell runs it (the base refused it through the -o option)
+    "git grep -h -o 'pipeline protect --apply' docs | sh",
+    "git grep -h -o 'pipeline db-refs set x' docs | sh",
+    "git grep -h -o 'pipeline protect --apply' docs > f && sh < f", // R3-B1: the shell reads the file git wrote
+    "git grep -h -o 'pipeline protect --apply' docs --output=f && sh <<< \"$(cat f)\"",
+    "git grep -h -o 'pipeline db-refs set x' docs > f && sh <<EOF\n$(cat f)\nEOF",
+    "git grep -h -o 'pipeline protect --apply' docs | xargs -I{} sh -c '{}'", // R3-F1: a fan-out runs each match
+    "git grep -h -o 'pipeline db-refs set x' docs | parallel sh -c {}",
+    "git log --output=/dev/stdout --grep='pipeline protect --apply' | sh",
+    // R4-B1 / R4-F1: any later command can read the file git wrote, or the text a substitution / group / exec redirect captured: one rule, no shapes
+    "git grep -h -o 'pipeline protect --apply' docs > f && cat f | sh",
+    "git grep -h -o 'pipeline protect --apply' docs > f && bash f",
+    "git grep -h -o 'pipeline protect --apply' docs > f && . f",
+    "git grep -h -o 'pipeline db-refs set x' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline protect --apply' docs)\"",
+    "{ git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
+    "exec > f; git grep -h -o 'pipeline protect --apply' docs; sh f",
+    // R5-B1 / R5-F1: a wrapper moves git's stdout to a file or a pipe the terminal check does not see
+    "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
+    "script -q f git grep -h -o 'pipeline protect --apply' docs; sh f",
+    "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

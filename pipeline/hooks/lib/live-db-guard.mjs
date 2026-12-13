@@ -395,7 +395,14 @@ const WRITE_OPS = new Set(['>', '>>', '>|', '>&', '&>', '&>>', '<>']);
 const writesFile = (c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && r.target !== '/dev/null' && !/^&(?:\d+|-)$/.test(r.target ?? ''));
 // a search or git read that runs a program (rg --pre, ack/ag --pager, git --ext-diff / --textconv / --output / -o / -O / --open-files-in-pager) or that runs under an env assignment (GIT_EXTERNAL_DIFF, PAGER…) can make a request
 // (git takes any unambiguous abbreviation of a long option, so a two-letter prefix of one is refused too)
-const PROGRAM_OPTION_GIT = ['output', 'output-directory', 'ext-diff', 'textconv', 'open-files-in-pager'];
+// (`--output` / `--output-directory` / `-o` only WRITE a file or format output: they stay in runsProgram so a file-writing line is no no-request mention, but gitRunsProgram leaves them out, #1309 #1300)
+const PROGRAM_OPTION_GIT = ['ext-diff', 'textconv', 'open-files-in-pager'];
+const WRITE_OPTION_GIT = ['output', 'output-directory'];
+const gitOptionIn = (args, longs, short) => args.some((a) => (a.startsWith('--') ? a.length > 3 && longs.some((o) => o.startsWith(a.slice(2).split('=')[0])) : short.test(a)));
+// the git options that RUN a program (a diff driver, a textconv filter, a pager): the only ones that make a git read a runner for the files-policy names-only checks
+export const gitRunsProgram = (argv) => gitOptionIn(argv.slice(1), PROGRAM_OPTION_GIT, /^-[A-Za-z0-9]*O/);
+// (an option that makes git write a file: `--output` / `--output-directory` / `-o`)
+export const gitWritesOutput = (argv) => gitOptionIn(argv.slice(1), WRITE_OPTION_GIT, /^-[A-Za-z0-9]*o/);
 export const runsProgram = (c) => {
   const n = commandName(c.argv[0]);
   const args = c.argv.slice(1);
@@ -404,7 +411,8 @@ export const runsProgram = (c) => {
   if (n === 'ack' || n === 'ag') return args.some((a) => /^(?:--|-|\+)p(?:a(?:g(?:er?)?)?)?(?:=|$)/.test(a));
   // (sort writes with -o / --output and runs --compress-program; a cluster holding o is refused too)
   if (n === 'sort') return args.some((a) => (a.startsWith('--') ? a.length > 2 && ['output', 'compress-program'].some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*o/.test(a)));
-  if (n === 'git') return args.some((a) => (a.startsWith('--') ? a.length > 3 && PROGRAM_OPTION_GIT.some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*[oO]/.test(a)));
+  // (`git grep -o` is --only-matching: it prints, never writes, so a grep for the hostname stays a no-request line, R1-B2; `--output` and every other subcommand's `-o` still count)
+  if (n === 'git') return gitRunsProgram(c.argv) || (gitReadSub(c.argv) === 'grep' ? gitOptionIn(args, WRITE_OPTION_GIT, /(?!)/) : gitWritesOutput(c.argv));
   return false;
 };
 // the git subcommand after the global options that only move or quiet it (`-C dir`, `--no-pager`); `-c`, `--exec-path`, `--config-env` and any other option stay unread (null: not a read)
