@@ -555,10 +555,10 @@ test('file-deadline preload registers each file as it starts and as it ends: wit
 
 test('stopOverdueFiles stops a file past the limit together with the child it started: a stuck file must not keep a shared machine busy (#717)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
+  const stopFile = join(dir, 'stop'); // cleanup's private way to end the child: a pid signal could hit an unrelated program that was handed the pid after the tree stop
   let parent;
   try {
     const childPidFile = join(dir, 'child.pid');
-    const stopFile = join(dir, 'stop'); // cleanup's private way to end the child: a pid signal could hit an unrelated program that was handed the pid after the tree stop
     const script = join(dir, 'stuck.mjs');
     writeFileSync(script, [
       "import { spawn } from 'node:child_process';",
