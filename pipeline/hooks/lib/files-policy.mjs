@@ -3765,22 +3765,29 @@ function readsOutsideSingleQuotes(text, k) {
   }
   return any ? found : null;
 }
-// The text of an assignment value that starts with a `(` / `$(` / backtick substitution: up to the paren (or backtick) that closes it, or null when none does.
+// The text of an assignment value that holds a `(` / `$(` / backtick substitution: to the end of its word, where a `)` inside quotes or at a nested depth does not close it.
+// (#1287: null when it cannot be followed: unclosed, a heredoc, a backslash-escaped backtick, a `$(` inside double quotes: every read then counts)
 function substitutionSpan(text, at) {
   let depth = 0;
   let tick = false;
   let q = null;
   for (let i = at; i < text.length; i++) {
     const ch = text[i];
-    if (ch === '\\') { i++; continue; }
-    if (q) { if (ch === q) q = null; continue; }
-    if (!depth && !tick && (ch === '"' || ch === "'")) { q = ch; continue; }
-    if (ch === '`') tick = !tick;
+    if (q === "'") { if (ch === "'") q = null; continue; }
+    if (ch === '\\') { if (text[i + 1] === '`') return null; i++; continue; }
+    if (ch === '<' && text[i + 1] === '<') return null;
+    if (q === '"') {
+      if (ch === '"') q = null;
+      else if (ch === '`' || (ch === '$' && text[i + 1] === '(')) return null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '`') tick = !tick;
     else if (ch === '(') depth++;
-    else if (ch === ')' && --depth <= 0 && !tick) return text.slice(at, i + 1);
-    else if (!depth && !tick && /[\s;&|]/.test(ch)) return text.slice(at, i);
+    else if (ch === ')') { if (depth === 0) return tick ? null : text.slice(at, i); depth--; }
+    else if (!depth && !tick && /[\s;&|<>]/.test(ch)) return text.slice(at, i);
   }
-  return null;
+  return depth || tick || q ? null : text.slice(at);
 }
 // Why (#1264): a loop that writes a protected file through a name it copies from its own variable AFTER the use (`for F in a b; do <write using $G>; G=$F; done`) writes the joined words on the second pass
 // (G holds the previous pass's word), but G followed the one pin of F per reading, so only the diagonal was judged. The names a loop body assigns from the loop variable (or from themselves) after reading them

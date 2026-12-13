@@ -204,3 +204,5 @@ deny(`${MANY}; for name in api web; do token=$(basename "$name"); done; for name
 deny(`${MANY}; for name in api web; do token=\${pfx:-a b}$name; done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-a bweb-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
 // Failure caught (#1287 R2-B1): a `$(…)` re-assignment of a name the loop body already read made it "carried" even though the substitution reads no variable: the everyday `tmp=$(mktemp)` after `cp "$file" "$tmp"` was refused.
 allow('for file in a b; do cp "$file" "$tmp"; tmp=$(mktemp); done');
+// Failure caught (#1287 R2-B1 follow-up): a `)` inside quotes ended the substitution's span early, so `$F` after it was not read and `G=$(echo ")" $F)` (a copy of the loop word, carried to the next pass) stopped counting as carried.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); done`);
