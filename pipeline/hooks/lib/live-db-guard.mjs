@@ -1411,6 +1411,9 @@ const holderOf = (c, k, cmds) => {
   }
   return undefined;
 };
+// whether a construct (or holder command) is itself the target of a pipe: its `sep` is a pipe and was not merely inherited from the construct around it (the first command inside a group carries the group's own `sep`,
+// so the inner group of `cat f | { { bash; } < x; }` shows `|` too: it is inherited when no command of the parent comes before the construct's first command)
+const pipedItself = (sepOwner, first, parent, cmds) => PIPE_SEP.test(sepOwner.sep ?? '') && !(parent && !cmds.slice(0, cmds.indexOf(first)).some((d) => (d.up ?? []).includes(parent)));
 const stdinInherited = (c, cmds, seen = new Set()) => {
   if (seen.has(c)) return false;
   seen.add(c);
@@ -1421,12 +1424,13 @@ const stdinInherited = (c, cmds, seen = new Set()) => {
     if (up[k].kind === 'text') {
       const h = holderOf(c, k, cmds);
       const own = (h?.redirects ?? []).filter(stdinFd);
-      if (own.length && !own.every((r) => stdinRedirectReadable(r))) return true;
-      if (own.length && PIPE_SEP.test(h?.sep ?? '')) return true; // (R22-B1: zsh's MULTIOS feeds the holder's pipe AND its `< file`: a readable redirect never ends the walk)
+      // (R23-B1: zsh's MULTIOS merges a pipe with a redirect only on the SAME command: the holder's own pipe plus its readable `< file` both feed it, but a readable `< file` with no pipe on the holder replaces everything outside)
+      if (own.length) return !own.every((r) => stdinRedirectReadable(r)) || pipedItself(h, h, up[k - 1], cmds);
     }
     const cl = closers.get(up[k]);
     if (cl) {
-      if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true; // (R22-B1: a readable one never ends the walk: zsh's MULTIOS, on by default, feeds a pipe into the construct AND its `< file`)
+      if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true;
+      if (!cl.sub) return pipedItself(up[k], cmds.find((d) => (d.up ?? []).includes(up[k])), up[k - 1], cmds); // (R23-B1: MULTIOS feeds the construct's own pipe AND its `< file`; a readable one with no pipe on the construct replaces the stdin it inherits and ends the walk)
     }
     if (PIPE_SEP.test(up[k].sep ?? '')) return true;
   }
@@ -1443,8 +1447,9 @@ const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
   if (lineOpensHiddenFd(cmds)) return true;
   const into = (c.redirects ?? []).filter(stdinFd);
-  if (into.length) return !into.every((r) => stdinRedirectReadable(r)) || PIPE_SEP.test(c.sep ?? ''); // (R22-B1: under MULTIOS a pipe into the shell and its own `< file` both feed it)
-  return PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds);
+  const piped = pipedItself(c, c, (c.up ?? []).at(-1), cmds); // (a first command in a group carries the group's `sep`: that pipe is judged by the walk, at the group's level)
+  if (into.length) return !into.every((r) => stdinRedirectReadable(r)) || piped; // (R22-B1: under MULTIOS a pipe into the shell and its own `< file` both feed it)
+  return piped || stdinInherited(c, cmds);
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
@@ -1557,7 +1562,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
-    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) || PIPE_SEP.test(c.sep ?? '') : PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds))) return UNREADABLE;
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) || pipedItself(c, c, (c.up ?? []).at(-1), cmds) : pipedItself(c, c, (c.up ?? []).at(-1), cmds) || stdinInherited(c, cmds))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
