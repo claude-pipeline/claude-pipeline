@@ -23,6 +23,8 @@ import { STATE_VERSION_CAP_LOW, STATE_VERSION_CLAUDE, STATE_VERSION_DEFERRAL, ST
 import { askSummary, issuedRoundVariant, longReviewOf, processReviewSummary, recommendedWords, roundsFrom } from '../lib/round-ask.mjs';
 import { postMaxApply, fixRoundFiles, fixRoundScope, mergeInIneligible } from '../lib/fix-verify.mjs';
 import { baseConfigAt } from '../lib/config.mjs';
+import { parseRemote } from '../lib/remote-url.mjs';
+import { wholePrOwed } from '../lib/review-route.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } from '../lib/round-status.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
@@ -402,6 +404,10 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
     // A PR whose GitHub base is another branch (a stacked PR) can merge that branch in and restore the tree; its diff is measured against that base, not the default branch the content hash uses here: refused.
     const base = prBaseBranch(gh.prView(pr, ['baseRefName']), root, config);
     if (base.untrusted !== null || base.branch !== hashBranch(root, config)) return null;
+    // The base is read from `origin`: it must be the repository the PR targets (a fork checkout's origin has a main of its own that stays at the old fork point); either side unreadable refuses.
+    const target = gh.repo().slug.toLowerCase();
+    const origin = parseRemote(git(['remote', 'get-url', 'origin'], o).trim());
+    if (origin === null || origin.slug.toLowerCase() !== target) return null;
     const head = headSha(o);
     const tree = revParse(`${head}^{tree}`, o);
     const rounds = state.rounds ?? [];
@@ -409,11 +415,15 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
     const same = (r) => {
       if (r.baseOnly === true || typeof r.toHead !== 'string' || r.toHead === '') return false;
       try { if (revParse(`${r.toHead}^{tree}`, o) !== tree) return false; } catch { return false; } // (a head this clone no longer holds proves nothing)
-      const upTo = { ...state, rounds: rounds.slice(0, rounds.indexOf(r) + 1) };
+      const at = rounds.indexOf(r) + 1;
+      const upTo = { ...state, rounds: rounds.slice(0, at) };
       if (staleFableRounds(upTo, gate).length > 0 || staleSubstituteFableRounds(upTo, gate).length > 0 || reviewerProofProblems(upTo, gate).length > 0 || substituteEscalationProblem(upTo) !== null) return false;
+      // The prefix drops a later round that recorded the rise to high, and with it the point where the whole-PR review became due: a whole-PR pass at or before that rise never satisfied it, so the rise (an Opus substitute before it,
+      // and the rising round's own pass set aside) still owes a whole-PR round the restored tree did not get.
+      if (rounds.slice(at).some((later, k) => wholePrOwed({ ...state, rounds: [...rounds.slice(0, at + k), { ...later, wholePr: false }] }))) return false;
       if (hash === null) {
         const refresh = refreshBaseRef(root, config);
-        if (refresh.usesRemoteRef && !refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale origin/<default> could authorize a split the PR now undoes; the catch below answers null)
+        if (!refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale or missing origin/<default> could authorize a split the PR now undoes; the catch below answers null)
         hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head }, o);
       }
       if (r.contentHashAtToHead !== hash) return false;

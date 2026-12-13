@@ -2,15 +2,18 @@
 // `head: false` leaves origin/HEAD unset (the remote still answers `git ls-remote --symref origin HEAD`, until the test breaks the URL); the bare dir is removed with the test.
 // git >= 2.48 creates refs/remotes/origin/HEAD on every fetch (remote.origin.followRemoteHEAD defaults to "create"), older git does not, so for `head: false` the symref is deleted after the fetch
 // (--no-deref: a plain `update-ref -d` follows it and deletes origin/main instead) and followRemoteHEAD=never stops later fetches re-creating it (old git ignores the key). Same state on every git version.
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export function addOrigin(t, repo, { head = true, branch = 'main' } = {}) {
-  const bare = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-origin-')));
-  t.after(() => rmSync(bare, { recursive: true, force: true }));
+// `slug` (owner/name): the origin URL names that repository (file:///<tmp>/<owner>/<name>.git), so code that compares origin with the repository GitHub reports sees the same one.
+export function addOrigin(t, repo, { head = true, branch = 'main', slug = null } = {}) {
+  const top = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-origin-')));
+  t.after(() => rmSync(top, { recursive: true, force: true }));
+  const bare = slug === null ? top : join(top, `${slug}.git`);
+  if (slug !== null) mkdirSync(join(top, slug.split('/')[0]), { recursive: true });
   repo.git(['init', '-q', '--bare', '-b', branch, bare]);
-  repo.git(['remote', 'add', 'origin', bare]);
+  repo.git(['remote', 'add', 'origin', slug === null ? bare : `file://${bare}`]);
   repo.git(['push', '-q', 'origin', branch]);
   repo.git(['fetch', '-q', 'origin']);
   if (head) repo.git(['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${branch}`]);

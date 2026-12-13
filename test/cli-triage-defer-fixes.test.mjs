@@ -793,6 +793,7 @@ function blockingLoop(w) {
   const h2 = build(2, w.head, h1);
   return { h1, h2, h3: w.revert(h2, h1) };
 }
+const withOrigin = (t, w) => addOrigin(t, w.repo, { slug: w.slug });
 const ownerWord = (t, w, ids, word = 'follow-up') => {
   const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
   assertExit(asked, 0, asked.stderr + asked.stdout);
@@ -818,6 +819,7 @@ test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier re
   // Failure caught: with the fixes marked implemented, "split the PR" has no path, and the owner pays a counted round for a tree a round already reviewed.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   const counted = (r) => !r.baseOnly && !r.resolutionOnly && !r.fableRefresh && !r.catchUp;
   assert.equal(w.cli(['state', 'outcome']).json.clean, false, 'before: the last round reviewed the fixes');
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the state before the rulings
@@ -869,6 +871,7 @@ test('owner-ruling (#1146): without the owner\'s recorded word nothing is deferr
   // Failure caught: the agent (not the owner) splits the PR by calling owner-ruling with a quote of its own.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   const before = w.stateText();
   const noWord = ruleOne(w, 2, 'R2-B1', 'R2-B1: follow-up');
   assert.equal(noWord.code, 1, noWord.stdout);
@@ -880,6 +883,7 @@ test('owner-ruling (#1146): a marked-implemented item of the reverted range left
   // Failure caught: R1-B1 stays `implemented: true` while its fix is gone; the review then reads clean and the blocker merges unfixed, recorded as fixed.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   const before = w.stateText();
   const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1']);
   assert.equal(asked.code, 1, asked.stdout);
@@ -899,6 +903,7 @@ test('owner-ruling (#1146): a marked-implemented item of the reverted range left
 test('owner-ruling (#1146): a deferral whose built mark was only ever local survives `state show --pr`', (t) => {
   // Failure caught: the ACCEPT was published before its fix was built; the mark and its removal both happen between publications (local `implemented: false`, published: no key), and `state show` restores the published ACCEPT over the owner's deferral.
   const w = roundWorld(t);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
   assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // published as an unbuilt ACCEPT
@@ -943,7 +948,7 @@ test('owner-ruling (#1146): a commit that lands while the base ref is refreshed 
   // Failure caught: the coverage round pairs the verified head with the content hash of whatever HEAD is after the network fetch, so a commit made during the fetch is covered without a review.
   const w = roundWorld(t);
   blockingLoop(w);
-  const bare = addOrigin(t, w.repo);
+  const bare = addOrigin(t, w.repo, { slug: w.slug });
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
   assertExit(ruleOne(w, 2, 'R2-B1', quote), 0); // (the last ruling is the one that records the coverage)
   // main gets one more commit on the remote only; the fetch of the last ruling brings it in and a hook commits on the branch at that moment
@@ -970,6 +975,7 @@ test('owner-ruling (#1146): one answer for both fixes at round 1\'s tree does no
   // Failure caught: the batch approval carries no restoration target, so after R1-B1 is deferred at round 1's tree the same answer defers R2-B1 at round 2's tree and leaves fix 1 in the PR with its blocker deferred.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
   const first = ruleOne(w, 1, 'R1-B1', quote);
   assertExit(first, 0, first.stderr + first.stdout);
@@ -1001,10 +1007,67 @@ test('owner-ruling (#1146): a failed base fetch does not let a stale origin/main
   splitNotOffered(w, 'base ref not refreshed');
 });
 
+// cp #1146 round 3 (R3-B1, R3-B2, R3-B3): the proof counts only against the PR's own base, freshly read, and the history's high-risk rise point.
+test('owner-ruling (#1146): a failed fetch with no origin/main ref left does not let a local main authorize the split', (t) => {
+  // Failure caught: with no refs/remotes/origin/main the hash and fork-point proofs fall back to a local main that is still at round 1's base while the PR merged newer main in, so the failed fetch is treated as "nothing to refresh" and the split is recorded.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  addOrigin(t, w.repo);
+  breakOrigin(w.repo);
+  w.repo.git(['update-ref', '-d', 'refs/remotes/origin/main']);
+  splitNotOffered(w, 'origin/main missing and the fetch failing');
+});
+
+test('owner-ruling (#1146): an origin that is not the repository the PR targets does not authorize the split', (t) => {
+  // Failure caught: in a fork checkout origin is the contributor's fork, whose main stays at the old fork point, so the fetch succeeds and both proofs measure against a base the upstream PR does not have.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  addOrigin(t, w.repo, { slug: 'someone-else/fork' });
+  splitNotOffered(w, 'origin is another repository than the one gh reports');
+});
+
+test('owner-ruling (#1146): a PR repository gh cannot report does not authorize the split', (t) => {
+  // Failure caught: the origin/target comparison treats an unreadable `repo view` as "no difference" and the split goes through unchecked.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  addOrigin(t, w.repo, { slug: w.slug });
+  w.fake.setScript([{ match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'main', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim(), id: 'PR_node_7' } }]);
+  splitNotOffered(w, 'repo view unreadable');
+});
+
+test('owner-ruling (#1146): a high-risk rise recorded after the restored round keeps the whole-PR passes before it from satisfying the escalation', (t) => {
+  // Failure caught: the prefix up to the restored round drops the round that recorded the rise to high, so wholePrOwed sees no rise and round 2's medium-risk whole-PR pass (after round 1's Opus substitute) clears the escalation; the later whole-PR round then satisfies the full-history gate for a tree it did not read.
+  const w = roundWorld(t, { max: 2 });
+  const build = (n, from, to) => {
+    assertExit(w.codex(n, findingsOf([blocking(`Blocker ${n}`)], []), { from, to }), 0);
+    assertExit(w.judge(n, { [`R${n}-B1`]: ['ACCEPT'] }), 0);
+    w.repo.write(`src/fix${n}.js`, `export const fix${n} = ${n};\n`);
+    const fixed = w.repo.commit(`fix ${n}`);
+    assertExit(w.cli(['state', 'mark-implemented', '--ids', `R${n}-B1`]), 0);
+    return fixed;
+  };
+  const h1 = build(1, w.base, w.head);
+  const h2 = build(2, w.head, h1);
+  const h3 = build(3, h1, h2);
+  w.revert(h3, h2); // (round 2's reviewed tree: the fixes of rounds 2 and 3 are out)
+  w.edit((s) => {
+    s.maxRisk = 'high';
+    Object.assign(s.rounds[0], { risk: 'medium', substitute: { agent: 'substitute-opus' } });
+    Object.assign(s.rounds[1], { risk: 'medium', wholePr: true });
+    Object.assign(s.rounds[2], { risk: 'high' });
+  });
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1,R3-B1']);
+  assert.equal(asked.code, 1, `the request is not offered: ${asked.stdout}${asked.stderr}`);
+  assert.match(asked.json.reason, /no owner ruling can be recorded/);
+  assert.equal(w.stateText(), before, 'state untouched');
+});
+
 test('owner-ruling (#1146): a restored round is not covered by a pass that read another tree once the floor rises past its proof', (t) => {
   // Failure caught: after the split, a raised Fable floor finds round 1's proof stale but round 2's whole-PR pass (which read a tree without the restored code) clears it at the gate, so the restored code goes out on a below-floor proof.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   w.edit((s) => {
     Object.assign(s.rounds[0], { fableRequired: true, arbiter: { proofOk: true }, modelProof: { models: { 'claude-fable-5-2': 1 } } });
     Object.assign(s.rounds[1], { fableRequired: true, arbiter: { proofOk: true, scope: 'whole-pr' }, modelProof: { models: { 'claude-fable-5-3': 1 } } });
@@ -1067,6 +1130,7 @@ test('owner-ruling (#1146): an answer given at round 1\'s tree does not apply on
   // Failure caught: the digest names only the restored round's number, so a rebuilt round 1 with the same finding text but a different verified tree reuses the old answer.
   const w = roundWorld(t);
   blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
   w.repo.git(['reset', '-q', '--hard', w.head]);
   w.repo.write('src/rebuilt.js', 'export const rebuilt = 1;\n');
