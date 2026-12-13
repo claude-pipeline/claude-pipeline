@@ -326,7 +326,7 @@ function renderSections(state, { outcome, built, followups = [], modelProofs = [
 }
 
 // The generated line summarySections writes last in the sections (its `ciNote`) for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`.
-// ONE formatter writes it (`P summary`), and the readers (the carry in `P summary`, the record-only write fallback in run-progress.mjs) take it back only from the END of the sections,
+// ONE formatter writes it (`P summary`), and the readers (the carry in `P summary` and `P comment --kind summary`, which pass it back as `ciNote`; the record-only write fallback in run-progress.mjs) take it back only from the END of the sections,
 // and only when the formatter would write that very line again (so a reader cannot drift from the writer).
 const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
 const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';

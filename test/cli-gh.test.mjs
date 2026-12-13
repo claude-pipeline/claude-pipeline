@@ -236,10 +236,11 @@ function stateRepo() {
   return repo;
 }
 
-const commentWorld = (existing = []) => createFakeGh([
+// `reads`: one comment list per read of the PR's comments (the last repeats), for a test where the comment changes between two reads
+const commentWorld = (existing = [], reads) => createFakeGh([
   REPO, ME,
   { match: '^pr view 4 --json', stdoutJson: { title: 'Add widget', headRefName: 'feat/w', baseRefName: 'main', headRefOid: 'a'.repeat(40) } },
-  { match: 'issues/4/comments --paginate', stdoutJson: existing },
+  { match: 'issues/4/comments --paginate', ...(reads ? { stdoutJsonSeq: reads } : { stdoutJson: existing }) },
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/(\\d+) ', stdoutJson: { id: 21, html_url: 'https://x/21' } },
   { match: '^api -X POST repos/acme/widgets/issues/4/comments ', stdoutJson: { id: 77, html_url: 'https://x/77' } },
 ]);
@@ -326,18 +327,20 @@ test('comment summary: keeps the run record a checkpoint wrote (tasks survive) a
 });
 
 // Failure caught (#1259): `P comment --kind summary` re-rendered the sections without the ready-PR push line `P summary` wrote last, so the heads it named were lost and a later `P summary` with a
-// quieter CI check had nothing to carry.
-test('comment summary: keeps the ready-PR push line the earlier summary ended with, and adds none when there was none (#1259)', () => {
+// quieter CI check had nothing to carry. The line comes from the writer's re-read, not the first read: a head a concurrent `P summary` added in between is kept too.
+test('comment summary: keeps the ready-PR push line from the writer\'s re-read, and adds none when there was none (#1259)', () => {
   const repo = stateRepo();
   const rec = emptyRecord({ repo: 'acme/widgets', pr: 4, branch: 'feat/w', baseRef: 'main' });
-  const pushLine = readyLine(['0123456789ab', 'fedcba987654']);
-  const sentBody = (sections) => {
-    const fake = commentWorld([{ id: 21, body: `${MARKERS.summary}\n\n${sections}\n\n${encodeRecord(rec)}`, user: { login: 'me' } }]);
+  const oneHead = readyLine(['0123456789ab']);
+  const twoHeads = readyLine(['0123456789ab', 'fedcba987654']);
+  const comment = (sections) => ({ id: 21, body: `${MARKERS.summary}\n\n${sections}\n\n${encodeRecord(rec)}`, user: { login: 'me' } });
+  const sentBody = (...reads) => {
+    const fake = commentWorld([], reads.map((sections) => [comment(sections)]));
     assertExit(cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'awaiting-owner-merge'], { repo, fake }), 0);
     const body = JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH')).stdin).body;
     return body.replace(/\n*<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->\s*$/, '');
   };
-  assert.ok(sentBody(`### Outcome\n\n**merged**\n\n${pushLine}`).endsWith(`\n\n${pushLine}`), 'the push line is still the last line of the sections');
+  assert.ok(sentBody(`### Outcome\n\n**merged**\n\n${oneHead}`, `### Outcome\n\n**merged**\n\n${twoHeads}`).endsWith(`\n\n${twoHeads}`), 'the re-read two-head line is the last line of the sections');
   assert.doesNotMatch(sentBody('### Outcome\n\n**merged**'), /Pushed to the ready PR/);
 });
 
