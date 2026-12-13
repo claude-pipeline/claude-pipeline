@@ -1620,6 +1620,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     'node --env-file-if-exists .env /abs/path/pipeline.mjs live-db apply --pr 3',
     `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
     'git grep -O -e pipeline -e live-db -e apply', // #1300: the uppercase pager option still refuses
+    "git grep -h -o 'pipeline live-db apply' docs | sh", // R1-B1: -o prints the quoted match and a bare shell runs it
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);

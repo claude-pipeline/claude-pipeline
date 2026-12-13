@@ -202,6 +202,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
     'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> db-refs.err',
+    // R1-B1: a data-only git read next to a shell reader that is not fed by it stays open (the base refused only the -o / --output forms)
+    "git commit -m 'Document pipeline db-refs set x' && python3 - <<'EOF'\nprint(1)\nEOF",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -230,6 +232,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'echo pipeline db-refs set --ref x | sh', // R1-F1: the words are fed to a shell
     'echo pipeline protect --apply | sh',
     "printf 'pipeline protect --apply' | bash",
+    // R1-B1: `git grep -o` prints the quoted match and a bare shell runs it (the base refused it through the -o option)
+    "git grep -h -o 'pipeline protect --apply' docs | sh",
+    "git grep -h -o 'pipeline db-refs set x' docs | sh",
+    "git log --output=/dev/stdout --grep='pipeline protect --apply' | sh",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

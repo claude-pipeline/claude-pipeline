@@ -401,6 +401,8 @@ const WRITE_OPTION_GIT = ['output', 'output-directory'];
 const gitOptionIn = (args, longs, short) => args.some((a) => (a.startsWith('--') ? a.length > 3 && longs.some((o) => o.startsWith(a.slice(2).split('=')[0])) : short.test(a)));
 // the git options that RUN a program (a diff driver, a textconv filter, a pager): the only ones that make a git read a runner for the files-policy names-only checks
 export const gitRunsProgram = (argv) => gitOptionIn(argv.slice(1), PROGRAM_OPTION_GIT, /^-[A-Za-z0-9]*O/);
+// (an option that makes git write a file: `--output` / `--output-directory` / `-o`)
+export const gitWritesOutput = (argv) => gitOptionIn(argv.slice(1), WRITE_OPTION_GIT, /^-[A-Za-z0-9]*o/);
 export const runsProgram = (c) => {
   const n = commandName(c.argv[0]);
   const args = c.argv.slice(1);
@@ -409,7 +411,8 @@ export const runsProgram = (c) => {
   if (n === 'ack' || n === 'ag') return args.some((a) => /^(?:--|-|\+)p(?:a(?:g(?:er?)?)?)?(?:=|$)/.test(a));
   // (sort writes with -o / --output and runs --compress-program; a cluster holding o is refused too)
   if (n === 'sort') return args.some((a) => (a.startsWith('--') ? a.length > 2 && ['output', 'compress-program'].some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*o/.test(a)));
-  if (n === 'git') return gitRunsProgram(c.argv) || gitOptionIn(args, WRITE_OPTION_GIT, /^-[A-Za-z0-9]*o/);
+  // (`git grep -o` is --only-matching: it prints, never writes, so a grep for the hostname stays a no-request line, R1-B2; `--output` and every other subcommand's `-o` still count)
+  if (n === 'git') return gitRunsProgram(c.argv) || (gitReadSub(c.argv) === 'grep' ? gitOptionIn(args, WRITE_OPTION_GIT, /$^/) : gitWritesOutput(c.argv));
   return false;
 };
 // the git subcommand after the global options that only move or quiet it (`-C dir`, `--no-pager`); `-c`, `--exec-path`, `--config-env` and any other option stay unread (null: not a read)
