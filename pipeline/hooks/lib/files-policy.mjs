@@ -4402,8 +4402,37 @@ function jobInner(cmd) {
 const SHEBANG_PROGRAM = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(\S+)/;
 const INTERP_PROGRAM = /^(?:node|nodejs|deno|bun|tsx|ts-node|python[\d.]*|ruby|perl|php)$/;
 // Program text that names a protected path next to something that writes, moves or deletes.
-const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
+const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|chown|\b[fl]?utimes?(?:Sync)?\b|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
 const WRITE_HINT = new RegExp(`${WRITE_WORDS}|open(?:Sync)?\\s*\\(|\\blink(?:Sync)?\\s*\\(|\\bhardlink_to\\s*\\(`, 'i'); // (`openSync(p, 'w')` truncates as `open(` does, #1141; `linkSync(src, p)` / `os.link(` / `Path.hardlink_to(` hard-link onto p, #1142; `\b` keeps `readlink(` out)
+// #1143: JavaScript has no redirect operator, so in JavaScript-family program text the `>` of an arrow `=>` or a comparison (`.filter(row => row.active)`, `n > 0`) is no write. The redirect leg is dropped (every `>` neutralised) only for an
+// ALLOWLIST of text: run by a JS interpreter (its own name, or the shebang's) from a file NAMED as JavaScript (a .js/.mjs/.cjs/.ts/.mts/.cts/.jsx/.tsx extension or none: Bun runs a .sh file as shell), whose every import / export-from / require
+// names fs, path, url, os, util (bare or `node:`, `fs/promises`) or a .json file (anything else may run a shell or write for the program), with no dynamic `import(`, no `flag` / `flags` option word (`{flag: 'w+'}` truncates what readFileSync
+// reads), and none of the words below (an extra fail-closed layer). Every other write word still applies; shell and every other language keep the full rule (`echo x => f` writes there).
+const JS_INTERP = /^(?:node|nodejs|deno|bun|tsx|ts-node)$/;
+const JS_FILE_EXT = /^(?:\.(?:[cm]?[jt]s|[jt]sx))?$/i;
+const JS_PLAIN_MODULE = /^(?:(?:node:)?(?:fs(?:\/promises)?|path|url|os|util)|.*\.json)$/;
+const JS_REACHES_OTHER = /child_process|\bexec|\bspawn|\bfork\b|\bshelljs\b|\bBun\b|\bDeno\b|\$\s*`|\bflags?\b|\b(?:eval|Function|vm|binding|dlopen|createRequire|Worker|globalThis|global)\b|\bprocess\s*\[|\\u/;
+function jsModulesPlain(text) {
+  for (const m of text.matchAll(/\brequire\b(?!\s*\(\s*(?:'([^'\\+]*)'|"([^"\\+]*)")\s*\))|\brequire\s*\(\s*(?:'([^'\\+]*)'|"([^"\\+]*)")\s*\)/g)) {
+    const mod = m[3] ?? m[4];
+    if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
+  }
+  for (const m of text.matchAll(/\bimport\b(?=([\s\S]{0,300}))/g)) { // (a lookahead: the match is the word alone, so the next `import` inside the text is examined too;`import.meta`, `import 'm'`, `import x from 'm'`, `import {a, b} from "m"`; `import(` and every other shape fail)
+    const q = text[m.index - 1];
+    if ((q === "'" || q === '"' || q === '`') && text[m.index + 6] === q) continue; // (R3-B1: the whole string literal 'import' / "import" / `import`, as in `.filter(r => r.kind === 'import')`; any other mention of the word still fails closed)
+    if (/^\s*\.\s*meta\b/.test(m[1])) continue;
+    const spec = /^\s*(?:[\w$*\s,{}]*?\bfrom\s*)?(?:'([^'\\+]*)'|"([^"\\+]*)")/.exec(m[1]);
+    const mod = spec?.[1] ?? spec?.[2];
+    if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
+  }
+  for (const m of text.matchAll(/\bfrom\s*(?:'([^'\\]*)'|"([^"\\]*)")/g)) if (!JS_PLAIN_MODULE.test(m[1] ?? m[2])) return false; // (`export * from 'm'`)
+  return true;
+}
+function writeHintIn(text, interp, file) {
+  const base = String(file ?? '').split(/[\\/]/).pop();
+  const js = JS_INTERP.test(interp ?? '') && JS_FILE_EXT.test(/\.[^.]*$/.exec(base)?.[0] ?? '') && !JS_REACHES_OTHER.test(text) && jsModulesPlain(text);
+  return WRITE_HINT.test(js ? text.replace(/=>/g, '= ').replace(/>(?!\s*(?:['"]\s*)?[~/.$]|\s*`[~/.])/g, ' ') : text); // (the `>` of an arrow `=>` is never a redirect, whatever the callback returns: a regex literal, a path-shaped string; a `>` that a path-like start follows stays, with or without an opening quote: a `.mjs` holding the shell line `echo x > ~/f` is still a redirect to the line's readers; `> '2026-01-01'` and a template literal's `${` are comparisons / strings)
+}
 // Item 5: an inline node -e / -p program that can only READ is described by an ALLOWLIST (no write-hint blocklist can name everything node can do): no run-time part, no word that reaches the process or loads code, every call on a short read-only list,
 // `require(` with one literal module. A program that is anything else keeps the rule for any text that names a protected file.
 const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Reflect|globalThis|global|this|vm|binding|eval|Function|child_process)\b/;
@@ -4840,9 +4869,11 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     return r.decision === 'deny' ? deny(`the input ${sf.file} would run: ${r.reason}`) : null;
   }
   let kind = sf.kind;
+  let interp = sf.interp;
   if (kind === 'exec') {
     if (!text.startsWith('#!') && text.slice(0, 512).includes('\u0000')) return null; // a binary (the test binIsProgram uses: a shebang line makes it a script whatever follows)
-    kind = INTERP_PROGRAM.test((SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop()) ? 'interp' : 'shell';
+    interp = (SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop();
+    kind = INTERP_PROGRAM.test(interp) ? 'interp' : 'shell';
     // Why: the kernel starts the shebang's shell, which reads the startup files its options ask for (`#!/bin/bash -l`, `#!/bin/zsh`): judged like `bash -l f` / `zsh f`
     const sh = kind === 'shell' && ctx.execCmd ? shebangShell(text) : null;
     if (sh) {
@@ -4869,8 +4900,8 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.aliasLimit = false;
   try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
-  if (hitsProtected && ctx.aliasLimit === true && WRITE_HINT.test(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
-  if (hitsProtected && WRITE_HINT.test(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
+  if (hitsProtected && ctx.aliasLimit === true && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
+  if (hitsProtected && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
   return null;
 }
 

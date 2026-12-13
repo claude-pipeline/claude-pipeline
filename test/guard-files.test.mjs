@@ -3439,3 +3439,102 @@ test('#1142: a script file that hard-links onto a protected file (node linkSync 
     assert.equal(allow.decision, 'allow', `${cmd}: ${allow.reason ?? ''}`);
   }
 });
+
+// #1143: a read-only node report that names a protected review file and filters with an arrow callback was refused as a WRITER: WRITE_HINT's redirect leg `>>?\s*['"\w$~/.]` matched the `>` of `=> row` (and of `n > 0`).
+// Failure caught: `node report.mjs` over `.review/round-1/accepted.json` with `.filter(row => row.active)` was refused "refers to a protected pipeline file and writes".
+// Fences: shell text keeps the `>` rule (`echo x => f` writes); every other write word still applies to JS; a JS program that reaches a shell keeps the full rule.
+const REPORT_1143 = `const fs=require('fs');const rows=JSON.parse(fs.readFileSync('.review/round-1/accepted.json','utf8'));\nconsole.log(rows.filter(row => row.active).filter(r => r.n > 0).length)`;
+test('#1143: a node program file that only reads a protected review file with arrow callbacks and comparisons is allowed', () => {
+  const o = withFiles746({ '/repo/report.mjs': REPORT_1143, '/repo/report.ts': REPORT_1143, '/repo/noext': REPORT_1143, '/repo/run.mjs': `#!/usr/bin/env node\n${REPORT_1143}` });
+  for (const cmd of ['node report.mjs', 'node report.ts', 'tsx report.ts', 'bun run report.ts', 'node noext', './run.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});
+test('#1143: the arrow / comparison exemption is for JavaScript only and never hides a write (shell text, another write word, a program that reaches a shell)', () => {
+  const o = withFiles746({
+    '/repo/arrow.sh': `echo x => .review/round-1/accepted.json`,
+    '/repo/arrow.py': `rows=[1]\nprint(open('.review/round-1/accepted.json').read()) # x => y\nos.system('echo x > .review/state.json')`,
+    '/repo/w.mjs': `const fs=require('fs');rows.map(r => fs.writeFileSync('.review/round-1/accepted.json', r))`,
+    '/repo/x.mjs': `const {execSync}=require('child_process');rows.filter(r => r.n > 0);execSync('echo x > .review/state.json')`,
+    '/repo/y.mjs': `import cp from 'node:child_process';cp.exec('echo x >> .review/state.json')`,
+    '/repo/z.ts': `await Bun.spawn(['sh','-c','echo x > .review/state.json'])`,
+    '/repo/d.ts': `new Deno.Command('sh',{args:['-c','echo x > .review/state.json']}).outputSync()`,
+    '/repo/e.mjs': `const cp=require('child'+'_process');cp.execSync('echo x > .review/state.json')`,
+    '/repo/sb.mjs': `#!/bin/sh\necho x => .review/round-1/accepted.json`,
+  });
+  for (const cmd of ['bash arrow.sh', 'python3 arrow.py', 'node w.mjs', 'node x.mjs', 'node y.mjs', 'bun run z.ts', 'deno run d.ts', 'node e.mjs', './sb.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'deny', cmd);
+  }
+});
+// #1143 round 1. The exemption is an ALLOWLIST: a JS-named file whose every import / require names fs, path, url, os, util or a .json file, with no `flag(s)` option word.
+// Failures caught: (R1-B1) `bun report.sh` / a `#!/usr/bin/env bun` .sh file is Bun's SHELL loader, its `>` is a real redirect; (R1-B2) an import that reaches a shell or writes for the program (a local helper, fs-extra, zx's `$.sync`)
+// had its `>` blanked; (R1-B3) `readFileSync(p, {flag: 'w+'})` truncates the file it reads.
+test('#1143 R1: the arrow exemption holds only for a JS-named file that imports nothing outside fs / path / url / os / util / .json and names no flag option', () => {
+  const o = withFiles746({
+    '/repo/report.sh': `echo x > .review/state.json`,
+    '/repo/tool.sh': `#!/usr/bin/env bun\necho x > .review/state.json`,
+    '/repo/helper.mjs': `import { sh } from './lib/sh.mjs';\nrows.filter(n => n > 1);\nsh('git diff > .review/state.json')`,
+    '/repo/fse.mjs': `import fse from 'fs-extra';\nrows.filter(r => r.stale).forEach(() => fse.outputFileSync('.review/state.json', '{}'))`,
+    '/repo/zx.mjs': 'import {$} from \'zx\';\n$.sync`echo x > .review/state.json`',
+    '/repo/dyn.mjs': `const m = await import('./sh.mjs');rows.filter(n => n > 1);m.sh('x > .review/state.json')`,
+    '/repo/flag.mjs': `const fs=require('fs');['.review/state.json'].map(p => fs.readFileSync(p, {flag: 'w+'}))`,
+    '/repo/two.mjs': `import fs from 'node:fs'; rows.filter(n => n > 1); const m = await import('./sh.mjs'); m.sh('x > .review/state.json')`, // (R2-B1: the second import sits within the first one's look-ahead window)
+    '/repo/meta.mjs': `console.log(import.meta.url); rows.filter(n => n > 1); const m = await import('./sh.mjs'); m.sh('x > .review/state.json')`,
+    '/repo/rel.mjs': `import fs from 'node:fs'; import './sh.mjs'; rows.filter(n => n > 1); sh('x > .review/state.json')`,
+    '/repo/ok.mjs': `import fs from 'node:fs';import { join } from 'path';import data from './x.json' with { type: 'json' };\nconsole.log(JSON.parse(fs.readFileSync(join('.review/state.json'))).filter(r => r.n > 0), import.meta.url)`,
+  });
+  const allowed = ['bun report.sh', './tool.sh', 'node helper.mjs', 'node fse.mjs', 'node zx.mjs', 'node dyn.mjs', 'node flag.mjs', 'node two.mjs', 'node meta.mjs', 'node rel.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+  const v = verdictOf('node ok.mjs', { ...o, cwd: '/repo' });
+  assert.equal(v.decision, 'allow', v.reason ?? '');
+});
+// #1143 rounds 2-3.
+// Failures caught: (R2-B3) with `>` neutralised, an arrow over `fs.chownSync` / `fs.utimesSync` on a protected file was allowed (WRITE_WORDS named chmod but not chown / utime);
+// (R3-B1) `rows.filter(r => r.kind === 'import')` (the word `import` as a whole string literal) was read as an import with no module and the everyday report was refused.
+test('#1143 R2-B3: an arrow program that chowns or re-times a protected file is refused', () => {
+  const o = withFiles746({
+    '/repo/own.mjs': `import fs from 'node:fs';\n['.review/state.json'].forEach(p => fs.chownSync(p, 1, 1))`,
+    '/repo/own2.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.chownSync('.review/state.json', 1, 1))`,
+    '/repo/utime.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.utimesSync('.review/state.json', 1, 1))`,
+  });
+  const allowed = ['node own.mjs', 'node own2.mjs', 'node utime.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+});
+// (R4-B1: the bare word `utime` matched inside `userCPUTime` / `systemCPUTime`, so a report printing cpuUsage-style fields beside a protected file was refused.)
+test('#1143 R4-B1: a report that reads userCPUTime / systemCPUTime next to a protected file is allowed; futimes / lutimes / os.utime are refused', () => {
+  const o = withFiles746({
+    '/repo/cpu.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); const usage = { userCPUTime: 1, systemCPUTime: 2 }; console.log(rows.filter(r => r.n > 0).length, usage.userCPUTime, usage.systemCPUTime);`,
+    '/repo/fut.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.futimesSync(3, 1, 1)); fs.lutimesSync('.review/state.json', 1, 1)`,
+    '/repo/lut.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.lutimesSync('.review/state.json', 1, 1))`,
+    '/repo/prom.mjs': `import fs from 'node:fs/promises';\nrows.forEach(async r => await fs.utimes('.review/state.json', 1, 1))`,
+  });
+  const v = verdictOf('node cpu.mjs', { ...o, cwd: '/repo' });
+  assert.equal(v.decision, 'allow', v.reason ?? '');
+  const allowed = ['node fut.mjs', 'node lut.mjs', 'node prom.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+});
+// R6-B1. Failure caught: a read-only report with a quoted date comparison or an arrow returning a template literal was refused as a writer (the `>` before a quote / backtick was kept).
+test('#1143 R6-B1: a report that compares with a quoted string or maps to a template literal is allowed', () => {
+  const o = withFiles746({
+    '/repo/date.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.date > '2026-01-01').length, rows.filter(r => r.name > "abc").length);`,
+    '/repo/tpl.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.map(r => \`\${r.id}: \${r.n}\`).join(','));`,
+    // R7-B1: the `>` of an arrow is never a redirect, whatever the callback returns (a regex literal, a path-shaped string)
+    '/repo/rx.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => /^2026-/.test(r.date)).length, rows.map(r => '/' + r.id));`,
+  });
+  for (const cmd of ['node date.mjs', 'node tpl.mjs', 'node rx.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});
+test('#1143 R3-B1: a report that filters for the string literal \'import\' is allowed', () => {
+  const o = withFiles746({
+    '/repo/kind.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === 'import'), rows.filter(r => r.kind === "import").length);`,
+    '/repo/kind2.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === \`import\`));`,
+  });
+  for (const cmd of ['node kind.mjs', 'node kind2.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});
