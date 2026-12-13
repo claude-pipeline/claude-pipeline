@@ -215,6 +215,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
     'git -c core.quotepath=off -C /work/pipeline apply --directory pipeline db-refs.patch',
     'git -c color.ui=never diff -- pipeline /tmp/db-refs.patch',
+    // routine repo lines whose file names carry db-refs / live-db-apply stay open
+    'git add test/db-refs.test.mjs',
+    'git diff -- pipeline/lib/db-refs.mjs',
+    'git -c color.ui=never diff',
+    'git log -p pipeline/lib/live-db-apply.mjs',
+    'git -c color.ui=never log -p pipeline/lib/live-db-apply.mjs',
     // #1336: a heredoc body that only names the command (a commit message, with no alias shell) stays allowed
     "git commit -F - <<EOF\ndocs: explain pipeline db-refs set x in prose\nEOF",
     "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
