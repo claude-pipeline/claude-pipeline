@@ -2,12 +2,20 @@
 // an issue being built carries the label so picks skip it. `P issues claim --pr N` adds it right after the draft PR exists. It is only
 // a mark: a merge closes the issue, and a PR parked still open keeps it. A PR closed UNMERGED strands it, so `sweepClaims` (`P issues sweep`,
 // also run from the queue-sweep LaunchAgent at most every 6 h per repo, #1229) removes a mark whose only PRs closed unmerged after the label
-// was last added by the author of such a closed PR, and only for closed PRs of THIS repository written by its OWNER, MEMBER or COLLABORATOR. After a removal the issue is read once more and the label put back if an open PR showed up meanwhile. A mark added by hand before any PR
+// was last added by the author of such a closed PR, and only for closed PRs of THIS repository written by its OWNER, MEMBER or COLLABORATOR.
+// After a removal the issue is read once more; the removal stands only when that read is complete (every closing PR readable, none open), else the
+// label is put back (#1270). A put-back is itself a label event under the sweep's account, so it posts ONE comment that starts with RESTORE_MARKER;
+// a later sweep drops a label event that such a comment (same login, within RESTORE_WINDOW_MS after it) marks as a restore and judges the issue by
+// the claim made before it (#1271). A mark added by hand before any PR
 // exists is never touched. A hand re-claim after a close needs a NEW label event: GitHub records none when the label is already on the issue,
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
 
 export const CLAIM_LABEL = 'in-progress';
+// The hidden first line of the one comment a restore posts; the verdict trusts it only from the label event's own actor.
+export const RESTORE_MARKER = '<!-- claude-pipeline:claim-restored -->';
+const RESTORE_WINDOW_MS = 120_000;
+const COMMENTS = 10;
 
 const clip = (err) => String(err?.stderr || err?.message || err).trim().split('\n')[0].slice(0, 200);
 
@@ -47,7 +55,7 @@ const MAX_PAGES = 4; // 200 open claimed issues per run; more is a warning, the 
 const EVENTS = 50; // newest label events read per issue; a mark older than that is kept, never guessed at
 const REFS = 20;
 
-const ISSUE_FIELDS = `closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt authorAssociation repository{nameWithOwner} author{login}}}timelineItems(last:${EVENTS},itemTypes:[LABELED_EVENT]){pageInfo{hasPreviousPage}nodes{... on LabeledEvent{createdAt actor{login} label{name}}}}`;
+const ISSUE_FIELDS = `closedByPullRequestsReferences(first:${REFS},includeClosedPrs:true){totalCount nodes{number state merged closedAt authorAssociation repository{nameWithOwner} author{login}}}timelineItems(last:${EVENTS},itemTypes:[LABELED_EVENT]){pageInfo{hasPreviousPage}nodes{... on LabeledEvent{createdAt actor{login} label{name}}}}comments(last:${COMMENTS}){nodes{createdAt author{login} body}}`;
 const SWEEP_QUERY = `query ClaimSweep($owner:String!,$name:String!,$label:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){issues(first:$first,after:$after,states:OPEN,labels:[$label]){pageInfo{hasNextPage endCursor}nodes{number ${ISSUE_FIELDS}}}}}`;
 // The single-issue read right before a removal.
 const ISSUE_QUERY = `query ClaimIssue($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){number state ${ISSUE_FIELDS}}}}`;
@@ -72,9 +80,15 @@ export function claimVerdict(node, slug) {
   if (counted.length === 0) return { release: false, why: 'no closed unmerged pull request of this repository by the owner, a member or a collaborator' };
   const closed = counted.map((p) => ms(p.closedAt));
   if (closed.includes(null)) return { release: false, why: 'a closed pull request has no readable close time' };
+  // A label event the sweep itself made by putting the label back is not a claim (#1271): the sweep's own marker comment, by the event's actor, right after it.
+  const markers = (Array.isArray(node?.comments?.nodes) ? node.comments.nodes : [])
+    .filter((c) => c !== null && typeof c === 'object' && typeof c.body === 'string' && c.body.startsWith(RESTORE_MARKER) && c.author?.login)
+    .map((c) => ({ at: ms(c.createdAt), by: String(c.author.login).toLowerCase() }));
+  const isRestore = (e) => e.at !== null && e.actor !== null && markers.some((m) => m.by === e.actor && m.at !== null && m.at >= e.at && m.at - e.at <= RESTORE_WINDOW_MS);
   const events = (node?.timelineItems?.nodes ?? [])
     .filter((e) => String(e?.label?.name).toLowerCase() === CLAIM_LABEL)
-    .map((e) => ({ at: ms(e.createdAt), actor: e?.actor?.login ? String(e.actor.login).toLowerCase() : null }));
+    .map((e) => ({ at: ms(e.createdAt), actor: e?.actor?.login ? String(e.actor.login).toLowerCase() : null }))
+    .filter((e) => !isRestore(e));
   if (events.length === 0 || events.some((e) => e.at === null)) {
     return { release: false, why: node?.timelineItems?.pageInfo?.hasPreviousPage ? `the ${CLAIM_LABEL} label event is older than the last ${EVENTS} label events` : `no ${CLAIM_LABEL} label event found` };
   }
@@ -85,6 +99,18 @@ export function claimVerdict(node, slug) {
   const authored = counted.some((p) => newest.actor !== null && p.author?.login && String(p.author.login).toLowerCase() === newest.actor && ms(p.closedAt) > newest.at);
   if (!authored) return { release: false, why: 'the label was added by someone other than the author of a pull request that closed after it' };
   return { release: true };
+}
+
+const RESTORE_OPEN = 're-added: an open PR appeared during removal';
+const RESTORE_UNREAD = 're-added: the closing pull requests could not be fully read after removal';
+// null = the removal stands; else the why of the put-back. Only a complete read with no open closing PR lets it stand.
+function restoreReason(issue) {
+  const refs = issue?.closedByPullRequestsReferences;
+  const nodes = refs?.nodes;
+  if (!refs || !Array.isArray(nodes)) return RESTORE_UNREAD;
+  if (nodes.some((p) => p?.state === 'OPEN')) return RESTORE_OPEN;
+  if ((refs.totalCount ?? nodes.length) > nodes.length || nodes.some((p) => p === null || typeof p !== 'object' || !PR_STATES.has(p.state))) return RESTORE_UNREAD;
+  return null;
 }
 
 // -> { released: [issue numbers], kept: [{ issue, why }], warnings }. Never throws.
@@ -136,19 +162,32 @@ export function sweepClaims(gh) {
       }
       gh.removeIssueLabel(n, CLAIM_LABEL);
       // A claim made on an issue that still carries the label adds no event, so the removal may have erased a live one that the re-read above could not see.
-      // Any replacement PR exists before its claim runs: read once more, and put the label back when an open closing PR shows.
-      let back = false;
+      // Any replacement PR exists before its claim runs: read once more, and keep the removal only when that read is complete and shows no open closing PR (#1270);
+      // an open PR, a partial list, an unreadable node or a failed read all put the label back (the safe side).
+      let why = null;
       try {
         const after = gh.graphql(ISSUE_QUERY, { owner, name, number: n })?.repository?.issue;
-        back = (after?.closedByPullRequestsReferences?.nodes ?? []).some((p) => p?.state === 'OPEN');
-        if (back) {
-          gh.addIssueLabel(n, CLAIM_LABEL);
-          kept.push({ issue: n, why: 're-added: an open PR appeared during removal' });
-        }
-      } catch (err) {
-        warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} but could not check for, or restore after, a new pull request: ${clip(err)}`);
+        why = restoreReason(after);
+      } catch {
+        why = RESTORE_UNREAD;
       }
-      if (!back) released.push(n);
+      if (why === null) {
+        released.push(n);
+        continue;
+      }
+      try {
+        gh.addIssueLabel(n, CLAIM_LABEL);
+      } catch (err) {
+        warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} and could not restore it (${why.replace(/^re-added: /, '')}): ${clip(err)}`);
+        released.push(n);
+        continue;
+      }
+      kept.push({ issue: n, why });
+      try {
+        gh.createComment(n, `${RESTORE_MARKER}\nThe claim sweep put the \`${CLAIM_LABEL}\` label back (${why.replace(/^re-added: /, '')}); later sweeps judge this issue by the claim made before this.`);
+      } catch (err) {
+        warnings.push(`${CLAIM_LABEL}: put the label back on issue #${n} but could not post the restore comment: ${clip(err)}`);
+      }
     } catch (err) {
       warnings.push(`${CLAIM_LABEL}: could not remove the label from issue #${n}: ${clip(err)}`);
     }
