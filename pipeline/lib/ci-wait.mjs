@@ -353,15 +353,17 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const own = [...(suiteCache.get(suite)?.workflowRuns ?? []), ...list.filter((w) => w?.check_suite_id === suite)].filter((w) => w && w.id !== undefined && w.workflow_id !== undefined);
       if (own.length === 0) return 'stands';
       const workflows = new Set(own.map((w) => w.workflow_id));
-      // An active run holds only as evidence of a LATER attempt / run (#1253): a sibling job keeping the cancelled job's own run (same
-      // attempt) busy replaces nothing. Later = a higher run id than the cancelled job's own run(s), or a run (attempt) that started at or
-      // after the cancelled check run ended (a re-run moves run_started_at). A run or check run that cannot be dated holds (fail closed).
-      const ownMax = Math.max(...own.map((w) => Number(w.id)));
+      // The cancelled job's own run(s) hold only as evidence of a LATER attempt (#1253): a sibling job keeping the same attempt busy
+      // replaces nothing. Any other active run of the workflow (a higher OR lower run id) holds as before. An own run is later when it is
+      // not attempt 1 and its run_started_at (never created_at, which a re-run keeps) is at or after the cancelled check run's end, or
+      // when either cannot be read (fail closed).
+      const ownIds = new Set(own.map((w) => String(w.id)));
       const endedAt = Date.parse(run.completed_at ?? run.started_at);
       const later = (w) => {
-        if (Number(w.id) > ownMax) return true;
-        const startedAt = Date.parse(w.run_started_at ?? w.created_at);
-        return !Number.isFinite(ownMax) || !Number.isFinite(endedAt) || !Number.isFinite(startedAt) || startedAt >= endedAt;
+        if (!ownIds.has(String(w.id))) return true;
+        if (Number(w.run_attempt) === 1) return false;
+        const startedAt = Date.parse(w.run_started_at);
+        return !Number.isFinite(endedAt) || !Number.isFinite(startedAt) || startedAt >= endedAt;
       };
       return list.some((w) => w && workflows.has(w.workflow_id) && ACTIVE_WORKFLOW_RUN.has(w.status) && later(w)) ? 'holding' : 'stands';
     } catch {
@@ -540,8 +542,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
 
   // The head's non-required checks whose latest result is a CURRENT failure, judged by evaluate() like a required one: state 'fail'
   // counts (stale-fail = predates ready, pending and skips do not). So does a CANCELLED latest result (state 'cancelled', #1210: the
-  // merge gate of a consuming repo blocks on it too) unless a newer run of the same name replaced it (the latest run per name is judged), or a run
-  // of its workflow is still active (cancelledSupersession), which keeps the wait going (`holding`) like a superseded failure's later
+  // merge gate of a consuming repo blocks on it too) unless a newer run of the same name replaced it (the latest run per name is judged), or another
+  // run of its workflow, or a later attempt of its own run, is still active (cancelledSupersession), which keeps the wait going (`holding`) like a superseded failure's later
   // attempt; a newer run that has ended without a check run of that name never dismisses it. A cancelled run of an earlier attempt is
   // held or counted like a superseded failure. A check run's 'superseded' failure (a later attempt of its
   // workflow run began after it) counts once that attempt has finished without re-running it (turned into 'fail' before evaluate picks the

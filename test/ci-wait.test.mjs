@@ -2016,6 +2016,15 @@ test('#1253: a cancelled non-required check is not held by its own run\'s still-
   // a newer run of the workflow (higher id) holds even when it started before the cancelled job ended (concurrency cancelled the old one)
   const newer = await sim(world([{ ...sibling, status: 'completed' }, { id: 101, workflow_id: 5, created_at: '2026-01-01T12:01:30Z', run_started_at: '2026-01-01T12:01:30Z', run_attempt: 1, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
   assert.equal(newer.output.verdict, 'timeout', JSON.stringify(newer.output));
+  // a LOWER-id run re-run (attempt 2) that started before the cancelled job ended (it caused the concurrency cancellation) holds too
+  const lower = await sim(world([sibling, { id: 90, workflow_id: 5, created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:01:00Z', run_attempt: 2, status: 'in_progress' }].map((w) => (w.id === 100 ? { ...w, status: 'completed' } : w))), { timeoutMs: 60_000 }).run();
+  assert.equal(lower.output.verdict, 'timeout', JSON.stringify(lower.output));
+  // an attempt-1 own run never holds, even when it started in the very second the cancelled job ended
+  const sameSecond = await sim(world([{ ...sibling, run_started_at: '2026-01-01T12:02:00Z' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(sameSecond.output.verdict, 'failed', JSON.stringify(sameSecond.output));
+  // an own-run re-run attempt whose run_started_at is unreadable holds, though created_at (the first attempt's) is early
+  const noStart = await sim(world([{ id: 100, workflow_id: 5, created_at: '2026-01-01T12:00:30Z', run_attempt: 2, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(noStart.output.verdict, 'timeout', JSON.stringify(noStart.output));
   // an active run with no readable start fails closed: it holds
   const undated = await sim(world([{ id: 100, workflow_id: 5, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
   assert.equal(undated.output.verdict, 'timeout', JSON.stringify(undated.output));
