@@ -792,6 +792,15 @@ const BYPASS_DENY = [
   ['git -c push.default=upstream push'],
   ['git -c remote.origin.push=+HEAD:main push'],
   ['git -c branch.agent/x.merge=refs/heads/main push'],
+  // #706: --config-env keys get the same push-config check (the value is an unknown env var, so push.default is risky whatever it holds)
+  ['git --config-env=remote.origin.push=V push'],
+  ['git --config-env remote.origin.push=V push'],
+  ['git --config-env=branch.agent/x.merge=V push'],
+  ['git --config-env branch.agent/x.pushremote=V push'],
+  ['git --config-env=push.default=V push'],
+  ['git --config-env push.default=V push'],
+  ['K=remote.origin.push; git --config-env=$K=V push'],
+  ['git --config-env=${K:-remote.origin.push}=V push'],
   // in-line aliases
   ['git config alias.p push && git p origin main'],
   ['git -c alias.p=push p origin main'],
@@ -904,6 +913,9 @@ const BYPASS_ALLOW = [
   ['git -c user.name=x push'],
   ['git -c push.default=simple push'],
   ['git -c push.followTags=true push'],
+  ['git --config-env=user.name=NAME push'], // #706: a harmless --config-env key leaves a bare push as it was
+  ['git --config-env push.followTags=V push'],
+  ['git --config-env=push.default=V push -u origin agent/x'], // an explicit destination does not depend on the key
   // cp #661: other keys, reads and ordinary pushes stay open
   ['git push -u origin agent/x'],
   ['git -c user.name=x push -u origin agent/x'],

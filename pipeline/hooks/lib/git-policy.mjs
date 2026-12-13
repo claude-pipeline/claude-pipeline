@@ -777,7 +777,8 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
     if (g.configs.some((c) => DYNAMIC.test(c.key))) return deny('a -c key on this push is built at run time, so whether it sets core.hooksPath (the repository\'s git hooks) cannot be verified. Write the key out.');
     const envWhy = envHooksPathReason(env, ctx);
     if (envWhy) return deny(envWhy);
-    return checkPush(args, g.d, g.gitDir, ctx, g.configs);
+    // #706: a --config-env key is a -c config whose value (an env var's content) is unknown, so push.default there is risky whatever it holds
+    return checkPush(args, g.d, g.gitDir, ctx, [...g.configs, ...g.configEnvKeys.map((key) => ({ raw: key, key, value: '$' }))]);
   }
   return trackGit(sub, args, g, ctx) ?? null;
 }
