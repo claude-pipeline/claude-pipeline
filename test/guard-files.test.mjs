@@ -3424,7 +3424,7 @@ test('#1142: a script file that hard-links onto a protected file (node linkSync 
     '/repo/cb.cjs': `const fs=require('fs');fs.link('/repo/src.json','${prot}',()=>{})`,
     '/repo/prom.cjs': `const fs=require('fs');fs.promises.link('/repo/src.json','${prot}')`,
     '/repo/hl.py': `import os\nos.link('/repo/src.json', '${prot}')`,
-    '/repo/hlt.py': `from pathlib import Path\nPath('/repo/src.json').hardlink_to('${prot}')`,
+    '/repo/hlt.py': `from pathlib import Path\nPath('${prot}').hardlink_to('/repo/src.json')`, // #1233: pathlib creates the RECEIVER as the new entry, so the protected path is the receiver
     '/repo/read.cjs': `const fs=require('fs');console.log(fs.readlinkSync('${prot}'))`,
     '/repo/read.py': `import os\nprint(os.readlink('${prot}'))`,
     '/repo/plain.cjs': `const fs=require('fs');fs.linkSync('/repo/src.json','/repo/out.json')`,

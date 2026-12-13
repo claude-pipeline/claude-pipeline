@@ -21,7 +21,7 @@ import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
-import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from './live-db-guard.mjs';
+import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
@@ -4171,14 +4171,31 @@ function findDbRefsWrite(cmds, raw) {
 // the hook from agent_id / the transcript path); only the main session runs it. A child process that is not a Claude call is the documented residual.
 const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
 
+// #1217: a command whose head is known to start no other program (the NON_RUNNERS idea) only names `pipeline` as an argument: `rg -e pipeline -e 'live-db\s+apply' docs`. `git` counts only for a read-only
+// subcommand (GIT_READ_ONLY, plus grep) after the global options that only move or quiet it (`-C dir`, `--no-pager`, as the live-db guard reads them); `-c` / `--config-env` before it disqualify.
+// Any other head may launch the CLI (`mise exec --`, `gtimeout 600 node …`, `node --env-file-if-exists .env …/pipeline.mjs`), so it keeps the any-word match.
+const namesOnly = (argv) => {
+  const n = baseOf(argv[0] ?? '');
+  if (n !== 'git') return NON_RUNNERS.has(n);
+  const sub = gitReadSub(argv);
+  return GIT_READ_ONLY.has(sub) || sub === 'grep';
+};
+// the git forms that run a command given as ONE quoted word (`git rebase -x 'pipeline live-db apply'`): `rebase -x/--exec`, `bisect run`, `submodule foreach`, and an alias / core.* set by `-c` before the subcommand
+const gitRunsWord = (argv) => {
+  const sub = gitReadSub(argv);
+  if (sub === undefined || sub.startsWith('-')) return true;
+  return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
+};
+
 function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
+    if (namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
-    } else if (c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true;
+    } else if ((c.raw.includes('\\') || (baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv))) && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
