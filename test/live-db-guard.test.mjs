@@ -1662,6 +1662,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // R3-B1: a -C directory named pipeline plus a later path naming live-db apply are two unrelated words
     'git -C /work/pipeline -c color.ui=never diff -- test/live-db-apply.test.mjs',
     'git -C pipeline bisect run node --test test/live-db-apply.test.mjs',
+    'git -c color.ui=never -C pipeline diff -- test/live-db-apply.test.mjs', // R4-B1: -C after a -c
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,

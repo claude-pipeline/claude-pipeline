@@ -4220,8 +4220,19 @@ const gitJoinsWords = (argv) => {
 // (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
 const wordRuns = (c, re) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
-  // (R3-B1: the `-C <dir>` globals are left out of the whole-line text: a checkout directory named pipeline would join the later paths)
-  if (gitJoinsWords(c.argv)) return re.test(toPosix(c.raw.replace(/^(\s*\S+)(?:\s+(?:-C\s+(?:'[^']*'|"[^"]*"|\S+)|--no-pager))*/, '$1')));
+  // (R3-B1, R4-B1: the `-C <dir>` globals and `--no-pager` are left out of the whole-line text, wherever they sit in the leading option run: a checkout directory named pipeline would join the later paths. The text is the parsed argv, so no quoting can change what is dropped)
+  if (gitJoinsWords(c.argv)) {
+    const kept = [c.argv[0]];
+    let i = 1;
+    for (; i < c.argv.length && c.argv[i].startsWith('-'); i += 1) {
+      if (c.argv[i] === '-C') i += 1;
+      else if (c.argv[i] !== '--no-pager') {
+        kept.push(c.argv[i]);
+        if (c.argv[i] === '-c' && i + 1 < c.argv.length) kept.push(c.argv[++i]);
+      }
+    }
+    if (re.test(toPosix([...kept, ...c.argv.slice(i)].join(' ')))) return true;
+  }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
     const x = toPosix(w);
     const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;

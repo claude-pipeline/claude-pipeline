@@ -195,6 +195,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // R3-B1: a -C directory named pipeline plus a later path naming db-refs are two unrelated words
     'git -C /work/pipeline -c color.ui=never diff -- test/db-refs.test.mjs',
     'git -C pipeline bisect run node --test test/db-refs.test.mjs',
+    'git -c color.ui=never -C /work/pipeline diff -- test/db-refs.test.mjs', // R4-B1: -C after a -c
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
