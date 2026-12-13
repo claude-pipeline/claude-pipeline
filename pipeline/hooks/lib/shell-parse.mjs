@@ -2846,6 +2846,8 @@ function emit(ctx, argv, env, raw, depth, redirects = [], sep = ';', afterClose 
   const cmd = { argv, env, raw, depth, redirects };
   // up (#352 R9-B1 R9-F1): the operator and negation of every level that holds the text this command is in (a `bash -c` / eval text: the holder's own operator, negation included; a substitution: its holder's operator), outermost first. Not enumerable
   Object.defineProperty(cmd, 'up', { value: ctx.up, enumerable: false });
+  // holds: the levels that hold the text this command runs, when it holds one (its own `up` plus a level of kind `text`, the same object the commands of that text carry at that level): proves which command holds a text. Not enumerable
+  if (ctx.upHold) Object.defineProperty(cmd, 'holds', { value: ctx.upHold, enumerable: false });
   // grp: the subshells (`$( )`, `( )`, backticks, `<( )`) it runs inside, outermost first, as ids: a cd in one is lost when it ends. Not enumerable
   Object.defineProperty(cmd, 'grp', { value: ctx.grp, enumerable: false });
   // ctl: it is in a loop (may run again after a later command), a function body or a trap action (runs when called / when the signal fires: maybe after any command),
@@ -4066,7 +4068,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk' }];
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);

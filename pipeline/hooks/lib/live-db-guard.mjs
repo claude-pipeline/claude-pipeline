@@ -1423,14 +1423,15 @@ const stdinInherited = (c, cmds, seen = new Set()) => {
   for (let k = up.length - 1; k >= 0; k -= 1) {
     if (up[k].kind === 'text') {
       const h = holderOf(c, k, cmds);
-      const own = (h?.redirects ?? []).filter(stdinFd);
+      // (R24-B2: holderOf is a heuristic (the nearest earlier shell or eval at this level): only a holder the parser proves holds THIS text level, by the level object itself, may end the walk with its redirect; any other falls back to the pipe check and outward)
+      const own = h?.holds?.[k] === up[k] ? (h.redirects ?? []).filter(stdinFd) : [];
       // (R23-B1: zsh's MULTIOS merges a pipe with a redirect only on the SAME command: the holder's own pipe plus its readable `< file` both feed it, but a readable `< file` with no pipe on the holder replaces everything outside)
       if (own.length) return !own.every((r) => stdinRedirectReadable(r)) || pipedItself(h, h, up[k - 1], cmds);
     }
     const cl = closers.get(up[k]);
     if (cl) {
       if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true;
-      if (!cl.sub) return pipedItself(up[k], cmds.find((d) => (d.up ?? []).includes(up[k])), up[k - 1], cmds); // (R23-B1: MULTIOS feeds the construct's own pipe AND its `< file`; a readable one with no pipe on the construct replaces the stdin it inherits and ends the walk)
+      if (!cl.sub && up[k].fn !== true) return pipedItself(up[k], cmds.find((d) => (d.up ?? []).includes(up[k])), up[k - 1], cmds); // (R23-B1: MULTIOS feeds the construct's own pipe AND its `< file`; a readable one with no pipe on the construct replaces the stdin it inherits and ends the walk; R24-B1: never at a function body, whose redirect applies to every call and not to a pipe into the call: the call check below judges that)
     }
     if (PIPE_SEP.test(up[k].sep ?? '')) return true;
   }
