@@ -200,6 +200,7 @@ test('withAsk: a request carrying Rulings or a substitute review gets the neutra
   const labels = (over) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(over), blockers: [], wouldMerge: true } }, args).output.ask.questions[0].options.map((o) => o.label);
   assert.deepEqual(labels({ rulings: 'Rulings\nR1-B1 dismissed', rulingCount: 1 }), ['Not yet', 'Merge'], 'rulings: no recommendation');
   assert.deepEqual(labels({ substitute: [{ round: 1, agent: 'claude', evidence: 'x', models: ['m'] }] }), ['Not yet', 'Merge'], 'substitute review: no recommendation');
+  assert.deepEqual(labels({ areaIds: ['substitute'] }), ['Not yet', 'Merge'], 'the evaluated substitute area with no substitute note (a second read that failed): no recommendation');
   assert.deepEqual(labels({}), ['Merge (Recommended)', 'Not yet'], 'a plain clean request is still recommended');
 });
 

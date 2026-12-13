@@ -732,7 +732,8 @@ function parsePrList(raw) {
 
 // Whether an ownerStep carries something the owner must judge: a Rulings block (a dismissed BLOCKING or security finding; it also lists the cap-low deferrals, which have no field of their own) or a substitute review.
 function ownerNeedsEye(ownerStep) {
-  return Boolean(ownerStep?.rulings || ownerStep?.substitute);
+  // ownerStep.substitute is a second, unlocked read that can come back null; the evaluated Areas (areaIds) are what the request shows, so they count too
+  return Boolean(ownerStep?.rulings || ownerStep?.substitute || ownerStep?.areaIds?.includes('substitute'));
 }
 
 // One PR: the dry run's output plus the merge ask. The ask's question is EXACTLY ownerStep.closing, so what a click binds is what the typed closing lines would have bound. Nothing is issued while
