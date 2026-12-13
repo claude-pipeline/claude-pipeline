@@ -290,3 +290,16 @@ test('#663: each text a request file may hold must name a non-main branch for a 
   assert.equal(decide(write(without) + write(withBranch) + put('req663.json')), 'deny');
   assert.equal(decide(write(withBranch) + put('req663.json')), 'allow');
 });
+
+test('#663: with --input a -f branch field is only a query parameter, the body decides the branch', () => {
+  // catches: `--input req.json -f branch=feature` allowed while the file body says "branch":"main" (gh sends the body, the field goes to the query string)
+  const write = (body) => `cat > req663.json <<'EOF'\n${body}\nEOF\n`;
+  const put = (extra) => `gh api -X PUT repos/o/r/contents/x --input req663.json ${extra}`;
+  const toMain = '{"message":"m","content":"eA==","branch":"main"}';
+  const without = '{"message":"m","content":"eA=="}';
+  const toFeature = '{"message":"m","content":"eA==","branch":"feature"}';
+  assert.equal(decide(write(toMain) + put('-f branch=feature')), 'deny');
+  assert.equal(decide(write(toMain) + put('-F branch=feature')), 'deny');
+  assert.equal(decide(write(without) + put('-f branch=feature')), 'deny');
+  assert.equal(decide(write(toFeature) + put('-f branch=feature')), 'allow');
+});

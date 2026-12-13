@@ -1019,7 +1019,8 @@ function checkApi(rest, env, dir, ctx) {
     };
     const flagged = body.fields.filter((f) => f.key === 'branch' && !f.input).map((f) => f.value);
     const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
-    const named = flagged.length ? flagged : sent.length ? sent.map(branchIn) : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
+    // (with --input gh sends the file as the body and moves -f/-F fields to the query string: only the files name the branch then)
+    const named = body.inputs.length && sent.length ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
     if (named.some((n) => n === undefined || DYNAMIC.test(n) || isProtectedBranch(stripHeads(n)))) {
       return deny(`${method} to the contents API commits straight to a branch (the default branch unless \`branch=\` names another). Name a non-main branch with -f branch=agent/<slug>, or use git.`);
     }
