@@ -1161,6 +1161,8 @@ const PLAIN_VAR = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::?-([A-Za-z0-9_./ -]*
 // the names the line can write (see above): `all` any name, `blocked` a name written in a way that is not one plain assignment, `once` a name a single plain `NAME=literal` assignment sets (the program is that visible word), `scoped` a name some command's own prefix sets
 const WRITES_ALL = new Set(['eval', 'source', '.', 'trap']);
 const WRITES_NAMES = new Set(['read', 'declare', 'typeset', 'local', 'export', 'readonly', 'mapfile', 'readarray', 'for', 'select', 'getopts', 'let', 'integer', 'float', 'vared', 'coproc', 'zparseopts', 'wait', 'unset']);
+// a command that runs in the line's own order at the top level: not in a group (brace or subshell), loop, branch, function or trap, not in the background (`kwLead`: the keyword its segment starts with, `{` included; `bg`: a trailing `&`)
+const topLevel = (c) => (c.depth ?? 0) === 0 && !(c.grp?.length > 0) && !Object.values(c.ctl ?? {}).some(Boolean) && c.maybeBg !== true && c.bg !== true && c.kwLead === undefined;
 function writtenNames(cmds, text) {
   const blocked = new Set();
   const once = new Map();
@@ -1174,7 +1176,7 @@ function writtenNames(cmds, text) {
   const names = (v) => String(v).match(/[A-Za-z_]\w*/g) ?? [];
   for (const [i, c] of cmds.entries()) {
     pos.set(c, i);
-    if ((c.depth ?? 0) === 0 && !(c.grp?.length > 0) && !Object.values(c.ctl ?? {}).some(Boolean) && !['&&', '||', '|', '&'].includes(c.sep) && !['|', '&'].includes(cmds[i + 1]?.sep) && c.maybeBg !== true) plain.add(c);
+    if (topLevel(c) && !['&&', '||', '|', '&'].includes(c.sep) && !['|', '&'].includes(cmds[i + 1]?.sep)) plain.add(c);
     for (const [k, v] of Object.entries(c.env ?? {})) {
       for (const n of names(k)) { if (!once.has(n)) onceCmd.set(n, c); once.set(n, once.has(n) || /[*?[{(]/.test(String(v)) ? null : String(v)); if (c.argv?.length) scoped.add(n); }
     }
@@ -1256,9 +1258,11 @@ const sourceVarValue = (w, written, self) => {
   const v = written.once.get(n);
   const anyName = written.scanAll || written.allCmds.some((c) => c !== self); // (that `source` command alone does not write the name before it is read)
   if (anyName || written.blocked.has(n) || written.scoped.has(n) || typeof v !== 'string') return null;
-  // (R17-B2: the value counts only when that one assignment runs before this `source` at the top level; `source "$X"; X=f.sh` reads the incoming value, like a bare `source $X`)
+  // (R17-B2: the value counts only when that one assignment runs before this `source`, both plain top-level commands; `source "$X"; X=f.sh` reads the incoming value, like a bare `source $X`.
+  // A `source` or an assignment in a function, group, loop, branch, pipeline or the background has no known order: unreadable)
   const a = written.onceCmd.get(n);
-  return written.plain.has(a) && written.pos.get(a) < written.pos.get(self) ? v : undefined;
+  if (!written.plain.has(a) || !written.plain.has(self)) return null;
+  return written.pos.get(a) < written.pos.get(self) ? v : undefined;
 };
 // a file a shell reads (a `< path` target, a `source` operand) is a plain literal path: no descriptor segment, no glob, brace, backslash or quote game, no process substitution, no expansion
 // (R16: no variable is resolved. A `< path` target (`stdin`) is judged whole: any expansion makes it unreadable; a `source` operand may hold an expansion, or a glob (`source s*.sh`), while nothing on the line can hand it a descriptor (`hidden`))
@@ -1294,10 +1298,12 @@ const expandedWord = (w) => /^~|[$`]/.test(String(w ?? ''));
 const possibleShell = (w) => /[$`]/.test(String(w ?? ''));
 // (a lone `$NAME` the line sets once to a single plain program that starts no other program (`Q=jq; cat q.sql | $Q .`) is that program: not a shell, its stdin is data)
 const STARTS_PROGRAMS = new Set(['exec', 'eval', 'source', '.', 'find', 'tmux', 'watch', 'trap', 'cmd', 'pwsh', 'powershell', 'iex', 'invoke-expression', 'start', 'start-process', 'saps']);
-const namedNonShell = (argv, written) => {
+// (the assignment is a plain top-level command before the current command, which is itself top-level, a pipeline stage allowed: `"$Q" < "$F"; Q=jq` reads the incoming Q)
+const namedNonShell = (argv, written, c) => {
   const m = LONE_VAR.exec(rawWord(argv[0]));
   const v = m ? written.once.get(m[1] ?? m[2]) : undefined;
-  const n = typeof v === 'string' && /^[\w./+-]+$/.test(v) ? commandName(v) : '';
+  const a = m ? written.onceCmd.get(m[1] ?? m[2]) : undefined;
+  const n = typeof v === 'string' && /^[\w./+-]+$/.test(v) && written.plain.has(a) && topLevel(c) && written.pos.get(a) < written.pos.get(c) ? commandName(v) : '';
   return n !== '' && !written.all && !written.blocked.has(m[1] ?? m[2]) && !written.scoped.has(m[1] ?? m[2]) && !SHELLS.has(n) && !STARTS_PROGRAMS.has(n) && !WRAPPER_NAMES.includes(n) && !argv.slice(1).some((w) => SHELLS.has(commandName(w)));
 };
 const passesDescriptors = (c, fns) => {
@@ -1489,7 +1495,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
-    if (possibleShell(argv[0]) && !namedNonShell(argv, written) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : /^\|/.test(c.sep ?? ''))) return UNREADABLE;
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : /^\|/.test(c.sep ?? ''))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
