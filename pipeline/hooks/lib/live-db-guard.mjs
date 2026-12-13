@@ -1223,6 +1223,16 @@ const namedProgram = (w) => {
   const name = m ? (LOOKUP.test(t) ? m[1] : m[3]) : undefined;
   return name ? name.split('/').pop() : '';
 };
+// a command the parser lists from the body of a glob group glued to a word in ARGUMENT position (`echo a(b(c))`, `node -e 'f(g({a:1}))'` read unquoted): the word is one zsh glob pattern and its body runs nothing.
+// Not these: a head word (its own word is judged), a wrapper's program (the parser unwraps it into a head word), a substitution or process substitution (`kind` 'sub'), `-c` / eval text (`proc`), or the code of a glob qualifier
+// (`(e:…:)`, whatever its delimiter, also after other qualifier letters: the code is listed like a glued body, so a line with one is judged as before)
+const QUALIFIER_CODE = /\([/.@=p*%rwxAIERWXsStdlmacugoONDnMTLfFUGb^+\-[\],\d]*e[^A-Za-z0-9\s]/;
+const globGroupBody = (c, cmds) => {
+  const last = (c.up ?? []).at(-1);
+  return last?.kind === 'text' && last.proc !== true && c.depth > 0 && String(c.raw ?? '') !== ''
+    && cmds.some((p) => p !== c && p.depth === c.depth - 1 && (p.argv?.length ?? 0) > 1 && !String(p.argv[0]).includes('(') && p.argv.slice(1).some((w) => String(w).includes('('))
+      && String(p.raw ?? '').includes(c.raw) && !QUALIFIER_CODE.test(String(p.raw)));
+};
 const unreadableWord = (w, written) => {
   if (FILLER.test(String(w))) return false;
   const t0 = programTail(String(w));
@@ -1557,7 +1567,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   for (const c of reading) {
     const argv = skipAssignments(c.argv);
     if (!argv.length) continue;
-    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1)) return UNREADABLE;
+    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1) && !globGroupBody(c, cmds)) return UNREADABLE;
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
