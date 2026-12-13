@@ -4276,7 +4276,7 @@ function findDbRefsWrite(cmds, raw) {
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, heredocBodies(cmds, raw), feeds)) return true;
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4331,6 +4331,21 @@ const envRunsHit = (c, re) => {
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')));
+// R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
+// a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed
+const feedsFrom = (cmds, c, feeds) => {
+  if (!feeds) return false;
+  const at = cmds.indexOf(c);
+  const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
+  if (at < 0 || !flat(c)) return true;
+  return cmds.some((r, j) => {
+    if (j === at || !feedsShell([r])) return false;
+    if (!flat(r)) return true;
+    if (j < at) return false;
+    for (let k = at + 1; k <= j; k += 1) if (cmds[k].sep !== '|') return false;
+    return true;
+  });
+};
 // #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
 // `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
 const gitRunsWord = (argv) => {
@@ -4399,7 +4414,7 @@ function findLiveDbApply(cmds, raw) {
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, heredocBodies(cmds, raw), feeds)) return true; 
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
@@ -4414,7 +4429,7 @@ function findProtectApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, heredocBodies(cmds, raw), feeds)) return true;
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
