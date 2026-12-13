@@ -171,6 +171,27 @@ test('guard: an agent line running `pipeline db-refs set|remove|server` is refus
   for (const cmd of [`${PIPE} db-refs show`, `${PIPE} preflight`, 'git commit -m "pipeline db-refs set"']) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+test('guard (#1265 #1283): a search or message that only names db-refs / protect --apply is allowed in the main session; git forms that run the word stay refused', () => {
+  // Failure caught: `git grep -e pipeline -e db-refs`, `rg pipeline docs protect --apply` and a backticked commit message refused as if they ran the command; and the skip letting `git rebase -x` through.
+  const BT = '\\`';
+  for (const cmd of [
+    'git grep -e pipeline -e db-refs',
+    'rg pipeline docs/x.md protect --apply',
+    "git --literal-pathspecs grep -F 'pipeline db-refs set x'",
+    `git commit -m "docs: explain ${BT}pipeline db-refs set x${BT} and ${BT}pipeline protect --apply${BT}"`,
+    `gh pr comment 5 --body "see ${BT}pipeline protect --apply${BT}"`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'pipeline db-refs set x',
+    `${PIPE} protect --apply`,
+    "git rebase -x 'pipeline db-refs set x'",
+    "git rebase -x 'pipeline protect --apply'",
+    "git --literal-pathspecs rebase -x 'pipeline db-refs set x'",
+    "git -c alias.x='!pipeline protect --apply' x",
+    `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #683: the registry writer library gets the recorders' run / import protection. Catches: an agent running `node -e "import('…/db-refs.mjs')…writeDbRefs(…)"` and
 // rewriting which databases count as live, while the same shapes for live-db-go.mjs are already refused.
 const WLIB = '/home/u/.claude/pipeline/hooks/lib/db-refs.mjs';
