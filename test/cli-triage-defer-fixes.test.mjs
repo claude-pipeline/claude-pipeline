@@ -3,7 +3,7 @@
 // review that reads as clean, whose Rulings rows carry each deferral for the owner's "merge" to bind. Real CLI, real git, fake gh and codex (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { grantIdOf, markerPath } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -11,6 +11,7 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, rulingRequest } from './helpers/owner-go.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
+import { addOrigin } from './helpers/origin.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { rulingContentDigest } from '../pipeline/lib/triage.mjs';
@@ -908,4 +909,83 @@ test('owner-ruling (#1146): a deferral whose built mark was only ever local surv
   assertExit(ruled, 0, ruled.stderr + ruled.stdout);
   assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
   assert.deepEqual([w.item('R1-B1').final.decision, w.item('R1-B1').implemented, w.state().rounds.length], ['FOLLOW-UP', false, 1], 'state show kept the deferral');
+});
+
+// cp #1146 round 1 (R1-B1, R1-B2, R1-B4, R1-B5): what the tree identity alone does not prove.
+// Both fixes named, as the owner must name them: the request is not offered and the ruling is refused as an item that needs no decision (no restored round), the state untouched.
+const splitNotOffered = (w, label) => {
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R2-B1']);
+  assert.equal(asked.code, 1, `${label}: the request is not offered: ${asked.stdout}${asked.stderr}`);
+  assert.match(asked.json.reason, /no owner ruling can be recorded/, label);
+  const ruled = ruleOne(w, 2, 'R2-B1', 'R1-B1: follow-up, R2-B1: follow-up');
+  assert.equal(ruled.code, 1, `${label}: ${ruled.stdout}${ruled.stderr}`);
+  assert.match(ruled.json.reason, /R2-B1 does not need a human decision/, label);
+  assert.equal(w.stateText(), before, `${label}: state untouched`);
+};
+test('owner-ruling (#1146): a branch put back to a reviewed tree AFTER merging main in (so the PR now removes main\'s newer work) is refused', (t) => {
+  // Failure caught: the tree equals round 1's, but the PR diff is measured from the newer merge base and now deletes a file no round saw; the split would record that never-reviewed diff as covered.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/main-news.js', 'export const news = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.repo.rm('src/main-news.js');
+  w.repo.commit('put the branch back to the reviewed tree');
+  splitNotOffered(w, 'restored after a merge of main');
+});
+
+test('owner-ruling (#1146): a commit that lands while the base ref is refreshed is not recorded as covered by the restored round', (t) => {
+  // Failure caught: the coverage round pairs the verified head with the content hash of whatever HEAD is after the network fetch, so a commit made during the fetch is covered without a review.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const bare = addOrigin(t, w.repo);
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  assertExit(ruleOne(w, 2, 'R2-B1', quote), 0); // (the last ruling is the one that records the coverage)
+  // main gets one more commit on the remote only; the fetch of the last ruling brings it in and a hook commits on the branch at that moment
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/main-news.js', 'export const news = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.git(['push', '-q', 'origin', 'main']);
+  w.repo.git(['update-ref', 'refs/remotes/origin/main', w.base]);
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  const arm = join(bare, 'armed');
+  writeFileSync(arm, '');
+  mkdirSync(join(w.repo.dir, '.git', 'no-hooks'), { recursive: true }); // (tmprepo points core.hooksPath there)
+  const hook = join(w.repo.dir, '.git', 'no-hooks', 'reference-transaction');
+  writeFileSync(hook, `#!/bin/sh\n[ "$1" = committed ] || exit 0\nwhile read old new ref; do\n  if [ "$ref" = refs/remotes/origin/main ] && [ -f "${arm}" ]; then\n    rm -f "${arm}"\n    echo 'export const raced = 1;' > src/raced.js\n    git add src/raced.js\n    git commit -q -m raced\n  fi\ndone\n`, { mode: 0o755 });
+  const before = w.stateText();
+  const ruled = ruleOne(w, 1, 'R1-B1', quote);
+  assert.equal(w.repo.git(['log', '-1', '--format=%s']).trim(), 'raced', 'the commit landed during the fetch');
+  assert.equal(ruled.code, 1, `${ruled.stdout}${ruled.stderr}`);
+  assert.match(ruled.json.reason, /HEAD moved/);
+  assert.equal(w.stateText(), before, 'nothing was saved');
+});
+
+test('owner-ruling (#1146): one answer for both fixes at round 1\'s tree does not also defer the second fix once the branch is at round 2\'s tree', (t) => {
+  // Failure caught: the batch approval carries no restoration target, so after R1-B1 is deferred at round 1's tree the same answer defers R2-B1 at round 2's tree and leaves fix 1 in the PR with its blocker deferred.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  const first = ruleOne(w, 1, 'R1-B1', quote);
+  assertExit(first, 0, first.stderr + first.stdout);
+  w.repo.git(['revert', '--no-edit', 'HEAD']); // fix 1 is back: the tree is round 2's reviewed tree
+  const before = w.stateText();
+  const second = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(second.code, 1, `${second.stdout}${second.stderr}`);
+  assert.match(second.json.reason, /changed since the owner was asked/);
+  assert.equal(w.stateText(), before, 'untouched');
+});
+
+test('owner-ruling (#1146): a restored round whose Fable proof is below the floor, replaced only by a later pass that read a tree without the restored code, is refused', (t) => {
+  // Failure caught: the later whole-PR Fable pass supersedes round 1's old proof, though it read a tree without the code the split brings back, so that code ends up certified by the below-floor proof alone.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.edit((s) => {
+    Object.assign(s.rounds[0], { fableRequired: true, arbiter: { proofOk: true }, modelProof: { models: { 'claude-fable-5-1': 1 } } });
+    Object.assign(s.rounds[1], { fableRequired: true, arbiter: { proofOk: true, scope: 'whole-pr' }, modelProof: { models: { 'claude-fable-5-2': 1 } } });
+  });
+  splitNotOffered(w, 'below-floor proof of the restored round');
 });
