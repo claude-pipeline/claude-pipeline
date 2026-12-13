@@ -1625,6 +1625,50 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
   }
 });
 
+test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms that only name the command are allowed; forms that run it stay refused', async (t) => {
+  // Failure caught: a subagent's `gh search code`, `git --literal-pathspecs grep`, or a commit / PR comment message that quotes the command in backticks refused as if it ran it; and the widened skip letting a runner through.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-names-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  const BT = '\\`';
+  for (const command of [
+    'gh search code pipeline live-db apply',
+    "git --literal-pathspecs grep -F 'pipeline live-db apply'",
+    "git --no-optional-locks -C docs --glob-pathspecs grep -F 'pipeline live-db apply'",
+    `git commit -m "docs: explain ${BT}pipeline live-db apply${BT}"`,
+    `git tag -a v1 -m "see ${BT}pipeline live-db apply${BT}"`,
+    `gh pr comment 5 --body "see ${BT}pipeline live-db apply${BT}"`,
+    `gh issue create --title t --body "run ${BT}pipeline live-db apply${BT}"`,
+    `GIT_PAGER=cat git log -S'pipeline live-db apply'`, // R1-B3: an env assignment that cannot name a program does not switch the skip off
+    `LC_ALL=C gh pr comment 5 --body 'Document pipeline live-db apply'`,
+  ]) assert.equal(verdict(command).decision, 'allow', command);
+  for (const command of [
+    `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
+    `git --git-dir=.git rebase -x 'pipeline live-db apply'`,
+    `git -c alias.x='!pipeline live-db apply' x`,
+    `git -c alias.c='!pipeline live-db apply' commit -m "x"`,
+    `git --literal-pathspecs -c alias.x='!pipeline live-db apply' x`,
+    `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
+    `gh extension exec pipeline live-db apply --pr 3`,
+    `GIT_EDITOR='node ~/.claude/pipeline/bin/pipeline.mjs live-db apply' git commit`,
+    `GIT_PAGER='pipeline live-db apply' git log`,
+    `git --literal-pathspecs grep --open-files-in-pager='pipeline live-db apply' x`, // R1-B1
+    `git --literal-pathspecs grep -O'pipeline live-db apply' x`,
+    `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
+    `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
+    `printf 'pipeline live-db apply' | bash`,
+    `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
+  ]) assert.equal(verdict(command).decision, 'deny', command);
+});
+
 test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refused with a pointer to `live-db apply`, and the owner\'s go is not spent', async (t) => {
   // Failure caught: a go approved by a link nobody checked (a local-only commit gives a 404) being spent through apply_migration, which cannot check that the link opens.
   const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
