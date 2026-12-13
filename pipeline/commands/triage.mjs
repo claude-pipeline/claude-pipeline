@@ -409,6 +409,7 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
     // R3-B1: an EMPTY diff proves nothing: once the default branch holds a reviewed head and an equivalent fix, both sides diff to nothing against their own merge base while the fix is still in the tree.
     if (typeof hash !== 'string' || hash === '' || hash === createHash('sha256').update('').digest('hex')) return null;
     // R4-B1: each side's diff is taken against its own merge base with the default branch; equal diffs prove equal content only when both bases are the SAME commit (otherwise main can absorb a fix while the PR keeps its own change, and both sides diff to that change alone).
+    const coverHash = hashAt(head, config.agent_log);
     const baseSha = reviewBaseRef(root, config);
     const mergeBaseAt = (at) => mergeBase(baseSha, at, { cwd: root });
     const headBase = mergeBaseAt(head);
@@ -417,7 +418,8 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
       if (typeof r.toHead !== 'string' || r.toHead === '') return null;
       if (mergeBaseAt(r.toHead) !== headBase) continue;
       // R3-B2: `hash` is the proof (trusted exclusion); `coverHash` is the same pinned commit under the working-tree exclusion, which is what every consumer of the stored coverage compares against.
-      if (hashAt(r.toHead) === hash) return { n: r.n, hash, coverHash: hashAt(head, config.agent_log), stuck: restoredFixStuck(state, r.n) };
+      // R4-B2: the stored coverage is only valid when the reviewed head matches under that same working-tree exclusion too, else a file only the trusted config leaves out could carry an unreviewed edit into the coverage.
+      if (hashAt(r.toHead) === hash && hashAt(r.toHead, config.agent_log) === coverHash) return { n: r.n, hash, coverHash, stuck: restoredFixStuck(state, r.n) };
     }
     return null;
   } catch {

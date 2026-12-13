@@ -1032,3 +1032,22 @@ test('owner-ruling (#1146): a fix still in the tree is not "reverted" because th
   w.repo.git(['merge', '--no-edit', 'main']);
   askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'main absorbed the fix, the PR still carries it');
 });
+
+test('owner-ruling (#1146): a file only the trusted config leaves out cannot hide an unreviewed edit: the covering round must also match the reviewed head under the working-tree exclusion (R4-B2)', (t) => {
+  // Failure caught: the trusted config names docs/old-log.md as the log, so the proof hashes match even though an unrelated edit to that file was committed after the review; the working-tree-exclusion hash stored as coverage then certifies it.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.repo.branch('trusted-base'); // a commit whose committed config (the recorded trusted one) names docs/old-log.md as the log; the working-tree config has none
+  w.repo.write('.claude/pipeline.yml', `${readFileSync(join(w.repo.dir, '.claude', 'pipeline.yml'), 'utf8')}agent_log: docs/old-log.md\n`);
+  const trustedSha = w.repo.commit('trusted config');
+  w.repo.checkout(fixed);
+  w.edit((s) => { for (const r of s.rounds) r.trustedConfigSha = trustedSha; });
+  w.revert(fixed);
+  w.repo.write('docs/old-log.md', 'an unrelated edit nobody reviewed\n');
+  w.repo.commit('unrelated edit');
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the edit hides in the trusted-excluded file');
+});
