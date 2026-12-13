@@ -11,7 +11,7 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, rulingRequest } from './helpers/owner-go.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
-import { REPO_VIEW } from './helpers/fakegh-env.mjs';
+import { REPO_VIEW, fakeGhPath } from './helpers/fakegh-env.mjs';
 import { addOrigin } from './helpers/origin.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { reviewContentHash } from '../pipeline/lib/git.mjs';
@@ -793,10 +793,14 @@ function blockingLoop(w) {
   const h2 = build(2, w.head, h1);
   return { h1, h2, h3: w.revert(h2, h1) };
 }
-// What GitHub reports as the tip of the PR's base branch (the compare of the base with the head): the proof holds the refreshed origin/main against it.
+// What GitHub reports as the tip of the PR's base branch (the compare of the base with itself): the proof holds the refreshed origin/main against it.
+// A compare naming any other revision is a 404, as for a commit made locally and not pushed yet: GitHub cannot resolve it.
 const githubBaseTip = (w, sha) => {
   const script = JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'));
-  w.fake.setScript([{ match: `repos/${w.slug}/compare/`, stdoutJson: { status: 'ahead', behind_by: 0, ahead_by: 1, base: sha } }, ...script]);
+  w.fake.setScript([
+    { match: `repos/${w.slug}/compare/main\\.\\.\\.main\\?`, stdoutJson: { status: 'identical', behind_by: 0, ahead_by: 0, base: sha } },
+    { match: `repos/${w.slug}/compare/`, code: 1, stderr: 'gh: Not Found (HTTP 404)' },
+    ...script]);
 };
 // An origin that is the PR's repository and at the base tip GitHub reports.
 const withOrigin = (t, w) => {
@@ -952,6 +956,28 @@ test('owner-ruling (#1146): a branch put back to a reviewed tree AFTER merging m
   w.repo.rm('src/main-news.js');
   w.repo.commit('put the branch back to the reviewed tree');
   splitNotOffered(w, 'restored after a merge of main');
+});
+
+test('owner-ruling (#1146): the shared origin/main moved back to the reviewed fork point while GitHub is asked is not the base the split is measured against', (t) => {
+  // Failure caught: the tip check reads origin/main, then the content hash and merge base read it again; another worktree's fetch can put it back at round 1's fork point in between, so a branch restored to the reviewed tree after merging newer main passes both proofs although the PR now removes main's work.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/main-news.js', 'export const news = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.repo.rm('src/main-news.js');
+  w.repo.commit('put the branch back to the reviewed tree');
+  withOrigin(t, w); // (origin/main and GitHub's tip: the newer main)
+  // GitHub's reply is preceded by the shared ref going back to the fork point, as another worktree's forced fetch would do it.
+  const wrapper = join(w.scratch, 'gh-moves-ref.mjs');
+  writeFileSync(wrapper, `import { spawnSync } from 'node:child_process';\nif (process.argv.slice(2).join(' ').includes('/compare/')) spawnSync('git', ['update-ref', 'refs/remotes/origin/main', ${JSON.stringify(w.base)}], { cwd: ${JSON.stringify(w.repo.dir)} });\nconst r = spawnSync(process.execPath, [${JSON.stringify(fakeGhPath)}, ...process.argv.slice(2)], { stdio: 'inherit' });\nprocess.exit(r.status ?? 1);\n`);
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R2-B1'], { PIPELINE_GH: `node "${wrapper}"` });
+  assert.equal(asked.code, 1, `the request is not offered: ${asked.stdout}${asked.stderr}`);
+  assert.match(asked.json.reason, /no owner ruling can be recorded/);
+  assert.equal(w.stateText(), before, 'state untouched');
 });
 
 test('owner-ruling (#1146): a commit that lands while the base ref is refreshed is not recorded as covered by the restored round', (t) => {

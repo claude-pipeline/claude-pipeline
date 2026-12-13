@@ -412,6 +412,7 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
     const tree = revParse(`${head}^{tree}`, o);
     const rounds = state.rounds ?? [];
     let hash = null;
+    let baseSha = null;
     const same = (r) => {
       if (r.baseOnly === true || typeof r.toHead !== 'string' || r.toHead === '') return false;
       try { if (revParse(`${r.toHead}^{tree}`, o) !== tree) return false; } catch { return false; } // (a head this clone no longer holds proves nothing)
@@ -425,13 +426,15 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
         const refresh = refreshBaseRef(root, config);
         if (!refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale or missing origin/<default> could authorize a split the PR now undoes; the catch below answers null)
         // The origin's name is not its identity (another host or a local mirror can carry the same owner/name and lag behind): the refreshed origin/<default> must be the tip GitHub itself reports for the PR's base.
-        if (revParse(`refs/remotes/origin/${base.branch}`, o) !== gh.compare(base.branch, head).baseSha) throw new Error('origin is not at the base tip GitHub reports');
-        hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head }, o);
+        // (The base is compared with itself: GitHub cannot resolve the local head, a revert commit not pushed yet.) The sha checked here is the one the hash and the merge base below use: the shared ref is not read again.
+        baseSha = revParse(`refs/remotes/origin/${base.branch}`, o);
+        if (baseSha !== gh.compare(base.branch, base.branch).baseSha) throw new Error('origin is not at the base tip GitHub reports');
+        hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head, baseSha }, o);
       }
       if (r.contentHashAtToHead !== hash) return false;
       // The content hash leaves the agent log out, and a tree equal to the round's after the default branch was merged in means that branch's changes (its agent-log entry included) were stripped unseen: the merge base the round was
       // reviewed against must still be the PR's merge base now (a round that records none proves nothing).
-      return typeof r.forkPoint === 'string' && r.forkPoint !== '' && mergeBase(reviewBaseRef(root, config), head, o) === r.forkPoint;
+      return typeof r.forkPoint === 'string' && r.forkPoint !== '' && mergeBase(baseSha, head, o) === r.forkPoint;
     };
     const round = rounds.find(same);
     return round === undefined ? null : { n: round.n, tree, head, hash, range: builtFixRange(state, round.n), named };
