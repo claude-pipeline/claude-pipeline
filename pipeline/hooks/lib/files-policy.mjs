@@ -3766,7 +3766,7 @@ function readsOutsideSingleQuotes(text, k) {
   return any ? found : null;
 }
 // The text of an assignment value that holds a `(` / `$(` / backtick substitution: to the end of its word, where a `)` inside quotes or at a nested depth does not close it.
-// (#1287: null when it cannot be followed: unclosed, a heredoc, a backslash-escaped backtick, a `$(` inside double quotes: every read then counts)
+// (#1287: null when it cannot be followed: unclosed, a heredoc, a backslash-escaped backtick, a quote, backtick or heredoc inside a `$(` in double quotes: every read then counts)
 function substitutionSpan(text, at) {
   let depth = 0;
   let tick = false;
@@ -3778,7 +3778,18 @@ function substitutionSpan(text, at) {
     if (ch === '<' && text[i + 1] === '<') return null;
     if (q === '"') {
       if (ch === '"') q = null;
-      else if (ch === '`' || (ch === '$' && text[i + 1] === '(')) return null;
+      else if (ch === '`') return null;
+      else if (ch === '$' && text[i + 1] === '(') {
+        // (#1287 R3-B1: a plain `$(…)` inside double quotes is followed to its closing `)`: `tmp="$(mktemp)"`; a quote, backtick, heredoc or backslash inside it cannot be followed: null)
+        let d = 0;
+        for (i += 1; i < text.length; i++) {
+          const c = text[i];
+          if (/["'`\\]/.test(c) || (c === '<' && text[i + 1] === '<')) return null;
+          if (c === '(') d++;
+          else if (c === ')' && --d === 0) break;
+        }
+        if (d) return null;
+      }
       continue;
     }
     if (ch === '"' || ch === "'") q = ch;
