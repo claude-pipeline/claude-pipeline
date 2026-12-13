@@ -1379,12 +1379,58 @@ function hiddenFdWithShell(cmds, reparse) {
   walk(cmds, 0, null);
   return shells.some((own) => total - own > 0);
 }
+// R21-B1: a shell with no stdin redirect of its own reads the stdin of the nearest construct around it (a group, subshell, loop, if / case body, a function body through its calls), judged like a shell's own: a pipe into the
+// construct (the `up` level's operator is `|` or `|&`, a fallback `||` inside it feeds nothing but the pipe still reaches the shell) or a redirect on its closer that is not a plain literal file or a literal here-doc / here-string.
+// A redirect on a closer is a command of no words: for a group, loop or `if` / `case` its raw text starts with the closing keyword; for a subshell it is the empty command that follows the subshell's last command (a lone `< f`
+// looks the same), so a readable one never ends the walk there (fail closed), an unreadable one refuses.
+const CLOSER_RAW = /^(?:\}|done|fi|esac)(?![\w-])/;
+const closerCache = new WeakMap();
+const closersOf = (cmds) => {
+  let m = closerCache.get(cmds);
+  if (m !== undefined) return m;
+  m = new Map();
+  const add = (e, d, sub) => { const l = m.get(e); if (l) l.ins.push(...(d.redirects ?? []).filter(stdinFd)); else m.set(e, { sub, ins: (d.redirects ?? []).filter(stdinFd) }); };
+  for (let i = 0; i < cmds.length; i += 1) {
+    const d = cmds[i];
+    if (d.argv?.length || !(d.redirects ?? []).some(stdinFd)) continue;
+    const up = d.up ?? [];
+    if (CLOSER_RAW.test(String(d.raw ?? ''))) { if (up.length) add(up[up.length - 1], d, false); continue; }
+    const pu = i > 0 ? cmds[i - 1].up ?? [] : [];
+    if (pu.length > up.length && pu[up.length]?.kind === 'sub' && up.every((u, k) => u === pu[k])) add(pu[up.length], d, true);
+  }
+  closerCache.set(cmds, m);
+  return m;
+};
+const stdinInherited = (c, cmds, seen = new Set()) => {
+  if (seen.has(c)) return false;
+  seen.add(c);
+  const up = c.up ?? [];
+  const closers = closersOf(cmds);
+  let text = c.depth ?? 0; // (the innermost `depth` levels of kind sub / text are the substitutions and `-c` / eval texts the command sits in, whose stdin is a stream judged elsewhere (`tee >(bash)`): not constructs)
+  for (let k = up.length - 1; k >= 0; k -= 1) {
+    if (text > 0 && (up[k].kind === 'sub' || up[k].kind === 'text')) { text -= 1; continue; }
+    const cl = closers.get(up[k]);
+    if (cl) {
+      if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true;
+      if (!cl.sub) return false; // (the closer's own redirect replaces the pipe and everything outside)
+    }
+    if (PIPE_SEP.test(up[k].sep ?? '')) return true;
+  }
+  if (c.ctl?.fn !== true) return false;
+  // a function body reads the stdin of each call: a call (also a variable command word, which may name it) with a pipe into it, or an unreadable stdin of its own
+  return cmds.some((d) => {
+    const argv = skipAssignments(d.argv ?? []);
+    if (!argv.length || d === c || !(calledFn(argv[0], cmds.fns) || expandedWord(argv[0]))) return false;
+    const own = (d.redirects ?? []).filter(stdinFd);
+    return own.length ? !own.every((r) => stdinRedirectReadable(r)) : PIPE_SEP.test(d.sep ?? '') || stdinInherited(d, cmds, seen);
+  });
+};
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
   if (lineOpensHiddenFd(cmds)) return true;
   const into = (c.redirects ?? []).filter(stdinFd);
   if (into.length) return !into.every((r) => stdinRedirectReadable(r));
-  return PIPE_SEP.test(c.sep ?? '');
+  return PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds);
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
@@ -1497,7 +1543,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
-    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : PIPE_SEP.test(c.sep ?? ''))) return UNREADABLE;
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
