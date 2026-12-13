@@ -276,6 +276,10 @@ const supersedes = (r, gate, rounds = []) => {
   const { stale, current } = fableModelsOf(r, gate);
   return isProvenFableRound(r) && stale.length === 0 && current.length > 0 && r.arbiter?.scope === 'whole-pr' && wholePrRangeOk(r, rounds[0] ?? {});
 };
+// Whether a later whole-PR pass replaced round r's proof. A pass between a restored round (restoredFrom, cp #1146) and the coverage round that names it read a tree without the restored code:
+// it does not replace the proof of that round or an earlier one, whatever the floor is when the gate runs.
+const supersededBy = (r, gate, rounds) => rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds)
+  && !rounds.some((c) => Number.isInteger(c.restoredFrom) && r.n <= c.restoredFrom && later.n > c.restoredFrom && later.n < c.n));
 // The proven Fable rounds whose recorded Fable model is below the threshold and that no LATER whole-PR pass at or above it replaced:
 // [{ round, models }] in round order. review-complete and the final gate refuse a PR while this is non-empty; `state fable-refresh` is the way out.
 export function staleFableRounds(state, gate = DEFAULT_GATE) {
@@ -285,7 +289,7 @@ export function staleFableRounds(state, gate = DEFAULT_GATE) {
     if (!isProvenFableRound(r)) continue;
     const { stale } = fableModelsOf(r, gate);
     if (stale.length === 0) continue;
-    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
+    if (supersededBy(r, gate, rounds)) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;
@@ -352,7 +356,7 @@ export function opusRoundsNeedingReview(state, gate = DEFAULT_GATE) {
   const out = [];
   for (const r of rounds) {
     if (!isOpusRound(r)) continue;
-    if (rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
+    if (supersededBy(r, gate, rounds)) continue;
     const opus = modelIdsOf(r).filter((id) => OPUS_ID.test(id));
     const seen = checkOpusModels(opus);
     const reasons = [];
@@ -1393,7 +1397,7 @@ export function substituteProofProblems(state, gate = DEFAULT_GATE) {
     const known = RISK_LEVELS.includes(r?.risk);
     if (known) seen = seen === undefined || RISK_LEVELS.indexOf(r.risk) > RISK_LEVELS.indexOf(seen) ? r.risk : seen;
     const risk = seen ?? maxRiskOf(state);
-    const floorOk = rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds));
+    const floorOk = supersededBy(r, gate, rounds);
     if (isSubstituteRound(r)) out.push(...substituteProofIssues(r.substitute, risk, gate, `round ${r.n}`, { floorOk, pr: state?.pr }));
     for (const item of Array.isArray(r?.items) ? r.items : []) {
       const sr = item?.secondReview;
@@ -1430,7 +1434,7 @@ export function staleSubstituteFableRounds(state, gate = DEFAULT_GATE) {
       judged.add(key);
       for (const m of staleOf({ agent: sr.by, proof: sr.proof })) stale.add(m);
     }
-    if (stale.size === 0 || rounds.some((later) => later.n > r.n && supersedes(later, gate, rounds))) continue;
+    if (stale.size === 0 || supersededBy(r, gate, rounds)) continue;
     out.push({ round: r.n, models: [...stale].sort() });
   }
   return out;

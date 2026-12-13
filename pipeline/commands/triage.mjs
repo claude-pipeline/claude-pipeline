@@ -31,7 +31,7 @@ import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, clickNotes, followUp
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
   applyClaudeRuling, applyJudge, BUCKETS, CONFIDENCES, capDeferItemsInState, capLowDeferral, capLowItems, capLowPolicy, applyOwnerRuling, applyTestResult, asciiLine, claudeRulingRefusal, DECISIONS, deferEligibility, deferItemsInState, finalizeWithoutArbiter, isOwnerRuled,
-  builtFixRange, builtFixRestoredRefusal, countsTowardCap, reviewerProofProblems, staleFableRounds, staleSubstituteFableRounds, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
+  builtFixRange, builtFixRestoredRefusal, countsTowardCap, reviewerProofProblems, staleFableRounds, substituteEscalationProblem, staleSubstituteFableRounds, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
 } from '../lib/triage.mjs';
 import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
@@ -407,9 +407,10 @@ function restoredRound({ root, config, gate, state, named = null }) {
       if (r.baseOnly === true || typeof r.toHead !== 'string' || r.toHead === '') return false;
       try { if (revParse(`${r.toHead}^{tree}`, o) !== tree) return false; } catch { return false; } // (a head this clone no longer holds proves nothing)
       const upTo = { ...state, rounds: rounds.slice(0, rounds.indexOf(r) + 1) };
-      if (staleFableRounds(upTo, gate).length > 0 || staleSubstituteFableRounds(upTo, gate).length > 0 || reviewerProofProblems(upTo, gate).length > 0) return false;
+      if (staleFableRounds(upTo, gate).length > 0 || staleSubstituteFableRounds(upTo, gate).length > 0 || reviewerProofProblems(upTo, gate).length > 0 || substituteEscalationProblem(upTo) !== null) return false;
       if (hash === null) {
-        refreshBaseRef(root, config);
+        const refresh = refreshBaseRef(root, config);
+        if (refresh.usesRemoteRef && !refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale origin/<default> could authorize a split the PR now undoes; the catch below answers null)
         hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head }, o);
       }
       return r.contentHashAtToHead === hash;

@@ -11,10 +11,10 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, rulingRequest } from './helpers/owner-go.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
-import { addOrigin } from './helpers/origin.mjs';
+import { addOrigin, breakOrigin } from './helpers/origin.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
-import { rulingContentDigest } from '../pipeline/lib/triage.mjs';
+import { rulingContentDigest, staleFableRounds } from '../pipeline/lib/triage.mjs';
 import { asksDir, issueAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const defer = (w, ids, fixHead, { reason = 'minor, file it', extra = [] } = {}) =>
@@ -988,4 +988,42 @@ test('owner-ruling (#1146): a restored round whose Fable proof is below the floo
     Object.assign(s.rounds[1], { fableRequired: true, arbiter: { proofOk: true, scope: 'whole-pr' }, modelProof: { models: { 'claude-fable-5-2': 1 } } });
   });
   splitNotOffered(w, 'below-floor proof of the restored round');
+});
+
+test('owner-ruling (#1146): a failed base fetch does not let a stale origin/main authorize the split', (t) => {
+  // Failure caught: the branch already holds newer main work but the cached origin/main is round 1's base, so the content-hash proof passes against the stale base and the irrevocable deferral is recorded.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  addOrigin(t, w.repo);
+  breakOrigin(w.repo); // (the cached refs/remotes/origin/main stays, the fetch fails)
+  splitNotOffered(w, 'base ref not refreshed');
+});
+
+test('owner-ruling (#1146): a restored round is not covered by a pass that read another tree once the floor rises past its proof', (t) => {
+  // Failure caught: after the split, a raised Fable floor finds round 1's proof stale but round 2's whole-PR pass (which read a tree without the restored code) clears it at the gate, so the restored code goes out on a below-floor proof.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.edit((s) => {
+    Object.assign(s.rounds[0], { fableRequired: true, arbiter: { proofOk: true }, modelProof: { models: { 'claude-fable-5-2': 1 } } });
+    Object.assign(s.rounds[1], { fableRequired: true, arbiter: { proofOk: true, scope: 'whole-pr' }, modelProof: { models: { 'claude-fable-5-3': 1 } } });
+  });
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) assertExit(ruleOne(w, round, id, quote), 0);
+  const state = w.state();
+  assert.equal(state.rounds.at(-1).restoredFrom, 1, 'the coverage round was recorded');
+  const raised = { threshold: 'claude-fable-5-3', allow: [] };
+  assert.deepEqual(staleFableRounds(state, raised).map((s) => s.round), [1], 'round 1 stays stale: round 2 did not read the restored tree');
+  assert.deepEqual(staleFableRounds({ ...state, rounds: state.rounds.slice(0, 2) }, raised), [], 'without the coverage round the later pass clears it, as before');
+});
+
+test('owner-ruling (#1146): a restored round that only an Opus substitute read is not offered once the PR is high risk', (t) => {
+  // Failure caught: the later whole-PR round satisfies the high-risk gate for the full history, so a tree that only an Opus substitute read comes back with no whole-PR review of it.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.edit((s) => {
+    s.maxRisk = 'high';
+    Object.assign(s.rounds[0], { risk: 'medium', substitute: { agent: 'substitute-opus' } });
+    Object.assign(s.rounds[1], { risk: 'high', wholePr: true });
+  });
+  splitNotOffered(w, 'Opus-only review of the restored tree at high risk');
 });
