@@ -495,3 +495,4 @@ full record.
 - 2026-12-12 · #1260 · Files guard refuses a protected write built from a copied variable (#1076) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1247 runs (412 high)
 - 2026-12-12 · #1261 · Subagent live-db apply refusal judges the program, not any word (#1217, #1233) · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 1260 runs (415 high)
 - 2026-12-12 · #1262 · Sweep clears in-progress marks a closed unmerged PR stranded (#1229) · risk high · rounds 4 · arbiter 4 (fix-verify 2, opus 3) · awaiting-owner-merge · Codex 7d: 1260 runs (415 high)
+- 2026-12-13 · #1279 · test: run-record size fixture bisects on the write's own growth (#1269) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1262 runs (415 high)
