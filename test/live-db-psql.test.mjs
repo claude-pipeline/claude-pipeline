@@ -626,11 +626,17 @@ test('a stdin-reading shell inside a construct takes the construct\'s stdin: pip
     'cat x.sh | { bash; } < empty.txt', 'cat x.sh | bash < empty.txt', 'cat x.sh | sh -c bash < empty.txt', 'cat x | while read l; do bash; done < y.txt',
     // R23-B1: a subshell's readable closer redirect never ends the walk (the parser cannot tell it from a lone `< f`): fail closed
     'cat x | ( bash ) < y',
+    // R24-B1: a readable redirect on a function body's closer applies to every call and never replaces the pipe into a call: the call check judges it
+    'f() { bash; } < /dev/null; cat x.sh | f', 'function f { bash; } < x.sh; cat y | f', 'f() { { bash; }; } < x.sh; cat y | f', 'f() { bash; } < x.sh; cat y | { f; }',
+    // R24-B2: the holder whose readable redirect ends the walk must be the command that holds this text level (proved by the parser), not the nearest earlier shell: `watch`, `tmux` and `trap` hold text but are no shell
+    'bash -c true < x.sh; cat y.sh | watch bash', 'bash -c true < x.sh; cat y.sh | tmux send-keys bash', "bash -c true < x.sh; cat y.sh | trap 'bash' EXIT", 'bash -c true < x.sh; cat y.sh | eval bash',
   ]) mustRefuse(line);
   for (const line of [
     'false || "$EDITOR" notes.txt', '{ false || bash ok.sh; }', 'cat x | { grep a; }', '{ bash; } < x.sh', 'bash < x.sh',
     // R23-B1: MULTIOS merges a pipe with a redirect only on the SAME command: a readable `<` on an inner group or holder replaces the stdin it inherits from the pipe outside
     'cat f | { { bash; } < /dev/null; }', 'cat f | { bash -c bash < x.sh; }',
+    // R24-B1 / R24-B2: a function whose calls are not piped, a nested group's own redirect inside a body, a holder that is proven to hold the text
+    'f() { bash; } < x.sh; f', 'f() { { bash; } < x.sh; }; cat y | f', 'cat y | { bash -c bash < x.sh; }',
     'while read l; do echo $l; done < <(cat x.sh)',
     // a substitution that runs no shell, a text that runs no shell, a holder with a readable redirect: no pipe reaches a shell
     'echo $(date)', 'diff <(sort a) <(sort b)', 'cat x | grep $(echo a)', "bash -c 'echo hi' < x.sh", "cat x | bash -c 'grep a'", 'bash -c bash < x.sh',
