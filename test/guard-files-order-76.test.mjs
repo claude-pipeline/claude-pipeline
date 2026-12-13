@@ -202,3 +202,5 @@ deny('for v in a settings; do X="x $v"; done; for v in .sh d; do bash "$X$v"; do
 deny(`${MANY}; for name in api web; do token=$(basename "$name"); done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-web-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
 // Failure caught (#1287 R1-F1): the word was cut at the blank inside `${pfx:-a b}`, so the `$name` after it was never read and the same cross-loop script was run unjudged.
 deny(`${MANY}; for name in api web; do token=\${pfx:-a b}$name; done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-a bweb-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R2-B1): a `$(…)` re-assignment of a name the loop body already read made it "carried" even though the substitution reads no variable: the everyday `tmp=$(mktemp)` after `cp "$file" "$tmp"` was refused.
+allow('for file in a b; do cp "$file" "$tmp"; tmp=$(mktemp); done');

@@ -3765,6 +3765,23 @@ function readsOutsideSingleQuotes(text, k) {
   }
   return any ? found : null;
 }
+// The text of an assignment value that starts with a `(` / `$(` / backtick substitution: up to the paren (or backtick) that closes it, or null when none does.
+function substitutionSpan(text, at) {
+  let depth = 0;
+  let tick = false;
+  let q = null;
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') { i++; continue; }
+    if (q) { if (ch === q) q = null; continue; }
+    if (!depth && !tick && (ch === '"' || ch === "'")) { q = ch; continue; }
+    if (ch === '`') tick = !tick;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth <= 0 && !tick) return text.slice(at, i + 1);
+    else if (!depth && !tick && /[\s;&|]/.test(ch)) return text.slice(at, i);
+  }
+  return null;
+}
 // Why (#1264): a loop that writes a protected file through a name it copies from its own variable AFTER the use (`for F in a b; do <write using $G>; G=$F; done`) writes the joined words on the second pass
 // (G holds the previous pass's word), but G followed the one pin of F per reading, so only the diagonal was judged. The names a loop body assigns from the loop variable (or from themselves) after reading them
 // carry a word from one pass to the next: they are only known at run time.
@@ -3779,7 +3796,9 @@ function carriedLoopNames(text) {
       else if (t[0].startsWith('done')) { if (--depth < 0) break; }
       else if (t[2]) reads.add(t[2]);
       else if (t[1]) {
-        const word = assignmentWord(rest, t.index + t[0].length);
+        // (#1287 R2-B1: a word assignmentWord cannot cut is read to the close of its `$(…)` / `(…)` / backticks: only the names THAT reads count, so `tmp=$(mktemp)` carries nothing; unclosed: null, every read counts)
+        const at = t.index + t[0].length;
+        const word = assignmentWord(rest, at) ?? substitutionSpan(rest, at);
         const own = word === null ? null : [...word.matchAll(/\$\{?(\w+)/g)].map((r) => r[1]);
         if (reads.has(t[1]) && (own === null || own.includes(m[1]) || own.includes(t[1]))) out.add(t[1]);
       }
