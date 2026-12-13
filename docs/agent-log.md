@@ -501,3 +501,4 @@ full record.
 - 2026-12-13 · #1303 · Windows test-runner hang fails fast; lease cleanup reads only its own records (#1299, #1249) · risk high · rounds 3 · arbiter 3 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 1308 runs (427 high)
 - 2026-12-13 · #1266 · Owner can split a PR after its blocking fixes are built; steady Windows timing test (#1146, #1250) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · needs-human · Codex 7d: 1328 runs (434 high)
 - 2026-12-13 · #1305 · Claim sweep restores the mark when its re-check is incomplete, and marks restores (#1270, #1271) · risk high · rounds 6 · arbiter 6 (fix-verify 5, opus 5) · substitute 2 · awaiting-owner-merge · Codex 7d: 1362 runs (440 high)
+- 2026-12-13 · #1313 · Merge question stays neutral when a ruling or a stand-in review needs the owner's eye (#1203) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1367 runs (443 high)
