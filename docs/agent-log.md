@@ -514,3 +514,4 @@ full record.
 - 2026-12-13 · #1328 · Guard: git log --output and git grep -o are no longer refused (#1309, #1300) · risk high · rounds 7 · arbiter 7 (opus 5) · awaiting-owner-merge · Codex 7d: 1454 runs (465 high)
 - 2026-12-13 · #1341 · Guard checks heredocs fed to git shortcuts and push settings from the environment; lets a coloured-off patch check through (#1336 #1337 #706) · risk high · rounds 5 · arbiter 5 (opus 4) · needs-human · Codex 7d: 1468 runs (469 high)
 - 2026-12-13 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · blocked · Codex 7d: 1468 runs (469 high)
+2026-12-13 · #1354 · Guard: a Git history search saved to a file after cd / mkdir is no longer refused (#1346) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1474 runs (472 high)
