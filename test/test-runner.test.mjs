@@ -555,15 +555,17 @@ test('file-deadline preload registers each file as it starts and as it ends: wit
 
 test('stopOverdueFiles stops a file past the limit together with the child it started: a stuck file must not keep a shared machine busy (#717)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
-  const stopFile = join(dir, 'stop'); // cleanup's private way to end the child: a pid signal could hit an unrelated program that was handed the pid after the tree stop
+  // cleanup's private way to end the child (a pid signal could hit an unrelated program that was handed the pid after the tree stop): the child runs only while this file exists
+  const aliveFile = join(dir, 'alive');
   let parent;
   try {
+    writeFileSync(aliveFile, '');
     const childPidFile = join(dir, 'child.pid');
     const script = join(dir, 'stuck.mjs');
     writeFileSync(script, [
       "import { spawn } from 'node:child_process';",
       "import { writeFileSync } from 'node:fs';",
-      `const childCode = ${JSON.stringify(`const fs = require('node:fs'); setInterval(() => { if (fs.existsSync(${JSON.stringify(stopFile)})) process.exit(0); }, 100);`)};`,
+      `const childCode = ${JSON.stringify(`const fs = require('node:fs'); setInterval(() => { if (!fs.existsSync(${JSON.stringify(aliveFile)})) process.exit(0); }, 100);`)};`,
       "const c = spawn(process.execPath, ['-e', childCode], { stdio: 'ignore' });",
       `writeFileSync(${JSON.stringify(childPidFile)}, String(c.pid));`,
       'setInterval(() => {}, 1000);',
@@ -588,7 +590,7 @@ test('stopOverdueFiles stops a file past the limit together with the child it st
     await waitFor('the file\'s child to be gone', () => !pidAlive(childPid));
   } finally {
     if (parent?.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
-    writeFileSync(stopFile, ''); // ends the child if the tree stop did not (it exits by itself within ~100 ms)
+    rmSync(aliveFile, { force: true }); // ends the child if the tree stop did not: it sees the file missing within ~100 ms, and the removal persists
     // Windows keeps a folder busy while a process runs from it: it is gone (waited for above) before the folder is removed
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
