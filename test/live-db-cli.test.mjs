@@ -64,6 +64,8 @@ const ALLOWED = [
   "rg -n 'api.supabase.com' pipeline",
   'git grep api.supabase.com',
   'git grep -o -F api.supabase.com', // R1-B2: -o is --only-matching for git grep, it writes nothing
+  "git grep -e '' -F api.supabase.com", // R2-B2: an empty argument is no output option
+  "git -C '' grep -F api.supabase.com",
   'git log -S api.supabase.com',
   "rg -n 'api.supabase.com' pipeline > /dev/null",
   'echo api.supabase.com',

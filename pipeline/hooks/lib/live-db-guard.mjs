@@ -412,7 +412,7 @@ export const runsProgram = (c) => {
   // (sort writes with -o / --output and runs --compress-program; a cluster holding o is refused too)
   if (n === 'sort') return args.some((a) => (a.startsWith('--') ? a.length > 2 && ['output', 'compress-program'].some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*o/.test(a)));
   // (`git grep -o` is --only-matching: it prints, never writes, so a grep for the hostname stays a no-request line, R1-B2; `--output` and every other subcommand's `-o` still count)
-  if (n === 'git') return gitRunsProgram(c.argv) || (gitReadSub(c.argv) === 'grep' ? gitOptionIn(args, WRITE_OPTION_GIT, /$^/) : gitWritesOutput(c.argv));
+  if (n === 'git') return gitRunsProgram(c.argv) || (gitReadSub(c.argv) === 'grep' ? gitOptionIn(args, WRITE_OPTION_GIT, /(?!)/) : gitWritesOutput(c.argv));
   return false;
 };
 // the git subcommand after the global options that only move or quiet it (`-C dir`, `--no-pager`); `-c`, `--exec-path`, `--config-env` and any other option stay unread (null: not a read)
