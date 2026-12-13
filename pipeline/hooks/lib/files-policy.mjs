@@ -4343,6 +4343,7 @@ const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
 // (NON_RUNNERS stays out: `rg --pre`, `man -P`, `bat --pager`, `less` start programs, `export` / `hash` change what later runs)
 const gitOutputAfterSetup = (cmds, c, raw) => {
   if (cmds[cmds.length - 1] !== c || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
+  if (!(GIT_READ_ONLY.has(gitSub(c.argv)) || gitSub(c.argv) === 'grep')) return false; // (R1-B1: only a read: `commit -o` is --only and hands its message to the editor)
   const top = (d) => d.depth === 0 && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean) && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && !(d.wrapperOuts?.length);
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);

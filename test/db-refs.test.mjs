@@ -295,6 +295,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "sh -c 'x'; git log --grep='pipeline protect --apply' --output=h.txt",
     "mkdir -p r | git log --grep='pipeline protect --apply' --output=h.txt",
     "mkdir -p \"$(sh x)\" && git log --grep='pipeline protect --apply' --output=h.txt",
+    "cd /repo && GIT_EDITOR=sh git commit -o f.txt -e -m 'pipeline protect --apply'", // R1-B1: `commit -o` is --only, not an output file: git hands the message to the editor
     "for d in a b; do mkdir -p $d && git log --grep='pipeline protect --apply' --output=$d/h.txt; done",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
