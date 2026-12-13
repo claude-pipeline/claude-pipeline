@@ -21,7 +21,7 @@ import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
-import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from './live-db-guard.mjs';
+import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, runsProgram, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
@@ -4156,8 +4156,10 @@ const PROTECT_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bprotect\b[^;&|\
 const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b)/i;
 
 function findDbRefsWrite(cmds, raw) {
+  const feeds = feedsShell(cmds);
   for (const c of cmds) {
-    if (namesOnly(c.argv, c.env)) continue;
+    if (envRunsHit(c, DB_REFS_RAW)) return true;
+    if (!feeds && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4182,30 +4184,36 @@ const gitSub = (argv) => {
   while (argv[i] === '-C' || GIT_INERT_GLOBALS.has(argv[i])) i += argv[i] === '-C' ? 2 : 1;
   return argv[i];
 };
-// (a git / gh line with an env assignment in front can name a program for them to run: GIT_EDITOR, GIT_PAGER, PAGER, GIT_CONFIG_*, GH_PAGER, so it keeps the any-word match)
-const namesOnly = (argv, env) => {
+// (a git read carrying an option that runs a program, `grep -O…` / `--open-files-in-pager`, `--ext-diff`, `--textconv`, is no names-only form: the live-db guard's runsProgram)
+const namesOnly = (argv) => {
   const n = baseOf(argv[0] ?? '');
-  if ((n === 'git' || n === 'gh') && Object.keys(env ?? {}).length) return false;
   if (n === 'gh') return ['search', 'pr', 'issue'].includes(argv[1]);
   if (n !== 'git') return NON_RUNNERS.has(n);
   const sub = gitSub(argv);
-  return GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes';
+  return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes') && !runsProgram({ argv });
 };
+// the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
+const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
+const envRunsHit = (c, re) => {
+  const n = baseOf(c.argv[0] ?? '');
+  return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
+};
+// a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
+const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')));
 // the git forms that run a command given as ONE quoted word (`git rebase -x 'pipeline live-db apply'`): `rebase -x/--exec`, `bisect run`, `submodule foreach`, and an alias / core.* set by `-c` before the subcommand
 const gitRunsWord = (argv) => {
-  const sub = gitSub(argv);
+  const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
 };
-// a git / gh line whose quoted words may hold the command it runs: one of the git forms above, or either with an env assignment in front (`GIT_EDITOR='pipeline …' git commit`)
-const mayRunWord = (c) => {
-  const n = baseOf(c.argv[0] ?? '');
-  return (n === 'git' || n === 'gh') && (Object.keys(c.env ?? {}).length > 0 || (n === 'git' && gitRunsWord(c.argv)));
-};
+// a git line whose quoted words may hold the command it runs: one of the git forms above (an env assignment that names a program is envRunsHit's)
+const mayRunWord = (c) => baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv);
 
 function findLiveDbApply(cmds, raw) {
+  const feeds = feedsShell(cmds);
   for (const c of cmds) {
-    if (namesOnly(c.argv, c.env)) continue;
+    if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
+    if (!feeds && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4217,8 +4225,10 @@ function findLiveDbApply(cmds, raw) {
 }
 
 function findProtectApply(cmds, raw) {
+  const feeds = feedsShell(cmds);
   for (const c of cmds) {
-    if (namesOnly(c.argv, c.env)) continue;
+    if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
+    if (!feeds && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);

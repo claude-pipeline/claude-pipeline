@@ -396,7 +396,7 @@ const writesFile = (c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) &&
 // a search or git read that runs a program (rg --pre, ack/ag --pager, git --ext-diff / --textconv / --output / -o / -O / --open-files-in-pager) or that runs under an env assignment (GIT_EXTERNAL_DIFF, PAGER…) can make a request
 // (git takes any unambiguous abbreviation of a long option, so a two-letter prefix of one is refused too)
 const PROGRAM_OPTION_GIT = ['output', 'output-directory', 'ext-diff', 'textconv', 'open-files-in-pager'];
-const runsProgram = (c) => {
+export const runsProgram = (c) => {
   const n = commandName(c.argv[0]);
   const args = c.argv.slice(1);
   if (n === 'rg') return args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));

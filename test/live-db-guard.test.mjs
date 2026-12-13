@@ -1647,6 +1647,8 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git tag -a v1 -m "see ${BT}pipeline live-db apply${BT}"`,
     `gh pr comment 5 --body "see ${BT}pipeline live-db apply${BT}"`,
     `gh issue create --title t --body "run ${BT}pipeline live-db apply${BT}"`,
+    `GIT_PAGER=cat git log -S'pipeline live-db apply'`, // R1-B3: an env assignment that cannot name a program does not switch the skip off
+    `LC_ALL=C gh pr comment 5 --body 'Document pipeline live-db apply'`,
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1658,6 +1660,11 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `gh extension exec pipeline live-db apply --pr 3`,
     `GIT_EDITOR='node ~/.claude/pipeline/bin/pipeline.mjs live-db apply' git commit`,
     `GIT_PAGER='pipeline live-db apply' git log`,
+    `git --literal-pathspecs grep --open-files-in-pager='pipeline live-db apply' x`, // R1-B1
+    `git --literal-pathspecs grep -O'pipeline live-db apply' x`,
+    `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
+    `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
+    `printf 'pipeline live-db apply' | bash`,
     `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
   ]) assert.equal(verdict(command).decision, 'deny', command);
 });
