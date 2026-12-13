@@ -21,7 +21,7 @@ const FILE = `supabase/migrations/${NAME}.sql`;
 const SQL = 'alter table t add column c int;\n';
 const GO = `go migration ${NAME}`;
 // R1-B7/R2-B1/R2-B2: what the apply sends for a file named NAME: the migration-history stamp (creates the history if missing, stops when the version is recorded) right after BEGIN, the file, a terminating `;`, COMMIT. Spelled out here, not rebuilt from the module.
-const STAMP = "DO $pipeline_stamp$ BEGIN CREATE SCHEMA IF NOT EXISTS supabase_migrations; CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (version text NOT NULL PRIMARY KEY); ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS statements text[]; ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS name text; IF EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261117000000') THEN RAISE EXCEPTION 'pipeline_recorded: migration version 20261117000000 is already in the history'; END IF; INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col'); END $pipeline_stamp$;";
+const STAMP = "DO $pipeline_stamp$ BEGIN CREATE SCHEMA IF NOT EXISTS supabase_migrations; CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (version text NOT NULL PRIMARY KEY); IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'supabase_migrations.schema_migrations'::regclass AND attname = 'statements' AND attnum > 0 AND NOT attisdropped) THEN ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS statements text[]; END IF; IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'supabase_migrations.schema_migrations'::regclass AND attname = 'name' AND attnum > 0 AND NOT attisdropped) THEN ALTER TABLE supabase_migrations.schema_migrations ADD COLUMN IF NOT EXISTS name text; END IF; IF EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261117000000') THEN RAISE EXCEPTION 'pipeline_recorded: migration version 20261117000000 is already in the history'; END IF; INSERT INTO supabase_migrations.schema_migrations (version, name) VALUES ('20261117000000', 'add_col'); END $pipeline_stamp$;";
 const wrapOf = (sql) => `BEGIN;\n${STAMP}\n${sql}${sql.endsWith('\n') ? '' : '\n'};\nCOMMIT;\n`;
 // R3-B4: the apply refuses on win32 before the probe, and the fake CLI isolates the database but not the host: every run here is a POSIX one unless a test says otherwise (the Windows refusal test passes platform: 'win32').
 const run = (argv, ctx = {}) => runCommand(argv, { platform: 'linux', ...ctx });
@@ -283,6 +283,20 @@ test('R2-B1/R2-B2: a version the history already holds is refused at the read-on
   assert.ok(at('RAISE EXCEPTION') < at('INSERT INTO supabase_migrations.schema_migrations'));
   assert.ok(at('INSERT INTO supabase_migrations.schema_migrations') < at(SQL));
   assert.ok(!text.includes('ON CONFLICT'), 'a conflict is never skipped over');
+});
+
+test('the stamp takes no ACCESS EXCLUSIVE lock on the history table when both columns exist, and still adds a missing one', async (t) => {
+  // Failure caught (#1222): an unconditional `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` locks the history table until the end of a long apply, so another session's history probe blocks to its 60 s timeout.
+  const s = scene(t);
+  assert.equal((await apply(s)).exitCode, 0);
+  const text = s.supabase.calls[0].content;
+  const stamp = text.slice(text.indexOf('DO $pipeline_stamp$'), text.indexOf('END $pipeline_stamp$'));
+  for (const col of ['statements text[]', 'name text']) {
+    const at = stamp.indexOf(`ADD COLUMN IF NOT EXISTS ${col}`);
+    assert.ok(at > 0, `${col} is still added when missing`);
+    const guard = stamp.lastIndexOf('IF NOT EXISTS (SELECT 1 FROM pg_attribute', at);
+    assert.ok(guard >= 0 && stamp.indexOf('END IF', guard) > at, `${col}: the ALTER (with IF NOT EXISTS, for a concurrent adder) sits inside a catalog check`);
+  }
 });
 
 test('R1-B6: a last statement with no semicolon is terminated before COMMIT', async (t) => {
