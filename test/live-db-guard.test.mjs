@@ -1656,6 +1656,8 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git --literal-pathspecs -c alias.x='!pipeline live-db apply' x`,
     `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
     `gh extension exec pipeline live-db apply --pr 3`,
+    `GIT_EDITOR='node ~/.claude/pipeline/bin/pipeline.mjs live-db apply' git commit`,
+    `GIT_PAGER='pipeline live-db apply' git log`,
     `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
   ]) assert.equal(verdict(command).decision, 'deny', command);
 });

@@ -4157,13 +4157,13 @@ const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b
 
 function findDbRefsWrite(cmds, raw) {
   for (const c of cmds) {
-    if (namesOnly(c.argv)) continue;
+    if (namesOnly(c.argv, c.env)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
-    } else if ((c.raw.includes('\\') || (baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv))) && DB_REFS_RAW.test(toPosix(c.raw))) return true;
+    } else if ((c.raw.includes('\\') || mayRunWord(c)) && DB_REFS_RAW.test(toPosix(c.raw))) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4182,8 +4182,10 @@ const gitSub = (argv) => {
   while (argv[i] === '-C' || GIT_INERT_GLOBALS.has(argv[i])) i += argv[i] === '-C' ? 2 : 1;
   return argv[i];
 };
-const namesOnly = (argv) => {
+// (a git / gh line with an env assignment in front can name a program for them to run: GIT_EDITOR, GIT_PAGER, PAGER, GIT_CONFIG_*, GH_PAGER, so it keeps the any-word match)
+const namesOnly = (argv, env) => {
   const n = baseOf(argv[0] ?? '');
+  if ((n === 'git' || n === 'gh') && Object.keys(env ?? {}).length) return false;
   if (n === 'gh') return ['search', 'pr', 'issue'].includes(argv[1]);
   if (n !== 'git') return NON_RUNNERS.has(n);
   const sub = gitSub(argv);
@@ -4195,28 +4197,33 @@ const gitRunsWord = (argv) => {
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
 };
+// a git / gh line whose quoted words may hold the command it runs: one of the git forms above, or either with an env assignment in front (`GIT_EDITOR='pipeline …' git commit`)
+const mayRunWord = (c) => {
+  const n = baseOf(c.argv[0] ?? '');
+  return (n === 'git' || n === 'gh') && (Object.keys(c.env ?? {}).length > 0 || (n === 'git' && gitRunsWord(c.argv)));
+};
 
 function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
-    if (namesOnly(c.argv)) continue;
+    if (namesOnly(c.argv, c.env)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
-    } else if ((c.raw.includes('\\') || (baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv))) && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true; 
+    } else if ((c.raw.includes('\\') || mayRunWord(c)) && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
 
 function findProtectApply(cmds, raw) {
   for (const c of cmds) {
-    if (namesOnly(c.argv)) continue;
+    if (namesOnly(c.argv, c.env)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
-    } else if ((c.raw.includes('\\') || (baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv))) && PROTECT_APPLY_RAW.test(toPosix(c.raw))) return true;
+    } else if ((c.raw.includes('\\') || mayRunWord(c)) && PROTECT_APPLY_RAW.test(toPosix(c.raw))) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
