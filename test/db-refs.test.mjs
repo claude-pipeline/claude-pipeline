@@ -237,6 +237,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // #1336: a heredoc body that only names the command (a commit message, with no alias shell) stays allowed
     "git commit -F - <<EOF\ndocs: explain pipeline db-refs set x in prose\nEOF",
     "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
+    "git -c user.name=x commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: a builtin cannot be an alias, so its message is no shell input
+    "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -274,6 +276,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never x --directory pipeline db-refs.patch",
     "git -c color.ui=never x --check pipeline /tmp/db-refs.patch",
     "git -c color.ui=never x --directory pipeline /tmp/db-refs.patch | sh", // R1-B1 / R1-B3: an unknown name fed to a shell stays refused
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh", // R1-B1: a builtin whose output feeds a shell keeps the joined-word check
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,

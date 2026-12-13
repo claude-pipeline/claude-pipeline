@@ -4277,7 +4277,7 @@ function findDbRefsWrite(cmds, raw) {
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read, heredocBodies(cmds, raw))) return true;
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read, heredocBodies(cmds, raw), feeds)) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4294,7 +4294,7 @@ const GIT_INERT_GLOBALS = new Set(['--no-pager', '--literal-pathspecs', '--glob-
 // #1297 #1314 #1324: a `-c <key>` whose key can never make git run a program (colour, quote-path and advice settings) is no reason to read the line as option-led; the allow-list fails closed (alias.*, core.pager / editor / sshCommand / fsmonitor / hooksPath, pager.*,
 // diff.external, include*, sequence.editor, credential.helper, gpg.program, filter.* … all stay), and only the separate-word `-c <key>[=<value>]` form counts (`--config-env`, a glued `-cfoo` stay as before)
 const GIT_INERT_CONFIG = /^(?:color(?:\.[A-Za-z0-9-]+){1,2}|core\.quotepath|advice\.[A-Za-z0-9-]+)$/i;
-// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3; gitJoinsWords reads past an inert one only before a builtin, #1337)
+// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3; gitJoinsWords reads past an inert one only before a builtin and only when no shell on the line reads the others' output, #1337)
 const GIT_VALUE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 // argv with every inert `-c <key>` pair of the leading global-option run removed; a value-taking global is stepped over with its value word, so a value is never read as an option
 const withoutInertConfig = (argv) => {
@@ -4369,9 +4369,9 @@ const gitRunsWord = (argv, feeds) => {
 // so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
-const gitJoinsWords = (argv) => {
+const gitJoinsWords = (argv, feeds = false) => {
   const bare = withoutInertConfig(argv);
-  if (bare.length < argv.length && GIT_BUILTIN_PLAIN.has(gitSub(bare))) argv = bare;
+  if (!feeds && bare.length < argv.length && GIT_BUILTIN_PLAIN.has(gitSub(bare))) argv = bare;
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
@@ -4382,13 +4382,13 @@ const gitJoinsWords = (argv) => {
 // #1336: the bodies of the line's heredocs (the parser's spans; the whole line when one cannot be placed: fail closed), as ownStdinText reads them
 const heredocBodies = (cmds, raw) => {
   const spans = cmds.heredocSpans;
-  if (!Array.isArray(spans)) return [];
+  if (!Array.isArray(spans)) return [raw];
   return spans.every((sp) => Array.isArray(sp) && sp[1] >= sp[0] && sp[1] <= raw.length) ? spans.map(([a, b]) => raw.slice(a, b)) : [raw];
 };
-const wordRuns = (c, re, feeds, bodies = []) => {
+const wordRuns = (c, re, read, bodies = [], feeds = false) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R3-B1, R4-B1: the `-C <dir>` globals and `--no-pager` are left out of the whole-line text, wherever they sit in the leading option run: a checkout directory named pipeline would join the later paths. The text is the parsed argv, so no quoting can change what is dropped)
-  if (gitJoinsWords(c.argv)) {
+  if (gitJoinsWords(c.argv, feeds)) {
     const kept = [c.argv[0]];
     let i = 1;
     // (R5-B1: a value-taking global option takes its separate value word with it, so that word is never read as an option or the subcommand; the path-valued ones (`-C`, `--git-dir`, `--work-tree`, also in their `=` form) are dropped, `-c` / `--config-env` / `--namespace` / `--super-prefix` keep their value)
@@ -4403,11 +4403,11 @@ const wordRuns = (c, re, feeds, bodies = []) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
-    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input)
-    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env') ? bodies : [];
+    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env') && !GIT_BUILTIN_PLAIN.has(c.argv[i]) ? bodies : [];
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
-  return gitRunsWord(c.argv, feeds) && c.argv.some((w) => {
+  return gitRunsWord(c.argv, read) && c.argv.some((w) => {
     const x = toPosix(w);
     const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;
     for (let i = 0; i <= run; i += 1) if (i === 0 || i >= 2) if (re.test(x.slice(i))) return true;
@@ -4427,7 +4427,7 @@ function findLiveDbApply(cmds, raw) {
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read, heredocBodies(cmds, raw))) return true; 
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read, heredocBodies(cmds, raw), feeds)) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
@@ -4443,7 +4443,7 @@ function findProtectApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read, heredocBodies(cmds, raw))) return true;
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read, heredocBodies(cmds, raw), feeds)) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
