@@ -6,8 +6,9 @@
 // After a removal the issue is read once more; the removal stands only when that read is complete (every closing PR readable, none open), else the
 // label is put back (#1270). A put-back is itself a label event under the sweep's account, so it posts ONE comment that starts with RESTORE_MARKER;
 // a later sweep drops a label event that such a comment (same login, within RESTORE_WINDOW_MS after it) marks as a restore and judges the issue by
-// the claim made before it (#1271). The marker is posted only when the post-removal read shows the label off (else the put-back counts as a claim);
-// the one round trip between that read and the add stays a residual, like the one before the removal. A mark added by hand before any PR
+// the claim made before it (#1271). The marker is posted only for a put-back caused by an open PR written by someone other than the sweep's own login,
+// and only when the post-removal read shows the label off (else the put-back counts as a claim); the residual is a same-login hand claim inside the one
+// round trip between that read and the add while another person's replacement PR is open, like the one before the removal. A mark added by hand before any PR
 // exists is never touched. A hand re-claim after a close needs a NEW label event: GitHub records none when the label is already on the issue,
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
@@ -152,6 +153,21 @@ export function sweepClaims(gh) {
     warnings.push(`${CLAIM_LABEL}: could not list the claimed issues: ${clip(err)}`);
     return { released, kept, warnings };
   }
+  // The sweep's own login, read at most once and only when a restore needs it (a failure is remembered and throws again).
+  let meLogin;
+  let meError = null;
+  const viewerLogin = () => {
+    if (meError) throw meError;
+    if (meLogin === undefined) {
+      try {
+        meLogin = String(gh.viewer()).toLowerCase();
+      } catch (err) {
+        meError = err;
+        throw err;
+      }
+    }
+    return meLogin;
+  };
   for (const node of nodes) {
     const n = node?.number;
     if (!Number.isInteger(n) || n <= 0) continue;
@@ -173,17 +189,33 @@ export function sweepClaims(gh) {
       // A claim made on an issue that still carries the label adds no event, so the removal may have erased a live one that the re-read above could not see.
       // Any replacement PR exists before its claim runs: read once more, and keep the removal only when that read is complete and shows no open closing PR (#1270);
       // an open PR, a partial list, an unreadable node or a failed read all put the label back (the safe side).
-      // The restore's marker is posted only when that read shows the label off: then the next label event is ours (up to the one round trip between the read and the
-      // add, which stays the residual). With the label already on (another terminal claimed meanwhile) or the read failed, the add is a no-op or may be someone else's
-      // event, so it is put back WITHOUT a marker and counts as a claim later (the safe side) (#1271).
+      // The marker exists for ONE case: the put-back is a label event under the sweep's login, and when the replacement PR is written by someone else the author rule
+      // would never release it once that PR closes. So it is posted only when the read shows the label off AND the reason is an open closing PR AND one of those open
+      // PRs has an author other than the sweep's own login (an own-login replacement PR needs none: the author rule releases the put-back after it closes). A no-op add
+      // records no event, so GitHub cannot say whether the event is ours: an unread list, a label already on, a failed read or login all put the label back WITHOUT a
+      // marker and the put-back counts as a claim later (the safe side) (#1271).
       let why = null;
-      let labelOff = false;
+      let noMarker = null; // null = post the marker; '' = none needed and nothing to warn about; else the warning cause
       try {
         const after = gh.graphql(ISSUE_QUERY, { owner, name, number: n })?.repository?.issue;
         why = restoreReason(after);
-        labelOff = labelIsOff(after);
+        if (why === RESTORE_UNREAD) noMarker = 'the closing pull requests could not be fully read after the removal';
+        else if (why === RESTORE_OPEN && !labelIsOff(after)) noMarker = 'the read after the removal did not show the label off';
+        else if (why === RESTORE_OPEN) {
+          let me = null;
+          try {
+            me = viewerLogin();
+          } catch {
+            noMarker = 'the sweep\'s own login could not be read';
+          }
+          if (me !== null) {
+            const others = after.closedByPullRequestsReferences.nodes.some((p) => p?.state === 'OPEN' && String(p.author?.login).toLowerCase() !== me);
+            noMarker = others ? null : '';
+          }
+        }
       } catch {
         why = RESTORE_UNREAD;
+        noMarker = 'the closing pull requests could not be fully read after the removal';
       }
       if (why === null) {
         released.push(n);
@@ -194,11 +226,30 @@ export function sweepClaims(gh) {
         gh.addIssueLabel(n, CLAIM_LABEL);
         kept.push({ issue: n, why });
       } catch (err) {
-        // A write that threw may still have landed (a timeout after GitHub applied it): the outcome is unknown, so the issue is neither released nor kept.
-        warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} and the restore (${reason}) failed with an unknown outcome, check the label: ${clip(err)}`);
+        // A write that threw may still have landed (a timeout after GitHub applied it): read the label before deciding anything else.
+        let state = 'unknown';
+        try {
+          const again2 = gh.graphql(ISSUE_QUERY, { owner, name, number: n })?.repository?.issue;
+          if (Array.isArray(again2?.labels?.nodes)) {
+            if (again2.labels.nodes.some((l) => String(l?.name).toLowerCase() === CLAIM_LABEL)) state = 'on';
+            else if (labelIsOff(again2)) state = 'off';
+          }
+        } catch {
+          // stays unknown
+        }
+        if (state === 'on') {
+          kept.push({ issue: n, why });
+        } else if (state === 'off') {
+          warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} and the restore (${reason}) failed, the label is off: ${clip(err)}`);
+          released.push(n);
+          continue;
+        } else {
+          warnings.push(`${CLAIM_LABEL}: removed the label from issue #${n} and the restore (${reason}) failed with an unknown outcome, check the label: ${clip(err)}`);
+          continue;
+        }
       }
-      if (!labelOff) {
-        warnings.push(`${CLAIM_LABEL}: put the label back on issue #${n} without a restore comment (the read after the removal did not show the label off), so later sweeps take it as a claim`);
+      if (noMarker !== null) {
+        if (noMarker !== '') warnings.push(`${CLAIM_LABEL}: put the label back on issue #${n} without a restore comment (${noMarker}), so later sweeps take it as a claim`);
         continue;
       }
       try {
