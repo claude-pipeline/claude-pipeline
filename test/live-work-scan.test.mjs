@@ -329,7 +329,7 @@ async function sessionLease(w) {
   mkdirSync(wt, { recursive: true });
   const base = { ...w.leaseOpts, ancestorPid: 4242, sessionRecord: () => ({ sessionId: 'sess-a', procStart: SESS_START }), jobLive: () => false, now: Date.now() };
   await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, command: 'verify', ...base, starts: () => new Map([[4242, SESS_START]]) });
-  return { wt, base: { ...base, ancestorPid: null }, file: join(w.leases, 'sess-a.json') };
+  return { wt, base: { ...base, ancestorPid: null }, file: join(w.leases, 'sess-a--v3.json') };
 }
 const psOf = (...rows) => ({ starts: () => new Map(rows) });
 const markerOf = (wt, base, pid = 4343, command = 'verify') => openOrRenewLease({

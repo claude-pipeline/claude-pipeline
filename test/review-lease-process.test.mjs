@@ -56,7 +56,7 @@ function world(t) {
 }
 const open = (w, holder, wt, extra = {}) => openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, command: 'codex-review', ...extra, ...w.as(holder, extra.opts) });
 const files = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort() : []);
-const readJson = (dir, id) => JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), 'utf8'));
+const readJson = (dir, id) => JSON.parse(fs.readFileSync(path.join(dir, /^(proc|job)-/.test(id) ? `${id}.json` : `${id}--v3.json`), 'utf8'));
 const jobIdOf = (wt) => `job-${createHash('sha256').update(canonicalPath(wt)).digest('hex').slice(0, 16)}`;
 const putFile = (dir, id, body) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, `${id}.json`), typeof body === 'string' ? body : JSON.stringify(body)); };
 const LEASE = { repoId: 'acme/app', pr: 7, generation: 'g1', openedAt: new Date(T0).toISOString(), renewedAt: new Date(T0).toISOString(), command: 'codex-review' };

@@ -68,7 +68,7 @@ test('R1-B2: a lease idle past the 6 h limit stays live while a detached job run
   assert.equal(live.live.length, 1, 'a running job keeps it live regardless of the TTL');
   assert.match(live.live[0].why, /detached job/);
   assert.deepEqual((await sweepDeadLeases({ ...w.as(null), ...late })).removed, [], 'the installer sweep keeps it too');
-  assert.deepEqual(files(w.dir), ['sess-one.json']);
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json']);
   w.jobs.delete(wt);
   assert.equal(w.scan(late).live.length, 0, 'job gone: dead again');
   assert.equal((await sweepDeadLeases({ ...w.as(null), ...late })).removed.length, 1);
@@ -105,7 +105,7 @@ test('R1-F1: a leased command run via a job writes into the SESSION holder file 
   assert.equal(first.sessionId, 'sess-one');
   assert.equal(first.ttlOnly, false);
   assert.equal(first.generation, start.generation, 'the same lease is renewed');
-  assert.deepEqual(files(w.dir), ['sess-one.json'], 'no ttl- holder was created');
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json'], 'no ttl- holder was created');
   // The job ends; the session runs summary: the lease closes and nothing is live.
   const closed = await closeLease({ worktree: wt, generation: first.generation, ...w.as(500) });
   assert.equal(closed.closed, true);
@@ -281,7 +281,7 @@ test('R2-B1: a .review/jobs folder that cannot be listed (chmod 000) keeps a job
   t.after(() => { try { fs.chmodSync(jobsDir, 0o700); } catch { /* already removed */ } });
   assert.equal(w.scan({ jobLive: undefined }).live.length, 1, 'an unreadable jobs folder: a job may be running');
   assert.deepEqual((await sweepDeadLeases({ ...w.as(null), jobLive: undefined })).removed, [], 'the sweep keeps it');
-  assert.deepEqual(files(w.dir), ['sess-one.json']);
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json']);
   // no jobs folder at all (ENOENT): no job, so the jobOnly lease is dead
   fs.chmodSync(jobsDir, 0o700);
   fs.rmSync(path.join(wt, '.review'), { recursive: true, force: true });
@@ -293,7 +293,7 @@ test('R2-B1: a .review/jobs folder that cannot be listed (chmod 000) keeps a job
 // ---- R2-F1: a handed (job) identity can only strengthen ----------------------------------------------------------------------------------
 // PIPELINE_LEASE_HOLDER is readable by any same-user process, so a detached process can present a live session's identity. A viaJob holder may renew a
 // lease or open a jobOnly one where the session has none; it never reopens over, clears, closes or deletes a lease that is not already jobOnly.
-const leaseOf = (w, sessionId, wt) => JSON.parse(fs.readFileSync(path.join(w.dir, `${sessionId}.json`), 'utf8')).leases[wt];
+const leaseOf = (w, sessionId, wt) => JSON.parse(fs.readFileSync(path.join(w.dir, `${sessionId}--v3.json`), 'utf8')).leases[wt];
 
 test('R2-F1: a job holder naming another PR or repo for the worktree leaves the session\'s normal lease untouched (forged identity or the session\'s own job)', async (t) => {
   const w = world(t);
@@ -332,7 +332,7 @@ test('R2-F1: a job holder\'s close (summary / ended) neither deletes nor downgra
       assert.deepEqual(leaseOf(w, 'sess-b', wt), before, `running=${running}: untouched`);
     }
   }
-  assert.deepEqual(files(w.dir), ['sess-b.json']);
+  assert.deepEqual(files(w.dir), ['sess-b--v3.json']);
   // the session itself still closes it
   assert.equal((await closeLease({ worktree: wt, ...w.as(700) })).closed, true);
 });
@@ -389,7 +389,7 @@ test('R3-F1: a job holder opening where the session file is unreadable leaves th
   w.session(700, 'sess-b');
   const wt = w.wt('b');
   const handed = holderHandoff({ worktree: wt, ...w.as(700) });
-  const file = path.join(w.dir, 'sess-b.json');
+  const file = path.join(w.dir, 'sess-b--v3.json');
   fs.mkdirSync(w.dir, { recursive: true });
   for (const body of ['{ not json', '{"version":1}']) {
     fs.writeFileSync(file, body);
@@ -398,7 +398,7 @@ test('R3-F1: a job holder opening where the session file is unreadable leaves th
     assert.equal(r.action, 'unchanged', body);
     assert.equal(fs.readFileSync(file, 'utf8'), body, `${body}: the file is exactly as it was`);
     assert.equal(blocking(w.scan()).length, 1, `${body}: still blocks the installer`);
-    assert.deepEqual(files(w.dir), ['sess-b.json']);
+    assert.deepEqual(files(w.dir), ['sess-b--v3.json']);
   }
   // the session's own command may still replace its own corrupt file
   assert.equal((await open(w.as(700), wt)).action, 'opened');

@@ -5,14 +5,16 @@
 // LEASES. A lease says "a Claude Code session (or a command in a plain terminal) is working on this worktree's review". They live in
 // <accountHome>/.claude/pipeline-state/owner-go/review-leases/, inside the folder the frozen guard protects (an agent cannot delete or forge
 // one; the pipeline CLI, which it runs but cannot steer, writes them). The folder is created through owner-go's realDirChain: every level a
-// real directory, never a symlink. accountHome() is the passwd home, never $HOME. One file per holder, <sessionId>.json:
+// real directory, never a symlink. accountHome() is the passwd home, never $HOME. One file per holder: <sessionId>--v3.json for a session / TTL-only holder, <id>.json for the others:
 //   { version: 3, sessionId, pid, pidStart, host, machineId, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, markersAt?, jobOnly? } } }
 // (`command` = the leased command that last renewed it, ^[a-z][a-z0-9-]*$, <= 32; every version. `markersAt` = the `renewedAt` of a write by a writer that gives every
 // running command its own process marker (below): set equal to `renewedAt` on every open / renew of a session or TTL-only holder, so a renew by an older writer, which
 // bumps only `renewedAt`, leaves the two different. Optional, ignored by readers that predate it).
-// VERSIONS. 1 = a session / TTL-only file written before #1240 (no host / machineId; still read, judged by the local ps, and rewritten as 3 by any write of this code).
+// VERSIONS. 1 = a session / TTL-only file written before #1240 (no host / machineId; still read from <sessionId>.json, judged by the local ps; every write of this code for that session (open, renew, close, sweep) writes <sessionId>--v3.json as version 3, merging the legacy file's leases into it and then removing <sessionId>.json).
 // 2 = a process or job file (below). 3 = a session / TTL-only file that carries host + machineId (#1240): a reader before 3 rejects it at `rec.version !== 1`, so the file
-// is "unreadable" = live there and its sweeper never touches it (a version-1 file with host would be judged by that old reader's local ps on a shared home and swept).
+// is "unreadable" = live there and its sweeper never touches it (a version-1 file with host would be judged by that old reader's local ps on a shared home and swept). The name
+// <sessionId>--v3.json (not <sessionId>.json) keeps an older CLI's close, which deletes a <sessionId>.json it cannot parse, away from it: it matches the older FILE_RE as a holder
+// called <sessionId>--v3 (listed, unreadable, live) that no older close ever opens. A real session id never ends in --v3 (SESSION_ID refuses it).
 // A session edits only its own file, under a per-file lock (`lease-<sessionId>`), so two sessions on one PR hold two leases and one closing
 // never removes the other. Writes are atomic (temp file + rename). Every open gets a new `generation`; closing may name it, so a late
 // `ended` run cannot close a lease that was resumed since. A branch lease becomes a PR lease on the first call that knows the PR (same generation).
@@ -108,7 +110,8 @@ export const UPDATE_IN_PROGRESS = 'pipeline update in progress, retry in a minut
 const FILE_MAX_BYTES = 256 * 1024;
 const TMP_STALE_MS = 10 * 60 * 1000;
 const FILE_RE = /^([A-Za-z0-9][A-Za-z0-9_-]*)\.json$/;
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*(?<!--v3)$/; // a real session id never ends in the v3 file suffix: <id>--v3.json is that session's file, not a holder named <id>--v3
+const V3_SUFFIX = '--v3';
 const BUSY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const PROC_ID = /^proc-([1-9][0-9]*)-[0-9a-f]{8}$/;
 const JOB_ID = /^job-[0-9a-f]{16}$/;
@@ -304,8 +307,12 @@ export function holderHandoff({ worktree, ...opts } = {}) {
 }
 
 // ---- reading and writing one holder's file ----------------------------------------------------------------------------------------------
-const fileOf = (dir, sessionId) => path.join(dir, `${sessionId}.json`);
 const isTerminalId = (id) => PROC_ID.test(id) || JOB_ID.test(id);
+// A session / TTL-only holder's file is <id>--v3.json (version 3); a process / job file keeps <id>.json. An older reader still matches FILE_RE on the v3 name, sees a holder
+// called "<id>--v3", reads version 3 and calls it unreadable (live, never swept), and the older close for <id> only ever opens <id>.json, so it can never delete this file
+// (an older writer that cannot parse <id>.json removes it whole). <id>.json of a session is the legacy version-1 file: read, merged and removed by the next write.
+const fileOf = (dir, sessionId) => path.join(dir, isTerminalId(sessionId) ? `${sessionId}.json` : `${sessionId}${V3_SUFFIX}.json`);
+const legacyFileOf = (dir, sessionId) => path.join(dir, `${sessionId}.json`);
 const jobIdOf = (key) => `job-${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
 const deleteHint = (file) => `delete ${file} if no pipeline command is running in a terminal or a session`;
 const validCommand = (c) => typeof c === 'string' && c.length <= COMMAND_MAX && COMMAND_RE.test(c);
@@ -328,35 +335,53 @@ function validLease(l) {
 // Version 3 (session / TTL-only holders, host + machineId required) and the older version 1 (the same without host, from before #1240). Version 2 only as a process file (proc-<pid>-<8 hex>, holder 'process', the pid of its name) or the shared job
 // file of a worktree (job-<16 hex>, holder 'job', job-scoped leases only, no pid); a job file's rec is returned with sessionId = its name and pid / pidStart null.
 // Every reader before version 2 rejects it at `rec.version !== 1`: unreadable = live, and its sweeper never touches an unreadable file.
+// A session id reads <id>--v3.json (version 3) and the legacy <id>.json (version 1) together: both present -> one record (version 3) holding the leases of both, the newer
+// renewedAt winning for a worktree in both (an older install may have written the legacy file again after this code migrated it); a legacy file that cannot be read is
+// ignored beside a readable version-3 file (the next write removes it), and is the answer when it is all there is.
 function readHolder(dir, sessionId) {
-  const file = fileOf(dir, sessionId);
+  if (isTerminalId(sessionId)) return readHolderFile(fileOf(dir, sessionId), sessionId, 2);
+  const v3 = readHolderFile(fileOf(dir, sessionId), sessionId, 3);
+  if (!v3.ok && !v3.absent) return v3;
+  const legacy = readHolderFile(legacyFileOf(dir, sessionId), sessionId, 1);
+  if (legacy.absent) return v3;
+  if (!legacy.ok) return v3.ok ? v3 : legacy;
+  if (!v3.ok) return legacy;
+  const leases = { ...v3.rec.leases };
+  for (const [wt, l] of Object.entries(legacy.rec.leases)) {
+    if (!leases[wt] || Date.parse(l.renewedAt) > Date.parse(leases[wt].renewedAt)) leases[wt] = l;
+  }
+  return { ok: true, rec: { ...v3.rec, leases } };
+}
+
+function readHolderFile(file, sessionId, want) {
   let st;
-  try { st = fs.lstatSync(file); } catch (err) { return err?.code === 'ENOENT' ? { ok: false, absent: true } : { ok: false, why: `cannot stat (${err?.code ?? err?.message})` }; }
-  if (!st.isFile()) return { ok: false, why: 'not a regular file (a symlink or a directory)' };
-  if (st.size > FILE_MAX_BYTES) return { ok: false, why: `larger than ${FILE_MAX_BYTES} bytes` };
+  try { st = fs.lstatSync(file); } catch (err) { return err?.code === 'ENOENT' ? { ok: false, absent: true } : { ok: false, file, why: `cannot stat (${err?.code ?? err?.message})` }; }
+  if (!st.isFile()) return { ok: false, file, why: 'not a regular file (a symlink or a directory)' };
+  if (st.size > FILE_MAX_BYTES) return { ok: false, file, why: `larger than ${FILE_MAX_BYTES} bytes` };
   let rec;
-  try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { return { ok: false, why: err instanceof SyntaxError ? 'not JSON' : `cannot read (${err?.code ?? err?.message})` }; }
-  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return { ok: false, why: 'unexpected shape (version / sessionId)' };
+  try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { return { ok: false, file, why: err instanceof SyntaxError ? 'not JSON' : `cannot read (${err?.code ?? err?.message})` }; }
+  const bad = (why) => ({ ok: false, file, why });
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return bad('unexpected shape (version / sessionId)');
   const proc = PROC_ID.exec(sessionId);
   const job = JOB_ID.test(sessionId);
   const hostOk = typeof rec.host === 'string' && rec.host !== '' && (rec.machineId === null || typeof rec.machineId === 'string');
-  if (rec.version === 1 || (rec.version === 3 && !proc && !job)) {
-    if (rec.sessionId !== sessionId) return { ok: false, why: 'unexpected shape (version / sessionId)' };
-    if (!(rec.pid === null || isPosInt(rec.pid)) || !(rec.pidStart === null || typeof rec.pidStart === 'string')) return { ok: false, why: 'bad pid / pidStart' };
+  if (want !== 2 && rec.version === want) {
+    if (rec.sessionId !== sessionId) return bad('unexpected shape (version / sessionId)');
+    if (!(rec.pid === null || isPosInt(rec.pid)) || !(rec.pidStart === null || typeof rec.pidStart === 'string')) return bad('bad pid / pidStart');
     // host / machineId are optional on version 1 (files written before #1240 have neither) and required on 3; when present they must be well formed.
-    if (rec.version === 3 && !hostOk) return { ok: false, why: 'bad host / machineId' };
-    if (rec.host !== undefined && !hostOk) return { ok: false, why: 'bad host / machineId' };
-    if (rec.host === undefined && rec.machineId !== undefined) return { ok: false, why: 'bad host / machineId' };
+    if (rec.version === 3 && !hostOk) return bad('bad host / machineId');
+    if (rec.host !== undefined && !hostOk) return bad('bad host / machineId');
+    if (rec.host === undefined && rec.machineId !== undefined) return bad('bad host / machineId');
   } else if (rec.version === 2 && proc) {
-    if (rec.holder !== 'process' || rec.sessionId !== sessionId) return { ok: false, why: 'unexpected shape (version / holder / sessionId)' };
-    if (rec.pid !== Number(proc[1]) || !isPosInt(rec.pid) || !(rec.pidStart === null || typeof rec.pidStart === 'string') || !hostOk) return { ok: false, why: 'bad pid / pidStart / host' };
+    if (rec.holder !== 'process' || rec.sessionId !== sessionId) return bad('unexpected shape (version / holder / sessionId)');
+    if (rec.pid !== Number(proc[1]) || !isPosInt(rec.pid) || !(rec.pidStart === null || typeof rec.pidStart === 'string') || !hostOk) return bad('bad pid / pidStart / host');
   } else if (rec.version === 2 && job) {
-    if (rec.holder !== 'job' || rec.sessionId !== undefined || rec.pid !== undefined || rec.pidStart !== undefined) return { ok: false, why: 'unexpected shape (version / holder)' };
-    if (!hostOk) return { ok: false, why: 'bad host / machineId' };
-  } else return { ok: false, why: 'unexpected shape (version / sessionId)' };
-  if (!rec.leases || typeof rec.leases !== 'object' || Array.isArray(rec.leases)) return { ok: false, why: 'no leases object' };
+    if (rec.holder !== 'job' || rec.sessionId !== undefined || rec.pid !== undefined || rec.pidStart !== undefined) return bad('unexpected shape (version / holder)');
+    if (!hostOk) return bad('bad host / machineId');
+  } else return bad('unexpected shape (version / sessionId)');
+  if (!rec.leases || typeof rec.leases !== 'object' || Array.isArray(rec.leases)) return bad('no leases object');
   for (const [wt, l] of Object.entries(rec.leases)) {
-    if (!path.isAbsolute(wt) || !validLease(l) || (job && l.jobOnly !== true)) return { ok: false, why: `malformed lease for ${JSON.stringify(wt)}` };
+    if (!path.isAbsolute(wt) || !validLease(l) || (job && l.jobOnly !== true)) return bad(`malformed lease for ${JSON.stringify(wt)}`);
   }
   return { ok: true, rec: job ? { ...rec, sessionId, pid: null, pidStart: null } : rec };
 }
@@ -381,20 +406,28 @@ const toDisk = (rec) => {
 
 // Atomic: a temp file in the same folder, then rename over the target (rename replaces a symlink at the target rather than following it).
 // Windows refuses a rename while another process has the file open: retry briefly.
-function writeHolder(dir, rec) {
+// A session / TTL-only holder is always written as version 3 in <id>--v3.json (a record read from the legacy version-1 file gets this writer's host / machineId), and the
+// legacy <id>.json is removed once that is on disk: readHolder merged its leases into `rec`, and the caller holds the holder's lock.
+function writeHolder(dir, rec, opts = {}) {
+  const terminal = isTerminalId(rec.sessionId);
+  const out = terminal || rec.version === 3 ? rec : { ...rec, version: 3, host: rec.host ?? hostOf(opts), machineId: rec.machineId !== undefined ? rec.machineId : machineOf(opts) };
   const file = fileOf(dir, rec.sessionId);
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(toDisk(rec), null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+  fs.writeFileSync(tmp, `${JSON.stringify(toDisk(out), null, 2)}\n`, { flag: 'wx', mode: 0o600 });
   for (let attempt = 0; ; attempt++) {
-    try { fs.renameSync(tmp, file); return; } catch (err) {
+    try { fs.renameSync(tmp, file); break; } catch (err) {
       if (attempt < 40 && BUSY_CODES.has(err?.code)) { sleepSync(25); continue; }
       try { fs.rmSync(tmp, { force: true }); } catch { /* leave it: sweep removes stale temp files */ }
       throw err;
     }
   }
+  if (!terminal) fs.rmSync(legacyFileOf(dir, rec.sessionId), { force: true });
 }
 
-const removeHolder = (dir, sessionId) => fs.rmSync(fileOf(dir, sessionId), { force: true });
+const removeHolder = (dir, sessionId) => {
+  fs.rmSync(fileOf(dir, sessionId), { force: true });
+  if (!isTerminalId(sessionId)) fs.rmSync(legacyFileOf(dir, sessionId), { force: true });
+};
 
 // ---- judging -----------------------------------------------------------------------------------------------------------------------------
 // The default jobLive: a detached `P job` still running in the worktree (jobs.mjs keeps its record under <worktree>/.review/jobs/<name>/).
@@ -523,7 +556,8 @@ const entryOf = (rec, worktree, lease, verdict) => ({
 function listHolders(dir) {
   let names;
   try { names = fs.readdirSync(dir); } catch (err) { if (err?.code === 'ENOENT') return []; throw err; }
-  return names.map((n) => FILE_RE.exec(n)?.[1]).filter(Boolean).sort();
+  // <id>--v3.json is session <id>'s file; with the legacy <id>.json beside it the holder is listed once.
+  return [...new Set(names.map((n) => FILE_RE.exec(n)?.[1]).filter(Boolean).map((id) => (id.endsWith(V3_SUFFIX) ? id.slice(0, -V3_SUFFIX.length) : id)))].sort();
 }
 
 // What is live? -> { live: [entry], dead: [entry], unreadable: [{ sessionId, file, why, unchecked?, hint? }] }; entry = { sessionId, worktree, repoId, pr?, branch?,
@@ -540,7 +574,7 @@ export function scanLeases(opts = {}) {
   for (const { sessionId, read } of holders) {
     if (read.absent) continue; // removed since the listing
     if (!read.ok) {
-      const file = fileOf(dir, sessionId);
+      const file = read.file ?? fileOf(dir, sessionId);
       out.unreadable.push({ sessionId, file, why: read.why, ...(isTerminalId(sessionId) ? { unchecked: true, hint: deleteHint(file) } : {}) });
       continue;
     }
@@ -594,7 +628,7 @@ export async function sweepDeadLeases(opts = {}) {
           if (verdict.live) keep[worktree] = lease; else removed.push(entryOf(read.rec, worktree, lease, verdict));
         }
         if (Object.keys(keep).length === 0) removeHolder(dir, sessionId);
-        else if (Object.keys(keep).length !== Object.keys(read.rec.leases).length) writeHolder(dir, { ...read.rec, leases: keep });
+        else if (Object.keys(keep).length !== Object.keys(read.rec.leases).length) writeHolder(dir, { ...read.rec, leases: keep }, opts);
       });
     } catch (err) {
       if (err?.code === 'review-lease-busy') skipped.push({ sessionId, why: 'its file is locked by a running command' });
@@ -634,7 +668,7 @@ export async function openOrRenewLease({ worktree, repoId, pr, branch, command, 
   return withAdmission(() => withFileLock(holder.sessionId, dir, opts, () => {
     const now = nowOf(opts); // stamped once admission is held: a command that waited for an update must not carry a time from before the swap
     const read = readHolder(dir, holder.sessionId);
-    if (!read.ok && !read.absent && /not a regular file/.test(read.why)) throw codeError('review-lease-unwritable', `${fileOf(dir, holder.sessionId)} is ${read.why}: refusing to write it`);
+    if (!read.ok && !read.absent && /not a regular file/.test(read.why)) throw codeError('review-lease-unwritable', `${read.file ?? fileOf(dir, holder.sessionId)} is ${read.why}: refusing to write it`);
     // A handed (job) identity may only strengthen: it never replaces a file the scan counts as live with a job-scoped lease (closeLease's rule).
     if (!read.ok && !read.absent && holder.viaJob) return { ok: true, action: 'unchanged', sessionId: holder.sessionId, ttlOnly: false };
     const leases = read.ok ? { ...read.rec.leases } : {}; // a corrupt file of OUR OWN session id has nothing worth keeping
@@ -656,7 +690,7 @@ export async function openOrRenewLease({ worktree, repoId, pr, branch, command, 
     if (holder.viaJob && cur && cur.jobOnly !== true) {
       // Never reopen, re-aim or clear a normal lease from a job: renewal is all it may do (the session's own next command does the rest).
       leases[key] = { ...cur, renewedAt: iso(now), ...(commandName !== undefined ? { command: commandName } : {}), ...stamp };
-      writeHolder(dir, recordFor(holder, leases, opts));
+      writeHolder(dir, recordFor(holder, leases, opts), opts);
       return { ok: true, action: action === 'renewed' || action === 'migrated' ? 'renewed' : 'unchanged', generation: cur.generation, sessionId: holder.sessionId, ttlOnly: false };
     }
     if (action === 'opened' || action === 'reopened') {
@@ -673,7 +707,7 @@ export async function openOrRenewLease({ worktree, repoId, pr, branch, command, 
       if (prNum !== undefined) { lease.pr = prNum; delete lease.branch; }
     }
     leases[key] = lease;
-    writeHolder(dir, recordFor(holder, leases, opts));
+    writeHolder(dir, recordFor(holder, leases, opts), opts);
     return { ok: true, action, generation: lease.generation, sessionId: holder.sessionId, ttlOnly: holder.kind === 'ttl' };
   }), opts);
 }
@@ -684,7 +718,7 @@ function closeRead(dir, holder, key, generation) {
   const read = readHolder(dir, holder.sessionId);
   if (!read.ok) {
     if (read.absent) return { done: { closed: false, why: 'absent' } };
-    if (/not a regular file/.test(read.why)) throw codeError('review-lease-unwritable', `${fileOf(dir, holder.sessionId)} is ${read.why}: refusing to touch it`);
+    if (/not a regular file/.test(read.why)) throw codeError('review-lease-unwritable', `${read.file ?? fileOf(dir, holder.sessionId)} is ${read.why}: refusing to touch it`);
     if (holder.viaJob) return { done: { closed: false, why: 'not-job-scoped' } };
     removeHolder(dir, holder.sessionId); // our own corrupt file: nothing in it can be trusted to keep
     return { done: { closed: true, sessionId: holder.sessionId } };
@@ -696,17 +730,17 @@ function closeRead(dir, holder, key, generation) {
   return { read, cur };
 }
 
-function dropOwnLease(dir, holder, read, key) {
+function dropOwnLease(dir, holder, read, key, opts) {
   const leases = { ...read.rec.leases };
   delete leases[key];
   if (Object.keys(leases).length === 0) removeHolder(dir, holder.sessionId);
-  else writeHolder(dir, { ...read.rec, leases });
+  else writeHolder(dir, { ...read.rec, leases }, opts);
 }
 
 // A detached job (or a jobs folder that cannot be read) keeps the lease covered after its command ended: it stays in the holder's own file, job-scoped.
-function keepOwnLeaseJobOnly(dir, holder, read, key, cur) {
+function keepOwnLeaseJobOnly(dir, holder, read, key, cur, opts) {
   if (cur.jobOnly === true) return;
-  writeHolder(dir, { ...read.rec, leases: { ...read.rec.leases, [key]: { ...cur, jobOnly: true } } });
+  writeHolder(dir, { ...read.rec, leases: { ...read.rec.leases, [key]: { ...cur, jobOnly: true } } }, opts);
 }
 
 // A process holder's job-scoped lease moves to the worktree's ONE shared job file (version 2, holder 'job', job rule only), so any number of terminal commands
@@ -719,7 +753,7 @@ function mergeIntoJobFile(dir, key, cur, opts) {
   const leases = read.ok ? { ...read.rec.leases } : {};
   const have = leases[key];
   leases[key] = have ? { ...have, renewedAt: Date.parse(have.renewedAt) >= Date.parse(cur.renewedAt) ? have.renewedAt : cur.renewedAt } : { ...cur, jobOnly: true };
-  writeHolder(dir, { version: 2, holder: 'job', sessionId: id, pid: null, pidStart: null, host: hostOf(opts), machineId: machineOf(opts), leases });
+  writeHolder(dir, { version: 2, holder: 'job', sessionId: id, pid: null, pidStart: null, host: hostOf(opts), machineId: machineOf(opts), leases }, opts);
   return id;
 }
 
@@ -743,20 +777,20 @@ export async function closeLease({ worktree, generation, ...opts } = {}) {
     const { read, cur } = step;
     const state = jobStateOf(opts.jobLive ?? liveJobIn, key);
     if (state === false) {
-      dropOwnLease(dir, holder, read, key);
+      dropOwnLease(dir, holder, read, key, opts);
       return { closed: true, sessionId: holder.sessionId };
     }
     const jobRunning = state === true ? true : 'unknown';
     if (holder.kind === 'process') {
       try {
         await withFileLock(jobIdOf(key), dir, opts, () => mergeIntoJobFile(dir, key, cur, opts));
-        dropOwnLease(dir, holder, read, key);
+        dropOwnLease(dir, holder, read, key, opts);
         return { closed: true, sessionId: holder.sessionId, jobRunning };
       } catch (err) {
         if (err?.code !== 'review-lease-busy') throw err; // the job file stays busy: fall through and keep our own file, job-scoped
       }
     }
-    keepOwnLeaseJobOnly(dir, holder, read, key, cur);
+    keepOwnLeaseJobOnly(dir, holder, read, key, cur, opts);
     return { closed: true, sessionId: holder.sessionId, jobRunning };
   });
 }
@@ -779,7 +813,7 @@ export function closeLeaseSync({ worktree, generation, ...opts } = {}) {
   const { read, cur } = step;
   const state = jobStateOf(opts.jobLive ?? liveJobIn, key);
   if (state === false) {
-    dropOwnLease(dir, holder, read, key);
+    dropOwnLease(dir, holder, read, key, opts);
     return { closed: true, sessionId: holder.sessionId };
   }
   const jobRunning = state === true ? true : 'unknown';
@@ -787,13 +821,13 @@ export function closeLeaseSync({ worktree, generation, ...opts } = {}) {
   if (lock) {
     try {
       mergeIntoJobFile(dir, key, cur, opts);
-      dropOwnLease(dir, holder, read, key);
+      dropOwnLease(dir, holder, read, key, opts);
     } finally {
       try { release(lock); } catch { /* the lock folder is stale-reclaimed by the next taker */ }
     }
     return { closed: true, sessionId: holder.sessionId, jobRunning };
   }
-  keepOwnLeaseJobOnly(dir, holder, read, key, cur);
+  keepOwnLeaseJobOnly(dir, holder, read, key, cur, opts);
   return { closed: true, sessionId: holder.sessionId, jobRunning };
 }
 
