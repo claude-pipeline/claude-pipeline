@@ -262,7 +262,10 @@ test('a psql family word inside script text the guard reads again is refused, wh
   dockerConfig(null);
   writeFileSync(join(work, 'x.sh'), "docker exec supabase_db_x psql -X -c 'select 1'\n");
   mustRefuse("bash -s <<'EOF'\ndocker exec supabase_db_x psql -X -c 'select 1'\nEOF");
-  mustRefuse('bash x.sh', { existsSync: (p) => p.startsWith(work) });
+  // (the guard reads the script at <cwd>/x.sh in the host's own path form: on Windows a drive path built with forward slashes, and only when the platform is win32;
+  // a `linux` platform treats `C:\...` as a relative cwd. So the row takes the host platform and compares the folder without separator or case differences.)
+  const under = work.replaceAll('\\', '/').toLowerCase();
+  mustRefuse('bash x.sh', { platform: process.platform === 'win32' ? 'win32' : 'linux', existsSync: (p) => p.replaceAll('\\', '/').toLowerCase().startsWith(under) });
   mustRefuse(`eval "psql -X ${URI} -c 'select 1'"`);
   mustRefuse(`L="psql -X ${URI} -c 'select 1'"; $L`);
 });
