@@ -1016,3 +1016,19 @@ test('owner-ruling (#1146): a fix still in the tree is not "reverted" because th
   w.repo.git(['branch', '-f', 'main', fixed]); // main now holds the reviewed head and the fix: the PR has nothing left to diff
   askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'both diffs are empty while the fix is still in the tree');
 });
+
+test('owner-ruling (#1146): a fix still in the tree is not "reverted" because the default branch absorbed it while the PR kept its own change: the two sides have different merge bases (R4-B1)', (t) => {
+  // Failure caught: main lands the fix's file, then is merged into the PR; round 1 and the current head each diff against their OWN merge base, so both come out as the PR's own change alone (equal and nonempty) while the fix is still in the tree.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n'); // main lands the same fix on its own
+  w.repo.commit('main lands the fix');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'main absorbed the fix, the PR still carries it');
+});

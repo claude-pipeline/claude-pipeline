@@ -408,9 +408,14 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
     const hash = hashAt(head);
     // R3-B1: an EMPTY diff proves nothing: once the default branch holds a reviewed head and an equivalent fix, both sides diff to nothing against their own merge base while the fix is still in the tree.
     if (typeof hash !== 'string' || hash === '' || hash === createHash('sha256').update('').digest('hex')) return null;
+    // R4-B1: each side's diff is taken against its own merge base with the default branch; equal diffs prove equal content only when both bases are the SAME commit (otherwise main can absorb a fix while the PR keeps its own change, and both sides diff to that change alone).
+    const baseSha = reviewBaseRef(root, config);
+    const mergeBaseAt = (at) => mergeBase(baseSha, at, { cwd: root });
+    const headBase = mergeBaseAt(head);
     for (const r of [...(state.rounds ?? [])].reverse()) {
       if (r.baseOnly === true) continue;
       if (typeof r.toHead !== 'string' || r.toHead === '') return null;
+      if (mergeBaseAt(r.toHead) !== headBase) continue;
       // R3-B2: `hash` is the proof (trusted exclusion); `coverHash` is the same pinned commit under the working-tree exclusion, which is what every consumer of the stored coverage compares against.
       if (hashAt(r.toHead) === hash) return { n: r.n, hash, coverHash: hashAt(head, config.agent_log), stuck: restoredFixStuck(state, r.n) };
     }
