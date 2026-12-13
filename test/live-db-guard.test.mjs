@@ -1663,6 +1663,8 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     'git -C /work/pipeline -c color.ui=never diff -- test/live-db-apply.test.mjs',
     'git -C pipeline bisect run node --test test/live-db-apply.test.mjs',
     'git -c color.ui=never -C pipeline diff -- test/live-db-apply.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/live-db-apply.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/live-db-apply.test.mjs',
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1680,6 +1682,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git bisect run sh -c 'pipeline live-db "$@"' _ apply`,
     // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     `git -C /work/pipeline rebase -x 'pipeline live-db apply' main`,
+    `git -c alias.x='!sh' x <<< 'pipeline live-db apply'`, // R5-F1: the here-string feeds the alias shell
     `git fetch --upload-pack='pipeline live-db apply' ../repo`,
     `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
     `gh extension exec pipeline live-db apply --pr 3`,

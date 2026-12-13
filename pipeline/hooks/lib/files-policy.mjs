@@ -4224,14 +4224,18 @@ const wordRuns = (c, re) => {
   if (gitJoinsWords(c.argv)) {
     const kept = [c.argv[0]];
     let i = 1;
+    // (R5-B1: a value-taking global option takes its separate value word with it, so that word is never read as an option or the subcommand; the path-valued ones (`-C`, `--git-dir`, `--work-tree`, also in their `=` form) are dropped, `-c` / `--config-env` / `--namespace` / `--super-prefix` keep their value)
     for (; i < c.argv.length && c.argv[i].startsWith('-'); i += 1) {
-      if (c.argv[i] === '-C') i += 1;
-      else if (c.argv[i] !== '--no-pager') {
-        kept.push(c.argv[i]);
-        if (c.argv[i] === '-c' && i + 1 < c.argv.length) kept.push(c.argv[++i]);
+      const a = c.argv[i];
+      if (a === '-C' || a === '--git-dir' || a === '--work-tree') i += 1;
+      else if (a === '--no-pager' || a.startsWith('--git-dir=') || a.startsWith('--work-tree=')) continue;
+      else {
+        kept.push(a);
+        if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
       }
     }
-    if (re.test(toPosix([...kept, ...c.argv.slice(i)].join(' ')))) return true;
+    // (R5-F1: a redirect / here-string target is text the alias shell may read, as in wholeLineTexts)
+    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...(c.redirects ?? []).map((r) => r.target ?? '')].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
     const x = toPosix(w);

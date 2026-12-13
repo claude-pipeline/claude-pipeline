@@ -196,6 +196,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -C /work/pipeline -c color.ui=never diff -- test/db-refs.test.mjs',
     'git -C pipeline bisect run node --test test/db-refs.test.mjs',
     'git -c color.ui=never -C /work/pipeline diff -- test/db-refs.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/db-refs.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -211,6 +213,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git submodule foreach 'pipeline db-refs' set x",
     "git submodule foreach 'pipeline protect' --apply",
     "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
+    "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
+    "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
