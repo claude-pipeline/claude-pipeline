@@ -184,6 +184,13 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
     "git stash push -m 'before pipeline db-refs set x'",
     "git log --grep 'pipeline protect --apply'",
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
+    'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
+    "git -C /home/u/claude-pipeline log -S'gitRunsWord' --oneline -- test/db-refs.test.mjs",
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    "git merge --no-ff -m 'Document pipeline db-refs set' topic",
+    `git stash push -m "before ${BT}pipeline db-refs set${BT}"`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',

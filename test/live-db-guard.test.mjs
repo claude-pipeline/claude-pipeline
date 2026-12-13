@@ -1652,6 +1652,12 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git stash push -m 'before pipeline live-db apply'`, // #1282: data-only subcommands keep the skip
     `git commit -m 'pipeline live-db apply docs'`,
     `git log --grep 'pipeline live-db apply'`,
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming live-db apply) are no quoted command
+    'git -C /home/u/claude-pipeline add test/live-db-apply.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/live-db-apply-fix -b live-db-apply-fix origin/main',
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    `git merge --no-ff -m 'Document pipeline live-db apply' topic`,
+    `git stash push -m "before ${BT}pipeline live-db apply${BT}"`,
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
