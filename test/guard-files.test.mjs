@@ -3520,8 +3520,10 @@ test('#1143 R6-B1: a report that compares with a quoted string or maps to a temp
   const o = withFiles746({
     '/repo/date.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.date > '2026-01-01').length, rows.filter(r => r.name > "abc").length);`,
     '/repo/tpl.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.map(r => \`\${r.id}: \${r.n}\`).join(','));`,
+    // R7-B1: the `>` of an arrow is never a redirect, whatever the callback returns (a regex literal, a path-shaped string)
+    '/repo/rx.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => /^2026-/.test(r.date)).length, rows.map(r => '/' + r.id));`,
   });
-  for (const cmd of ['node date.mjs', 'node tpl.mjs']) {
+  for (const cmd of ['node date.mjs', 'node tpl.mjs', 'node rx.mjs']) {
     const v = verdictOf(cmd, { ...o, cwd: '/repo' });
     assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
   }

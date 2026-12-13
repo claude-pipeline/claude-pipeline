@@ -4282,7 +4282,7 @@ function jsModulesPlain(text) {
 function writeHintIn(text, interp, file) {
   const base = String(file ?? '').split(/[\\/]/).pop();
   const js = JS_INTERP.test(interp ?? '') && JS_FILE_EXT.test(/\.[^.]*$/.exec(base)?.[0] ?? '') && !JS_REACHES_OTHER.test(text) && jsModulesPlain(text);
-  return WRITE_HINT.test(js ? text.replace(/>(?!\s*(?:['"]\s*)?[~/.$]|\s*`[~/.])/g, ' ') : text); // (a `>` that a path-like start follows stays, with or without an opening quote: a `.mjs` holding the shell line `echo x > ~/f` is still a redirect to the line's readers; `> '2026-01-01'` and a template literal's `${` are comparisons / strings)
+  return WRITE_HINT.test(js ? text.replace(/=>/g, '= ').replace(/>(?!\s*(?:['"]\s*)?[~/.$]|\s*`[~/.])/g, ' ') : text); // (the `>` of an arrow `=>` is never a redirect, whatever the callback returns: a regex literal, a path-shaped string; a `>` that a path-like start follows stays, with or without an opening quote: a `.mjs` holding the shell line `echo x > ~/f` is still a redirect to the line's readers; `> '2026-01-01'` and a template literal's `${` are comparisons / strings)
 }
 // Item 5: an inline node -e / -p program that can only READ is described by an ALLOWLIST (no write-hint blocklist can name everything node can do): no run-time part, no word that reaches the process or loads code, every call on a short read-only list,
 // `require(` with one literal module. A program that is anything else keeps the rule for any text that names a protected file.
