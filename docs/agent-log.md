@@ -503,3 +503,4 @@ full record.
 - 2026-12-13 · #1305 · Claim sweep restores the mark when its re-check is incomplete, and marks restores (#1270, #1271) · risk high · rounds 6 · arbiter 6 (fix-verify 5, opus 5) · substitute 2 · awaiting-owner-merge · Codex 7d: 1362 runs (440 high)
 - 2026-12-13 · #1313 · Merge question stays neutral when a ruling or a stand-in review needs the owner's eye (#1203) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1367 runs (443 high)
 - 2026-12-13 · #1306 · A lease taken on another machine is judged by its age, not this machine's process list (#1240) · risk high · rounds 5 · arbiter 5 (opus 4) · blocked · Codex 7d: 1367 runs (443 high)
+- 2026-12-13 · #1306 · A lease taken on another machine is judged by its age, not this machine's process list (#1240) · risk high · rounds 6 · arbiter 6 (opus 5) · needs-human · Codex 7d: 1372 runs (444 high)
