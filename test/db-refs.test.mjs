@@ -216,6 +216,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -c core.quotepath=off -C /work/pipeline apply --directory pipeline db-refs.patch',
     'git -c color.ui=never diff -- pipeline /tmp/db-refs.patch',
     'git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch && python3 -V', // R2-B1: an interpreter that reads no git output is no reader of the patch words
+    '(python3 -V) && git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch', // R3-B2: a grouped runner that ends before git starts reads no git output
     // routine repo lines whose file names carry db-refs / live-db-apply stay open
     'git add test/db-refs.test.mjs',
     'git diff -- pipeline/lib/db-refs.mjs',
@@ -265,6 +266,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never x --check pipeline /tmp/db-refs.patch",
     "git -c color.ui=never x --directory pipeline /tmp/db-refs.patch | sh", // R1-B1 / R1-B3: an unknown name fed to a shell stays refused
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh", // R1-B1: a builtin whose output feeds a shell keeps the joined-word check
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | { true; cat; } | sh", // R3-B1: a separator inside a group between git and the reader is no top-level break
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | (sh)", // R3-B2: a grouped runner after git in a pipe still reads its output
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,

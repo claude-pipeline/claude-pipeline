@@ -4332,7 +4332,8 @@ const envRunsHit = (c, re) => {
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')));
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
-// a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed
+// a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
+// so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group). The one grouped runner that is let go lies wholly before a flat git command that follows it after a `&&` / `||` / `;` (R3-B2: `(python3 -V) && git … apply …`)
 const feedsFrom = (cmds, c, feeds) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
@@ -4340,8 +4341,9 @@ const feedsFrom = (cmds, c, feeds) => {
   if (at < 0 || !flat(c)) return true;
   return cmds.some((r, j) => {
     if (j === at || !feedsShell([r])) return false;
-    if (!flat(r)) return true;
+    if (!flat(r)) return !(j < at && ['&&', '||', ';'].includes(c.sep));
     if (j < at) return false;
+    for (let k = at + 1; k <= j; k += 1) if (!flat(cmds[k])) return true;
     for (let k = at + 1; k <= j; k += 1) if (cmds[k].sep !== '|') return false;
     return true;
   });
