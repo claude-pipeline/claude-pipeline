@@ -3502,6 +3502,19 @@ test('#1143 R2-B3: an arrow program that chowns or re-times a protected file is 
   const allowed = ['node own.mjs', 'node own2.mjs', 'node utime.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
   assert.deepEqual(allowed, [], 'these must be refused');
 });
+// (R4-B1: the bare word `utime` matched inside `userCPUTime` / `systemCPUTime`, so a report printing cpuUsage-style fields beside a protected file was refused.)
+test('#1143 R4-B1: a report that reads userCPUTime / systemCPUTime next to a protected file is allowed; futimes / lutimes / os.utime are refused', () => {
+  const o = withFiles746({
+    '/repo/cpu.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); const usage = { userCPUTime: 1, systemCPUTime: 2 }; console.log(rows.filter(r => r.n > 0).length, usage.userCPUTime, usage.systemCPUTime);`,
+    '/repo/fut.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.futimesSync(3, 1, 1)); fs.lutimesSync('.review/state.json', 1, 1)`,
+    '/repo/lut.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.lutimesSync('.review/state.json', 1, 1))`,
+    '/repo/prom.mjs': `import fs from 'node:fs/promises';\nrows.forEach(async r => await fs.utimes('.review/state.json', 1, 1))`,
+  });
+  const v = verdictOf('node cpu.mjs', { ...o, cwd: '/repo' });
+  assert.equal(v.decision, 'allow', v.reason ?? '');
+  const allowed = ['node fut.mjs', 'node lut.mjs', 'node prom.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+});
 test('#1143 R3-B1: a report that filters for the string literal \'import\' is allowed', () => {
   const o = withFiles746({
     '/repo/kind.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === 'import'), rows.filter(r => r.kind === "import").length);`,
