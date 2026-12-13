@@ -1416,11 +1416,8 @@ const stdinInherited = (c, cmds, seen = new Set()) => {
   seen.add(c);
   const up = c.up ?? [];
   const closers = closersOf(cmds);
-  // (a `-c` / eval text level (kind `text`) inherits its holder command's stdin: the holder is judged below. A substitution (`$( )`, `<( )`, `>( )`: all kind `sub`, like a subshell; `depth` counts each text and each substitution)
-  // has a stream of its own that is judged elsewhere (`tee >(bash)`): the innermost `depth` minus the texts of the `sub` levels are skipped)
-  let subs = (c.depth ?? 0) - up.filter((u) => u.kind === 'text').length;
+  // (a `-c` / eval text level (kind `text`) inherits its holder command's stdin: the holder is judged below. A substitution (`$( )`, `<( )`, `>( )`, all kind `sub`) is a level like a subshell: `cat x.sh | tee >(bash)` feeds a pipe to a shell)
   for (let k = up.length - 1; k >= 0; k -= 1) {
-    if (subs > 0 && up[k].kind === 'sub') { subs -= 1; continue; }
     if (up[k].kind === 'text') {
       const h = holderOf(c, k, cmds);
       const own = (h?.redirects ?? []).filter(stdinFd);
