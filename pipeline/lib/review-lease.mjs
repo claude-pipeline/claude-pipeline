@@ -6,7 +6,7 @@
 // <accountHome>/.claude/pipeline-state/owner-go/review-leases/, inside the folder the frozen guard protects (an agent cannot delete or forge
 // one; the pipeline CLI, which it runs but cannot steer, writes them). The folder is created through owner-go's realDirChain: every level a
 // real directory, never a symlink. accountHome() is the passwd home, never $HOME. One file per holder, <sessionId>.json:
-//   { version: 1, sessionId, pid, pidStart, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, markersAt?, jobOnly? } } }
+//   { version: 1, sessionId, pid, pidStart, host?, machineId?, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, markersAt?, jobOnly? } } }
 // (`command` = the leased command that last renewed it, ^[a-z][a-z0-9-]*$, <= 32; every version. `markersAt` = the `renewedAt` of a write by a writer that gives every
 // running command its own process marker (below): set equal to `renewedAt` on every open / renew of a session or TTL-only holder, so a renew by an older writer, which
 // bumps only `renewedAt`, leaves the two different. Optional, ignored by readers that predate it, so the file version stays 1).
@@ -340,6 +340,9 @@ function readHolder(dir, sessionId) {
   if (rec.version === 1) {
     if (rec.sessionId !== sessionId) return { ok: false, why: 'unexpected shape (version / sessionId)' };
     if (!(rec.pid === null || isPosInt(rec.pid)) || !(rec.pidStart === null || typeof rec.pidStart === 'string')) return { ok: false, why: 'bad pid / pidStart' };
+    // host / machineId are optional on version 1 (files written before #1240 have neither); when present they must be well formed.
+    if (rec.host !== undefined && !hostOk) return { ok: false, why: 'bad host / machineId' };
+    if (rec.host === undefined && rec.machineId !== undefined) return { ok: false, why: 'bad host / machineId' };
   } else if (rec.version === 2 && proc) {
     if (rec.holder !== 'process' || rec.sessionId !== sessionId) return { ok: false, why: 'unexpected shape (version / holder / sessionId)' };
     if (rec.pid !== Number(proc[1]) || !isPosInt(rec.pid) || !(rec.pidStart === null || typeof rec.pidStart === 'string') || !hostOk) return { ok: false, why: 'bad pid / pidStart / host' };
@@ -357,7 +360,8 @@ function readHolder(dir, sessionId) {
 // The record to store for `holder` (a process holder: a version-2 process file; anyone else: the version-1 file, as before).
 function recordFor(holder, leases, opts) {
   if (holder.kind === 'process') return { version: 2, holder: 'process', sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart ?? null, host: hostOf(opts), machineId: machineOf(opts), leases };
-  return { version: 1, sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart, ...(holder.kind === 'ttl' ? { ttlOnly: true } : {}), leases };
+  // host / machineId (#1240): with a shared account home another machine reads this file, and its own ps says nothing about our pid (judged in makeJudge).
+  return { version: 1, sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart, host: hostOf(opts), machineId: machineOf(opts), ...(holder.kind === 'ttl' ? { ttlOnly: true } : {}), leases };
 }
 
 // A job file carries neither a pid nor a session id on disk (its name says which worktree it is for).
@@ -471,6 +475,10 @@ function makeJudge(opts) {
       else if (opts.inFlightOnly === true && lease.markersAt === lease.renewedAt) holder = { live: false, why: 'session between commands: each command it runs holds its own process lease while it runs' };
       else if (ageMs > ttlMs) holder = { live: false, why: `idle ${(ageMs / 3600000).toFixed(1)} h (limit ${ttlMs / 3600000} h)` };
       else if (rec.pid === null) holder = { live: true, why: `no session record, TTL-only: renewed ${minutes} min ago` };
+      // Recorded on another machine (#1240): its pid cannot be looked up in OUR process table, so absence here proves nothing; the TTL rule above is all there is.
+      // Only a record that NAMES a host is judged this way: version-1 files written before the field existed have none and keep the local-ps judgment (they cannot
+      // be placed, and treating them as foreign would keep a dead session live for the whole TTL on its own machine).
+      else if (typeof rec.host === 'string' && !sameMachine(rec)) holder = { live: true, why: `session ${rec.sessionId} was recorded on ${rec.host}, which is not this machine, so its pid cannot be checked here: renewed ${minutes} min ago` };
       else if (starts === null || starts === undefined) holder = { live: true, why: `ps unavailable, treated as live: renewed ${minutes} min ago` };
       else {
         const start = starts.get(rec.pid);

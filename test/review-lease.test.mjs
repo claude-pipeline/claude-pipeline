@@ -137,7 +137,7 @@ test('open, renew and close one lease; the file has the documented shape', async
   assert.equal(a.action, 'opened');
   assert.equal(a.ttlOnly, false);
   const rec = readFile(w.dir, 'sess-one');
-  assert.deepEqual({ ...rec, leases: undefined }, { version: 1, sessionId: 'sess-one', pid: 500, pidStart: START_A, leases: undefined });
+  assert.deepEqual({ ...rec, leases: undefined }, { version: 1, sessionId: 'sess-one', pid: 500, pidStart: START_A, host: os.hostname(), machineId: 'test-machine-id', leases: undefined });
   const lease = rec.leases[wt];
   assert.deepEqual(Object.keys(lease).sort(), ['generation', 'markersAt', 'openedAt', 'pr', 'renewedAt', 'repoId']);
   assert.equal(lease.markersAt, lease.renewedAt, 'a session lease carries the marker stamp: its running commands hold their own process leases');
@@ -383,6 +383,53 @@ test('a TTL-only lease (CLAUDECODE=1, session lookup fails) is live for 6 h afte
   const job = await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...w.as(null) });
   assert.equal(job.ttlOnly, true);
   assert.equal((await closeLease({ worktree: wt, ...w.as(null) })).closed, true);
+});
+
+// #1240: with a shared account home, host B's ps cannot say anything about a pid that host A recorded.
+test('a fresh session lease recorded on another host stays live when its pid is absent here; past the TTL it is dead', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('a');
+  await open(w, 500, wt, { opts: { host: 'host-a', machineId: 'machine-a' } });
+  const rec = readFile(w.dir, 'sess-one');
+  assert.equal(rec.host, 'host-a');
+  assert.equal(rec.machineId, 'machine-a');
+  w.procs.delete(500); // host B has no such pid
+  const other = { host: 'host-b', machineId: 'machine-b' };
+  const scan = w.scan(other);
+  assert.equal(scan.live.length, 1, 'the local ps cannot declare another host\'s session gone');
+  assert.match(scan.live[0].why, /host-a/);
+  assert.equal(w.scan({ ...other, now: T0 + 7 * HOUR }).live.length, 0, 'past the TTL it is dead as before');
+  assert.deepEqual((await sweepDeadLeases(w.as(null, other))).removed, [], 'and a fresh one is not swept');
+  // The same lease judged by host A itself (same host name) with its pid gone is dead.
+  assert.equal(w.scan({ host: 'host-a', machineId: 'machine-a' }).live.length, 0, 'on its own host a gone pid is dead');
+  // A renamed machine (other host name, same machine id) still counts as this machine.
+  assert.equal(w.scan({ host: 'host-c', machineId: 'machine-a' }).live.length, 0, 'same machine id: ps is trusted');
+});
+
+test('a fresh TTL-only lease recorded on another host stays live when its pid is absent here', async (t) => {
+  const w = world(t);
+  const wt = w.wt('a');
+  const r = await open(w, 500, wt, { opts: { sessionRecord: () => null, host: 'host-a', machineId: 'machine-a' } });
+  assert.equal(r.ttlOnly, true);
+  const rec = readFile(w.dir, r.sessionId);
+  assert.equal(rec.host, 'host-a');
+  assert.equal(w.scan({ host: 'host-b', machineId: 'machine-b' }).live.length, 1);
+  assert.equal(w.scan({ host: 'host-b', machineId: 'machine-b', now: T0 + 7 * HOUR }).live.length, 0);
+});
+
+test('a version-1 lease with no host (written before this field) is still judged against the local ps', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('a');
+  await open(w, 500, wt);
+  const file = path.join(w.dir, 'sess-one.json');
+  const rec = readFile(w.dir, 'sess-one');
+  delete rec.host;
+  delete rec.machineId;
+  fs.writeFileSync(file, JSON.stringify(rec));
+  w.procs.delete(500);
+  assert.equal(w.scan().live.length, 0);
 });
 
 test('a session whose process is gone stays live while a detached job runs in its worktree (and is not swept)', async (t) => {
