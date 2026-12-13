@@ -465,12 +465,12 @@ const gitMessage = (err) => String(err instanceof GitError ? err.message : err?.
 // `live` = { scan, spellings }: a FRESH scan of the open Claude sessions (one may have moved in since the run began),
 // matched against the spellings of the path the worktree had BEFORE the move (the quarantine path is only temporary).
 // `live.caller` (just-merged mode) is the session running the prune: it does not count as open there.
-function reinspect(q, cfg, runStartMs, procOpts, live) {
+function reinspect(q, cfg, runStartMs, procOpts, live, mainRoot) {
   let walk;
   let classified;
   try {
     walk = walkTree(q);
-    classified = classifyEntries(entriesFor(q), cfg);
+    classified = classifyEntries(entriesFor(q, { mainRoot }), cfg);
   } catch (err) {
     return { reason: `could not re-inspect during removal: ${gitMessage(err)}` };
   }
@@ -543,7 +543,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   try {
     await hooks.afterMove?.(q);
     if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
-    verdict = reinspect(q, cfg, runStartMs, procOpts, { scan: liveScan, spellings, caller });
+    verdict = reinspect(q, cfg, runStartMs, procOpts, { scan: liveScan, spellings, caller }, root);
   } catch (err) {
     return moveBack(`could not re-inspect during removal: ${gitMessage(err)}`);
   }
@@ -573,7 +573,7 @@ export async function removeWorktree({ root, wt, cfg, pr, holdingDir, runId, run
   // archive and delete match was handled above, so anything left at all (evidence or cache included) is a new write.
   try {
     await hooks.beforeRemove?.(q);
-    const c = classifyEntries(entriesFor(q), cfg);
+    const c = classifyEntries(entriesFor(q, { mainRoot: root }), cfg);
     const late = [...c.blockers, ...c.arch, ...c.del];
     if (late.length) return moveBack(`write detected during removal (${late[0]})`, { archived });
     await hooks.beforeGitRemove?.(q);

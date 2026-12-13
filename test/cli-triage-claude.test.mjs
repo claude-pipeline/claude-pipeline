@@ -1383,7 +1383,7 @@ test('rulingRecommendationRefusal: accept on needs-human items, and follow-up on
   assert.deepEqual(Object.keys(RULING_WHY), ['accept', 'follow-up', 'reject']);
   assert.deepEqual(Object.keys(RULING_WHY.accept), ['real-problem', 'unclear-safe']);
   assert.deepEqual(Object.keys(RULING_WHY['follow-up']), ['minor-later', 'fix-separately'], 'only minor-later claims low severity; fix-separately is Claude\'s own rating');
-  assert.deepEqual(Object.keys(RULING_WHY.reject), ['not-a-bug', 'already-handled', 'no-user-impact']);
+  assert.deepEqual(Object.keys(RULING_WHY.reject), ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided']);
 });
 
 test('rulingRecommendationRefusal: a FOLLOW-UP with no code, a code of another decision or an unknown one is refused (no default that skips the severity rules)', () => {

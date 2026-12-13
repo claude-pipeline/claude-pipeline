@@ -9,6 +9,7 @@ import { createFakeGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { makeBudget } from '../pipeline/lib/ci-usage-read.mjs';
 import { parseRates, parseSince } from '../pipeline/commands/ci-usage.mjs';
+import { costOfJobs } from '../pipeline/lib/ci-usage.mjs';
 import { pages, MAX_PAGES } from '../pipeline/lib/gh-pages.mjs';
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -81,7 +82,7 @@ const round4 = (v) => Math.round(v * 1e4) / 1e4;
 test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and the cost quantities of a private repository', () => {
   const r = usage(world(), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.classifierVersion, 3);
+  assert.equal(r.json.classifierVersion, 4);
   assert.equal(r.json.since, '2026-11-05T00:00:00Z');
   const [repo] = r.json.repos;
   assert.deepEqual([repo.slug, repo.private, repo.billing, repo.draftWhileIterating, repo.partial], ['acme/widgets', true, 'estimate-private', true, false]);
@@ -148,6 +149,23 @@ test('ci-usage --rate: a runner label or self-hosted key prices provider jobs (#
   assert.equal(byLabel.totals.estimatedUsd, round4(base.totals.estimatedUsd + 2 * 0.0008), 'the 2-minute job carrying the label is priced by it (ceil 2 min x rate)');
   const other = usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'ubicloud-standard-4=0.5']).json.repos[0];
   assert.equal(other.totals.estimatedUsd, base.totals.estimatedUsd, 'a label no job carries changes nothing');
+});
+
+test('ci-usage --rate (#850): a runner label holding = or / is split at the last = and prices a job carrying that exact label', () => {
+  // failure caught: `--rate runner=2cpu-linux-x64=0.01` exited 2, so a provider runner labelled like that could never be priced (its jobs stayed at 0)
+  const rates = parseRates(['runner=2cpu-linux-x64=0.01', 'Org/Fast-Runner=0.02']);
+  assert.deepEqual(rates.labels, { 'runner=2cpu-linux-x64': 0.01, 'org/fast-runner': 0.02 });
+  const priced = (label) => costOfJobs([job(T('10:00'), 2, [label])], rates).usd;
+  assert.equal(priced('runner=2cpu-linux-x64'), 0.02, 'the 2-minute job carrying the exact label is priced by it');
+  assert.equal(priced('org/fast-runner'), 0.04);
+  assert.equal(priced('runner=2cpu-linux-x64-big'), 0, 'whole-label match only: a longer label is not priced by a prefix');
+  assert.equal(priced('runner'), 0);
+  // the command accepts it end to end (exit 0, not the usage error)
+  assertExit(usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'runner=2cpu-linux-x64=0.01']), 0, 'label with =');
+  // deny: genuinely bad input still exits 2
+  for (const bad of ['runner=2cpu=', 'runner=2cpu=abc', 'a=b=-1', '=0.1', '/x=1', 'a/=', 'bad label=1', 'a=b', '\u212A=0.01']) assertExit(usage(world(), ['--json', '--rate', bad]), 2, bad);
+  // failure caught: lowercasing before the charset test turned the Kelvin sign (U+212A) into ASCII k, so it priced runner label k
+  assert.throws(() => parseRates(['\u212A=0.01']), /--rate/);
 });
 
 test('ci-usage --since: YYYY-MM-DD, Nd and invalid values (exit 2)', () => {
@@ -328,7 +346,7 @@ test('ci-usage: without --json it prints a plain-text table with the warnings; G
   const r = usage(world({ flag: null }), ['--since', '2026-11-05']);
   assertExit(r, 0, r.stderr);
   assert.equal(r.json, null);
-  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v3\)/);
+  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v4\)/);
   assert.match(r.stdout, /#7 +2 +1 +1 +1 +1 +4 /);
   assert.match(r.stdout, /Pushed while ready 1 · missed redrafts unknown/);
   assert.match(r.stdout, /Warnings:\n- acme\/widgets: \.claude\/pipeline\.yml could not be read/);
@@ -586,6 +604,22 @@ test('R7-B1: a run shared by #7 and another PR, earlier on the head than the rea
   const p = repo.prs.find((x) => x.pr === 7);
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
   assert.equal(repo.totals.pushesWhileReady, 0);
+});
+
+test('#1125: a run shared by #7 and #8 that started after #7\'s own run on the head does not hide the push that own run proves', () => {
+  // failure caught: recording only the SHA of the shared run turned a confirmed push while ready (#7\'s own run on the head at 10:30) into an unchecked head because another workflow joined it at 10:40 linked to both PRs
+  const shared = run(3501, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('10:40'), run_started_at: T('10:40'), updated_at: plus(T('10:40'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3501/jobs', stdoutJson: { total_count: 1, jobs: [job(T('10:40'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [1, [sha('3').slice(0, 12)], 0]);
 });
 
 test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no heavy run), still leaves its head out of the count', () => {

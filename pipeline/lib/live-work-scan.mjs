@@ -1,7 +1,11 @@
 // Why (plan 2026-11-10, PR B1 "Admission"): what the unattended installer (`install.mjs --require-no-live-reviews`) scans, while it holds the
 // admission lock, before it swaps the pipeline's own files. One question: is any review work in flight on this machine? Every signal that says
 // yes is returned as an entry { kind, repo?, pr?, worktree?, sessionId?, detail }; an empty list means nothing is live.
-//   lease          a live (or unreadable) review lease                                  (lib/review-lease.mjs; unreadable counts as live)
+//   lease          a review lease whose work is IN FLIGHT, or an unreadable one (counts as live)  (lib/review-lease.mjs, judged with `inFlightOnly`: owner decisions
+//                  2026-12-13. A session sitting between pipeline commands does NOT block: a review that was open continues on the new install at its next
+//                  command. Every running command holds its own process lease (a terminal command is one; a session's command takes one beside the session's, a
+//                  `markersAt` stamp on the session's entry says so), which blocks like any process lease, and a detached job blocks its worktree's leases. An entry
+//                  an older install wrote or renewed carries no matching stamp and is judged by the old rule: it blocks until its session ends or it ages out)
 //   job            a `P job` still running (or being started) in a worktree of a known repo
 //   state-lock     a held per-repo-and-PR review state lock                              (`review-*` in the lock directory)
 //   merge-lock     a held `P merge` lock, or a merge command that outlived its run        (`merge-*` and `<name>.child.json`)
@@ -118,7 +122,7 @@ export function scanLiveWork({ env: baseEnv = process.env, home, lockDir, deadli
 
   tick();
   try {
-    for (const e of blocking(scanLeases({ env, ...leaseOpts }))) {
+    for (const e of blocking(scanLeases({ env, ...leaseOpts, inFlightOnly: true }))) {
       const where = {
         ...(e.repoId !== undefined ? { repo: String(e.repoId) } : {}), ...(e.pr !== undefined ? { pr: e.pr } : {}), ...(e.worktree ? { worktree: e.worktree } : {}), sessionId: e.sessionId,
       };

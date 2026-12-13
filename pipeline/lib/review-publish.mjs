@@ -28,6 +28,7 @@ const startsWithAny = (c, markers) => typeof c?.body === 'string' && markers.som
 /**
  * Reads the PR's comments once. -> {
  *   state: the newest VIEWER-authored triage comment's state for this PR, or null; hash: reviewContentHash(state) or null,
+ *   targetId: that comment's id (what a write edits), or null when there is none,
  *   undecodable: such a comment exists but holds no readable state for this PR,
  *   newerFormat: { version } when that comment is a state FOR THIS PR written by a newer pipeline (version above SUPPORTED_STATE_VERSION), else null; undecodable stays true then,
  *   history: the viewer ever posted a triage or review-complete comment (the review skill has run for this PR),
@@ -56,6 +57,7 @@ export function readPublished(gh, pr) {
     hash: state ? reviewContentHash(state) : null,
     undecodable: newest !== undefined && state === null,
     newerFormat,
+    targetId: newest?.id ?? null,
     history: mine.some((c) => startsWithAny(c, [MARKERS.triage, REVIEW_COMPLETE_MARKER])),
     marker,
   };
@@ -118,21 +120,35 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
-  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the upsert below is not retried:
+  // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
-  const check = () => {
-    const published = readPublished(gh, pr);
+  // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
+  // comment, which still starts with the marker, or none), so a comment emptied of its marker or a triage comment another writer created meanwhile is seen, never patched over or doubled (#1138).
+  const mine = reviewContentHash(state);
+  const judge = (published) => {
     if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-    const mine = reviewContentHash(state);
     checkPublication({ published, mine, root, pr, state, replaceGrants });
-    return { published, mine };
   };
-  const { published, mine } = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
+  const check = () => {
+    let published = readPublished(gh, pr);
+    judge(published);
+    if (!(published.state !== null && published.hash === mine)) {
+      published = readPublished(gh, pr); // the lookup of the write's target, as close to the write as a read can be
+      judge(published);
+    }
+    return published;
+  };
+  const published = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
   let result;
   if (published.state !== null && published.hash === mine) {
     result = { action: 'unchanged' };
   } else {
-    const r = gh.upsertComment(pr, MARKERS.triage, triageComment(state));
+    // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
+    const body = triageComment(state);
+    let r;
+    if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
+    else if (published.targetId == null && typeof gh.createComment === 'function') r = { ...gh.createComment(pr, body), action: 'created' };
+    else r = gh.upsertComment(pr, MARKERS.triage, body);
     result = { action: r.action, url: r.url, id: r.id };
   }
   writeBaseline(root, pr, mine);

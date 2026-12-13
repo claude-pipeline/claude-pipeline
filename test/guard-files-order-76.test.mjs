@@ -134,3 +134,87 @@ deny('n=1; : $(( n += 6 ; bash s$n.sh', SCRIPTS);
 deny('n=1; echo "$[ n += 6 "; bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) , (2) , n += 6 )); bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) + (2) + (n += 6) )); bash s$n.sh', SCRIPTS);
+
+// ---- 4. a name copied from a name with more than one value (#1076) ---------------------------------------------------------
+// Failure caught: `G=$F` took the one value of F the reading pinned, so only "diagonal" readings were judged and `F=settings; G=$F; F=.json; cp x ~/.claude/$G$F`
+// (really the protected settings file) was allowed. The copy of a name that holds more than one value is only known at run time.
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/\${G}\${F}`);
+deny(`F=settings; G=$F; F=.json; cp /work/x "$HOME/${CL}/$G$F"`);
+deny(`F=settings; G=$F; F=.json; cat /work/x > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi | tee ~/${CL}/$G$F`);
+deny(`F=pipe; G=$F; F=line; rm -rf ~/${CL}/$G$F`);
+deny(`F=judge; G=$F; F=.md; cp /work/x ~/${CL}/agents/$G$F`);
+deny(`F=re; G=$F; F=view; rm -rf ~/${CL}/skills/$G$F`);
+deny(`F=owner; G=$F; F=-go; cp /work/x ~/${CL}/pipeline-state/$G$F`);
+// two loops over the same name: the copy keeps the first loop's word, the use sees the second's
+deny(`for v in a pipe; do X=$v; done; for v in line d; do rm -rf ~/${CL}/$X$v; done`);
+// still allowed: the copy is not used in a write, or the name has one value
+allow('F=a; G=$F; F=b; cp /work/x /work/out');
+allow('F=a; G=$F; cp /work/x /work/$G');
+allow('F=a; G=$F; cp /work/x /work/$G$F');
+// Failure caught (round 1): a copy of a multi-valued name must not be refused outright. Every value of the source is judged for the copy, so harmless values stay allowed.
+allow('if test -d dist; then dir=dist; else dir=build; fi; out="$dir/results.txt"; echo done > "$out"');
+allow('for name in api web; do log="logs/$name.log"; touch "$log"; done; for name in api web; do echo "$name"; done');
+allow('PORT=4000; URL=http://localhost:$PORT; curl $URL; PORT=4001; URL=http://localhost:$PORT; curl $URL');
+allow('dir=build; src="$dir/report.txt"; dir=archive; cp "$src" archive/report.txt');
+// ...and the combination of two values is still judged: a copy of one value next to another value of its source
+deny(`for v in a settings; do X=$v; done; for v in .json d; do cp /work/x ~/${CL}/$X$v; done`);
+deny(`if true; then F=settings; else F=safe; fi; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+// Failure caught (round 2): two names copied from ONE single-loop variable multiplied to 25 readings (> 16) and were refused; a single loop of 17+ words did the same with one copy.
+// A single loop is already pinned per word (loopReadings), so its words are not written out; only a name with more than one loop, or a plain assignment too, is.
+allow('for f in a b c d e; do log=logs/$f.log; report=out/$f.txt; touch "$log" "$report"; done');
+allow(`for f in ${Array.from({ length: 17 }, (_, i) => `a${i}`).join(' ')}; do out=dist/$f.js; cp src/$f.ts "$out"; done`);
+// ...a copy of a loop variable is still judged for every word of a single loop of a few words
+deny(`for f in settings safe; do g=$f; cp /work/x ~/${CL}/$g.json; done`);
+// Failure caught (round 2): a source that carries a case attribute was written out raw (`BUILD`), so `script=$job.sh` was judged as BUILD.sh while bash runs build.sh (the
+// attribute lowercases what job holds). The mirror case: the protected write sits in build.sh only.
+const CASE_SCRIPTS = { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' };
+deny('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', CASE_SCRIPTS);
+allow('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', { 'build.sh': 'echo hi', 'BUILD.sh': BAD, 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+// Failure caught (round 3): a copy of a `declare -l` name read beside the name's later value was judged only as build-build / test-test (the base diagonal); build-test.sh is the script bash runs.
+deny('declare -l stage=BUILD; previous=$stage; stage=TEST; bash "$previous-$stage.sh"', { 'build-test.sh': BAD, 'build-build.sh': 'echo hi', 'test-test.sh': 'echo hi', 'test-build.sh': 'echo hi' });
+// Failure caught (round 4): the case attribute was applied to every value of the name wherever it was declared. A value given BEFORE the declaration is not cased, and a second case
+// declaration changes what the first one cased: the script that runs (BUILD.sh, or build.sh) was left out of the readings. Only one case declaration made before every use is applied.
+deny('job=BUILD; script=$job.sh; declare -l job=TEST; bash "$script"', { 'BUILD.sh': BAD, 'build.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+deny('declare -l j=BUILD; s=$j.sh; declare -u j=x; bash "$s"', { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'x.sh': 'echo hi', 'X.sh': 'echo hi' });
+
+// ---- 5. follow-ups of the copied-name rule (#1263, #1264, #1268) -------------------------------------------------------------
+// Failure caught (#1263): with more readings than the scan follows (here 5 x 5 values of two other names), a copy of a loop variable is only known at run time, and the rule read a single-quoted
+// literal `$name` as a copy of `name` (the value is scanned after its quotes are removed): the harmless sed edit of config.txt was refused. The name is not read: the quotes keep the text as it is.
+const MANY = ['a', 'b'].map((n) => [1, 2, 3, 4, 5].map((i) => `${n}=${i}`).join('; ')).join('; ');
+allow(`${MANY}; for name in api web; do token='$name'; sed -i "s/$token/$name/g" config.txt; done`);
+allow('name=old; token=\'$name\'; name=new; sed -i "s/$token/$name/g" config.txt');
+// ...a double-quoted `$name` is a read of `name`: the same line with `"$name"` is still a copy (only known at run time, so a protected write through it is refused)
+deny(`${MANY}; for name in api web; do token="$name"; echo x > ~/${CL}/$token; done`);
+deny(`F=settings; G="$F"; F=.json; cp /work/x ~/${CL}/$G$F`);
+// Failure caught (#1264): a name copied from the loop variable INSIDE the loop carries the previous pass's word into the next one (`G` holds `pip` while F is `eline`), but G followed F's one
+// pin per reading, so only `pippip/x`, `elineeline/x` and the not-run reading were judged and the second pass, which writes the protected pipeline folder, was allowed.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$F; done`);
+allow(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=; done`);
+// ...a copy made before the use in the same pass is the pin's word, as it was
+allow('for F in a b; do G=$F; cp /work/x /work/$G; done');
+// Failure caught (#1268): the pre-check stopped at the space inside the quoted value (`X="x $v"`), so the two-loop copy was judged on the diagonal only and the script `x settings.sh` (which
+// writes a protected file) was run unjudged.
+deny('for v in a settings; do X="x $v"; done; for v in .sh d; do bash "$X$v"; done', { 'x settings.sh': BAD, 'settings.sh': 'echo hi' });
+// Failure caught (#1287 R1-B1): the word was cut at `(`, so `token=$(basename "$name")` read as a value with no reads and the script `task-web-dev.sh`, picked by the copy and the second loop's word, was run unjudged.
+deny(`${MANY}; for name in api web; do token=$(basename "$name"); done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-web-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R1-F1): the word was cut at the blank inside `${pfx:-a b}`, so the `$name` after it was never read and the same cross-loop script was run unjudged.
+deny(`${MANY}; for name in api web; do token=\${pfx:-a b}$name; done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-a bweb-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R2-B1): a `$(…)` re-assignment of a name the loop body already read made it "carried" even though the substitution reads no variable: the everyday `tmp=$(mktemp)` after `cp "$file" "$tmp"` was refused.
+allow('for file in a b; do cp "$file" "$tmp"; tmp=$(mktemp); done');
+// Failure caught (#1287 R3-B1): the quoted form `tmp="$(mktemp)"` was not followed (a `$(` inside double quotes ended the scan), so `tmp` stayed carried and the same everyday copy was refused.
+allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp)"; done');
+// ... while a quoted substitution that reads the loop word still carries it.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo x $F)"; done`);
+// Failure caught (#1287 R4-B1): a quote inside the quoted `$(…)` ended the scan, so `tmp="$(mktemp '/tmp/copy batch.XXXXXX')"` and `tmp="$(mktemp "$dir/x.XXXXXX")"` kept `tmp` carried and the everyday copy was refused.
+allow(`for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp '/tmp/copy batch.XXXXXX')"; done`);
+allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp "$dir/x.XXXXXX")"; done');
+// ... while a quoted substitution with its own quotes that reads the loop word still carries it.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo "x" $F)"; done`);
+// Failure caught (#1287 R2-B1 follow-up): a `)` inside quotes ended the substitution's span early, so `$F` after it was not read and `G=$(echo ")" $F)` (a copy of the loop word, carried to the next pass) stopped counting as carried.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); done`);
+// Failure caught (#1287 CI H2): the loop-carried scan read every loop to its `done`, so 200 kB of `for i in ` took two minutes; past 64 loops it stops and every name the line gives is only known at run time (a write through one is refused), never a longer scan.
+allow(`${'for q in x; do :; done; '.repeat(3)}D=ok; echo x > ~/$D/a.txt`);
+deny(`${'for q in x; do :; done; '.repeat(65)}D=ok; echo x > ~/$D/a.txt`);

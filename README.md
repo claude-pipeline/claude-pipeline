@@ -124,7 +124,7 @@ Two things tell you where an install stands:
 ### Automatic updates
 
 Optional. A small job on your machine checks `main` every few minutes and installs it for you, but
-only when no review is running, so a review is never cut off halfway. The manual `update` keeps
+only when no pipeline command or job is running at that moment, so a command is never cut off halfway. A review you have open but are not running a command in (you are reading, or Claude is thinking) does not hold it back: your next command simply runs on the new version. The manual `update` keeps
 working exactly as before.
 
 - **The `pupdate` shortcut.** Put this in your own `~/.zshrc` (the installer never edits your
@@ -151,7 +151,7 @@ working exactly as before.
   be on your `PATH` when you install it, and its log is `~/.local/state/pipeline/cron-auto-update.log`.
 - **What one run does.**
   - Up to date: nothing, and no message.
-  - Behind `main`: downloads it, then installs it **only if no review is running**. If one is, it
+  - Behind `main`: downloads it, then installs it **only if nothing is in flight** (no pipeline command or job running right then). If something is, it
     writes nothing, logs one line saying what is live, and tries again next run.
   - If the installed copy changed while the download ran (an edit of yours, a manual update), it
     installs nothing and looks again next run.
@@ -166,17 +166,16 @@ working exactly as before.
     update or a review start holds the admission lock) the update waits and retries; the session
     line and the log say so, never "a review is running". You get one message if that happens three
     runs in a row.
-- **What counts as "a review is running".** The installer looks, under a lock, for any of these:
+- **What counts as "in flight".** The installer looks, under a lock, for any of these:
   - a *review lease*: while you are in a Claude session, every pipeline command that touches a
     worktree's review (`codex-review`, `merge`, `verify`, `summary` and so on; the list is in
     `docs/cli.md`) records that the session is working on it. `summary` (the stop ritual) or an
-    ended run closes it. A lease stops counting when the session is gone, after `/clear` or a
-    resume (same process, new session id), or after 6 hours with no pipeline command; a detached
-    `P job` still running in the worktree keeps it alive (whatever its age), and a lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
+    ended run closes it. For the installer a session's lease does not count by itself (since 2026-12-13): every pipeline command running in the session takes a small `proc-<pid>-…` lease of its own for as long as it runs, and those count, as does a detached
+    `P job` still running in the worktree (whatever its age); a session sitting between commands counts for nothing. A lease written or renewed by an older install has no such marker, so it counts until it is gone or 6 hours old, as before. A lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
     `proc-<pid>-…` file that is removed when the command ends, fails, is interrupted (Ctrl-C) or is terminated. Such a lease counts as dead only when the process is
     proven gone (`ps` shows no such pid, or another process started under it, or the pid no longer exists); if that cannot be checked (no `ps`, a lease from
     another machine) it counts as live, never as "old", so a stuck one needs you: the 24-hour message names the file to delete once you know no pipeline command is running
-    in a terminal, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
+    in a terminal or a session, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
     swapping waits up to 20 seconds, then stops with "retry in a minute"; one that started across the swap stops with `updated-while-starting`; a read-only home stops
     leased commands with `review-lease-unwritable`. Rolling back to an older pipeline makes these files unreadable to it, which counts as live (it waits until the
     command ends or you delete the file). Programs a command started (Codex, a verify step) are not tracked: they load nothing from the install;
@@ -208,8 +207,8 @@ working exactly as before.
   `blocked-modified` or `failed`; when it last checked; the installed and `main` shas; the command
   to run). The `update-notice` hook reads only that file when a session starts and prints one line,
   nothing when you are current:
-  - `pipeline update available — installs automatically when no review is running`
-  - `pipeline update waiting on a review in <repo> #N` (or just the repo, or `a running review`)
+  - `pipeline update available — installs automatically when no pipeline step or job is running`
+  - `pipeline update waiting on a running pipeline step in <repo> #N` (or just the repo, or `a running pipeline step or job`; `an unfinished merge` / `a running job` when that is what holds it)
   - `pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why` (every blocker is a scan error, not a review)
   - `pipeline update needs you: run pupdate` (blocked or failed)
 - **A stated limit.** The swap replaces the guard hooks one by one. A guard hook that Claude Code

@@ -62,7 +62,8 @@ test('merge --ask: a say-merge issues the ask; the question is the title and EXA
   const q = ask.questions[0];
   assert.equal(q.question, `Merge #${PR}? (${ask.askId})\n\n${ownerStep.closing}`);
   assert.equal(q.multiSelect, false);
-  assert.deepEqual(q.options.map((o) => o.label), ['Not yet', 'Merge']);
+  assert.deepEqual(q.options.map((o) => o.label), ['Merge (Recommended)', 'Not yet'], 'a dry run that says wouldMerge gets the recommended dialog (cp #1172)');
+  assert.match(q.options[0].description, /^Recommended: the merge dry run found nothing blocking this head \(the PR is open, the CI checks the pipeline requires are satisfied, it has no blocking label, and no pipeline pause or rollback issue is open\)\. /);
   assert.ok(q.options.every((o) => !('preview' in o)));
   // what the owner-go hook reads from the question is the request this dry run printed
   const { requests } = presentedRequests(q.question);
@@ -146,7 +147,7 @@ test('merge --ask: a dialog hook the owner has not approved -> ask null, askSkip
   addDialogHook(home);
   const r = await dry(s, { home });
   assert.equal(r.output.ask, null);
-  assert.match(r.output.askSkipped, /^dialog hooks not approved: unlisted dialog hook ~\/\.claude\/hooks\/notify\.mjs[\s\S]*approve-dialog-hooks/);
+  assert.match(r.output.askSkipped, /^dialog hooks not approved: unlisted dialog hook ~\/\.claude\/hooks\/notify\.mjs[\s\S]*double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command[\s\S]*owner-go approve-dialog-hooks/);
   assert.deepEqual(asks(home), []);
 });
 
@@ -178,6 +179,29 @@ test('withAsk: an ownerStep that is not a say-merge, or a closing that binds not
   const other = withAsk({ exitCode: 0, output: { ownerStep: stepOf({ closing: `Head ${'a'.repeat(12)} · items none · repo acme/widgets\n${readyLine([6])}` }), blockers: [] } }, args);
   assert.match(other.output.askSkipped, /^the ask could not be issued/, 'a closing for another PR is never issued');
   assert.deepEqual(asks(home), []);
+});
+
+test('withAsk: the recommended merge dialog needs wouldMerge === true and no needs-human hold; without them the neutral dialog is issued, Not yet first, no recommendation', () => {
+  // failure caught (cp #1172): a "(Recommended)" Merge shown on a dry run that did not say the merge would go through, so the dialog recommends what the gate does not support; or one on a PR carrying an eligible needs-human hold, whose fixed why says "no blocking label" while the closing asks the owner to lift that hold (R1-B1)
+  const home = newHome();
+  const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
+  const labels = (wouldMerge) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(), blockers: [], ...(wouldMerge === undefined ? {} : { wouldMerge }) } }, args).output.ask.questions[0].options.map((o) => o.label);
+  assert.deepEqual(labels(true), ['Merge (Recommended)', 'Not yet']);
+  assert.deepEqual(labels(false), ['Not yet', 'Merge']);
+  assert.deepEqual(labels(undefined), ['Not yet', 'Merge']);
+  const held = withAsk({ exitCode: 0, output: { ownerStep: stepOf({ hold: 'Hold LE_1 by jamila at 2026-11-05T09:00:00Z' }), blockers: [], wouldMerge: true } }, args);
+  assert.deepEqual(held.output.ask.questions[0].options.map((o) => o.label), ['Not yet', 'Merge'], 'wouldMerge true with a hold to lift: no recommendation');
+});
+
+test('withAsk: a request carrying Rulings or a substitute review gets the neutral dialog even when wouldMerge is true; a plain clean one keeps the recommended dialog', () => {
+  // failure caught (cp #1203): the single-PR ask recommended Merge on a request whose whole point is the owner's own judgement (a dismissed BLOCKING/security finding, a substitute review, a cap-low deferral listed in the Rulings block), so the pipeline recommended approving its own dismissals
+  const home = newHome();
+  const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
+  const labels = (over) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(over), blockers: [], wouldMerge: true } }, args).output.ask.questions[0].options.map((o) => o.label);
+  assert.deepEqual(labels({ rulings: 'Rulings\nR1-B1 dismissed', rulingCount: 1 }), ['Not yet', 'Merge'], 'rulings: no recommendation');
+  assert.deepEqual(labels({ substitute: [{ round: 1, agent: 'claude', evidence: 'x', models: ['m'] }] }), ['Not yet', 'Merge'], 'substitute review: no recommendation');
+  assert.deepEqual(labels({ areaIds: ['substitute'] }), ['Not yet', 'Merge'], 'the evaluated substitute area with no substitute note (a second read that failed): no recommendation');
+  assert.deepEqual(labels({}), ['Merge (Recommended)', 'Not yet'], 'a plain clean request is still recommended');
 });
 
 test('merge: --ask and --prs are usage errors without --dry-run --owner-go, and --prs excludes --pr and needs 2-4 distinct PRs', () => {
@@ -546,6 +570,20 @@ test('triage ruling-request --ask --recommend reject: a BLOCKING waiting item ge
   }
 });
 
+test('triage ruling-request --ask --recommend reject --why owner-decided: a waiting item gets ruling-v2-reject with the owner-decided row, and the installed verifier reads it', async () => {
+  // failure caught (cp #1172): a researched "the owner chose this behaviour" had no truthful reject code, so the dialog went out neutral (no recommendation) or with a false not-a-bug / already-handled claim
+  const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
+  const home = newHome();
+  const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'reject', '--why', 'owner-decided');
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'owner-decided', 'ruling-v2-reject', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual(labelsOf(r), ['Reject all (Recommended)', 'Accept all', 'Follow-up all', 'Not now']);
+  assert.match(r.output.ask.questions[0].question, /\nClaude recommends Reject all \(when asked\): Claude checked each item: what it describes is behaviour the owner chose on purpose[^\n]*so there is nothing to fix\.\n⚖️ Owner ruling needed/);
+  const raw = readAsk(r.output.ask.askId, { home });
+  assert.equal(raw.ok, true, 'the installed verifier reads what the command issued');
+  assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v2-reject', 'R1-B1: reject']);
+});
+
 test('triage ruling-request --ask --recommend follow-up --why fix-separately: a BLOCKING waiting item gets ruling-v2-follow-up-any; minor-later on it is still refused and the refusal names fix-separately', async () => {
   // failure caught (#944): the only follow-up row was minor-later, refused for a BLOCKING item, so the controller had no recommended dialog for a follow-up it had researched
   const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
@@ -570,7 +608,7 @@ test('triage ruling-request --recommend: Reject of an open deferrable ACCEPT is 
   assert.deepEqual(labelsOf(r), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
   const waiting = triageWorld(CHAT(), { final: WAITING_ACCEPT });
   const home = newHome();
-  for (const more of [['--recommend', 'follow-up', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'fix-separately'], ['--recommend', 'reject', '--why', 'minor-later'], ['--recommend', 'reject', '--why', 'real-problem'], ['--recommend', 'delete', '--why', 'not-a-bug']]) {
+  for (const more of [['--recommend', 'follow-up', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'fix-separately'], ['--recommend', 'reject', '--why', 'minor-later'], ['--recommend', 'reject', '--why', 'real-problem'], ['--recommend', 'delete', '--why', 'not-a-bug'], ['--recommend', 'accept', '--why', 'owner-decided'], ['--recommend', 'follow-up', '--why', 'owner-decided']]) {
     await assert.rejects(() => triage(waiting, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', ...more), /--recommend|--why/, more.join(' '));
   }
   assert.deepEqual(asks(home), []);

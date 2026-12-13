@@ -8,6 +8,7 @@
 // mark could be overwritten, and the merge gate reads the events too (resumedRunState). A record from a newer CLI that the re-read sees is refused, not overwritten.
 import { hostname } from 'node:os';
 import { adoptRecord, applyCheckpoint, emptyRecord } from './run-record.mjs';
+import { carriedLine } from './render.mjs';
 import { postEvent, readResumedEvidence } from './run-events.mjs';
 import { GITHUB_MAX_BODY, readSummaryComment, summaryBody, writeSummaryComment } from './summary-comment.mjs';
 
@@ -67,18 +68,34 @@ const stampResumed = ({ host, now, head }) => ({ at: new Date(now).toISOString()
 //    leave the run unmarked and without an event.
 //  - a stored record that decodes but cannot be written back (too big, or too deep to serialise) is replaced like an invalid one, only when that record alone is the cause (#1035; see the catch below).
 // The fresh read also supplies the kept sections. `record` may be a function of that fresh read, returning the record to write: the recorder builds its record
-// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased.
+// there, on the comment as it is NOW, so a booking that landed since the caller's first look is kept, not erased. `sections` may likewise be a function of the fresh read (P summary carries a line over from it), returning the sections or a function of the room left for them (summary-comment.mjs, #1202).
 // `retry`: a rate limit is waited out (the comment, summary and checkpoint commands opt in; the run recorder never does, so merge, update-branch and cost never sleep).
 // A retry re-runs the READ and the build (re-read, build, resumed stamp), so a wait of up to a minute never leaves a body built on a comment another writer has since changed (#276).
 // A rate-limited WRITE (the run-resumed event, the PATCH / POST) is not retried: it may have landed, so the call throws a GhError and the command is re-run, re-reading first.
+// A summary comment another writer created between this read and the write (an absent read, then one found at the last lookup) is a 'summary-changed' conflict from writeSummaryComment: the
+// read and the build run again on it (the body built on the absent read is never written over it). The run-resumed event of the first pass is not posted twice.
+// Only a record BUILDER is re-run: a ready-made record object cannot take the winner's tasks and history into account, so the conflict goes up for it. What the last lookup saw is not forgotten:
+// an unreadable (invalid) record, or a resumed mark, it found becomes the `firstRead` of the rebuild, so a healthy-looking re-read cannot hide it (the rebuild stamps it and posts the event).
 export function writeRunRecord(gh, pr, { record, sections, host = hostname(), now = Date.now(), skipResumedEvent = false, firstRead = null, retry = false, prNode }) {
   const read = () => {
     const fresh = readSummaryComment(gh, pr, { prNode });
     if (fresh.status === 'unsupported') throw new Error(UNSUPPORTED);
-    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead }) };
+    return { fresh, ...buildRecord({ fresh, record, host, now, firstRead: seen }) };
   };
-  const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
-  return writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent });
+  let skip = skipResumedEvent;
+  let seen = firstRead;
+  for (let attempt = 1; ; attempt += 1) {
+    const { fresh, out, warnings } = retry && typeof gh.retrying === 'function' ? gh.retrying(read) : read();
+    try {
+      return writeBuilt(gh, pr, { fresh, out, warnings, record, sections: typeof sections === 'function' ? sections(fresh) : sections, host, now, skipResumedEvent: skip, retry });
+    } catch (err) {
+      if (err?.code !== 'summary-changed' || attempt >= 3 || typeof record !== 'function') throw err;
+      skip ||= Boolean(out.resumed);
+      const found = err.found;
+      if (found?.status === 'unsupported') throw new Error(UNSUPPORTED); // a newer-version record the last lookup saw is refused like one the read saw
+      if (found?.status === 'invalid' || (found?.status === 'ok' && found.record?.resumed)) seen = found;
+    }
+  }
 }
 
 // The record to write on the fresh read `fresh`, with the resumed stamp when the read or the caller's first read was unreadable. -> { out, warnings }
@@ -98,8 +115,26 @@ function buildRecord({ fresh, record, host, now, firstRead }) {
   return { out, warnings };
 }
 
+// What a record-only write puts in place of kept lists that leave no room for the record (the next `P summary` renders the lists again).
+const KEPT_LISTS_NOTE = '_(Lists removed to make room for the run record; the next `P summary` re-renders them.)_';
+const KEPT_SUMMARY_NOTE = '_(Summary removed to make room for the run record; run `P summary --built ...` to write it again.)_';
+// The three generated lists of the kept summary with their bodies replaced by the note; the rest of the readable summary (Outliers, What was built, Outcome) stays.
+// Only the generated block is touched: it runs from the LAST "### Suggestions implemented" to the last "### Outcome" (a heading typed inside the --built text comes earlier), and a body
+// no longer than the note (`_None_`) stays, so the result is never larger than needed.
+const withoutListBodies = (text) => {
+  const end = text.lastIndexOf('\n### Outcome');
+  // the heading is a whole line (the renderer writes it after a newline and a body line never starts with `###`), so a reason that quotes it does not count;
+  // the first line of the text counts too (sections trimmed to start at it)
+  const head = end < 0 ? '' : text.slice(0, end);
+  const found = head.lastIndexOf('\n### Suggestions implemented\n\n');
+  const start = end < 0 ? -1 : found >= 0 ? found + 1 : head.startsWith('### Suggestions implemented\n\n') ? 0 : -1;
+  if (start < 0) return text;
+  const lists = text.slice(start, end).replace(/(### (?:Suggestions implemented|Follow-up issues|Rejected ideas)\n\n)([\s\S]*?)(?=\n### |$)/g, (whole, heading, body) => (body.trim().length > KEPT_LISTS_NOTE.length ? `${heading}${KEPT_LISTS_NOTE}\n` : whole));
+  return text.slice(0, start) + lists + text.slice(end);
+};
+
 // The event post and the write of the record built on `fresh`: one pass, never retried.
-function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent }) {
+function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now, skipResumedEvent, retry }) {
   let eventPosted = false;
   const postEventFor = (r) => {
     if (r.resumed && !skipResumedEvent && !eventPosted && !(fresh.status === 'ok' && fresh.record.resumed)) {
@@ -109,11 +144,38 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
   };
   postEventFor(out);
   try {
-    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: out, sections, existing: fresh, retry }), warnings, fresh };
   } catch (err) {
     if (err?.code !== 'record-unwritable') throw err;
-    // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the SECTIONS
-    // are what is too big (a large --built, or large kept sections) the healthy record stays and the error goes up.
+    // A record-only write (sections kept from the comment) that only those kept sections push over the limit is written with less of them, not refused: a proof or a heartbeat added
+    // after the lists were fitted must still be stored (`P merge` stops when it cannot, #1202). Tiers, each only when the one before does not fit: the bodies of the three lists become a note
+    // (the `--built` text and a hand-written summary are not re-rendered by a later `P summary`, so they stay while they can), then the whole summary becomes a note, then it is empty.
+    // The generated ready-PR push line `P summary` reads back from the END of the sections is kept through the note and line-only tiers when the summary ends with it, and goes only in the empty one.
+    // The caller is warned of what was dropped. When the record does not fit even with empty sections, the refusal below stands.
+    if (sections === undefined && fresh.sections?.trim()) {
+      const pushLine = carriedLine(fresh.sections);
+      const again = 'run `P summary --built ...` again';
+      const tiers = [
+        [withoutListBodies(fresh.sections), 'the lists of the summary comment were replaced by a note to make room for the run record'],
+        ...(pushLine === undefined ? [[KEPT_SUMMARY_NOTE, `the whole summary of the summary comment was replaced by a note to make room for the run record: ${again}`]] : [
+          [`${KEPT_SUMMARY_NOTE}\n\n${pushLine}`, `the whole summary of the summary comment was replaced by a note (its push line was kept) to make room for the run record: ${again}`],
+          [pushLine, `the whole summary of the summary comment was removed, except its push line, to make room for the run record: ${again}`],
+        ]),
+        ['', `the whole summary of the summary comment was removed to make room for the run record: ${again}`],
+      ];
+      for (const [kept, warning] of tiers) {
+        try {
+          summaryBody(fresh, { record: out, sections: kept });
+        } catch (probe) {
+          if (probe?.code !== 'record-unwritable') throw probe;
+          continue;
+        }
+        warnings.push(warning);
+        return { ...writeSummaryComment(gh, pr, { record: out, sections: kept, existing: fresh, retry }), warnings, fresh };
+      }
+    }
+    // The fallback is only for a record that is the cause: it is still unwritable with the sections taken away (too big, or too deep to serialise). When the caller's own
+    // SECTIONS are what is too big (a large --built) the healthy record stays and the error goes up (kept sections were already reduced above).
     let recordIsCause = false;
     try {
       summaryBody(fresh, { record: out, sections: '' });
@@ -164,7 +226,7 @@ function writeBuilt(gh, pr, { fresh, out, warnings, record, sections, host, now,
     summaryBody(fresh, { record: replacement, sections });
     postEventFor(replacement);
     warnings.push(RESUMED_UNREADABLE);
-    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh }), warnings, fresh };
+    return { ...writeSummaryComment(gh, pr, { record: replacement, sections, existing: fresh, retry }), warnings, fresh };
   }
 }
 

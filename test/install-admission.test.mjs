@@ -14,6 +14,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release } from '../pipeline/lib/locks.mjs';
 import { acquireAdmission, openOrRenewLease, releaseAdmission } from '../pipeline/lib/review-lease.mjs';
+import { psStarts } from '../pipeline/lib/worktree-prune/live-sessions.mjs';
 import { registerRepo } from '../pipeline/lib/queue-sweep.mjs';
 import { openRecord } from '../pipeline/lib/merge-queue.mjs';
 import { GUARD_FILES_MATCHER, HOOK_LOADER, installLockName, mergeSettings, ourHookGroups, dropSeamsWithoutTestMode } from '../pipeline/lib/installer.mjs';
@@ -112,8 +113,20 @@ const holdLock = (name) => (w, t) => {
   t.after(() => release(got.lock));
 };
 
+// A session's open entry plus its running command: this very test process, as its own process lease (what the installer waits for; an idle session's entry does
+// not block). Where `ps` cannot give the process's start time (Windows) the marker is uncertain, so the scan reports it as a `scan-error` instead of a `lease`.
+async function armRunningCommand(w) {
+  await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, ...w.lease });
+  await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...w.lease, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
+}
+
 const SIGNALS = {
-  'a live review lease': { kind: 'lease', async arm(w) { await openOrRenewLease({ worktree: join(w.root, 'wt'), repoId: 'acme/app', pr: 7, ...w.lease }); } },
+  'a live review lease': {
+    kinds: ['lease', 'scan-error'],
+    async arm(w) {
+      await armRunningCommand(w);
+    },
+  },
   'an unreadable lease file (counts as live)': { kind: 'lease', arm(w) { mkdirSync(w.leases, { recursive: true }); writeFileSync(join(w.leases, 'broken.json'), '{ not json'); } },
   'a running P job in a worktree of a known repo': {
     kind: 'job',
@@ -144,7 +157,7 @@ for (const [name, signal] of Object.entries(SIGNALS)) {
     assert.equal(r.json.ok, false);
     assert.equal(r.json.deferred, true);
     assert.equal(r.json.reason, 'live');
-    assert.ok(r.json.live.some((e) => e.kind === signal.kind), JSON.stringify(r.json.live));
+    assert.ok(r.json.live.some((e) => (signal.kinds ?? [signal.kind]).includes(e.kind)), JSON.stringify(r.json.live));
     for (const e of r.json.live) assert.equal(typeof e.detail, 'string');
     assert.equal(installed(w), false, 'no pipeline was installed');
     assert.equal(existsSync(join(w.home, 'settings.json')), false, 'settings.json was not touched');
@@ -395,7 +408,7 @@ test('--expect-installed: a clean install of exactly that commit proceeds', () =
 test('--expect-installed with --require-no-live-reviews: a mismatch is answered before any scan and admission is never held', async () => {
   const w = world();
   installedAs(w, SHA_A);
-  await open(w);
+  await armRunningCommand(w);
   bump(w);
   const r = run(w, ['--require-no-live-reviews', '--expect-installed', SHA_B]);
   assert.equal(r.status, 1, r.stderr + r.stdout);

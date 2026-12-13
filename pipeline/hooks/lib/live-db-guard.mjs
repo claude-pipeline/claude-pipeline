@@ -12,7 +12,7 @@ import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
 import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
-import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
+import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
 import { AUTO_MIN_CLAIM_MS, autoApply, claimGoMarker, claimNext, history } from './live-db-auto.mjs';
 
 export { LIVE_DB_CONSUMED_REL } from './live-db-auto.mjs';
@@ -117,10 +117,16 @@ const plain = (t) => String(t ?? '').replace(/\r\n/g, '\n').trim();
 // The go's consumed marker and the attempt history are written by live-db-auto.mjs (claimGoMarker, claimNext): exclusive create, durable before they answer.
 
 // -> { status: 'claimed'|'none'|'spent'|'unverified'|'expired'|'error'|'no-time', reason }
+// `transcript` (optional, #1190): `{ mode: 'session-main', sessionId }` is the `pipeline live-db apply` command's binding (it runs in a Bash child, so there is no hook call to take a transcript from): a record counts only when its
+// OWN transcript is the session's main one (`<sessionId>.jsonl`, no `subagents` segment), and everything is then verified from that transcript. Absent = the hook's rule: the record's transcript is exactly `transcriptPath`, the call's own.
 // `leftMs` (optional): what is left of the hook's time budget. A migration go on a project whose owner switched auto-apply on (the registry entry's raw flag) also walks the attempt history:
 // an attempt at this name or this exact SQL recorded after the go blocks it, and the claim creates the next generation of both keys (live-db-auto.mjs). Any other call is judged as before.
-export function claimLiveDbGo({ home, sessionId, transcriptPath, op, projectRef, name = null, sqlSha256, now = Date.now, io = {}, leftMs }) {
+// the session's main transcript: a file named <session>.jsonl that is not a subagent's
+const isMainTranscript = (file, sessionId) => typeof file === 'string' && file !== '' && !file.split(/[\\/]/).includes('subagents') && file.split(/[\\/]/).pop() === `${sessionId}.jsonl`;
+// `links` (optional, R2-B3): only a record whose block link (repo, head, file) is one of these counts: the command has verified that GitHub serves the file at them.
+export function claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op, projectRef, name = null, sqlSha256, now = Date.now, io = {}, leftMs, links = null }) {
   if (typeof sessionId !== 'string' || sessionId === '') return { status: 'none', reason: 'the call carries no session id' };
+  const mainOnly = transcript?.mode === 'session-main' && transcript.sessionId === sessionId;
   const flagged = op === 'migration' ? flaggedEntry(home, projectRef) : null;
   const noTime = { status: 'no-time', reason: 'not enough time was left to check the owner\'s go: try the call again' };
   // A click the owner has just made may still be a pending pointer (Claude Code 2.1.323 writes the answer to the transcript only after the PostToolUse hook returns): verify it now, before the read below.
@@ -129,7 +135,7 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, op, projectRef,
   if (settled.problems.includes('no-time')) return noTime;
   const waiting = settled.outcomes.some((o) => (o.outcome === 'waiting' || o.outcome === 'retry') && readAsk(o.askId, { home }).ask?.kind === 'live-db');
   const records = liveDbRecords({ home, session: sessionId, now })
-    .filter((r) => r.op === op && r.projectRef === projectRef && r.sqlSha256 === sqlSha256 && (op !== 'migration' || r.name === name))
+    .filter((r) => r.op === op && r.projectRef === projectRef && r.sqlSha256 === sqlSha256 && (op !== 'migration' || r.name === name) && (links === null || links.some((l) => l.repo === r.repo && l.head === r.head && l.file === r.file)))
     .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
   if (records.length === 0 && waiting) return { status: 'unverified', reason: 'the owner\'s click on the live-database dialog is received but cannot be verified yet (Claude Code writes the answer to the transcript a moment later): try the call again in a moment, and if it is still refused ask the owner to type the go instead' };
   if (records.length === 0) return { status: 'none', reason: 'no go from the owner is recorded for this exact SQL, project and name in this session' };
@@ -137,6 +143,13 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, op, projectRef,
   let spent = false;
   for (const r of records) {
     const skip = (status, reason) => { first ??= { status, reason }; };
+    // the transcript this record is judged against: the call's own (the hook), or, for the CLI binding, the record's own when it is the session's main one
+    let tp = transcriptPath;
+    if (transcript !== undefined) {
+      if (!mainOnly) return { status: 'error', reason: 'an unknown transcript binding was given' };
+      if (!isMainTranscript(r.transcript_path, sessionId)) { skip('unverified', 'the recorded go is not from this session\'s main transcript (a subagent\'s go, or another session\'s, cannot be used from the command line)'); continue; }
+      tp = r.transcript_path;
+    }
     let at;
     let goAt = null;
     let click = false;
@@ -145,9 +158,9 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, op, projectRef,
       // record, whose kind (live-db-go) only a live-db ask can bind. It is the same transcript as this call's, and the go's age runs from the answer's own time.
       click = true;
       if (clickProvenance(r, { home }) !== 'owner') { skip('unverified', 'the owner\'s click on the live-database dialog cannot be verified from the transcript: ask the owner to type the go instead'); continue; }
-      if (r.transcript_path !== transcriptPath) { skip('unverified', 'the recorded click is from another transcript than this call\'s'); continue; }
+      if (r.transcript_path !== tp) { skip('unverified', 'the recorded click is from another transcript than this call\'s'); continue; }
       // R6-F1: as for the typed go, the owner must have been shown the whole block in the reply: the text right before the AskUserQuestion call ends with the block the dialog carries.
-      let shown = replyBeforeToolUse(transcriptPath, r.ask.toolUseId);
+      let shown = replyBeforeToolUse(tp, r.ask.toolUseId);
       // #983: Claude Code sometimes records no text before the call, only a progress note (a `thinking` block). The owner then read the block in the dialog's own question (clickProvenance above proved the
       // transcript's question is the ask file's), so that question's block, rebuilt by the same verifyBlock, stands in for the reply. Only this case: any other refusal reason stays.
       if (shown.text === undefined && shown.progressNote === true) {
@@ -181,8 +194,8 @@ export function claimLiveDbGo({ home, sessionId, transcriptPath, op, projectRef,
       if (found.source !== 'owner' || !found.entry) { skip('unverified', `the recorded go's prompt is ${found.source === 'missing' ? 'not in a transcript the guard trusts' : 'not the owner\'s typed prompt'}`); continue; }
       const typed = parseGo(promptTextOf(found.entry));
       if (promptTextOf(found.entry) !== plain(r.prompt) || !typed || typed.op !== r.op || typed.arg !== (r.op === 'migration' ? r.name : r.sqlSha256.slice(0, 12))) { skip('unverified', 'the transcript entry of that prompt does not say what the record says'); continue; }
-      if (r.transcript_path !== transcriptPath) { skip('unverified', 'the recorded go is from another transcript than this call\'s'); continue; }
-      const before = replyBefore(transcriptPath, r.prompt_id);
+      if (r.transcript_path !== tp) { skip('unverified', 'the recorded go is from another transcript than this call\'s'); continue; }
+      const before = replyBefore(tp, r.prompt_id);
       if (before.text === undefined) { skip('unverified', before.reason); continue; }
       const v = verifyBlock(before.text, { home, io });
       const f = v.fields;
@@ -239,11 +252,36 @@ function flaggedEntry(home, ref) {
   return state.ok ? state.refs.find((e) => e.ref === ref && e.autoMigrations === true) ?? null : null;
 }
 
+// The owner's go first, then (a project whose owner switched auto-apply on, a merged PR that added exactly these bytes) auto-apply: the ONE authorisation of a migration, shared by the hook's apply_migration decision
+// and the `pipeline live-db apply` command (#1190), so the two cannot drift. A claimed go or auto attempt is spent here; the caller then applies exactly `query`.
+// `server` / `carrier`: the hook's call came through an MCP server the owner trusts (`server`; re-checked under the registry lock); the command has no server, its target is the explicit project (`carrier: 'cli'`).
+// `transcript`: see claimLiveDbGo. -> { allowed: true, via: 'go' | 'auto' } | { allowed: false, claim, autoNote }
+export function authorizeMigration({ home, state, projectRef, name, query, sessionId, transcriptPath, transcript, server = null, carrier = 'mcp', now = Date.now, io, leftMs, env, links = null }) {
+  // R1-B9: a file over 300 lines is shown to the owner as a summary with a link; only `live-db apply` checks that the link opens (GitHub serves this blob), so a go for such a file is never spent through apply_migration (auto-apply is unchanged)
+  const c = carrier === 'mcp' && migrationLayout(query) === 'summary'
+    ? { status: 'summary-mcp', reason: `this file is over 300 lines, so the owner's block shows a link instead of its SQL, and apply_migration cannot check that the link opens: apply it with \`${CLI} live-db apply --project ${projectRef} --file supabase/migrations/<file>.sql\` in the PR's checkout (it checks the link first)` }
+    : claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op: 'migration', projectRef, name, sqlSha256: sha256Of(query), now, io, leftMs, links });
+  if (c.status === 'claimed') return { allowed: true, via: 'go' };
+  // the owner's go failed to apply: a migration of a project whose owner switched auto-apply on may still be applied with no go when a merged PR added exactly this file (live-db-auto.mjs). Not after an
+  // error (the go was consumed or the history unreadable) or when time ran out: those deny as before.
+  let autoNote = '';
+  if (c.status !== 'error' && c.status !== 'no-time') {
+    const auto = autoEntry(projectRef, state);
+    if (auto.entry) {
+      const a = autoApply({ home, entry: auto.entry, server, carrier, name, query, session: sessionId, now, leftMs, env, io });
+      if (a.status === 'claimed') return { allowed: true, via: 'auto' };
+      autoNote = ` Auto-apply did not apply: ${a.reason}.`;
+    }
+  }
+  return { allowed: false, claim: c, autoNote };
+}
+
 // ---- the decision ---------------------------------------------------------------------------------------------------------------------
 
 const presentHint = (op, ref) => (op === 'migration'
   ? `${CLI} live-db present --op migration --pr <N> --file supabase/migrations/<file>.sql --project ${ref} --summary "…"`
   : `${CLI} live-db present --op data --sql-file <file> --project ${ref} --summary "…"`);
+const applyHint = (ref) => `${CLI} live-db apply --project ${ref} --file supabase/migrations/<file>.sql`;
 // #741 (B2): an execute_sql query that does not hash to a go, but whose canonical form (what `present` hashes: BOM and trailing whitespace stripped) does hash to one of this session's, differs only by bytes the model added.
 // Says which, with both byte counts. The hash comparison itself stays exact: this only explains the refusal. -> '' | a sentence.
 // R1-B6/B8: only for this session (a missing id would read every session's records), and only for a query within the data limit plus slack (the whitespace search is quadratic on a long interior run, and this runs on every refusal).
@@ -289,22 +327,21 @@ function decide(tool, ti, ctx) {
     if (op === 'migration' && migName === null) return deny(`apply_migration on ${where} has no name to bind a go to`);
     // #811: before any go is read or spent, and before auto-apply: a numbered name would be recorded under a generated timestamp version and break every later `db push`
     if (op === 'migration' && migrationVersionOf(migName, { stem: true }).kind === 'numbered') return deny(`apply_migration on ${where} is refused: ${numberedMigrationReason(`the name "${migName}"`)} No go is needed or used for it.`);
-    const c = claimLiveDbGo({ home, sessionId: ctx.sessionId, transcriptPath: ctx.transcriptPath, op, projectRef: target.ref, name: migName, sqlSha256: sha256Of(query), now: ctx.now ?? Date.now, io: ctx.io, leftMs: ctx.leftMs });
-    if (c.status === 'claimed') return allow();
-    // the owner's go failed to apply: a migration of a project whose owner switched auto-apply on may still be applied with no go when a merged PR added exactly this file (live-db-auto.mjs). Not after an
-    // error (the go was consumed or the history unreadable) or when time ran out: those deny as before.
+    const now = ctx.now ?? Date.now;
+    let c;
     let autoNote = '';
-    if (op === 'migration' && c.status !== 'error' && c.status !== 'no-time') {
-      const auto = autoEntry(target.ref, state);
-      if (auto.entry) {
-        const a = autoApply({ home, entry: auto.entry, server: seg, name: migName, query, session: ctx.sessionId, now: ctx.now ?? Date.now, leftMs: ctx.leftMs, env: ctx.env, io: ctx.io });
-        if (a.status === 'claimed') return allow();
-        autoNote = ` Auto-apply did not apply: ${a.reason}.`;
-      }
+    if (op === 'migration') {
+      const z = authorizeMigration({ home, state, projectRef: target.ref, name: migName, query, sessionId: ctx.sessionId, transcriptPath: ctx.transcriptPath, server: seg, now, io: ctx.io, leftMs: ctx.leftMs, env: ctx.env });
+      if (z.allowed) return allow();
+      c = z.claim;
+      autoNote = z.autoNote;
+    } else {
+      c = claimLiveDbGo({ home, sessionId: ctx.sessionId, transcriptPath: ctx.transcriptPath, op, projectRef: target.ref, name: migName, sqlSha256: sha256Of(query), now, io: ctx.io, leftMs: ctx.leftMs });
+      if (c.status === 'claimed') return allow();
     }
-    const exact = op === 'data' && c.status === 'none' ? exactBytesHint(query, { home, sessionId: ctx.sessionId, projectRef: target.ref, now: ctx.now ?? Date.now }) : '';
+    const exact = op === 'data' && c.status === 'none' ? exactBytesHint(query, { home, sessionId: ctx.sessionId, projectRef: target.ref, now }) : '';
     const lookup = name === 'execute_sql' ? ` If the SQL only reads (a SELECT, an EXPLAIN, a count), do not ask the owner: write it to a file and run \`supabase db query --read-only --remote=${target.ref} -f <file.sql>\` (a file, so the shell cannot change the SQL), which the guard allows. For a schema look-up use \`${CLI} live-db catalog <kind> …\` and pass its sql verbatim.` : '';
-    const ask = `Run \`${presentHint(op, target.ref)} --ask\`, end the reply with its block, then call AskUserQuestion with its ask.questions verbatim (when ask is null, wait for the owner's typed go instead).`;
+    const ask = `Run \`${presentHint(op, target.ref)} --ask\`, end the reply with its block, then call AskUserQuestion with its ask.questions verbatim (when ask is null, wait for the owner's typed go instead).${op === 'migration' ? ` After the go, apply the committed file with \`${applyHint(target.ref)}\` run in the PR's checkout (it applies the exact bytes of the file, so no SQL is retyped here and a long file needs no copy).` : ''}`;
     const after = c.status === 'spent' || c.status === 'error' ? ' A used go is never reused: check the live state read-only (list_migrations or a catalog query) before asking for a new one.' : '';
     return deny(`${name} on ${where} needs the owner's go for exactly this query (${show(query)}${op === 'migration' ? `, name ${migName}` : ''}): ${c.reason}.${exact}${autoNote}${lookup} ${ask}${after}`);
   }
@@ -360,8 +397,15 @@ const WRITE_OPS = new Set(['>', '>>', '>|', '>&', '&>', '&>>', '<>']);
 const writesFile = (c) => (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && r.target !== '/dev/null' && !/^&(?:\d+|-)$/.test(r.target ?? ''));
 // a search or git read that runs a program (rg --pre, ack/ag --pager, git --ext-diff / --textconv / --output / -o / -O / --open-files-in-pager) or that runs under an env assignment (GIT_EXTERNAL_DIFF, PAGER…) can make a request
 // (git takes any unambiguous abbreviation of a long option, so a two-letter prefix of one is refused too)
-const PROGRAM_OPTION_GIT = ['output', 'output-directory', 'ext-diff', 'textconv', 'open-files-in-pager'];
-const runsProgram = (c) => {
+// (`--output` / `--output-directory` / `-o` only WRITE a file or format output: they stay in runsProgram so a file-writing line is no no-request mention, but gitRunsProgram leaves them out, #1309 #1300)
+const PROGRAM_OPTION_GIT = ['ext-diff', 'textconv', 'open-files-in-pager'];
+const WRITE_OPTION_GIT = ['output', 'output-directory'];
+const gitOptionIn = (args, longs, short) => args.some((a) => (a.startsWith('--') ? a.length > 3 && longs.some((o) => o.startsWith(a.slice(2).split('=')[0])) : short.test(a)));
+// the git options that RUN a program (a diff driver, a textconv filter, a pager): the only ones that make a git read a runner for the files-policy names-only checks
+export const gitRunsProgram = (argv) => gitOptionIn(argv.slice(1), PROGRAM_OPTION_GIT, /^-[A-Za-z0-9]*O/);
+// (an option that makes git write a file: `--output` / `--output-directory` / `-o`)
+export const gitWritesOutput = (argv) => gitOptionIn(argv.slice(1), WRITE_OPTION_GIT, /^-[A-Za-z0-9]*o/);
+export const runsProgram = (c) => {
   const n = commandName(c.argv[0]);
   const args = c.argv.slice(1);
   if (n === 'rg') return args.some((a) => /^--(?:pre|hostname-bin)(?:=|$)/.test(a));
@@ -369,11 +413,12 @@ const runsProgram = (c) => {
   if (n === 'ack' || n === 'ag') return args.some((a) => /^(?:--|-|\+)p(?:a(?:g(?:er?)?)?)?(?:=|$)/.test(a));
   // (sort writes with -o / --output and runs --compress-program; a cluster holding o is refused too)
   if (n === 'sort') return args.some((a) => (a.startsWith('--') ? a.length > 2 && ['output', 'compress-program'].some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*o/.test(a)));
-  if (n === 'git') return args.some((a) => (a.startsWith('--') ? a.length > 3 && PROGRAM_OPTION_GIT.some((o) => o.startsWith(a.slice(2).split('=')[0])) : /^-[A-Za-z0-9]*[oO]/.test(a)));
+  // (`git grep -o` is --only-matching: it prints, never writes, so a grep for the hostname stays a no-request line, R1-B2; `--output` and every other subcommand's `-o` still count)
+  if (n === 'git') return gitRunsProgram(c.argv) || (gitReadSub(c.argv) === 'grep' ? gitOptionIn(args, WRITE_OPTION_GIT, /(?!)/) : gitWritesOutput(c.argv));
   return false;
 };
 // the git subcommand after the global options that only move or quiet it (`-C dir`, `--no-pager`); `-c`, `--exec-path`, `--config-env` and any other option stay unread (null: not a read)
-const gitReadSub = (argv) => {
+export const gitReadSub = (argv) => {
   let i = 1;
   while (argv[i] === '--no-pager' || argv[i] === '-C') i += argv[i] === '-C' ? 2 : 1;
   return argv[i];

@@ -1644,7 +1644,7 @@ function scriptFileOfArgv(argv) {
     const needExt = name !== 'node' && !INTERPRETER_NO_EXT.has(name);
     if (argv.slice(1, i + 1).some(hasExpansion)) return { kind: 'interp', file, ambiguous: true, words: argv.slice(1), needExt };
     if (file === undefined || (needExt && !SCRIPT_EXT.test(file))) return null;
-    return STDIN_FILES.has(file) ? null : { kind: 'interp', file };
+    return STDIN_FILES.has(file) ? null : Object.defineProperty({ kind: 'interp', file }, 'interp', { value: name, enumerable: false }); // (interp: the interpreter's own name, so the caller can tell JavaScript from another language, #1143; not part of the record's shape)
   }
   // (a backslash is an ordinary file name character off Windows, so a path holding one is judged like any other)
   if (/[/]/.test(argv[0])) { const pr = pathRunRecord(argv); if (pr) return pr; } // (forward slash only, as before #904: a plain Windows path word is not read as a script file)

@@ -21,7 +21,7 @@ import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
-import { evaluateSupabaseMcp, findLiveDbCli, serverSegment, supabaseMatch } from './live-db-guard.mjs';
+import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
@@ -3734,6 +3734,111 @@ function rsyncNamesSure(cmds, idx, ctx) {
   return true;
 }
 
+// The word of an assignment value starting at `at` in the raw text: its quoted spans kept, ended by the first unquoted blank or command separator outside a `${…}`.
+// (#1287: null when the word cannot be cut by this scan: an array or subshell `(`, a `$(` or backtick outside single quotes, or a `${` that is never closed: its callers then count every read, as the base did)
+function assignmentWord(text, at) {
+  let i = at;
+  let q = null;
+  let brace = 0;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (q === "'") { if (ch === "'") q = null; continue; }
+    if (ch === '\\') { i++; continue; }
+    if (ch === '`' || (ch === '$' && text[i + 1] === '(')) return null;
+    if (ch === '$' && text[i + 1] === '{') { brace++; i++; continue; }
+    if (brace && ch === '}') { brace--; continue; }
+    if (q === '"') { if (ch === '"') q = null; continue; }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (ch === '(') return null;
+    if (!brace && /[\s;&|<>)]/.test(ch)) break;
+  }
+  return brace ? null : text.slice(at, i);
+}
+// Why (#1263): the value of an assignment reaches collectVars with its quotes removed, so a single-quoted `token='$name'` looked like a read of `name`. The names the RAW text of every assignment of `k` reads
+// outside single quotes (an escaped `$` is a literal too), or null when that cannot be told (no plain assignment of `k` found, `k` not an identifier, a word assignmentWord cannot cut: an array, a command substitution, a backtick, an unclosed `${`): every name read then counts, as it did.
+function readsOutsideSingleQuotes(text, k) {
+  if (!/^[A-Za-z_]\w*$/.test(k)) return null; // (#1287: a positional name from `set --` is no assignment in the text)
+  const found = new Set();
+  let any = false;
+  for (const m of text.matchAll(new RegExp(`(?<![\\w$.\\/-])${k.replace(/\W/g, '')}\\+?=`, 'g'))) {
+    any = true;
+    const w = assignmentWord(text, m.index + m[0].length);
+    if (w === null) return null;
+    let q = null;
+    for (let i = 0; i < w.length; i++) {
+      const ch = w[i];
+      if (q === "'") { if (ch === "'") q = null; continue; }
+      if (ch === '\\') { i++; continue; }
+      if (ch === "'" && q === null) { q = "'"; continue; }
+      if (ch === '"') { q = q === '"' ? null : '"'; continue; }
+      if (ch === '$') { const r = /^\$\{?(\w+)/.exec(w.slice(i)); if (r) found.add(r[1]); }
+    }
+  }
+  return any ? found : null;
+}
+// The text of an assignment value that holds a `(` / `$(` / backtick substitution: to the end of its word, where a `)` inside quotes or at a nested depth does not close it.
+// (#1287: null when it cannot be followed: unclosed, a heredoc, a backslash-escaped backtick, a backtick inside double quotes or inside a `$(` in them: every read then counts)
+function substitutionSpan(text, at) {
+  let depth = 0;
+  let tick = false;
+  let q = null;
+  const outer = []; // (#1287 R4-B1: a `$(` inside double quotes opens a fresh unquoted scope, scanned like the word itself: its quotes, nesting and escapes; the quote and depth around it wait here)
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i];
+    if (q === "'") { if (ch === "'") q = null; continue; }
+    if (ch === '\\') { if (text[i + 1] === '`') return null; i++; continue; }
+    if (ch === '<' && text[i + 1] === '<') return null;
+    if (q === '"') {
+      if (ch === '"') q = null;
+      else if (ch === '`') return null;
+      else if (ch === '$' && text[i + 1] === '(') { outer.push([q, depth]); q = null; depth = 0; i++; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '`') { if (outer.length) return null; tick = !tick; }
+    else if (ch === '(') depth++;
+    else if (ch === ')') {
+      if (depth > 0) depth--;
+      else if (outer.length) [q, depth] = outer.pop();
+      else return tick ? null : text.slice(at, i);
+    }
+    else if (!depth && !tick && !outer.length && /[\s;&|<>]/.test(ch)) return text.slice(at, i);
+  }
+  return outer.length || depth || tick || q ? null : text.slice(at);
+}
+// Why (#1264): a loop that writes a protected file through a name it copies from its own variable AFTER the use (`for F in a b; do <write using $G>; G=$F; done`) writes the joined words on the second pass
+// (G holds the previous pass's word), but G followed the one pin of F per reading, so only the diagonal was judged. The names a loop body assigns from the loop variable (or from themselves) after reading them
+// carry a word from one pass to the next: they are only known at run time.
+// (CI H2: each loop is read to its `done`, so a line of nested `for i in for i in …` costs loops x words: past MAX_CARRIED_LOOPS loops, or MAX_CARRIED_TOKENS words read in all, the answer is null and the
+// caller counts every name the line gives as only known at run time: fail closed, never a longer scan)
+const MAX_CARRIED_LOOPS = 64;
+const MAX_CARRIED_TOKENS = 20_000;
+function carriedLoopNames(text) {
+  const out = new Set();
+  const loops = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
+  if (loops.length > MAX_CARRIED_LOOPS) return null;
+  let tokens = 0;
+  for (const m of loops) {
+    const rest = text.slice(m.index + m[0].length);
+    const reads = new Set();
+    let depth = 0;
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<![\w$.\/-])done\b/g)) {
+      if (++tokens > MAX_CARRIED_TOKENS) return null;
+      if (t[3]) depth++;
+      else if (t[0].startsWith('done')) { if (--depth < 0) break; }
+      else if (t[2]) reads.add(t[2]);
+      else if (t[1]) {
+        // (#1287 R2-B1: a word assignmentWord cannot cut is read to the close of its `$(…)` / `(…)` / backticks: only the names THAT reads count, so `tmp=$(mktemp)` carries nothing; unclosed: null, every read counts)
+        const at = t.index + t[0].length;
+        const word = assignmentWord(rest, at) ?? substitutionSpan(rest, at);
+        const own = word === null ? null : [...word.matchAll(/\$\{?(\w+)/g)].map((r) => r[1]);
+        if (reads.has(t[1]) && (own === null || own.includes(m[1]) || own.includes(t[1]))) out.add(t[1]);
+      }
+    }
+  }
+  return out;
+}
+
 // $NAME values assigned on the line: `D=x cmd`, a bare `D=x`, `export D=x`, `declare -x D=x`.
 // Also fills ctx.keptVars: the same values with every backslash kept as a file name character (toPosix reads it as a
 // separator), for the off-Windows reading of a script name (`D='x\a'; bash "$D.sh"` runs x\a.sh).
@@ -3831,6 +3936,15 @@ function collectVars(cmds, ctx) {
   if (cmds.ctlBroken) for (const k of given.keys()) unknown.add(k);
   if (ctx.assigned?.has('*')) for (const k of given.keys()) unknown.add(k); // (more assignments than the scan follows: every name the line gives is only known at run time)
   if (aPins === null) for (const [k, r] of raws) if (r.size > 1) unknown.add(k);
+  // (#1076: with too many readings a name copied from a loop variable would hold the loop's own pin at the use, see assignReadings)
+  if (aPins === null) {
+    const loopNames = new Set(cmds.filter((c) => c.argv[0] === 'for').map((c) => c.argv[1]));
+    // (#1263: a `$name` the raw text keeps in single quotes is a literal, not a read: `token='$name'` copies nothing)
+    const lit = typeof ctx.ghLine === 'string' ? (k) => readsOutsideSingleQuotes(ctx.ghLine, k) : () => null;
+    for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1]) && (lit(k)?.has(m[1]) ?? true)))) unknown.add(k);
+  }
+  // (#1264: a name a loop assigns from its own variable after reading it carries the previous pass's word into the next, see carriedLoopNames)
+  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine) ?? given.keys()) if (given.has(k)) unknown.add(k);
   // Why (#76 / #81 t7 and the security follow-up): a name an arithmetic assigns (or appends to) holds a value the text does not give (see arithAssignedNames), whether or not the line gave it one
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);
@@ -3839,7 +3953,8 @@ function collectVars(cmds, ctx) {
     changed = false;
     for (const [k, g] of given) {
       if (unknown.has(k)) continue;
-      const srcs = [...g.v.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]);
+      // (#1076: a reading pins the name to a value with the names it read already written out: the names it reads are those of its raw values)
+      const srcs = [g.v, ...(raws.get(k) ?? [])].flatMap((t) => [...t.matchAll(/\$\{?(\w+)/g)].map((m) => m[1]));
       if (srcs.some((n) => unknown.has(n))) { unknown.add(k); changed = true; continue; }
       // (R2-B1: a name built from a span name is unknown from where its source is, not for the whole line: the writes inside the span use both)
       const from = Math.min(...srcs.map((n) => spanFrom.get(n) ?? Infinity));
@@ -3860,11 +3975,12 @@ function collectVars(cmds, ctx) {
 // More than MAX_ASSIGN_READINGS readings in all: each such name is only known at run time (a script or a writer it picks is refused).
 const MAX_ASSIGN_READINGS = 16;
 function assignReadings(command, opts) {
-  // (cheap test first, so a text with no name assigned twice is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse)
+  // (cheap test first, so a text with no name assigned twice, and no loop with a name read in an assignment, is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse.
+  // #1268: a `$` anywhere in the assignment word counts, a quoted blank before it too: `X="x $v"`)
   const seen = new Set();
   let twice = false;
   for (const m of command.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) { if (seen.has(m[1])) { twice = true; break; } seen.add(m[1]); }
-  if (!twice) return null;
+  if (!twice && !(/(?:^|[\s;&|(){])(?:for|foreach)\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=(?:[^\s"'$]|"[^"$]*"|'[^'$]*')*(?:\$|"[^"]*\$|'[^']*\$)/.test(command))) return null;
   const cmds = simpleCommands(command, { env: opts.env ?? process.env });
   const values = new Map();
   const add = (k, v) => { if (!SKIP_READING.has(k)) values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); };
@@ -3872,15 +3988,67 @@ function assignReadings(command, opts) {
     for (const [k, v] of Object.entries(c.env ?? {})) add(k, v);
     if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(baseOf(c.argv[0] ?? ''))) for (const [k, v] of declAttrs(c.argv).assigns) add(k, v);
   }
-  const names = [...values.keys()].filter((k) => values.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
+  // Why (#1076): `F=settings; G=$F; F=.json; cp x <the protected folder>/$G$F` pinned G to the same value of F in every reading, so only the diagonal (`settingssettings`, `.json.json`) was judged
+  // and the real `settings.json` was allowed. A name whose value reads a name that holds more than one value (several plain assignments, or the words of a loop variable's loops) is judged with EACH of
+  // those values, whatever the pin of the name it reads (`$F` is written out as every value of F): the readings then cover each pair of values the copy and its source can hold at a use.
+  // A name read with an operator (`${F%x}`) is left as it was (the pin of F).
+  // A single loop is not written out (round 2): loopReadings pins its variable per word, and the copies follow the pin as on main (two copies of a 5-word loop would be 25 readings, a 17-word loop 17).
+  // A name with a case attribute is written out with the transform applied (`declare -l j=BUILD; s=$j.sh` runs build.sh, and `p=$j; j=TEST; $p-$j.sh` runs build-test.sh); one with a width or integer
+  // attribute is not (its value is not worked out: collectVars lists it, and so every copy of it, as only known at run time).
+  const loopWords = new Map();
+  const loopCount = new Map();
+  // (round 4: the case is applied only for a name with ONE case declaration made before the name is assigned or read anywhere on the line (`touched`); otherwise null: the pin, as on main)
+  const attrNames = new Map(); // name -> 'lower' | 'upper' | null (null: an attribute not worked out)
+  const touched = new Set();
+  for (const c of cmds) {
+    const decl = ['export', 'declare', 'typeset', 'local', 'readonly', 'integer', 'float'].includes(baseOf(c.argv[0] ?? ''));
+    const d = decl ? declAttrs(c.argv) : null;
+    const given = [...Object.keys(c.env ?? {}), ...(d ? [...d.bare, ...d.assigns.map(([n]) => n)] : []), ...(c.argv[0] === 'for' ? [c.argv[1]] : [])];
+    if (d && (d.transform || d.unknown)) for (const k of [...d.bare, ...d.assigns.map(([n]) => n)]) attrNames.set(k, d.unknown || touched.has(k) || attrNames.has(k) ? null : d.transform);
+    for (const k of given) touched.add(k);
+    for (const t of [...Object.values(c.env ?? {}), ...c.argv]) for (const m of String(t).matchAll(/\$\{?(\w+)/g)) touched.add(m[1]);
+    if (c.argv[0] !== 'for' || !/^[A-Za-z_]\w*$/.test(c.argv[1] ?? '') || (c.argv.length > 2 && c.argv[2] !== 'in')) continue;
+    loopCount.set(c.argv[1], (loopCount.get(c.argv[1]) ?? 0) + 1);
+    loopWords.set(c.argv[1], [...new Set([...(loopWords.get(c.argv[1]) ?? []), ...(c.argv[2] === 'in' ? c.argv.slice(3) : ['$@'])])]);
+  }
+  let vals = values;
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = vals;
+    const many = (n) => {
+      const t = attrNames.get(n);
+      if (t === null) return null;
+      let u = [...(prev.get(n) ?? []), ...((loopCount.get(n) ?? 0) > 1 || prev.has(n) ? loopWords.get(n) ?? [] : [])];
+      if (t) { if (u.some((x) => /[$`]/.test(x))) return null; u = u.map((x) => applyTransform(x, t)); } // (a value that reads a name cannot be cased as text: the copy keeps the pin)
+      u = [...new Set(u)];
+      return u.length > 1 ? u : null;
+    };
+    const next = new Map();
+    for (const [k, rs] of values) {
+      const outs = [];
+      for (const raw of rs) {
+        const ns = [...new Set([...raw.matchAll(/\$(?:\{(\w+)\}|(\w+))/g)].map((m) => m[1] ?? m[2]))].filter((n) => n !== k && many(n) && !new RegExp(`\\$\\{${n}(?![\\w}])`).test(raw));
+        let ws = [raw];
+        for (const n of ns) {
+          const re = new RegExp(`\\$\\{${n}\\}|\\$${n}(?!\\w)`, 'g');
+          ws = [...new Set(ws.flatMap((w) => many(n).map((x) => w.replace(re, () => x))))];
+          if (ws.length > MAX_ASSIGN_READINGS) return [null];
+        }
+        outs.push(...ws);
+      }
+      next.set(k, [...new Set(outs)]);
+    }
+    vals = next;
+    if ([...next].every(([k, v]) => v.length === prev.get(k).length && v.every((x, i) => x === prev.get(k)[i]))) break;
+  }
+  const names = [...vals.keys()].filter((k) => vals.get(k).length > 1 && /^[A-Za-z_]\w*$/.test(k));
   if (!names.length) return null;
-  const total = names.reduce((n, k) => n * values.get(k).length, 1);
+  const total = names.reduce((n, k) => n * vals.get(k).length, 1);
   if (total > MAX_ASSIGN_READINGS) return [null];
   const out = [];
   for (let r = 0; r < total; r++) {
     const pins = new Map();
     let rest = r;
-    for (const k of names) { const ws = values.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
+    for (const k of names) { const ws = vals.get(k); pins.set(k, ws[rest % ws.length]); rest = Math.floor(rest / ws.length); }
     out.push(pins);
   }
   return out;
@@ -4109,24 +4277,160 @@ const PROTECT_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bprotect\b[^;&|\
 const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b)/i;
 
 function findDbRefsWrite(cmds, raw) {
+  const feeds = feedsShell(cmds);
   for (const c of cmds) {
+    if (envRunsHit(c, DB_REFS_RAW)) return true;
+    const read = outputRead(cmds, c, raw);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
-    } else if (c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) return true;
+    }
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read)) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
 
-function findProtectApply(cmds, raw) {
+// R1-B4: `pipeline live-db apply` spends the owner's go for the session named in its environment; a subagent inherits that session id, so the guard refuses the command from a subagent's call (opts.subagent, set by
+// the hook from agent_id / the transcript path); only the main session runs it. A child process that is not a Claude call is the documented residual.
+const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
+
+// #1217: a command whose head is known to start no other program (the NON_RUNNERS idea) only names `pipeline` as an argument: `rg -e pipeline -e 'live-db\s+apply' docs`. `git` counts only for a read-only
+// subcommand (GIT_READ_ONLY, plus grep) or a message-taking one (commit, tag, notes: #1283) after the global options that only move, quiet or set pathspec / lock handling (`-C dir`, `--no-pager`, `--literal-pathspecs` …: #1280); `-c` / `--config-env` before it disqualify, except a `-c` whose key is inert (#1297: GIT_INERT_CONFIG).
+// `gh search|pr|issue` count too (#1267, #1283: they never run a word given to them; `gh api`, `gh extension` and the rest keep the any-word match). Any other head may launch the CLI (`mise exec --`, `gtimeout 600 node …`, `node --env-file-if-exists .env …/pipeline.mjs`), so it keeps the any-word match.
+// git's value-less global options that change nothing about which program runs (git spells them in full, never abbreviated); the live-db guard's own gitReadSub stays fail-closed on anything but -C / --no-pager
+const GIT_INERT_GLOBALS = new Set(['--no-pager', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks', '--no-replace-objects']);
+// #1297 #1314 #1324: a `-c <key>` whose key can never make git run a program (colour, quote-path and advice settings) is no reason to read the line as option-led; the allow-list fails closed (alias.*, core.pager / editor / sshCommand / fsmonitor / hooksPath, pager.*,
+// diff.external, include*, sequence.editor, credential.helper, gpg.program, filter.* … all stay), and only the separate-word `-c <key>[=<value>]` form counts (`--config-env`, a glued `-cfoo` stay as before)
+const GIT_INERT_CONFIG = /^(?:color(?:\.[A-Za-z0-9-]+){1,2}|core\.quotepath|advice\.[A-Za-z0-9-]+)$/i;
+// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3)
+const GIT_VALUE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+// argv with every inert `-c <key>` pair of the leading global-option run removed; a value-taking global is stepped over with its value word, so a value is never read as an option
+const withoutInertConfig = (argv) => {
+  const out = [argv[0]];
+  let i = 1;
+  for (; i < argv.length && argv[i].startsWith('-'); i += 1) {
+    const a = argv[i];
+    if (a === '-c' && i + 1 < argv.length && GIT_INERT_CONFIG.test(argv[i + 1].split('=')[0])) i += 1;
+    else {
+      out.push(a);
+      if (GIT_VALUE_GLOBALS.has(a) && i + 1 < argv.length) out.push(argv[++i]);
+    }
+  }
+  return out.concat(argv.slice(i));
+};
+const gitSub = (argv) => {
+  argv = withoutInertConfig(argv);
+  let i = 1;
+  while (argv[i] === '-C' || GIT_INERT_GLOBALS.has(argv[i])) i += argv[i] === '-C' ? 2 : 1;
+  return argv[i];
+};
+// (a git read carrying an option that runs a program, `grep -O…` / `--open-files-in-pager`, `--ext-diff`, `--textconv`, is no names-only form: the live-db guard's gitRunsProgram; `--output` / `-o` only write a file or print matches, like a `>` redirect, so they stay allowed, #1309 #1300)
+const namesOnly = (argv) => {
+  const n = baseOf(argv[0] ?? '');
+  if (n === 'gh') return ['search', 'pr', 'issue'].includes(argv[1]);
+  if (n !== 'git') return NON_RUNNERS.has(n);
+  const sub = gitSub(argv);
+  return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !gitRunsProgram(argv);
+};
+// the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
+const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
+const envRunsHit = (c, re) => {
+  const n = baseOf(c.argv[0] ?? '');
+  return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
+};
+// a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
+const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
+const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
+// One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
+// (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere;
+//     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`). Anything else keeps the quoted-word check.
+const outputRead = (cmds, c, raw) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
+  if (cmds.length === 1) return false;
+  const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
+    || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
+  const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  return !terminal;
+};
+// #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
+// `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
+// (`feeds`: something reads what git prints (outputRead), so a read that prints or writes its matches, `grep -o` / `--output`, keeps the quoted-word match: `git grep -h -o 'pipeline protect --apply' docs | sh`, R1-B1)
+const gitRunsWord = (argv, feeds) => {
+  const sub = gitReadSub(argv);
+  if (sub === undefined || sub.startsWith('-')) return true;
+  return !((GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !(gitRunsProgram(argv) || (feeds && gitWritesOutput(argv))));
+};
+// the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
+// so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+const gitJoinsWords = (argv) => {
+  const sub = gitReadSub(argv);
+  if (sub === undefined || sub.startsWith('-')) return true;
+  return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
+};
+// a git line that may run a command it was given: the joined-word forms match the whole line; any other subcommand outside the data-only list above matches the pattern against each word, never the whole line (R1-F1: `-C …/claude-pipeline add test/db-refs.test.mjs`
+// joins two unrelated words). (an env assignment that names a program is envRunsHit's)
+// (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
+const wordRuns = (c, re, feeds) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git') return false;
+  // (R3-B1, R4-B1: the `-C <dir>` globals and `--no-pager` are left out of the whole-line text, wherever they sit in the leading option run: a checkout directory named pipeline would join the later paths. The text is the parsed argv, so no quoting can change what is dropped)
+  if (gitJoinsWords(c.argv)) {
+    const kept = [c.argv[0]];
+    let i = 1;
+    // (R5-B1: a value-taking global option takes its separate value word with it, so that word is never read as an option or the subcommand; the path-valued ones (`-C`, `--git-dir`, `--work-tree`, also in their `=` form) are dropped, `-c` / `--config-env` / `--namespace` / `--super-prefix` keep their value)
+    for (; i < c.argv.length && c.argv[i].startsWith('-'); i += 1) {
+      const a = c.argv[i];
+      if (a === '-C' || a === '--git-dir' || a === '--work-tree') i += 1;
+      else if (a === '--no-pager' || a.startsWith('--git-dir=') || a.startsWith('--work-tree=')) continue;
+      else {
+        kept.push(a);
+        if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
+      }
+    }
+    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
+    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
+  }
+  return gitRunsWord(c.argv, feeds) && c.argv.some((w) => {
+    const x = toPosix(w);
+    const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;
+    for (let i = 0; i <= run; i += 1) if (i === 0 || i >= 2) if (re.test(x.slice(i))) return true;
+    return false;
+  });
+};
+
+function findLiveDbApply(cmds, raw) {
+  const feeds = feedsShell(cmds);
   for (const c of cmds) {
+    if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
+    const read = outputRead(cmds, c, raw);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
+    const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
+    if (i >= 0) {
+      const rest = c.argv.slice(i + 1);
+      const at = rest.indexOf('live-db');
+      if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
+    }
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read)) return true; 
+  }
+  return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
+}
+
+function findProtectApply(cmds, raw) {
+  const feeds = feedsShell(cmds);
+  for (const c of cmds) {
+    if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
+    const read = outputRead(cmds, c, raw);
+    if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
-    } else if (c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) return true;
+    }
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read)) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
@@ -4146,8 +4450,37 @@ function jobInner(cmd) {
 const SHEBANG_PROGRAM = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(\S+)/;
 const INTERP_PROGRAM = /^(?:node|nodejs|deno|bun|tsx|ts-node|python[\d.]*|ruby|perl|php)$/;
 // Program text that names a protected path next to something that writes, moves or deletes.
-const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
-const WRITE_HINT = new RegExp(`${WRITE_WORDS}|open\\s*\\(`, 'i');
+const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|chown|\b[fl]?utimes?(?:Sync)?\b|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
+const WRITE_HINT = new RegExp(`${WRITE_WORDS}|open(?:Sync)?\\s*\\(|\\blink(?:Sync)?\\s*\\(|\\bhardlink_to\\s*\\(`, 'i'); // (`openSync(p, 'w')` truncates as `open(` does, #1141; `linkSync(src, p)` / `os.link(` / `Path.hardlink_to(` hard-link onto p, #1142; `\b` keeps `readlink(` out)
+// #1143: JavaScript has no redirect operator, so in JavaScript-family program text the `>` of an arrow `=>` or a comparison (`.filter(row => row.active)`, `n > 0`) is no write. The redirect leg is dropped (every `>` neutralised) only for an
+// ALLOWLIST of text: run by a JS interpreter (its own name, or the shebang's) from a file NAMED as JavaScript (a .js/.mjs/.cjs/.ts/.mts/.cts/.jsx/.tsx extension or none: Bun runs a .sh file as shell), whose every import / export-from / require
+// names fs, path, url, os, util (bare or `node:`, `fs/promises`) or a .json file (anything else may run a shell or write for the program), with no dynamic `import(`, no `flag` / `flags` option word (`{flag: 'w+'}` truncates what readFileSync
+// reads), and none of the words below (an extra fail-closed layer). Every other write word still applies; shell and every other language keep the full rule (`echo x => f` writes there).
+const JS_INTERP = /^(?:node|nodejs|deno|bun|tsx|ts-node)$/;
+const JS_FILE_EXT = /^(?:\.(?:[cm]?[jt]s|[jt]sx))?$/i;
+const JS_PLAIN_MODULE = /^(?:(?:node:)?(?:fs(?:\/promises)?|path|url|os|util)|.*\.json)$/;
+const JS_REACHES_OTHER = /child_process|\bexec|\bspawn|\bfork\b|\bshelljs\b|\bBun\b|\bDeno\b|\$\s*`|\bflags?\b|\b(?:eval|Function|vm|binding|dlopen|createRequire|Worker|globalThis|global)\b|\bprocess\s*\[|\\u/;
+function jsModulesPlain(text) {
+  for (const m of text.matchAll(/\brequire\b(?!\s*\(\s*(?:'([^'\\+]*)'|"([^"\\+]*)")\s*\))|\brequire\s*\(\s*(?:'([^'\\+]*)'|"([^"\\+]*)")\s*\)/g)) {
+    const mod = m[3] ?? m[4];
+    if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
+  }
+  for (const m of text.matchAll(/\bimport\b(?=([\s\S]{0,300}))/g)) { // (a lookahead: the match is the word alone, so the next `import` inside the text is examined too;`import.meta`, `import 'm'`, `import x from 'm'`, `import {a, b} from "m"`; `import(` and every other shape fail)
+    const q = text[m.index - 1];
+    if ((q === "'" || q === '"' || q === '`') && text[m.index + 6] === q) continue; // (R3-B1: the whole string literal 'import' / "import" / `import`, as in `.filter(r => r.kind === 'import')`; any other mention of the word still fails closed)
+    if (/^\s*\.\s*meta\b/.test(m[1])) continue;
+    const spec = /^\s*(?:[\w$*\s,{}]*?\bfrom\s*)?(?:'([^'\\+]*)'|"([^"\\+]*)")/.exec(m[1]);
+    const mod = spec?.[1] ?? spec?.[2];
+    if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
+  }
+  for (const m of text.matchAll(/\bfrom\s*(?:'([^'\\]*)'|"([^"\\]*)")/g)) if (!JS_PLAIN_MODULE.test(m[1] ?? m[2])) return false; // (`export * from 'm'`)
+  return true;
+}
+function writeHintIn(text, interp, file) {
+  const base = String(file ?? '').split(/[\\/]/).pop();
+  const js = JS_INTERP.test(interp ?? '') && JS_FILE_EXT.test(/\.[^.]*$/.exec(base)?.[0] ?? '') && !JS_REACHES_OTHER.test(text) && jsModulesPlain(text);
+  return WRITE_HINT.test(js ? text.replace(/=>/g, '= ').replace(/>(?!\s*(?:['"]\s*)?[~/.$]|\s*`[~/.])/g, ' ') : text); // (the `>` of an arrow `=>` is never a redirect, whatever the callback returns: a regex literal, a path-shaped string; a `>` that a path-like start follows stays, with or without an opening quote: a `.mjs` holding the shell line `echo x > ~/f` is still a redirect to the line's readers; `> '2026-01-01'` and a template literal's `${` are comparisons / strings)
+}
 // Item 5: an inline node -e / -p program that can only READ is described by an ALLOWLIST (no write-hint blocklist can name everything node can do): no run-time part, no word that reaches the process or loads code, every call on a short read-only list,
 // `require(` with one literal module. A program that is anything else keeps the rule for any text that names a protected file.
 const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Reflect|globalThis|global|this|vm|binding|eval|Function|child_process)\b/;
@@ -4584,9 +4917,11 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     return r.decision === 'deny' ? deny(`the input ${sf.file} would run: ${r.reason}`) : null;
   }
   let kind = sf.kind;
+  let interp = sf.interp;
   if (kind === 'exec') {
     if (!text.startsWith('#!') && text.slice(0, 512).includes('\u0000')) return null; // a binary (the test binIsProgram uses: a shebang line makes it a script whatever follows)
-    kind = INTERP_PROGRAM.test((SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop()) ? 'interp' : 'shell';
+    interp = (SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop();
+    kind = INTERP_PROGRAM.test(interp) ? 'interp' : 'shell';
     // Why: the kernel starts the shebang's shell, which reads the startup files its options ask for (`#!/bin/bash -l`, `#!/bin/zsh`): judged like `bash -l f` / `zsh f`
     const sh = kind === 'shell' && ctx.execCmd ? shebangShell(text) : null;
     if (sh) {
@@ -4613,8 +4948,8 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.aliasLimit = false;
   try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
-  if (hitsProtected && ctx.aliasLimit === true && WRITE_HINT.test(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
-  if (hitsProtected && WRITE_HINT.test(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
+  if (hitsProtected && ctx.aliasLimit === true && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
+  if (hitsProtected && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
   return null;
 }
 
@@ -5511,6 +5846,7 @@ function evaluateBashForFilesFrame(command, opts) {
     const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse, io); // #262: an agent-run supabase CLI or psql-family line, or a Management API call, that can reach a non-local database
     if (dbCli) return deny(dbCli);
   }
+  if (opts.subagent === true && findLiveDbApply(cmds, raw)) return deny('pipeline live-db apply spends the owner\'s go of the session that holds it; a subagent never runs it: the main session does, in the PR\'s checkout');
   if (findProtectApply(cmds, raw)) return deny('pipeline protect --apply changes branch protection and the global hooks; only the owner may run it, from a terminal or with PIPELINE_ADMIN=1');
 
   // 6: the job runner executes its inner command on the agent's behalf

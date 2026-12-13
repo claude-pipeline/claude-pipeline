@@ -171,6 +171,119 @@ test('guard: an agent line running `pipeline db-refs set|remove|server` is refus
   for (const cmd of [`${PIPE} db-refs show`, `${PIPE} preflight`, 'git commit -m "pipeline db-refs set"']) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+test('guard (#1265 #1283): a search or message that only names db-refs / protect --apply is allowed in the main session; git forms that run the word stay refused', () => {
+  // Failure caught: `git grep -e pipeline -e db-refs`, `rg pipeline docs protect --apply` and a backticked commit message refused as if they ran the command; and the skip letting `git rebase -x` through.
+  const BT = '\\`';
+  for (const cmd of [
+    'git grep -e pipeline -e db-refs',
+    'rg pipeline docs/x.md protect --apply',
+    "git --literal-pathspecs grep -F 'pipeline db-refs set x'",
+    `git commit -m "docs: explain ${BT}pipeline db-refs set x${BT} and ${BT}pipeline protect --apply${BT}"`,
+    `gh pr comment 5 --body "see ${BT}pipeline protect --apply${BT}"`,
+    "GIT_PAGER=cat git log -S'pipeline db-refs set x'", // R1-B3: an env assignment that cannot name a program does not switch the skip off
+    "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
+    "git stash push -m 'before pipeline db-refs set x'",
+    "git log --grep 'pipeline protect --apply'",
+    "git log --grep='pipeline db-refs set' --output=history.txt", // #1309: --output only writes a file, like the `>` redirect already allowed
+    "git log --grep='pipeline protect --apply' --output=history.txt",
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
+    'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
+    "git -C /home/u/claude-pipeline log -S'gitRunsWord' --oneline -- test/db-refs.test.mjs",
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    "git merge --no-ff -m 'Document pipeline db-refs set' topic",
+    `git stash push -m "before ${BT}pipeline db-refs set${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline db-refs set${BT}" topic`, // R2-B3
+    // R3-B1: a -C directory named pipeline plus a later path naming db-refs are two unrelated words
+    'git -C /work/pipeline -c color.ui=never diff -- test/db-refs.test.mjs',
+    'git -C pipeline bisect run node --test test/db-refs.test.mjs',
+    'git -c color.ui=never -C /work/pipeline diff -- test/db-refs.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/db-refs.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> db-refs.err',
+    // R1-B1: a data-only git read next to a shell reader that is not fed by it stays open (the base refused only the -o / --output forms)
+    "git commit -m 'Document pipeline db-refs set x' && python3 - <<'EOF'\nprint(1)\nEOF",
+    // R2-B1: a runner after `&&` that reads its own heredoc never sees git's output, even with an -o search
+    "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
+    "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
+    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
+    "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
+    // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
+    "git -c color.ui=never grep -F 'pipeline db-refs set'",
+    "git -c color.ui=never grep -F 'pipeline protect --apply'",
+    // #1314: the joined whole-line text no longer glues `pipeline` to `db-refs` across a search pattern and a path
+    'git -c color.ui=never grep -e pipeline -- test/db-refs.test.mjs',
+    'git -c core.quotepath=off -C /work/pipeline grep -e pipeline -- test/db-refs.test.mjs',
+    // #1324: an input redirect FILE name is no text the alias shell reads
+    'git -c color.ui=never apply --check --directory pipeline < /tmp/db-refs.patch',
+    "git -c alias.x='!sh' x < /tmp/db-refs.patch",
+    'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
+    "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'pipeline db-refs set x',
+    `${PIPE} protect --apply`,
+    "git rebase -x 'pipeline db-refs set x'",
+    "git rebase -x 'pipeline protect --apply'",
+    "git --literal-pathspecs rebase -x 'pipeline db-refs set x'",
+    "git -c alias.x='!pipeline protect --apply' x",
+    "git difftool -x 'pipeline db-refs set x'", // #1282: a subcommand outside the data-only list fails closed
+    "git filter-branch --tree-filter 'pipeline db-refs set x' HEAD",
+    "git rebase --exe 'pipeline protect --apply' main",
+    "git -c alias.d='!pipeline db-refs' d set x", // R2-B1 / R2-F1: git appends the trailing words to a shell command
+    "git submodule foreach 'pipeline db-refs' set x",
+    "git submodule foreach 'pipeline protect' --apply",
+    "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
+    "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
+    "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
+    // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
+    "git -c core.pager='pipeline db-refs set x' log",
+    "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
+    "git -c color.ui=never -c alias.x='!pipeline protect --apply' x",
+    "git -c color.ui=never rebase -x 'pipeline db-refs set x' main",
+    "git -c COLOR.UI=never -c pager.log='pipeline protect --apply' log",
+    "git -c alias.x='!sh' x < <(echo 'pipeline db-refs set')", // a process substitution target is text the alias shell reads
+    "git -c alias.x='!sh' x < =(echo 'pipeline db-refs set')", // R1-B2: the zsh spelling
+    // R1-B1 / R1-B3: a `-c` before a (configured) alias name still hands the here-string and the trailing words to the alias shell; only namesOnly reads past an inert -c
+    "git -c color.ui=never x <<< 'pipeline db-refs set'",
+    "git -c color.ui=never x 'pipeline protect' --apply",
+    "git -c color.ui=never log -1 --format='pipeline db-refs set x' | sh",
+    "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
+    "git fetch --upload-pack='pipeline db-refs set x' ../repo",
+    `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
+    "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
+    "git log --ext-diff --grep='pipeline db-refs set x'", // #1309: a real program option still refuses
+    "git grep -O'pipeline db-refs set x' y",
+    "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2
+    "GIT_PAGER='pipeline db-refs set x' git log", // R1-B3: a program-naming assignment keeps the check on its value
+    'echo pipeline db-refs set --ref x | sh', // R1-F1: the words are fed to a shell
+    'echo pipeline protect --apply | sh',
+    "printf 'pipeline protect --apply' | bash",
+    // R1-B1: `git grep -o` prints the quoted match and a bare shell runs it (the base refused it through the -o option)
+    "git grep -h -o 'pipeline protect --apply' docs | sh",
+    "git grep -h -o 'pipeline db-refs set x' docs | sh",
+    "git grep -h -o 'pipeline protect --apply' docs > f && sh < f", // R3-B1: the shell reads the file git wrote
+    "git grep -h -o 'pipeline protect --apply' docs --output=f && sh <<< \"$(cat f)\"",
+    "git grep -h -o 'pipeline db-refs set x' docs > f && sh <<EOF\n$(cat f)\nEOF",
+    "git grep -h -o 'pipeline protect --apply' docs | xargs -I{} sh -c '{}'", // R3-F1: a fan-out runs each match
+    "git grep -h -o 'pipeline db-refs set x' docs | parallel sh -c {}",
+    "git log --output=/dev/stdout --grep='pipeline protect --apply' | sh",
+    // R4-B1 / R4-F1: any later command can read the file git wrote, or the text a substitution / group / exec redirect captured: one rule, no shapes
+    "git grep -h -o 'pipeline protect --apply' docs > f && cat f | sh",
+    "git grep -h -o 'pipeline protect --apply' docs > f && bash f",
+    "git grep -h -o 'pipeline protect --apply' docs > f && . f",
+    "git grep -h -o 'pipeline db-refs set x' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline protect --apply' docs)\"",
+    "{ git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
+    "exec > f; git grep -h -o 'pipeline protect --apply' docs; sh f",
+    // R5-B1 / R5-F1: a wrapper moves git's stdout to a file or a pipe the terminal check does not see
+    "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
+    "script -q f git grep -h -o 'pipeline protect --apply' docs; sh f",
+    "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // #683: the registry writer library gets the recorders' run / import protection. Catches: an agent running `node -e "import('…/db-refs.mjs')…writeDbRefs(…)"` and
 // rewriting which databases count as live, while the same shapes for live-db-go.mjs are already refused.
 const WLIB = '/home/u/.claude/pipeline/hooks/lib/db-refs.mjs';

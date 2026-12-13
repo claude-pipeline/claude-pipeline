@@ -90,9 +90,9 @@ const summaryGh = () => createFakeGh([
 test('wiring: the leased commands are exactly the ones that read or write a worktree\'s review state (read-only commands take none)', () => {
   assert.deepEqual([...LEASED_COMMANDS].sort(), [
     'agent-log', 'arbiter', 'checkpoint', 'ci-wait', 'codex-review', 'comment', 'cost', 'final-gate', 'followups', 'job', 'merge', 'merge-hold',
-    'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'verify',
+    'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'vendor', 'verify',
   ]);
-  for (const name of ['preflight', 'config', 'labels', 'update', 'version', 'model-floor', 'risk', 'hardstops', 'integrity', 'queue-sweep', 'protect', 'vendor']) {
+  for (const name of ['preflight', 'config', 'labels', 'update', 'version', 'model-floor', 'risk', 'hardstops', 'integrity', 'queue-sweep', 'protect']) {
     assert.equal(LEASED_COMMANDS.has(name), false, name);
   }
 });
@@ -201,6 +201,72 @@ test('an ended run closes the lease; a checkpoint of a run that goes on only ren
 
   assertExit(run(['--step', 'ended']), 0);
   assert.equal(leaseOn(w, s.repo), undefined, 'step ended: the run is over');
+});
+
+// ---- a session's command is its own process lease (owner decision 2026-12-13) ---------------------------------------------------------------------
+
+const procFilesOf = (w) => leaseFiles(w).filter((n) => n.startsWith('proc-'));
+const installerScan = (w) => blocking(scanLeases({ dir: w.dir, env: { [SESSION_VAR]: '1' }, machineId: MACHINE, inFlightOnly: true, jobLive: () => false }));
+const until = async (cond, what) => {
+  const end = Date.now() + 60_000;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+// A leased command of the session held open: it waits for the PR's state lock, which the test owns, AFTER it took its leases.
+async function holdSessionCommand(tc, w, repo, args = ['state', 'set-outcome', '--outcome', 'needs-human']) {
+  const lock = tryAcquire(reviewLockName(repo.dir, PR), { dir: LOCK_DIR, machineId: MACHINE });
+  assert.equal(lock.acquired, true);
+  const child = spawn(process.execPath, [BIN, ...args], { cwd: repo.dir, env: { ...process.env, ...w.env, PIPELINE_LOCK_DIR: LOCK_DIR, PIPELINE_LOCK_WAIT_MS: '120000' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  tc.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += d; });
+  const done = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal, stderr })));
+  await until(() => procFilesOf(w).length === 1 && leaseFiles(w).length === 2, 'the command\'s process lease and the session\'s');
+  return { child, done, unlock: () => release(lock.lock) };
+}
+
+test('a session\'s command holds a process lease while it runs (the installer waits for it, not for the idle session) and none once it ended', async (tc) => {
+  const w = world();
+  const repo = reviewRepo();
+  const held = await holdSessionCommand(tc, w, repo);
+  try {
+    const [file] = procFilesOf(w);
+    const rec = JSON.parse(readFileSync(join(w.dir, file), 'utf8'));
+    assert.deepEqual([rec.version, rec.holder, rec.pid], [2, 'process', held.child.pid]);
+    const session = leaseFiles(w).find((n) => !n.startsWith('proc-'));
+    const entry = Object.values(JSON.parse(readFileSync(join(w.dir, session), 'utf8')).leases)[0];
+    assert.equal(entry.markersAt, entry.renewedAt, 'the session\'s entry says its commands hold their own leases');
+    const live = installerScan(w);
+    assert.deepEqual(live.map((e) => e.sessionId), [file.replace('.json', '')], 'catches: an update swapping files under a running session command');
+  } finally {
+    held.unlock();
+  }
+  const out = await held.done;
+  assert.equal(out.code, 0, out.stderr);
+  assert.deepEqual(procFilesOf(w), [], 'closed when the command ended');
+  assert.deepEqual(installerScan(w), [], 'catches: an idle review holding the unattended update back');
+  assert.equal(leasesOf(w).length, 1, 'the session\'s own lease stays: the review is open');
+});
+
+test('a session command that was killed leaves a dead marker that stops blocking; `summary` closing the review does not hide a command still running', async (tc) => {
+  const w = world();
+  const repo = reviewRepo();
+  const held = await holdSessionCommand(tc, w, repo);
+  try {
+    // The stop ritual of the same session and worktree while the first command runs (the R1-B1 / R2-B1 class: vendor, verify --run ... still going).
+    const stopped = P(w, repo, ['summary', '--pr', String(PR), '--outcome', 'blocked'], summaryGh());
+    assertExit(stopped, 0, stopped.stderr);
+    assert.equal(leaseFiles(w).some((n) => !n.startsWith('proc-')), false, 'the session\'s lease is closed');
+    assert.equal(installerScan(w).length, 1, 'catches: closing the review erasing the evidence of a command that still runs');
+    held.child.kill('SIGKILL'); // no handler runs: its file stays behind
+    await held.done;
+  } finally {
+    held.unlock();
+  }
+  assert.equal(procFilesOf(w).length, 1);
+  assert.deepEqual(installerScan(w), [], 'its pid is gone: dead, not a blocker');
 });
 
 // ---- no session, read-only commands, errors ------------------------------------------------------------------------------------------

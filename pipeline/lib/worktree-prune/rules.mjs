@@ -41,12 +41,14 @@ export const ALWAYS_BLOCK = Object.freeze([/(^|\/)\.env/, /(^|\/)HANDOFF[^/]*\.m
 // anything under a real `.superpowers/` directory blocks. An archive pattern wins over a delete pattern: evidence is
 // never deleted, so `.verify/logs/tests.log` is archived even though the default `*.log` would delete it. The pipeline's own
 // review diffs (`.review/round-N/{diff,fable-diff}.patch`, `.review/round-N/substitute/diff.patch`) skip the `.patch` always-block and fall through to the archive/delete/blocker
-// rules (#1176); `.env*`, HANDOFF and every other `.patch` still block.
+// rules (#1176); HANDOFF and every other `.patch` still block, and so does every `.env*` except an ignored root one that
+// entriesFor flagged `sameAsMain` (byte-identical to the main checkout's regular file, #1157): a nested, differing, unmatched or untracked one blocks.
 export function classifyEntries(entries, { delete: del, archive }) {
   const out = { del: [], arch: [], blockers: [] };
   for (const e of entries) {
     const p = e.path;
     if (p === '.superpowers' && e.isSymlink) continue;
+    if (e.sameAsMain && e.kind === 'ignored') continue; // an ignored root .env* identical to the main checkout's (inspect.mjs entriesFor): holds nothing unique, `git worktree remove` deletes it (#1157)
     if (e.kind === 'tracked-change' || e.kind === 'untracked') { out.blockers.push(p); continue; }
     if (ALWAYS_BLOCK.some((re) => re.test(p) && !(re === PATCH_RE && PIPELINE_PATCH_RE.test(p)))) { out.blockers.push(p); continue; }
     if (archive.some((pat) => matchesPattern(p, pat))) out.arch.push(p);

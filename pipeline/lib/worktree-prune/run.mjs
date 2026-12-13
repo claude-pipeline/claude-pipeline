@@ -188,7 +188,7 @@ function evaluate(c, { root, gh, w, nowMs, transcriptDirs, procs = processesInsi
   const ancestry = checkAncestry(root, { head: c.head, pr: life.pr });
   if (!ancestry.ok) return { reason: ancestry.reason, pr };
   const walk = walkTree(c.path);
-  const { blockers } = classifyEntries(entriesFor(c.path), w);
+  const { blockers } = classifyEntries(entriesFor(c.path, { mainRoot: root }), w);
   if (blockers.length) return { reason: `files that exist only here (${blockers.slice(0, 3).join(', ')})`, pr };
   const sinceMs = nowMs - w.min_idle_hours * HOUR_MS;
   const processes = procs(c.path);

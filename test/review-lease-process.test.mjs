@@ -206,7 +206,7 @@ test('judge: ESRCH from kill(pid, 0) is dead even with ps stubbed away; alive-by
   const e = scan.live[0];
   assert.equal(e.unchecked, true);
   assert.match(e.why, /cannot confirm that terminal process 4242 \(pipeline codex-review\) has ended: ps unavailable/);
-  assert.equal(e.hint, `delete ${path.join(w.dir, `${p.sessionId}.json`)} if no pipeline command is running in a terminal`);
+  assert.equal(e.hint, `delete ${path.join(w.dir, `${p.sessionId}.json`)} if no pipeline command is running in a terminal or a session`);
   assert.deepEqual(blocking(scan).map((b) => [b.unchecked, b.hint, b.command, b.holder, b.pid]), [[true, e.hint, 'codex-review', 'process', 4242]]);
   // Not swept at any age.
   const swept = await sweepDeadLeases(w.opts({ ...noPs, now: T0 + 90 * DAY }));
@@ -239,7 +239,7 @@ test('judge: a process holder from another host / machine is uncertain (never ju
   const e = w.scan().live[0];
   assert.equal(e.unchecked, true);
   assert.match(e.why, /other-box/);
-  assert.match(e.hint, /^delete .*proc-4242-0123abcd\.json if no pipeline command is running in a terminal$/);
+  assert.match(e.hint, /^delete .*proc-4242-0123abcd\.json if no pipeline command is running in a terminal or a session$/);
   // The same machine id under another hostname is the same machine.
   putFile(w.dir, 'proc-4242-0123abcd', procBody(4242, '0123abcd', '/work/a', { host: 'renamed-box', machineId: 'test-machine-id' }));
   assert.equal(w.scan().live[0].unchecked, undefined);
@@ -359,6 +359,30 @@ test('sweepDeadLeases({ only }) touches proc-/job- files only', async (t) => {
   assert.equal((await sweepDeadLeases(w.opts())).removed.length, 1);
 });
 
+// Catches (#1249): the full-folder scan coming back: every session command's close read, primed (ps) and judged every session file before the `only` filter applied.
+test('scanLeases({ only }) and sweepDeadLeases({ only }) never read or look up a session file', async (t) => {
+  const w = world(t);
+  const p = w.proc(4242);
+  await open(w, p, w.wt('a'));
+  putFile(w.dir, 'sess-live', { version: 1, sessionId: 'sess-live', pid: 9999, pidStart: START, leases: { '/work/x': { ...LEASE } } });
+  putFile(w.dir, 'sess-bad', '{ not json');
+  w.procs.set(9999, START);
+  w.alive.add(9999);
+  const looked = [];
+  const spy = { starts: (pids) => { looked.push(...pids); return w.opts().starts(pids); } };
+  const only = ['proc-', 'job-'];
+  const scan = w.scan({ ...spy, only });
+  assert.deepEqual(scan.live.map((e) => e.sessionId), [p.sessionId]);
+  assert.deepEqual(scan.unreadable, [], 'an unreadable session file is not even listed');
+  assert.deepEqual(looked, [4242], 'only the process file\'s pid is looked up, never the session\'s 9999');
+  looked.length = 0;
+  await sweepDeadLeases(w.opts({ ...spy, only }));
+  assert.ok(!looked.includes(9999), 'the sweep\'s scan does not look up the session\'s pid either');
+  // without `only` the whole folder is still judged
+  assert.deepEqual(w.scan().unreadable.map((u) => u.sessionId), ['sess-bad']);
+  assert.equal(w.scan().live.length, 2);
+});
+
 // ---- #259: an unreadable jobs folder -----------------------------------------------------------------------------------------------------
 
 test('liveJobIn: true | false | { unreadable: code }; ENOENT / ENOTDIR are "no jobs"', (t) => {
@@ -423,7 +447,7 @@ test('an unreadable proc-/job- file is listed with the delete hint and an unchec
   const by = Object.fromEntries(scan.unreadable.map((u) => [u.sessionId, u]));
   for (const id of ['proc-4242-0123abcd', 'job-0123456789abcdef']) {
     assert.equal(by[id].unchecked, true);
-    assert.equal(by[id].hint, `delete ${path.join(w.dir, `${id}.json`)} if no pipeline command is running in a terminal`);
+    assert.equal(by[id].hint, `delete ${path.join(w.dir, `${id}.json`)} if no pipeline command is running in a terminal or a session`);
   }
   assert.equal(by['sess-odd'].unchecked, undefined);
   assert.equal(by['sess-odd'].hint, undefined);

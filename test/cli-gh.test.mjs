@@ -6,8 +6,8 @@ import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { createFakeGh, createFakeCodex, fullProtection, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
-import { emptyState, saveState } from '../pipeline/lib/state.mjs';
-import { MARKERS } from '../pipeline/lib/render.mjs';
+import { addRound, emptyState, saveState } from '../pipeline/lib/state.mjs';
+import { MARKERS, readyLine } from '../pipeline/lib/render.mjs';
 import { applyCheckpoint, decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { LABELS } from '../pipeline/commands/labels.mjs';
@@ -58,7 +58,7 @@ test('labels ensure: creates missing labels, edits mismatched ones, leaves corre
   assert.equal(r.json.ok, true);
   assert.deepEqual(r.json.unchanged.sort(), ['needs-human', 'pipeline-pause']);
   assert.deepEqual(r.json.updated.sort(), ['agent-build', 'awaiting-review']);
-  assert.deepEqual(r.json.created.sort(), ['agent-suggestion', 'human-approved', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
+  assert.deepEqual(r.json.created.sort(), ['agent-suggestion', 'human-approved', 'in-progress', 'pipeline-blocked', 'pipeline-recheck', 'pipeline-rollback', 'test-change-approved']);
   const lines = fake.lines();
   assert.ok(lines.includes('label create pipeline-blocked --color d93f0b --description Verify could not be made green'));
   assert.ok(lines.includes('label edit awaiting-review --color fbca04 --description Cross-model review pending (Codex unavailable)'));
@@ -78,13 +78,14 @@ test('labels ensure: a second run is a no-op once everything matches', () => {
     ['agent-build', '1d76db', 'Ask the pipeline to build this'],
     ['human-approved', '0e8a16', 'Owner approved this head (hard-stop)'],
     ['test-change-approved', '0e8a16', 'Owner approved a test change'],
+    ['in-progress', 'fef2c0', 'Being built: picks skip it (a merge closes it; the sweep clears a closed-unmerged PR within ~6 h)'],
     ['pipeline-recheck', 'c5def5', 'Added and removed by review-complete to re-run the guards'],
   ].map(([name, color, description]) => ({ name, color, description }));
   const fake = createFakeGh([{ match: '^label list', stdoutJson: all }]);
   const r = cli(['labels', 'ensure'], { repo, fake });
   assertExit(r, 0);
   assert.deepEqual([r.json.created, r.json.updated], [[], []]);
-  assert.equal(r.json.unchanged.length, 10);
+  assert.equal(r.json.unchanged.length, 11);
   assert.ok(r.json.unchanged.includes('pipeline-recheck'));
   assert.equal(fake.calls().length, 1);
 });
@@ -115,6 +116,325 @@ test('labels: anything other than "ensure" is a usage error; a gh failure is exi
   const r = cli(['labels', 'ensure'], { repo, fake: createFakeGh([{ match: '.', code: 1, stderr: 'HTTP 401' }]) });
   assertExit(r, 3);
   assert.equal(r.json.ok, false);
+});
+
+// ---- issues claim -----------------------------------------------------------------------------
+
+const ref = (number, repo = 'widgets', owner = 'acme') => ({ number, repository: { name: repo, owner: { login: owner } } });
+
+test('issues claim: labels each issue the PR closes in-progress, skips another repository\'s issue', () => {
+  // failure caught: two terminals build the same issue because the claim never reached it (or a cross-repo reference got the label on the wrong repo)
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171), ref(5, 'other')] } },
+    { match: '^issue edit ', code: 0 },
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json, { ok: true, claimed: [170, 171], warnings: [] });
+  assert.deepEqual(fake.lines().filter((l) => l.startsWith('issue edit')), ['issue edit 170 --add-label in-progress', 'issue edit 171 --add-label in-progress']);
+});
+
+test('issues claim: a gh failure is a warning and exit 0, never a stop', () => {
+  // failure caught: a missing label or a GitHub hiccup fails the build step that runs right after the PR is created
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    { match: '^pr view 12 --json closingIssuesReferences', stdoutJson: { closingIssuesReferences: [ref(170), ref(171)] } },
+    { match: '^issue edit 170 ', code: 1, stderr: "'in-progress' not found" },
+    { match: '^issue edit 171 ', code: 0 },
+  ]);
+  const r = cli(['issues', 'claim', '--pr', '12'], { repo, fake });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.claimed, [171]);
+  assert.equal(r.json.warnings.length, 1);
+  assert.match(r.json.warnings[0], /issue #170.*labels ensure/);
+  const unreadable = cli(['issues', 'claim', '--pr', '12'], { repo, fake: createFakeGh([REPO, { match: '^pr view', code: 1, stderr: 'HTTP 502' }]) });
+  assertExit(unreadable, 0);
+  assert.deepEqual(unreadable.json.claimed, []);
+  assert.match(unreadable.json.warnings[0], /could not read the issues PR #12 closes/);
+});
+
+// ---- issues sweep (#1229) -----------------------------------------------------------------
+
+const prNode = (number, state, closedAt = null, authorAssociation = 'OWNER', over = {}) => ({ number, state, merged: state === 'MERGED', closedAt, authorAssociation, repository: { nameWithOwner: 'acme/widgets' }, author: { login: 'alice' }, ...over });
+const issueNode = (number, prs, labelledAt, labelName = 'in-progress', actor = 'alice') => ({
+  number,
+  state: 'OPEN',
+  closedByPullRequestsReferences: { totalCount: prs.length, nodes: prs },
+  labels: { totalCount: 0, nodes: [] }, // as the post-removal read shows it: the label is off
+  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, actor: { login: actor }, label: { name: labelName } }] : [] },
+});
+// `fresh` maps an issue number to the node the per-issue re-read (right before the removal) answers, `after` the one after the removal; default: the node as listed.
+const GQL_ERROR = { errors: [{ message: 'rate limited' }] };
+// `viewer`: the sweep's own login (null: `gh api user` fails); `addFails`: issue numbers whose `--add-label` edit fails (HTTP 403).
+const sweepWith = (nodes, { fresh = {}, after = {}, viewer = 'sweeper', addFails = [] } = {}) => {
+  const repo = repoWith();
+  const fake = createFakeGh([
+    REPO,
+    viewer === null ? { match: '^api user', code: 1, stderr: 'HTTP 502' } : { match: '^api user', stdout: `${viewer}\n` },
+    ...addFails.map((n) => ({ match: `^issue edit ${n} --add-label`, code: 1, stderr: 'HTTP 403' })),
+    ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJsonSeq: [].concat(fresh[n.number] ?? n, after[n.number] ?? n).map((issue) => (issue === GQL_ERROR ? issue : { data: { repository: { issue } } })) })),
+    { match: '^api -X POST repos/acme/widgets/issues/\\d+/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/issues/1#issuecomment-9' } },
+    { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } } } },
+    { match: '^issue edit ', code: 0 },
+  ]);
+  const r = cli(['issues', 'sweep'], { repo, fake });
+  const posts = fake.calls().filter((c) => c.argv[1] === '-X' && c.argv[2] === 'POST');
+  return { r, edits: fake.lines().filter((l) => l.startsWith('issue edit')), posts: posts.map((c) => ({ route: c.argv[3], body: JSON.parse(c.stdin).body })) };
+};
+const CLOSED = prNode(50, 'CLOSED', '2026-12-01T10:00:00Z');
+const OLD = '2026-11-20T09:00:00Z';
+
+test('issues sweep: releases an issue whose only PR closed unmerged AFTER the label was added (a collaborator\'s PR, a differently capitalised label)', () => {
+  // failure caught: a closed-unmerged PR leaves in-progress on the issue forever, so every pick skips it (or a repo whose label is spelled In-Progress is never swept)
+  const { r, edits } = sweepWith([issueNode(10, [CLOSED], OLD), issueNode(11, [prNode(51, 'CLOSED', '2026-12-01T10:00:00Z', 'COLLABORATOR')], OLD, 'In-Progress')]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json, { ok: true, released: [10, 11], kept: [], warnings: [] });
+  assert.deepEqual(edits, ['issue edit 10 --remove-label in-progress', 'issue edit 11 --remove-label in-progress']);
+});
+
+test('issues sweep: keeps an issue another OPEN PR also closes, one re-claimed after the close, one with no PR, one with a merged PR', () => {
+  // failure caught: the sweep steals a live claim (open sibling PR; a fresh hand claim made after the close; a hand claim before any PR)
+  const { r, edits } = sweepWith([
+    issueNode(11, [CLOSED, prNode(51, 'OPEN')], OLD),
+    issueNode(12, [CLOSED], '2026-12-05T09:00:00Z'),
+    issueNode(13, [], OLD),
+    issueNode(14, [CLOSED, prNode(52, 'MERGED', '2026-12-02T10:00:00Z')], OLD),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.deepEqual(r.json.kept.map((k) => k.issue), [11, 12, 13, 14]);
+  assert.match(r.json.kept[0].why, /open pull request/);
+  assert.match(r.json.kept[1].why, /after the last pull request closed/);
+  assert.match(r.json.kept[2].why, /no pull request/);
+  assert.deepEqual(edits, []);
+});
+
+test('issues sweep: an outside author\'s closed PR never releases a claim (R1-B2/F1); an unreadable closing reference keeps it (R1-B3)', () => {
+  // failure caught: any GitHub user opens a PR with `Closes #N` and closes it, and the unattended sweep strips the owner's hand claim; a null reference hides an open PR
+  const { r, edits } = sweepWith([
+    issueNode(30, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'NONE')], OLD),
+    issueNode(31, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'FIRST_TIME_CONTRIBUTOR'), prNode(51, 'OPEN', null, 'NONE')], OLD),
+    { ...issueNode(32, [CLOSED, null], OLD), closedByPullRequestsReferences: { totalCount: 2, nodes: [CLOSED, null] } },
+    issueNode(33, [CLOSED, { ...prNode(53, 'CLOSED'), state: 'DRAFT_UNKNOWN' }], OLD),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.match(r.json.kept[0].why, /owner, a member or a collaborator/);
+  assert.match(r.json.kept[2].why, /cannot be read/);
+  assert.match(r.json.kept[3].why, /cannot be read/);
+  assert.deepEqual(edits, []);
+});
+
+test('issues sweep: the issue is read again right before its removal; a replacement PR opened since the listing keeps the claim (R1-B1)', () => {
+  // failure caught: a session opens a replacement PR and claims the issue while the sweep works down its list, then the stale listing strips the new claim
+  const { r, edits } = sweepWith(
+    [issueNode(40, [CLOSED], OLD), issueNode(41, [CLOSED], OLD)],
+    { fresh: { 40: issueNode(40, [CLOSED, prNode(60, 'OPEN')], OLD) } },
+  );
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [41]);
+  assert.equal(r.json.kept[0].issue, 40);
+  assert.match(r.json.kept[0].why, /changed since it was listed.*open pull request/);
+  assert.deepEqual(edits, ['issue edit 41 --remove-label in-progress']);
+});
+
+test('issues sweep: a PR of another repository, or a label added by someone other than the closed PR\'s author, keeps the claim (R2-B1/B2)', () => {
+  // failure caught: an owner of some OTHER repo, or a collaborator closing an unrelated PR, makes the sweep strip a hand claim made by a different person
+  const { r, edits } = sweepWith([
+    issueNode(50, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'OWNER', { repository: { nameWithOwner: 'other/elsewhere' } })], OLD),
+    issueNode(51, [CLOSED], OLD, 'in-progress', 'bob'),
+    issueNode(52, [CLOSED], OLD, 'in-progress', null),
+    issueNode(53, [prNode(50, 'CLOSED', '2026-12-01T10:00:00Z', 'COLLABORATOR', { author: { login: 'Bob' } })], OLD, 'in-progress', 'bob'),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [53], 'same person (case-insensitively) claimed and closed: released');
+  assert.match(r.json.kept[0].why, /of this repository/);
+  assert.match(r.json.kept[1].why, /someone other than the author/);
+  assert.match(r.json.kept[2].why, /someone other than the author/);
+  assert.deepEqual(edits, ['issue edit 53 --remove-label in-progress']);
+});
+
+test('issues sweep: the label actor must be the author of the SAME PR that closed after the label (R3-B1)', () => {
+  // failure caught: Alice's PR closes Monday, she re-claims Tuesday, Bob's PR for the same issue closes Wednesday; the close time came from Bob's PR and the author from Alice's, so her live claim was stripped
+  const alice = prNode(50, 'CLOSED', '2026-12-07T10:00:00Z', 'OWNER', { author: { login: 'alice' } });
+  const bob = prNode(51, 'CLOSED', '2026-12-09T10:00:00Z', 'COLLABORATOR', { author: { login: 'bob' } });
+  const aliceLate = prNode(52, 'CLOSED', '2026-12-10T10:00:00Z', 'OWNER', { author: { login: 'alice' } });
+  const { r, edits } = sweepWith([
+    issueNode(60, [alice, bob], '2026-12-08T10:00:00Z', 'in-progress', 'alice'),
+    issueNode(61, [alice, aliceLate], '2026-12-08T10:00:00Z', 'in-progress', 'alice'),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [61], 'Alice has her own PR closed after her label: released');
+  assert.equal(r.json.kept[0].issue, 60);
+  assert.match(r.json.kept[0].why, /someone other than the author/);
+  assert.deepEqual(edits, ['issue edit 61 --remove-label in-progress']);
+});
+
+test('issues sweep: an open PR showing in the read AFTER the removal puts the label back (R2-B3)', () => {
+  // failure caught: a replacement claim lands on the still-labelled issue between the last re-read and the removal, and the sweep leaves the active issue open to picks
+  const open = issueNode(70, [CLOSED, prNode(61, 'OPEN')], OLD);
+  const { r, edits } = sweepWith([issueNode(70, [CLOSED], OLD), issueNode(71, [CLOSED], OLD)], { after: { 70: open } });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [71]);
+  assert.deepEqual(r.json.kept, [{ issue: 70, why: 're-added: an open PR appeared during removal' }]);
+  assert.deepEqual(edits, ['issue edit 70 --remove-label in-progress', 'issue edit 70 --add-label in-progress', 'issue edit 71 --remove-label in-progress']);
+});
+
+test('issues sweep: a post-removal read that is incomplete or throws puts the label back instead of releasing (#1270)', () => {
+  // failure caught: 21 closing PRs of which the second read returns 20 (an unseen one may be open), or a failed second read, and the sweep leaves the issue unlabelled for picks while a live PR may own it
+  const partial = { ...issueNode(80, [CLOSED], OLD), closedByPullRequestsReferences: { totalCount: 21, nodes: Array.from({ length: 20 }, (_, i) => prNode(100 + i, 'CLOSED', '2026-12-01T10:00:00Z')) } };
+  const unreadable = { ...issueNode(81, [CLOSED], OLD), closedByPullRequestsReferences: { totalCount: 2, nodes: [CLOSED, null] } };
+  const { r, edits } = sweepWith(
+    [issueNode(80, [CLOSED], OLD), issueNode(81, [CLOSED], OLD), issueNode(82, [CLOSED], OLD), issueNode(83, [CLOSED], OLD)],
+    { after: { 80: partial, 81: unreadable, 82: GQL_ERROR, 83: { ...issueNode(83, []), closedByPullRequestsReferences: null } } },
+  );
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.deepEqual(r.json.kept.map((k) => k.issue), [80, 81, 82, 83]);
+  for (const k of r.json.kept) assert.match(k.why, /^re-added: the closing pull requests could not be fully read after removal$/);
+  assert.deepEqual(edits.filter((e) => e.includes('--add-label')), [80, 81, 82, 83].map((n) => `issue edit ${n} --add-label in-progress`));
+});
+
+// R2-B3: an add that threw is judged by a re-read of the issue (the third ClaimIssue reply); the replacement PR is by `bob`.
+const afterAddFailure = (reread) => {
+  const open = (n) => issueNode(n, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'bob' } })], OLD);
+  const reply = { on: { ...open(84), labels: { totalCount: 1, nodes: [{ name: 'in-progress' }] } }, off: open(84), throws: GQL_ERROR }[reread];
+  return sweepWith([issueNode(84, [CLOSED], OLD)], { after: { 84: [open(84), reply] }, addFails: [84] });
+};
+
+test('issues sweep: an add that threw is judged by a re-read of the label (R2-B3)', () => {
+  // failure caught: a 403 on the add (label still off) posts "the sweep put the label back" on the issue, a landed add is reported as a release, or a hand claim made after the failure is marked as the sweep's restore
+  const off = afterAddFailure('off');
+  assertExit(off.r, 0);
+  assert.deepEqual(off.r.json.released, [84], 'the label is off: released');
+  assert.deepEqual(off.r.json.kept, []);
+  assert.match(off.r.json.warnings[0], /issue #84 .*failed, the label is off/);
+  assert.deepEqual(off.posts, [], 'no marker for a restore that did not happen');
+  const on = afterAddFailure('on');
+  assertExit(on.r, 0);
+  assert.deepEqual(on.r.json.released, []);
+  assert.deepEqual(on.r.json.kept.map((k) => k.issue), [84], 'the add landed (a timeout after GitHub applied it): kept');
+  assert.deepEqual(on.posts, [], 'whose event the label is cannot be told after a failed add (R3-B1): no marker');
+  assert.match(on.r.json.warnings[0], /without a restore comment/);
+  const unknown = afterAddFailure('throws');
+  assertExit(unknown.r, 0);
+  assert.deepEqual(unknown.r.json.released, []);
+  assert.deepEqual(unknown.r.json.kept, []);
+  assert.match(unknown.r.json.warnings[0], /unknown outcome/);
+  assert.deepEqual(unknown.posts, []);
+});
+
+test('issues sweep: an open PR of the sweep\'s login still gets the marker unless the author rule would count it (R3-B3)', () => {
+  // failure caught: an open same-login PR from another repository, or by an untrusted association, skips the marker, and when it closes the author rule ignores it so the put-back is never released
+  const open = (n, over) => issueNode(n, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'sweeper' }, ...over })], OLD);
+  const nodes = [110, 111, 112, 113].map((n) => issueNode(n, [CLOSED], OLD));
+  // R4-B1: one own PR beside another person's open PR: the own one is released by the author rule when it closes, so no marker
+  const mixed = issueNode(113, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login: 'sweeper' } }), prNode(62, 'OPEN', null, 'OWNER', { author: { login: 'bob' } })], OLD);
+  const { r, posts } = sweepWith(nodes, { after: { 110: open(110, {}), 111: open(111, { repository: { nameWithOwner: 'other/elsewhere' } }), 112: open(112, { authorAssociation: 'NONE' }), 113: mixed } });
+  assertExit(r, 0);
+  assert.deepEqual(posts.map((c) => c.route), ['repos/acme/widgets/issues/111/comments', 'repos/acme/widgets/issues/112/comments'], 'own repository + trusted + sweep login: none needed; 113: an own PR plus another person\'s open PR needs none either');
+});
+
+test('issues sweep: the marker is posted only for a put-back caused by an open PR of ANOTHER login (R2-B1)', () => {
+  // failure caught: a same-login hand claim between the label read and the no-op add is marked as the sweep's restore (an unread-list restore), or a marker is posted where the author rule already releases the put-back
+  const open = (n, login) => issueNode(n, [CLOSED, prNode(61, 'OPEN', null, 'OWNER', { author: { login } })], OLD);
+  const partial = { ...issueNode(100, [CLOSED], OLD), closedByPullRequestsReferences: { totalCount: 21, nodes: [CLOSED] } };
+  const nodes = [issueNode(100, [CLOSED], OLD), issueNode(101, [CLOSED], OLD), issueNode(102, [CLOSED], OLD)];
+  const { r, edits, posts } = sweepWith(nodes, { after: { 100: partial, 101: open(101, 'Sweeper'), 102: open(102, 'bob') } });
+  assertExit(r, 0);
+  assert.deepEqual(edits.filter((e) => e.includes('--add-label')), [100, 101, 102].map((n) => `issue edit ${n} --add-label in-progress`));
+  assert.deepEqual(posts.map((c) => c.route), ['repos/acme/widgets/issues/102/comments'], 'only the other-author open PR gets a marker');
+  assert.equal(r.json.warnings.length, 1, 'the unread list warns; the own-login PR needs no marker and no warning');
+  assert.match(r.json.warnings[0], /issue #100 without a restore comment/);
+  const noLogin = sweepWith([issueNode(102, [CLOSED], OLD)], { after: { 102: open(102, 'bob') }, viewer: null });
+  assertExit(noLogin.r, 0);
+  assert.deepEqual(noLogin.edits.filter((e) => e.includes('--add-label')), ['issue edit 102 --add-label in-progress']);
+  assert.deepEqual(noLogin.posts, [], 'the sweep\'s own login could not be read: no marker');
+});
+
+test('issues sweep: the marker is posted only when the post-removal read shows the label off (R1-B1)', () => {
+  // failure caught: another terminal with the same login hand-claims between the removal and the put-back (or the read fails), the sweep's marker then hides that claim and a later sweep strips it
+  const on = (n) => ({ ...issueNode(n, [CLOSED, prNode(61, 'OPEN')], OLD), labels: { totalCount: 1, nodes: [{ name: 'In-Progress' }] } });
+  const { r, edits, posts } = sweepWith(
+    [issueNode(85, [CLOSED], OLD), issueNode(86, [CLOSED], OLD), issueNode(87, [CLOSED], OLD)],
+    { after: { 85: on(85), 86: GQL_ERROR, 87: { ...issueNode(87, [CLOSED, prNode(61, 'OPEN')], OLD), labels: { totalCount: 21, nodes: [] } } } },
+  );
+  assertExit(r, 0);
+  assert.deepEqual(edits.filter((e) => e.includes('--add-label')), [85, 86, 87].map((n) => `issue edit ${n} --add-label in-progress`), 'the label is put back in every case');
+  assert.deepEqual(posts, [], 'label already on, read failed, label list partial: no marker');
+  assert.equal(r.json.warnings.length, 3);
+  assert.match(r.json.warnings[0], /without a restore comment/);
+});
+
+test('issues sweep: a restore posts exactly ONE comment that starts with the marker (#1271)', () => {
+  // failure caught: a restored label has no marker, so every later sweep reads the sweep's own LABELED event as a fresh claim
+  const open = issueNode(70, [CLOSED, prNode(61, 'OPEN')], OLD);
+  const { r, posts } = sweepWith([issueNode(70, [CLOSED], OLD), issueNode(71, [CLOSED], OLD)], { after: { 70: open } });
+  assertExit(r, 0);
+  assert.deepEqual(r.json.warnings, []);
+  assert.equal(posts.length, 1, 'only the restored issue gets a comment');
+  assert.equal(posts[0].route, 'repos/acme/widgets/issues/70/comments');
+  assert.ok(posts[0].body.startsWith('<!-- claude-pipeline:claim-restored -->\n'));
+});
+
+// A restored claim as the next sweep reads it: alice claimed (OLD) and her PR closed, the sweep restored the label as `restorer` at RESTORED, bob's replacement PR closed after that.
+const RESTORED = '2026-12-03T10:00:00Z';
+const MARKER = '<!-- claude-pipeline:claim-restored -->';
+const restoredNode = (number, { prs, comment, restorer = 'alice' } = {}) => ({
+  ...issueNode(number, prs ?? [CLOSED, prNode(51, 'CLOSED', '2026-12-05T10:00:00Z', 'COLLABORATOR', { author: { login: 'bob' } })], OLD),
+  timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [
+    { createdAt: OLD, actor: { login: 'alice' }, label: { name: 'in-progress' } },
+    { createdAt: RESTORED, actor: { login: restorer }, label: { name: 'in-progress' } },
+  ] },
+  comments: { nodes: comment === undefined ? [] : [{ createdAt: '2026-12-03T10:00:05Z', author: { login: 'alice' }, body: `${MARKER}\nput back`, ...comment }] },
+});
+
+test('issues sweep: a label event the sweep restored (same-login marker comment just after it) is judged by the earlier claim (#1271)', () => {
+  // failure caught: the sweep's restore is taken as the newest claim; bob's replacement PR then fails the author check (or the restore reads as a fresh claim) and the issue stays labelled forever
+  const { r, edits } = sweepWith([
+    restoredNode(90, { comment: {} }),
+    restoredNode(91, { prs: [CLOSED], comment: {} }),
+    restoredNode(92, { comment: { author: { login: 'ALICE' }, body: `${MARKER} no newline needed` } }),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, [90, 91, 92], '90: replacement PR by bob after the restore; 91: no replacement PR at all (inconclusive-read restore); 92: login compared case-insensitively');
+  assert.deepEqual(edits, [90, 91, 92].map((n) => `issue edit ${n} --remove-label in-progress`));
+});
+
+test('issues sweep: a marker that is not the restore\'s own does not hide a claim (#1271 deny)', () => {
+  // failure caught: on a public repo anyone comments the marker and the sweep strips a live claim (another login, a late or early marker, text before the marker, a bad time)
+  const { r, edits } = sweepWith([
+    restoredNode(93, { comment: { author: { login: 'mallory' } } }),
+    restoredNode(94, { comment: { createdAt: '2026-12-03T10:03:00Z' } }),
+    restoredNode(95, { comment: { createdAt: '2026-12-03T09:59:59Z' } }),
+    restoredNode(96, { comment: { body: `see ${MARKER}` } }),
+    restoredNode(97, { comment: { createdAt: 'not a time' } }),
+  ]);
+  assertExit(r, 0);
+  assert.deepEqual(r.json.released, []);
+  assert.equal(r.json.kept.length, 5);
+  assert.deepEqual(edits, []);
+});
+
+test('issues sweep: a GitHub error is a warning and exit 0; a failed removal does not stop the next issue', () => {
+  // failure caught: a rate limit or a missing label makes the sweep (and the LaunchAgent run that calls it) fail instead of warn
+  const down = cli(['issues', 'sweep'], { repo: repoWith(), fake: createFakeGh([REPO, { match: 'ClaimSweep', code: 1, stderr: 'HTTP 502' }]) });
+  assertExit(down, 0);
+  assert.deepEqual(down.json.released, []);
+  assert.match(down.json.warnings[0], /could not list the claimed issues/);
+  const nodes = [issueNode(20, [CLOSED], OLD), issueNode(21, [CLOSED], OLD)];
+  const partial = cli(['issues', 'sweep'], {
+    repo: repoWith(),
+    fake: createFakeGh([REPO, { match: '^issue edit 20 ', code: 1, stderr: 'HTTP 403' }, { match: '^issue edit 21 ', code: 0 },
+      ...nodes.map((n) => ({ match: `ClaimIssue.* number=${n.number}$`, stdoutJson: { data: { repository: { issue: n } } } })),
+      { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes } } } } }]),
+  });
+  assertExit(partial, 0);
+  assert.deepEqual(partial.json.released, [21]);
+  assert.match(partial.json.warnings[0], /issue #20/);
 });
 
 // ---- preflight ------------------------------------------------------------------------------
@@ -197,10 +517,11 @@ function stateRepo() {
   return repo;
 }
 
-const commentWorld = (existing = []) => createFakeGh([
+// `reads`: one comment list per read of the PR's comments (the last repeats), for a test where the comment changes between two reads
+const commentWorld = (existing = [], reads) => createFakeGh([
   REPO, ME,
   { match: '^pr view 4 --json', stdoutJson: { title: 'Add widget', headRefName: 'feat/w', baseRefName: 'main', headRefOid: 'a'.repeat(40) } },
-  { match: 'issues/4/comments --paginate', stdoutJson: existing },
+  { match: 'issues/4/comments --paginate', ...(reads ? { stdoutJsonSeq: reads } : { stdoutJson: existing }) },
   { match: '^api -X PATCH repos/acme/widgets/issues/comments/(\\d+) ', stdoutJson: { id: 21, html_url: 'https://x/21' } },
   { match: '^api -X POST repos/acme/widgets/issues/4/comments ', stdoutJson: { id: 77, html_url: 'https://x/77' } },
 ]);
@@ -250,6 +571,22 @@ test('comment summary: passes outcome and built text into the body', () => {
   assertExit(cli(['comment', '--pr', '4', '--kind', 'summary'], { repo, fake: commentWorld() }), 2);
 });
 
+// Failure caught (#1202 review, R7-B1): the writer calls a function `sections` with the fresh comment read, so `P comment --kind summary` passing `(room) => …` directly got that object as `room`: every list
+// longer than the omission note was cut to the note even with plenty of room.
+test('comment summary: a list that fits easily is posted whole, not cut to the omission note (#1202)', () => {
+  const repo = repoWith();
+  const items = Array.from({ length: 6 }, (_, i) => ({
+    id: `R1-B${i + 1}`, round: 1, bucket: 'BLOCKING', category: 'logic', title: `finding ${i + 1}`, file: 'src/a.js', line: 10, detail: 'd', codexReasoning: 'c', testable: false, fingerprint: `fp-${i}`,
+    judge: null, test: { status: 'none', evidence: '' }, arbiter: null, final: { decision: 'REJECT', by: 'judge', needsHuman: false, reason: `not a bug ${'x'.repeat(100)}` }, implemented: false, followupIssue: null,
+  }));
+  saveState(repo.dir, addRound(emptyState({ repo: 'acme/widgets', pr: 4, branch: 'feat/x' }), { n: 1, fromHead: 'f', toHead: 't', contentHashAtToHead: 'h', items }));
+  const fake = commentWorld();
+  assertExit(cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'merged', '--built', 'Added the widget'], { repo, fake }), 0);
+  const body = JSON.parse(fake.calls().find((c) => c.argv.includes('POST')).stdin).body;
+  for (let i = 1; i <= 6; i++) assert.match(body, new RegExp(`finding ${i}\\b`), `entry ${i} is listed`);
+  assert.doesNotMatch(body, /to fit GitHub's comment size limit/);
+});
+
 test('comment summary: keeps the run record a checkpoint wrote (tasks survive) and PATCHes the one comment', () => {
   const repo = stateRepo();
   const rec = applyCheckpoint(emptyRecord({ repo: 'acme/widgets', pr: 4, branch: 'feat/w', baseRef: 'main' }), {
@@ -268,6 +605,24 @@ test('comment summary: keeps the run record a checkpoint wrote (tasks survive) a
   const odd = cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'wild'], { repo, fake: commentWorld(existing()) });
   assertExit(odd, 0);
   assert.equal(odd.json.warnings.length, 1);
+});
+
+// Failure caught (#1259): `P comment --kind summary` re-rendered the sections without the ready-PR push line `P summary` wrote last, so the heads it named were lost and a later `P summary` with a
+// quieter CI check had nothing to carry. The line comes from the writer's re-read, not the first read: a head a concurrent `P summary` added in between is kept too.
+test('comment summary: keeps the ready-PR push line from the writer\'s re-read, and adds none when there was none (#1259)', () => {
+  const repo = stateRepo();
+  const rec = emptyRecord({ repo: 'acme/widgets', pr: 4, branch: 'feat/w', baseRef: 'main' });
+  const oneHead = readyLine(['0123456789ab']);
+  const twoHeads = readyLine(['0123456789ab', 'fedcba987654']);
+  const comment = (sections) => ({ id: 21, body: `${MARKERS.summary}\n\n${sections}\n\n${encodeRecord(rec)}`, user: { login: 'me' } });
+  const sentBody = (...reads) => {
+    const fake = commentWorld([], reads.map((sections) => [comment(sections)]));
+    assertExit(cli(['comment', '--pr', '4', '--kind', 'summary', '--outcome', 'awaiting-owner-merge'], { repo, fake }), 0);
+    const body = JSON.parse(fake.calls().find((c) => c.argv.includes('PATCH')).stdin).body;
+    return body.replace(/\n*<!-- claude-pipeline:record:[A-Za-z0-9+/=]+ -->\s*$/, '');
+  };
+  assert.ok(sentBody(`### Outcome\n\n**merged**\n\n${oneHead}`, `### Outcome\n\n**merged**\n\n${twoHeads}`).endsWith(`\n\n${twoHeads}`), 'the re-read two-head line is the last line of the sections');
+  assert.doesNotMatch(sentBody('### Outcome\n\n**merged**'), /Pushed to the ready PR/);
 });
 
 test('comment blocked: renders from .verify/report.json', () => {
