@@ -208,6 +208,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
     "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
+    "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -245,6 +246,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline protect --apply' docs | xargs -I{} sh -c '{}'", // R3-F1: a fan-out runs each match
     "git grep -h -o 'pipeline db-refs set x' docs | parallel sh -c {}",
     "git log --output=/dev/stdout --grep='pipeline protect --apply' | sh",
+    // R4-B1 / R4-F1: any later command can read the file git wrote, or the text a substitution / group / exec redirect captured: one rule, no shapes
+    "git grep -h -o 'pipeline protect --apply' docs > f && cat f | sh",
+    "git grep -h -o 'pipeline protect --apply' docs > f && bash f",
+    "git grep -h -o 'pipeline protect --apply' docs > f && . f",
+    "git grep -h -o 'pipeline db-refs set x' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline protect --apply' docs)\"",
+    "{ git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
+    "exec > f; git grep -h -o 'pipeline protect --apply' docs; sh f",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

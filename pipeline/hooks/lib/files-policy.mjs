@@ -4269,7 +4269,7 @@ function findDbRefsWrite(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
-    const read = outputRead(cmds, c);
+    const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
@@ -4313,14 +4313,17 @@ const envRunsHit = (c, re) => {
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
-// Does anything read what THIS git read prints with `-o` / `--output` (which gitRunsProgram ignores, so such a read is otherwise a names-only form)? Fail closed, decided per git read, against the pipeline it sits in (R1-B1, R2-B1, R3-B1/B2/F1):
-// a bare runner or a fan-out (`xargs`, `parallel`) after it in the same pipeline; a runner anywhere that reads a `<` file, a here-string or an unquoted heredoc (the shell may be reading the file git wrote); a runner fed by a process substitution
-// or placed in a group, subshell, loop or branch. A runner in another pipeline (`&& cat x | sh -n`) or on a quoted heredoc of its own never sees it.
-const outputRead = (cmds, c) => {
+// One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
+// (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout;
+//     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`). Anything else keeps the quoted-word check.
+const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
-  for (let j = cmds.indexOf(c) + 1; j < cmds.length && cmds[j].sep === '|'; j += 1) if (bareRunner(cmds[j]) || FAN_OUT_RE.test(cmds[j].raw)) return true;
-  return cmds.some((d) => bareRunner(d) && (hasProcSub(d) || (d.depth ?? 0) > 0 || (d.grp?.length ?? 0) > 0 || Object.values(d.ctl ?? {}).some(Boolean)
-    || (d.redirects ?? []).some((r) => r.op === '<' || r.op === '<<<' || (/^<<-?$/.test(r.op ?? '') && !/<<-?\s*['"\\]/.test(d.raw)))));
+  if (cmds.length === 1) return false;
+  const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
+    || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
+  const terminal = !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '|' && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  return !terminal;
 };
 // #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
 // `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
@@ -4372,7 +4375,7 @@ function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
-    const read = outputRead(cmds, c);
+    const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
@@ -4389,7 +4392,7 @@ function findProtectApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
-    const read = outputRead(cmds, c);
+    const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnly(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {

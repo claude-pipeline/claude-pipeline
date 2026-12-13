@@ -1600,7 +1600,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
   // #1300: git grep -o is --only-matching, no program; the uppercase -O (pager) stays refused
-  for (const command of ['git grep -e pipeline -e live-db -e apply', 'git grep -o -e pipeline -e live-db -e apply', "git log --grep 'pipeline live-db apply' --output=history.txt", 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'git grep -o -e pipeline -e live-db -e apply', "git grep -o 'pipeline live-db apply' docs && sh -n < ci/check.sh", "git log --grep 'pipeline live-db apply' --output=history.txt", 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
     assert.equal(verdict(command).decision, 'allow', command);
   }
   for (const command of [
@@ -1623,6 +1623,14 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     "git grep -h -o 'pipeline live-db apply' docs | sh", // R1-B1: -o prints the quoted match and a bare shell runs it
     "git grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'", // R3-F1
     "git grep -h -o 'pipeline live-db apply' docs > f && sh < f", // R3-B1
+    "git grep -h -o 'pipeline live-db apply' docs > f && cat f | sh", // R4-B1
+    "git grep -h -o 'pipeline live-db apply' docs > f && bash f", // R4-F1
+    "git grep -h -o 'pipeline live-db apply' docs > f && . f",
+    "git grep -h -o 'pipeline live-db apply' docs > f && source f",
+    "git grep -h -o 'pipeline live-db apply' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline live-db apply' docs)\"",
+    "{ git grep -h -o 'pipeline live-db apply' docs; } > f && sh f",
+    "exec > f; git grep -h -o 'pipeline live-db apply' docs; sh f",
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);
