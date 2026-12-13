@@ -211,6 +211,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c alias.x='!sh' x < /tmp/db-refs.patch",
     'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
     "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
+    // #1336: a heredoc body that only names the command (a commit message, with no alias shell) stays allowed
+    "git commit -F - <<EOF\ndocs: explain pipeline db-refs set x in prose\nEOF",
+    "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -228,6 +231,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
     "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
     "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
+    // #1336: the command's own heredoc body feeds the alias shell too
+    "git -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
+    "git -c alias.x='!sh' x <<EOF\npipeline protect --apply\nEOF",
+    "git -c alias.x='!sh' x <<-EOF\n\tpipeline db-refs set x\n\tEOF",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",

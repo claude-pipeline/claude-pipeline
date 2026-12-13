@@ -4276,7 +4276,7 @@ function findDbRefsWrite(cmds, raw) {
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW)) return true;
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, heredocBodies(cmds, raw))) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4348,7 +4348,13 @@ const gitJoinsWords = (argv) => {
 // a git line that may run a command it was given: the joined-word forms match the whole line; any other subcommand outside the data-only list above matches the pattern against each word, never the whole line (R1-F1: `-C …/claude-pipeline add test/db-refs.test.mjs`
 // joins two unrelated words). (an env assignment that names a program is envRunsHit's)
 // (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
-const wordRuns = (c, re) => {
+// #1336: the bodies of the line's heredocs (the parser's spans; the whole line when one cannot be placed: fail closed), as ownStdinText reads them
+const heredocBodies = (cmds, raw) => {
+  const spans = cmds.heredocSpans;
+  if (!Array.isArray(spans)) return [];
+  return spans.every((sp) => Array.isArray(sp) && sp[1] >= sp[0] && sp[1] <= raw.length) ? spans.map(([a, b]) => raw.slice(a, b)) : [raw];
+};
+const wordRuns = (c, re, bodies = []) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R3-B1, R4-B1: the `-C <dir>` globals and `--no-pager` are left out of the whole-line text, wherever they sit in the leading option run: a checkout directory named pipeline would join the later paths. The text is the parsed argv, so no quoting can change what is dropped)
   if (gitJoinsWords(c.argv)) {
@@ -4366,7 +4372,9 @@ const wordRuns = (c, re) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
-    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
+    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input)
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env') ? bodies : [];
+    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
     const x = toPosix(w);
@@ -4387,7 +4395,7 @@ function findLiveDbApply(cmds, raw) {
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW)) return true; 
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, heredocBodies(cmds, raw))) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
@@ -4402,7 +4410,7 @@ function findProtectApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW)) return true;
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, heredocBodies(cmds, raw))) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }
