@@ -217,3 +217,49 @@ test('Phase 3b: editing or deleting an existing comment by hand is refused', () 
     assert.equal(decide(cmd), 'allow', cmd);
   }
 });
+
+// #663: a body file the line writes itself (a quoted heredoc, `cat > F <<'EOF'`) before the gh command that posts it. The text is known
+// from the line, so it is judged; the old refusal ("may be written earlier on this line") stopped the plain, safe way to write a body.
+const BF = '/tmp/ew-663-body/body.md';
+const heredoc = (text, q = "'") => `cat > ${BF} <<${q}EOF${q}\n${text}\nEOF\n`;
+const GH_SITES = [
+  (f) => `gh issue create -R o/r --title t --body-file ${f}`,
+  (f) => `gh pr comment 5 --body-file ${f}`,
+  (f) => `gh pr create -R o/r --title t -F ${f}`,
+  (f) => `gh api repos/o/r/issues/5/comments --input ${f}`,
+  (f) => `gh api repos/o/r/issues/5/comments -F body=@${f}`,
+];
+
+test('#663: a body file written by a quoted heredoc earlier on the line is allowed when its text is clean', () => {
+  // catches: the guard refusing every `cat > F <<'EOF' ... EOF` then `gh ... --body-file F`, so agents cannot post a multi-line body
+  for (const site of GH_SITES) assert.equal(decide(heredoc('some text\nmore text') + site(BF)), 'allow', site(BF));
+  // (also when the file is written by printf, and chained with &&)
+  assert.equal(decide(`printf 'plain body' > ${BF} && gh pr comment 5 --body-file ${BF}`), 'allow');
+});
+
+test('#663: a body file written earlier on the line is still refused when its text may hold a marker or cannot be known', () => {
+  const marked = [
+    heredoc(MARKER), // (the text holds the review-complete marker)
+    heredoc('<!-- claude-pipeline:triage v1 -->'), // (the triage marker)
+    `printf '${MARKER}' > ${BF}\n`, // (printf before it)
+    `printf 'claude-pipeline:review-' > ${BF}\nprintf 'complete' >> ${BF}\n`, // (a marker split over an append)
+    heredoc('plain') + `printf '${MARKER}' >> ${BF} &\n`, // (a backgrounded append with a marker)
+    heredoc('plain') + `printf '${MARKER}' >> ${BF}\n`, // (an appending write with a marker)
+  ];
+  const unknown = [
+    heredoc('hi $(date)', ''), // (an unquoted heredoc: the shell fills in the text)
+    heredoc('hi $USER', ''),
+    `eval "$BUILD"\n${heredoc('plain')}`.replace(`cat > ${BF}`, `cat > ${BF}.other`), // (an eval that may write the file; the heredoc names another file)
+    `somecmd --out ${BF}\n`, // (a program the guard does not model, handed the file name)
+    `${heredoc('plain')}eval "$BUILD"\n`, // (an eval between the write and the post may rewrite the file)
+  ];
+  for (const w of [...marked, ...unknown]) {
+    for (const site of GH_SITES) assert.equal(decide(w + site(BF)), 'deny', `${w} | ${site(BF)}`);
+  }
+});
+
+test('#663: a marker written to the body file AFTER the gh command is not what is posted', () => {
+  // catches: over-refusing a later write (the body is read before it exists), which would keep the old refusal for ordinary chains
+  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\nprintf '${MARKER}' >> ${BF}`), 'deny'); // (the marker is on the line itself: refused as any marker text)
+  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\nrm ${BF}`), 'allow');
+});

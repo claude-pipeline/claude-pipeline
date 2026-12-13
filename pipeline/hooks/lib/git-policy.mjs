@@ -835,11 +835,19 @@ function gatherBody(flags, dir, ctx) {
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
+  // The texts a body file may hold when the request is sent: its text now, or (#663) every text an earlier command on the line may put there
+  // (a case apiReviewMarkerVerdict refuses when they cannot be worked out: the old read stays, and its check of the write runs after).
   const fromFile = (p) => {
     files.push(p);
+    const named = dir !== null && !/^~|[*?[\]{}]/.test(p) && !DYNAMIC.test(p);
+    const built = named ? earlierWrittenTexts(ctx, path.resolve(dir, p)) : undefined;
+    if (Array.isArray(built)) {
+      for (const t of built) text += `\n${t}`;
+      return built;
+    }
     if (dir !== null) countScript(ctx.budget); // a file read like any other (its size is up to 1 MB), so it is counted
     const t = dir === null ? null : ctx.readText(path.resolve(dir, p));
-    if (typeof t === 'string') { text += `\n${t}`; return t; }
+    if (typeof t === 'string') { text += `\n${t}`; return [t]; }
     unknown = true;
     return null;
   };
@@ -853,18 +861,20 @@ function gatherBody(flags, dir, ctx) {
       const key = eq < 0 ? f.value : f.value.slice(0, eq);
       let value = eq < 0 ? '' : f.value.slice(eq + 1);
       const at = typed ? /^@(.+)$/.exec(value) : null;
-      if (at) value = fromFile(at[1]) ?? '';
-      fields.push({ key, value, written: f.value }); // (written: the flag as on the line, before any @file was read)
-      if (key === 'query') queries.push(value);
+      const values = at ? (fromFile(at[1]) ?? ['']) : [value];
+      for (const v of values) {
+        fields.push({ key, value: v, written: f.value }); // (written: the flag as on the line, before any @file was read)
+        if (key === 'query') queries.push(v);
+      }
     } else if (!f.short && f.name === 'input') {
       if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
-      const t = fromFile(f.value);
-      if (t === null) continue;
-      try {
-        const j = JSON.parse(t);
-        for (const o of Array.isArray(j) ? j : [j]) if (o && typeof o.query === 'string') queries.push(o.query);
-        for (const [k, v] of Object.entries(Array.isArray(j) ? {} : (j && typeof j === 'object' ? j : {}))) if (typeof v === 'string') fields.push({ key: k, value: v });
-      } catch { queries.push(t); }
+      for (const t of fromFile(f.value) ?? []) {
+        try {
+          const j = JSON.parse(t);
+          for (const o of Array.isArray(j) ? j : [j]) if (o && typeof o.query === 'string') queries.push(o.query);
+          for (const [k, v] of Object.entries(Array.isArray(j) ? {} : (j && typeof j === 'object' ? j : {}))) if (typeof v === 'string') fields.push({ key: k, value: v });
+        } catch { queries.push(t); }
+      }
     }
   }
   return { text, unknown, fields, queries, files };
@@ -1241,6 +1251,25 @@ const SHORT_FLAGS = {
   'issue edit': { text: 'btF', value: 'Rm', bool: '' },
   'issue close': { text: 'c', value: 'Rr', bool: '' },
 };
+// A body file an earlier command on the line writes (#663: `cat > F <<'EOF' ... EOF` then `gh ... --body-file F`). undefined: no write reaches it
+// (read the file as it is). An array: every text the file may hold when gh reads it, with the text on disk now as one (the caller judges each).
+// null: written, but with a text that cannot be worked out (run time, an unmodelled command that may write or rewrite it, a rewrite of other
+// files): refused. As for a script file (judgeScript): `own` is the line's writes the guard places; `any` also counts a target only known
+// at run time and every command we do not model before this one (`exists` false: even a file that is on disk may be rewritten by one), and
+// must add nothing to `own`.
+function earlierWrittenTexts(ctx, abs) {
+  const frames = ctx.writeFrames ?? [];
+  const opts = { readText: ctx.readText };
+  const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
+  const own = writtenTo(frames, abs, { ...opts, exists: ctx.pathExists, ignoreUnmodelled: true });
+  if (any === null && own === null) return undefined;
+  // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
+  if (frames.some((f) => !Array.isArray(f.cmds?.heredocSpans) || f.cmds.heredocSpans.some((s) => !s[2]))) return null;
+  if (own === null || any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false }) !== JSON.stringify({ ...own, viaUnmodelled: false })) return null;
+  countScript(ctx.budget);
+  return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q));
+}
+
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
   if (!(TEXT_VERBS[group] ?? []).includes(verb)) return null;
   // (Phase 3b, Fable attacker pass: the pipeline's comments are the agent login's own, so `--edit-last` / `--delete-last` may blank or delete the
@@ -1317,9 +1346,12 @@ function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
     if (/^~|[*?[\]{}]/.test(file)) return deny(`the body file name ${file} is expanded by the shell (~, a glob or a brace list), so which file is posted cannot be verified for the pipeline markers (review-complete, triage). Name the file literally.`);
     if (dir === null) return deny('cannot tell which directory this runs in, so the body file cannot be checked for the pipeline markers (review-complete, triage). Use an absolute path, or chain the cd with &&.');
     const abs = path.resolve(dir, file);
-    // a body file an earlier command on this line wrote (or may have written) holds text that does not exist yet: refused
-    if (writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: ctx.ignoreUnmodelled === true }) !== null) {
-      return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+    // a body file an earlier command on this line wrote holds text that does not exist yet: judged on the texts the line puts there; refused when they cannot be worked out
+    const built = earlierWrittenTexts(ctx, abs);
+    if (built !== undefined) {
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built.some((t) => mentionsReviewMarker(t))) return deny(REVIEW_MARKER_DENIED);
+      continue;
     }
     countScript(ctx.budget);
     // (fail closed: a file that is missing, not a regular file, too large or unreadable cannot be checked)
@@ -1362,8 +1394,10 @@ function apiReviewMarkerVerdict(ep, rawEp, haystack, body, dir, ctx) {
   for (const file of body.files) {
     if (/^~|[*?[\]{}]/.test(file) || DYNAMIC.test(file)) return deny(`the input file name ${file} is expanded by the shell, so which file is sent cannot be verified for the pipeline markers (review-complete, triage). Name the file literally.`);
     if (dir === null) return deny('cannot tell which directory this runs in, so the input file cannot be checked for the pipeline markers (review-complete, triage). Use an absolute path, or chain the cd with &&.');
-    if (writtenTo(ctx.writeFrames, path.resolve(dir, file), { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: ctx.ignoreUnmodelled === true }) !== null) {
-      return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+    const built = earlierWrittenTexts(ctx, path.resolve(dir, file));
+    if (built !== undefined) {
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built.some((t) => mentionsReviewMarker(t) || mentionsReviewMarker(decodeUnicodeEscapes(t)))) return deny(REVIEW_MARKER_DENIED);
     }
   }
   // Whether the query word holds an expansion is the shell parser's fact (cmd.litWords: the words without one), never a search of
