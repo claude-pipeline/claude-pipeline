@@ -344,7 +344,7 @@ test('a lease file that is a symlink is unreadable (live), POSIX only', { skip: 
   fs.mkdirSync(w.dir, { recursive: true });
   const target = path.join(w.root, 'elsewhere.json');
   fs.writeFileSync(target, JSON.stringify({ version: 1, sessionId: 'sym', pid: null, pidStart: null, leases: {} }));
-  fs.symlinkSync(target, path.join(w.dir, 'sym.json'));
+  fs.symlinkSync(target, path.join(w.dir, 'sym--v3.json')); // our own session's file
   const scan = w.scan();
   assert.equal(scan.unreadable.length, 1);
   assert.match(scan.unreadable[0].why, /not a regular file/);
@@ -453,9 +453,11 @@ test('a version-1 lease with no host (written before this field) is still judged
   assert.equal(w.scan().live.length, 0);
   assert.equal(w.scan().unreadable.length, 0, 'the old shape is still read');
   w.procs.set(500, START_A);
+  const legacyBytes = fs.readFileSync(path.join(w.dir, 'sess-one.json'), 'utf8');
   await open(w, 500, wt);
-  assert.equal(readFile(w.dir, 'sess-one').version, 3, 'a write by this code rewrites an old file as version 3');
-  assert.deepEqual(files(w.dir), ['sess-one--v3.json'], 'in <id>--v3.json, and the legacy <id>.json is gone');
+  assert.equal(readFile(w.dir, 'sess-one').version, 3, 'a write by this code is version 3, in <id>--v3.json');
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json', 'sess-one.json']);
+  assert.equal(fs.readFileSync(path.join(w.dir, 'sess-one.json'), 'utf8'), legacyBytes, 'the legacy file is never rewritten');
 });
 
 test('a session whose process is gone stays live while a detached job runs in its worktree (and is not swept)', async (t) => {
@@ -744,14 +746,12 @@ test('a marker whose pid ps cannot confirm is uncertain (live, unchecked, with t
 
 // ---- the session file name: <id>--v3.json beside an older CLI's <id>.json ---------------------------------------------------------------
 
-const oldOpen = (w, pid, wt) => OLD.openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...w.as(pid) });
-
 test('an older close of generation A cannot delete a newer version-3 generation B of the same session (nor its sibling worktree leases)', async (t) => {
   const w = world(t);
   w.session(500, 'sess-one');
   const wt = w.wt('a');
   const sibling = w.wt('sibling');
-  const a = await oldOpen(w, 500, wt); // an older install opened A (writes sess-one.json, version 1)
+  const a = await open(w, 500, wt); // generation A, in sess-one--v3.json
   assert.equal((await closeLease({ worktree: wt, generation: a.generation, ...w.as(500) })).closed, true); // this code closes A ...
   const b = await open(w, 500, wt); // ... and the session resumes: generation B
   await open(w, 500, sibling);
@@ -780,28 +780,116 @@ test('an older reader lists the version-3 file as unreadable (live) and its swee
   assert.equal(fs.readFileSync(file, 'utf8'), before, 'untouched');
 });
 
-test('a legacy <id>.json version-1 file is still read, listed once beside <id>--v3.json, and migrated by the next write without losing a lease', async (t) => {
+// This code writes only <id>--v3.json for a session and treats a legacy <id>.json as a holder of its own: never merged, rewritten or deleted because of the other file.
+const legacyOpen = async (w, pid, wt) => OLD.openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...w.as(pid) });
+const wtsOf = (entries) => entries.map((e) => e.worktree).sort();
+const real = (...wts) => wts.map((d) => fs.realpathSync.native(d)).sort();
+
+test('R5-B1: a scan during a concurrent close of the v3 lease still sees the other live legacy lease', async (t) => {
   const w = world(t);
   w.session(500, 'sess-one');
-  const wtA = w.wt('a');
-  const wtB = w.wt('b');
-  const wtC = w.wt('c');
-  const a = await oldOpen(w, 500, wtA);
-  assert.deepEqual(files(w.dir), ['sess-one.json']);
-  assert.equal(w.scan().live.length, 1, 'the legacy file is read');
-  const b = await open(w, 500, wtB); // this code's write: v3 file with A merged in, legacy file gone
-  assert.deepEqual(files(w.dir), ['sess-one--v3.json']);
-  assert.deepEqual(Object.values(readFile(w.dir, 'sess-one').leases).map((l) => l.generation).sort(), [a.generation, b.generation].sort());
-  // An older install writes the legacy file again (a lease on C) while the version-3 file exists: one holder, both files' leases, none counted twice.
-  const c = await oldOpen(w, 500, wtC);
+  const wtLegacy = w.wt('legacy');
+  const wtNew = w.wt('new');
+  await legacyOpen(w, 500, wtLegacy);
+  await open(w, 500, wtNew);
   assert.deepEqual(files(w.dir), ['sess-one--v3.json', 'sess-one.json']);
-  assert.equal(w.scan().live.length, 3);
-  assert.equal(w.scan().unreadable.length, 0);
-  // Closing one lease writes the merged record to the version-3 file and removes the legacy one.
-  assert.equal((await closeLease({ worktree: wtB, generation: b.generation, ...w.as(500) })).closed, true);
+  // The scan has listed both files when a close removes the v3 one (its last lease). Catches: a scan that reads the two files of a session as one holder, one after the other,
+  // and drops the session ("removed since the listing") when the first read finds nothing, hiding the live legacy lease.
+  const realList = fs.readdirSync;
+  let fired = false;
+  fs.readdirSync = function (dirArg, ...rest) {
+    const names = realList.call(this, dirArg, ...rest);
+    if (!fired && dirArg === w.dir) { fired = true; fs.rmSync(path.join(w.dir, 'sess-one--v3.json')); }
+    return names;
+  };
+  let scan;
+  try { scan = w.scan(); } finally { fs.readdirSync = realList; }
+  assert.equal(fired, true);
+  assert.deepEqual(wtsOf(scan.live), real(wtLegacy));
+  assert.equal(scan.unreadable.length, 0);
+});
+
+test('R5-B1: closing the v3 lease never touches the other legacy leases of the session: a scan beside it still sees them live', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wtLegacy = w.wt('legacy');
+  const wtNew = w.wt('new');
+  await legacyOpen(w, 500, wtLegacy);
+  const n = await open(w, 500, wtNew);
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json', 'sess-one.json']);
+  assert.equal((await closeLease({ worktree: wtNew, generation: n.generation, ...w.as(500) })).closed, true);
+  assert.deepEqual(files(w.dir), ['sess-one.json'], 'only the v3 file went');
+  assert.deepEqual(wtsOf(w.scan().live), real(wtLegacy));
+});
+
+test('R5-B2: a legacy v1 lease and a v3 lease of one session with different pids are each judged by their own pid', async (t) => {
+  const w = world(t);
+  const wtOld = w.wt('old');
+  const wtNew = w.wt('new');
+  w.session(100, 'sess-one');
+  await legacyOpen(w, 100, wtOld); // an older CLI under pid 100
+  w.procs.delete(100); // pid 100 is gone; the session resumed under pid 200 (same id)
+  w.records.delete(100);
+  w.session(200, 'sess-one', START_B);
+  await open(w, 200, wtNew); // this code, pid 200
+  const scan = w.scan();
+  // Catches: the legacy lease merged into the v3 record and judged by pid 200, so a dead lease reads live (or the reverse: v3 judged by 100 and swept with both files).
+  assert.deepEqual(wtsOf(scan.live), real(wtNew));
+  assert.deepEqual(wtsOf(scan.dead), real(wtOld));
+  const swept = await sweepDeadLeases(w.as(null));
+  assert.deepEqual(wtsOf(swept.removed), real(wtOld));
+  assert.deepEqual(files(w.dir), ['sess-one--v3.json'], 'the fully dead legacy v1 file goes (as before #1240); the live v3 file stays');
+});
+
+test('R5-B3: an unreadable legacy file beside a readable v3 is reported unreadable and survives a sweep that removes the expired v3', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  await open(w, 500, w.wt('a'));
+  fs.writeFileSync(path.join(w.dir, 'sess-one.json'), '{ not json'); // an older CLI's file we cannot read
+  w.procs.delete(500);
+  const later = { now: T0 + 7 * HOUR };
+  const scan = w.scan(later);
+  assert.deepEqual(scan.unreadable.map((u) => u.file), [path.join(w.dir, 'sess-one.json')], 'reported, not hidden by the readable sibling');
+  assert.equal(blocking(scan).length, 1);
+  assert.equal(scan.dead.length, 1, 'the v3 lease is expired');
+  // Catches: the sweep removed both files because the readable one was dead.
+  const swept = await sweepDeadLeases(w.as(null, later));
+  assert.equal(swept.removed.length, 1);
+  assert.deepEqual(files(w.dir), ['sess-one.json']);
+  assert.equal(fs.readFileSync(path.join(w.dir, 'sess-one.json'), 'utf8'), '{ not json');
+});
+
+test('R5-B4: closing with an unreadable own v3 file removes only that file, never a readable legacy sibling', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wtLegacy = w.wt('legacy');
+  await legacyOpen(w, 500, wtLegacy);
+  fs.writeFileSync(path.join(w.dir, 'sess-one--v3.json'), '{ not json');
+  const r = await closeLease({ worktree: w.wt('other'), ...w.as(500) });
+  assert.equal(r.closed, true);
+  // Catches: the corrupt-file close deleted the legacy file too, losing a live lease an older CLI still relies on.
+  assert.deepEqual(files(w.dir), ['sess-one.json']);
+  assert.deepEqual(wtsOf(w.scan().live), real(wtLegacy));
+});
+
+test('R5-B6: a version-1 record at <id>--v3.json belongs to the older session <id>--v3: it is listed as that holder and never overwritten or deleted for <id>', async (t) => {
+  const w = world(t);
+  w.session(600, 'sess-one--v3');
+  const wtOther = w.wt('other');
+  await legacyOpen(w, 600, wtOther); // an older CLI's session literally named sess-one--v3 writes sess-one--v3.json (version 1)
+  const file = path.join(w.dir, 'sess-one--v3.json');
+  const before = fs.readFileSync(file, 'utf8');
+  assert.equal(JSON.parse(before).version, 1);
+  const scan = w.scan();
+  assert.deepEqual(scan.live.map((e) => e.sessionId), ['sess-one--v3'], 'judged as that v1 holder');
+  assert.equal(scan.unreadable.length, 0);
+  w.session(500, 'sess-one');
+  const wt = w.wt('a');
+  // Catches: opening session sess-one replaced the other session's file with its own version-3 record (or a close removed it).
+  await assert.rejects(open(w, 500, wt), (e) => e.code === 'review-lease-unwritable');
+  await assert.rejects(closeLease({ worktree: wt, ...w.as(500) }), (e) => e.code === 'review-lease-unwritable');
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
   assert.deepEqual(files(w.dir), ['sess-one--v3.json']);
-  assert.deepEqual(Object.values(readFile(w.dir, 'sess-one').leases).map((l) => l.generation).sort(), [a.generation, c.generation].sort());
-  assert.equal(readFile(w.dir, 'sess-one').version, 3);
 });
 
 test('a session id ending in --v3 is not trusted as a holder: its file would be another session\'s', (t) => {
