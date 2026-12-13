@@ -3490,3 +3490,25 @@ test('#1143 R1: the arrow exemption holds only for a JS-named file that imports 
   const v = verdictOf('node ok.mjs', { ...o, cwd: '/repo' });
   assert.equal(v.decision, 'allow', v.reason ?? '');
 });
+// #1143 rounds 2-3.
+// Failures caught: (R2-B3) with `>` neutralised, an arrow over `fs.chownSync` / `fs.utimesSync` on a protected file was allowed (WRITE_WORDS named chmod but not chown / utime);
+// (R3-B1) `rows.filter(r => r.kind === 'import')` (the word `import` as a whole string literal) was read as an import with no module and the everyday report was refused.
+test('#1143 R2-B3: an arrow program that chowns or re-times a protected file is refused', () => {
+  const o = withFiles746({
+    '/repo/own.mjs': `import fs from 'node:fs';\n['.review/state.json'].forEach(p => fs.chownSync(p, 1, 1))`,
+    '/repo/own2.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.chownSync('.review/state.json', 1, 1))`,
+    '/repo/utime.mjs': `import fs from 'node:fs';\nrows.forEach(r => fs.utimesSync('.review/state.json', 1, 1))`,
+  });
+  const allowed = ['node own.mjs', 'node own2.mjs', 'node utime.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+});
+test('#1143 R3-B1: a report that filters for the string literal \'import\' is allowed', () => {
+  const o = withFiles746({
+    '/repo/kind.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === 'import'), rows.filter(r => r.kind === "import").length);`,
+    '/repo/kind2.mjs': `import fs from 'node:fs'; const rows = JSON.parse(fs.readFileSync('.review/state.json', 'utf8')); console.log(rows.filter(r => r.kind === \`import\`));`,
+  });
+  for (const cmd of ['node kind.mjs', 'node kind2.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});

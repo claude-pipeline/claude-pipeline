@@ -4253,7 +4253,7 @@ function jobInner(cmd) {
 const SHEBANG_PROGRAM = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(\S+)/;
 const INTERP_PROGRAM = /^(?:node|nodejs|deno|bun|tsx|ts-node|python[\d.]*|ruby|perl|php)$/;
 // Program text that names a protected path next to something that writes, moves or deletes.
-const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
+const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|chown|utime|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
 const WRITE_HINT = new RegExp(`${WRITE_WORDS}|open(?:Sync)?\\s*\\(|\\blink(?:Sync)?\\s*\\(|\\bhardlink_to\\s*\\(`, 'i'); // (`openSync(p, 'w')` truncates as `open(` does, #1141; `linkSync(src, p)` / `os.link(` / `Path.hardlink_to(` hard-link onto p, #1142; `\b` keeps `readlink(` out)
 // #1143: JavaScript has no redirect operator, so in JavaScript-family program text the `>` of an arrow `=>` or a comparison (`.filter(row => row.active)`, `n > 0`) is no write. The redirect leg is dropped (every `>` neutralised) only for an
 // ALLOWLIST of text: run by a JS interpreter (its own name, or the shebang's) from a file NAMED as JavaScript (a .js/.mjs/.cjs/.ts/.mts/.cts/.jsx/.tsx extension or none: Bun runs a .sh file as shell), whose every import / export-from / require
@@ -4269,6 +4269,8 @@ function jsModulesPlain(text) {
     if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
   }
   for (const m of text.matchAll(/\bimport\b(?=([\s\S]{0,300}))/g)) { // (a lookahead: the match is the word alone, so the next `import` inside the text is examined too;`import.meta`, `import 'm'`, `import x from 'm'`, `import {a, b} from "m"`; `import(` and every other shape fail)
+    const q = text[m.index - 1];
+    if ((q === "'" || q === '"' || q === '`') && text[m.index + 6] === q) continue; // (R3-B1: the whole string literal 'import' / "import" / `import`, as in `.filter(r => r.kind === 'import')`; any other mention of the word still fails closed)
     if (/^\s*\.\s*meta\b/.test(m[1])) continue;
     const spec = /^\s*(?:[\w$*\s,{}]*?\bfrom\s*)?(?:'([^'\\+]*)'|"([^"\\+]*)")/.exec(m[1]);
     const mod = spec?.[1] ?? spec?.[2];
