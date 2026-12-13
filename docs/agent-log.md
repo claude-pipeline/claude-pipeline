@@ -510,3 +510,4 @@ full record.
 - 2026-12-13 · #1315 · Files guard: a JS arrow or comparison in a read-only report is not a write (#1143) · risk high · rounds 7 · arbiter 7 (opus 6) · blocked · Codex 7d: 1393 runs (451 high)
 - 2026-12-13 · #1315 · Files guard: a JS arrow or comparison in a read-only report is not a write (#1143) · risk high · rounds 8 · arbiter 8 (opus 7) · awaiting-owner-merge · Codex 7d: 1404 runs (453 high)
 - 2026-12-13 · #1330 · Guard lets harmless git colour settings and patch file names through (#1297 #1314 #1324) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1420 runs (459 high)
+- 2026-12-13 · #807 · Guard psql-family lines that can reach a non-local database (#262) · risk high · rounds 29 · arbiter 29 (fix-verify 20, opus 15) · substitute 1 · awaiting-owner-merge · Codex 7d: 1451 runs (465 high)
