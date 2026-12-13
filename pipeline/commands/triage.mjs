@@ -406,7 +406,8 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
     refreshBaseRef(root, config);
     const hashAt = (at, agentLog = trusted.config.agent_log) => reviewContentHash({ branch: hashBranch(root, config), agentLog, head: at }, { cwd: root });
     const hash = hashAt(head);
-    if (typeof hash !== 'string' || hash === '') return null;
+    // R3-B1: an EMPTY diff proves nothing: once the default branch holds a reviewed head and an equivalent fix, both sides diff to nothing against their own merge base while the fix is still in the tree.
+    if (typeof hash !== 'string' || hash === '' || hash === createHash('sha256').update('').digest('hex')) return null;
     for (const r of [...(state.rounds ?? [])].reverse()) {
       if (r.baseOnly === true) continue;
       if (typeof r.toHead !== 'string' || r.toHead === '') return null;

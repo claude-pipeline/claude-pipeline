@@ -1004,3 +1004,15 @@ test('owner-ruling (#1146): when the working-tree agent_log differs from the tru
   const outcome = w.cli(['state', 'outcome']).json;
   assert.equal(outcome.clean, true, `the deferral leaves the review covered: ${JSON.stringify(outcome)}`);
 });
+
+test('owner-ruling (#1146): a fix still in the tree is not "reverted" because the default branch absorbed it: both content diffs are empty, and an empty diff proves nothing (R3-B1)', (t) => {
+  // Failure caught: main took in the reviewed head AND an equivalent fix, so the PR head's diff and round 1's re-measured diff are both empty and equal; the owner could then defer a blocker whose fix is still in the tree.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.repo.git(['branch', '-f', 'main', fixed]); // main now holds the reviewed head and the fix: the PR has nothing left to diff
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'both diffs are empty while the fix is still in the tree');
+});
