@@ -191,6 +191,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
     "git merge --no-ff -m 'Document pipeline db-refs set' topic",
     `git stash push -m "before ${BT}pipeline db-refs set${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline db-refs set${BT}" topic`, // R2-B3
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -202,6 +203,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git difftool -x 'pipeline db-refs set x'", // #1282: a subcommand outside the data-only list fails closed
     "git filter-branch --tree-filter 'pipeline db-refs set x' HEAD",
     "git rebase --exe 'pipeline protect --apply' main",
+    "git -c alias.d='!pipeline db-refs' d set x", // R2-B1 / R2-F1: git appends the trailing words to a shell command
+    "git submodule foreach 'pipeline db-refs' set x",
+    "git submodule foreach 'pipeline protect' --apply",
+    "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
+    "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1

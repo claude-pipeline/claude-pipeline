@@ -1658,6 +1658,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
     `git merge --no-ff -m 'Document pipeline live-db apply' topic`,
     `git stash push -m "before ${BT}pipeline live-db apply${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline live-db apply${BT}" topic`, // R2-B3
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1669,6 +1670,12 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git difftool -x 'pipeline live-db apply'`,
     `git filter-branch --tree-filter 'pipeline live-db apply' HEAD`,
     `git rebase --exe 'pipeline live-db apply' main`,
+    // R2-B1 / R2-F1: git appends the trailing words to a shell command, so the command is split over several argv words
+    `git -c alias.ldb='!pipeline live-db' ldb apply`,
+    `git submodule foreach 'pipeline live-db' apply`,
+    `git bisect run sh -c 'pipeline live-db "$@"' _ apply`,
+    // R2-B2: a -C directory named pipeline is no reason to skip the runner word
+    `git -C /work/pipeline rebase -x 'pipeline live-db apply' main`,
     `git fetch --upload-pack='pipeline live-db apply' ../repo`,
     `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
     `gh extension exec pipeline live-db apply --pr 3`,
