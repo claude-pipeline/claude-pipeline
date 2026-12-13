@@ -186,6 +186,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git log --grep 'pipeline protect --apply'",
     "git log --grep='pipeline db-refs set' --output=history.txt", // #1309: --output only writes a file, like the `>` redirect already allowed
     "git log --grep='pipeline protect --apply' --output=history.txt",
+    // #1346: a `cd` / `mkdir` setup step before the file-writing git read still leaves nothing to read the file (the read was refused once anything else shared the line)
+    "mkdir -p reports && git log --grep='pipeline protect --apply' --output=reports/history.txt",
+    "cd /work/dir && git log --grep='pipeline protect --apply' --output=history.txt",
+    "mkdir -p reports; git log --grep='pipeline db-refs set' > reports/history.txt",
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -281,6 +285,18 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
     "script -q f git grep -h -o 'pipeline protect --apply' docs; sh f",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+    // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
+    "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
+    "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
+    "zshexit() ( sh history.txt ); git log --grep='pipeline protect --apply' --output=history.txt",
+    "TRAPEXIT() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
+    "(sleep 1; sh history.txt) & git log --grep='pipeline protect --apply' --output=history.txt",
+    "mkdir -p r && git log --grep='pipeline protect --apply' --output=r/h.txt && sh r/h.txt",
+    "sh -c 'x'; git log --grep='pipeline protect --apply' --output=h.txt",
+    "mkdir -p r | git log --grep='pipeline protect --apply' --output=h.txt",
+    "mkdir -p \"$(sh x)\" && git log --grep='pipeline protect --apply' --output=h.txt",
+    "cd /repo && GIT_EDITOR=sh git commit -o f.txt -e -m 'pipeline protect --apply'", // R1-B1: `commit -o` is --only, not an output file: git hands the message to the editor
+    "for d in a b; do mkdir -p $d && git log --grep='pipeline protect --apply' --output=$d/h.txt; done",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
