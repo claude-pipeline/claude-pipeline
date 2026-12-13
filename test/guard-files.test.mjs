@@ -3468,3 +3468,22 @@ test('#1143: the arrow / comparison exemption is for JavaScript only and never h
     assert.equal(v.decision, 'deny', cmd);
   }
 });
+// #1143 round 1. The exemption is an ALLOWLIST: a JS-named file whose every import / require names fs, path, url, os, util or a .json file, with no `flag(s)` option word.
+// Failures caught: (R1-B1) `bun report.sh` / a `#!/usr/bin/env bun` .sh file is Bun's SHELL loader, its `>` is a real redirect; (R1-B2) an import that reaches a shell or writes for the program (a local helper, fs-extra, zx's `$.sync`)
+// had its `>` blanked; (R1-B3) `readFileSync(p, {flag: 'w+'})` truncates the file it reads.
+test('#1143 R1: the arrow exemption holds only for a JS-named file that imports nothing outside fs / path / url / os / util / .json and names no flag option', () => {
+  const o = withFiles746({
+    '/repo/report.sh': `echo x > .review/state.json`,
+    '/repo/tool.sh': `#!/usr/bin/env bun\necho x > .review/state.json`,
+    '/repo/helper.mjs': `import { sh } from './lib/sh.mjs';\nrows.filter(n => n > 1);\nsh('git diff > .review/state.json')`,
+    '/repo/fse.mjs': `import fse from 'fs-extra';\nrows.filter(r => r.stale).forEach(() => fse.outputFileSync('.review/state.json', '{}'))`,
+    '/repo/zx.mjs': 'import {$} from \'zx\';\n$.sync`echo x > .review/state.json`',
+    '/repo/dyn.mjs': `const m = await import('./sh.mjs');rows.filter(n => n > 1);m.sh('x > .review/state.json')`,
+    '/repo/flag.mjs': `const fs=require('fs');['.review/state.json'].map(p => fs.readFileSync(p, {flag: 'w+'}))`,
+    '/repo/ok.mjs': `import fs from 'node:fs';import { join } from 'path';import data from './x.json' with { type: 'json' };\nconsole.log(JSON.parse(fs.readFileSync(join('.review/state.json'))).filter(r => r.n > 0), import.meta.url)`,
+  });
+  const allowed = ['bun report.sh', './tool.sh', 'node helper.mjs', 'node fse.mjs', 'node zx.mjs', 'node dyn.mjs', 'node flag.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  assert.deepEqual(allowed, [], 'these must be refused');
+  const v = verdictOf('node ok.mjs', { ...o, cwd: '/repo' });
+  assert.equal(v.decision, 'allow', v.reason ?? '');
+});
