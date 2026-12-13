@@ -832,6 +832,7 @@ function checkIssueHold(num, repoArgs, dir, ctx, action) {
 function gatherBody(flags, dir, ctx) {
   let text = '';
   let unknown = false;
+  let hasInput = false; // an --input flag is on the line (whatever its file holds)
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
@@ -868,6 +869,7 @@ function gatherBody(flags, dir, ctx) {
         if (key === 'query') queries.push(v);
       }
     } else if (!f.short && f.name === 'input') {
+      hasInput = true;
       if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
       const candidates = fromFile(f.value) ?? [];
       if (candidates.length) inputs.push(candidates);
@@ -880,7 +882,7 @@ function gatherBody(flags, dir, ctx) {
       }
     }
   }
-  return { text, unknown, fields, queries, files, inputs };
+  return { text, unknown, fields, queries, files, inputs, hasInput };
 }
 
 // ---- graphql mutation allowlist ---------------------------------------------------------------------------
@@ -1020,7 +1022,11 @@ function checkApi(rest, env, dir, ctx) {
     const flagged = body.fields.filter((f) => f.key === 'branch' && !f.input).map((f) => f.value);
     const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
     // (with --input gh sends the file as the body and moves -f/-F fields to the query string: only the files name the branch then)
-    const named = body.inputs.length && sent.length ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
+    // (an --input whose text is unknown (stdin, an unreadable file) or empty hides the body that picks the branch: never fall back to the fields then)
+    if (body.hasInput && (body.unknown || !sent.length)) {
+      return deny(`${method} to the contents API with --input from stdin or an unreadable/empty file: the body picks the branch and cannot be verified. Write the request to a file first and name a non-main branch in it.`);
+    }
+    const named = body.hasInput ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
     if (named.some((n) => n === undefined || DYNAMIC.test(n) || isProtectedBranch(stripHeads(n)))) {
       return deny(`${method} to the contents API commits straight to a branch (the default branch unless \`branch=\` names another). Name a non-main branch with -f branch=agent/<slug>, or use git.`);
     }

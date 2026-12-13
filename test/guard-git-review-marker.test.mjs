@@ -303,3 +303,11 @@ test('#663: with --input a -f branch field is only a query parameter, the body d
   assert.equal(decide(write(without) + put('-f branch=feature')), 'deny');
   assert.equal(decide(write(toFeature) + put('-f branch=feature')), 'allow');
 });
+
+test('#663: with --input from stdin or an unreadable file, a -f branch field cannot name the branch', () => {
+  // catches: `--input - -f branch=feature` (or a missing input file) allowed while the hidden body picks the default branch (the field is only a query parameter)
+  const put = (input) => `gh api -X PUT repos/o/r/contents/x --input ${input} -f branch=feature`;
+  assert.equal(decide(put('-')), 'deny');
+  assert.equal(decide(put('/tmp/ew-663-missing/none.json')), 'deny');
+  assert.equal(decide(`gh api -X PUT repos/o/r/contents/x --input - -F branch=feature`), 'deny');
+});
