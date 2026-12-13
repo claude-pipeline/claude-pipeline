@@ -277,7 +277,9 @@ test('S2: a process substitution that runs a shell receives the stream of the co
   for (const c of [
     'tee >(bash) < f.sh', 'cat f.sh | tee >(bash)', 'cat f.sh > >(bash)', 'cat f.sh | tee >(sh -s)', 'cat f.sh | tee >(cat | bash)', 'cat f.sh | tee out.txt >(zsh)', 'tee >(bash) >/dev/null < f.sh',
   ]) denyBoth(c, FEED);
-  for (const c of ['cat x.sh | tee >(bash)', 'cat f.sh | tee >(wc -l)', 'tee >(bash) < x.sh', 'cat f.sh | tee >(cat > out.txt)']) allowBoth(c, FEED);
+  for (const c of ['cat f.sh | tee >(wc -l)', 'tee >(bash) < x.sh', 'cat f.sh | tee >(cat > out.txt)']) allowBoth(c, FEED);
+  // refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a shell fed by a pipe reads text the line does not prove, as `cat x.sh | bash`
+  refusedBy807('cat x.sh | tee >(bash)', FEED);
 });
 
 test('S2: xargs builds shell code from the text it is fed', () => {

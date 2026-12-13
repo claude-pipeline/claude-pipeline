@@ -620,10 +620,12 @@ test('a stdin-reading shell inside a construct takes the construct\'s stdin: pip
     'cat fixture.txt | { false || bash; }', 'cat x | ( true && sh )', 'cat x | while read l; do bash; done', 'cat x | { { bash; }; }', 'echo x |& { false || "$S"; }',
     // a `-c` / eval text inherits the stdin of its holder command: piped in, or redirected from an unreadable source
     'cat x | bash -c bash', "cat x | sh -c 'false || bash'", 'bash -c \'bash\' < "$X"', "cat x | eval 'bash'",
+    // a substitution inherits the stdin of the command it sits in: a pipe into that command reaches the shell (also `tee >(bash)`, a pipe fed to a shell)
+    'cat x | foo $(bash)', 'cat x | foo <(bash)', 'cat x | foo >(bash)', 'cat x.sh | tee >(bash)',
   ]) mustRefuse(line);
   for (const line of [
     'false || "$EDITOR" notes.txt', '{ false || bash ok.sh; }', 'cat x | { grep a; }', '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)',
-    // a process substitution has its own stream; a holder with a readable redirect or a text that runs no shell reads no pipe
-    'cat x.sh | tee >(bash)', "bash -c 'echo hi' < x.sh", "cat x | bash -c 'grep a'", 'bash -c bash < x.sh',
+    // a substitution that runs no shell, a text that runs no shell, a holder with a readable redirect: no pipe reaches a shell
+    'echo $(date)', 'diff <(sort a) <(sort b)', 'cat x | grep $(echo a)', "bash -c 'echo hi' < x.sh", "cat x | bash -c 'grep a'", 'bash -c bash < x.sh',
   ]) mustAllow(line);
 });
