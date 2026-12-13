@@ -208,5 +208,10 @@ allow('for file in a b; do cp "$file" "$tmp"; tmp=$(mktemp); done');
 allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp)"; done');
 // ... while a quoted substitution that reads the loop word still carries it.
 deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo x $F)"; done`);
+// Failure caught (#1287 R4-B1): a quote inside the quoted `$(…)` ended the scan, so `tmp="$(mktemp '/tmp/copy batch.XXXXXX')"` and `tmp="$(mktemp "$dir/x.XXXXXX")"` kept `tmp` carried and the everyday copy was refused.
+allow(`for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp '/tmp/copy batch.XXXXXX')"; done`);
+allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp "$dir/x.XXXXXX")"; done');
+// ... while a quoted substitution with its own quotes that reads the loop word still carries it.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo "x" $F)"; done`);
 // Failure caught (#1287 R2-B1 follow-up): a `)` inside quotes ended the substitution's span early, so `$F` after it was not read and `G=$(echo ")" $F)` (a copy of the loop word, carried to the next pass) stopped counting as carried.
 deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); done`);
