@@ -1223,10 +1223,6 @@ const namedProgram = (w) => {
   const name = m ? (LOOKUP.test(t) ? m[1] : m[3]) : undefined;
   return name ? name.split('/').pop() : '';
 };
-// a command the parser lists from the body of a glob group glued to a word in ARGUMENT position (`echo a(b(c))`, `node -e 'f(g({a:1}))'` read unquoted): the word is one zsh glob pattern and its body runs nothing.
-// The parser says so: the text holding the command carries the `glob` mark, set only for such a group with no qualifier code in it. Never marked: a head word (its own word is judged), a wrapper's program, a substitution,
-// `-c` / eval / trap text, a here-doc, or the code of a glob qualifier (`(e:…:)`, `(+f)`, `#q`)
-const globGroupBody = (c) => (c.up ?? []).at(-1)?.glob === true;
 const unreadableWord = (w, written) => {
   if (FILLER.test(String(w))) return false;
   const t0 = programTail(String(w));
@@ -1561,7 +1557,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   for (const c of reading) {
     const argv = skipAssignments(c.argv);
     if (!argv.length) continue;
-    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1) && !globGroupBody(c)) return UNREADABLE;
+    if (unreadableWord(argv[0], written) && !insideArith(argv[0], raw, regions) && !(envSubs.has(argv[0]) && argv.length === 1)) return UNREADABLE;
     const name = commandName(argv[0]);
     if (name === 'alias' && argv.slice(1).some((w) => !lit(c, w))) return UNREADABLE;
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;

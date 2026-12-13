@@ -51,10 +51,13 @@ export function quoteCommand(args, platform = process.platform) {
 }
 
 // What the guards must judge. The runner hands the quoted line to a shell, so that is what really runs; but a caller
-// who passed one argument holding a whole command line (`-- "git push origin main"`) MEANT the unquoted reading, which
-// the hooks also judge. Either reading denying is a refusal (same rule as the hooks' job-start unwrapping).
+// who passed ONE argument holding a whole command line (`-- "git push origin main"`) MEANT the unquoted reading, which
+// the hooks also judge. With several arguments the unquoted join is not what runs (each is quoted), so it is not judged:
+// `node -e 'f(g({a:1}))'` joined unquoted would read as a zsh glob group the job never runs.
+// Either reading denying is a refusal (same rule as the hooks' job-start unwrapping).
 function readings(args, platform) {
-  return [...new Set([quoteCommand(args, platform), args.join(' ')])].filter((s) => s.trim() !== '');
+  const unquoted = args.length === 1 ? [args[0]] : [];
+  return [...new Set([quoteCommand(args, platform), ...unquoted])].filter((s) => s.trim() !== '');
 }
 
 function jobError(err) {
