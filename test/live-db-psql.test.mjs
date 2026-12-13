@@ -593,3 +593,13 @@ test('visible-program rule: a line whose programs are all written on it is allow
     'time VAR=1 bash -c "$X"', 'time VAR=1 $(echo ok) arg', 'P=/tmp/h; NEW="$P"; "$NEW" version', 'ps(q)l -h x', 'ps(q|x)l -h x', 'psq(l) -h x', 'u{a,b}{1..3} x', '${a:-{}', 'find . -execdir {} ;', "ls *(e:'$(evil)':)", "ls *(e:'$X$Y':)",
   ]) mustRefuse(line);
 });
+
+// Catches (push security review of 3b71db47, 2026-12-13): a `source` operand or a variable command word whose one assignment has no known order against the command (the command in a function, group, loop, branch, pipeline or the
+// background, or the assignment written after it) read as "unassigned" or as the assigned value, so a line sourced a file or ran a shell with an input the line does not prove, and the line was allowed.
+test('a source operand or a variable command word is judged by its one assignment only when both run in plain line order at the top level', () => {
+  for (const line of [
+    'f() { source $X; }; X=a.sh; f', '{ source $X; }; X=a.sh', 'X=a.sh; { source $X; }', 'X=a.sh; source $X &', 'X=a.sh; echo hi | source $X', 'X=a.sh; ( source $X )', 'X=a.sh; true && source $X',
+    '"$Q" < "$F"; Q=jq', 'cat q.sql | $Q .; Q=jq',
+  ]) mustRefuse(line);
+  for (const line of ['X=a.sh; source $X', 'F=a.sh; source $F', 'Q=jq; cat q.sql | $Q .', 'source "$INPUT"', '"$NODE" x.js < input.txt']) mustAllow(line);
+});
