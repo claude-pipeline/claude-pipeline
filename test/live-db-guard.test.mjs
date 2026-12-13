@@ -1631,6 +1631,9 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     "sh -c \"$(git grep -h -o 'pipeline live-db apply' docs)\"",
     "{ git grep -h -o 'pipeline live-db apply' docs; } > f && sh f",
     "exec > f; git grep -h -o 'pipeline live-db apply' docs; sh f",
+    "nohup git grep -h -o 'pipeline live-db apply' docs; sh nohup.out", // R5-B1
+    "script -q f git grep -h -o 'pipeline live-db apply' docs; sh f",
+    "coproc git grep -h -o 'pipeline live-db apply' docs; sh <&\"${COPROC[0]}\"", // R5-F1
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);

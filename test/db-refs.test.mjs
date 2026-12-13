@@ -254,6 +254,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "sh -c \"$(git grep -h -o 'pipeline protect --apply' docs)\"",
     "{ git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
     "exec > f; git grep -h -o 'pipeline protect --apply' docs; sh f",
+    // R5-B1 / R5-F1: a wrapper moves git's stdout to a file or a pipe the terminal check does not see
+    "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
+    "script -q f git grep -h -o 'pipeline protect --apply' docs; sh f",
+    "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
