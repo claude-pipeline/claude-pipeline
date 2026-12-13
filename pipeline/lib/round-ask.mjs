@@ -191,7 +191,7 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
   }
   lines.push(...longReviewLines(longReview));
   const words = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
-  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
+  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR (fixes already built: revert them to an earlier reviewed head, then the owner\'s follow-up ruling, park-and-rulings.md), or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
   return { headline, summary: lines.join('\n') };
 }
 

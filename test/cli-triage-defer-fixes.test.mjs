@@ -13,6 +13,7 @@ import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
+import { rulingContentDigest } from '../pipeline/lib/triage.mjs';
 import { asksDir, issueAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 
 const defer = (w, ids, fixHead, { reason = 'minor, file it', extra = [] } = {}) =>
@@ -770,4 +771,141 @@ test('cap-defer: a publish that fails AFTER the deferral was saved (GitHub write
   assert.deepEqual([again.json.capDeferral.applied, again.json.capDeferral.ids, again.json.outcome.clean], [false, ['R1-S1'], true]);
   assert.equal(w.fake.comments().length, 1);
   assert.equal(issuePosts(w), 1);
+});
+
+// cp #1146: "split the PR" once the BLOCKING fixes are marked implemented. The blocking loop of eaglewatch #2970: round 1 finds R1-B1, its fix is built; round 2 (the automatic extra round) finds R2-B1 in that fix,
+// its fix is built. The caller reverts both fix commits, so the branch holds exactly the tree round 1 reviewed. The proof is that tree identity and nothing else; the owner's typed / clicked follow-up is the only way out
+// without a counted round.
+const blocking = (title) => low({ title, category: 'bug' });
+function blockingLoop(w) {
+  const build = (n, from, to) => {
+    assertExit(w.codex(n, findingsOf([blocking(`Blocker ${n}`)], []), { from, to }), 0);
+    assertExit(w.judge(n, { [`R${n}-B1`]: ['ACCEPT'] }), 0);
+    w.repo.write(`src/fix${n}.js`, `export const fix${n} = ${n};\n`);
+    const fixed = w.repo.commit(`fix ${n}`);
+    assertExit(w.cli(['state', 'mark-implemented', '--ids', `R${n}-B1`]), 0);
+    return fixed;
+  };
+  const h1 = build(1, w.base, w.head);
+  const h2 = build(2, w.head, h1);
+  return { h1, h2, h3: w.revert(h2, h1) };
+}
+const ownerWord = (t, w, ids, word = 'follow-up') => {
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
+  assertExit(asked, 0, asked.stderr + asked.stdout);
+  const digest = /content ([0-9a-f]{12})/.exec(asked.json.line)[1];
+  const quote = ids.map((id) => `${id}: ${word}`).join(', ');
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ids, w.slug, digest)), 'the owner answered');
+  return quote;
+};
+const ruleOne = (w, round, id, quote) => w.cli(['triage', 'owner-ruling', '--round', String(round), '--id', id, '--decision', 'FOLLOW-UP', '--reason', 'owner splits it out', '--owner-quote', quote, '--pr', '7']);
+// Both the request and the ruling are refused, and the state is not touched.
+const splitRefused = (w, round, id, re, label) => {
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', id]);
+  assert.equal(asked.code, 1, `${label}: the request is not offered: ${asked.stdout}${asked.stderr}`);
+  assert.match(asked.json.reason, /no owner ruling can be recorded/, label);
+  const ruled = ruleOne(w, round, id, `${id}: follow-up`);
+  assert.equal(ruled.code, 1, `${label}: ${ruled.stdout}${ruled.stderr}`);
+  assert.match(ruled.json.reason, re, label);
+  assert.equal(w.stateText(), before, `${label}: state untouched`);
+};
+
+test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier reviewed head\'s exact tree are deferred by the owner\'s word: un-marked, no counted round, the review reads clean', (t) => {
+  // Failure caught: with the fixes marked implemented, "split the PR" has no path, and the owner pays a counted round for a tree a round already reviewed.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const counted = (r) => !r.baseOnly && !r.resolutionOnly && !r.fableRefresh && !r.catchUp;
+  assert.equal(w.cli(['state', 'outcome']).json.clean, false, 'before: the last round reviewed the fixes');
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the state before the rulings
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) {
+    const ruled = ruleOne(w, round, id, quote);
+    assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+    assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
+    const item = w.item(id);
+    assert.deepEqual([item.implemented, 'implementedAfterRound' in item, item.final.by, item.final.ownerDeferral.restoredRound], [false, false, 'owner', 1], id);
+    assert.equal(item.final.overruled.decision, 'ACCEPT');
+  }
+  const rounds = w.state().rounds;
+  assert.equal(rounds.filter(counted).length, 2, 'no counted round was spent');
+  assert.deepEqual([rounds.length, rounds.at(-1).baseOnly, rounds.at(-1).restoredFrom, rounds.at(-1).items.length], [3, true, 1, 0], 'one uncounted round records the restored content');
+  assert.equal(w.cli(['state', 'outcome']).json.clean, true, 'after: covered and nothing owed');
+  // the rulings are saved but not published yet: restoring from the PR must keep them as local work, not throw them away as a superseded copy
+  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  assert.deepEqual([w.item('R1-B1').final.decision, w.item('R2-B1').final.decision, w.item('R1-B1').implemented], ['FOLLOW-UP', 'FOLLOW-UP', false], 'state show kept the deferrals');
+  const filed = w.cli(['followups', 'create', '--round', '1']);
+  assertExit(filed, 0, filed.stderr + filed.stdout);
+  assert.deepEqual(filed.json.created.map((c) => c.id), ['R1-B1']);
+});
+
+test('owner-ruling (#1146): one byte different anywhere (the agent-log path included) is not the reviewed tree: nothing is offered, nothing is deferred', (t) => {
+  // Failure caught: a proof that leaves a path out (the agent log, coverage) lets an unreviewed edit ride along with the "restored" content.
+  for (const file of ['src/extra.js', 'docs/agent-log.md']) {
+    const w = roundWorld(t);
+    blockingLoop(w);
+    w.repo.write(file, 'x\n');
+    w.repo.commit('one more file');
+    splitRefused(w, 2, 'R2-B1', /R2-B1 does not need a human decision/, file);
+  }
+});
+
+test('owner-ruling (#1146): the default branch merged in after the reviewed round changes the tree: refused, the owner pays a counted round as before', (t) => {
+  // Failure caught: a proof that tolerates main moving underneath records a head that no round reviewed as covered.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/main-news.js', 'export const news = 1;\n');
+  w.repo.commit('main moves on');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  splitRefused(w, 2, 'R2-B1', /R2-B1 does not need a human decision/, 'main merged in');
+});
+
+test('owner-ruling (#1146): without the owner\'s recorded word nothing is deferred, even with the exact tree', (t) => {
+  // Failure caught: the agent (not the owner) splits the PR by calling owner-ruling with a quote of its own.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const before = w.stateText();
+  const noWord = ruleOne(w, 2, 'R2-B1', 'R2-B1: follow-up');
+  assert.equal(noWord.code, 1, noWord.stdout);
+  assert.match(noWord.json.reason, /no owner ruling is recorded/);
+  assert.equal(w.stateText(), before, 'untouched');
+});
+
+test('owner-ruling (#1146): a marked-implemented item of the reverted range left out of the request is refused (named by the owner, or taken out by no ruling)', (t) => {
+  // Failure caught: R1-B1 stays `implemented: true` while its fix is gone; the review then reads clean and the blocker merges unfixed, recorded as fixed.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  const before = w.stateText();
+  const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1']);
+  assert.equal(asked.code, 1, asked.stdout);
+  assert.match(asked.json.reason, /no owner ruling can be recorded for R2-B1.*R1-B1/);
+  // the owner answered a request that named R2-B1 only (digest taken from the item itself): the ruling is refused as well
+  const quote = 'R2-B1: follow-up';
+  assert.ok(ownerRules(t, quote, rulingRequest(7, ['R2-B1'], w.slug, rulingContentDigest([w.item('R2-B1')]))), 'the owner answered');
+  const ruled = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(ruled.code, 1, ruled.stdout);
+  assert.match(ruled.json.reason, /R2-B1 is already implemented.*R1-B1/);
+  assert.equal(w.stateText(), before, 'untouched');
+  // an item no owner ruling can take out (a test result) in the range blocks the split as well
+  w.edit((s) => { s.rounds[0].items[0].final = { decision: 'ACCEPT', by: 'test', evidence: 'test', needsHuman: false, reason: 'test confirmed: it fails' }; });
+  splitRefused(w, 2, 'R2-B1', /R2-B1 is already implemented.*R1-B1/, 'a test accept in the range');
+});
+
+test('owner-ruling (#1146): a deferral whose built mark was only ever local survives `state show --pr`', (t) => {
+  // Failure caught: the ACCEPT was published before its fix was built; the mark and its removal both happen between publications (local `implemented: false`, published: no key), and `state show` restores the published ACCEPT over the owner's deferral.
+  const w = roundWorld(t);
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // published as an unbuilt ACCEPT
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.revert(fixed);
+  const quote = ownerWord(t, w, ['R1-B1']);
+  const ruled = ruleOne(w, 1, 'R1-B1', quote);
+  assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  assert.deepEqual([w.item('R1-B1').final.decision, w.item('R1-B1').implemented, w.state().rounds.length], ['FOLLOW-UP', false, 1], 'state show kept the deferral');
 });

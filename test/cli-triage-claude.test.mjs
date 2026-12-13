@@ -1852,9 +1852,9 @@ test('#944 drift: a two-id ruling-v2-reject click is refused when the sibling is
   const before = w.stateText();
   const denied = first('R1-B1', 'REJECT');
   assertExit(denied, 1, denied.stdout);
-  assert.match(denied.json.reason, /no longer holds.*R1-S1/);
+  // cp #1146: a sibling that is a BUILT arbiter ACCEPT now has its own digest marker, so the answer given before it was built no longer matches: a fresh ask is needed (it used to reach the batch recheck)
+  assert.match(denied.json.reason, /changed since the owner was asked.*ruling-request --pr 7 --ids R1-B1`/);
   // R2-F1: failure caught: the re-ask advice listing the built sibling too, so the neutral dialog asks the owner to rule on R1-S1, which owner-ruling refuses as needing no decision
-  assert.match(denied.json.reason, /ruling-request --pr 7 --ids R1-B1 --ask/);
   assert.doesNotMatch(denied.json.reason, /--ids [^`]*R1-S1/);
   assert.equal(w.stateText(), before);
 });

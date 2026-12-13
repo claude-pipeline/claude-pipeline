@@ -21,7 +21,7 @@ import { wholePrOwed } from '../lib/review-route.mjs';
 import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
-import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
+import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
 import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
 import {
   allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef,
@@ -141,7 +141,7 @@ const continuesPublished = (mine, theirs) => {
   const target = canonicalJson(published);
   // A published final that is neither protected nor waiting for a human (a plain ACCEPT) is continued only by the owner's deferral as the single step onto it.
   if (!isProtectedFinal(theirs) && published.needsHuman !== true
-    && !(isDeferrableAccept(theirs) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
+    && !((isDeferrableAccept(theirs) || isBuiltDeferrableAccept(theirs)) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
   let cur = mine.final;
   for (;;) {
     const prev = replacedBy(cur);
@@ -160,8 +160,12 @@ const itemKey = (i) => decidedItemsKey({ items: [i] });
 // a Claude ruling, and a final that CONTINUES the published one (continuesPublished) is accepted on the same terms. Anything else riding along (a flipped
 // `implemented`, a loosened final, a changed field) is not saved work.
 const rest = (i) => itemKey({ ...i, final: undefined, secondReview: undefined });
+// cp #1146: the owner's deferral of a BUILT accept (its fix was reverted) also un-marks it, so the mark fields are not part of "the rest" for that one step. The published ACCEPT may be unbuilt too, when the mark and its
+// removal both happened between publications (`implemented: false` locally against no key published).
+const unbuilt = (i) => itemKey({ ...i, final: undefined, secondReview: undefined, implemented: undefined, implementedVia: undefined, implementedAfterRound: undefined, baseMergeSha: undefined });
 function savedRulingIsAhead(i, before) {
-  if (rest(i) !== rest(before)) return false;
+  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && Number.isInteger(i.final.ownerDeferral.restoredRound);
+  if (builtDeferral ? unbuilt(i) !== unbuilt(before) : rest(i) !== rest(before)) return false;
   const verdictAdded = i.secondReview !== undefined && before.secondReview === undefined;
   if (!verdictAdded && canonicalJson(i.secondReview) !== canonicalJson(before.secondReview)) return false;
   // The writers never reopen a settled final (triage.mjs secondReviewRefusal / claudeRulingRefusal), so neither a verdict nor a ruling over one is saved work.
