@@ -137,7 +137,7 @@ test('open, renew and close one lease; the file has the documented shape', async
   assert.equal(a.action, 'opened');
   assert.equal(a.ttlOnly, false);
   const rec = readFile(w.dir, 'sess-one');
-  assert.deepEqual({ ...rec, leases: undefined }, { version: 1, sessionId: 'sess-one', pid: 500, pidStart: START_A, host: os.hostname(), machineId: 'test-machine-id', leases: undefined });
+  assert.deepEqual({ ...rec, leases: undefined }, { version: 3, sessionId: 'sess-one', pid: 500, pidStart: START_A, host: os.hostname(), machineId: 'test-machine-id', leases: undefined });
   const lease = rec.leases[wt];
   assert.deepEqual(Object.keys(lease).sort(), ['generation', 'markersAt', 'openedAt', 'pr', 'renewedAt', 'repoId']);
   assert.equal(lease.markersAt, lease.renewedAt, 'a session lease carries the marker stamp: its running commands hold their own process leases');
@@ -324,6 +324,7 @@ test('an unreadable lease file counts as live, never dead, and is never swept', 
     'junk': '{ not json', 'wrong-id': JSON.stringify({ version: 1, sessionId: 'other', pid: 1, pidStart: 'x', leases: {} }),
     'no-leases': JSON.stringify({ version: 1, sessionId: 'no-leases', pid: 1, pidStart: 'x' }),
     'bad-lease': JSON.stringify({ version: 1, sessionId: 'bad-lease', pid: 1, pidStart: 'x', leases: { [w.root]: { repoId: 'a/b' } } }),
+    'v3-no-host': JSON.stringify({ version: 3, sessionId: 'v3-no-host', pid: 1, pidStart: 'x', leases: {} }),
     'future': JSON.stringify({ version: 2, sessionId: 'future', pid: 1, pidStart: 'x', leases: {} }),
   };
   for (const [id, body] of Object.entries(bad)) fs.writeFileSync(path.join(w.dir, `${id}.json`), body);
@@ -441,11 +442,17 @@ test('a version-1 lease with no host (written before this field) is still judged
   await open(w, 500, wt);
   const file = path.join(w.dir, 'sess-one.json');
   const rec = readFile(w.dir, 'sess-one');
+  assert.equal(rec.version, 3, 'a freshly written file is version 3: a reader before it (which ignores host) sees it as unreadable = live');
   delete rec.host;
   delete rec.machineId;
+  rec.version = 1;
   fs.writeFileSync(file, JSON.stringify(rec));
   w.procs.delete(500);
   assert.equal(w.scan().live.length, 0);
+  assert.equal(w.scan().unreadable.length, 0, 'the old shape is still read');
+  w.procs.set(500, START_A);
+  await open(w, 500, wt);
+  assert.equal(readFile(w.dir, 'sess-one').version, 3, 'a write by this code rewrites an old file as version 3');
 });
 
 test('a session whose process is gone stays live while a detached job runs in its worktree (and is not swept)', async (t) => {

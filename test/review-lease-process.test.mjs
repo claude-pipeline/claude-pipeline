@@ -120,13 +120,13 @@ test('open writes a version-2 process file with host, machine id, command; a ren
   await assert.rejects(open(w, p, wt, { command: 'a'.repeat(33) }), { code: 'review-lease-args' });
 });
 
-test('a session lease records command too, and a v1 file with a command still reads', async (t) => {
+test('a session lease records command too (written as version 3), and a v1 file with a command still reads', async (t) => {
   const w = world(t);
   const opts = w.opts({ env: { CLAUDECODE: '1' }, ancestorPid: 500, sessionRecord: () => ({ sessionId: 'sess-one', procStart: START }) });
   w.procs.set(500, START);
   await openOrRenewLease({ worktree: w.wt('a'), repoId: 'acme/app', pr: 7, command: 'ci-wait', ...opts });
   const rec = readJson(w.dir, 'sess-one');
-  assert.equal(rec.version, 1);
+  assert.equal(rec.version, 3);
   assert.equal(Object.values(rec.leases)[0].command, 'ci-wait');
   assert.equal(w.scan().live[0].command, 'ci-wait');
 });

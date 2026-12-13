@@ -6,10 +6,13 @@
 // <accountHome>/.claude/pipeline-state/owner-go/review-leases/, inside the folder the frozen guard protects (an agent cannot delete or forge
 // one; the pipeline CLI, which it runs but cannot steer, writes them). The folder is created through owner-go's realDirChain: every level a
 // real directory, never a symlink. accountHome() is the passwd home, never $HOME. One file per holder, <sessionId>.json:
-//   { version: 1, sessionId, pid, pidStart, host?, machineId?, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, markersAt?, jobOnly? } } }
+//   { version: 3, sessionId, pid, pidStart, host, machineId, ttlOnly?, leases: { <worktree>: { repoId, pr | branch, generation, openedAt, renewedAt, command?, markersAt?, jobOnly? } } }
 // (`command` = the leased command that last renewed it, ^[a-z][a-z0-9-]*$, <= 32; every version. `markersAt` = the `renewedAt` of a write by a writer that gives every
 // running command its own process marker (below): set equal to `renewedAt` on every open / renew of a session or TTL-only holder, so a renew by an older writer, which
-// bumps only `renewedAt`, leaves the two different. Optional, ignored by readers that predate it, so the file version stays 1).
+// bumps only `renewedAt`, leaves the two different. Optional, ignored by readers that predate it).
+// VERSIONS. 1 = a session / TTL-only file written before #1240 (no host / machineId; still read, judged by the local ps, and rewritten as 3 by any write of this code).
+// 2 = a process or job file (below). 3 = a session / TTL-only file that carries host + machineId (#1240): a reader before 3 rejects it at `rec.version !== 1`, so the file
+// is "unreadable" = live there and its sweeper never touches it (a version-1 file with host would be judged by that old reader's local ps on a shared home and swept).
 // A session edits only its own file, under a per-file lock (`lease-<sessionId>`), so two sessions on one PR hold two leases and one closing
 // never removes the other. Writes are atomic (temp file + rename). Every open gets a new `generation`; closing may name it, so a late
 // `ended` run cannot close a lease that was resumed since. A branch lease becomes a PR lease on the first call that knows the PR (same generation).
@@ -322,7 +325,7 @@ function validLease(l) {
 }
 
 // -> { ok: true, rec } | { ok: false, absent: true } | { ok: false, why }. Anything but a plain regular file with a valid body is `why`.
-// Version 1 (session / TTL-only holders) as always. Version 2 only as a process file (proc-<pid>-<8 hex>, holder 'process', the pid of its name) or the shared job
+// Version 3 (session / TTL-only holders, host + machineId required) and the older version 1 (the same without host, from before #1240). Version 2 only as a process file (proc-<pid>-<8 hex>, holder 'process', the pid of its name) or the shared job
 // file of a worktree (job-<16 hex>, holder 'job', job-scoped leases only, no pid); a job file's rec is returned with sessionId = its name and pid / pidStart null.
 // Every reader before version 2 rejects it at `rec.version !== 1`: unreadable = live, and its sweeper never touches an unreadable file.
 function readHolder(dir, sessionId) {
@@ -337,10 +340,11 @@ function readHolder(dir, sessionId) {
   const proc = PROC_ID.exec(sessionId);
   const job = JOB_ID.test(sessionId);
   const hostOk = typeof rec.host === 'string' && rec.host !== '' && (rec.machineId === null || typeof rec.machineId === 'string');
-  if (rec.version === 1) {
+  if (rec.version === 1 || (rec.version === 3 && !proc && !job)) {
     if (rec.sessionId !== sessionId) return { ok: false, why: 'unexpected shape (version / sessionId)' };
     if (!(rec.pid === null || isPosInt(rec.pid)) || !(rec.pidStart === null || typeof rec.pidStart === 'string')) return { ok: false, why: 'bad pid / pidStart' };
-    // host / machineId are optional on version 1 (files written before #1240 have neither); when present they must be well formed.
+    // host / machineId are optional on version 1 (files written before #1240 have neither) and required on 3; when present they must be well formed.
+    if (rec.version === 3 && !hostOk) return { ok: false, why: 'bad host / machineId' };
     if (rec.host !== undefined && !hostOk) return { ok: false, why: 'bad host / machineId' };
     if (rec.host === undefined && rec.machineId !== undefined) return { ok: false, why: 'bad host / machineId' };
   } else if (rec.version === 2 && proc) {
@@ -357,11 +361,12 @@ function readHolder(dir, sessionId) {
   return { ok: true, rec: job ? { ...rec, sessionId, pid: null, pidStart: null } : rec };
 }
 
-// The record to store for `holder` (a process holder: a version-2 process file; anyone else: the version-1 file, as before).
+// The record to store for `holder` (a process holder: a version-2 process file; anyone else: the version-3 file, which names host + machineId).
 function recordFor(holder, leases, opts) {
   if (holder.kind === 'process') return { version: 2, holder: 'process', sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart ?? null, host: hostOf(opts), machineId: machineOf(opts), leases };
   // host / machineId (#1240): with a shared account home another machine reads this file, and its own ps says nothing about our pid (judged in makeJudge).
-  return { version: 1, sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart, host: hostOf(opts), machineId: machineOf(opts), ...(holder.kind === 'ttl' ? { ttlOnly: true } : {}), leases };
+  // Version 3, not 1: an older reader accepts version 1 without looking at host and would judge (and sweep) a foreign lease by its own ps.
+  return { version: 3, sessionId: holder.sessionId, pid: holder.pid, pidStart: holder.pidStart, host: hostOf(opts), machineId: machineOf(opts), ...(holder.kind === 'ttl' ? { ttlOnly: true } : {}), leases };
 }
 
 // A job file carries neither a pid nor a session id on disk (its name says which worktree it is for).
