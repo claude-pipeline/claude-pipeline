@@ -404,13 +404,14 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
     const trusted = trustedSha === undefined ? { ok: false } : baseConfigAt(trustedSha, root);
     if (!trusted.ok) return null;
     refreshBaseRef(root, config);
-    const hashAt = (at, agentLog = trusted.config.agent_log) => reviewContentHash({ branch: hashBranch(root, config), agentLog, head: at }, { cwd: root });
+    // R5-B1: the default branch is resolved to ONE commit here, and every hash and merge-base lookup below uses that sha: a ref name is looked up again by each, so a fetch moving it mid-run could mix two tips.
+    const baseSha = revParse(reviewBaseRef(root, config), { cwd: root });
+    const hashAt = (at, agentLog = trusted.config.agent_log) => reviewContentHash({ branch: hashBranch(root, config), agentLog, head: at, baseSha }, { cwd: root });
     const hash = hashAt(head);
     // R3-B1: an EMPTY diff proves nothing: once the default branch holds a reviewed head and an equivalent fix, both sides diff to nothing against their own merge base while the fix is still in the tree.
     if (typeof hash !== 'string' || hash === '' || hash === createHash('sha256').update('').digest('hex')) return null;
     // R4-B1: each side's diff is taken against its own merge base with the default branch; equal diffs prove equal content only when both bases are the SAME commit (otherwise main can absorb a fix while the PR keeps its own change, and both sides diff to that change alone).
     const coverHash = hashAt(head, config.agent_log);
-    const baseSha = reviewBaseRef(root, config);
     const mergeBaseAt = (at) => mergeBase(baseSha, at, { cwd: root });
     const headBase = mergeBaseAt(head);
     for (const r of [...(state.rounds ?? [])].reverse()) {
