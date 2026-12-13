@@ -193,6 +193,16 @@ test('withAsk: the recommended merge dialog needs wouldMerge === true and no nee
   assert.deepEqual(held.output.ask.questions[0].options.map((o) => o.label), ['Not yet', 'Merge'], 'wouldMerge true with a hold to lift: no recommendation');
 });
 
+test('withAsk: a request carrying Rulings or a substitute review gets the neutral dialog even when wouldMerge is true; a plain clean one keeps the recommended dialog', () => {
+  // failure caught (cp #1203): the single-PR ask recommended Merge on a request whose whole point is the owner's own judgement (a dismissed BLOCKING/security finding, a substitute review, a cap-low deferral listed in the Rulings block), so the pipeline recommended approving its own dismissals
+  const home = newHome();
+  const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
+  const labels = (over) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(over), blockers: [], wouldMerge: true } }, args).output.ask.questions[0].options.map((o) => o.label);
+  assert.deepEqual(labels({ rulings: 'Rulings\nR1-B1 dismissed', rulingCount: 1 }), ['Not yet', 'Merge'], 'rulings: no recommendation');
+  assert.deepEqual(labels({ substitute: [{ round: 1, agent: 'claude', evidence: 'x', models: ['m'] }] }), ['Not yet', 'Merge'], 'substitute review: no recommendation');
+  assert.deepEqual(labels({}), ['Merge (Recommended)', 'Not yet'], 'a plain clean request is still recommended');
+});
+
 test('merge: --ask and --prs are usage errors without --dry-run --owner-go, and --prs excludes --pr and needs 2-4 distinct PRs', () => {
   const s = chatWorld();
   const run = (...args) => cli(['merge', ...args], { dir: s.repo.dir, fake: s.fake, env: s.env });

@@ -730,6 +730,11 @@ function parsePrList(raw) {
   return list;
 }
 
+// Whether an ownerStep carries something the owner must judge: a Rulings block (a dismissed BLOCKING or security finding; it also lists the cap-low deferrals, which have no field of their own) or a substitute review.
+function ownerNeedsEye(ownerStep) {
+  return Boolean(ownerStep?.rulings || ownerStep?.substitute);
+}
+
 // One PR: the dry run's output plus the merge ask. The ask's question is EXACTLY ownerStep.closing, so what a click binds is what the typed closing lines would have bound. Nothing is issued while
 // the dry run lists a blocker (the skill's rule: a request with blockers is not made; a merge on it would only be refused and the owner's word spent).
 export function withAsk(result, { root, config, pr, slug, ctx }) {
@@ -739,7 +744,8 @@ export function withAsk(result, { root, config, pr, slug, ctx }) {
   if (ownerStep?.kind !== 'say-merge') unaskable = 'not-say-merge';
   else if (blockers.length > 0) unaskable = 'blockers';
   // cp #1172: the recommended dialog only when the dry run itself says the merge would go through (wouldMerge true, and no blocker, which is the case here) and the PR carries no needs-human hold (the closing then lifts it, which the fixed why would contradict); anything else keeps the neutral one
-  const parts = unaskable === null ? mergeAsk({ repo: slug, pr, closing: ownerStep.closing, ...(result.output.wouldMerge === true && !ownerStep.hold ? { variant: 'merge-v2-recommended' } : {}) }) : null;
+  // cp #1203: and never when the request needs the owner's own judgement (ownerNeedsEye: Rulings or a substitute review): the pipeline must not recommend approving its own dismissals
+  const parts = unaskable === null ? mergeAsk({ repo: slug, pr, closing: ownerStep.closing, ...(result.output.wouldMerge === true && !ownerStep.hold && !ownerNeedsEye(ownerStep) ? { variant: 'merge-v2-recommended' } : {}) }) : null;
   return { ...result, output: { ...result.output, ...askFields({ gate, parts, unaskable, ctx }) } };
 }
 
