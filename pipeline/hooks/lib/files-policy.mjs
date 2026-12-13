@@ -4268,7 +4268,7 @@ function jsModulesPlain(text) {
     const mod = m[3] ?? m[4];
     if (mod === undefined || !JS_PLAIN_MODULE.test(mod)) return false;
   }
-  for (const m of text.matchAll(/\bimport\b([\s\S]{0,300})/g)) { // (`import.meta`, `import 'm'`, `import x from 'm'`, `import {a, b} from "m"`; `import(` and every other shape fail)
+  for (const m of text.matchAll(/\bimport\b(?=([\s\S]{0,300}))/g)) { // (a lookahead: the match is the word alone, so the next `import` inside the text is examined too;`import.meta`, `import 'm'`, `import x from 'm'`, `import {a, b} from "m"`; `import(` and every other shape fail)
     if (/^\s*\.\s*meta\b/.test(m[1])) continue;
     const spec = /^\s*(?:[\w$*\s,{}]*?\bfrom\s*)?(?:'([^'\\+]*)'|"([^"\\+]*)")/.exec(m[1]);
     const mod = spec?.[1] ?? spec?.[2];

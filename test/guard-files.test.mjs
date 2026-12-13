@@ -3480,9 +3480,12 @@ test('#1143 R1: the arrow exemption holds only for a JS-named file that imports 
     '/repo/zx.mjs': 'import {$} from \'zx\';\n$.sync`echo x > .review/state.json`',
     '/repo/dyn.mjs': `const m = await import('./sh.mjs');rows.filter(n => n > 1);m.sh('x > .review/state.json')`,
     '/repo/flag.mjs': `const fs=require('fs');['.review/state.json'].map(p => fs.readFileSync(p, {flag: 'w+'}))`,
+    '/repo/two.mjs': `import fs from 'node:fs'; rows.filter(n => n > 1); const m = await import('./sh.mjs'); m.sh('x > .review/state.json')`, // (R2-B1: the second import sits within the first one's look-ahead window)
+    '/repo/meta.mjs': `console.log(import.meta.url); rows.filter(n => n > 1); const m = await import('./sh.mjs'); m.sh('x > .review/state.json')`,
+    '/repo/rel.mjs': `import fs from 'node:fs'; import './sh.mjs'; rows.filter(n => n > 1); sh('x > .review/state.json')`,
     '/repo/ok.mjs': `import fs from 'node:fs';import { join } from 'path';import data from './x.json' with { type: 'json' };\nconsole.log(JSON.parse(fs.readFileSync(join('.review/state.json'))).filter(r => r.n > 0), import.meta.url)`,
   });
-  const allowed = ['bun report.sh', './tool.sh', 'node helper.mjs', 'node fse.mjs', 'node zx.mjs', 'node dyn.mjs', 'node flag.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
+  const allowed = ['bun report.sh', './tool.sh', 'node helper.mjs', 'node fse.mjs', 'node zx.mjs', 'node dyn.mjs', 'node flag.mjs', 'node two.mjs', 'node meta.mjs', 'node rel.mjs'].filter((cmd) => verdictOf(cmd, { ...o, cwd: '/repo' }).decision !== 'deny');
   assert.deepEqual(allowed, [], 'these must be refused');
   const v = verdictOf('node ok.mjs', { ...o, cwd: '/repo' });
   assert.equal(v.decision, 'allow', v.reason ?? '');
