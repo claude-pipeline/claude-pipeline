@@ -80,7 +80,7 @@
 // dir, home, env, root, warn (folder), now (epoch ms), ancestorPid (number | null | () => number | null), ancestry (claudeCodeAncestorPid opts),
 // starts (pids -> Map<pid, start> | null; trusted as given, the real ps path adds the own-pid canary), psRun (psStarts' own run seam), sessionRecord (pid -> { sessionId,
 // procStart } | null), jobLive (worktree -> true | false | { unreadable }), kill (pid, 0 probe), host / machineId (this machine), processHolder (false: kind none; or
-// { sessionId, pid, pidStart } to stand in for this process), only (sweep: id prefixes), jobLockWaitMs (closeLeaseSync), inFlightOnly (scanLeases: the installer's judge, see above),
+// { sessionId, pid, pidStart } to stand in for this process), only (scanLeases, sweepDeadLeases: holder-id prefixes; other holders are neither read nor judged), jobLockWaitMs (closeLeaseSync), inFlightOnly (scanLeases: the installer's judge, see above),
 // asProcess (open / close / closeLeaseSync: act as this process's own holder, the process marker of a command that runs inside a session; see PROCESS HOLDERS).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -509,10 +509,12 @@ function listHolders(dir) {
 // What is live? -> { live: [entry], dead: [entry], unreadable: [{ sessionId, file, why, unchecked?, hint? }] }; entry = { sessionId, worktree, repoId, pr?, branch?,
 // generation, openedAt, renewedAt, why, holder: 'session' | 'ttl' | 'process' | 'job', pid? (process), command?, unchecked?, hint? }. An unreadable file COUNTS AS LIVE:
 // use blocking(scan) to get both. An unreadable proc- / job- file is `unchecked` with the delete hint (it cannot be a session's). Reads only; sweepDeadLeases removes.
+// `only` (['proc-', 'job-']): look at just the holders whose id starts with one of these; any other holder file is not read, primed or judged.
 export function scanLeases(opts = {}) {
   const dir = leasesDir(opts);
   const out = { live: [], dead: [], unreadable: [] };
-  const holders = listHolders(dir).map((sessionId) => ({ sessionId, read: readHolder(dir, sessionId) }));
+  const wanted = (id) => !Array.isArray(opts.only) || opts.only.some((p) => id.startsWith(p));
+  const holders = listHolders(dir).filter(wanted).map((sessionId) => ({ sessionId, read: readHolder(dir, sessionId) }));
   const judge = makeJudge(opts);
   judge.prime(holders.flatMap((h) => (h.read.ok && h.read.rec.pid !== null && Object.keys(h.read.rec.leases).length ? [h.read.rec.pid] : [])));
   for (const { sessionId, read } of holders) {

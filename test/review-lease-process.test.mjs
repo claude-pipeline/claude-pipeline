@@ -359,6 +359,30 @@ test('sweepDeadLeases({ only }) touches proc-/job- files only', async (t) => {
   assert.equal((await sweepDeadLeases(w.opts())).removed.length, 1);
 });
 
+// Catches (#1249): the full-folder scan coming back: every session command's close read, primed (ps) and judged every session file before the `only` filter applied.
+test('scanLeases({ only }) and sweepDeadLeases({ only }) never read or look up a session file', async (t) => {
+  const w = world(t);
+  const p = w.proc(4242);
+  await open(w, p, w.wt('a'));
+  putFile(w.dir, 'sess-live', { version: 1, sessionId: 'sess-live', pid: 9999, pidStart: START, leases: { '/work/x': { ...LEASE } } });
+  putFile(w.dir, 'sess-bad', '{ not json');
+  w.procs.set(9999, START);
+  w.alive.add(9999);
+  const looked = [];
+  const spy = { starts: (pids) => { looked.push(...pids); return w.opts().starts(pids); } };
+  const only = ['proc-', 'job-'];
+  const scan = w.scan({ ...spy, only });
+  assert.deepEqual(scan.live.map((e) => e.sessionId), [p.sessionId]);
+  assert.deepEqual(scan.unreadable, [], 'an unreadable session file is not even listed');
+  assert.deepEqual(looked, [4242], 'only the process file\'s pid is looked up, never the session\'s 9999');
+  looked.length = 0;
+  await sweepDeadLeases(w.opts({ ...spy, only }));
+  assert.ok(!looked.includes(9999), 'the sweep\'s scan does not look up the session\'s pid either');
+  // without `only` the whole folder is still judged
+  assert.deepEqual(w.scan().unreadable.map((u) => u.sessionId), ['sess-bad']);
+  assert.equal(w.scan().live.length, 2);
+});
+
 // ---- #259: an unreadable jobs folder -----------------------------------------------------------------------------------------------------
 
 test('liveJobIn: true | false | { unreadable: code }; ENOENT / ENOTDIR are "no jobs"', (t) => {
