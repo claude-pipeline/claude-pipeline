@@ -3439,3 +3439,32 @@ test('#1142: a script file that hard-links onto a protected file (node linkSync 
     assert.equal(allow.decision, 'allow', `${cmd}: ${allow.reason ?? ''}`);
   }
 });
+
+// #1143: a read-only node report that names a protected review file and filters with an arrow callback was refused as a WRITER: WRITE_HINT's redirect leg `>>?\s*['"\w$~/.]` matched the `>` of `=> row` (and of `n > 0`).
+// Failure caught: `node report.mjs` over `.review/round-1/accepted.json` with `.filter(row => row.active)` was refused "refers to a protected pipeline file and writes".
+// Fences: shell text keeps the `>` rule (`echo x => f` writes); every other write word still applies to JS; a JS program that reaches a shell keeps the full rule.
+const REPORT_1143 = `const fs=require('fs');const rows=JSON.parse(fs.readFileSync('.review/round-1/accepted.json','utf8'));\nconsole.log(rows.filter(row => row.active).filter(r => r.n > 0).length)`;
+test('#1143: a node program file that only reads a protected review file with arrow callbacks and comparisons is allowed', () => {
+  const o = withFiles746({ '/repo/report.mjs': REPORT_1143, '/repo/report.ts': REPORT_1143, '/repo/noext': REPORT_1143, '/repo/run.mjs': `#!/usr/bin/env node\n${REPORT_1143}` });
+  for (const cmd of ['node report.mjs', 'node report.ts', 'tsx report.ts', 'bun run report.ts', 'node noext', './run.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
+  }
+});
+test('#1143: the arrow / comparison exemption is for JavaScript only and never hides a write (shell text, another write word, a program that reaches a shell)', () => {
+  const o = withFiles746({
+    '/repo/arrow.sh': `echo x => .review/round-1/accepted.json`,
+    '/repo/arrow.py': `rows=[1]\nprint(open('.review/round-1/accepted.json').read()) # x => y\nos.system('echo x > .review/state.json')`,
+    '/repo/w.mjs': `const fs=require('fs');rows.map(r => fs.writeFileSync('.review/round-1/accepted.json', r))`,
+    '/repo/x.mjs': `const {execSync}=require('child_process');rows.filter(r => r.n > 0);execSync('echo x > .review/state.json')`,
+    '/repo/y.mjs': `import cp from 'node:child_process';cp.exec('echo x >> .review/state.json')`,
+    '/repo/z.ts': `await Bun.spawn(['sh','-c','echo x > .review/state.json'])`,
+    '/repo/d.ts': `new Deno.Command('sh',{args:['-c','echo x > .review/state.json']}).outputSync()`,
+    '/repo/e.mjs': `const cp=require('child'+'_process');cp.execSync('echo x > .review/state.json')`,
+    '/repo/sb.mjs': `#!/bin/sh\necho x => .review/round-1/accepted.json`,
+  });
+  for (const cmd of ['bash arrow.sh', 'python3 arrow.py', 'node w.mjs', 'node x.mjs', 'node y.mjs', 'bun run z.ts', 'deno run d.ts', 'node e.mjs', './sb.mjs']) {
+    const v = verdictOf(cmd, { ...o, cwd: '/repo' });
+    assert.equal(v.decision, 'deny', cmd);
+  }
+});

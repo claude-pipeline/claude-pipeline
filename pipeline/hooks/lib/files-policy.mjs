@@ -4255,6 +4255,14 @@ const INTERP_PROGRAM = /^(?:node|nodejs|deno|bun|tsx|ts-node|python[\d.]*|ruby|p
 // Program text that names a protected path next to something that writes, moves or deletes.
 const WRITE_WORDS = String.raw`write|append|unlink|\brm\b|rmSync|rmtree|rmdir|rename|copy|\bcp(?:Sync)?\b|\bmv\b|\bln\b|mkdir|truncate|symlink|chmod|extractall|>>?\s*['"\w$~/.]|\btee\b|shutil|os\.remove|move|dump|save|replace|\bsed\b|install`;
 const WRITE_HINT = new RegExp(`${WRITE_WORDS}|open(?:Sync)?\\s*\\(|\\blink(?:Sync)?\\s*\\(|\\bhardlink_to\\s*\\(`, 'i'); // (`openSync(p, 'w')` truncates as `open(` does, #1141; `linkSync(src, p)` / `os.link(` / `Path.hardlink_to(` hard-link onto p, #1142; `\b` keeps `readlink(` out)
+// #1143: JavaScript has no redirect operator, so in JavaScript-family program text the `>` of an arrow `=>` or a comparison (`.filter(row => row.active)`, `n > 0`) is no write. The redirect leg is dropped (every `>` neutralised) only for
+// text run by a JS interpreter (the interpreter's own name, or the shebang's) that holds no word reaching a shell or another program, loading code by a computed name or building a name (fail closed: any such word anywhere keeps the full rule). Every other
+// write word still applies; shell and every other language keep the full rule (`echo x => f` writes there).
+const JS_INTERP = /^(?:node|nodejs|deno|bun|tsx|ts-node)$/;
+const JS_REACHES_OTHER = /child_process|\bexec|\bspawn|\bfork\b|\bshelljs\b|\bBun\b|\bDeno\b|\$\s*`|\bimport\s*\(|\brequire\b(?!\s*\(\s*(?:'[^'\\+]*'|"[^"\\+]*")\s*\))|\b(?:eval|Function|vm|binding|dlopen|createRequire|Worker|globalThis|global)\b|\bprocess\s*\[|\\u/;
+function writeHintIn(text, interp) {
+  return WRITE_HINT.test(JS_INTERP.test(interp ?? '') && !JS_REACHES_OTHER.test(text) ? text.replace(/>/g, ' ') : text);
+}
 // Item 5: an inline node -e / -p program that can only READ is described by an ALLOWLIST (no write-hint blocklist can name everything node can do): no run-time part, no word that reaches the process or loads code, every call on a short read-only list,
 // `require(` with one literal module. A program that is anything else keeps the rule for any text that names a protected file.
 const INLINE_NODE_WORDS = /[`$]|[)\]]\s*\(|\?\.\s*\(|\b(?:new|import|process|Reflect|globalThis|global|this|vm|binding|eval|Function|child_process)\b/;
@@ -4691,9 +4699,11 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     return r.decision === 'deny' ? deny(`the input ${sf.file} would run: ${r.reason}`) : null;
   }
   let kind = sf.kind;
+  let interp = sf.interp;
   if (kind === 'exec') {
     if (!text.startsWith('#!') && text.slice(0, 512).includes('\u0000')) return null; // a binary (the test binIsProgram uses: a shebang line makes it a script whatever follows)
-    kind = INTERP_PROGRAM.test((SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop()) ? 'interp' : 'shell';
+    interp = (SHEBANG_PROGRAM.exec(text)?.[1] ?? '').split('/').pop();
+    kind = INTERP_PROGRAM.test(interp) ? 'interp' : 'shell';
     // Why: the kernel starts the shebang's shell, which reads the startup files its options ask for (`#!/bin/bash -l`, `#!/bin/zsh`): judged like `bash -l f` / `zsh f`
     const sh = kind === 'shell' && ctx.execCmd ? shebangShell(text) : null;
     if (sh) {
@@ -4720,8 +4730,8 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.aliasLimit = false;
   try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
-  if (hitsProtected && ctx.aliasLimit === true && WRITE_HINT.test(text)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
-  if (hitsProtected && WRITE_HINT.test(text)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
+  if (hitsProtected && ctx.aliasLimit === true && writeHintIn(text, interp)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
+  if (hitsProtected && writeHintIn(text, interp)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
   return null;
 }
 
