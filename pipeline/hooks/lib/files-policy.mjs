@@ -3723,6 +3723,111 @@ function rsyncNamesSure(cmds, idx, ctx) {
   return true;
 }
 
+// The word of an assignment value starting at `at` in the raw text: its quoted spans kept, ended by the first unquoted blank or command separator outside a `${…}`.
+// (#1287: null when the word cannot be cut by this scan: an array or subshell `(`, a `$(` or backtick outside single quotes, or a `${` that is never closed: its callers then count every read, as the base did)
+function assignmentWord(text, at) {
+  let i = at;
+  let q = null;
+  let brace = 0;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (q === "'") { if (ch === "'") q = null; continue; }
+    if (ch === '\\') { i++; continue; }
+    if (ch === '`' || (ch === '$' && text[i + 1] === '(')) return null;
+    if (ch === '$' && text[i + 1] === '{') { brace++; i++; continue; }
+    if (brace && ch === '}') { brace--; continue; }
+    if (q === '"') { if (ch === '"') q = null; continue; }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (ch === '(') return null;
+    if (!brace && /[\s;&|<>)]/.test(ch)) break;
+  }
+  return brace ? null : text.slice(at, i);
+}
+// Why (#1263): the value of an assignment reaches collectVars with its quotes removed, so a single-quoted `token='$name'` looked like a read of `name`. The names the RAW text of every assignment of `k` reads
+// outside single quotes (an escaped `$` is a literal too), or null when that cannot be told (no plain assignment of `k` found, `k` not an identifier, a word assignmentWord cannot cut: an array, a command substitution, a backtick, an unclosed `${`): every name read then counts, as it did.
+function readsOutsideSingleQuotes(text, k) {
+  if (!/^[A-Za-z_]\w*$/.test(k)) return null; // (#1287: a positional name from `set --` is no assignment in the text)
+  const found = new Set();
+  let any = false;
+  for (const m of text.matchAll(new RegExp(`(?<![\\w$.\\/-])${k.replace(/\W/g, '')}\\+?=`, 'g'))) {
+    any = true;
+    const w = assignmentWord(text, m.index + m[0].length);
+    if (w === null) return null;
+    let q = null;
+    for (let i = 0; i < w.length; i++) {
+      const ch = w[i];
+      if (q === "'") { if (ch === "'") q = null; continue; }
+      if (ch === '\\') { i++; continue; }
+      if (ch === "'" && q === null) { q = "'"; continue; }
+      if (ch === '"') { q = q === '"' ? null : '"'; continue; }
+      if (ch === '$') { const r = /^\$\{?(\w+)/.exec(w.slice(i)); if (r) found.add(r[1]); }
+    }
+  }
+  return any ? found : null;
+}
+// The text of an assignment value that holds a `(` / `$(` / backtick substitution: to the end of its word, where a `)` inside quotes or at a nested depth does not close it.
+// (#1287: null when it cannot be followed: unclosed, a heredoc, a backslash-escaped backtick, a backtick inside double quotes or inside a `$(` in them: every read then counts)
+function substitutionSpan(text, at) {
+  let depth = 0;
+  let tick = false;
+  let q = null;
+  const outer = []; // (#1287 R4-B1: a `$(` inside double quotes opens a fresh unquoted scope, scanned like the word itself: its quotes, nesting and escapes; the quote and depth around it wait here)
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i];
+    if (q === "'") { if (ch === "'") q = null; continue; }
+    if (ch === '\\') { if (text[i + 1] === '`') return null; i++; continue; }
+    if (ch === '<' && text[i + 1] === '<') return null;
+    if (q === '"') {
+      if (ch === '"') q = null;
+      else if (ch === '`') return null;
+      else if (ch === '$' && text[i + 1] === '(') { outer.push([q, depth]); q = null; depth = 0; i++; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '`') { if (outer.length) return null; tick = !tick; }
+    else if (ch === '(') depth++;
+    else if (ch === ')') {
+      if (depth > 0) depth--;
+      else if (outer.length) [q, depth] = outer.pop();
+      else return tick ? null : text.slice(at, i);
+    }
+    else if (!depth && !tick && !outer.length && /[\s;&|<>]/.test(ch)) return text.slice(at, i);
+  }
+  return outer.length || depth || tick || q ? null : text.slice(at);
+}
+// Why (#1264): a loop that writes a protected file through a name it copies from its own variable AFTER the use (`for F in a b; do <write using $G>; G=$F; done`) writes the joined words on the second pass
+// (G holds the previous pass's word), but G followed the one pin of F per reading, so only the diagonal was judged. The names a loop body assigns from the loop variable (or from themselves) after reading them
+// carry a word from one pass to the next: they are only known at run time.
+// (CI H2: each loop is read to its `done`, so a line of nested `for i in for i in …` costs loops x words: past MAX_CARRIED_LOOPS loops, or MAX_CARRIED_TOKENS words read in all, the answer is null and the
+// caller counts every name the line gives as only known at run time: fail closed, never a longer scan)
+const MAX_CARRIED_LOOPS = 64;
+const MAX_CARRIED_TOKENS = 20_000;
+function carriedLoopNames(text) {
+  const out = new Set();
+  const loops = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
+  if (loops.length > MAX_CARRIED_LOOPS) return null;
+  let tokens = 0;
+  for (const m of loops) {
+    const rest = text.slice(m.index + m[0].length);
+    const reads = new Set();
+    let depth = 0;
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<![\w$.\/-])done\b/g)) {
+      if (++tokens > MAX_CARRIED_TOKENS) return null;
+      if (t[3]) depth++;
+      else if (t[0].startsWith('done')) { if (--depth < 0) break; }
+      else if (t[2]) reads.add(t[2]);
+      else if (t[1]) {
+        // (#1287 R2-B1: a word assignmentWord cannot cut is read to the close of its `$(…)` / `(…)` / backticks: only the names THAT reads count, so `tmp=$(mktemp)` carries nothing; unclosed: null, every read counts)
+        const at = t.index + t[0].length;
+        const word = assignmentWord(rest, at) ?? substitutionSpan(rest, at);
+        const own = word === null ? null : [...word.matchAll(/\$\{?(\w+)/g)].map((r) => r[1]);
+        if (reads.has(t[1]) && (own === null || own.includes(m[1]) || own.includes(t[1]))) out.add(t[1]);
+      }
+    }
+  }
+  return out;
+}
+
 // $NAME values assigned on the line: `D=x cmd`, a bare `D=x`, `export D=x`, `declare -x D=x`.
 // Also fills ctx.keptVars: the same values with every backslash kept as a file name character (toPosix reads it as a
 // separator), for the off-Windows reading of a script name (`D='x\a'; bash "$D.sh"` runs x\a.sh).
@@ -3823,8 +3928,12 @@ function collectVars(cmds, ctx) {
   // (#1076: with too many readings a name copied from a loop variable would hold the loop's own pin at the use, see assignReadings)
   if (aPins === null) {
     const loopNames = new Set(cmds.filter((c) => c.argv[0] === 'for').map((c) => c.argv[1]));
-    for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1])))) unknown.add(k);
+    // (#1263: a `$name` the raw text keeps in single quotes is a literal, not a read: `token='$name'` copies nothing)
+    const lit = typeof ctx.ghLine === 'string' ? (k) => readsOutsideSingleQuotes(ctx.ghLine, k) : () => null;
+    for (const [k, r] of raws) if ([...r].some((v) => [...v.matchAll(/\$\{?(\w+)/g)].some((m) => m[1] !== k && loopNames.has(m[1]) && (lit(k)?.has(m[1]) ?? true)))) unknown.add(k);
   }
+  // (#1264: a name a loop assigns from its own variable after reading it carries the previous pass's word into the next, see carriedLoopNames)
+  if (typeof ctx.ghLine === 'string') for (const k of carriedLoopNames(ctx.ghLine) ?? given.keys()) if (given.has(k)) unknown.add(k);
   // Why (#76 / #81 t7 and the security follow-up): a name an arithmetic assigns (or appends to) holds a value the text does not give (see arithAssignedNames), whether or not the line gave it one
   // before (`(( n += 7 )); bash s$n.sh`); `dynamic`: any name the line or an outer line gave (and any other, see ctx.unknownAll below)
   for (const k of ctx.arith?.names ?? []) unknown.add(k);
@@ -3855,11 +3964,12 @@ function collectVars(cmds, ctx) {
 // More than MAX_ASSIGN_READINGS readings in all: each such name is only known at run time (a script or a writer it picks is refused).
 const MAX_ASSIGN_READINGS = 16;
 function assignReadings(command, opts) {
-  // (cheap test first, so a text with no name assigned twice, and no loop with a name read in an assignment, is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse)
+  // (cheap test first, so a text with no name assigned twice, and no loop with a name read in an assignment, is not parsed again. Defence in depth: the `names.length` test below drops the same texts, only after the parse.
+  // #1268: a `$` anywhere in the assignment word counts, a quoted blank before it too: `X="x $v"`)
   const seen = new Set();
   let twice = false;
   for (const m of command.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) { if (seen.has(m[1])) { twice = true; break; } seen.add(m[1]); }
-  if (!twice && !(/(?:^|[\s;&|(){])(?:for|foreach)\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=\S*\$/.test(command))) return null;
+  if (!twice && !(/(?:^|[\s;&|(){])(?:for|foreach)\s/.test(command) && /(?<![\w$.\/-])[A-Za-z_]\w*\+?=(?:[^\s"'$]|"[^"$]*"|'[^'$]*')*(?:\$|"[^"]*\$|'[^']*\$)/.test(command))) return null;
   const cmds = simpleCommands(command, { env: opts.env ?? process.env });
   const values = new Map();
   const add = (k, v) => { if (!SKIP_READING.has(k)) values.set(k, [...new Set([...(values.get(k) ?? []), String(v)])]); };
