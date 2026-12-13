@@ -180,7 +180,7 @@ describe('#380 / #383: which argument words may vanish at run time (AUTO_CD: a l
   decide('allow', [
     ['a quoted word whose name starts the unquoted command name ($PYTHON "$P")', '$PYTHON "$P"; find . -delete', at],
     ['the same with $NODE "$N"', '$NODE "$N"; find . -delete', at],
-    ['a quoted word that is also the stem of an unquoted redirect target', '"$BIN" "$f" > $f.log; find . -delete', at],
+    ['a quoted word that is also the stem of an unquoted redirect target', 'cat "$f" > $f.log; find . -delete', at],
     ['a quoted scalar is an empty word, not a vanished one', '$D "$X"; find . -delete', at],
     ['a partly quoted word never vanishes', '$D "a"$X; find . -delete', at],
     ['#425 R2-B1: the everyday quoted-dir glob alone stays allowed', '$RUNNER "$dir"/*.sh', runner],
@@ -189,6 +189,12 @@ describe('#380 / #383: which argument words may vanish at run time (AUTO_CD: a l
     ['#425 R2-B1: the quoted-dir glob alone with an unset runner', '$RUNNER "$dir"/*.sh', at],
     ['#425 R2-F1: an empty quote glued to a variable is a kept (empty) word', '$D ""$X; rm -f settings.json', runner],
   ]);
+  // Refused since the #807 visible-program rule: a quoted variable as the program name ("$BIN") is a program the line does not name, so the live-database guard refuses it before the #380 vanish rule is asked.
+  test('refused by #807: a quoted variable as the program name, whatever follows it', () => {
+    const r = run('"$BIN" "$f" > $f.log; find . -delete', at);
+    assert.equal(r.decision, 'deny');
+    assert.match(r.reason ?? '', /live database: the line runs a program whose name is not written on the line/);
+  });
   decide('deny', [
     ['the same variable unquoted can vanish', '$D $P; find . -delete', at],
     ['an unquoted word beside a quoted one of the same text', '$D "$P" $P; find . -delete', at],
