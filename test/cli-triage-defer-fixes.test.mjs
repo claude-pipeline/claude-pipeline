@@ -3,7 +3,7 @@
 // review that reads as clean, whose Rulings rows carry each deferral for the owner's "merge" to bind. Real CLI, real git, fake gh and codex (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { grantIdOf, markerPath } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -12,7 +12,7 @@ import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, ruli
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 import { REPO_VIEW } from './helpers/fakegh-env.mjs';
-import { addOrigin, breakOrigin } from './helpers/origin.mjs';
+import { addOrigin } from './helpers/origin.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { reviewContentHash } from '../pipeline/lib/git.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
@@ -793,7 +793,17 @@ function blockingLoop(w) {
   const h2 = build(2, w.head, h1);
   return { h1, h2, h3: w.revert(h2, h1) };
 }
-const withOrigin = (t, w) => addOrigin(t, w.repo, { slug: w.slug });
+// What GitHub reports as the tip of the PR's base branch (the compare of the base with the head): the proof holds the refreshed origin/main against it.
+const githubBaseTip = (w, sha) => {
+  const script = JSON.parse(readFileSync(join(w.fake.dir, 'script.json'), 'utf8'));
+  w.fake.setScript([{ match: `repos/${w.slug}/compare/`, stdoutJson: { status: 'ahead', behind_by: 0, ahead_by: 1, base: sha } }, ...script]);
+};
+// An origin that is the PR's repository and at the base tip GitHub reports.
+const withOrigin = (t, w) => {
+  const bare = addOrigin(t, w.repo, { slug: w.slug });
+  githubBaseTip(w, w.repo.git(['rev-parse', 'refs/remotes/origin/main']).trim());
+  return bare;
+};
 const ownerWord = (t, w, ids, word = 'follow-up') => {
   const asked = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', ids.join(',')]);
   assertExit(asked, 0, asked.stderr + asked.stdout);
@@ -948,7 +958,7 @@ test('owner-ruling (#1146): a commit that lands while the base ref is refreshed 
   // Failure caught: the coverage round pairs the verified head with the content hash of whatever HEAD is after the network fetch, so a commit made during the fetch is covered without a review.
   const w = roundWorld(t);
   blockingLoop(w);
-  const bare = addOrigin(t, w.repo, { slug: w.slug });
+  const bare = withOrigin(t, w);
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
   assertExit(ruleOne(w, 2, 'R2-B1', quote), 0); // (the last ruling is the one that records the coverage)
   // main gets one more commit on the remote only; the fetch of the last ruling brings it in and a hook commits on the branch at that moment
@@ -956,6 +966,7 @@ test('owner-ruling (#1146): a commit that lands while the base ref is refreshed 
   w.repo.write('src/main-news.js', 'export const news = 1;\n');
   w.repo.commit('main moves on');
   w.repo.git(['push', '-q', 'origin', 'main']);
+  githubBaseTip(w, w.repo.git(['rev-parse', 'main']).trim()); // (GitHub's main is the pushed one: the fetch of the ruling brings it in)
   w.repo.git(['update-ref', 'refs/remotes/origin/main', w.base]);
   w.repo.git(['checkout', '-q', 'feat/x']);
   const arm = join(bare, 'armed');
@@ -1002,8 +1013,10 @@ test('owner-ruling (#1146): a failed base fetch does not let a stale origin/main
   // Failure caught: the branch already holds newer main work but the cached origin/main is round 1's base, so the content-hash proof passes against the stale base and the irrevocable deferral is recorded.
   const w = roundWorld(t);
   blockingLoop(w);
-  addOrigin(t, w.repo);
-  breakOrigin(w.repo); // (the cached refs/remotes/origin/main stays, the fetch fails)
+  const bare = withOrigin(t, w);
+  const control = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R2-B1']);
+  assertExit(control, 0, 'with the origin reachable the same request is offered: ' + control.stdout + control.stderr);
+  w.repo.git(['--git-dir', bare, 'update-ref', '-d', 'refs/heads/main']); // (the origin is still the PR's repository; only its fetch of main fails, the cached refs/remotes/origin/main stays)
   splitNotOffered(w, 'base ref not refreshed');
 });
 
@@ -1012,8 +1025,8 @@ test('owner-ruling (#1146): a failed fetch with no origin/main ref left does not
   // Failure caught: with no refs/remotes/origin/main the hash and fork-point proofs fall back to a local main that is still at round 1's base while the PR merged newer main in, so the failed fetch is treated as "nothing to refresh" and the split is recorded.
   const w = roundWorld(t);
   blockingLoop(w);
-  addOrigin(t, w.repo);
-  breakOrigin(w.repo);
+  const bare = withOrigin(t, w);
+  w.repo.git(['--git-dir', bare, 'update-ref', '-d', 'refs/heads/main']); // (the origin is the PR's repository and its fetch of main fails)
   w.repo.git(['update-ref', '-d', 'refs/remotes/origin/main']);
   splitNotOffered(w, 'origin/main missing and the fetch failing');
 });
@@ -1024,6 +1037,17 @@ test('owner-ruling (#1146): an origin that is not the repository the PR targets 
   blockingLoop(w);
   addOrigin(t, w.repo, { slug: 'someone-else/fork' });
   splitNotOffered(w, 'origin is another repository than the one gh reports');
+});
+
+test('owner-ruling (#1146): an origin that carries the PR repository\'s name but is behind the base tip GitHub reports does not authorize the split', (t) => {
+  // Failure caught: a mirror (another host, or a local copy) named like the PR's repository passes the owner/name check; its main lags at round 1's fork point while the PR merged newer main in and restored the old tree, so the split is recorded against a stale base.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  const control = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R1-B1,R2-B1']);
+  assertExit(control, 0, 'at the tip GitHub reports the request is offered: ' + control.stdout + control.stderr);
+  githubBaseTip(w, 'a'.repeat(40)); // (GitHub's main is newer than the mirror's)
+  splitNotOffered(w, 'origin/main is not the base tip GitHub reports');
 });
 
 test('owner-ruling (#1146): a PR repository gh cannot report does not authorize the split', (t) => {
@@ -1050,6 +1074,9 @@ test('owner-ruling (#1146): a high-risk rise recorded after the restored round k
   const h2 = build(2, w.head, h1);
   const h3 = build(3, h1, h2);
   w.revert(h3, h2); // (round 2's reviewed tree: the fixes of rounds 2 and 3 are out)
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
+  const control = w.cli(['triage', 'ruling-request', '--pr', '7', '--ids', 'R2-B1,R3-B1']);
+  assertExit(control, 0, 'before the rise is recorded the same tree is eligible: ' + control.stdout + control.stderr);
   w.edit((s) => {
     s.maxRisk = 'high';
     Object.assign(s.rounds[0], { risk: 'medium', substitute: { agent: 'substitute-opus' } });

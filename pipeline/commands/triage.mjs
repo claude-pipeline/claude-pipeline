@@ -424,6 +424,8 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
       if (hash === null) {
         const refresh = refreshBaseRef(root, config);
         if (!refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale or missing origin/<default> could authorize a split the PR now undoes; the catch below answers null)
+        // The origin's name is not its identity (another host or a local mirror can carry the same owner/name and lag behind): the refreshed origin/<default> must be the tip GitHub itself reports for the PR's base.
+        if (revParse(`refs/remotes/origin/${base.branch}`, o) !== gh.compare(base.branch, head).baseSha) throw new Error('origin is not at the base tip GitHub reports');
         hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head }, o);
       }
       if (r.contentHashAtToHead !== hash) return false;
