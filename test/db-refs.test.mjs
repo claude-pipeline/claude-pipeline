@@ -192,6 +192,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git merge --no-ff -m 'Document pipeline db-refs set' topic",
     `git stash push -m "before ${BT}pipeline db-refs set${BT}"`,
     `git merge --no-ff -m "Document ${BT}pipeline db-refs set${BT}" topic`, // R2-B3
+    // R3-B1: a -C directory named pipeline plus a later path naming db-refs are two unrelated words
+    'git -C /work/pipeline -c color.ui=never diff -- test/db-refs.test.mjs',
+    'git -C pipeline bisect run node --test test/db-refs.test.mjs',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',

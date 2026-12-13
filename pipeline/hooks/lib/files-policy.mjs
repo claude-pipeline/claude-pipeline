@@ -4220,7 +4220,8 @@ const gitJoinsWords = (argv) => {
 // (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
 const wordRuns = (c, re) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
-  if (gitJoinsWords(c.argv)) return re.test(toPosix(c.raw));
+  // (R3-B1: the `-C <dir>` globals are left out of the whole-line text: a checkout directory named pipeline would join the later paths)
+  if (gitJoinsWords(c.argv)) return re.test(toPosix(c.raw.replace(/^(\s*\S+)(?:\s+(?:-C\s+(?:'[^']*'|"[^"]*"|\S+)|--no-pager))*/, '$1')));
   return gitRunsWord(c.argv) && c.argv.some((w) => {
     const x = toPosix(w);
     const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;
