@@ -223,7 +223,9 @@ test('Phase 3b: editing or deleting an existing comment by hand is refused', () 
 
 // #663: a body file the line writes itself (a quoted heredoc, `cat > F <<'EOF'`) before the gh command that posts it. The text is known
 // from the line, so it is judged; the old refusal ("may be written earlier on this line") stopped the plain, safe way to write a body.
-const BF = '/tmp/ew-663-body/body.md';
+// (a relative name, judged against the test's cwd `dir` on every platform: a POSIX absolute path such as /tmp/x is not provably one file for
+// Git Bash and for path.resolve on Windows, so the guard rightly refuses it there)
+const BF = 'ew-663-body.md';
 const heredoc = (text, q = "'") => `cat > ${BF} <<${q}EOF${q}\n${text}\nEOF\n`;
 const GH_SITES = [
   (f) => `gh issue create -R o/r --title t --body-file ${f}`,
