@@ -2441,6 +2441,15 @@ function qualifierCodes(t, emit, expired = null) {
   }
   return false;
 }
+// Does a glob group's body read as a zsh glob QUALIFIER list, which can hold code (`#q`, `e:…:`, `e(…)`, `+func`)? Yes when it starts `#q`, or when a code opener (`e` + a non-word character, `+` + a name) has only
+// qualifier characters before it. Fail closed: a letter no qualifier uses (`i` of `slice(`, `v`, `J` of `JSON`, ...) or a `|` before the opener makes it a pattern; every other prefix counts as a qualifier list.
+const NOT_QUALIFIER = /[ijvyzBCHJKQVZq|]/;
+function qualifierLike(body) {
+  if (body.startsWith('#q')) return true;
+  const open = /e[^\w\s]|\+[A-Za-z_]/g;
+  for (let m = open.exec(body); m; m = open.exec(body)) if (!NOT_QUALIFIER.test(body.slice(0, m.index))) return true;
+  return false;
+}
 const NAME_RE = /\w+/y;
 const LONG_NAME_RE = /[^\s,)^|~#*?[\]<>'"`$;&(){}]+/y;
 
@@ -3596,7 +3605,7 @@ class Parser {
       }
       if (lit > 0 && (c === '(' || c === ')')) {
         lit += c === '(' ? 1 : -1;
-        if (litGlob && lit === 0) this.qualifierCode(s.slice(gRaw, this.i), cur.slice(gCur), depth, gGlob);
+        if (litGlob && lit === 0) this.qualifierCode(s.slice(gRaw, this.i), cur.slice(gCur), depth, gGlob, !!(seg && seg.words.length > 0));
         cur += c; this.i++; continue;
       }
       if (lit > 0 && litGlob && (c === '|' || c === '&' || c === ';' || c === '<' || c === '>')) { cur += c; this.i++; continue; }
@@ -3870,11 +3879,20 @@ class Parser {
   }
 
   // The code a glob group runs (see qualifierCodes): each string is parsed as commands one level deeper, like a `-c` string.
-  qualifierCode(raw, deq, depth, wordGlob) {
+  qualifierCode(raw, deq, depth, wordGlob, argWord = false) {
     // The word may just as well be a subshell glued to a word (`{(bash f.sh); }`, `foo(bash f.sh)`), so the whole body is also parsed as commands:
-    // nothing between the parentheses is ever dropped.
+    // nothing between the parentheses is ever dropped. The text that holds it carries the `glob` mark (an entry flag no one enumerates, read by the live-db guard) when the group is glued to an
+    // ARGUMENT word and is no qualifier group: its body is then part of one glob pattern and runs nothing (so the "codes" the scan below takes from it, an `e` and a dot in `console.log`, are marked too).
+    // Code texts of a qualifier group, eval / -c / trap texts, here-docs and substitutions are held by other entries and never carry it.
     this.lexedBeforePending();
-    if (raw.trim() && !(wordGlob && QUALIFIER_ONLY.test(raw))) this.subParse(raw, depth + 1);
+    let hold;
+    if (argWord && !qualifierLike(raw)) {
+      const base = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }];
+      const own = { ...base[base.length - 1] };
+      Object.defineProperty(own, 'glob', { value: true, enumerable: false });
+      hold = [...base.slice(0, -1), own];
+    }
+    if (raw.trim() && !(wordGlob && QUALIFIER_ONLY.test(raw))) this.subParse(raw, depth + 1, hold);
     // Collected within the bound: never more than MAX_QUALIFIER_CODES distinct codes (and each is dequoted only once it is taken).
     const codes = new Set();
     let cut = false;
@@ -3894,7 +3912,7 @@ class Parser {
     for (const code of codes) {
       if (++n > MAX_QUALIFIER_CODES) break;
       if (expired?.()) { this.ctx.truncated = true; this.ctx.stopped = true; break; }
-      this.subParse(code, depth + 1);
+      this.subParse(code, depth + 1, hold);
     }
   }
 
