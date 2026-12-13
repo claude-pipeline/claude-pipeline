@@ -505,3 +505,4 @@ full record.
 - 2026-12-13 · #1306 · A lease taken on another machine is judged by its age, not this machine's process list (#1240) · risk high · rounds 5 · arbiter 5 (opus 4) · blocked · Codex 7d: 1367 runs (443 high)
 - 2026-12-13 · #1306 · A lease taken on another machine is judged by its age, not this machine's process list (#1240) · risk high · rounds 6 · arbiter 6 (opus 5) · needs-human · Codex 7d: 1372 runs (444 high)
 - 2026-12-13 · #1287 · Files guard: loop-carried copies, quoted-space copies, and single-quoted literals (#1263, #1264, #1268) · risk high · rounds 6 · arbiter 6 (opus 5) · awaiting-owner-merge · Codex 7d: 1375 runs (445 high)
+- 2026-12-13 · #1307 · Guard checks every git command except known data-only ones for a hidden live-db apply (#1282) · risk high · rounds 7 · arbiter 7 (opus 6) · awaiting-owner-merge · Codex 7d: 1383 runs (449 high)
