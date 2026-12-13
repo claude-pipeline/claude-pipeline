@@ -985,3 +985,22 @@ test('owner-ruling (#1146): a file left out of the stored hash at admission (the
   w.config({}); // the trusted config has no agent log
   askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the deleted admission-time log file');
 });
+
+test('owner-ruling (#1146): when the working-tree agent_log differs from the trusted one, the restored coverage is recorded with the working-tree exclusion that `state outcome` reads, so the review reads clean (R3-B2)', (t) => {
+  // Failure caught: the proof hash (trusted exclusion: src/big.js counted) was also stored as the covering round's hash; consumers compare it with the working-tree-exclusion hash (src/big.js left out), so a successful deferral still read stale.
+  const w = roundWorld(t);
+  w.config({ yml: 'agent_log: src/big.js\n' }); // admission: the working-tree config names src/big.js; the trusted one has no log
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: w.base, to: w.head }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.revert(fixed); // only the fix goes; src/big.js stays
+  w.config({ yml: 'agent_log: src/big.js\n' }); // the commit helper swept the uncommitted config into the fix commit, so the revert took it out: back to the admission working-tree config
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  const quote = ownerWord(t, w, ['R1-B1']);
+  const ruled = ruleOne(w, 1, 'R1-B1', quote);
+  assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+  const outcome = w.cli(['state', 'outcome']).json;
+  assert.equal(outcome.clean, true, `the deferral leaves the review covered: ${JSON.stringify(outcome)}`);
+});

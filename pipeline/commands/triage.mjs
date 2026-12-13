@@ -404,13 +404,14 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
     const trusted = trustedSha === undefined ? { ok: false } : baseConfigAt(trustedSha, root);
     if (!trusted.ok) return null;
     refreshBaseRef(root, config);
-    const hashAt = (at) => reviewContentHash({ branch: hashBranch(root, config), agentLog: trusted.config.agent_log, head: at }, { cwd: root });
+    const hashAt = (at, agentLog = trusted.config.agent_log) => reviewContentHash({ branch: hashBranch(root, config), agentLog, head: at }, { cwd: root });
     const hash = hashAt(head);
     if (typeof hash !== 'string' || hash === '') return null;
     for (const r of [...(state.rounds ?? [])].reverse()) {
       if (r.baseOnly === true) continue;
       if (typeof r.toHead !== 'string' || r.toHead === '') return null;
-      if (hashAt(r.toHead) === hash) return { n: r.n, hash, stuck: restoredFixStuck(state, r.n) };
+      // R3-B2: `hash` is the proof (trusted exclusion); `coverHash` is the same pinned commit under the working-tree exclusion, which is what every consumer of the stored coverage compares against.
+      if (hashAt(r.toHead) === hash) return { n: r.n, hash, coverHash: hashAt(head, config.agent_log), stuck: restoredFixStuck(state, r.n) };
     }
     return null;
   } catch {
@@ -423,10 +424,10 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
 // adds it; before that the review stays not clean), so the review never reads clean with a reverted fix still marked.
 function withRestoredCoverage(state, restored, head) {
   const last = state.rounds.at(-1);
-  if (last.contentHashAtToHead === restored.hash) return { state, recorded: null };
+  if (last.contentHashAtToHead === restored.coverHash) return { state, recorded: null };
   if (state.rounds.some((r) => (r.items ?? []).some((i) => i.implemented === true && !(Number.isInteger(i.implementedAfterRound) && i.implementedAfterRound < restored.n)))) return { state, recorded: null };
-  const next = addRound({ ...state, currentContentHash: restored.hash }, {
-    n: last.n + 1, fromHead: last.toHead, toHead: head, contentHashAtToHead: restored.hash, items: [], baseOnly: true, restoredFrom: restored.n,
+  const next = addRound({ ...state, currentContentHash: restored.coverHash }, {
+    n: last.n + 1, fromHead: last.toHead, toHead: head, contentHashAtToHead: restored.coverHash, items: [], baseOnly: true, restoredFrom: restored.n,
     ...(typeof last.forkPoint === 'string' ? { forkPoint: last.forkPoint } : {}),
     ...(last.reviewBase === undefined ? {} : { reviewBase: last.reviewBase, reviewBaseKind: last.reviewBaseKind }),
   });
