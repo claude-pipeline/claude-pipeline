@@ -595,6 +595,8 @@ test('visible-program rule: a line whose programs are all written on it is allow
     'time VAR=1 bash -c "$X"', 'time VAR=1 $(echo ok) arg', 'P=/tmp/h; NEW="$P"; "$NEW" version', 'ps(q)l -h x', 'ps(q|x)l -h x', 'psq(l) -h x', 'u{a,b}{1..3} x', '${a:-{}', 'find . -execdir {} ;', "ls *(e:'$(evil)':)", "ls *(e:'$X$Y':)",
     // the nested group is still a program when it runs: a head word, a wrapped program, a substitution, a process substitution, `-c` text, or the code of a glob qualifier (whatever its delimiter)
     'nohup a(b(c))', 'bash -c a(b(c))', 'echo $(ps(q)l)', 'cat =(ps(q)l)', 'cat <(ps(q)l)', 'echo *(e:ps(q)l:)', 'echo *(.e(ps(q)l))',
+    // push review of 7296d3f6 (owner 2026-12-13): only the body the parser marks as a glob group in argument position is exempt; an eval / trap / -c text or qualifier code on a line that ALSO has a glued group is not
+    "eval 'ps(q)l -h db' a(b)", "trap 'p(s)ql x' EXIT y(z)", "bash -c 'ps(q)l' w(v)", 'echo *(+ps(q)l)', 'echo *(#qe:ps(q)l:)',
   ]) mustRefuse(line);
 });
 
