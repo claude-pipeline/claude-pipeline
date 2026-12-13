@@ -6,9 +6,10 @@
 // After a removal the issue is read once more; the removal stands only when that read is complete (every closing PR readable, none open), else the
 // label is put back (#1270). A put-back is itself a label event under the sweep's account, so it posts ONE comment that starts with RESTORE_MARKER;
 // a later sweep drops a label event that such a comment (same login, within RESTORE_WINDOW_MS after it) marks as a restore and judges the issue by
-// the claim made before it (#1271). The marker is posted only for a put-back caused by an open PR written by someone other than the sweep's own login,
-// and only when the post-removal read shows the label off (else the put-back counts as a claim); the residual is a same-login hand claim inside the one
-// round trip between that read and the add while another person's replacement PR is open, like the one before the removal. A mark added by hand before any PR
+// the claim made before it (#1271). The marker is posted only for a put-back caused by an open PR when NONE of the open closing PRs is the sweep's own
+// (this repository, a trusted association, the sweep's login), and only when the post-removal read shows the label off (else the put-back counts as a claim);
+// the residual is a same-login hand claim inside the one round trip between that read and the add while only other people's replacement PRs are open,
+// like the one before the removal. A mark added by hand before any PR
 // exists is never touched. A hand re-claim after a close needs a NEW label event: GitHub records none when the label is already on the issue,
 // so remove and add it again (or run `P issues sweep` first, then claim).
 // Best effort by design: a GitHub error (a missing label, a rate limit, an unreadable PR) is a warning, never a failed step.
@@ -190,8 +191,8 @@ export function sweepClaims(gh) {
       // Any replacement PR exists before its claim runs: read once more, and keep the removal only when that read is complete and shows no open closing PR (#1270);
       // an open PR, a partial list, an unreadable node or a failed read all put the label back (the safe side).
       // The marker exists for ONE case: the put-back is a label event under the sweep's login, and when the replacement PR is written by someone else the author rule
-      // would never release it once that PR closes. So it is posted only when the read shows the label off AND the reason is an open closing PR AND one of those open
-      // PRs has an author other than the sweep's own login (an own-login replacement PR needs none: the author rule releases the put-back after it closes). A no-op add
+      // would never release it once that PR closes. So it is posted only when the read shows the label off AND the reason is an open closing PR AND none of those open
+      // PRs is the sweep's own (this repository, a trusted association, the sweep's login): if one is, the author rule releases the put-back after it closes. A no-op add
       // records no event, so GitHub cannot say whether the event is ours: an unread list, a label already on, a failed read or login all put the label back WITHOUT a
       // marker and the put-back counts as a claim later (the safe side) (#1271).
       let why = null;
