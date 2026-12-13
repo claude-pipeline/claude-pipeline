@@ -224,6 +224,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c alias.x='!sh' x < /tmp/db-refs.patch",
     'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
     "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
+    // #1337: an inert -c before a git builtin (it cannot be an alias) leaves the directory and patch words as plain arguments
+    'git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    'git -c core.quotepath=off -C /work/pipeline apply --directory pipeline db-refs.patch',
+    'git -c color.ui=never diff -- pipeline /tmp/db-refs.patch',
     // #1336: a heredoc body that only names the command (a commit message, with no alias shell) stays allowed
     "git commit -F - <<EOF\ndocs: explain pipeline db-refs set x in prose\nEOF",
     "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
@@ -260,6 +264,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never x <<< 'pipeline db-refs set'",
     "git -c color.ui=never x 'pipeline protect' --apply",
     "git -c color.ui=never log -1 --format='pipeline db-refs set x' | sh",
+    // #1337: only a git builtin is read past an inert -c; an unknown name (a possible alias) and an alias-shell feed stay fail-closed
+    "git -c color.ui=never x --directory pipeline db-refs.patch",
+    "git -c color.ui=never x --check pipeline /tmp/db-refs.patch",
+    "git -c color.ui=never x --directory pipeline /tmp/db-refs.patch | sh", // R1-B1 / R1-B3: an unknown name fed to a shell stays refused
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
