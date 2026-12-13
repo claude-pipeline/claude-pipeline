@@ -339,7 +339,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   // run of the same workflow (same workflow_id) is active on the head (read fresh), so a replacement may yet appear (the wait goes on).
   // Judged by activity, not by run id: a re-run attempt keeps its run id, so the cancelled job's own run, or a lower-id run of the
   // workflow, can be the one that replaces it; 'stands' = anything else, also an unreadable input (no reader, a throw, a run of no Actions suite): the cancellation
-  // counts. As for a failed status (statusSuperseded, #1158) a run only holds while it is active: once it has ended, a check run of
+  // counts. As for a failed status (statusSuperseded, #1158) a run only holds while it is active (and, #1253, only as a LATER
+  // attempt / run than the cancelled job's own, see below): once it has ended, a check run of
   // that name it produced would be the latest of the name and be judged itself, and one it did not produce (a no-op run whose jobs
   // skip, a run cancelled before its first job) replaces nothing, so a finished run never dismisses the cancellation.
   const cancelledSupersession = async (run, pr) => {
@@ -352,7 +353,19 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const own = [...(suiteCache.get(suite)?.workflowRuns ?? []), ...list.filter((w) => w?.check_suite_id === suite)].filter((w) => w && w.id !== undefined && w.workflow_id !== undefined);
       if (own.length === 0) return 'stands';
       const workflows = new Set(own.map((w) => w.workflow_id));
-      return list.some((w) => w && workflows.has(w.workflow_id) && ACTIVE_WORKFLOW_RUN.has(w.status)) ? 'holding' : 'stands';
+      // The cancelled job's own run(s) hold only as evidence of a LATER attempt (#1253): a sibling job keeping the same attempt busy
+      // replaces nothing. Any other active run of the workflow (a higher OR lower run id) holds as before. An own run is later when it is
+      // not attempt 1 and its run_started_at (never created_at, which a re-run keeps) is at or after the cancelled check run's end, or
+      // when either cannot be read (fail closed).
+      const ownIds = new Set(own.map((w) => String(w.id)));
+      const endedAt = Date.parse(run.completed_at ?? run.started_at);
+      const later = (w) => {
+        if (!ownIds.has(String(w.id))) return true;
+        if (Number(w.run_attempt) === 1) return false;
+        const startedAt = Date.parse(w.run_started_at);
+        return !Number.isFinite(endedAt) || !Number.isFinite(startedAt) || startedAt >= endedAt;
+      };
+      return list.some((w) => w && workflows.has(w.workflow_id) && ACTIVE_WORKFLOW_RUN.has(w.status) && later(w)) ? 'holding' : 'stands';
     } catch {
       return 'stands';
     }
@@ -529,8 +542,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
 
   // The head's non-required checks whose latest result is a CURRENT failure, judged by evaluate() like a required one: state 'fail'
   // counts (stale-fail = predates ready, pending and skips do not). So does a CANCELLED latest result (state 'cancelled', #1210: the
-  // merge gate of a consuming repo blocks on it too) unless a newer run of the same name replaced it (the latest run per name is judged), or a run
-  // of its workflow is still active (cancelledSupersession), which keeps the wait going (`holding`) like a superseded failure's later
+  // merge gate of a consuming repo blocks on it too) unless a newer run of the same name replaced it (the latest run per name is judged), or another
+  // run of its workflow, or a later attempt of its own run, is still active (cancelledSupersession), which keeps the wait going (`holding`) like a superseded failure's later
   // attempt; a newer run that has ended without a check run of that name never dismisses it. A cancelled run of an earlier attempt is
   // held or counted like a superseded failure. A check run's 'superseded' failure (a later attempt of its
   // workflow run began after it) counts once that attempt has finished without re-running it (turned into 'fail' before evaluate picks the

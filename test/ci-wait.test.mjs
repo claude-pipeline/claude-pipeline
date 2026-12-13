@@ -1992,6 +1992,44 @@ test('#1210 (R2-B2/B3): the cancelled job\'s own run re-run, or a lower-id run o
   }
 });
 
+// #1253: an active run of the cancelled job's workflow holds the cancellation only as evidence of a LATER attempt / run. A sibling job that
+// keeps the SAME run (same attempt, started before the cancelled job ended) busy past --timeout replaces nothing: the cancellation counts.
+test('#1253: a cancelled non-required check is not held by its own run\'s still-running sibling job (same attempt); a later attempt, a newer run or an undatable run still hold it', async () => {
+  const guard = cr('Guard', 'cancelled', { id: 2, check_suite: { id: 7 }, started_at: '2026-01-01T12:01:00Z', completed_at: '2026-01-01T12:02:00Z' });
+  const world = (headRuns) => cancelledWorld({
+    checkRuns: [cr('A', 'success', { id: 1 }), guard],
+    suiteRuns: () => (suite) => (suite === 7 ? [{ id: 100, workflow_id: 5, created_at: '2026-01-01T12:00:30Z', run_started_at: '2026-01-01T12:00:30Z', run_attempt: 1, status: 'in_progress' }] : []),
+    headRuns,
+  });
+  const sibling = { id: 100, workflow_id: 5, created_at: '2026-01-01T12:00:30Z', run_started_at: '2026-01-01T12:00:30Z', run_attempt: 1, status: 'in_progress' };
+  const stuck = sim(world([sibling]), { timeoutMs: 60_000 });
+  const r = await stuck.run();
+  assert.equal(r.output.verdict, 'failed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.state, f.source]), [['Guard', 'cancelled', 'unrequired']]);
+  assert.equal(stuck.elapsed(), 0, 'reported at once');
+  // a genuine re-run attempt of the same run (started after the cancelled job ended) holds until it finishes, then the cancellation counts
+  const rerun = (t) => [{ ...sibling, run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status: t < 30 ? 'in_progress' : 'completed' }];
+  const again = sim(world(rerun), { timeoutMs: 60_000 });
+  const a = await again.run();
+  assert.equal(a.output.verdict, 'failed', JSON.stringify(a.output));
+  assert.equal(again.elapsed(), 30_000, 'it waited for the later attempt');
+  // a newer run of the workflow (higher id) holds even when it started before the cancelled job ended (concurrency cancelled the old one)
+  const newer = await sim(world([{ ...sibling, status: 'completed' }, { id: 101, workflow_id: 5, created_at: '2026-01-01T12:01:30Z', run_started_at: '2026-01-01T12:01:30Z', run_attempt: 1, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(newer.output.verdict, 'timeout', JSON.stringify(newer.output));
+  // a LOWER-id run re-run (attempt 2) that started before the cancelled job ended (it caused the concurrency cancellation) holds too
+  const lower = await sim(world([sibling, { id: 90, workflow_id: 5, created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:01:00Z', run_attempt: 2, status: 'in_progress' }].map((w) => (w.id === 100 ? { ...w, status: 'completed' } : w))), { timeoutMs: 60_000 }).run();
+  assert.equal(lower.output.verdict, 'timeout', JSON.stringify(lower.output));
+  // an attempt-1 own run never holds, even when it started in the very second the cancelled job ended
+  const sameSecond = await sim(world([{ ...sibling, run_started_at: '2026-01-01T12:02:00Z' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(sameSecond.output.verdict, 'failed', JSON.stringify(sameSecond.output));
+  // an own-run re-run attempt whose run_started_at is unreadable holds, though created_at (the first attempt's) is early
+  const noStart = await sim(world([{ id: 100, workflow_id: 5, created_at: '2026-01-01T12:00:30Z', run_attempt: 2, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(noStart.output.verdict, 'timeout', JSON.stringify(noStart.output));
+  // an active run with no readable start fails closed: it holds
+  const undated = await sim(world([{ id: 100, workflow_id: 5, status: 'in_progress' }]), { timeoutMs: 60_000 }).run();
+  assert.equal(undated.output.verdict, 'timeout', JSON.stringify(undated.output));
+});
+
 // R1-B1: two producers of one name (Actions and an external app) both cancelled; the Actions one has the higher id and a newer finished
 // run of its workflow. The external app's cancellation is nobody's replacement target, so the name still ends failed.
 test('#1210 (B1): a second app\'s cancelled run of the same name is not hidden by the other producer', async () => {

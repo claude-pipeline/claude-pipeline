@@ -1844,7 +1844,8 @@ test('install and uninstall refuse while another install holds the lock for that
 test('a lock left by a dead process is reclaimed; the lock is released after install, uninstall and a failed install', () => {
   const home = newHome();
   const { dir, env } = lockEnv();
-  const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+  // above every OS pid range (not a multiple of 4, so never a Windows pid): kill(pid, 0) answers ESRCH everywhere. A spawned-and-exited child's pid is recycled quickly on Windows (#1276).
+  const dead = 2147483646;
   holdLock(home, dir, { pid: dead });
   assert.equal(install(home, [], { env }).status, 0, 'owner pid is gone: reclaimed');
   assert.equal(inspect(installLockName(home), { dir }), null, 'released after install');
