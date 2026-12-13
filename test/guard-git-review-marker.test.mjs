@@ -2,7 +2,7 @@
 // would put it in a PR or issue text is refused, including text built at run time and body files written on the same line.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateGitCommand, RUN_MARKER_TEXTS, STATE_MARKER_TEXT, TRIAGE_MARKER_TEXT } from '../pipeline/hooks/lib/git-policy.mjs';
@@ -261,5 +261,29 @@ test('#663: a body file written earlier on the line is still refused when its te
 test('#663: a marker written to the body file AFTER the gh command is not what is posted', () => {
   // catches: over-refusing a later write (the body is read before it exists), which would keep the old refusal for ordinary chains
   assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\nprintf '${MARKER}' >> ${BF}`), 'deny'); // (the marker is on the line itself: refused as any marker text)
-  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\nrm ${BF}`), 'allow');
+  // (a marker-free command line that copies a marked file over the body AFTER the post: only a later write counted among the body's candidates would refuse it)
+  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\ncp marked.md ${BF}`), 'allow');
+});
+
+test('#663: an existing clean body file is still posted after an unrelated command or a write that may be skipped', () => {
+  // catches: refusing a file that is on disk because an unmodelled command (`git push`) or an optional (&&) write precedes the post
+  mkdirSync(join(dir, 'out'), { recursive: true });
+  writeFileSync(join(dir, 'out', 'body.md'), 'earlier post\n');
+  assert.equal(decide('git push -u origin agent/x && gh pr create --title t --body-file plain.md'), 'allow');
+  assert.equal(decide('uname -s && gh pr comment 5 --body-file plain.md'), 'allow');
+  assert.equal(decide("mkdir -p out && cat > out/body.md <<'EOF'\nfresh text\nEOF\ngh pr comment 5 --body-file out/body.md"), 'allow');
+  assert.equal(decide("mkdir -p out && cat > out/body.md <<'EOF'\nfresh text\nEOF\ngh api repos/o/r/issues/5/comments --input out/body.md"), 'allow');
+  // (and a marker in that optional write is still refused)
+  assert.equal(decide(`mkdir -p out && cat > out/body.md <<'EOF'\n${MARKER}\nEOF\ngh pr comment 5 --body-file out/body.md`), 'deny');
+});
+
+test('#663: each text a request file may hold must name a non-main branch for a contents write', () => {
+  // catches: a branch named by one possible payload of a file written twice authorizing the other (which has none, so GitHub commits to the default branch)
+  const put = (f) => `gh api -X PUT repos/o/r/contents/x --input ${f}`;
+  const write = (body) => `cat > req663.json <<'EOF'\n${body}\nEOF\n`;
+  const withBranch = '{"message":"m","content":"eA==","branch":"feature"}';
+  const without = '{"message":"m","content":"eA=="}';
+  assert.equal(decide(write(withBranch) + write(without) + put('req663.json')), 'deny');
+  assert.equal(decide(write(without) + write(withBranch) + put('req663.json')), 'deny');
+  assert.equal(decide(write(withBranch) + put('req663.json')), 'allow');
 });

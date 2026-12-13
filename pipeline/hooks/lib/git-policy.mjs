@@ -835,6 +835,7 @@ function gatherBody(flags, dir, ctx) {
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
+  const inputs = []; // the texts each --input file may hold, one list per file (every one is a request body of its own)
   // The texts a body file may hold when the request is sent: its text now, or (#663) every text an earlier command on the line may put there
   // (a case apiReviewMarkerVerdict refuses when they cannot be worked out: the old read stays, and its check of the write runs after).
   const fromFile = (p) => {
@@ -868,16 +869,18 @@ function gatherBody(flags, dir, ctx) {
       }
     } else if (!f.short && f.name === 'input') {
       if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
-      for (const t of fromFile(f.value) ?? []) {
+      const candidates = fromFile(f.value) ?? [];
+      if (candidates.length) inputs.push(candidates);
+      for (const t of candidates) {
         try {
           const j = JSON.parse(t);
           for (const o of Array.isArray(j) ? j : [j]) if (o && typeof o.query === 'string') queries.push(o.query);
-          for (const [k, v] of Object.entries(Array.isArray(j) ? {} : (j && typeof j === 'object' ? j : {}))) if (typeof v === 'string') fields.push({ key: k, value: v });
+          for (const [k, v] of Object.entries(Array.isArray(j) ? {} : (j && typeof j === 'object' ? j : {}))) if (typeof v === 'string') fields.push({ key: k, value: v, input: true });
         } catch { queries.push(t); }
       }
     }
   }
-  return { text, unknown, fields, queries, files };
+  return { text, unknown, fields, queries, files, inputs };
 }
 
 // ---- graphql mutation allowlist ---------------------------------------------------------------------------
@@ -1010,8 +1013,14 @@ function checkApi(rest, env, dir, ctx) {
 
   // -- committing straight to a branch: only an explicit non-main branch is acceptable
   if (/\/contents\//i.test(p)) {
-    const named = body.fields.find((f) => f.key === 'branch')?.value ?? /"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1];
-    if (named === undefined || DYNAMIC.test(named) || isProtectedBranch(stripHeads(named))) {
+    // (each text an --input file may hold is a request of its own: every one must name the branch, not one of them for all)
+    const branchIn = (t) => {
+      try { const j = JSON.parse(t); return typeof j?.branch === 'string' ? j.branch : undefined; } catch { return /"branch"\s*:\s*"([^"]*)"/.exec(t)?.[1]; }
+    };
+    const flagged = body.fields.filter((f) => f.key === 'branch' && !f.input).map((f) => f.value);
+    const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
+    const named = flagged.length ? flagged : sent.length ? sent.map(branchIn) : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
+    if (named.some((n) => n === undefined || DYNAMIC.test(n) || isProtectedBranch(stripHeads(n)))) {
       return deny(`${method} to the contents API commits straight to a branch (the default branch unless \`branch=\` names another). Name a non-main branch with -f branch=agent/<slug>, or use git.`);
     }
   }
@@ -1260,12 +1269,16 @@ const SHORT_FLAGS = {
 function earlierWrittenTexts(ctx, abs) {
   const frames = ctx.writeFrames ?? [];
   const opts = { readText: ctx.readText };
-  const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   const own = writtenTo(frames, abs, { ...opts, exists: ctx.pathExists, ignoreUnmodelled: true });
-  if (any === null && own === null) return undefined;
+  if (own === null) {
+    // nothing the guard places writes the file: as before, a file that is on disk is read as it is, one that is missing may be made by a command we do not model
+    return writtenTo(frames, abs, { ...opts, exists: ctx.pathExists, ignoreUnmodelled: ctx.ignoreUnmodelled === true }) === null ? undefined : null;
+  }
+  const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
   if (frames.some((f) => !Array.isArray(f.cmds?.heredocSpans) || f.cmds.heredocSpans.some((s) => !s[2]))) return null;
-  if (own === null || any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false }) !== JSON.stringify({ ...own, viaUnmodelled: false })) return null;
+  // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
+  if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
   return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q));
 }
