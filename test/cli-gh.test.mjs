@@ -163,6 +163,7 @@ const issueNode = (number, prs, labelledAt, labelName = 'in-progress', actor = '
   number,
   state: 'OPEN',
   closedByPullRequestsReferences: { totalCount: prs.length, nodes: prs },
+  labels: { totalCount: 0, nodes: [] }, // as the post-removal read shows it: the label is off
   timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: labelledAt ? [{ createdAt: labelledAt, actor: { login: actor }, label: { name: labelName } }] : [] },
 });
 // `fresh` maps an issue number to the node the per-issue re-read (right before the removal) answers, `after` the one after the removal; default: the node as listed.
@@ -294,20 +295,35 @@ test('issues sweep: a post-removal read that is incomplete or throws puts the la
   assert.deepEqual(edits.filter((e) => e.includes('--add-label')), [80, 81, 82, 83].map((n) => `issue edit ${n} --add-label in-progress`));
 });
 
-test('issues sweep: a failed restore is a warning that says so, and the issue counts as released (label is off) (#1270)', () => {
-  // failure caught: the sweep reports an issue as kept ("label on") while the failed add left it unlabelled, or hides the failure
+test('issues sweep: a restore whose add throws is neither released nor kept, warns of an unknown outcome, and still posts the marker (#1270, R1-B5)', () => {
+  // failure caught: an add that timed out after GitHub applied it is reported as a confirmed release and unmarked, so a later sweep reads the landed label as a fresh claim
   const repo = repoWith();
   const node = issueNode(84, [CLOSED], OLD);
   const fake = createFakeGh([REPO,
     { match: 'ClaimIssue.* number=84$', stdoutJsonSeq: [{ data: { repository: { issue: node } } }, { data: { repository: { issue: { ...node, closedByPullRequestsReferences: { totalCount: 2, nodes: [CLOSED] } } } } }] },
     { match: 'ClaimSweep', stdoutJson: { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [node] } } } } },
-    { match: '^issue edit 84 --remove-label', code: 0 }, { match: '^issue edit 84 --add-label', code: 1, stderr: 'HTTP 403' }]);
+    { match: '^issue edit 84 --remove-label', code: 0 }, { match: '^issue edit 84 --add-label', code: 1, stderr: 'HTTP 403' },
+    { match: '^api -X POST repos/acme/widgets/issues/84/comments', stdoutJson: { id: 9, html_url: 'https://github.com/acme/widgets/issues/84#issuecomment-9' } }]);
   const r = cli(['issues', 'sweep'], { repo, fake });
   assertExit(r, 0);
-  assert.deepEqual(r.json.released, [84]);
+  assert.deepEqual(r.json.released, []);
   assert.deepEqual(r.json.kept, []);
-  assert.match(r.json.warnings[0], /issue #84 and could not restore it/);
-  assert.equal(fake.lines().filter((l) => l.includes('/comments')).length, 0, 'no marker comment when nothing was put back');
+  assert.match(r.json.warnings[0], /issue #84 .*unknown outcome/);
+  assert.equal(fake.calls().filter((c) => c.argv.join(' ').includes('/comments') && JSON.parse(c.stdin).body.startsWith('<!-- claude-pipeline:claim-restored -->')).length, 1);
+});
+
+test('issues sweep: the marker is posted only when the post-removal read shows the label off (R1-B1)', () => {
+  // failure caught: another terminal with the same login hand-claims between the removal and the put-back (or the read fails), the sweep's marker then hides that claim and a later sweep strips it
+  const on = (n) => ({ ...issueNode(n, [CLOSED, prNode(61, 'OPEN')], OLD), labels: { totalCount: 1, nodes: [{ name: 'In-Progress' }] } });
+  const { r, edits, posts } = sweepWith(
+    [issueNode(85, [CLOSED], OLD), issueNode(86, [CLOSED], OLD), issueNode(87, [CLOSED], OLD)],
+    { after: { 85: on(85), 86: GQL_ERROR, 87: { ...issueNode(87, [CLOSED, prNode(61, 'OPEN')], OLD), labels: { totalCount: 21, nodes: [] } } } },
+  );
+  assertExit(r, 0);
+  assert.deepEqual(edits.filter((e) => e.includes('--add-label')), [85, 86, 87].map((n) => `issue edit ${n} --add-label in-progress`), 'the label is put back in every case');
+  assert.deepEqual(posts, [], 'label already on, read failed, label list partial: no marker');
+  assert.equal(r.json.warnings.length, 3);
+  assert.match(r.json.warnings[0], /without a restore comment/);
 });
 
 test('issues sweep: a restore posts exactly ONE comment that starts with the marker (#1271)', () => {
