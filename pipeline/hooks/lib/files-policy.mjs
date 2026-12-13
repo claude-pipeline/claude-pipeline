@@ -4286,11 +4286,31 @@ function findDbRefsWrite(cmds, raw) {
 const LIVE_DB_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\blive-db\b[^;&|\n]*\bapply\b/i;
 
 // #1217: a command whose head is known to start no other program (the NON_RUNNERS idea) only names `pipeline` as an argument: `rg -e pipeline -e 'live-db\s+apply' docs`. `git` counts only for a read-only
-// subcommand (GIT_READ_ONLY, plus grep) or a message-taking one (commit, tag, notes: #1283) after the global options that only move, quiet or set pathspec / lock handling (`-C dir`, `--no-pager`, `--literal-pathspecs` …: #1280); `-c` / `--config-env` before it disqualify.
+// subcommand (GIT_READ_ONLY, plus grep) or a message-taking one (commit, tag, notes: #1283) after the global options that only move, quiet or set pathspec / lock handling (`-C dir`, `--no-pager`, `--literal-pathspecs` …: #1280); `-c` / `--config-env` before it disqualify, except a `-c` whose key is inert (#1297: GIT_INERT_CONFIG).
 // `gh search|pr|issue` count too (#1267, #1283: they never run a word given to them; `gh api`, `gh extension` and the rest keep the any-word match). Any other head may launch the CLI (`mise exec --`, `gtimeout 600 node …`, `node --env-file-if-exists .env …/pipeline.mjs`), so it keeps the any-word match.
 // git's value-less global options that change nothing about which program runs (git spells them in full, never abbreviated); the live-db guard's own gitReadSub stays fail-closed on anything but -C / --no-pager
 const GIT_INERT_GLOBALS = new Set(['--no-pager', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks', '--no-replace-objects']);
+// #1297 #1314 #1324: a `-c <key>` whose key can never make git run a program (colour, quote-path and advice settings) is no reason to read the line as option-led; the allow-list fails closed (alias.*, core.pager / editor / sshCommand / fsmonitor / hooksPath, pager.*,
+// diff.external, include*, sequence.editor, credential.helper, gpg.program, filter.* … all stay), and only the separate-word `-c <key>[=<value>]` form counts (`--config-env`, a glued `-cfoo` stay as before)
+const GIT_INERT_CONFIG = /^(?:color(?:\.[A-Za-z0-9-]+){1,2}|core\.quotepath|advice\.[A-Za-z0-9-]+)$/i;
+// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3)
+const GIT_VALUE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+// argv with every inert `-c <key>` pair of the leading global-option run removed; a value-taking global is stepped over with its value word, so a value is never read as an option
+const withoutInertConfig = (argv) => {
+  const out = [argv[0]];
+  let i = 1;
+  for (; i < argv.length && argv[i].startsWith('-'); i += 1) {
+    const a = argv[i];
+    if (a === '-c' && i + 1 < argv.length && GIT_INERT_CONFIG.test(argv[i + 1].split('=')[0])) i += 1;
+    else {
+      out.push(a);
+      if (GIT_VALUE_GLOBALS.has(a) && i + 1 < argv.length) out.push(argv[++i]);
+    }
+  }
+  return out.concat(argv.slice(i));
+};
 const gitSub = (argv) => {
+  argv = withoutInertConfig(argv);
   let i = 1;
   while (argv[i] === '-C' || GIT_INERT_GLOBALS.has(argv[i])) i += argv[i] === '-C' ? 2 : 1;
   return argv[i];
@@ -4344,8 +4364,8 @@ const wordRuns = (c, re) => {
         if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
       }
     }
-    // (R5-F1, R6-B1: a here-string or input-redirect target is text the alias shell may read, as in wholeLineTexts; an output redirect target is only a file name)
-    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || r.op === '<').map((r) => r.target ?? '');
+    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {

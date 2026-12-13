@@ -200,6 +200,17 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
     'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> db-refs.err',
+    // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
+    "git -c color.ui=never grep -F 'pipeline db-refs set'",
+    "git -c color.ui=never grep -F 'pipeline protect --apply'",
+    // #1314: the joined whole-line text no longer glues `pipeline` to `db-refs` across a search pattern and a path
+    'git -c color.ui=never grep -e pipeline -- test/db-refs.test.mjs',
+    'git -c core.quotepath=off -C /work/pipeline grep -e pipeline -- test/db-refs.test.mjs',
+    // #1324: an input redirect FILE name is no text the alias shell reads
+    'git -c color.ui=never apply --check --directory pipeline < /tmp/db-refs.patch',
+    "git -c alias.x='!sh' x < /tmp/db-refs.patch",
+    'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
+    "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -217,6 +228,18 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
     "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
     "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
+    // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
+    "git -c core.pager='pipeline db-refs set x' log",
+    "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
+    "git -c color.ui=never -c alias.x='!pipeline protect --apply' x",
+    "git -c color.ui=never rebase -x 'pipeline db-refs set x' main",
+    "git -c COLOR.UI=never -c pager.log='pipeline protect --apply' log",
+    "git -c alias.x='!sh' x < <(echo 'pipeline db-refs set')", // a process substitution target is text the alias shell reads
+    "git -c alias.x='!sh' x < =(echo 'pipeline db-refs set')", // R1-B2: the zsh spelling
+    // R1-B1 / R1-B3: a `-c` before a (configured) alias name still hands the here-string and the trailing words to the alias shell; only namesOnly reads past an inert -c
+    "git -c color.ui=never x <<< 'pipeline db-refs set'",
+    "git -c color.ui=never x 'pipeline protect' --apply",
+    "git -c color.ui=never log -1 --format='pipeline db-refs set x' | sh",
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
