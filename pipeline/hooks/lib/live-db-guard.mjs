@@ -1421,12 +1421,12 @@ const stdinInherited = (c, cmds, seen = new Set()) => {
     if (up[k].kind === 'text') {
       const h = holderOf(c, k, cmds);
       const own = (h?.redirects ?? []).filter(stdinFd);
-      if (own.length) return !own.every((r) => stdinRedirectReadable(r)); // (a redirect on the holder replaces the pipe and everything outside it)
+      if (own.length && !own.every((r) => stdinRedirectReadable(r))) return true;
+      if (own.length && PIPE_SEP.test(h?.sep ?? '')) return true; // (R22-B1: zsh's MULTIOS feeds the holder's pipe AND its `< file`: a readable redirect never ends the walk)
     }
     const cl = closers.get(up[k]);
     if (cl) {
-      if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true;
-      if (!cl.sub) return false; // (the closer's own redirect replaces the pipe and everything outside)
+      if (!cl.ins.every((r) => stdinRedirectReadable(r))) return true; // (R22-B1: a readable one never ends the walk: zsh's MULTIOS, on by default, feeds a pipe into the construct AND its `< file`)
     }
     if (PIPE_SEP.test(up[k].sep ?? '')) return true;
   }
@@ -1436,14 +1436,14 @@ const stdinInherited = (c, cmds, seen = new Set()) => {
     const argv = skipAssignments(d.argv ?? []);
     if (!argv.length || d === c || !(calledFn(argv[0], cmds.fns) || expandedWord(argv[0]))) return false;
     const own = (d.redirects ?? []).filter(stdinFd);
-    return own.length ? !own.every((r) => stdinRedirectReadable(r)) : PIPE_SEP.test(d.sep ?? '') || stdinInherited(d, cmds, seen);
+    return own.length ? !own.every((r) => stdinRedirectReadable(r)) || PIPE_SEP.test(d.sep ?? '') : PIPE_SEP.test(d.sep ?? '') || stdinInherited(d, cmds, seen);
   });
 };
 const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (raw.includes('<>&')) return true; // (the parser lists `<>&3` as a background command of its own)
   if (lineOpensHiddenFd(cmds)) return true;
   const into = (c.redirects ?? []).filter(stdinFd);
-  if (into.length) return !into.every((r) => stdinRedirectReadable(r));
+  if (into.length) return !into.every((r) => stdinRedirectReadable(r)) || PIPE_SEP.test(c.sep ?? ''); // (R22-B1: under MULTIOS a pipe into the shell and its own `< file` both feed it)
   return PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds);
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
@@ -1557,7 +1557,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
-    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds))) return UNREADABLE;
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) || PIPE_SEP.test(c.sep ?? '') : PIPE_SEP.test(c.sep ?? '') || stdinInherited(c, cmds))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
