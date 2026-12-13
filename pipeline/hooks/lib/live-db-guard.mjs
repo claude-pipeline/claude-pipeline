@@ -1185,7 +1185,8 @@ function writtenNames(cmds, text) {
     else if (WRITES_NAMES.has(n) || (n === 'printf' && c.argv.some((w) => /^-v/.test(w)))) for (const w of c.argv.slice(1)) for (const x of names(w)) blocked.add(x);
   }
   // (linear on a long line: a name starts only where a word does, after a non-word character, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
-  for (const m of text.matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  // (a match ends at an `=`: nothing after the last one is read, and a line with none is not scanned, so a long run of `a[` with no `]` costs one pass, not 1000 characters per `[`)
+  for (const m of text.slice(0, text.lastIndexOf('=') + 1).matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
   if (/\w\[[^\]]{1001}/.test(text)) scanAll = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) scanAll = true;

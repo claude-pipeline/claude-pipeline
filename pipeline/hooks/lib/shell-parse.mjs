@@ -65,7 +65,8 @@ const ANSI_C = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\
 
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\r';
 // Why: zsh EQUALS expansion: a command word `=git` runs the `git` found on PATH, so it names the same command (`=` alone and `==x` are ordinary words).
-const base = (w) => String(w).split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, '');
+// (the last segment is cut by position: a 200 kB word of separators is not split into 200 000 pieces, and this runs on a word many times)
+const base = (w) => { const s = String(w); return s.slice(Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')) + 1).toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, ''); };
 
 // The name hooks should compare against: basename, lowercased, without .exe/.cmd/.bat/.com.
 // Handles /usr/bin/git, C:\Git\bin\Git.EXE and .\git.exe alike.
