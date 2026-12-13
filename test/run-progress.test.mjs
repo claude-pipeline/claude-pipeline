@@ -444,14 +444,18 @@ test('writeRunRecord: a stored record whose bare body fits but whose empty check
   const rendered = (record) => summaryBody({ status: 'none', sections: '' }, { record, sections: '' }).body.length;
   const tooBig = (record) => { try { rendered(record); return false; } catch (err) { if (err.code === 'record-unwritable') return true; throw err; } };
   const grown = (record) => applyCheckpoint(record, {}, { host: 'pc-1', now: NOW });
-  // The first length at which the empty checkpoint tips the record over: a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
-  assert.ok(tooBig(grown(withLast(big.length))), 'the longest fixture tips over with the empty checkpoint');
-  assert.ok(!tooBig(grown(withLast(0))), 'the shortest fixture does not');
+  // What writeRunRecord below builds: `buildOn` (step 'gate') on the record read back from the comment. Gzip sizes jump unevenly, so a length where the empty checkpoint
+  // tips over can still fit with this slightly different growth (#1269: seen once on CI): the bisection asks for both, so the write below always meets a record that is too big.
+  const written = (record) => buildOn(readSummaryComment(memoryGh([{ id: 7, body: `${MARKERS.summary}\n\n${encodeRecord(record)}`, user: { login: 'me' } }]), PR));
+  const tips = (n) => tooBig(grown(withLast(n))) && tooBig(written(withLast(n)));
+  // A length at which both tip the record over and one character less does not (gzip sizes are not monotonic, so not necessarily the first): a bisection over the fixture's own length (the answer is found or the test fails, it cannot spin).
+  assert.ok(tips(big.length), 'the longest fixture tips over with the empty checkpoint and with the write');
+  assert.ok(!tips(0), 'the shortest fixture does not');
   let lo = 0;
   let hi = big.length;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (tooBig(grown(withLast(mid)))) hi = mid; else lo = mid;
+    if (tips(mid)) hi = mid; else lo = mid;
   }
   const n = hi;
   const stored = withLast(n);
