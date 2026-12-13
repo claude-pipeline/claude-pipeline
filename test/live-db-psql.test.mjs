@@ -612,3 +612,14 @@ test('a variable command word: only a pure output redirect on fd 1 or 2 is exemp
   ]) mustRefuse(line);
   for (const line of ['false || "$EDITOR" notes.txt', 'true && "$EDITOR" notes.txt', '"$NODE" x.js > "$LOG" 2> "$ERR"', '"$NODE" x.js &> "$LOG"']) mustAllow(line);
 });
+
+// Catches (push security review of 6b84f281, 2026-12-13): the exact pipe test looks only at the shell's own separator, which is `||` or `&&` inside a group, so `cat fixture.txt | { false || bash; }` let a bare shell read
+// the commands the pipe feeds the whole group (the old prefix test refused it only by accident). A shell with no stdin redirect of its own takes the stdin of the group, subshell, loop or body around it, judged like a shell's own.
+test('a stdin-reading shell inside a construct takes the construct\'s stdin: piped in or redirected from an unreadable source is refused', () => {
+  for (const line of [
+    'cat fixture.txt | { false || bash; }', 'cat x | ( true && sh )', 'cat x | while read l; do bash; done', 'cat x | { { bash; }; }', 'echo x |& { false || "$S"; }',
+  ]) mustRefuse(line);
+  for (const line of [
+    'false || "$EDITOR" notes.txt', '{ false || bash ok.sh; }', 'cat x | { grep a; }', '{ bash; } < x.sh', 'while read l; do echo $l; done < <(cat x.sh)',
+  ]) mustAllow(line);
+});
