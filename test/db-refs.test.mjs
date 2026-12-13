@@ -278,6 +278,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never x --check pipeline /tmp/db-refs.patch",
     "git -c color.ui=never x --directory pipeline /tmp/db-refs.patch | sh", // R1-B1 / R1-B3: an unknown name fed to a shell stays refused
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh", // R1-B1: a builtin whose output feeds a shell keeps the joined-word check
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | { true; cat; } | sh", // R3-B1: a separator inside a group between git and the reader is no top-level break
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | (sh)", // a grouped runner after git still reads its output
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4: a process substitution runner reads git's output
+    "(true) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)",
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,

@@ -4358,7 +4358,8 @@ const outputRead = (cmds, c, raw) => {
   return !terminal;
 };
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
-// a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed
+// a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
+// so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group)
 const feedsFrom = (cmds, c, feeds) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
@@ -4368,6 +4369,7 @@ const feedsFrom = (cmds, c, feeds) => {
     if (j === at || !feedsShell([r])) return false;
     if (!flat(r)) return true;
     if (j < at) return false;
+    for (let k = at + 1; k <= j; k += 1) if (!flat(cmds[k])) return true;
     for (let k = at + 1; k <= j; k += 1) if (cmds[k].sep !== '|') return false;
     return true;
   });
