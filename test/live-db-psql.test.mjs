@@ -603,3 +603,12 @@ test('a source operand or a variable command word is judged by its one assignmen
   ]) mustRefuse(line);
   for (const line of ['X=a.sh; source $X', 'F=a.sh; source $F', 'Q=jq; cat q.sql | $Q .', 'source "$INPUT"', '"$NODE" x.js < input.txt']) mustAllow(line);
 });
+
+// Catches (push security review of a09f2fe8, 2026-12-13): the output-redirect exemption of a variable-named shell also covered an INPUT opened on fd 1 or 2 (`2< "$INPUT"`, `1< "$X"`, `2<> "$X"`), so a shell
+// read a file the guard never identified; and the pipe test matched the `||` separator, so a fallback `false || "$EDITOR" notes.txt` was refused as if the editor were fed a pipe (a false refusal).
+test('a variable command word: only a pure output redirect on fd 1 or 2 is exempt; `||` is no pipe, `|&` is', () => {
+  for (const line of [
+    'runner=bash; "$runner" /dev/stderr 2< "$INPUT"', 'runner=bash; "$runner" /dev/stdout 1< "$INPUT"', 'runner=bash; "$runner" 2<> "$INPUT"', 'echo x |& "$S"',
+  ]) mustRefuse(line);
+  for (const line of ['false || "$EDITOR" notes.txt', 'true && "$EDITOR" notes.txt', '"$NODE" x.js > "$LOG" 2> "$ERR"', '"$NODE" x.js &> "$LOG"']) mustAllow(line);
+});
