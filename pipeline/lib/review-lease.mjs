@@ -443,6 +443,11 @@ function makeJudge(opts) {
     if (localMachine === undefined) localMachine = machineOf(opts);
     return Boolean(localMachine) && rec.machineId === localMachine;
   };
+  // Both machine ids known (non-empty) and different.
+  const differentMachine = (rec) => {
+    if (localMachine === undefined) localMachine = machineOf(opts);
+    return typeof rec.machineId === 'string' && rec.machineId !== '' && Boolean(localMachine) && rec.machineId !== localMachine;
+  };
   // A terminal process's lease (R4-2, R4-5). Evidence of death is positive only: ps lists no such pid, or the pid runs with another start (reused), or kill(pid, 0) says
   // ESRCH. A process that ps shows running with the recorded start is live at ANY age (no TTL). Everything else is UNCERTAIN: live and `unchecked`, never dead by age.
   const processVerdict = (rec, lease) => {
@@ -478,8 +483,9 @@ function makeJudge(opts) {
       // Recorded on another machine (#1240): its pid cannot be looked up in OUR process table, so absence here proves nothing; the TTL rule above is all there is.
       // Only a record that NAMES a host is judged this way: version-1 files written before the field existed have none and keep the local-ps judgment (they cannot
       // be placed, and treating them as foreign would keep a dead session live for the whole TTL on its own machine).
-      // The host NAME alone decides here, never the machine id: the id is read from the account state folder the hosts share, so it matches on every host that mounts it.
-      else if (typeof rec.host === 'string' && rec.host !== hostOf(opts)) holder = { live: true, why: `session ${rec.sessionId} was recorded on ${rec.host}, which is not this machine, so its pid cannot be checked here: renewed ${minutes} min ago` };
+      // Foreign = another host name, OR two known machine ids that differ (two hosts can report the same name). Never "same machine id" alone: the id can come from the
+      // account state folder the hosts share, so it matches on every host that mounts it.
+      else if (typeof rec.host === 'string' && (rec.host !== hostOf(opts) || differentMachine(rec))) holder = { live: true, why: `session ${rec.sessionId} was recorded on ${rec.host}, which is not this machine, so its pid cannot be checked here: renewed ${minutes} min ago` };
       else if (starts === null || starts === undefined) holder = { live: true, why: `ps unavailable, treated as live: renewed ${minutes} min ago` };
       else {
         const start = starts.get(rec.pid);

@@ -410,6 +410,19 @@ test('a fresh session lease recorded on another host stays live when its pid is 
   assert.equal(w.scan({ ...shared, now: T0 + 7 * HOUR }).live.length, 0, 'past the TTL it is dead');
 });
 
+// Two hosts that report the same os.hostname() but have set different machine ids (PIPELINE_MACHINE_ID): the lease is still another machine's.
+test('a fresh session lease with the same host name but a different known machine id stays live when its pid is absent here; past the TTL it is dead', async (t) => {
+  const w = world(t);
+  w.session(500, 'sess-one');
+  const wt = w.wt('a');
+  await open(w, 500, wt, { opts: { host: 'runner', machineId: 'machine-a' } });
+  w.procs.delete(500); // the other machine's pid is not in this process table
+  const other = { host: 'runner', machineId: 'machine-b' };
+  assert.equal(w.scan(other).live.length, 1, 'a different machine id is foreign even with the same host name');
+  assert.deepEqual((await sweepDeadLeases(w.as(null, other))).removed, [], 'and a fresh one is not swept');
+  assert.equal(w.scan({ ...other, now: T0 + 7 * HOUR }).live.length, 0, 'past the TTL it is dead');
+});
+
 test('a fresh TTL-only lease recorded on another host stays live when its pid is absent here', async (t) => {
   const w = world(t);
   const wt = w.wt('a');
