@@ -1326,7 +1326,9 @@ const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensDescri
   || reachesHiddenFd(r, c, fns)
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
-const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensDescriptor(r) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3)));
+const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensDescriptor(r) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || String(r.op).startsWith('<'))));
+// the separators that pipe (`|`, `|&`), exactly: `||` joins by exit status and feeds nothing (shell-parse.mjs `piped`)
+const PIPE_SEP = /^\|&?$/;
 const hiddenFdCache = new WeakMap();
 const lineOpensHiddenFd = (cmds) => {
   let v = hiddenFdCache.get(cmds);
@@ -1382,7 +1384,7 @@ const stdinTextUnreadable = (c, cmds = [], raw = '') => {
   if (lineOpensHiddenFd(cmds)) return true;
   const into = (c.redirects ?? []).filter(stdinFd);
   if (into.length) return !into.every((r) => stdinRedirectReadable(r));
-  return /^\|/.test(c.sep ?? '');
+  return PIPE_SEP.test(c.sep ?? '');
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
@@ -1463,7 +1465,7 @@ function envPipedShell(cmds, c) {
   if (c.argv.length !== 1 || typed.length !== 1 || !['bash', 'sh', 'zsh'].includes(typed[0]) || (c.redirects ?? []).some(stdinFd)) return false; // (the shell applies its own stdin redirect after the pipe: the pipe is then not what it reads)
   const stages = [];
   let at = cmds.indexOf(c);
-  for (let cur = c; /^\|/.test(cur.sep ?? ''); cur = cmds[at]) {
+  for (let cur = c; PIPE_SEP.test(cur.sep ?? ''); cur = cmds[at]) {
     at -= 1;
     const p = cmds[at];
     if (!p?.argv?.length || p.depth !== c.depth || p.redirects?.length || Object.keys(p.env ?? {}).length || !p.argv.every((w) => p.litWords?.has(w))) return false;
@@ -1495,7 +1497,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
     if (name === 'eval' && argv.slice(1).some((w) => !text(c, w) && !envSubs.has(w))) return UNREADABLE;
     if (deferred(c) && stdinTextUnreadable(c, cmds, raw)) return UNREADABLE;
     // R19-B1: a command word holding an expansion may be a shell: its own stdin is judged like a shell's (a plain `< path`, a here-doc, a literal here-string; the line's hidden descriptors are counted with the shells)
-    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : /^\|/.test(c.sep ?? ''))) return UNREADABLE;
+    if (possibleShell(argv[0]) && !namedNonShell(argv, written, c) && ((c.redirects ?? []).filter(stdinFd).length ? !(c.redirects ?? []).filter(stdinFd).every(stdinRedirectReadable) : PIPE_SEP.test(c.sep ?? ''))) return UNREADABLE;
     // a `source` / `.` (also after `builtin` / `command`) of a descriptor path, or of a path that is not a plain literal, reads text the line may not hold
     const at = afterBuiltins(argv);
     if (['source', '.'].includes(commandName(argv[at]))) {
