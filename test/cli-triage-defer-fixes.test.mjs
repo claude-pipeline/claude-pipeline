@@ -1079,3 +1079,19 @@ test('owner-ruling (#1146): an answer given at round 1\'s tree does not apply on
   assert.match(ruled.json.reason, /changed since the owner was asked/);
   assert.equal(w.stateText(), before, 'untouched');
 });
+
+test('owner-ruling (#1146): main\'s agent-log entry merged in and then stripped by a wholesale restore is not the reviewed tree', (t) => {
+  // Failure caught: the content hash leaves the agent log out and the tree equals round 1's, so a branch that merged main (which added a log entry) and was then restored to round 1's tree deletes main's entry against the new merge base unseen, and the split is offered.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('docs/agent-log.md', 'main entry\n');
+  w.repo.commit('main logs');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.repo.git(['checkout', w.head, '--', '.']);
+  w.repo.rm('docs/agent-log.md');
+  w.repo.commit('put the branch back to the reviewed tree');
+  assert.equal(w.repo.git(['rev-parse', 'HEAD^{tree}']).trim(), w.repo.git(['rev-parse', `${w.head}^{tree}`]).trim(), 'the tree is round 1\'s');
+  splitNotOffered(w, 'main\'s agent-log entry stripped');
+});

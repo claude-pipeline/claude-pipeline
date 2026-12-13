@@ -416,7 +416,10 @@ function restoredRound({ root, config, gate, state, gh, pr, named = null }) {
         if (refresh.usesRemoteRef && !refresh.refreshed) throw new Error('base ref not refreshed'); // (a stale origin/<default> could authorize a split the PR now undoes; the catch below answers null)
         hash = reviewContentHash({ branch: hashBranch(root, config), agentLog: config.agent_log, head }, o);
       }
-      return r.contentHashAtToHead === hash;
+      if (r.contentHashAtToHead !== hash) return false;
+      // The content hash leaves the agent log out, and a tree equal to the round's after the default branch was merged in means that branch's changes (its agent-log entry included) were stripped unseen: the merge base the round was
+      // reviewed against must still be the PR's merge base now (a round that records none proves nothing).
+      return typeof r.forkPoint === 'string' && r.forkPoint !== '' && mergeBase(reviewBaseRef(root, config), head, o) === r.forkPoint;
     };
     const round = rounds.find(same);
     return round === undefined ? null : { n: round.n, tree, head, hash, range: builtFixRange(state, round.n), named };
