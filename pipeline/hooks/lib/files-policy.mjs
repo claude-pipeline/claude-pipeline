@@ -4293,7 +4293,7 @@ const GIT_INERT_GLOBALS = new Set(['--no-pager', '--literal-pathspecs', '--glob-
 // #1297 #1314 #1324: a `-c <key>` whose key can never make git run a program (colour, quote-path and advice settings) is no reason to read the line as option-led; the allow-list fails closed (alias.*, core.pager / editor / sshCommand / fsmonitor / hooksPath, pager.*,
 // diff.external, include*, sequence.editor, credential.helper, gpg.program, filter.* … all stay), and only the separate-word `-c <key>[=<value>]` form counts (`--config-env`, a glued `-cfoo` stay as before)
 const GIT_INERT_CONFIG = /^(?:color(?:\.[A-Za-z0-9-]+){1,2}|core\.quotepath|advice\.[A-Za-z0-9-]+)$/i;
-// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3)
+// (only gitSub / namesOnly strip it: a `-c` before an alias name still hands the trailing words and the stdin text to the alias shell, so gitRunsWord / gitJoinsWords stay fail-closed on any `-c`, R1-B1 R1-B3; gitJoinsWords reads past an inert one only before a builtin, #1337)
 const GIT_VALUE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 // argv with every inert `-c <key>` pair of the leading global-option run removed; a value-taking global is stepped over with its value word, so a value is never read as an option
 const withoutInertConfig = (argv) => {
@@ -4340,7 +4340,11 @@ const gitRunsWord = (argv) => {
 };
 // the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
 // so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+// (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
+const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
 const gitJoinsWords = (argv) => {
+  const bare = withoutInertConfig(argv);
+  if (bare.length < argv.length && GIT_BUILTIN_PLAIN.has(gitSub(bare))) argv = bare;
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
