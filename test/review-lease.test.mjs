@@ -403,8 +403,11 @@ test('a fresh session lease recorded on another host stays live when its pid is 
   assert.deepEqual((await sweepDeadLeases(w.as(null, other))).removed, [], 'and a fresh one is not swept');
   // The same lease judged by host A itself (same host name) with its pid gone is dead.
   assert.equal(w.scan({ host: 'host-a', machineId: 'machine-a' }).live.length, 0, 'on its own host a gone pid is dead');
-  // A renamed machine (other host name, same machine id) still counts as this machine.
-  assert.equal(w.scan({ host: 'host-c', machineId: 'machine-a' }).live.length, 0, 'same machine id: ps is trusted');
+  // A shared account home gives every host the same machine id (it is read from the shared state folder): another host name is still foreign for a session lease.
+  const shared = { host: 'host-c', machineId: 'machine-a' };
+  assert.equal(w.scan(shared).live.length, 1, 'same machine id, other host name: a fresh session lease stays live');
+  assert.deepEqual((await sweepDeadLeases(w.as(null, shared))).removed, [], 'and is not swept');
+  assert.equal(w.scan({ ...shared, now: T0 + 7 * HOUR }).live.length, 0, 'past the TTL it is dead');
 });
 
 test('a fresh TTL-only lease recorded on another host stays live when its pid is absent here', async (t) => {

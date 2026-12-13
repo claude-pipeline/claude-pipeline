@@ -478,7 +478,8 @@ function makeJudge(opts) {
       // Recorded on another machine (#1240): its pid cannot be looked up in OUR process table, so absence here proves nothing; the TTL rule above is all there is.
       // Only a record that NAMES a host is judged this way: version-1 files written before the field existed have none and keep the local-ps judgment (they cannot
       // be placed, and treating them as foreign would keep a dead session live for the whole TTL on its own machine).
-      else if (typeof rec.host === 'string' && !sameMachine(rec)) holder = { live: true, why: `session ${rec.sessionId} was recorded on ${rec.host}, which is not this machine, so its pid cannot be checked here: renewed ${minutes} min ago` };
+      // The host NAME alone decides here, never the machine id: the id is read from the account state folder the hosts share, so it matches on every host that mounts it.
+      else if (typeof rec.host === 'string' && rec.host !== hostOf(opts)) holder = { live: true, why: `session ${rec.sessionId} was recorded on ${rec.host}, which is not this machine, so its pid cannot be checked here: renewed ${minutes} min ago` };
       else if (starts === null || starts === undefined) holder = { live: true, why: `ps unavailable, treated as live: renewed ${minutes} min ago` };
       else {
         const start = starts.get(rec.pid);
