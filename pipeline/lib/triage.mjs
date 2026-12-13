@@ -767,7 +767,7 @@ export function applyOwnerRuling(item, { decision, reason, ownerQuote, ruledAt, 
   // override is the one path that may loosen what Claude settled. A third case (#559): an UNIMPLEMENTED ACCEPT of the arbiter, the judge or the cache may be
   // deferred, FOLLOW-UP only (the fix goes to an issue and the item is bound to the owner's merge); the owner cannot reject or re-accept it here.
   // cp #1146: a fourth case, a BUILT accept whose fix the caller reverted (the branch tree is an earlier reviewed round's tree, `restored`): the same deferral, and the item goes back to unimplemented.
-  const built = decision === 'FOLLOW-UP' && restored !== null && isBuiltDeferrableAccept(item); // (no tree proof given: the item is as settled as before and falls through to the refusal below)
+  const built = decision === 'FOLLOW-UP' && isRestorable(item, restored); // (no tree proof for it: the item is as settled as before and falls through to the refusal below)
   if (built) {
     const refusal = builtFixRestoredRefusal(item, item.id, restored);
     if (refusal !== null) throw new Error(refusal);
@@ -827,6 +827,8 @@ export const isOwnerDeferral = (item) => isObject(item?.final?.ownerDeferral);
 // round (builtFixRestoredRefusal); never one the owner, Claude or a test settled.
 export const isBuiltDeferrableAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.needsHuman !== true && item.implemented === true
   && DEFERRABLE_ACCEPT_BY.includes(item.final.by) && !isTestAccept(item.final) && !isOwnerRuled(item) && !isProtectedFinal(item) && !isRoundCapDeferral(item);
+// Does the tree proof apply to this built accept: it was marked implemented at or after the restored round (a mark without a round number proves nothing, so the item stays as settled as before).
+const isRestorable = (item, restored) => restored !== null && restored !== undefined && isBuiltDeferrableAccept(item) && Number.isInteger(item.implementedAfterRound) && item.implementedAfterRound >= restored.n;
 // The items marked implemented at or after round `n` (a mark without a round number is read as late): the fixes that reverting to round n's tree takes out. [{ item, round }]. Pure.
 export function builtFixRange(state, n) {
   return (state?.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => i.implemented === true && !(Number.isInteger(i.implementedAfterRound) && i.implementedAfterRound < n)).map((item) => ({ item, round: r.n })));
@@ -836,10 +838,9 @@ export function builtFixRange(state, n) {
 // found in round n or later (else its fix may be inside that tree), and named; else a counted round runs as before.
 export function builtFixRestoredRefusal(item, id, { n, range, named = null }) {
   const already = `${id} is already implemented (an owner ruling cannot reopen it)`;
-  if (!range.some((e) => e.item.id === item.id)) return `${already}: it was marked implemented before round ${n}, whose exact tree the branch holds now, so its fix is part of that tree`;
   for (const { item: i, round } of range) {
     if (!isBuiltDeferrableAccept(i)) return `${already}: ${i.id} was also marked implemented after round ${n} and no owner ruling can take it out, so the review would read clean with it marked fixed`;
-    if (round < n || i.final.by === 'cache' || i.implementedVia === 'base-merge') return `${already}: ${i.id}'s fix may be part of round ${n}'s tree (found before it, a carried copy, or made by a merge)`;
+    if (round < n || !Number.isInteger(i.implementedAfterRound) || i.final.by === 'cache' || i.implementedVia === 'base-merge') return `${already}: ${i.id}'s fix may be part of round ${n}'s tree (found before it, a carried copy, made by a merge, or the state does not say when it was marked)`;
   }
   const missing = named === null ? [] : range.filter((e) => !named.some((x) => String(x).toUpperCase() === String(e.item.id).toUpperCase())).map((e) => e.item.id);
   return missing.length === 0 ? null : `${already}: ${missing.join(', ')} ${missing.length === 1 ? 'was' : 'were'} also marked implemented after round ${n} and ${missing.length === 1 ? 'is' : 'are'} not named in the owner's request; ask for ${range.map((e) => e.item.id).join(', ')} together`;
@@ -850,7 +851,7 @@ export function builtFixRestoredRefusal(item, id, { n, range, named = null }) {
 export function ownerRulingRefusal(item, id, round, decision, restored = null) {
   if (item === undefined) return `no item ${id} in round ${round}`;
   // cp #1146: a built accept may be deferred (FOLLOW-UP) once its fix is out of the tree (the tree proof `restored` is given); with no proof, or for any other decision, it is as settled as before.
-  if (decision === 'FOLLOW-UP' && restored !== null && restored !== undefined && isBuiltDeferrableAccept(item)) return builtFixRestoredRefusal(item, id, restored);
+  if (decision === 'FOLLOW-UP' && isRestorable(item, restored)) return builtFixRestoredRefusal(item, id, restored);
   // #559: an unimplemented ACCEPT of the arbiter, the judge or the cache is not waiting for a human; the owner may only DEFER it (FOLLOW-UP: the fix goes to an issue). REJECT and ACCEPT stay refused.
   if (isDeferrableAccept(item)) {
     return decision === 'FOLLOW-UP' ? null : `${id} does not need a human decision (an owner ruling cannot reopen a settled item); an arbiter/judge ACCEPT that is not fixed yet may only be deferred (FOLLOW-UP) by an owner ruling, not ${decision === 'ACCEPT' ? 're-accepted' : 'rejected'}`;
