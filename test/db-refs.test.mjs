@@ -210,6 +210,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -c color.ui=never apply --check --directory pipeline < /tmp/db-refs.patch',
     "git -c alias.x='!sh' x < /tmp/db-refs.patch",
     'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
+    "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',

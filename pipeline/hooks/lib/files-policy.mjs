@@ -4364,8 +4364,8 @@ const wordRuns = (c, re) => {
         if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
       }
     }
-    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (`<(…)`, zsh `=(…)`, `$…`, a backtick); a plain `<` input file name and an output redirect target are only file names)
-    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /[$`(]/.test(r.target ?? ''))).map((r) => r.target ?? '');
+    // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
   }
   return gitRunsWord(c.argv) && c.argv.some((w) => {
