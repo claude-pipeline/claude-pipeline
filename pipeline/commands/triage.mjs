@@ -420,6 +420,9 @@ function restoredRound({ root, config, state, head = headSha({ cwd: root }) }) {
       if (mergeBaseAt(r.toHead) !== headBase) continue;
       // R3-B2: `hash` is the proof (trusted exclusion); `coverHash` is the same pinned commit under the working-tree exclusion, which is what every consumer of the stored coverage compares against.
       // R4-B2: the stored coverage is only valid when the reviewed head matches under that same working-tree exclusion too, else a file only the trusted config leaves out could carry an unreviewed edit into the coverage.
+      // R5-B2: the content hash drops hunk locations, so an edit moved to a place with the same 3-line context hashes the same. With one shared merge base the two commits can also be compared directly: nothing outside the excluded agent logs (trusted and working-tree) may differ.
+      const logs = [trusted.config.agent_log, config.agent_log].filter(Boolean).map((p) => `:(top,exclude,literal)${p}`);
+      if (git(['diff', '--name-only', '--no-renames', '--no-ext-diff', '-z', head, r.toHead, '--', ':/', ...logs], { cwd: root }) !== '') continue;
       if (hashAt(r.toHead) === hash && hashAt(r.toHead, config.agent_log) === coverHash) return { n: r.n, hash, coverHash, stuck: restoredFixStuck(state, r.n) };
     }
     return null;

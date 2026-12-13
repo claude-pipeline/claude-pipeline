@@ -1051,3 +1051,25 @@ test('owner-ruling (#1146): a file only the trusted config leaves out cannot hid
   w.repo.commit('unrelated edit');
   askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the edit hides in the trusted-excluded file');
 });
+
+test('owner-ruling (#1146): a change moved to another place with identical context is not "restored": the current head and the reviewed head must also hold the same tree (R5-B2)', (t) => {
+  // Failure caught: the content hash drops hunk locations, so a reviewed edit moved between two spots with the same 3-line context hashes the same; the owner could defer a fix while the head carries a different, unreviewed edit.
+  const w = roundWorld(t);
+  const dup = (at) => `${Array.from({ length: 40 }, (_, i) => (i === at ? '// moved edit' : 'export const same = 0;')).join('\n')}\n`;
+  w.repo.git(['checkout', '-q', 'main']);
+  w.repo.write('src/dup.js', 'export const same = 0;\n'.repeat(39)); // main holds the file (39 identical lines), so the PR's diff is the one inserted line
+  const mainTip = w.repo.commit('main adds dup.js');
+  w.repo.git(['checkout', '-q', 'feat/x']);
+  w.repo.git(['merge', '--no-edit', 'main']);
+  w.repo.write('src/dup.js', dup(10));
+  const reviewed = w.repo.commit('edit at place A');
+  assertExit(w.codex(1, findingsOf([blocking('Blocker 1')], []), { from: mainTip, to: reviewed }), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['ACCEPT'] }), 0);
+  w.repo.write('src/fix1.js', 'export const fix1 = 1;\n');
+  const fixed = w.repo.commit('fix 1');
+  assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
+  w.revert(fixed);
+  w.repo.write('src/dup.js', dup(25)); // the same edit, elsewhere: same context, same normalised diff
+  w.repo.commit('edit at place B');
+  askRefused(w, ['R1-B1'], /no owner ruling can be recorded for R1-B1/, 'the edit moved to an identical-context place');
+});
