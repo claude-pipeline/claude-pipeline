@@ -8,7 +8,7 @@ import { defaultNotify, sweepAll } from '../lib/queue-sweep.mjs';
 
 export const meta = {
   summary: 'carry every queued PR of the pipeline repos to its end (the renewable observer for queue mode).',
-  usage: 'pipeline queue-sweep [--repo <root>]   -> {ok, repos:[{root, settled:[{pr, outcome, terminal?, hold?, position?, removalReason?, message?, why?}], skipped:[{pr, why}], errors:[text]}]} ; settles each live merge-queue record once (merged | queued | requeued | ended | unsettled ...); no live record = no GitHub call; exit 0, 1 when a record could not be settled (unsettled / restore-failed / error)',
+  usage: 'pipeline queue-sweep [--repo <root>]   -> {ok, repos:[{root, settled:[{pr, outcome, terminal?, hold?, position?, removalReason?, message?, why?}], skipped:[{pr, why}], errors:[text]}]} ; settles each live merge-queue record once (merged | queued | requeued | ended | unsettled ...); no live record = no queue GitHub call (once per 6 h per repo it also removes in-progress marks a closed unmerged PR stranded, reported as `claims:{released, kept, warnings}`, never a failure); exit 0, 1 when a record could not be settled (unsettled / restore-failed / error)',
 };
 
 const BAD = new Set(['unsettled', 'restore-failed', 'error']);
@@ -18,7 +18,7 @@ export const run = guarded(async (argv, ctx) => {
   const env = ctx?.env ?? process.env;
   const home = ctx?.home ?? os.homedir();
   const repo = values.repo === undefined ? null : resolveRepo(values, ctx);
-  const result = await sweepAll({ repo, env, home, requeue: true, notify: ctx?.notify ?? defaultNotify({ env }), ...(ctx?.deps ?? {}) });
+  const result = await sweepAll({ repo, env, home, requeue: true, claimSweep: true, notify: ctx?.notify ?? defaultNotify({ env }), ...(ctx?.deps ?? {}) });
   const failed = result.repos.some((r) => r.errors.length > 0 || r.settled.some((s) => BAD.has(s.outcome)));
   return { exitCode: failed ? EXIT.FAILED : EXIT.OK, output: { ok: !failed, ...result }, compact: true };
 });
