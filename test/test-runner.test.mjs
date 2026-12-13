@@ -556,6 +556,7 @@ test('file-deadline preload registers each file as it starts and as it ends: wit
 test('stopOverdueFiles stops a file past the limit together with the child it started: a stuck file must not keep a shared machine busy (#717)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cp-deadline-'));
   let parent;
+  let childPid;
   try {
     const childPidFile = join(dir, 'child.pid');
     const script = join(dir, 'stuck.mjs');
@@ -569,16 +570,24 @@ test('stopOverdueFiles stops a file past the limit together with the child it st
     parent = spawn(process.execPath, [script], { stdio: 'ignore' });
     const parentGone = new Promise((resolve) => parent.on('exit', resolve));
     await waitFor('the stuck file to start its child', () => existsSync(childPidFile) && readFileSync(childPidFile, 'utf8') !== '');
-    const childPid = Number(readFileSync(childPidFile, 'utf8'));
+    childPid = Number(readFileSync(childPidFile, 'utf8'));
     assert.ok(pidAlive(parent.pid) && pidAlive(childPid));
     const registry = join(dir, 'deadlines.jsonl');
-    writeFileSync(registry, `${JSON.stringify({ file: 'stuck.test.mjs', pid: parent.pid, startedAt: Date.now() })}\n`);
-    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: Date.now() + 5000 });
-    assert.deepEqual(stopped.map((s) => [s.file, s.pid]), [['stuck.test.mjs', parent.pid]]);
-    await parentGone; // reaped: the file's own process is gone
+    const startedAt = Date.now();
+    writeFileSync(registry, `${JSON.stringify({ file: 'stuck.test.mjs', pid: parent.pid, startedAt })}\n`);
+    // startMs is injected: this test is about the tree stop, so it must not depend on how fast PowerShell answers on Windows (a null start time returns the file `unverified`, not stopped, and the wait below never ends); identity confirmation has its own tests
+    const stopped = stopOverdueFiles({ registryFile: registry, limitMs: 1000, now: startedAt + 5000, startMs: () => startedAt });
+    assert.deepEqual(stopped.map((s) => [s.file, s.pid, s.unverified === true]), [['stuck.test.mjs', parent.pid, false]]);
+    let timer;
+    try {
+      await Promise.race([parentGone, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out waiting for the stuck file to exit after the stop')), 15000); })]); // reaped: the file's own process is gone
+    } finally {
+      clearTimeout(timer);
+    }
     await waitFor('the file\'s child to be gone', () => !pidAlive(childPid));
   } finally {
     if (parent?.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL');
+    if (childPid && pidAlive(childPid)) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
     // Windows keeps a folder busy while a process runs from it: it is gone (waited for above) before the folder is removed
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
