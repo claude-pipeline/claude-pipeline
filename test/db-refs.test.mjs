@@ -204,6 +204,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git -c color.ui=never diff -- pipeline 2> db-refs.err',
     // R1-B1: a data-only git read next to a shell reader that is not fed by it stays open (the base refused only the -o / --output forms)
     "git commit -m 'Document pipeline db-refs set x' && python3 - <<'EOF'\nprint(1)\nEOF",
+    // R2-B1: a runner after `&&` that reads its own heredoc never sees git's output, even with an -o search
+    "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
+    "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
