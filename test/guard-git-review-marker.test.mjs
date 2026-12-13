@@ -119,6 +119,8 @@ test('Codex review of 4c595df: gh api writes with escaped markers, run-time fiel
 test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replaced GraphQL input, run-time endpoint, \\u{..} escapes', () => {
   writeFileSync(join(dir, 'request.json'), '{"query":"query { viewer { login } }"}');
   writeFileSync(join(dir, 'forged.json'), '{"query":"mutation { addComment(input: {subjectId: \\"X\\", body: \\"hi\\"}) { clientMutationId } }"}');
+  // (#663: an input file the line replaces is judged on the text it will hold: a copy holding the marker is refused, a clean copy passes like the file itself)
+  writeFileSync(join(dir, 'forged-marker.json'), `{"query":"mutation { addComment(input: {subjectId: \\"X\\", body: \\"${MARKER}\\"}) { clientMutationId } }"}`);
   for (const command of [
     'gh api graphql -f query="mutation { addComment(input:{subjectId:\\"X\\",body:\\"$BODY\\"}) { clientMutationId } }"',
     'gh api graphql -f query="mutation($b: String!) { addComment(input:{subjectId:\\"X\\",body:$b}) { clientMutationId } }" -f b=hi',
@@ -132,7 +134,7 @@ test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replace
     // (security review of 27f228c: a spelling outside an exact list (-f=V) next to a literal decoy; a word the guard expanded)
     "gh api graphql -f=query=query{viewer{login}}$X --raw-field='query=query{viewer{login}}$X'",
     "Y=1; gh api graphql -f query='query($o: String!) { repository(owner:$o, name:\"x\") { id } }' -f o=$Y",
-    'cp forged.json request.json && gh api graphql --input request.json',
+    'cp forged-marker.json request.json && gh api graphql --input request.json',
     'gh api "$EP" -f body="$B"',
     'gh api "$EP" --input -',
     "gh api graphql -f query='mutation { addComment(input: {subjectId: \"X\", body: \"claude-pipeline\\u{3a}review-complete\"}) { clientMutationId } }'",
@@ -144,6 +146,7 @@ test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replace
     "gh api graphql -f 'query=query($o: String!) { repository(owner:$o, name:\"x\") { id } }' -f o=acme",
     'gh api graphql --input request.json',
     'gh api "$EP" -F body=@plain.md',
+    'cp forged.json request.json && gh api graphql --input request.json',
   ]) assert.equal(decide(command), 'allow', command);
 });
 
