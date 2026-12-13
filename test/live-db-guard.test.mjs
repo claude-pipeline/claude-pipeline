@@ -1649,6 +1649,24 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `gh issue create --title t --body "run ${BT}pipeline live-db apply${BT}"`,
     `GIT_PAGER=cat git log -S'pipeline live-db apply'`, // R1-B3: an env assignment that cannot name a program does not switch the skip off
     `LC_ALL=C gh pr comment 5 --body 'Document pipeline live-db apply'`,
+    `git stash push -m 'before pipeline live-db apply'`, // #1282: data-only subcommands keep the skip
+    `git commit -m 'pipeline live-db apply docs'`,
+    `git log --grep 'pipeline live-db apply'`,
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming live-db apply) are no quoted command
+    'git -C /home/u/claude-pipeline add test/live-db-apply.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/live-db-apply-fix -b live-db-apply-fix origin/main',
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    `git merge --no-ff -m 'Document pipeline live-db apply' topic`,
+    `git stash push -m "before ${BT}pipeline live-db apply${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline live-db apply${BT}" topic`, // R2-B3
+    // R3-B1: a -C directory named pipeline plus a later path naming live-db apply are two unrelated words
+    'git -C /work/pipeline -c color.ui=never diff -- test/live-db-apply.test.mjs',
+    'git -C pipeline bisect run node --test test/live-db-apply.test.mjs',
+    'git -c color.ui=never -C pipeline diff -- test/live-db-apply.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/live-db-apply.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/live-db-apply.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1656,6 +1674,18 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git -c alias.x='!pipeline live-db apply' x`,
     `git -c alias.c='!pipeline live-db apply' commit -m "x"`,
     `git --literal-pathspecs -c alias.x='!pipeline live-db apply' x`,
+    // #1282: a git subcommand outside the data-only list that runs a command given as one quoted word (the check fails closed, not on a list of runner forms)
+    `git difftool -x 'pipeline live-db apply'`,
+    `git filter-branch --tree-filter 'pipeline live-db apply' HEAD`,
+    `git rebase --exe 'pipeline live-db apply' main`,
+    // R2-B1 / R2-F1: git appends the trailing words to a shell command, so the command is split over several argv words
+    `git -c alias.ldb='!pipeline live-db' ldb apply`,
+    `git submodule foreach 'pipeline live-db' apply`,
+    `git bisect run sh -c 'pipeline live-db "$@"' _ apply`,
+    // R2-B2: a -C directory named pipeline is no reason to skip the runner word
+    `git -C /work/pipeline rebase -x 'pipeline live-db apply' main`,
+    `git -c alias.x='!sh' x <<< 'pipeline live-db apply'`, // R5-F1: the here-string feeds the alias shell
+    `git fetch --upload-pack='pipeline live-db apply' ../repo`,
     `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
     `gh extension exec pipeline live-db apply --pr 3`,
     `GIT_EDITOR='node ~/.claude/pipeline/bin/pipeline.mjs live-db apply' git commit`,

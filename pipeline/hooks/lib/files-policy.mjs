@@ -4275,7 +4275,8 @@ function findDbRefsWrite(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
-    } else if ((c.raw.includes('\\') || mayRunWord(c)) && DB_REFS_RAW.test(toPosix(c.raw))) return true;
+    }
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW)) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4300,7 +4301,7 @@ const namesOnly = (argv) => {
   if (n === 'gh') return ['search', 'pr', 'issue'].includes(argv[1]);
   if (n !== 'git') return NON_RUNNERS.has(n);
   const sub = gitSub(argv);
-  return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes') && !runsProgram({ argv });
+  return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !runsProgram({ argv });
 };
 // the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
 const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
@@ -4310,14 +4311,50 @@ const envRunsHit = (c, re) => {
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 const feedsShell = (cmds) => cmds.some((c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')));
-// the git forms that run a command given as ONE quoted word (`git rebase -x 'pipeline live-db apply'`): `rebase -x/--exec`, `bisect run`, `submodule foreach`, and an alias / core.* set by `-c` before the subcommand
+// #1282: an allow-list of data-only git subcommands that fails closed. Any other subcommand may run a command given as ONE quoted word (`rebase -x` / `--exec` and its abbreviations, `bisect run`, `submodule foreach`, `difftool -x`,
+// `filter-branch --tree-filter`, `fetch` / `push` / `pull` / `clone` / `ls-remote` / `archive` with `--upload-pack` / `--receive-pack` / `--exec`, an alias / core.* set by `-c`), so its quoted words are matched; so is an undefined or option-leading subcommand
 const gitRunsWord = (argv) => {
+  const sub = gitReadSub(argv);
+  if (sub === undefined || sub.startsWith('-')) return true;
+  return !((GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !runsProgram({ argv }));
+};
+// the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
+// so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+const gitJoinsWords = (argv) => {
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
   return (sub === 'rebase' && argv.some((a) => /^(?:-[A-Za-z]*x|--exec)/.test(a))) || (sub === 'bisect' && argv.includes('run')) || (sub === 'submodule' && argv.includes('foreach'));
 };
-// a git line whose quoted words may hold the command it runs: one of the git forms above (an env assignment that names a program is envRunsHit's)
-const mayRunWord = (c) => baseOf(c.argv[0] ?? '') === 'git' && gitRunsWord(c.argv);
+// a git line that may run a command it was given: the joined-word forms match the whole line; any other subcommand outside the data-only list above matches the pattern against each word, never the whole line (R1-F1: `-C …/claude-pipeline add test/db-refs.test.mjs`
+// joins two unrelated words). (an env assignment that names a program is envRunsHit's)
+// (a short option carries its value glued on, `-O'pipeline live-db apply'`, `-x'…'`: the word is also tried from each letter of its leading option run, since \b does not hold inside `-Opipeline`)
+const wordRuns = (c, re) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git') return false;
+  // (R3-B1, R4-B1: the `-C <dir>` globals and `--no-pager` are left out of the whole-line text, wherever they sit in the leading option run: a checkout directory named pipeline would join the later paths. The text is the parsed argv, so no quoting can change what is dropped)
+  if (gitJoinsWords(c.argv)) {
+    const kept = [c.argv[0]];
+    let i = 1;
+    // (R5-B1: a value-taking global option takes its separate value word with it, so that word is never read as an option or the subcommand; the path-valued ones (`-C`, `--git-dir`, `--work-tree`, also in their `=` form) are dropped, `-c` / `--config-env` / `--namespace` / `--super-prefix` keep their value)
+    for (; i < c.argv.length && c.argv[i].startsWith('-'); i += 1) {
+      const a = c.argv[i];
+      if (a === '-C' || a === '--git-dir' || a === '--work-tree') i += 1;
+      else if (a === '--no-pager' || a.startsWith('--git-dir=') || a.startsWith('--work-tree=')) continue;
+      else {
+        kept.push(a);
+        if (['-c', '--config-env', '--namespace', '--super-prefix'].includes(a) && i + 1 < c.argv.length) kept.push(c.argv[++i]);
+      }
+    }
+    // (R5-F1, R6-B1: a here-string or input-redirect target is text the alias shell may read, as in wholeLineTexts; an output redirect target is only a file name)
+    const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || r.op === '<').map((r) => r.target ?? '');
+    if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed].join(' ')))) return true;
+  }
+  return gitRunsWord(c.argv) && c.argv.some((w) => {
+    const x = toPosix(w);
+    const run = /^-[A-Za-z]*/.exec(x)?.[0].length ?? 0;
+    for (let i = 0; i <= run; i += 1) if (i === 0 || i >= 2) if (re.test(x.slice(i))) return true;
+    return false;
+  });
+};
 
 function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
@@ -4329,7 +4366,8 @@ function findLiveDbApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
-    } else if ((c.raw.includes('\\') || mayRunWord(c)) && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) return true; 
+    }
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW)) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
@@ -4343,7 +4381,8 @@ function findProtectApply(cmds, raw) {
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
-    } else if ((c.raw.includes('\\') || mayRunWord(c)) && PROTECT_APPLY_RAW.test(toPosix(c.raw))) return true;
+    }
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW)) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }

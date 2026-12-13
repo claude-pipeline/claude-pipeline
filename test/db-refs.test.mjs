@@ -182,6 +182,24 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     `gh pr comment 5 --body "see ${BT}pipeline protect --apply${BT}"`,
     "GIT_PAGER=cat git log -S'pipeline db-refs set x'", // R1-B3: an env assignment that cannot name a program does not switch the skip off
     "LC_ALL=C gh pr comment 5 --body 'Document pipeline db-refs set'",
+    "git stash push -m 'before pipeline db-refs set x'",
+    "git log --grep 'pipeline protect --apply'",
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
+    'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
+    "git -C /home/u/claude-pipeline log -S'gitRunsWord' --oneline -- test/db-refs.test.mjs",
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    "git merge --no-ff -m 'Document pipeline db-refs set' topic",
+    `git stash push -m "before ${BT}pipeline db-refs set${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline db-refs set${BT}" topic`, // R2-B3
+    // R3-B1: a -C directory named pipeline plus a later path naming db-refs are two unrelated words
+    'git -C /work/pipeline -c color.ui=never diff -- test/db-refs.test.mjs',
+    'git -C pipeline bisect run node --test test/db-refs.test.mjs',
+    'git -c color.ui=never -C /work/pipeline diff -- test/db-refs.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/db-refs.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/db-refs.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/db-refs.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> db-refs.err',
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'pipeline db-refs set x',
@@ -190,6 +208,17 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git rebase -x 'pipeline protect --apply'",
     "git --literal-pathspecs rebase -x 'pipeline db-refs set x'",
     "git -c alias.x='!pipeline protect --apply' x",
+    "git difftool -x 'pipeline db-refs set x'", // #1282: a subcommand outside the data-only list fails closed
+    "git filter-branch --tree-filter 'pipeline db-refs set x' HEAD",
+    "git rebase --exe 'pipeline protect --apply' main",
+    "git -c alias.d='!pipeline db-refs' d set x", // R2-B1 / R2-F1: git appends the trailing words to a shell command
+    "git submodule foreach 'pipeline db-refs' set x",
+    "git submodule foreach 'pipeline protect' --apply",
+    "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
+    "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
+    "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
+    "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
+    "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
     "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2
