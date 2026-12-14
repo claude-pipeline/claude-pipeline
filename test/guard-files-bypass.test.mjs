@@ -578,7 +578,7 @@ for (const cmd of [
   test(`installer text rule ALLOW: ${cmd}`, () => assert.equal(inst(cmd), 'allow'));
 }
 test('installer text rule ALLOW: not a checkout, or a lookalike name', () => {
-  assert.equal(inst('cat install.sh | bash', { cwd: '/repo', existsSync: () => false }), 'allow');
+  assert.equal(inst('cat install.sh | bash', { cwd: '/repo', existsSync: () => false }), 'deny'); // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a shell that reads a pipe)
   assert.equal(inst('node /opt/other/install.mjs', { cwd: '/repo' }), 'allow');
   assert.equal(inst('npm run reinstall.sh-check', PKG({})), 'allow');
   assert.equal(inst('echo preinstall.sh'), 'allow');
@@ -681,8 +681,10 @@ test('#904: the spellings the name reading folds, behind other wrappers and in a
     ['./timeout 5 foo', 'timeout', './timeout', 'timeout'], ['./sudo foo', 'sudo', './sudo', 'sudo'], ['./command foo', 'command', './command', 'command'], ['./builtin foo', 'builtin', './builtin', 'builtin'],
     ['echo a | ./xargs foo', 'xargs', './xargs', 'xargs'], ['./npm exec foo', 'npm', './npm', 'npm'], ['./ENV foo', 'ENV', './ENV', 'env'], ['./env.exe foo', 'env.exe', './env.exe', 'env'],
     ['./Node x.mjs', 'Node', './Node', 'node'], ['./node.cmd x.mjs', 'node.cmd', './node.cmd', 'node'], ['nohup ./env x', 'env', './env', 'env'], ['sudo ./time x', 'time', './time', 'time'],
-    ['env FOO=1 ./nohup x', 'nohup', './nohup', 'nohup'], ['echo hi | ./sh', 'sh', './sh', 'sh'], ['./bash -c "echo hi"', 'bash', './bash', 'bash'], ['./python3.12 x.py', 'python3.12', './python3.12', 'python3.12'],
+    ['env FOO=1 ./nohup x', 'nohup', './nohup', 'nohup'], ['./bash -c "echo hi"', 'bash', './bash', 'bash'], ['./python3.12 x.py', 'python3.12', './python3.12', 'python3.12'],
   ];
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a shell that reads a pipe is refused as such, before the name is judged)
+  assert.match(bash('echo hi | ./sh', PROJ, inProj({ sh: HARMLESS_TEXT })).reason ?? '', /live database:/);
   for (const [line, at, word, name] of rows) {
     for (const text of [HARMLESS_TEXT, `#!/bin/sh\n${F_TEXT}\n`]) {
       const r = bash(line, PROJ, inProj({ [at]: text }));

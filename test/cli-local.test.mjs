@@ -11,7 +11,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
-import { quoteCommand } from '../pipeline/commands/job.mjs';
+import { quoteCommand, readings } from '../pipeline/commands/job.mjs';
+import { guardVerdict } from '../pipeline/lib/command-guard.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { floorEnv } from './helpers/floor-env.mjs';
 
@@ -552,11 +553,11 @@ test('job: a job that is still running is exit 0 state running, then done', asyn
   const release = join(repo.dir, 'release-slow');
   t.after(() => { writeFileSync(release, ''); repo.cleanup(); });
   const hold = "const fs = require('fs'); const end = Date.now() + 300000; "
-    // (argv[2]: a script file's argv[1] is the file itself; no `>` in the program: `job start` also judges the unquoted reading of the command, where a `>` is a redirect and the file guard refuses a redirect it cannot place)
+    // (argv[2]: a script file's argv[1] is the file itself)
     + "const t = setInterval(function () { if (fs.existsSync(process.argv[2]) || !fs.existsSync(require('path').dirname(process.argv[2])) || end < Date.now()) clearInterval(t); }, 50);";
-  // The program is a file, not a `node -e <program>` argument: `job start` judges the quoted line and the unquoted one, and the unquoted one splits a program into one
+  // The program is a file, not a `node -e <program>` argument: `job start` judges the quoted line, and with ONE argument also the unquoted one, which splits a program into one
   // word per token, each probed on disk as a possible script (about 160 ms here for this program against 2 ms for the short line, many times that on a slow Windows runner),
-  // so a long program ran into the guard's 5 s check deadline and was refused (#614).
+  // so a long single-argument program ran into the guard's 5 s check deadline and was refused (#614). A file keeps the line short.
   const holdFile = join(repo.dir, 'hold.cjs');
   writeFileSync(holdFile, hold);
   assertExit(cli(repo.dir, ['job', 'start', 'slow', '--', 'node', holdFile, release]), 0);
@@ -650,6 +651,23 @@ test('job: a command that touches the protected pipeline files is refused', (t) 
   assertExit(abs, 1);
   assert.equal(abs.json.refused, true);
   assert.equal(existsSync(join(jobsDir(repo), 'y2')), false);
+});
+
+// On win32 the platform reading is cmd.exe caret-escaped text the POSIX guards cannot parse (`bash -c ^"git^ push^ origin^ main^"`):
+// without the POSIX-quoted reading next to it, `job start` on Windows would start a push to main or a delete of the pipeline files.
+test('job: on win32 the guards still refuse a denied command through the POSIX-quoted reading', (t) => {
+  const repo = project();
+  t.after(() => repo.cleanup());
+  for (const args of [['bash', '-c', 'git push origin main'], ['rm', '-rf', '~/.claude/pipeline']]) {
+    // The caret-escaped reading may be refused by accident on a POSIX host (an unparsable line is refused too), so the test names the POSIX reading and judges that one.
+    const posix = quoteCommand(args, 'linux');
+    const lines = readings(args, 'win32');
+    assert.ok(lines.includes(posix), `${args.join(' ')}: the POSIX-quoted reading is not judged (${lines.join(' | ')})`);
+    const verdict = guardVerdict(posix, { cwd: repo.dir, env: ENV });
+    assert.equal(verdict.allow, false, `${posix}: ${JSON.stringify(verdict)}`);
+  }
+  // several arguments: the unquoted join is still not a reading (it would misread `node -e 'f(g({a:1}))'` as a glob group)
+  assert.ok(!readings(['node', '-e', 'f(g({a:1}))'], 'win32').includes('node -e f(g({a:1}))'));
 });
 
 test('job: wait/read on a job that was never started is exit 2 missing', (t) => {
