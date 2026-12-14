@@ -4331,6 +4331,7 @@ function findDbRefsWrite(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, DB_REFS_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4418,6 +4419,31 @@ const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|S
 const envRunsHit = (c, re) => {
   const n = baseOf(c.argv[0] ?? '');
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
+};
+// #1408: a git subcommand that can start the editor (commit, tag, merge, notes, cherry-pick, revert; rebase -i; config --edit; branch --edit-description) hands it the heredoc as stdin: with GIT_EDITOR / EDITOR / VISUAL / GIT_SEQUENCE_EDITOR set to anything but a
+// bare editor on this line (an env prefix on the command, or an earlier assignment / export / declare), `GIT_EDITOR='sh -s' git commit <<EOF`, the heredoc (or here-string) body is a script: it is matched like the alias shell's. The allow-list is small; a value built at run time, a path, a shell: unknown.
+const EDITOR_ENV = /^(?:GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL)$/;
+const PLAIN_EDITOR = /^(?:vi|vim|nvim|nano|emacs|true|code --wait|code -w)$/;
+const GIT_EDITOR_SUBS = new Set(['commit', 'tag', 'merge', 'notes', 'cherry-pick', 'revert']);
+const gitEditorSub = (argv) => {
+  let i = 1;
+  while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
+  const sub = argv[i];
+  const rest = argv.slice(i + 1);
+  return GIT_EDITOR_SUBS.has(sub)
+    || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
+    || (sub === 'config' && rest.some((a) => /^(?:-[A-Za-z]*e|--ed)/.test(a)))
+    || (sub === 'branch' && rest.some((a) => /^--ed/.test(a)));
+};
+const unknownEditor = (cmds) => cmds.some((d) => [
+  ...Object.entries(d.env ?? {}),
+  ...(d.argv ?? []).map((w) => /^([A-Za-z_]+)=([\s\S]*)$/.exec(w)).filter(Boolean).map((m) => [m[1], m[2]]),
+].some(([k, v]) => EDITOR_ENV.test(k) && !PLAIN_EDITOR.test(String(v))));
+const editorHeredocHit = (cmds, c, raw, re) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitEditorSub(c.argv) || !unknownEditor(cmds)) return false;
+  const fed = (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-' || r.op === '<<<');
+  if (!fed.length) return false;
+  return re.test(toPosix([...heredocBodies(cmds, raw), ...fed.map((r) => r.target ?? '')].join(' ')));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 // #1301 #1372: except a runner whose only argument is one print-and-exit word from an explicit per-runner allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` for bash, zsh, node, nodejs, deno, bun, python,
@@ -4661,6 +4687,7 @@ function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, LIVE_DB_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4678,6 +4705,7 @@ function findProtectApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, PROTECT_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));

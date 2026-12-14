@@ -280,6 +280,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c user.name=Reviewer am <<'PATCH'\n+Document pipeline db-refs set in the guide\nPATCH", // #1347: am is a builtin, so a -c cannot make it an alias shell
     "git -c user.name=Reviewer am --3way <<'PATCH'\n+Document pipeline protect --apply in the guide\nPATCH",
+    // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
+    "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git status <<EOF\npipeline db-refs set x\nEOF",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -320,6 +324,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // #1408: an editor variable that is no bare editor makes the heredoc the editor shell's script (an env prefix, an identity -c, EDITOR / VISUAL / GIT_SEQUENCE_EDITOR, an earlier export on the line)
+    "GIT_EDITOR='sh -s' git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
+    "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_SEQUENCE_EDITOR=sh git rebase -i main <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=sh; git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit <<< 'pipeline db-refs set x'",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
