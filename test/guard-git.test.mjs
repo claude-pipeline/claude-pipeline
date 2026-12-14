@@ -905,6 +905,11 @@ const BYPASS_DENY = [
   ['gh api -X DELETE repos/o/r/contents/f -f message=x -f sha=abc'],
   ['gh api repos/o/r/contents/f -X PUT --input b.json', { readText: () => '{"message":"x","content":"eA=="}' }],
   ['gh api repos/o/r/contents/f -X PUT --input b.json', { readText: () => '{"message":"x","branch":"main"}' }],
+  // (#1353: an unreadable -F field beside --input is a query-string param; the body must still be readable and name a non-main branch)
+  ['gh api -X PUT repos/o/r/contents/x --input payload.json -F ref=@-', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"main"}' : null) }],
+  ['gh api -X PUT repos/o/r/contents/x --input - -F ref=@-'],
+  ['gh api -X PUT repos/o/r/contents/x --input missing.json -F ref=@-', { readText: () => null }],
+  ['gh api -X PUT repos/o/r/contents/x -f message=x -F ref=@-'],
   ['gh api repos/o/r/branches/main/rename -X POST -f new_name=old'],
 ];
 
@@ -982,6 +987,8 @@ const BYPASS_ALLOW = [
   ['gh api repos/o/r/issues/12/labels/needs%2Dhuman'],
   ['gh api -X PUT repos/o/r/contents/f -f message=x -f content=eA== -f branch=agent/x'],
   ['gh api repos/o/r/contents/README.md'],
+  // (#1353: --input moves -F fields to the query string, so an unreadable one cannot change the branch in the readable body)
+  ['gh api -X PUT repos/o/r/contents/x --input payload.json -F ref=@-', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"feature"}' : null) }],
   ['git push origin refs/tags/v1.0'],
   ['git push --tags origin'],
   ['git status; Write-Host done'],

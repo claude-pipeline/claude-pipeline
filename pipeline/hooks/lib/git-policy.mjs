@@ -864,6 +864,7 @@ function gatherBody(flags, dir, ctx) {
   let text = '';
   let unknown = false;
   let hasInput = false; // an --input flag is on the line (whatever its file holds)
+  let inputUnknown = false; // an --input body cannot be read (stdin or an unreadable file): unlike `unknown`, a -F @file field does not set it
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
@@ -901,8 +902,10 @@ function gatherBody(flags, dir, ctx) {
       }
     } else if (!f.short && f.name === 'input') {
       hasInput = true;
-      if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
-      const candidates = fromFile(f.value) ?? [];
+      if (f.value === '-') { unknown = true; inputUnknown = true; text += `\n${ctx.fullText}`; continue; }
+      const read = fromFile(f.value);
+      if (read === null) inputUnknown = true;
+      const candidates = read ?? [];
       if (candidates.length) inputs.push(candidates);
       for (const t of candidates) {
         try {
@@ -913,7 +916,7 @@ function gatherBody(flags, dir, ctx) {
       }
     }
   }
-  return { text, unknown, fields, queries, files, inputs, hasInput };
+  return { text, unknown, inputUnknown, fields, queries, files, inputs, hasInput };
 }
 
 // ---- graphql mutation allowlist ---------------------------------------------------------------------------
@@ -1054,7 +1057,8 @@ function checkApi(rest, env, dir, ctx) {
     const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
     // (with --input gh sends the file as the body and moves -f/-F fields to the query string: only the files name the branch then)
     // (an --input whose text is unknown (stdin, an unreadable file) or empty hides the body that picks the branch: never fall back to the fields then)
-    if (body.hasInput && (body.unknown || !sent.length)) {
+    // (with a readable --input the unreadable -F @file fields are query-string params: only the body's own uncertainty counts, #1353)
+    if (body.hasInput && (body.inputUnknown || !sent.length)) {
       return deny(`${method} to the contents API with --input from stdin or an unreadable/empty file: the body picks the branch and cannot be verified. Write the request to a file first and name a non-main branch in it.`);
     }
     const named = body.hasInput ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
