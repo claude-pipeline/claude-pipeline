@@ -541,3 +541,4 @@ full record.
 - 2026-12-14 · #1406 · Summary: retry once without the quoted finding lists when the outbound scan refuses them (#1396) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1445 runs (463 high)
 - 2026-12-14 · #1414 · Guard: a pretty-output search in a bisect and a quoted {word} printed to the screen are no longer refused (#1374 #1380) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1439 runs (465 high)
 - 2026-12-14 · #1419 · Guard: a plain unquoted heredoc body file and a quoted stderr log name on a loop cd are no longer refused (#1335 #1385) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1430 runs (458 high)
+- 2026-12-14 · #1423 · Guard: a shell set as the Git editor, an unreadable overwritten file and a quoted name in a Git search (#1408 #1334 #1384) · risk high · rounds 1 · arbiter 1 · needs-human · Codex 7d: 1413 runs (453 high)
