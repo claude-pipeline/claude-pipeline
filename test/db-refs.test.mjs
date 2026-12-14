@@ -224,6 +224,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short",
     "(cat patterns) | timeout 30 git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    // #1378 R2-B1: a group further up the same pipeline (a filter between it and git) is no more a reader than one right in front
+    "{ cat patterns; cat extra; } | cat | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat patterns; cat extra; } | sort -u | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -338,6 +341,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git() { command git \"$@\" > f; }; echo a | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     "git() { command git \"$@\" > f; }; { cat a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     "{ cat p | git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
+    // (R2-B1: the braces outside the pipeline git ends stay in the scan, however many stages it has)
+    "git() { command git \"$@\" > f; }; { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    "{ { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok",
+    "{ cat a; } > f; { cat b; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",

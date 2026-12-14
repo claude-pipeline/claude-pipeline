@@ -4378,18 +4378,27 @@ const foregroundWrapped = (c) => {
 };
 // #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`; #1366: the last stage of one with a group in front carries `pipeEnd`)
 const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeEnd !== true));
-// the text in front of a pipeline's last stage without the brace group that is the stage in front of it (`… | { cat a; } | `), or the text unchanged when it ends in no such balanced group
+// the text in front of a pipeline's last stage without the brace groups that are stages of that same pipeline (`{ cat a; } | sort | `: every stage back to the pipeline's start is joined to the next only by `|` / `|&`); the text is returned unchanged where it ends in no such stage or a group does not balance.
+// A plain stage holds no separator, brace or parenthesis (anything else ends the walk), so the braces of an enclosing group, an earlier function body or an earlier command's group are never dropped (R2-B1)
 const withoutProducerGroup = (before) => {
-  const end = /\}\s*\|&?\s*$/.exec(before);
-  if (!end) return before;
-  const toks = [...before.slice(0, end.index + 1).matchAll(/(?:^|[\s;&|(])([{}])(?=\s|$)/g)].map((m) => ({ ch: m[1], at: m.index + m[0].length - 1 }));
-  if (toks.length === 0 || toks[toks.length - 1].at !== end.index) return before;
-  let depth = 0;
-  for (let i = toks.length - 1; i >= 0; i--) {
-    depth += toks[i].ch === '}' ? 1 : -1;
-    if (depth === 0) return before.slice(0, toks[i].at);
+  let p = before;
+  for (;;) {
+    const pipe = /\|&?\s*$/.exec(p);
+    if (!pipe || p[pipe.index - 1] === '|') return p;
+    const q = p.slice(0, pipe.index);
+    const end = /\}\s*$/.exec(q);
+    if (!end) { p = q.replace(/[^|;&\n{}()]*$/, ' '); continue; } // (a blank stays where the stage was: a `{` in front of it keeps its trailing space)
+    const toks = [...q.slice(0, end.index + 1).matchAll(/(?:^|[\s;&|(])([{}])(?=\s|$)/g)].map((m) => ({ ch: m[1], at: m.index + m[0].length - 1 }));
+    if (toks.length === 0 || toks[toks.length - 1].at !== end.index) return p;
+    let depth = 0;
+    let cut = -1;
+    for (let k = toks.length - 1; k >= 0 && cut < 0; k--) {
+      depth += toks[k].ch === '}' ? 1 : -1;
+      if (depth === 0) cut = toks[k].at;
+    }
+    if (cut < 0) return p;
+    p = q.slice(0, cut);
   }
-  return before;
 };
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
