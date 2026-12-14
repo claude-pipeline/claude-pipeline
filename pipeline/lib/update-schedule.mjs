@@ -8,7 +8,7 @@
 // --install arranges for the guard hooks to be replaced unattended: owner only, once per machine, so it refuses inside Claude Code exactly like
 // `pipeline update`. --status and --remove (which only take the job away) run anywhere.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EXIT, UsageError, parseCommandArgs } from './cli.mjs';
@@ -151,7 +151,7 @@ export const runSchedule = guarded(async (rest, ctx = {}) => {
 //    give up after 10 minutes), then 15 s more for a job wrapper to record "done", then kicks. pid / uid / label / log file are positional arguments
 //    of the script, never part of its text.
 //  - the waiter outlives this process with no terminal, so it appends one line to the job's own log (<log dir>/cron-auto-update.log, the plist's
-//    StandardOutPath): when it kicked, the pid it waited for, launchctl's exit status and stderr. A refused kick is visible there, not silent.
+//    StandardOutPath, read back from the installed plist): when it kicked, the pid it waited for, launchctl's exit status and stderr. A refused kick is visible there, not silent.
 //  - it never blocks or fails the caller: nothing is awaited and every failure is the answer 'failed'.
 
 export const KICK_POLL_SECONDS = 2;
@@ -181,17 +181,31 @@ const detachedSpawn = (file, args) => {
   return child;
 };
 
+// The log file the installed LaunchAgent really writes to: the <string> after <key>StandardOutPath</key> in its plist (schedulePlist writes it, XML-escaped, from the
+// installer's PIPELINE_PRUNE_LOG_DIR; the merging process's env may differ). null when the plist cannot be read or holds no usable absolute path.
+export function plistLogFile(plistPath, readFn = (f) => readFileSync(f, 'utf8')) {
+  try {
+    const m = /<key>StandardOutPath<\/key>\s*<string>([^<]*)<\/string>/.exec(readFn(plistPath));
+    if (!m) return null;
+    const file = m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    return path.posix.isAbsolute(file) && !/[\x00-\x1f]/.test(file) ? file : null;
+  } catch {
+    return null;
+  }
+}
+
 // -> 'scheduled' | 'skipped:not-upstream' | 'skipped:not-darwin' | 'skipped:not-installed' | 'failed'. Never throws.
 export function kickAutoUpdate({
   upstream, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), env = process.env, existsFn = existsSync,
-  spawnFn = detachedSpawn,
+  spawnFn = detachedSpawn, readFn = undefined,
 }) {
   try {
     if (upstream !== true) return 'skipped:not-upstream';
     if (platform !== 'darwin') return 'skipped:not-darwin';
     if (!existsFn(autoUpdatePlistPath(userHome))) return 'skipped:not-installed';
     if (!Number.isInteger(pid) || pid < 1 || !Number.isInteger(uid) || uid < 0) return 'failed';
-    const logFile = path.posix.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`); // (POSIX: the waiter only runs on darwin; where `update schedule --install` points the plist's log)
+    // The installed plist's own StandardOutPath wins (the installer's env may differ from this process's); else where `update schedule --install` would point it (POSIX: the waiter only runs on darwin).
+    const logFile = plistLogFile(autoUpdatePlistPath(userHome), readFn) ?? path.posix.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`);
     spawnFn('/bin/sh', ['-c', WAITER_SCRIPT, 'sh', String(pid), String(uid), AUTO_UPDATE_LABEL, logFile]);
     return 'scheduled';
   } catch {

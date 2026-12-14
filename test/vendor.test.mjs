@@ -7,6 +7,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { pipelineYml } from './helpers/fakegh-env.mjs';
+import { noClaudeSession } from './helpers/no-claude-session.mjs';
 import { run as vendor, meta, vendorDrift, isPipelineSource, PIPELINE_ROOT_COMMIT } from '../pipeline/commands/vendor.mjs';
 import { MANIFEST_REL, sha256File, walkFiles } from '../pipeline/lib/installer.mjs';
 
@@ -478,7 +479,8 @@ test('the POSIX verify shim template is executable in git (mode 100755) and pinn
 
 const base = readFileSync(join(root, 'VERSION'), 'utf8').trim();
 const vendorFrom = (pipelineDir, target, extra = []) => {
-  const r = spawnSync(process.execPath, [join(pipelineDir, 'bin', 'pipeline.mjs'), 'vendor', '--repo', target, ...extra], { encoding: 'utf8' });
+  // An installed copy (cp-vendor-home) honours no lease seam, so `vendor` takes a REAL review lease in the account's folder; inside a Claude Code session that is the SESSION's lease, which outlives the test and holds the Mac's auto-update back (#1326). A plain terminal's lease is momentary and closed at exit.
+  const r = spawnSync(process.execPath, [join(pipelineDir, 'bin', 'pipeline.mjs'), 'vendor', '--repo', target, ...extra], { encoding: 'utf8', env: { ...process.env, ...noClaudeSession() } });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   return JSON.parse(r.stdout);
 };

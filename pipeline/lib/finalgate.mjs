@@ -1321,7 +1321,8 @@ export function ownerGoBaseProblem(live, { queueMode = false } = {}) {
 
 // --owner-go, outside queue mode: the base branch's tip now, held against the one the live check evaluated (`evaluated`, see evaluateOwnerGo). -> the problem, or null.
 // `branch` is the PR's base branch as GitHub reports it NOW (a retarget at the same sha is a different base). An unreadable compare is a problem: no answer is no all-clear.
-function baseTipProblem({ gh, evaluated, head, branch }) {
+// `flags` (optional): `flags.moved` is set only when the compare succeeded on the evaluated branch and named a different tip (the one problem the PR's own merge can cause).
+function baseTipProblem({ gh, evaluated, head, branch, flags = {} }) {
   let cmp;
   try {
     if (typeof branch !== 'string' || branch === '') throw new Error("GitHub did not name the PR's base branch");
@@ -1330,7 +1331,10 @@ function baseTipProblem({ gh, evaluated, head, branch }) {
     return `could not re-read ${evaluated.branch}'s tip to hold it against the check (${firstLine(err).slice(0, 200)})`;
   }
   if (branch !== evaluated.branch) return `the PR's base is now ${branch} at ${short(cmp.baseSha)}, the check was of ${evaluated.branch} at ${short(evaluated.tip)}: scan again`;
-  if (cmp.baseSha !== evaluated.tip) return `${branch} moved since the check (${short(evaluated.tip)} → ${short(cmp.baseSha)}): scan again`;
+  if (cmp.baseSha !== evaluated.tip) {
+    flags.moved = true;
+    return `${branch} moved since the check (${short(evaluated.tip)} → ${short(cmp.baseSha)}): scan again`;
+  }
   return null;
 }
 
@@ -1406,8 +1410,12 @@ export function waitBlockers(gh, { base = null, exemptHold = false, evaluated = 
     const problems = [];
     if (base !== null && view?.baseRefOid !== base) problems.push(`PR base is now ${short(view?.baseRefOid)}, the merge was evaluated on ${short(base)}`);
     if (evaluated !== null && head !== null) {
-      const moved = baseTipProblem({ gh, evaluated, head, branch: view?.baseRefName });
-      if (moved !== null) problems.push(moved);
+      const flags = {};
+      const moved = baseTipProblem({ gh, evaluated, head, branch: view?.baseRefName, flags });
+      if (moved !== null) {
+        problems.push(moved);
+        if (flags.moved === true) problems.tipMoved = true;
+      }
     }
     const blocking = validLabels(view?.labels) ? withoutHold(blockingLabelsOf(view.labels), exemptHold) : [];
     if (!validLabels(view?.labels)) problems.push('PR labels could not be read (labels is missing or malformed)');
@@ -1458,7 +1466,22 @@ export async function waitForMerge({ gh, pr, waitMs, pollMs, now = Date.now, sle
         } catch (err) {
           problems = [`could not check for blockers: ${String(err?.message ?? err)}`];
         }
-        if (problems.length > 0) return { state: 'blocked', problems };
+        if (problems.length > 0) {
+          // The PR's own auto-merge can land between the state read above and the blockers' base-tip read (which then sees the PR's own merge commit as a moved tip): for that
+          // problem alone (`problems.tipMoved`, set by waitBlockers for a successful compare that named a different tip, and the only problem of the poll), look again before calling it blocked.
+          // Every other blocker, or any other problem beside it, returns at once (the caller disarms auto-merge, then reads the PR). A failed re-read keeps 'blocked'.
+          if (problems.tipMoved === true && problems.length === 1) {
+            let again = null;
+            try {
+              again = gh.prView(pr, ['state', 'mergeCommit']);
+            } catch {
+              again = null;
+            }
+            if (again?.state === 'MERGED') return { state: 'merged', mergeSha: await readMergeSha({ gh, pr, first: again.mergeCommit?.oid, sleep, pollMs }) };
+            if (again?.state === 'CLOSED') return { state: 'closed' };
+          }
+          return { state: 'blocked', problems };
+        }
       }
     } catch (err) {
       errors += 1;
