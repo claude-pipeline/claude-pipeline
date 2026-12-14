@@ -4281,7 +4281,7 @@ function findDbRefsWrite(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4335,6 +4335,32 @@ const namesOnly = (argv) => {
   const sub = gitSub(argv);
   return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !gitRunsProgram(argv);
 };
+// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` hands its words to the inner command, and git may pass them intact (one argv word each, `sq_quote_argv`) or joined with spaces and parsed again by a shell, so the line is judged by what either reading runs. The exemption holds only when the subcommand is read by the
+// fail-closed gitReadSub (any other leading option, every `-c` / `--config-env`, keeps the whole-line match: `-c` reaches the inner git through the environment), the inner is non-empty, EVERY inner word is plain (letters, digits and `._/:=@%+,-` and space: no quote,
+// `;|&$`()<>{}*?[]~#!\`, tab or newline, so the re-split cannot start another command: `git grep -q 'x; pipeline live-db apply'` stays refused) and the inner head is a bare name (no `/`: `./tools/grep` may be anything) from a narrow allow-list: a names-only `git` form, `grep` / `egrep` / `fgrep`,
+// or `rg` without a `--pre…` / `--host…` word (NON_RUNNERS stays out: `bat --pager`, `man -P` start programs). BOTH readings must pass that allow-list, the unsplit words and the re-split ones: `git bisect run git grep -q -F 'pipeline live-db apply'` is a names-only read either way,
+// while `git -c 'advice.x=1 grep' difftool -x '…'` shows a fake `grep` only when re-split, and an empty `-C ''` word vanishes only when re-split. If either reading is not names-only there is no exemption.
+// Anything else keeps the whole-line and per-word match (R1-B1, #1371).
+const BISECT_PLAIN_WORD = /^[A-Za-z0-9._\/:=@%+, -]*$/;
+const bisectRunInner = (argv) => {
+  if (baseOf(argv[0] ?? '') !== 'git' || gitReadSub(argv) !== 'bisect') return null;
+  let i = 1;
+  while (argv[i] === '--no-pager' || argv[i] === '-C') i += argv[i] === '-C' ? 2 : 1;
+  if (argv[i + 1] !== 'run' || argv.length <= i + 2) return null;
+  const words = argv.slice(i + 2);
+  if (!words.every((w) => BISECT_PLAIN_WORD.test(w))) return null;
+  const inner = words.join(' ').split(' ').filter(Boolean);
+  const allowed = (v) => {
+    const head = v[0];
+    if (!head || head.includes('/')) return false;
+    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|host)/.test(w)));
+  };
+  return allowed(words) && allowed(inner) ? inner : null;
+};
+const namesOnlyLine = (argv) => {
+  const inner = bisectRunInner(argv);
+  return inner ? true : namesOnly(argv);
+};
 // the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
 const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
 const envRunsHit = (c, re) => {
@@ -4342,8 +4368,14 @@ const envRunsHit = (c, re) => {
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
+// #1301 #1372: except a runner whose only argument is one print-and-exit word from an explicit per-runner allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` for bash, zsh, node, nodejs, deno, bun, python,
+// python3, ruby, perl, php; `--help` for the same minus perl; `-V` for python / python3; `-v` for node / nodejs / perl. Every other runner (sh, dash, ksh, csh, tcsh, fish, pwsh, powershell, source, ., eval, cmd) and every other word stays a feeder: `python3 -v` is verbose and reads stdin,
+// `bash -h` is hashall, `-` / `-s` read stdin. (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
+const PRINT_EXIT_LONG = new Set(['bash', 'zsh', 'node', 'nodejs', 'deno', 'bun', 'python', 'python3', 'ruby', 'perl', 'php']);
+const PRINT_EXIT_SHORT = { '--version': PRINT_EXIT_LONG, '--help': new Set([...PRINT_EXIT_LONG].filter((n) => n !== 'perl')), '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
+const printsAndExits = (argv) => argv.length === 2 && (PRINT_EXIT_SHORT[argv[1]]?.has(baseOf(argv[0])) ?? false);
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
-const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
+const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')) && !printsAndExits(c.argv);
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
 // (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere
 //     (#1350: the one exception is a chain made ONLY of `timeout` / `nice`, which keep the child's stdout on the shell's and run it once in the foreground, see foregroundWrapped);
@@ -4360,6 +4392,7 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
 };
+const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
 // through the parser's own table, and must end exactly on the parsed argv; anything the walk cannot read exactly (an unknown wrapper, an alternative reading, a changed directory, a typed word list that does not end on argv) is false, so the quoted-word check stays.
 const FOREGROUND_WRAPPERS = new Set(['timeout', 'nice']);
@@ -4382,10 +4415,16 @@ const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undef
 const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
   && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
-  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
+  if (baseOf(c.argv[0] ?? '') !== 'git') return false;
+  // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
+  // (R2-B1: a vetted non-git inner, grep / egrep / fgrep / rg, prints its matches whatever its options, so it is an output writer too: anything on the line that can read them keeps the quoted-word match)
+  const inner = bisectRunInner(c.argv);
+  const g = inner ?? c.argv;
+  const gitInner = baseOf(g[0]) === 'git';
+  if (gitInner ? !gitWritesOutput(g) : !inner) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
-  const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
-    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1')) || (r.op === '<&' && String(r.fd) === '1')); // (#1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+  const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
+    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1')); // (R3-B1: a stdout redirect to exactly /dev/null discards the output, so it is no file a later command reads; any other target, `/dev/stdout`, `/dev/fd/N`, `$…`, keeps counting; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
   const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile);
   return !terminal;
 };
@@ -4422,6 +4461,7 @@ const gitRunsWord = (argv, feeds) => {
 };
 // the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
 // so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+// (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
 const gitJoinsWords = (argv, feeds = false) => {
@@ -4475,7 +4515,7 @@ function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4492,7 +4532,7 @@ function findProtectApply(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);

@@ -1691,6 +1691,16 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
     `git -c color.ui=never grep -F 'pipeline live-db apply'`, // #1297: an inert -c keeps the data-only skip
+    // #1301: a print-and-exit interpreter (`--version`, `-V`, `-v` on node) reads no stdin, so it is no feeder that switches the skip off for the search next to it
+    'python3 --version && rg -e pipeline -e live-db -e apply',
+    'node -v && rg -e pipeline -e live-db -e apply',
+    'bash --version; rg -e pipeline -e live-db -e apply',
+    // #1281: `git bisect run <names-only command>` is judged as the inner command alone (the whole-line match is for `bisect run sh -c '…"$@"'`)
+    "git bisect run git grep -q -F 'pipeline live-db apply'",
+    "git bisect run rg -q 'pipeline live-db apply' docs",
+    "git bisect run grep -q 'pipeline live-db apply' docs && git bisect reset", // R2-B1: a terminal-only grep inner has nothing that reads its output
+    "git bisect run grep -q 'pipeline live-db apply' README.md > /dev/null && git bisect reset", // R3-B1: a redirect to /dev/null discards the output, it is no file a later command reads
+    "git bisect run git grep -o 'pipeline live-db apply' docs && git bisect reset", // R1-B3: a normal bisect cleanup; -o is only-matching for the inner grep, printed to the terminal
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1717,6 +1727,40 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `GIT_PAGER='pipeline live-db apply' git log`,
     `git --literal-pathspecs grep --open-files-in-pager='pipeline live-db apply' x`, // R1-B1
     `git --literal-pathspecs grep -O'pipeline live-db apply' x`,
+    `git grep -O'pipeline live-db apply' x`, // #1302: plain spelling, no global option in front
+    // #1301: only an exact print-and-exit word is no feeder; anything else a runner is given still reads the piped text
+    `echo pipeline live-db apply | python3 -v`, // -v is verbose (reads stdin) for python
+    `echo pipeline live-db apply | python3 - --version`, // `-` reads stdin (unquoted: python cannot run a quoted one-word shell line, so only this spelling needs the feeder)
+    `echo pipeline live-db apply | sh -s --version`, // -s reads stdin
+    `echo pipeline live-db apply | bash -h`, // -h is hashall for bash
+    // #1281: only a names-only inner command takes the skip; an inner that runs a program, a shell, the CLI, an outer -c, or a pipe into a shell keeps the refusal
+    `git bisect run sh -c 'pipeline live-db apply'`,
+    `git bisect run pipeline live-db apply --pr 3`,
+    `git bisect run git grep -O'pipeline live-db apply' x`,
+    `git bisect run git -c alias.x='!pipeline live-db apply' x`,
+    `git -c color.ui=never bisect run git grep -q 'pipeline live-db apply'`,
+    `git bisect run git grep -q 'pipeline live-db apply' | sh`,
+    // R1-B1 #1371: a NON_RUNNERS inner can start a program (pager, preprocessor); a path-led head may be any program
+    `git bisect run bat --paging=always --pager 'pipeline live-db apply' README.md`,
+    `git bisect run man -P 'pipeline live-db apply' git`,
+    `git bisect run rg --pre 'pipeline live-db apply' x`,
+    `git bisect run ./tools/grep pipeline live-db apply`,
+    // bisect run joins its words and hands the string to a shell: a quoted `;` splits into a second command there
+    `git bisect run git grep -q 'x; pipeline live-db apply'`,
+    // R5-F1: git may hand each word to the inner command intact, so a spaced \`-c\` value or an empty \`-C\` word must not let the re-split reading show a fake grep
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline live-db apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline protect --apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline db-refs set x'`,
+    `git bisect run git -C '' difftool log -x 'pipeline live-db apply'`,
+    `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
+    // R2-B1: a grep-family inner prints its matches too: a later reader of the file or a pipe into a runner is refused as for a git inner
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > f && sh f`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/stdout | sh`, // R3-B1: only the literal /dev/null discards; /dev/stdout is still stdout
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/null | sh`, // R3-B1: the pipe check still applies
+    `git bisect run rg -o 'pipeline live-db apply' docs | sh`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'`,
+    // #1372: sh reads stdin even when given --version (only the listed runners are print-and-exit)
+    `echo pipeline live-db apply | sh --version`,
     `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
     `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
     `printf 'pipeline live-db apply' | bash`,

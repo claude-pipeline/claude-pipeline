@@ -223,6 +223,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
+    // #1281 / #1301: `git bisect run <names-only command>` and a print-and-exit interpreter next to a search are no runner of the named word
+    "git bisect run git grep -q 'pipeline db-refs set x'",
+    "git bisect run git grep -q 'pipeline protect --apply'",
+    'python3 --version && rg -e pipeline -e db-refs -e set',
+    'node --version && rg -e pipeline -e protect -e --apply', // R1-S1: the literal --apply token, so the skip is what lets it through
+    "git bisect run git grep -o 'pipeline db-refs set x' docs && git bisect reset", // R1-B3
+    "git bisect run grep -q 'pipeline db-refs set x' docs && git bisect reset", // R2-B1: terminal only
+    "git bisect run grep -q 'pipeline db-refs set x' README.md > /dev/null && git bisect reset", // R3-B1: a redirect to /dev/null discards the output
     // #1314: the joined whole-line text no longer glues `pipeline` to `db-refs` across a search pattern and a path
     'git -c color.ui=never grep -e pipeline -- test/db-refs.test.mjs',
     'git -c core.quotepath=off -C /work/pipeline grep -e pipeline -- test/db-refs.test.mjs',
@@ -306,6 +314,22 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git --literal-pathspecs grep --open-files-in-pager='pipeline db-refs set x' y", // R1-B1
     "git log --ext-diff --grep='pipeline db-refs set x'", // #1309: a real program option still refuses
     "git grep -O'pipeline db-refs set x' y",
+    "git grep --open-files-in-pager='pipeline db-refs set x' y", // #1302: plain spelling, no global option in front
+    "git bisect run sh -c 'pipeline db-refs set x'", // #1281: the inner command is a shell, so the quoted word still runs
+    "git bisect run sh -c 'pipeline protect --apply'",
+    "git bisect run git grep -q 'pipeline db-refs set x' | sh",
+    "git bisect run bat --paging=always --pager 'pipeline db-refs set x' README.md", // R1-B1: a pager is a program
+    "git bisect run git grep -q 'x; pipeline db-refs set x'", // bisect run hands the joined words to a shell
+    // R5-F1: git may hand each word to the inner command intact, so a spaced `-c` value or an empty `-C` word must not let the re-split reading show a fake grep
+    "git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline db-refs set x'",
+    "git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline protect --apply'",
+    "git bisect run git -C '' difftool log -x 'pipeline db-refs set x'",
+    "git bisect run git grep -o 'pipeline protect --apply' docs > f && sh f",
+    "git bisect run grep -h -o 'pipeline db-refs set x' docs > f && sh f", // R2-B1: a grep-family inner prints its matches too
+    "git bisect run grep -h -o 'pipeline db-refs set x' docs > /dev/stdout | sh", // R3-B1: only the literal /dev/null discards
+    'echo pipeline protect --apply | csh --help', // #1372: csh is no print-and-exit runner
+    'echo pipeline db-refs set x | python3 -v', // #1301: python's -v reads stdin, so it still feeds
+    'echo pipeline protect --apply | sh -s --version',
     "git --no-optional-locks difftool --extcmd='pipeline db-refs set x'", // R1-B2
     "GIT_PAGER='pipeline db-refs set x' git log", // R1-B3: a program-naming assignment keeps the check on its value
     'echo pipeline db-refs set --ref x | sh', // R1-F1: the words are fed to a shell
