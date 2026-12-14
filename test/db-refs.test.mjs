@@ -220,6 +220,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
+    // #1345: a Git search whose matches only go to a counter / trimmer (wc, head, tail, uniq with flags only) never reaches a shell: it is a terminal read
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l",
+    "git grep -h -o 'pipeline protect --apply' docs | head -n 3",
+    "git grep -h -o 'pipeline protect --apply' docs | uniq -c | tail -n 2",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -395,6 +399,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+    // #1345: only wc / head / tail / uniq (flags only) are consumers that cannot run or store the matches; any other stage, a redirect on one, or a mixed chain keeps the refusal
+    "git grep -h -o 'pipeline protect --apply' docs | xargs -n1 true",
+    "git grep -h -o 'pipeline protect --apply' docs | sort --compress-program=sh",
+    "git grep -h -o 'pipeline protect --apply' docs | tee out.sh",
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l > out.sh",
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l | sh",
+    "git grep -h -o 'pipeline protect --apply' docs | head -n 3 | bash",
+    "git grep -h -o 'pipeline protect --apply' docs | uniq - out.sh && sh out.sh", // uniq's second operand is a file it writes
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l >(sh)",
+    "git grep -h -o 'pipeline protect --apply' docs | env sh",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
