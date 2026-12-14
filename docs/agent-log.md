@@ -518,3 +518,4 @@ full record.
 - 2026-12-13 · #807 · Guard psql-family lines that can reach a non-local database (#262) · risk high · rounds 29 · arbiter 29 (fix-verify 20, opus 15) · substitute 1 · blocked · Codex 7d: 1477 runs (472 high)
 - 2026-12-13 · #807 · Guard psql-family lines that can reach a non-local database (#262) · risk high · rounds 30 · arbiter 30 (fix-verify 20, opus 15) · substitute 2 · awaiting-owner-merge · Codex 7d: 1481 runs (473 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 7 · arbiter 7 (fix-verify 3, opus 6) · blocked · Codex 7d: 1466 runs (466 high)
+- 2026-12-14 · #1361 · Guard: a Git search with a time limit in front is no longer refused (#1350) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1478 runs (469 high)
