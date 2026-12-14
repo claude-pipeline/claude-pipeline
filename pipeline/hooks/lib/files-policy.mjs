@@ -4281,7 +4281,7 @@ function findDbRefsWrite(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4335,6 +4335,18 @@ const namesOnly = (argv) => {
   const sub = gitSub(argv);
   return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !gitRunsProgram(argv);
 };
+// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` runs <inner…> itself (no shell, no word joining), so when the subcommand is read by the fail-closed gitReadSub (any other leading option, every `-c` / `--config-env`, keeps the whole-line match:
+// `-c` reaches the inner git through the environment) and the inner is non-empty, the line is judged as the inner command would be alone: names-only inner, names-only line. An inner that runs a program or a shell (`sh -c '…"$@"' _ apply`, `pipeline …`) is no names-only form, so it keeps the whole-line and per-word match.
+const bisectRunInner = (argv) => {
+  if (baseOf(argv[0] ?? '') !== 'git' || gitReadSub(argv) !== 'bisect') return null;
+  let i = 1;
+  while (argv[i] === '--no-pager' || argv[i] === '-C') i += argv[i] === '-C' ? 2 : 1;
+  return argv[i + 1] === 'run' && argv.length > i + 2 ? argv.slice(i + 2) : null;
+};
+const namesOnlyLine = (argv) => {
+  const inner = bisectRunInner(argv);
+  return inner ? namesOnly(inner) : namesOnly(argv);
+};
 // the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
 const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
 const envRunsHit = (c, re) => {
@@ -4342,8 +4354,18 @@ const envRunsHit = (c, re) => {
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
+// #1301: except a runner whose only argument is one print-and-exit word from an explicit allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` / `--help` for every runner but
+// the ones that run what they are given (`source`, `.`, `eval`, `cmd`); `-V` for python / python3; `-v` for node / nodejs / perl. Every other word stays a feeder: `python3 -v` is verbose and reads stdin, `bash -h` is hashall, `-` / `-s` read stdin.
+// (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
+const PRINT_EXIT_RUNNERS_OUT = new Set(['source', '.', 'eval', 'cmd']);
+const PRINT_EXIT_SHORT = { '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
+const printsAndExits = (argv) => {
+  if (argv.length !== 2) return false;
+  const n = baseOf(argv[0]);
+  return ((argv[1] === '--version' || argv[1] === '--help') && !PRINT_EXIT_RUNNERS_OUT.has(n)) || (PRINT_EXIT_SHORT[argv[1]]?.has(n) ?? false);
+};
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
-const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
+const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')) && !printsAndExits(c.argv);
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
 // (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere;
 //     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
@@ -4378,6 +4400,7 @@ const gitRunsWord = (argv, feeds) => {
 };
 // the forms where git hands the words AFTER the command word to the shell it starts too (`-c alias.x='!pipeline live-db' x apply`, `submodule foreach 'pipeline live-db' apply`, `bisect run sh -c '…"$@"' _ …`): the command is split over several argv words,
 // so these keep the whole-line match: an unread leading option (`-c`, `--config-env`, …), `rebase -x` / `--exec`, `bisect run`, `submodule foreach` (R2-B1, R2-F1)
+// (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 const gitJoinsWords = (argv) => {
   const sub = gitReadSub(argv);
   if (sub === undefined || sub.startsWith('-')) return true;
@@ -4419,7 +4442,7 @@ function findLiveDbApply(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);
@@ -4436,7 +4459,7 @@ function findProtectApply(cmds, raw) {
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
-    if (!feeds && !read && namesOnly(c.argv)) continue;
+    if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
     if (i >= 0) {
       const rest = c.argv.slice(i + 1);

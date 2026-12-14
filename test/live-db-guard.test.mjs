@@ -1727,7 +1727,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git grep -O'pipeline live-db apply' x`, // #1302: plain spelling, no global option in front
     // #1301: only an exact print-and-exit word is no feeder; anything else a runner is given still reads the piped text
     `echo pipeline live-db apply | python3 -v`, // -v is verbose (reads stdin) for python
-    `echo 'pipeline live-db apply' | python3 - --version`, // `-` reads stdin
+    `echo pipeline live-db apply | python3 - --version`, // `-` reads stdin (unquoted: python cannot run a quoted one-word shell line, so only this spelling needs the feeder)
     `echo pipeline live-db apply | sh -s --version`, // -s reads stdin
     `echo pipeline live-db apply | bash -h`, // -h is hashall for bash
     // #1281: only a names-only inner command takes the skip; an inner that runs a program, a shell, the CLI, an outer -c, or a pipe into a shell keeps the refusal
