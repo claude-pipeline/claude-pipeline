@@ -1691,6 +1691,13 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
     'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
     `git -c color.ui=never grep -F 'pipeline live-db apply'`, // #1297: an inert -c keeps the data-only skip
+    // #1301: a print-and-exit interpreter (`--version`, `-V`, `-v` on node) reads no stdin, so it is no feeder that switches the skip off for the search next to it
+    'python3 --version && rg -e pipeline -e live-db -e apply',
+    'node -v && rg -e pipeline -e live-db -e apply',
+    'bash --version; rg -e pipeline -e live-db -e apply',
+    // #1281: `git bisect run <names-only command>` is judged as the inner command alone (the whole-line match is for `bisect run sh -c '…"$@"'`)
+    "git bisect run git grep -q -F 'pipeline live-db apply'",
+    "git bisect run rg -q 'pipeline live-db apply' docs",
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1717,6 +1724,19 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `GIT_PAGER='pipeline live-db apply' git log`,
     `git --literal-pathspecs grep --open-files-in-pager='pipeline live-db apply' x`, // R1-B1
     `git --literal-pathspecs grep -O'pipeline live-db apply' x`,
+    `git grep -O'pipeline live-db apply' x`, // #1302: plain spelling, no global option in front
+    // #1301: only an exact print-and-exit word is no feeder; anything else a runner is given still reads the piped text
+    `echo pipeline live-db apply | python3 -v`, // -v is verbose (reads stdin) for python
+    `echo 'pipeline live-db apply' | python3 - --version`, // `-` reads stdin
+    `echo pipeline live-db apply | sh -s --version`, // -s reads stdin
+    `echo pipeline live-db apply | bash -h`, // -h is hashall for bash
+    // #1281: only a names-only inner command takes the skip; an inner that runs a program, a shell, the CLI, an outer -c, or a pipe into a shell keeps the refusal
+    `git bisect run sh -c 'pipeline live-db apply'`,
+    `git bisect run pipeline live-db apply --pr 3`,
+    `git bisect run git grep -O'pipeline live-db apply' x`,
+    `git bisect run git -c alias.x='!pipeline live-db apply' x`,
+    `git -c color.ui=never bisect run git grep -q 'pipeline live-db apply'`,
+    `git bisect run git grep -q 'pipeline live-db apply' | sh`,
     `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
     `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
     `printf 'pipeline live-db apply' | bash`,
