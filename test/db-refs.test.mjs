@@ -218,6 +218,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "timeout -k 5 30 git grep -h -o 'pipeline protect --apply' docs; git status --short",
     "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -303,6 +304,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "LC_ALL=C timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "xargs timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "(timeout 30 git grep -h -o 'pipeline protect --apply' docs) && git status --short",
+    // #1361 R1: a coproc in front of the wrapper, a pipe into a subshell, and a descriptor opened and copied onto stdout all still take git's stdout somewhere a later command reads
+    "coproc timeout 30 git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    "git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",

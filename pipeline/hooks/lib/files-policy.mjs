@@ -4354,6 +4354,7 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
 const FOREGROUND_WRAPPERS = new Set(['timeout', 'nice']);
 const foregroundWrapped = (c) => {
   if (!Array.isArray(c.typed) || !c.argv?.length || c.wrapperOuts?.length || Object.keys(c.env ?? {}).length > 0) return false;
+  if (/^\S+/.exec(c.raw ?? '')?.[0] !== c.typed[0]) return false; // (a leading `coproc` is dropped before `typed` is recorded: the line must start with the first wrapper word itself, else the chain is not read exactly)
   let w = c.typed;
   let stripped = 0;
   while (FOREGROUND_WRAPPERS.has(baseOf(w[0] ?? ''))) {
@@ -4364,12 +4365,14 @@ const foregroundWrapped = (c) => {
   }
   return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
 };
+// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
+const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
-    || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
-  const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1')) || (r.op === '<&' && String(r.fd) === '1')); // (#1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
+  const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
   return !terminal;
 };
