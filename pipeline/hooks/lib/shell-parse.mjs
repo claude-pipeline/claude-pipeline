@@ -255,7 +255,7 @@ export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.
 const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
 // The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
 // and in no subshell, substitution, `bash -c` text, process substitution, coproc or pipeline stage of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
-// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. Only the plain `|| continue` / `|| break` form: `|| { …; continue; }` stays refused in loop texts, see #699.)
+// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. The plain `|| continue` / `|| break` form; `|| { echo no >&2; continue; }` is the git guard's leaveGroupEnd, #699, which asks plainLeave of the group's last command.)
 export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
   && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc && u.sep !== '|'));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
@@ -3043,7 +3043,7 @@ class Parser {
     // (`$((` is arithmetic, where `a > b` compares, only when it closes as `))`; else it is a subshell in a command substitution -- `$((cmd > f) )` RUNS cmd and writes f, in bash and zsh -- and its redirects count)
     const outerBrace = this.dbrace; // (a real command substitution inside a declined ${…} is commands again: its own comments and newlines are the shell's)
     this.dbrace = 0;
-    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }))); } finally { this.dbrace = outerBrace; }
+    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }), undefined, s[start] === '$' ? undefined : { psub: true })); } finally { this.dbrace = outerBrace; }
     // (#269 R19-B1, R19-F1) The proof counts raw parentheses; the shell skips a `)` inside `${…}`, a heredoc body or a comment of a nested `$( )`. When the parser
     // closed the construct anywhere else than where the proof did, the proof read a different text than the shell runs: refused (`$(( ${x:-0))} + $'$(cmd)' ))`).
     if (arithAt >= 0 && this.i !== start + arithAt) this.markRefused(REFUSED_ARITH);
@@ -4070,7 +4070,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition)
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}), ...(kind === 'brace' || kind === 'cbrace' ? { group: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition; group: a `{ }` group, the one record that tells it from an if / else / elif block, which shares kind 'blk' and the `||` after it: R1-B1)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);
@@ -4177,7 +4177,8 @@ class Parser {
   // (#352 R8-F2: op = the operator that came before the subshell, { sep, afterClose }: a walk applies the may-not-run rule for it when it enters the subshell, so what it saves is settled.
   // A substitution takes the operator of the command it is in (lexOp); anything else, none known: `;`, which trusts nothing.)
   // (holds: a substitution, which runs under the operator of the command it is in: its commands carry that operator, see emit: up. R9-F2: a may-skip mark still owed at this level is part of the operator)
-  inGroup(fn, opIn) {
+  // (#1356: extra = marks added to this level's `up` entry; a process substitution `<( )` / `>( )` / zsh `=( )` passes `psub: true`, which no command substitution, subshell or text carries: the one record that tells a reader running beside its host command from a substitution the host waits for)
+  inGroup(fn, opIn, extra) {
     let op = opIn ?? this.lexOp?.() ?? { sep: ';', afterClose: false };
     const saved = this.ctx.grp;
     const savedUp = this.ctx.up;
@@ -4186,7 +4187,7 @@ class Parser {
     if (op.sep === '&&' && !op.afterClose && owed && relLevel(owed, saved, owed.depth) === 'same') op = { sep: op.sep, afterClose: true, lead: op.lead };
     this.ctx.grp = [...saved, id];
     this.ctx.grpOps.set(id, op);
-    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub' }];
+    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub', ...extra }];
     try { return fn(); } finally { this.ctx.grp = saved; this.ctx.up = savedUp; }
   }
 
