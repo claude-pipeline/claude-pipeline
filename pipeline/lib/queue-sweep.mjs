@@ -20,7 +20,6 @@ import { gitCommonDir } from './repo.mjs';
 import { loadMachineConfig } from './stacks/config.mjs';
 import { stackFiles, stacksRoot } from './stacks/paths.mjs';
 import { kickAutoUpdate } from './update-schedule.mjs';
-import { isUpstreamRepo } from './upstream.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 const msg = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 300);
@@ -164,6 +163,17 @@ export function makeRequeue({ gh, root, env, say, now, sleep, log, loadCfg = loa
   };
 }
 
+// The auto-update kick of a PR that merged through the queue. upstream.mjs is imported here, on demand, never at the top: this module is in the installer's
+// import graph (live-work-scan.mjs imports knownRepos), and an older installer must still run against a newer checkout whose upstream.mjs it cannot load.
+async function kickMerged(ident, seams) {
+  try {
+    const { isUpstreamRepo } = await import('./upstream.mjs');
+    return kickAutoUpdate({ upstream: isUpstreamRepo(ident.repo, ident.host), ...seams });
+  } catch {
+    return 'failed';
+  }
+}
+
 // ---- one repo -------------------------------------------------------------------------------------------------------------------------------------------
 // Options: `requeue: false` settles only (P final-gate's best-effort sweep never enqueues); `exceptPr` leaves one PR alone (the PR a `P merge` is about to handle itself).
 // -> { root, settled: [{ pr, outcome, ... }], skipped: [{ pr, why }], errors: [text] }. Never throws.
@@ -212,7 +222,7 @@ export async function sweepRepo({
       // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-schedule.mjs, the kick section); never throws, never changes the result.
       // (a re-queue whose confirm read found the PR merged ends the record merged, but settleRecord still calls it `requeued`)
       const mergedNow = outcome === 'merged' || (outcome === 'requeued' && settled?.terminal === 'merged');
-      const updateKickResult = mergedNow ? kickAutoUpdate({ upstream: isUpstreamRepo(ident.repo, ident.host), ...updateKick }) : undefined;
+      const updateKickResult = mergedNow ? await kickMerged(ident, updateKick) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,
         ...(terminal ? { terminal } : {}), ...(hold ? { hold } : {}), ...(position !== undefined && position !== null ? { position } : {}),
