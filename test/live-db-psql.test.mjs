@@ -707,6 +707,8 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     "echo 'warn' >/dev/stderr; bash ok.sh", 'cat x > /dev/stdout; source env.sh', 'echo w >>/dev/stderr; bash ok.sh', 'cmd 2>/dev/stderr; bash ok.sh', 'cmd 2>>/dev/stderr; . env.sh',
     'echo w >| /dev/stderr; bash ok.sh', 'echo w &>/dev/stderr; bash ok.sh', 'echo w &>>/dev/stderr; bash ok.sh', 'echo w > /dev/fd/1; bash ok.sh', 'echo w 2> /dev/fd/2; bash ok.sh', 'echo w 1>/dev/stdout; bash ok.sh',
     'echo w > "/dev/stderr"; bash ok.sh', 'echo w >/dev/stderr; echo v >/dev/stdout; bash ok.sh', 'command echo w >/dev/stderr; bash ok.sh', 'echo w >/dev/stderr && source env.sh',
+    // #1380: a quoted `{word}` argument is no named descriptor (only an unquoted `{name}` directly followed by < or > is)
+    "echo '{log}' > /dev/stderr; bash ok.sh", "jq '{name}' f.json >/dev/stderr; bash ok.sh", 'echo "{log}" 2>/dev/stderr; source env.sh',
   ]) mustAllow(line);
   for (const line of [
     // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
@@ -726,5 +728,6 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     'echo w >/dev/stderr; exec 3< <(cat x.sh); bash /dev/fd/3', 'echo w >/dev/stderr; exec 3</dev/tcp/h/80; bash ok.sh', 'echo w >/dev/stderr; cat x 3>/dev/tcp/h/80; bash ok.sh',
   ]) mustRefuse(line);
   // R1-B3: a named descriptor (`{log}>`) stays open after the command (any refusal reason: the parser may refuse the shape first)
-  for (const line of ['[[ x ]] {log}>/dev/stderr; bash ok.sh', '[[ x ]] {log}>>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stdout; source env.sh', 'echo hi {log}&>/dev/stderr; bash ok.sh', 'true {fd}>/dev/fd/2; bash ok.sh']) mustRefuse(line, {}, /./);
+  for (const line of ['[[ x ]] {log}>/dev/stderr; bash ok.sh', '[[ x ]] {log}>>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stdout; source env.sh', 'echo hi {log}&>/dev/stderr; bash ok.sh', 'true {fd}>/dev/fd/2; bash ok.sh',
+    'echo hi {log}>f; bash ok.sh', '[[ x ]] {log}>f; bash ok.sh', 'echo hi {a[1]}>f; bash ok.sh', '{k}>/dev/stderr; bash ok.sh', 'echo hi {log}\\\n>/dev/stderr; bash ok.sh', "echo '{x}' {log}>/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
 });
