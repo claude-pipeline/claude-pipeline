@@ -390,6 +390,24 @@ test('a merged entry ends the record, tells the owner and does not restore the l
   assert.match(w.said[0], /PR #7 merged through the merge queue/);
 });
 
+test('a PR of the pipeline repo that merged through the queue starts the auto-update; another repo\'s does not (queue-merged PRs would wait 15 minutes)', async () => {
+  const spawned = [];
+  const seams = { platform: 'darwin', pid: 4242, uid: 501, userHome: '/Users/example', existsFn: () => true, spawnFn: (file, args) => { spawned.push([file, ...args.slice(2)]); } };
+  const merged = () => stub({ states: [st({ state: 'MERGED', mergeSha: 'c'.repeat(40) })] });
+  const upstream = Object.assign(merged(), { repo: () => ({ slug: 'claude-pipeline/claude-pipeline' }) });
+  const root = repoDir();
+  entryRecord(root);
+  const out = await sweep(root, world(), upstream, { updateKick: seams });
+  assert.equal(out.settled[0].outcome, 'merged');
+  assert.equal(out.settled[0].updateKick, 'scheduled');
+  assert.deepEqual(spawned, [['/bin/sh', 'sh', '4242', '501', 'com.claude-pipeline.auto-update']]);
+  const other = repoDir();
+  entryRecord(other);
+  const out2 = await sweep(other, world(), merged(), { updateKick: seams });
+  assert.equal(out2.settled[0].updateKick, 'skipped:not-upstream');
+  assert.equal(spawned.length, 1, 'nothing more was spawned');
+});
+
 // ---- the LaunchAgent ---------------------------------------------------------------------------------------------------------------------------------
 
 function launchd(loaded = new Set()) {

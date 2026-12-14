@@ -77,6 +77,7 @@ test('low-risk PR (no hard-stop hit) merges through P merge after the final gate
     const r = mergeWith(s);
     assertExit(r, 0);
     assert.equal(r.json.merged, true);
+    assert.equal(r.json.updateKick, 'skipped:not-upstream', 'a merged result of another repo reports the kick as skipped, whatever this machine has installed');
     assert.equal(s.mergeCalls().length, 1);
   }
 });
