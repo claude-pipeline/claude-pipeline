@@ -3379,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.hard = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, hard: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -3730,7 +3730,7 @@ class Parser {
         if (nx !== '|') this.markClosedOut(closed);
         if (closed !== undefined) { this.pipeStart = Math.min(this.lastClosePS, this.pipeStart); if (nx !== '|') { this.pipeHead = Math.min(this.lastClosePH, this.pipeHead); this.pipeLead = this.lastClosePL; } }
         if (nx !== '|' && closed !== undefined && pl) pl.bad = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
-        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = true; } // (#662)
+        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = pl.hard = true; } // (#662)
         if (nx !== '|') this.markPipe(this.pipeHead); // (#352 R11-F1: the stage before a `|` ran in a subshell, whatever stage comes after it)
         if (nx === '|') { lastSep = '||'; this.i += 2; }
         else if (nx === '&') { lastSep = '|'; this.i += 2; }
@@ -3857,10 +3857,22 @@ class Parser {
     return false;
   }
 
+  // (#1366: `pipeEnd` on the command of the last stage of a pipeline that has a group / subshell stage in front: the stage record above cannot be built then, but nothing is piped on from this stage. Set only when the pipeline closed on it: no `|` after it,
+  // nothing waiting for a heredoc, a single command that is no group word. A stage that merely lacks the mark is read as a middle stage. `pl.hard` is `pl.bad` without the one reason that leaves the last stage alone: an earlier stage that ended on a closer (`} |`).)
+  plEnd(pl) {
+    if (pl.endMarked || !pl.closed || pl.hard || pl.segs.length < 1 || pl.ops.length !== pl.segs.length - 1) return;
+    const last = pl.segs[pl.segs.length - 1];
+    if (last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.pipeOut || last.span[1] - last.span[0] !== 1) return;
+    if (last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
+    pl.endMarked = true;
+    Object.defineProperty(this.ctx.out[last.span[0]], 'pipeEnd', { value: true, enumerable: false });
+  }
+
   // (#662: the pipeline record, on the command of the LAST stage: pipeRec = { from: the ctx.out index where the pipeline began (its first stage's substitutions are inside), stages: the commands each stage emitted, ops: the operators as written
   // (`|` or `|&`), wrapped: a stage had a wrapper stripped (command / env / nohup / exec / time ...), pending: false }. Attached once the pipeline has closed and every stage is finished. None when the parser cannot tell: a stage waiting for
   // a heredoc, a group / subshell stage, a last stage that emitted anything but one command. Not enumerable.)
   plDone(pl) {
+    this.plEnd(pl);
     if (pl.attached || !pl.closed || pl.bad || pl.segs.length < 2 || pl.ops.length !== pl.segs.length - 1) return;
     if (!pl.segs.every((x) => x.span !== undefined && x.pending === 0 && !x.pipeOut && !x.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')')))) return;
     const last = pl.segs[pl.segs.length - 1];
