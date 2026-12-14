@@ -534,3 +534,4 @@ full record.
 - 2026-12-14 · #1386 · Guard: an ordinary word starting with done no longer ends the loop check early (#1291) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1464 runs (465 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 10 · arbiter 10 (fix-verify 5, opus 8) · blocked · Codex 7d: 1450 runs (462 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 10 · arbiter 10 (fix-verify 5, opus 8) · needs-human · Codex 7d: 1451 runs (462 high)
+- 2026-12-14 · #1402 · Merge wait no longer mistakes the PR's own merge for 'main moved'; update kick logs where the job does; a test stops holding updates back (#888 #1375 #1326) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1450 runs (465 high)
