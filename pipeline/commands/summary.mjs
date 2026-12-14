@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
+import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { emptyState, loadState } from '../lib/state.mjs';
@@ -160,6 +160,7 @@ export const run = guarded(async (argv, ctx) => {
     // `carried` is set when only the earlier line is kept for a check with no verdict: the check's warnings are then dropped; with no earlier line it warns as before.
     let carried;
     const modelProofs = readModelProofs(root, state);
+    let omitFindings = false;
     const sections = (fresh) => {
       const earlierLine = carriedLine(fresh.sections);
       // an earlier sha12 and a found head are the same head only when the found whole sha starts with it, each earlier entry matching at most one found head (two heads that share a prefix stay two)
@@ -170,15 +171,27 @@ export const run = guarded(async (argv, ctx) => {
       carried = earlierLine !== undefined && ciUsage.noVerdict === true ? earlierLine : undefined;
       const ciNote = heads.length > 0 ? readyLine(heads) : undefined;
       // a function of the room the writer leaves beside the status block and the record: the lists shrink to fit it (#1202)
-      return (room) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs, testsAdded: testsAddedLine, ciNote, room });
+      return (room) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs, testsAdded: testsAddedLine, ciNote, room, omitFindings });
     };
-    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    const write = () => writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
+    // The review-finding lists are rendered by the pipeline from the reviewers' text (file paths included), which the author cannot reword: when the outbound scan refuses the body, ONE retry leaves
+    // them out (#1396). Still refused, the block stands as before (the author's own --built text, the title). The agent-log line has no finding text and rides in the record: it is the same on both tries.
+    let posted;
+    try {
+      posted = write();
+    } catch (err) {
+      if (!(err instanceof OutboundScanBlocked) || typeof err.extra?.exited !== 'number' || !err.extra.kinds?.split(', ').includes('body')) throw err;
+      omitFindings = true;
+      posted = write();
+      warnings.push('the outbound scan refused the review-finding lists of the summary comment: they were left out (Outliers, Suggestions implemented, Follow-up issues, Rejected ideas)');
+    }
     if (carried === undefined) warnings.push(...ciUsage.warnings);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
     if (posted.cost?.unavailable !== undefined) warnings.push(`the booked cost is unavailable: ${posted.cost.unavailable}`);
     const shown = posted.cost?.mode === 'bookings' ? posted.cost.cost : posted.cost?.unavailable !== undefined ? null : posted.record.cost;
     const output = { ok: true, url: posted.url, action: posted.action, agentLogLine, step: posted.record.step, cost: shown === null ? null : costReport(shown), codexUsage: usage, ...(testsAddedLine === undefined ? {} : { testsAdded: testsAddedLine }), warnings };
+    if (omitFindings) output.outliersOmitted = true;
     if (ciUsage.field) output.pushedWhileReady = ciUsage.field;
     // A merged run under `production.watch: workflow` logs the line `agent-log close` later resolves from the CI smoke result.
     if (outcome === 'merged') output.pendingLogLine = buildAgentLogLine({ state, pr, title, outcome: DEFAULT_OUTCOME }) + usageText;
