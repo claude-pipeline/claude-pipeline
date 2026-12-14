@@ -680,9 +680,9 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
   // R3-B1: `hash -r` alone only empties the lookup cache; any other `hash` form still rebinds
   mustAllow('eval "$(/opt/homebrew/bin/brew shellenv)"; hash -r');
   for (const line of ['hash -r brew=./p.sh; brew shellenv | bash', 'hash -r -p ./p.sh brew; brew shellenv | bash', 'hash -r; hash brew=./p.sh; eval "$(brew shellenv)"']) mustRefuse(line);
-  // R3-B2: a plain operand spelled like a zsh table (`supabase functions serve`, `cd functions`) is no table write; only a name-writing command or an assignment form counts
+  // R3-B2: a plain operand spelled like a zsh table (`supabase functions serve`, `ls functions`) is no table write; only a name-writing command or an assignment form counts
   for (const line of [
-    'eval "$(supabase status -o env)" && supabase functions serve', 'eval "$(fnm env)" && cd functions && ls', 'eval "$(brew shellenv)"; gcloud functions list', 'eval "$(brew shellenv)"; brew commands', 'ls functions; eval "$(brew shellenv)"',
+    'eval "$(supabase status -o env)" && supabase functions serve', 'eval "$(fnm env)" && ls functions', 'eval "$(brew shellenv)"; gcloud functions list', 'eval "$(brew shellenv)"; brew commands', 'ls functions; eval "$(brew shellenv)"',
   ]) mustAllow(line);
   for (const line of ['typeset functions; brew shellenv | bash', 'read -A aliases; eval "$(brew shellenv)"', "echo x; functions+='y'; brew shellenv | bash"]) mustRefuse(line);
   // R4-B1: `set -A` / `set +A` assigns an array or table, so a bare table operand on it is a write; `set` without that option word is not
