@@ -2936,6 +2936,22 @@ function withoutHeredocBodies(str, cmds) {
   return out + str.slice(at);
 }
 
+// #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
+// Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
+const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
+function loopWordsAtCd(cmds, ctx, str) {
+  const reached = new Set();
+  for (const c of cmds) {
+    if (!c.argv.length || !DIR_CHANGERS.includes(baseName(c.argv[0]))) continue;
+    for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) reached.add(m[1] ?? m[2]);
+  }
+  if (reached.size === 0) return null;
+  const names = onceAssignedNames(cmds, ctx, str);
+  const mine = [...reached].map((k) => names.find((n) => n.k === k));
+  if (mine.some((n) => !n || !n.modes.every((m) => typeof m === 'object' && m.expand !== true && m.split === undefined && CD_LOOP_WORD.test(m.val)))) return null;
+  return names;
+}
+
 // An unsure variable (assigned more than once, or where it may not run) that reaches a command whose effect may depend on
 // the value — anything outside UNSURE_OK, a path or dynamic command name, or the command name itself — directly (argv,
 // env prefix, a redirect such as `<<< "$F"`) or through a pipe (`echo "$F" | xargs git push`: every stage of a pipeline
@@ -3660,6 +3676,9 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (ctx.zshNames?.has(unsure)) return deny(zshModifiedReason(unsure));
       return deny(`$${unsure} is assigned more than once (or where it may not run) on this line, so its value at run time cannot be verified. Rewrite: assign it once, as the first command of the line (\`${unsure}=value; …\`), or write the value out where it is used.${loopAndPlain(cmds, unsure) ? LOOP_NAME_HINT : ''}`);
     }
+    // (#694: an unsure name that only reaches a cd is no refusal by itself (the directory is just unknown from there on), but a loop name over plain literal words is read one word at a time like any other loop word, so the cd names a directory)
+    const names = unsure === null && saved ? loopWordsAtCd(cmds, ctx, str) : null;
+    if (names) { const read = judgeReadings(str, startDir, ctx, level, names, saved); if (read) return read; }
   }
   let dir = startDir;
   const cdp = cdpathMaybe(cmds, ctx);
