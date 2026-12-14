@@ -1368,11 +1368,17 @@ const passesDescriptors = (c, fns) => {
   });
 };
 const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || passesDescriptors(c, fns));
-const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensDescriptor(r)
+// (#1238: an OUTPUT redirect of fd 1 / 2 onto the process's own stdout / stderr, spelled exactly `/dev/stdout`, `/dev/stderr`, `/dev/fd/1` or `/dev/fd/2`, on a plain simple command, closes when that command exits: no later shell can reach it.
+// Not on `exec` (it stays open), a shell / `source` / `.` or anything that passes descriptors down (a function the line defines, eval, an expanded word), a group / loop closer (no argv): there it keeps counting)
+const OWN_OUTPUT_TARGETS = new Set(['/dev/stdout', '/dev/stderr', '/dev/fd/1', '/dev/fd/2']);
+const ownOutputRedirect = (r, c, fns) => ['>', '>>', '>|', '&>', '&>>'].includes(r.op) && (destFd(r) === 1 || destFd(r) === 2) && OWN_OUTPUT_TARGETS.has(String(r.target ?? ''))
+  && skipAssignments(c.argv ?? []).length > 0 && !execCommand(c) && !launchesShell(c) && !passesDescriptors(c, fns);
+const opensHiddenDescriptor = (r, c, fns) => opensDescriptor(r) && !ownOutputRedirect(r, c, fns);
+const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensHiddenDescriptor(r, c, fns)
   || reachesHiddenFd(r, c, fns)
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
-const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensDescriptor(r) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || String(r.op).startsWith('<'))));
+const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensHiddenDescriptor(r, c, fns) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || String(r.op).startsWith('<'))));
 // the separators that pipe (`|`, `|&`), exactly: `||` joins by exit status and feeds nothing (shell-parse.mjs `piped`)
 const PIPE_SEP = /^\|&?$/;
 const hiddenFdCache = new WeakMap();

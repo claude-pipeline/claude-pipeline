@@ -666,3 +666,30 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
     mustRefuse(`${b} shellenv | bash`);
   }
 });
+
+// Catches (#1238): an output redirect to the process's own stdout / stderr (`echo warn >/dev/stderr`) counted as opening a hidden descriptor, so any later shell or `source` on the line was refused;
+// and the narrowing growing past those four literals: a socket, fd 3+, stdin, an input redirect, `exec`, a shell's own redirect, a group closer, an expanded or odd-shaped target.
+test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/fd/2 on a plain command is no hidden descriptor; every other descriptor redirect still refuses a later shell', () => {
+  dockerConfig(null);
+  for (const line of [
+    "echo 'warn' >/dev/stderr; bash ok.sh", 'cat x > /dev/stdout; source env.sh', 'echo w >>/dev/stderr; bash ok.sh', 'cmd 2>/dev/stderr; bash ok.sh', 'cmd 2>>/dev/stderr; . env.sh',
+    'echo w >| /dev/stderr; bash ok.sh', 'echo w &>/dev/stderr; bash ok.sh', 'echo w &>>/dev/stderr; bash ok.sh', 'echo w > /dev/fd/1; bash ok.sh', 'echo w 2> /dev/fd/2; bash ok.sh', 'echo w 1>/dev/stdout; bash ok.sh',
+    'echo w > "/dev/stderr"; bash ok.sh', 'echo w >/dev/stderr; echo v >/dev/stdout; bash ok.sh', 'command echo w >/dev/stderr; bash ok.sh', 'echo w >/dev/stderr && source env.sh',
+  ]) mustAllow(line);
+  for (const line of [
+    // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
+    'exec 3</dev/tcp/h/80; bash /dev/fd/3', 'echo x >/dev/tcp/h/80; bash ok.sh', 'echo x >/dev/udp/h/80; bash ok.sh', 'echo x > /dev/fd/3; bash ok.sh', 'echo x > /dev/fd/0; bash ok.sh', 'echo x > /dev/fd/12; bash ok.sh', 'echo x > /dev/fd/; bash ok.sh',
+    // stdin, any input redirect, a duplicate onto a descriptor path
+    'cat < /dev/stdin; bash ok.sh', 'cat < /dev/stderr; bash ok.sh', 'cat < /dev/fd/1; bash ok.sh', 'cat 0>/dev/stderr; bash ok.sh', 'cat 3>/dev/stderr; bash ok.sh', 'echo x >/dev/stdin; bash ok.sh', 'cat <>/dev/stderr; bash ok.sh',
+    // exec (also after builtin / command), and a shell's or source's own redirect
+    'exec >/dev/stderr; bash ok.sh', 'exec 2>/dev/stderr; bash ok.sh', 'builtin exec >/dev/stderr; bash ok.sh', 'command exec >/dev/stderr; bash ok.sh', 'exec >/dev/stderr; source env.sh',
+    'bash ok.sh >/dev/stderr', 'bash ok.sh 2>/dev/stderr', 'source env.sh >/dev/stderr', '. env.sh >/dev/stderr', 'builtin source env.sh >/dev/stderr', 'command . env.sh 2>/dev/stderr',
+    // a group, subshell or loop closer carries descriptors down to the shell inside it
+    '{ echo x; } >/dev/stderr; bash ok.sh', '{ bash ok.sh; } >/dev/stderr', '( bash ok.sh ) >/dev/stderr', 'while true; do bash ok.sh; done >/dev/stderr',
+    // another path through a descriptor, an odd shape of the four literals, a target the line does not spell
+    'echo x > /proc/self/fd/2; bash ok.sh', 'echo x > /proc/self/fd/1; bash ok.sh', 'echo x > /dev/../dev/stderr/../fd/3; bash ok.sh', 'echo x > /dev/stderr/x; bash ok.sh', 'echo x > /tmp/../dev/stderr; bash ok.sh',
+    'echo x > "$ERR"; source env.sh 3>"$ERR"', 'echo x > ~/dev/stderr; source env.sh 0<"$X"',
+    // the allowed redirect does not excuse a hidden descriptor opened elsewhere on the line
+    'echo w >/dev/stderr; exec 3< <(cat x.sh); bash /dev/fd/3', 'echo w >/dev/stderr; exec 3</dev/tcp/h/80; bash ok.sh', 'echo w >/dev/stderr; cat x 3>/dev/tcp/h/80; bash ok.sh',
+  ]) mustRefuse(line);
+});
