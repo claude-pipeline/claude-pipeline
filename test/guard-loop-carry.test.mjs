@@ -1008,6 +1008,12 @@ test('#699: an inert `|| { …; exit 1 | continue | break; }` group after a cd i
     ['#699 the group in the background', rest(`cd ${R} || { echo no >&2; exit 1; } &`), DENY],
     ['#699 the group piped on', rest(`cd ${R} || { echo no >&2; exit 1; } | cat`), DENY],
     ['#699 the group followed by ||', rest(`cd ${R} || { echo no >&2; exit 1; } || true`), DENY],
+    // (R1-B1: an `if` / `else` / `elif` arm after || shares the brace group's level record, its sep and, with the keyword alone on a line, a bare first command: a false condition skips the break, so the push runs where the failed cd left the shell)
+    ['#699 R1-B1 an if after || with its condition and break on their own lines', rest(`cd ${R} || if\ntrue\nthen\nfalse\nbreak\nfi`), DENY],
+    ['#699 R1-B1 an if after ||, the then block on its own lines', rest(`cd ${R} || if true\nthen\nfalse\nbreak\nfi`), DENY],
+    ['#699 R1-B1 an else arm after || on its own line', rest(`cd ${R} || if false; then echo x; else\nfalse\nbreak\nfi`), DENY],
+    // (R1-B2: the exit of a multi-line coprocess ends the child only; the parent loop goes on where the cd failed)
+    ['#699 R1-B2 a coproc group on its own lines', rest(`cd ${R} || coproc {\necho err\nexit 1\n}`), DENY],
     ['#699 continue 2 leaves an outer loop, not this body', rest(`cd ${R} || { echo no >&2; continue 2; }`), DENY],
     ['#699 exit with two words', rest(`cd ${R} || { echo no >&2; exit 1 2; }`), DENY],
     ['#699 a PATH assigned on the line makes echo no data command', `PATH=/work/other:$PATH; ${rest(`cd ${R} || { echo no >&2; exit 1; }`)}`, DENY],

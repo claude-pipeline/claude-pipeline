@@ -4070,7 +4070,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition)
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}), ...(kind === 'brace' || kind === 'cbrace' ? { group: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition; group: a `{ }` group, the one record that tells it from an if / else / elif block, which shares kind 'blk' and the `||` after it: R1-B1)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);

@@ -2279,9 +2279,9 @@ function leaveGroupEnd(cmds, i, ctx) {
   if (c.sep !== ';' || c.ctl?.loop !== true || c.ctl.fn || c.ctl.trap || c.ctl.cond || !(c.loops?.length > 0) || c.wrapped === true || c.spawn === true || c.bg === true || c.maybeBg === true || c.pipe === true || c.negated === true) return -1;
   const n = c.up?.length ?? 0;
   const level = first.up?.[n];
-  // (an `if` / `while` after || has the same level: only the raw text tells a group. `{` and a line end: the parser drops the brace, the first command is joined by `;` and its text is the bare command)
+  // (an `if` / `while` after || has the same level: the parser's `group` mark (R1-B1: a `{ }` group, not an if / else / elif arm, not a coprocess: `co`) and the raw text tell a group. `{` and a line end: the parser drops the brace, the first command is joined by `;` and its text is the bare command)
   const opened = first.sep === '||' && /^\{\s/.test(first.raw ?? '');
-  if (level === undefined || level.kind !== 'blk' || level.sep !== '||' || !(opened || (first.sep === ';' && first.argv.length > 0 && (first.raw ?? '').trimStart().startsWith(first.argv[0])))) return -1;
+  if (level === undefined || level.kind !== 'blk' || level.group !== true || level.co === true || level.sep !== '||' || !(opened || (first.sep === ';' && first.argv.length > 0 && (first.raw ?? '').trimStart().startsWith(first.argv[0])))) return -1;
   const ownUp = cmds.loopUps?.get(c.loops.at(-1));
   let to = i + 1;
   while (to + 1 < cmds.length && cmds[to + 1].up?.[n] === level) to++;
