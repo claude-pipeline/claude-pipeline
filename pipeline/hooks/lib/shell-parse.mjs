@@ -1121,6 +1121,7 @@ function unwrap(argv, trust = false) {
   const name = base(argv[0]);
   return Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name](argv, trust) : null;
 }
+export const unwrapWords = unwrap; // (#1350: the files guard re-walks a command's typed words through the same table, one wrapper at a time)
 // a wrapper the parser unwraps that stands with nothing to run left (`xargs env`, `xargs sudo`): the program is not on the line. npm / pnpm / yarn are wrappers only for exec / dlx / x
 export const wrapperWithoutProgram = (argv) => {
   const name = base(argv[0] ?? '');
