@@ -689,6 +689,9 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
   for (const line of ['set -A commands brew ./p.sh; brew shellenv | bash', "set +A aliases brew 'cat x.sh'; eval \"$(brew shellenv)\""]) mustRefuse(line);
   // R5-F1: the option word may come from a variable, so on `set` a word the parser cannot read as literal counts too
   mustRefuse('o=-A; set $o commands brew ./p.sh; brew shellenv | bash');
+  // R6-B1: only the words before a literal `--` are options; a positional `"$@"` after it is no option word
+  mustRefuse('set $o -- commands brew ./p.sh; brew shellenv | bash');
+  mustAllow('set -- supabase functions serve "$@"; eval "$(brew shellenv)"');
   mustAllow('set -e; eval "$(brew shellenv)"');
   for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
     mustRefuse(`eval "$(${b} shellenv)"`);
