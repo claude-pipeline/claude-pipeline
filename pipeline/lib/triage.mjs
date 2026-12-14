@@ -836,7 +836,7 @@ export const isOwnerDeferral = (item) => isObject(item?.final?.ownerDeferral);
 export const isBuiltDeferrableAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.needsHuman !== true && item.implemented === true
   && DEFERRABLE_ACCEPT_BY.includes(item.final.by) && !isTestAccept(item.final) && !isOwnerRuled(item) && !isProtectedFinal(item) && !isRoundCapDeferral(item);
 // Does the tree proof apply to this built accept: it was marked implemented at or after the restored round (a mark without a round number proves nothing, so the item stays as settled as before).
-const isRestorable = (item, restored) => restored !== null && restored !== undefined && isBuiltDeferrableAccept(item) && Number.isInteger(item.implementedAfterRound) && item.implementedAfterRound >= restored.n;
+export const isRestorable = (item, restored) => restored !== null && restored !== undefined && isBuiltDeferrableAccept(item) && Number.isInteger(item.implementedAfterRound) && item.implementedAfterRound >= restored.n;
 // The items marked implemented at or after round `n` (a mark without a round number is read as late): the fixes that reverting to round n's tree takes out. [{ item, round }]. Pure.
 export function builtFixRange(state, n) {
   return (state?.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => i.implemented === true && !(Number.isInteger(i.implementedAfterRound) && i.implementedAfterRound < n)).map((item) => ({ item, round: r.n })));

@@ -21,7 +21,7 @@ import { wholePrOwed } from '../lib/review-route.mjs';
 import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
-import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
+import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isBuiltDeferrableAccept, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, isRestorable, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
 import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
 import {
   allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef,
@@ -141,7 +141,7 @@ const continuesPublished = (mine, theirs, restores) => {
   const target = canonicalJson(published);
   // A published final that is neither protected nor waiting for a human (a plain ACCEPT) is continued only by the owner's deferral as the single step onto it.
   if (!isProtectedFinal(theirs) && published.needsHuman !== true
-    && !((isDeferrableAccept(theirs) || (isBuiltDeferrableAccept(theirs) && mine.implemented === false && restores(mine))) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
+    && !((isDeferrableAccept(theirs) || (isBuiltDeferrableAccept(theirs) && mine.implemented === false && restores(mine, theirs))) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
   let cur = mine.final;
   for (;;) {
     const prev = replacedBy(cur);
@@ -165,14 +165,16 @@ const rest = (i) => itemKey({ ...i, final: undefined, secondReview: undefined })
 const unbuilt = (i) => itemKey({ ...i, final: undefined, secondReview: undefined, implemented: undefined, implementedVia: undefined, implementedAfterRound: undefined, baseMergeSha: undefined });
 // cp #1146: the owner's deferral of a built fix is only what the ruling command writes when its restoredRound is a REVIEWED round of this state and its restoredTree is the tree of that round's reviewed head
 // (triage.mjs#restoredRound records both): a round number that names nothing, or no / another tree, is not saved ruling work. A head this clone no longer holds proves nothing.
-function deferralRestoresReviewedTree(i, rounds, root) {
+// The round is read from the PUBLISHED rounds (a local copy could drop its baseOnly flag), and a built published item is deferred only against a round its fix was implemented at or after (the ruling command's isRestorable rule).
+function deferralRestoresReviewedTree(i, before, rounds, root) {
   const d = i.final?.ownerDeferral;
   const round = Number.isInteger(d?.restoredRound) ? rounds.find((r) => r.n === d.restoredRound) : undefined;
   if (round === undefined || round.baseOnly === true || typeof round.toHead !== 'string' || round.toHead === '' || typeof d.restoredTree !== 'string' || d.restoredTree === '') return false;
+  if (before.implemented === true && !isRestorable(before, { n: round.n })) return false;
   try { return revParse(`${round.toHead}^{tree}`, { cwd: root }) === d.restoredTree; } catch { return false; }
 }
 function savedRulingIsAhead(i, before, restores) {
-  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && restores(i);
+  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && restores(i, before);
   if (builtDeferral ? unbuilt(i) !== unbuilt(before) : rest(i) !== rest(before)) return false;
   const verdictAdded = i.secondReview !== undefined && before.secondReview === undefined;
   if (!verdictAdded && canonicalJson(i.secondReview) !== canonicalJson(before.secondReview)) return false;
@@ -202,7 +204,7 @@ function itemIsAhead(i, before, restores) {
 // every published item of it), each item either unchanged or ahead by a permitted change, and at least one is ahead: the next publication replaces the PR's
 // state with this copy, so a copy that lost a published item or round would drop it from the PR. Extra local rounds and items (an unpublished trailing round) are fine.
 function localAheadOfPublished(local, published, baseline, root) {
-  const restores = (i) => deferralRestoresReviewedTree(i, local.rounds ?? [], root);
+  const restores = (i, before) => deferralRestoresReviewedTree(i, before, published.state.rounds ?? [], root);
   if (baseline === null || published.hash !== baseline) return false;
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   let ahead = false;

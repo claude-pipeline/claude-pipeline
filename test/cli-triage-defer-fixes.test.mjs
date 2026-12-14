@@ -950,6 +950,8 @@ test('owner-ruling (#1146): `state show --pr` keeps a built-fix deferral only wh
     'a round that does not exist': (d) => { d.restoredRound = 9; },
     'no restoredTree': (d) => { delete d.restoredTree; },
     'a restoredTree that is not the round\'s': (d) => { d.restoredTree = '0'.repeat(40); },
+    // round 2 is a reviewed round with its own tree, but R1-B1's fix was only built after round 1: the ruling command never defers it against a round it was not yet implemented at (isRestorable)
+    'a reviewed round the fix was not yet implemented at': (d) => { d.restoredRound = 2; d.restoredTree = w.repo.git(['rev-parse', `${w.state().rounds[1].toHead}^{tree}`]).trim(); },
   };
   for (const [name, change] of Object.entries(forged)) {
     writeFileSync(stateFile, good);
@@ -959,6 +961,22 @@ test('owner-ruling (#1146): `state show --pr` keeps a built-fix deferral only wh
     assert.notEqual(show.json.source, 'local-ahead', `${name}: refused, not kept as local progress`);
     assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', `${name}: the published ACCEPT is restored`);
   }
+});
+
+test('owner-ruling (#1146): `state show --pr` reads the cited round\'s baseOnly flag from the PUBLISHED round, not from the local copy', (t) => {
+  // Failure caught: the published round says no review ran (baseOnly); a local edit that drops the flag from its copy of that round, and cites it with its real tree, is kept as local progress and published as a deferral backed by a review that never happened.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  w.edit((s) => { s.rounds[0].baseOnly = true; });
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds round 1 as base-only
+  w.edit((s) => { delete s.rounds[0].baseOnly; });
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) assertExit(ruleOne(w, round, id, quote), 0);
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stdout + show.stderr);
+  assert.notEqual(show.json.source, 'local-ahead', 'refused, not kept as local progress');
+  assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the published ACCEPT is restored');
 });
 
 // cp #1146 round 1 (R1-B1, R1-B2, R1-B4, R1-B5): what the tree identity alone does not prove.
