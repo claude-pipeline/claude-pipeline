@@ -648,7 +648,7 @@ test('C: a branch switch in a directory the walk cannot name makes the tracked b
 
 // D: in a loop body a cd / switch followed by a plain `|| exit 1` is proven (the exit leaves when the move failed), so the commands after it in the SAME body run where the cd went: `for d in …; do cd d || exit 1; git push origin HEAD;
 // cd ..; done` was refused (the next `;` forgot the move). The move is still unknown once the body is left (a break / continue before the cd skips it, a loop over no words), and the next iteration still starts where the body ended.
-// (`|| continue` / `|| break` are the next test, #694; the `|| { …; exit 1; }` group form stays refused in a loop text, #699.)
+// (`|| continue` / `|| break` are the next test, #694; the inert `|| { echo no >&2; exit 1; }` group form is the #699 test below; any other group stays refused in a loop text.)
 test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
@@ -709,7 +709,7 @@ test('#1055: a coprocess / subshell exit after a cd at the end of a loop body do
 });
 
 // #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
-// not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
+// not for the next iteration, not when an early break / continue may skip the cd. Only the inert failure-group form `|| { echo no >&2; continue; }` is read too (#699, below): the deny rows here pin every other group as refused.
 // (The issue's `cd "$d"` form over a loop of literal words is read word by word: see the next-but-one test. `|| return` in a function stays refused: a text that defines a function makes the guard forget its state before every command.)
 test('#694: a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
@@ -996,6 +996,8 @@ test('#699: an inert `|| { …; exit 1 | continue | break; }` group after a cd i
     ['#699 a nested group', rest(`cd ${R} || { echo no >&2; { exit 1; }; }`), DENY],
     ['#699 a nested if', rest(`cd ${R} || { echo no >&2; if true; then exit 1; fi; }`), DENY],
     ['#699 an if instead of a group', rest(`cd ${R} || if true; then echo no >&2; exit 1; fi`), DENY],
+    ['#699 a process substitution in the handler', rest(`cd ${R} || { echo <(${H}); exit 1; }`), DENY],
+    ['#699 a cd in an inner loop is proven for the inner body only', `for d in a b; do for e in c; do cd ${R} || { echo no >&2; continue; }; ${H}; done; ${H}; done`, BRANCH],
     ['#699 a command wrapper before the exit', rest(`cd ${R} || { echo no >&2; command exit 1; }`), DENY],
     ['#699 a coproc exit', rest(`cd ${R} || { echo no >&2; coproc exit 1; }`), DENY],
     ['#699 the group does not end in a leave', rest(`cd ${R} || { echo no >&2; true; }`), DENY],

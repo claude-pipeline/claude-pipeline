@@ -2252,13 +2252,58 @@ const redirectsFirm = (rs) => (rs ?? []).length === 0;
 // the failure ends the body and the rest of it runs only after a cd that moved. A stdin / stdout redirect, `&>`, `>&2`, a here-string, a target that expands (`$`, backtick, glob, `~`, brace) or has other characters: not covered)
 const STDERR_FILE = /^[A-Za-z0-9_@%+:,./-]+$/;
 const stderrOnly = (rs) => (rs ?? []).length > 0 && rs.every((r) => String(r.fd) === '2' && typeof r.target === 'string' && (((r.op === '>' || r.op === '>>') && STDERR_FILE.test(r.target)) || (r.op === '>&' && r.target === '&1')));
+// #699 (the failure group of a loop body, `cd D || { echo no >&2; continue; }`), a model of its own. #1026 tried it on the non-loop failGroup / restoreAfterGroup machinery (a restore that assumes the group's last command ends the shell):
+// four review rounds found 6, 2, 5 and 3 holes and the owner cut it. Nothing here restores or snapshots anything. THE MODEL:
+//  1. Read ONLY: in a loop body, a plain `cd` that the plain-leave rule already trusts (a loopOnly tracker: no wrapper, `;`-led, not negated / piped / background, no redirect but #1378's stderr-only ones)
+//     followed right away by `|| { H1; …; Hn; }`: ONE flat top-level brace group, nothing before it joined to the cd.
+//  2. The group is flat: every command of it is at the cd's level plus exactly the group's own level (no nested group / if / loop / subshell / `$( )` / `bash -c` / coproc: their commands sit one level deeper or at depth > 0),
+//     in the cd's loop, one per `;` or line (the first reached by `||`), not in a pipeline, not in the background, not negated, no wrapper, no env prefix, no bare assignment, no redirect on the closer.
+//  3. H1..Hn-1 are INERT: the bare word echo / printf / : / true / false / exit, output only to a descriptor or /dev/null, no expansion that assigns (`$((`, `${x=…}`, printf -v), no PATH on the line, no package-script bin
+//     directory: nothing a handler does can change the directory, a branch, a variable or the shell. Hn is a plain `exit` / `continue` / `break` (plainLeave: this loop, no count, no redirect, not in a child).
+//  4. Then it IS the plain `cd D || exit|continue|break` the walk already knows: the cd is proven for the commands AFTER the group, within the body, and the tracker is forgotten where the body ends (settle: kept
+//     through the handler, proven at Hn, soft as for the plain leave); the next iteration's start places are read as for it (loopEndDirs: a `continue` also starts one where the cd stood).
+//  5. Anything else falls back to today's reading: the tracker is forgotten at the group's first command, the next `;` forgets what the cd moved, loopEndDirs adds the cd's target as a place the body may end in. Nothing is
+//     proven FOR the handler: it ran where the cd failed, which is why a handler with a push, a switch, a cd or a write is not read at all. Only `cd`: a switch / pushd followed by a group is not read.
+// Returns the index of Hn (the command that leaves), or -1.
+const HANDLER_FD = /^&(?:\d+|-)$/;
+const handlerInert = (x, cmds, ctx) => {
+  if (!INERT_DATA.has(x.argv[0]) || x.viaRunner || x.binPath || typeof ctx.scriptBinDir === 'string') return false;
+  if (x.argv.some((w) => /\$\(\(|\$\[|\$\{[^}]*=/.test(String(w))) || (x.argv[0] === 'printf' && x.argv.some((w) => /^-v/.test(String(w))))) return false;
+  if (!(x.redirects ?? []).every((r) => ['>', '>>', '>&', '&>', '&>>'].includes(r.op) && (r.target === '/dev/null' || (r.op === '>&' && HANDLER_FD.test(String(r.target ?? '')))))) return false;
+  return !cmds.some((y) => Object.keys(y.env ?? {}).some((k) => /^PATH$/i.test(k)) || y.argv.some((w) => /(?:^|[^A-Za-z_])PATH(?![A-Za-z_])/.test(String(w)))); // (a PATH the line sets or reads can make `echo` a program)
+};
+function leaveGroupEnd(cmds, i, ctx) {
+  const c = cmds[i];
+  const first = cmds[i + 1];
+  if (c === undefined || first === undefined || cmds.truncated || cmds.dynamic || cmds.ctlBroken || c.argv[0] !== 'cd') return -1;
+  if (c.sep !== ';' || c.ctl?.loop !== true || c.ctl.fn || c.ctl.trap || c.ctl.cond || !(c.loops?.length > 0) || c.wrapped === true || c.spawn === true || c.bg === true || c.maybeBg === true || c.pipe === true || c.negated === true) return -1;
+  const n = c.up?.length ?? 0;
+  const level = first.up?.[n];
+  // (an `if` / `while` after || has the same level: only the raw text tells a group. `{` and a line end: the parser drops the brace, the first command is joined by `;` and its text is the bare command)
+  const opened = first.sep === '||' && /^\{\s/.test(first.raw ?? '');
+  if (level === undefined || level.kind !== 'blk' || level.sep !== '||' || !(opened || (first.sep === ';' && first.argv.length > 0 && (first.raw ?? '').trimStart().startsWith(first.argv[0])))) return -1;
+  const ownUp = cmds.loopUps?.get(c.loops.at(-1));
+  let to = i + 1;
+  while (to + 1 < cmds.length && cmds[to + 1].up?.[n] === level) to++;
+  for (let k = i + 1; k <= to; k++) {
+    const x = cmds[k];
+    const word = (k === i + 1 && opened ? (x.raw ?? '').replace(/^\{\s+/, '') : (x.raw ?? '')).trimStart();
+    if (x.up?.length !== n + 1 || x.up[n] !== level || !c.up.every((u, m) => x.up[m] === u) || (x.depth ?? 0) !== (c.depth ?? 0) || x.loops?.length !== c.loops.length || !x.loops.every((l, m) => l === c.loops[m])) return -1;
+    if (x.sep !== (k === i + 1 && opened ? '||' : ';') || x.argv.length === 0 || !word.startsWith(x.argv[0]) || Object.keys(x.env ?? {}).length > 0) return -1;
+    if (x.ctl?.loop !== true || x.ctl.fn || x.ctl.trap || x.bg === true || x.maybeBg === true || x.pipe === true || x.negated === true || x.wrapped === true || x.spawn === true || x.paren === true) return -1;
+    if (k < to ? !handlerInert(x, cmds, ctx) : !plainLeave(x, c.loops, ownUp)) return -1;
+  }
+  const after = cmds[to + 1];
+  return after === undefined || ((after.sep === ';' || after.sep === '&&') && !(after.argv.length === 0 && (after.redirects ?? []).length > 0)) ? to : -1;
+}
 // (the leave right after cmds[i], the checks the tracker repeats where it consumes it: the next command is reached by `||` on the same level, is a plain leave of this body, and no pipe, `&` or redirected closer follows it)
-const leaveFollows = (cmds, i, c) => {
+const leaveFollows = (cmds, i, c, ctx) => {
   const next = cmds[i + 1];
+  if (leaveGroupEnd(cmds, i, ctx) >= 0) return true; // (#699: the inert failure group, see leaveGroupEnd)
   return next !== undefined && next.sep === '||' && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1)))
     && cmds[i + 2]?.sep !== '|' && cmds[i + 2]?.sep !== '&' && !(cmds[i + 2] !== undefined && cmds[i + 2].argv.length === 0 && (cmds[i + 2].redirects ?? []).length > 0);
 };
-const redirectedCdLeaves = (cmds, i, c) => i !== undefined && baseName(c.argv[0]) === 'cd' && c.wrapped !== true && stderrOnly(c.redirects) && leaveFollows(cmds, i, c);
+const redirectedCdLeaves = (cmds, i, c, ctx) => i !== undefined && baseName(c.argv[0]) === 'cd' && c.wrapped !== true && stderrOnly(c.redirects) && leaveFollows(cmds, i, c, ctx);
 // (the closer of a { } group: listed as a command of no words in the group, after its last one, its raw text starting with the `}`; one with no raw text is taken for a closer, the rule only erring toward unknown.
 // A bare `>x` or `A=1 < f` in the group is a command of its own: it fails alone)
 const isCloser = (x) => !x.argv.length && (typeof x.raw !== 'string' || /^\s*\}/.test(x.raw));
@@ -2303,7 +2348,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
   // (the command surely runs in this shell whenever the body reaches it: after `;` (first of its list), at the loop's own loop depth (a loop inside the body may run zero times), not in a branch, a function or
   // trap body, not negated, not a pipeline stage or in the background, no redirection that can fail on it, and every level between the loop and it entered by `;` (not behind && / || / &: `false && eval 'cd d'`))
   const surelyHere = (x, k) => x.sep === ';' && !x.ctl?.cond && !x.ctl?.fn && !x.ctl?.trap && x.negated !== true && x.bg !== true && x.maybeBg !== true && x.pipe !== true
-    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && (redirectsFirm(x.redirects) || redirectedCdLeaves(cmds, k, x)) && (x.loops?.length ?? 0) <= ownLoops
+    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && (redirectsFirm(x.redirects) || redirectedCdLeaves(cmds, k, x, ctx)) && (x.loops?.length ?? 0) <= ownLoops
     && (x.up ?? []).slice(ownUp.length).every((u) => u.sep === ';' && u.kind !== 'sub' && !u.proc && entered(u, k));
   // (`continue N` goes on with the loop N levels out, counted from the command's own; a count that is not a plain number may reach any)
   const continuesThis = (x) => {
@@ -2320,10 +2365,11 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     const next = cmds[j + 1];
     // (#427: the same rule as the files guard's cd narrowing: only a plain `exit` leaves, and no redirection on the closer of its group, `{ exit 1; } < f`)
     // (#694: the one "leaves the body" rule, plainLeave: a plain `continue` / `break` of this loop leaves it too, for a cd directly in the body: `cd d || continue` ends the iteration in the places the body was in before the cd (the cd failed),
-    // a `break` / `exit` starts no iteration. The failure-group form `|| { …; continue; }` stays refused in loop texts, see #699)
+    // a `break` / `exit` starts no iteration. The inert failure-group form `|| { echo no >&2; continue; }` is read by leaveGroupEnd, #699; any other group stays refused in loop texts)
     // (R5-F1: a plain exit keeps main's rule, at any level (`cd d || { exit 1; }`); the same-level test is for the jumps only. #1055: but not out of a subshell or a coprocess level below the cd, `cd d || coproc { exit 1; }` / `|| ( exit 1 )` end only a child, the shell stays where it was)
     const nextSep = (next?.up?.length ?? 0) > (c.up?.length ?? 0) ? next.up[c.up?.length ?? 0]?.sep : next?.sep; // (the operator that reaches `next`: a `( … )` group's first command carries `;`, the group's own `||` is on its level)
-    const orExits = nextSep === '||' && ((plainExit(next) && (next.up ?? []).slice(c.up?.length ?? 0).every((e) => e.kind !== 'sub' && e.co !== true)) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
+    const group = leaveGroupEnd(cmds, j, ctx); // (#699: an inert failure group of this cd leaves as the plain form does: its handler runs only where the cd failed and moves nothing, its last command leaves)
+    const orExits = group >= 0 || nextSep === '||' && ((plainExit(next) && (next.up ?? []).slice(c.up?.length ?? 0).every((e) => e.kind !== 'sub' && e.co !== true)) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
       && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0);
     const sure = surelyHere(c, j) && !(nextSep === '||' && !orExits);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)
@@ -2340,7 +2386,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     }
     // (#352 R35-F1: a cd in a loop inside the body may run any number of times: one that moves again from where it took the shell (`cd ..`) leads to places that cannot be listed)
     if ((c.loops?.length ?? 0) > ownLoops && moved.some((d) => d === null || nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}) !== d)) moved.push(null);
-    if (sure && orExits) { if (next.argv[0] === 'continue') ends.push(...dirs); j++; } // (the leaving command is skipped: it ran only when the cd failed)
+    if (sure && orExits) { if ((group >= 0 ? cmds[group] : next).argv[0] === 'continue') ends.push(...dirs); j = group >= 0 ? group : j + 1; } // (the leaving command, and the inert handler before it, are skipped: they ran only when the cd failed)
     dirs = [...new Set(sure ? moved : [...dirs, ...moved])];
     if (dirs.length > 8) return [null];
   }
@@ -3779,7 +3825,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     // (#530 / #545: after a plain `|| exit` a redirected move (x.redir) is proven to have happened: it goes on as a certain one. The tracker is replaced by a copy, never changed in place: snap() and the loop frames share them)
     const proven = new Map();
     // (D: a change made directly in a loop body (x.loopOnly: no other body mark, not after &&) proven by a plain `|| exit` is reached by every later command of that body: kept (soft) through ; and || until the body is
-    // left, where the blk rule forgets it (an early break / continue skips the cd and everything after it). The `|| { …; exit 1; }` group form is not read in a text with a loop (no shape events there): still refused)
+    // left, where the blk rule forgets it (an early break / continue skips the cd and everything after it). The `|| { …; exit 1; }` group form: only the inert one, see leaveGroupEnd, #699; any other is not read in a text with a loop (no shape events there): still refused)
     // (#754: a branch switch not proven to have succeeded (x.unproven) is proven by the same plain `|| exit`: the copy goes on as before)
     const exits = (x) => {
       let y = null;
@@ -3791,6 +3837,8 @@ function evalString(str, startDir, ctx, level, child = false) {
     };
     trackers = trackers.filter((x) => {
       if (!x.up.every((e, k) => c.up[k] === e)) return false; // (its level has ended: the rule of that level took over)
+      // (#699: the commands of the inert failure group of a loop body's cd, see leaveGroupEnd: they run only where the cd failed and change nothing the tracker holds, so it goes on through them; the group's last command leaves, and proves the cd for what follows, as the plain `|| exit` / `|| continue` does (soft: only for the rest of the body))
+      if (x.leaveTo >= 0 && i > x.at && i <= x.leaveTo) return i < x.leaveTo ? true : exits(x);
       if (x.soft) return true;
       const deeper = c.up.length > x.up.length;
       const own = deeper ? c.up[x.up.length] : c;
@@ -4186,12 +4234,13 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (argv.length > 0 && (changesStateWords || changedState)) {
       // (#662: 'pipe': a switch in the last stage of a pipeline that the `&&` after it proves, see pipeSwitchProven. It lives only for that && chain: cond and and, never promoted by an exit)
-      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd), i) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
+      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd), i, ctx) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
       const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, loopUp: cmds.loopUps?.get(c.loops?.at(-1)), soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
       // (#478 R1-B1: `cd X || { …; exit 1; }`, read by exitOfGroup; doubt: not certain, or only for a chain (in a loop / branch / function body: the walk's state after the group would be one pass's)
       // (#557: a git command opens the group only when it can move a branch: a read ending a nested text with an exit would leave every branch unknown for the caller)
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)
       // (an exit behind a wrapper (`env exit 1`, `command exit 1`, `/usr/bin/time exit 1`) may leave no shell: it proves nothing about the redirected move)
+      if (x.loopOnly && name === 'cd' && !childCd) { x.at = i; x.leaveTo = leaveGroupEnd(cmds, i, ctx); } // (#699)
       const redirOnly = how === 'redir' && c.sep !== '&&';
       if (changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) && exitsAsGroup(i)) failGroup = { to: exitOfGroup(i), snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name) };
       if (how) {
@@ -4254,14 +4303,14 @@ function evalString(str, startDir, ctx, level, child = false) {
 // ('chain': it is in a branch / loop / function body or a trap but otherwise as above: the command chained to it with && sees it (`if x; then cd d && git push; fi`: it runs only when the change did), nothing else does)
 // (#352 R35-F2, R36, R37-F1: `moves`: the command moved the directory or changed the git state the walk holds; then a redirection on it (none is firm, redirectsFirm) means it may not have run at all: its change is unknown at once, NO exception for
 // && (R36 kept it as 'chain' for the command chained to it, but nothing settled it when the text ended, so a script ending in `git switch b > /missing/f` handed b to its caller, which pushed the branch the failed switch left))
-function certainChange(cmds, c, trusted, moves = true, at = undefined) {
+function certainChange(cmds, c, trusted, moves = true, at = undefined, ctx = undefined) {
   if (c.extCd === true && DIR_CHANGERS.includes(baseName(c.argv[0]))) return null; // (T2: a cd behind `time` / `command` may have run as an external program in this shell's name: the directory is unknown, whatever follows)
   if (!trusted || cmds.ctlBroken || cmds.truncated || c.negated === true || c.bg === true || c.pipe === true || c.spawn === true || !(c.sep === ';' || c.sep === '&&' || c.sep === '&')) return null;
   const inBody = Object.values(c.ctl).some(Boolean);
   // (#530 / #545: a failed redirection stops the command and gives status 1, so what follows it with && (or after `|| exit`, a plain exit) runs only when the move happened: 'redir', a tracker that is conditional
   // and is not settled by a `;`. Redirected in a body keeps today's reading: unknown at once)
   // (R3-B2: in a body, a cd with only stderr redirects and a plain leave right after it: see redirectedCdLeaves)
-  if (moves && !redirectsFirm(c.redirects)) return inBody ? (redirectedCdLeaves(cmds, at, c) ? 'chain' : null) : 'redir';
+  if (moves && !redirectsFirm(c.redirects)) return inBody ? (redirectedCdLeaves(cmds, at, c, ctx) ? 'chain' : null) : 'redir';
   return inBody ? 'chain' : 'certain';
 }
 
