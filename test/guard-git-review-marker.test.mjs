@@ -252,6 +252,16 @@ test('#1335: a body file written by an unquoted heredoc with nothing to expand i
   }
 });
 
+test('#1335: a marker split between a printf prefix and a plain unquoted heredoc append is found only by reading the reconstructed file', () => {
+  // catches: the unquoted-heredoc append being skipped when the body file is rebuilt (the whole marker is on no line of the command, so only the
+  // reconstructed file text holds it): a marker posted unseen. The harmless suffix is the allow control: the same shape is not refused for itself
+  const split = (suffix) => `printf 'claude-pipeline:review-' > ${BF}\ncat >> ${BF} <<EOF\n${suffix}\nEOF\n`;
+  for (const site of GH_SITES) {
+    assert.equal(decide(split('complete') + site(BF)), 'deny', `marker split | ${site(BF)}`);
+    assert.equal(decide(split('finished') + site(BF)), 'allow', `harmless suffix | ${site(BF)}`);
+  }
+});
+
 test('#1335: an unquoted heredoc body that the shell would expand keeps the body file unreadable', () => {
   // catches: the relaxed rule reading a body whose `$(...)`, `$VAR`, backtick or backslash makes the shell write other text than the guard sees
   // (a marker built by the expansion would then be posted unseen)

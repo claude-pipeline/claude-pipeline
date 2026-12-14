@@ -867,6 +867,8 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     ["cd \"$d\" 2>>'cd.err' || continue", loop("cd \"$d\" 2>>'cd.err' || continue")],
     ['cd "$d" 2>>"cd.err" || continue', loop('cd "$d" 2>>"cd.err" || continue')],
     ["cd \"$d\" 2> 'cd.err' 2>&1 || continue", loop("cd \"$d\" 2> 'cd.err' 2>&1 || continue")],
+    // (several blanks between the redirects: the whole run is cut with each redirect, not one blank)
+    ["cd \"$d\" 2>>'cd.err'   2>&1 || continue", loop("cd \"$d\" 2>>'cd.err'   2>&1 || continue")],
     ['cd "$d" 2>&1 || continue', loop('cd "$d" 2>&1 || continue')],
     ['cd -- "$d" 2>/dev/null || continue', loop('cd -- "$d" 2>/dev/null || continue')],
     ['cd sub1 2>/dev/null || continue (a literal operand)', loop('cd sub1 2>/dev/null || continue')],

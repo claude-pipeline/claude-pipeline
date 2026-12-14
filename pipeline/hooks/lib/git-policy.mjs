@@ -3112,7 +3112,7 @@ function cdRawWithoutStderrTail(c) {
   if (!stderrOnly(rs)) return raw;
   for (let k = rs.length - 1; k >= 0; k--) {
     const r = rs[k];
-    const m = r.op === '>&' ? /\s2>&1$/.exec(raw) : new RegExp(`\\s2${r.op}\\s*(?:${escapeRe(r.target)}|'${escapeRe(r.target)}'|"${escapeRe(r.target)}")$`).exec(raw);
+    const m = r.op === '>&' ? /\s+2>&1$/.exec(raw) : new RegExp(`\\s+2${r.op}\\s*(?:${escapeRe(r.target)}|'${escapeRe(r.target)}'|"${escapeRe(r.target)}")$`).exec(raw);
     if (!m) return String(c.raw ?? "'");
     raw = raw.slice(0, m.index);
   }
