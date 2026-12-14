@@ -840,7 +840,7 @@ export function ownerRulingRefusal(item, id, round, decision) {
 const FOLLOW_UP_CODES = ['minor-later', 'fix-separately'];
 // The final a Codex ACCEPT forced (settleSecondReview) and that is still the item's final (the owner's ruling or a later writer replaces it). Judged on the final: a cached copy (reuseRuled) keeps
 // `forcedBy` and `claude.overruled` but not the item's `secondReview` (absent is fine; a recorded verdict that is not ACCEPT contradicts the marker).
-export const isSecondReviewForcedAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.forcedBy === 'second-review' && (item.secondReview === undefined || item.secondReview.decision === 'ACCEPT');
+export const isSecondReviewForcedAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.forcedBy === 'second-review' && (item.secondReview === undefined || item.secondReview?.decision === 'ACCEPT');
 // The same-on-base scope problem a forced ACCEPT's overruled finals hide, or null: the chain item.final.claude.overruled -> .claude?.overruled ... (bounded; fails closed: every link needs a known decision and a
 // writer, and a Claude-ruled or forced link must keep the final it overruled, else the chain is unknown).
 const FORCED_CHAIN_DEPTH = 6;
