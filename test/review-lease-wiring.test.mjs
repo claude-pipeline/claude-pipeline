@@ -406,8 +406,11 @@ test('every test that spawns a leased command from a copy of the CLI uses noClau
   const offenders = [];
   for (const name of readdirSync(here).filter((f) => f.endsWith('.test.mjs') && f !== 'review-lease-wiring.test.mjs')) {
     const text = readFileSync(join(here, name), 'utf8');
-    const spawned = [...text.matchAll(/'bin', 'pipeline\.mjs'\)[^\n]{0,40}?, '([a-z][a-z-]*)'/g)].map((m) => m[1]).filter((c) => LEASED_COMMANDS.has(c));
-    if (spawned.length > 0 && /INSTALLED\.json|MANIFEST_REL/.test(text) && !text.includes('noClaudeSession')) offenders.push(`${name} (${[...new Set(spawned)].join(', ')})`);
+    if (!/INSTALLED\.json|MANIFEST_REL/.test(text)) continue;
+    // Each spawn statement (up to its closing `);`) of a leased command must itself carry noClaudeSession(: an import elsewhere in the file proves nothing about what the child gets.
+    const bare = [...text.matchAll(/spawnSync\([^;]*?'bin', 'pipeline\.mjs'\)[^\n]{0,40}?, '([a-z][a-z-]*)'[^;]*;/g)]
+      .filter((m) => LEASED_COMMANDS.has(m[1]) && !m[0].includes('noClaudeSession('));
+    if (bare.length > 0) offenders.push(`${name} (${[...new Set(bare.map((m) => m[1]))].join(', ')})`);
   }
   assert.deepEqual(offenders, []);
 });
