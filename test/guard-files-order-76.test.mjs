@@ -225,3 +225,7 @@ deny('for stage in build test; do done_count=0; bash "run-$previous-$stage.sh"; 
 deny('for stage in build test; do echo done; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while a real `done` still closes the loop: a name assigned after it is not carried.
 allow('for stage in build test; do bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R1-B3): the scan's text starts in the loop's word list, so a line-start `done` matched the first WORD: `for state in done pending` closed at once and `previous` was not carried.
+deny('for state in done pending; do bash "run-$previous-$state.sh"; previous=$state; done', { 'run-done-pending.sh': BAD, 'run--done.sh': 'echo hi', 'run--pending.sh': 'echo hi', 'run-done-done.sh': 'echo hi', 'run-pending-pending.sh': 'echo hi', 'run-pending-done.sh': 'echo hi' });
+// Failure caught (#1386 R1-B1): a `done` before a closing quote (a loop inside `bash -c '…'`) no longer closed the loop, so the parent's later `dest=$dest.log` counted as carried and the harmless copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; dest=$dest.log; cp result "$dest"`);

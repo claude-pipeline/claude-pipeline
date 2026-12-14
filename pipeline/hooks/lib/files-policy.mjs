@@ -3822,9 +3822,10 @@ function carriedLoopNames(text) {
     const rest = text.slice(m.index + m[0].length);
     const reads = new Set();
     let depth = 0;
-    // (#1291: only a `done` in command position, after a line start or `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
+    // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
+    // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:^|[;&|\n(){])[ \t]*)(done)(?=$|[\s;&|)<>])/g)) {
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       if (t[3]) depth++;
       else if (t[4]) { if (--depth < 0) break; }
