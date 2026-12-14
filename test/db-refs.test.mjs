@@ -261,6 +261,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -ccore.commentChar=';' commit -F - <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c user.name=x -c commit.verbose=false commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    "git -c commit.cleanup=strip commit --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c user.name=x hash-object -t blob --stdin <<'EOF'\nDocument pipeline db-refs set x\nEOF", // #1407: -t is no editor flag for a non-commit builtin under an identity key
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -301,11 +304,23 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
-    // R1-B1 (#1405): an edit / template flag opens the editor on the heredoc message, and an editor that is a shell runs it
-    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
-    "GIT_EDITOR=sh git -c user.name=x commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
-    "GIT_EDITOR=sh git -c user.name=x tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
-    "GIT_EDITOR=sh git -c user.name=x commit -t /dev/stdin <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B1 / R2-B1 / R2-F1 (#1405): a message-shape key is inert only for commit / tag reading -F - with no edit / template / reedit option; every other editor-opening form keeps the heredoc body read
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -F - -m x -- --edit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -m -- --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -t /dev/stdin <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -c HEAD <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --reedit-message=HEAD <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -C HEAD -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --reuse-message=HEAD -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --amend <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip tag -a v1 <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip notes add <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
     // #1394: a message-shaping key does not mask a program-starting key (core.editor, alias.*) on the same line
     "git -c commit.cleanup=strip -c core.editor='sh -s' commit <<EOF\npipeline db-refs set x\nEOF",
     "git -c commit.cleanup=strip -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",

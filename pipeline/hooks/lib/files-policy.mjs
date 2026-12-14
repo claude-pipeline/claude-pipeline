@@ -4515,9 +4515,11 @@ const gitRunsWord = (argv, feeds) => {
 // (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
-// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, #1394: keys that only shape the message text, plus GIT_INERT_CONFIG): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
+// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, plus GIT_INERT_CONFIG; #1394: the message-shape keys below count only for `commit` / `tag -F -` with no edit / template / reedit option: R1-B1, R2-B1, R2-F1 of #1405): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
 // even a builtin start a program that inherits the heredoc as stdin (`-c core.editor='sh -s' config --edit`, `revert`, `diff.external`), so the body is read
-const GIT_PLAIN_CONFIG = /^(?:(?:user|author|committer)\.[A-Za-z0-9.-]+|(?:commit|tag)\.gpgsign|commit\.(?:cleanup|verbose|status)|core\.comment(?:char|string))$/i;
+const GIT_PLAIN_CONFIG = /^(?:(?:user|author|committer)\.[A-Za-z0-9.-]+|(?:commit|tag)\.gpgsign)$/i;
+// #1394: keys that only shape the message text; inert only while no editor can open on the heredoc (see configsAreInert)
+const GIT_MESSAGE_SHAPE_CONFIG = /^(?:commit\.(?:cleanup|verbose|status)|core\.comment(?:char|string))$/i;
 // the keys of the leading `-c` / `--config-env` words kept by wordRuns (spaced, attached `--config-env=`, glued `-c…`)
 const configKeysOf = (kept) => {
   const keys = [];
@@ -4530,19 +4532,11 @@ const configKeysOf = (kept) => {
   }
   return keys.map((k) => k.split('=')[0]);
 };
-const configsAreInert = (kept) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k));
-// R1-B1 (#1405): the words after the subcommand ask for an editor (`-e`, a short cluster holding e or t, a `--edit` / `--template` prefix; over-matching a clustered value only fails closed); stops at a bare `--`
-const asksForEditor = (words) => {
-  for (const w of words) {
-    if (w === '--') return false;
-    if (/^-[A-Za-z0-9]*[et]/.test(w)) return true;
-    if (w.startsWith('--') && w.length > 3) {
-      const name = w.split('=')[0];
-      if (name.length > 3 && ('--edit'.startsWith(name) || '--template'.startsWith(name))) return true;
-    }
-  }
-  return false;
-};
+// (#1394, R1-B1 / R2-B1 / R2-F1 of #1405: a message-shape key is inert only when `words` (the subcommand and what follows) is `commit` / `tag` reading the message from stdin (`-F -`, `-F-`, `--file=-`, `--file -`: git drains stdin before any program runs) and no word asks for an editor: a short cluster holding e / c / C / t, or a long option that is a prefix of --edit / --reedit-message / --reuse-message / --template (every word is read, no `--` stop; over-matching a value only fails closed))
+const messageFromStdin = (w) => w.some((a, j) => (a === '-F' && w[j + 1] === '-') || a === '-F-' || a === '--file=-' || (a === '--file' && w[j + 1] === '-'));
+const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCt]/.test(a) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template'].some((l) => l.startsWith(a.split('=')[0]))));
+const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && (words[0] === 'commit' || words[0] === 'tag') && messageFromStdin(words.slice(1)) && !opensEditor(words.slice(1))));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
@@ -4587,9 +4581,8 @@ const wordRuns = (c, re, read, bodies = [], feeds = false) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
-    // R1-B1 (#1405): an edit flag opens the editor on the heredoc message, so the body is read
-    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
-    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept) && !asksForEditor(c.argv.slice(i + 1))) ? bodies : [];
+    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it; #1394: a message-shape key (commit.cleanup …) keeps that only for `commit` / `tag -F -` with no edit / template / reedit option: R1-B1, R2-B1, R2-F1 of #1405)
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept, c.argv.slice(i))) ? bodies : [];
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
   return gitRunsWord(c.argv, read) && c.argv.some((w) => {
