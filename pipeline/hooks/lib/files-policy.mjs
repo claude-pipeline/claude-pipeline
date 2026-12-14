@@ -4524,7 +4524,8 @@ const finishedBefore = (cmds, at) => {
     let b = u;
     while (b + 1 <= ug && units[b + 1].lead === '|') b += 1;
     if (b >= ug) return false; // (git is a stage of the pipeline)
-    for (let x = b + 1; x <= ug; x += 1) if (!JOIN_ENDS.includes(units[x].lead)) return false;
+    // (#1404: between the runner's pipeline and git, a later pipeline of its own is complete before git starts, however many pipes it has: a `|` there joins two stages of THAT pipeline, which a list separator then ends. Git's own join must be a list separator: a `|` into git, whatever feeds it, keeps the line-wide answer)
+    for (let x = b + 1; x <= ug; x += 1) if (!(x < ug ? [...JOIN_ENDS, '|'] : JOIN_ENDS).includes(units[x].lead)) return false;
     return top.slice(units[a].from, units[b].to + 1).every((d) => d.bg !== true && d.maybeBg !== true && d.wrapped !== true && d.spawn !== true && !(d.wrapperOuts?.length) && !Object.values(d.ctl ?? {}).some(Boolean) && (d.up ?? []).every((x) => x.kind === 'sub') && (d.grp?.length ?? 0) <= 1);
   };
 };
