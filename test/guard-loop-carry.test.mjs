@@ -710,7 +710,7 @@ test('#1055: a coprocess / subshell exit after a cd at the end of a loop body do
 
 // #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
 // not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
-// (The issue's `cd "$d"` form stays refused for another reason: the walk does not follow a loop variable into a cd, with `|| exit 1` too.)
+// (The issue's `cd "$d"` form over a loop of literal words is read word by word: see the next-but-one test. `|| return` in a function stays refused: a text that defines a function makes the guard forget its state before every command.)
 test('#694: a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
@@ -844,6 +844,85 @@ test('#694: a plain continue / break after a cd / switch in a loop body keeps it
     ['on the line, an ls exit group last in the body', `for d in a b; do cd ${R} || { ls; exit 1; }; done; ${GF}`, other],
     ['on the line, a log write exit group last in the body', `for d in a b; do cd ${R} || { echo msg >> build.log; exit 1; }; done; ${GF}`, other],
   ]) allows(what, line, files);
+});
+
+// #694 (the loop-variable part): a loop over plain literal words is read one word at a time, so `cd "$d" || continue|break|exit 1` goes to a directory the walk can name, and the same rest-of-the-body proof holds. Catches: the everyday
+// `for d in sub1 sub2; do cd "$d" || continue; git push origin HEAD; cd ..; done` refused ("cannot determine the current branch") only because the cd target is a loop name. The reading is taken only when every word is plain text: a glob,
+// an expansion, `"$@"`, a name that is assigned or read again in the body keep the refusal, and a word that names a directory on main is judged THERE. (`|| return` in a function stays refused: not built, a function-defining text forgets the state.)
+test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read word by word, and nothing else about the loop is trusted', () => {
+  const H = `${PB} origin HEAD`;
+  const files = { 'sub1/x': '', 'sub2/x': '', '/work/other/.keep': '' };
+  const loop = (cd, words = 'sub1 sub2', rest = `${H}; cd ..`) => `for d in ${words}; do ${cd}; ${rest}; done`;
+  for (const [what, line] of [
+    ['cd "$d" || continue', loop('cd "$d" || continue')],
+    ['cd "$d" || break', loop('cd "$d" || break')],
+    ['cd "$d" || exit 1', loop('cd "$d" || exit 1')],
+    ['cd -- "$d" || continue', loop('cd -- "$d" || continue')],
+    // (#1378 R3-B2: a stderr-only redirect to a literal file (or `2>&1`) can only fail the cd, and the plain leave right after it then runs: the same proof as with no redirect)
+    ['cd "$d" 2>/dev/null || continue', loop('cd "$d" 2>/dev/null || continue')],
+    ['cd "$d" 2>/dev/null || break', loop('cd "$d" 2>/dev/null || break')],
+    ['cd "$d" 2>/dev/null || exit 1', loop('cd "$d" 2>/dev/null || exit 1')],
+    ['cd "$d" 2>>cd.err || continue', loop('cd "$d" 2>>cd.err || continue')],
+    ['cd "$d" 2>&1 || continue', loop('cd "$d" 2>&1 || continue')],
+    ['cd -- "$d" 2>/dev/null || continue', loop('cd -- "$d" 2>/dev/null || continue')],
+    ['cd sub1 2>/dev/null || continue (a literal operand)', loop('cd sub1 2>/dev/null || continue')],
+  ]) {
+    allows(what, line, files);
+    allows(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files });
+  }
+  const O = '/work/other';
+  for (const [what, line, reason] of [
+    // (the proof is for the rest of that body: not after the loop, not for the next iteration, not without the cd back)
+    ['push after done', `${loop('cd "$d" || continue')}; ${H}`, BRANCH],
+    ['push after done, nothing else in the body', `for d in sub1 sub2; do cd "$d" || continue; echo hi; done; ${H}`, BRANCH],
+    ['push at the top of the next iteration', `for d in sub1 ${O}; do ${H}; cd "$d" || continue; done`, DIRS],
+    ['no cd back: the next iteration starts in the subdirectory', loop('cd "$d" || continue', 'sub1 sub2', H), BRANCH],
+    // (a word that is not plain text: the cd stays unknown)
+    ['glob', loop('cd "$d" || continue', 'sub*'), BRANCH],
+    ['command substitution', loop('cd "$d" || continue', '$(ls)'), BRANCH],
+    ['"$@"', loop('cd "$d" || continue', '"$@"'), BRANCH],
+    ['a list variable', loop('cd "$d" || continue', '$LIST'), BRANCH],
+    ['brace expansion naming a directory on main (the parser lists the expanded words)', loop('cd "$d" || continue', `{sub1,${O}}`), /pushing to main is blocked|cannot determine/],
+    ['a tilde word', loop('cd "$d" || continue', '~/sub1'), BRANCH],
+    // (the name is assigned, read or shadowed in the body)
+    ['the name reassigned before the cd', loop(`d=${O}; cd "$d" || continue`), BRANCH],
+    ['read d before the cd', loop('read d; cd "$d" || continue'), BRANCH],
+    ['an inner loop reuses the name', `for d in sub1 sub2; do for d in ${O}; do :; done; cd "$d" || continue; ${H}; cd ..; done`, BRANCH],
+    // (a word that is a directory on main: the push is judged there)
+    ['a word naming a directory on main', loop('cd "$d" || continue', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    ['the same with break', loop('cd "$d" || break', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    ['the same with exit 1', loop('cd "$d" || exit 1', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    // (#1378 R1-B2: a single-quoted or backslashed `$d` is a directory literally named `$d`, not the loop word)
+    ["a single-quoted cd operand", loop("cd '$d' || continue"), BRANCH],
+    ['a backslashed cd operand', loop('cd \\$d || continue'), BRANCH],
+    // (#1378 R3-B2: only that exact shape is proven: no leave after it, a redirect of anything but stderr to a literal file, or a target that expands, stays unknown)
+    ['a stderr redirect with no leave after it', loop('cd "$d" 2>/dev/null'), BRANCH],
+    ['a stderr redirect and an echo, not a leave', loop('cd "$d" 2>/dev/null || echo skipped'), BRANCH],
+    ['a stdout redirect', loop('cd "$d" >out || continue'), BRANCH],
+    ['a stdin redirect', loop('cd "$d" <in || continue'), BRANCH],
+    ['a stderr redirect to a variable', loop('cd "$d" 2>"$LOG" || continue'), BRANCH],
+    ['a stderr redirect to a bare variable', loop('cd "$d" 2>$LOG || continue'), BRANCH],
+    ['a stderr redirect to a glob', loop('cd "$d" 2>*.err || continue'), BRANCH],
+    ['a stderr redirect to a command substitution', loop('cd "$d" 2>$(echo x) || continue'), BRANCH],
+    ['&> both streams', loop('cd "$d" &>/dev/null || continue'), BRANCH],
+    ['>&2 a stdout duplication', loop('cd "$d" >&2 || continue'), BRANCH],
+    ['a here-string', loop('cd "$d" <<< x || continue'), BRANCH],
+    ['stderr to a file and stdout too', loop('cd "$d" 2>/dev/null >out || continue'), BRANCH],
+    ['a redirected literal cd with no leave', loop('cd sub1 2>/dev/null'), BRANCH],
+    ['a redirected cd, push after done', `${loop('cd "$d" 2>/dev/null || continue')}; ${H}`, BRANCH],
+    ['a redirected cd, push at the top of the next iteration', `for d in sub1 ${O}; do ${H}; cd "$d" 2>/dev/null || continue; done`, DIRS],
+    ['a redirected cd, no cd back', loop('cd "$d" 2>/dev/null || continue', 'sub1 sub2', H), BRANCH],
+    ['a redirected cd that is a word naming a directory on main', loop('cd "$d" 2>/dev/null || continue', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    // (#1378 R3-B1: a `>` inside a quoted word of the cd is no redirect: the cd's text is read with no redirect cut, so the quote after it still marks `$d` as literal)
+    ['a quoted > then a single-quoted operand', loop(`cd "archive>"'$d' || continue`), BRANCH],
+    ['a quoted > then a backslashed operand', loop('cd "a>"\\$d || continue'), BRANCH],
+  ]) {
+    denies(what, line, files, reason);
+    denies(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files }, reason);
+  }
+  // (#1378 R1-B3: only the names a cd reads are pinned; a harmless second loop over an unknown variable beside it is judged as on main, which allows it)
+  const echoLoop = 'for label in "$LABEL"; do echo "$label"; done';
+  allows('an unrelated echo loop beside the cd loop', `for d in sub1 sub2; do cd "$d" || continue; pwd; cd ..; done; ${echoLoop}`, files);
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);

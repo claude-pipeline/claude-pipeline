@@ -2248,6 +2248,17 @@ const MAX_READING_PASSES = 4; // (the passes over all readings of a loop word, e
 // temporary file first, and `TMPPREFIX=/missing/x` makes that fail), and even the ones that look unable to fail: a copy of a closed descriptor (`exec 2>&-; cd d >&2`: bad descriptor) and a lowered descriptor limit
 // (`ulimit -S -n 3; cd d 2>/dev/null`: too many open files) fail, and then the command does not run at all (`cd d < /missing` stays where it was). So only a command with no redirection is trusted.
 const redirectsFirm = (rs) => (rs ?? []).length === 0;
+// (#1378 R3-B2: the one exception, for a cd in a loop body: its ONLY redirects send stderr to a literal file (`2>f`, `2>>f`) or onto stdout (`2>&1`), so a failed redirect can only fail the cd; with a plain leave directly after it (`|| continue` / `|| break` / `|| exit`)
+// the failure ends the body and the rest of it runs only after a cd that moved. A stdin / stdout redirect, `&>`, `>&2`, a here-string, a target that expands (`$`, backtick, glob, `~`, brace) or has other characters: not covered)
+const STDERR_FILE = /^[A-Za-z0-9_@%+:,./-]+$/;
+const stderrOnly = (rs) => (rs ?? []).length > 0 && rs.every((r) => String(r.fd) === '2' && typeof r.target === 'string' && (((r.op === '>' || r.op === '>>') && STDERR_FILE.test(r.target)) || (r.op === '>&' && r.target === '&1')));
+// (the leave right after cmds[i], the checks the tracker repeats where it consumes it: the next command is reached by `||` on the same level, is a plain leave of this body, and no pipe, `&` or redirected closer follows it)
+const leaveFollows = (cmds, i, c) => {
+  const next = cmds[i + 1];
+  return next !== undefined && next.sep === '||' && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1)))
+    && cmds[i + 2]?.sep !== '|' && cmds[i + 2]?.sep !== '&' && !(cmds[i + 2] !== undefined && cmds[i + 2].argv.length === 0 && (cmds[i + 2].redirects ?? []).length > 0);
+};
+const redirectedCdLeaves = (cmds, i, c) => i !== undefined && baseName(c.argv[0]) === 'cd' && c.wrapped !== true && stderrOnly(c.redirects) && leaveFollows(cmds, i, c);
 // (the closer of a { } group: listed as a command of no words in the group, after its last one, its raw text starting with the `}`; one with no raw text is taken for a closer, the rule only erring toward unknown.
 // A bare `>x` or `A=1 < f` in the group is a command of its own: it fails alone)
 const isCloser = (x) => !x.argv.length && (typeof x.raw !== 'string' || /^\s*\}/.test(x.raw));
@@ -2292,7 +2303,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
   // (the command surely runs in this shell whenever the body reaches it: after `;` (first of its list), at the loop's own loop depth (a loop inside the body may run zero times), not in a branch, a function or
   // trap body, not negated, not a pipeline stage or in the background, no redirection that can fail on it, and every level between the loop and it entered by `;` (not behind && / || / &: `false && eval 'cd d'`))
   const surelyHere = (x, k) => x.sep === ';' && !x.ctl?.cond && !x.ctl?.fn && !x.ctl?.trap && x.negated !== true && x.bg !== true && x.maybeBg !== true && x.pipe !== true
-    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && redirectsFirm(x.redirects) && (x.loops?.length ?? 0) <= ownLoops
+    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && (redirectsFirm(x.redirects) || redirectedCdLeaves(cmds, k, x)) && (x.loops?.length ?? 0) <= ownLoops
     && (x.up ?? []).slice(ownUp.length).every((u) => u.sep === ';' && u.kind !== 'sub' && !u.proc && entered(u, k));
   // (`continue N` goes on with the loop N levels out, counted from the command's own; a count that is not a plain number may reach any)
   const continuesThis = (x) => {
@@ -2989,6 +3000,27 @@ function withoutHeredocBodies(str, cmds) {
     at = b;
   }
   return out + str.slice(at);
+}
+
+// #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
+// Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
+const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
+function loopWordsAtCd(cmds, ctx, str) {
+  const reached = new Set();
+  for (const c of cmds) {
+    if (!c.argv.length || !DIR_CHANGERS.includes(baseName(c.argv[0]))) continue;
+    for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
+      // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header.
+      // R3-B1: the whole raw text is tested, no redirect is cut out of it first: a quoted `>` (`cd "archive>"'$d'`) is no redirect, and the parser keeps no per-word raw text to tell the two apart. A redirected cd with a quoted file name is refused, as before this reading)
+      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      reached.add(m[1] ?? m[2]);
+    }
+  }
+  if (reached.size === 0) return null;
+  const names = onceAssignedNames(cmds, ctx, str);
+  const mine = [...reached].map((k) => names.find((n) => n.k === k));
+  if (mine.some((n) => !n || !n.modes.every((m) => typeof m === 'object' && m.expand !== true && m.split === undefined && CD_LOOP_WORD.test(m.val)))) return null;
+  return mine; // (R1-B3: only the names a cd reads are pinned; another loop beside it is judged as before)
 }
 
 // An unsure variable (assigned more than once, or where it may not run) that reaches a command whose effect may depend on
@@ -3715,6 +3747,9 @@ function evalString(str, startDir, ctx, level, child = false) {
       if (ctx.zshNames?.has(unsure)) return deny(zshModifiedReason(unsure));
       return deny(`$${unsure} is assigned more than once (or where it may not run) on this line, so its value at run time cannot be verified. Rewrite: assign it once, as the first command of the line (\`${unsure}=value; …\`), or write the value out where it is used.${loopAndPlain(cmds, unsure) ? LOOP_NAME_HINT : ''}`);
     }
+    // (#694: an unsure name that only reaches a cd is no refusal by itself (the directory is just unknown from there on), but a loop name over plain literal words is read one word at a time like any other loop word, so the cd names a directory)
+    const names = unsure === null && saved ? loopWordsAtCd(cmds, ctx, str) : null;
+    if (names) { const read = judgeReadings(str, startDir, ctx, level, names, saved); if (read) return read; }
   }
   let dir = startDir;
   const cdp = cdpathMaybe(cmds, ctx);
@@ -4151,7 +4186,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (argv.length > 0 && (changesStateWords || changedState)) {
       // (#662: 'pipe': a switch in the last stage of a pipeline that the `&&` after it proves, see pipeSwitchProven. It lives only for that && chain: cond and and, never promoted by an exit)
-      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd)) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
+      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd), i) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
       const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, loopUp: cmds.loopUps?.get(c.loops?.at(-1)), soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
       // (#478 R1-B1: `cd X || { …; exit 1; }`, read by exitOfGroup; doubt: not certain, or only for a chain (in a loop / branch / function body: the walk's state after the group would be one pass's)
       // (#557: a git command opens the group only when it can move a branch: a read ending a nested text with an exit would leave every branch unknown for the caller)
@@ -4219,13 +4254,14 @@ function evalString(str, startDir, ctx, level, child = false) {
 // ('chain': it is in a branch / loop / function body or a trap but otherwise as above: the command chained to it with && sees it (`if x; then cd d && git push; fi`: it runs only when the change did), nothing else does)
 // (#352 R35-F2, R36, R37-F1: `moves`: the command moved the directory or changed the git state the walk holds; then a redirection on it (none is firm, redirectsFirm) means it may not have run at all: its change is unknown at once, NO exception for
 // && (R36 kept it as 'chain' for the command chained to it, but nothing settled it when the text ended, so a script ending in `git switch b > /missing/f` handed b to its caller, which pushed the branch the failed switch left))
-function certainChange(cmds, c, trusted, moves = true) {
+function certainChange(cmds, c, trusted, moves = true, at = undefined) {
   if (c.extCd === true && DIR_CHANGERS.includes(baseName(c.argv[0]))) return null; // (T2: a cd behind `time` / `command` may have run as an external program in this shell's name: the directory is unknown, whatever follows)
   if (!trusted || cmds.ctlBroken || cmds.truncated || c.negated === true || c.bg === true || c.pipe === true || c.spawn === true || !(c.sep === ';' || c.sep === '&&' || c.sep === '&')) return null;
   const inBody = Object.values(c.ctl).some(Boolean);
   // (#530 / #545: a failed redirection stops the command and gives status 1, so what follows it with && (or after `|| exit`, a plain exit) runs only when the move happened: 'redir', a tracker that is conditional
   // and is not settled by a `;`. Redirected in a body keeps today's reading: unknown at once)
-  if (moves && !redirectsFirm(c.redirects)) return inBody ? null : 'redir';
+  // (R3-B2: in a body, a cd with only stderr redirects and a plain leave right after it: see redirectedCdLeaves)
+  if (moves && !redirectsFirm(c.redirects)) return inBody ? (redirectedCdLeaves(cmds, at, c) ? 'chain' : null) : 'redir';
   return inBody ? 'chain' : 'certain';
 }
 
