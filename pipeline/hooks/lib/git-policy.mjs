@@ -3103,6 +3103,21 @@ function withoutHeredocBodies(str, cmds) {
 // #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
 // Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
 const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
+// (#1385) The cd's raw text with its stderr redirects (see stderrOnly: #1378 R3-B2) cut off the END, one by one from the last, each exactly as `2>`/`2>>` (optional blank before the file) or `2>&1`, preceded by a blank, with a target that is the
+// parsed file name bare or in ONE pair of single or double quotes. Nothing is cut by pattern anywhere else (R3-B1: a quoted `>` inside a word is no redirect), so a tail that does not match exactly, or redirects that
+// are not stderrOnly, leave the raw text whole: the quote test then refuses as before. A quote or backslash left in the remainder (the operand, `cd '$d' 2>>'cd.err'`) still refuses; a target that is not a plain file name never reaches here (stderrOnly).
+function cdRawWithoutStderrTail(c) {
+  let raw = String(c.raw ?? "'");
+  const rs = c.redirects ?? [];
+  if (!stderrOnly(rs)) return raw;
+  for (let k = rs.length - 1; k >= 0; k--) {
+    const r = rs[k];
+    const m = r.op === '>&' ? /\s2>&1$/.exec(raw) : new RegExp(`\\s2${r.op}\\s*(?:${escapeRe(r.target)}|'${escapeRe(r.target)}'|"${escapeRe(r.target)}")$`).exec(raw);
+    if (!m) return String(c.raw ?? "'");
+    raw = raw.slice(0, m.index);
+  }
+  return raw;
+}
 function loopWordsAtCd(cmds, ctx, str) {
   const reached = new Set();
   for (const c of cmds) {
@@ -3110,7 +3125,8 @@ function loopWordsAtCd(cmds, ctx, str) {
     for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
       // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header.
       // R3-B1: the whole raw text is tested, no redirect is cut out of it first: a quoted `>` (`cd "archive>"'$d'`) is no redirect, and the parser keeps no per-word raw text to tell the two apart. A redirected cd with a quoted file name is refused, as before this reading)
-      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      // (#1385: the one cut made, only when the parsed redirects are stderrOnly: the redirects' own text is taken off the END of the raw text, exactly as spelled, so a quoted file name (`2>>'cd.err'`) no longer marks the operand as literal; see cdRawWithoutStderrTail)
+      if (/['\\]/.test(cdRawWithoutStderrTail(c))) return null;
       reached.add(m[1] ?? m[2]);
     }
   }
