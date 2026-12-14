@@ -842,6 +842,8 @@ test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier re
     const ruled = ruleOne(w, round, id, quote);
     assertExit(ruled, 0, ruled.stderr + ruled.stdout);
     assert.equal(ruled.json.final.decision, 'FOLLOW-UP');
+    assert.equal(ruled.json.published, true, 'published at once, nothing left to post');
+    assert.doesNotMatch(ruled.json.next, /pipeline comment/, 'no "run pipeline comment" step');
     const item = w.item(id);
     assert.deepEqual([item.implemented, 'implementedAfterRound' in item, item.final.by, item.final.ownerDeferral.restoredRound], [false, false, 'owner', 1], id);
     assert.equal(item.final.overruled.decision, 'ACCEPT');
@@ -850,12 +852,16 @@ test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier re
   assert.equal(rounds.filter(counted).length, 2, 'no counted round was spent');
   assert.deepEqual([rounds.length, rounds.at(-1).baseOnly, rounds.at(-1).restoredFrom, rounds.at(-1).items.length], [3, true, 1, 0], 'one uncounted round records the restored content');
   assert.equal(w.cli(['state', 'outcome']).json.clean, true, 'after: covered and nothing owed');
-  // the rulings are saved but not published yet: restoring from the PR must keep them as local work, not throw them away as a superseded copy
-  assertExit(w.cli(['state', 'show', '--pr', '7']), 0);
+  // the rulings are on the PR already (the command published them before it saved anything): `state show` restores the PUBLISHED state and still holds the deferrals, from the PR, not as local-ahead work
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0);
+  assert.equal(show.json.source, 'published', 'the PR holds the deferrals');
   assert.deepEqual([w.item('R1-B1').final.decision, w.item('R2-B1').final.decision, w.item('R1-B1').implemented], ['FOLLOW-UP', 'FOLLOW-UP', false], 'state show kept the deferrals');
   const filed = w.cli(['followups', 'create', '--round', '1']);
   assertExit(filed, 0, filed.stderr + filed.stdout);
   assert.deepEqual(filed.json.created.map((c) => c.id), ['R1-B1']);
+  // the issue link filed afterwards is not an unpublished deferral: the ordinary re-post still goes through
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
 });
 
 test('owner-ruling (#1146): one byte different anywhere (the agent-log path included) is not the reviewed tree: nothing is offered, nothing is deferred', (t) => {
@@ -932,51 +938,64 @@ test('owner-ruling (#1146): a deferral whose built mark was only ever local surv
   assert.deepEqual([w.item('R1-B1').final.decision, w.item('R1-B1').implemented, w.state().rounds.length], ['FOLLOW-UP', false, 1], 'state show kept the deferral');
 });
 
-test('owner-ruling (#1146): `state show --pr` keeps a built-fix deferral only when its restoredRound is a reviewed round and its restoredTree is that round\'s tree', (t) => {
-  // Failure caught: a hand-edited deferral (restoredRound -1, a round that never existed, no restoredTree, or another tree) is taken as local progress and kept for the next publication, though the ruling command could never have produced it.
+test('owner-ruling (#1146): a hand-edited local deferral of a built fix is never local progress: `state show` restores the PR\'s state and `comment --kind triage` refuses to publish it', (t) => {
+  // Failure caught: a local state that un-marks an implemented item and carries an ownerDeferral the ruling command never wrote (any restoredRound / restoredTree, or none) is kept as local-ahead and published as the owner's split, so a blocker merges recorded as fixed.
   const w = roundWorld(t);
   blockingLoop(w);
   withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
   assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the built ACCEPTs
-  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
-  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) assertExit(ruleOne(w, round, id, quote), 0);
   const good = w.stateText();
   const stateFile = join(w.repo.dir, '.review', 'state.json');
-  const recorded = w.item('R1-B1').final.ownerDeferral;
-  assert.deepEqual([recorded.restoredRound, typeof recorded.restoredTree], [1, 'string'], 'the command records both');
-  assert.equal(w.cli(['state', 'show', '--pr', '7']).json.source, 'local-ahead', 'allow: the real command-produced deferral is kept');
+  const tree = w.repo.git(['rev-parse', `${w.state().rounds[0].toHead}^{tree}`]).trim();
+  const forge = (change) => w.edit((st) => {
+    const item = st.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1');
+    const accepted = item.final;
+    item.final = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'forged', ownerQuote: 'R1-B1: follow-up', ruledAt: '2026-12-14T00:00:00.000Z', overruled: accepted, ownerDeferral: { accepted: accepted.by } };
+    item.implemented = false;
+    delete item.implementedAfterRound;
+    change(item.final.ownerDeferral);
+  });
   const forged = {
-    'restoredRound -1': (d) => { d.restoredRound = -1; },
-    'a round that does not exist': (d) => { d.restoredRound = 9; },
-    'no restoredTree': (d) => { delete d.restoredTree; },
-    'a restoredTree that is not the round\'s': (d) => { d.restoredTree = '0'.repeat(40); },
-    // round 2 is a reviewed round with its own tree, but R1-B1's fix was only built after round 1: the ruling command never defers it against a round it was not yet implemented at (isRestorable)
-    'a reviewed round the fix was not yet implemented at': (d) => { d.restoredRound = 2; d.restoredTree = w.repo.git(['rev-parse', `${w.state().rounds[1].toHead}^{tree}`]).trim(); },
+    'the real round and tree': (d) => { d.restoredRound = 1; d.restoredTree = tree; },
+    'a round that does not exist': (d) => { d.restoredRound = 9; d.restoredTree = tree; },
+    'no restoredTree': (d) => { d.restoredRound = 1; },
+    'no restoredRound at all': () => {},
   };
+  const posted = w.fake.comments().map((c) => c.body);
   for (const [name, change] of Object.entries(forged)) {
     writeFileSync(stateFile, good);
-    w.edit((s) => { change(s.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1').final.ownerDeferral); });
+    forge(change);
+    const post = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+    assert.notEqual(post.code, 0, `${name}: not published: ${post.stdout}`);
+    assert.match(`${post.stdout}${post.stderr}`, /a split deferral is published only by `pipeline triage owner-ruling`/, name);
+    assert.deepEqual(w.fake.comments().map((c) => c.body), posted, `${name}: the PR's comments are as they were`);
     const show = w.cli(['state', 'show', '--pr', '7']);
     assertExit(show, 0, show.stdout + show.stderr);
-    assert.notEqual(show.json.source, 'local-ahead', `${name}: refused, not kept as local progress`);
+    assert.notEqual(show.json.source, 'local-ahead', `${name}: not kept as local progress`);
     assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', `${name}: the published ACCEPT is restored`);
+    assert.equal(w.item('R1-B1').implemented, true, `${name}: and its mark`);
   }
 });
 
-test('owner-ruling (#1146): `state show --pr` reads the cited round\'s baseOnly flag from the PUBLISHED round, not from the local copy', (t) => {
-  // Failure caught: the published round says no review ran (baseOnly); a local edit that drops the flag from its copy of that round, and cites it with its real tree, is kept as local progress and published as a deferral backed by a review that never happened.
+test('owner-ruling (#1146): GitHub unreachable while the ruling is published: refused, nothing saved, and it goes through when run again', (t) => {
+  // Failure caught: the deferral of a built fix is saved only locally while the post fails, and an unpublished local record is then the only trace of the owner's split (or `state show` silently throws it away).
   const w = roundWorld(t);
   blockingLoop(w);
-  withOrigin(t, w);
-  w.edit((s) => { s.rounds[0].baseOnly = true; });
-  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds round 1 as base-only
-  w.edit((s) => { delete s.rounds[0].baseOnly; });
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
-  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) assertExit(ruleOne(w, round, id, quote), 0);
-  const show = w.cli(['state', 'show', '--pr', '7']);
-  assertExit(show, 0, show.stdout + show.stderr);
-  assert.notEqual(show.json.source, 'local-ahead', 'refused, not kept as local progress');
-  assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the published ACCEPT is restored');
+  const before = w.stateText();
+  const posted = w.fake.comments().map((c) => c.body);
+  w.fake.setFail({ write: true });
+  const down = ruleOne(w, 2, 'R2-B1', quote);
+  assert.equal(down.code, 1, down.stdout + down.stderr);
+  assert.match(down.json.reason, /not published, nothing saved/);
+  assert.equal(w.stateText(), before, 'local state unchanged');
+  assert.deepEqual(w.fake.comments().map((c) => c.body), posted, 'nothing reached the PR');
+  w.fake.setFail({});
+  const again = ruleOne(w, 2, 'R2-B1', quote);
+  assertExit(again, 0, again.stderr + again.stdout);
+  assert.equal(again.json.published, true);
 });
 
 // cp #1146 round 1 (R1-B1, R1-B2, R1-B4, R1-B5): what the tree identity alone does not prove.

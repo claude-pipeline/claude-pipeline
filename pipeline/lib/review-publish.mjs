@@ -118,8 +118,11 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * when GitHub fails (the caller decides: exit 3, or "local result stands").
  * `replaceGrants`: round numbers whose PUBLISHED owner grant may be replaced by this copy's (`state past-round-grant` re-approving a grant whose owner record is
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
+ * `restoredDeferrals`: [{ n, id }] of the owner deferrals of a BUILT fix that `triage owner-ruling` has just written and publishes itself (cp #1146); only that command passes it. Any other
+ * local item that defers a built fix (it carries a `restoredRound`, or it un-marks an item the PR holds as implemented) must already be on the PR exactly as it is here (except its `followupIssue` link),
+ * else Fail `unpublished-split-deferral`: no other command publishes one.
  */
-export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
+export function publishTriage({ gh, root, pr, state, replaceGrants = [], restoredDeferrals = [] }) {
   // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
   // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
@@ -127,6 +130,14 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const mine = reviewContentHash(state);
   const judge = (published) => {
     if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
+    const loose = unpublishedSplitDeferral({ state, published: published.state, allowed: restoredDeferrals });
+    if (loose !== null) {
+      throw new Fail(EXIT.FAILED, {
+        ok: false, error: 'unpublished-split-deferral',
+        reason: `${loose} defers a built fix, and a split deferral is published only by \`pipeline triage owner-ruling\` (the PR's triage comment does not hold it as it is here): run \`pipeline state show --pr ${pr}\` to restore the published state here`,
+        pr,
+      });
+    }
     checkPublication({ published, mine, root, pr, state, replaceGrants });
   };
   const check = () => {
@@ -153,6 +164,24 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   }
   writeBaseline(root, pr, mine);
   return result;
+}
+
+// cp #1146: the id of the first local item that defers a built fix without the PR already holding it as it is here (`followupIssue`, the link filed afterwards, aside), else null. `allowed`: [{ n, id }].
+function unpublishedSplitDeferral({ state, published, allowed }) {
+  const key = (n, id) => `${n}:${id}`;
+  const exempt = new Set(allowed.map((a) => key(a.n, a.id)));
+  const theirs = new Map();
+  for (const r of published?.rounds ?? []) for (const i of r.items ?? []) theirs.set(key(r.n, i.id), i);
+  const same = (a, b) => canonicalJson({ ...a, followupIssue: undefined }) === canonicalJson({ ...b, followupIssue: undefined });
+  for (const r of state?.rounds ?? []) {
+    for (const i of r.items ?? []) {
+      const d = i?.final?.ownerDeferral;
+      if (d === undefined || d === null || exempt.has(key(r.n, i.id))) continue;
+      const was = theirs.get(key(r.n, i.id));
+      if ((d.restoredRound !== undefined || was?.implemented === true) && (was === undefined || !same(i, was))) return i.id;
+    }
+  }
+  return null;
 }
 
 // The history-loss and stale-publication checks of publishTriage (they throw Fail).
