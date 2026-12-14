@@ -239,6 +239,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
+    // #1366: a group or subshell producer in front of git is no stage after it: git is still the LAST stage and prints to the terminal
+    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "(cat patterns; cat extra) |& git grep -h -o -f - -e 'pipeline protect --apply' docs", // (`|&` into git: git's own stdout is still the terminal; echo a |& git grep … was allowed before)
+    "cat a | (cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -438,6 +443,26 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "coproc timeout 30 git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs | (sh)",
     "git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    // #1366: a group in front of git never opens the stages after it: a reader after git, a group after git, git inside the group, a both-streams pipe, a job, a heredoc still to come
+    "cat a | git grep -h -o -f - -e 'pipeline protect --apply' docs | (sh)",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | (sh)",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | { sh; }",
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | { sh; }",
+    "(cat a) | git grep -h -o -f - -e 'pipeline protect --apply' docs | cat | sh",
+    "(cat a) | git grep -h -o -f - -e 'pipeline protect --apply' docs |& sh",
+    "(cat a) |& git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "(cat a; git grep -h -o -f - -e 'pipeline protect --apply' docs) | sh",
+    "{ cat a; git grep -h -o -f - -e 'pipeline protect --apply' docs; } | sh",
+    "(cat a) | (git grep -h -o -f - -e 'pipeline protect --apply' docs) | sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs & sh out.txt",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs > f && sh f",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh <<EOF\nx\nEOF",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs <<EOF\nx\nEOF\n| sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | xargs -I{} sh -c '{}'",
+    "(cat a; cat b) | nohup git grep -h -o -f - -e 'pipeline protect --apply' docs && sh nohup.out",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs --output=f && sh f",
     "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",

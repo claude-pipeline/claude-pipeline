@@ -4460,8 +4460,8 @@ const foregroundWrapped = (c) => {
   }
   return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
 };
-// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
-const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
+// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`, and #1366 the last stage after a group or subshell stage the record cannot place carries `pipeLast`: no `|` came after it)
+const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeLast !== true));
 // the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
 const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
   && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);

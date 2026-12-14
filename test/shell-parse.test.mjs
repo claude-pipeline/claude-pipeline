@@ -1379,6 +1379,13 @@ test('#662: pipeRec names the stages, the operators and wrappers of a pipeline; 
   for (const line of ['echo x | { git switch b; } && P', 'cat <<EOF | git switch b && P\nbody\nEOF', 'echo x', '(echo x) | git switch b']) assert.equal(rec(line), null, line);
 });
 
+// #1366. Failure caught: `(cat a; cat b) | git grep … '<guarded phrase>' docs` refused as if git fed a later stage, because a group stage leaves pipeRec off. pipeLast marks only a stage no `|` / `|&` came after.
+test('#1366: pipeLast marks the last stage of a pipeline with a group or subshell stage before it, never a stage that feeds another', () => {
+  const last = (s) => simpleCommands(s).filter((x) => x.pipeLast === true).map((x) => x.argv.join(' '));
+  for (const line of ['(cat a; cat b) | git grep x', 'cat a | (cat b) | git grep x', '(cat a) |& git grep x && P', 'echo q; (cat a) | git grep x; P']) assert.deepEqual(last(line), ['git grep x'], line);
+  for (const line of ['(cat a) | git grep x | sh', '(cat a) | git grep x | (sh)', '(cat a) | git grep x |& sh', '(cat a) | git grep x | { sh; }', 'cat a | (cat b) | git grep x | cat', '(cat a) | git grep x <<EOF | sh\nx\nEOF', 'cat <<EOF | (cat) | git grep x\nbody\nEOF', 'git grep x', '(cat a; git grep x) | sh']) assert.deepEqual(last(line).filter((x) => x === 'git grep x'), [], line);
+});
+
 // #746 C1. Failure caught: `npx playwright test -c /abs/x.config.ts` is read as `sh -c /abs/x.config.ts` (npx's own -c), so a real TypeScript config is parsed as shell and the harmless run is refused.
 test('#746 C1: `npx playwright test` with one config option runs playwright; every other npx shape keeps the -c / --call shell reading', () => {
   for (const line of ['npx playwright test -c /abs/x.config.ts', 'npx playwright test --config /abs/x.config.ts', 'npx playwright test --config=/abs/x.config.ts', 'command npx playwright test -c /abs/x.config.ts', 'env npx playwright test -c /abs/x.config.ts']) {
