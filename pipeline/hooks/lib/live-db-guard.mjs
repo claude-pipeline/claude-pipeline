@@ -1500,7 +1500,8 @@ const stdinTextUnreadable = (c, cmds = [], raw = '') => {
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
-const ENV_TOOLS = [/^supabase status -o env(?: --?[\w-]+(?:=[\w./-]+)?)*$/, /^brew shellenv(?: (?:bash|zsh|sh|fish|csh|tcsh|ksh))?$/, /^ssh-agent(?: -[A-Za-z])*$/, /^direnv export [a-z]+$/, /^fnm env(?: --[\w-]+(?:=[\w./-]+)?)*$/, /^(?:pyenv|rbenv) init -$/];
+// (#1218: `brew` is the bare word or one of Homebrew's four fixed install paths, exactly: never any other path, which could be any file named brew)
+const ENV_TOOLS = [/^supabase status -o env(?: --?[\w-]+(?:=[\w./-]+)?)*$/, /^(?:brew|\/opt\/homebrew\/bin\/brew|\/usr\/local\/bin\/brew|\/home\/linuxbrew\/\.linuxbrew\/bin\/brew) shellenv(?: (?:bash|zsh|sh|fish|csh|tcsh|ksh))?$/, /^ssh-agent(?: -[A-Za-z])*$/, /^direnv export [a-z]+$/, /^fnm env(?: --[\w-]+(?:=[\w./-]+)?)*$/, /^(?:pyenv|rbenv) init -$/];
 const ENV_FILTERS = new Set(['grep', 'cut', 'head', 'tail']);
 // the stages of a command text as word lists, or null when anything in it is not literal (an expansion, a redirect, a list operator, a glob character outside quotes)
 function literalStages(text) {

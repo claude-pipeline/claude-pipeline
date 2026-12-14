@@ -651,3 +651,18 @@ test('a stdin-reading shell inside a construct takes the construct\'s stdin: pip
     'echo $(date)', 'diff <(sort a) <(sort b)', 'cat x | grep $(echo a)', "bash -c 'echo hi' < x.sh", "cat x | bash -c 'grep a'", 'bash -c bash < x.sh',
   ]) mustAllow(line);
 });
+
+// Catches (#1218): Homebrew's own documented line `eval "$(/opt/homebrew/bin/brew shellenv)"` (the spelling needed when brew is not on PATH) refused as a live-database line while `eval "$(brew shellenv)"` passes;
+// and the fix growing into "any path" (`./brew`, a path under /tmp or ~, a `..` walk), which would run any file named brew.
+test('brew shellenv: the four fixed Homebrew install prefixes pass as the program word; any other path to a brew is refused', () => {
+  dockerConfig(null);
+  for (const b of ['brew', '/opt/homebrew/bin/brew', '/usr/local/bin/brew', '/home/linuxbrew/.linuxbrew/bin/brew', '"/opt/homebrew/bin/brew"']) {
+    for (const t of [`${b} shellenv`, `${b} shellenv zsh`, `${b} shellenv | grep X | head -3`]) mustAllow(`eval "$(${t})"`);
+    mustAllow(`source <(${b} shellenv)`);
+    mustAllow(`${b} shellenv | bash`);
+  }
+  for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
+    mustRefuse(`eval "$(${b} shellenv)"`);
+    mustRefuse(`${b} shellenv | bash`);
+  }
+});
