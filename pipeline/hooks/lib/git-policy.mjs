@@ -1318,6 +1318,13 @@ const SHORT_FLAGS = {
 // files): refused. As for a script file (judgeScript): `own` is the line's writes the guard places; `any` also counts a target only known
 // at run time and every command we do not model before this one (`exists` false: even a file that is on disk may be rewritten by one), and
 // must add nothing to `own`.
+// (#1335) Whether every heredoc body of the frame reaches its file as written: a quoted one always; an unquoted one only when its body (the span the parser placed, from the frame's own text)
+// holds no `$`, backtick or backslash. A heredoc the parser could not place (no spans array, a span outside the text) is not readable.
+function heredocsReadLiterally(f) {
+  const spans = f.cmds?.heredocSpans;
+  if (!Array.isArray(spans)) return false;
+  return spans.every(([a, b, quoted]) => quoted === true || (typeof f.text === 'string' && Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b && b <= f.text.length && !/[$`\\]/.test(f.text.slice(a, b))));
+}
 function earlierWrittenTexts(ctx, abs) {
   const frames = ctx.writeFrames ?? [];
   const opts = { readText: ctx.readText };
@@ -1328,7 +1335,8 @@ function earlierWrittenTexts(ctx, abs) {
   }
   const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
-  if (frames.some((f) => !Array.isArray(f.cmds?.heredocSpans) || f.cmds.heredocSpans.some((s) => !s[2]))) return null;
+  // (#1335: unless its body holds none of `$`, a backtick or a backslash, the only characters an unquoted heredoc body expands through in bash and zsh: the file then holds exactly the body text)
+  if (frames.some((f) => !heredocsReadLiterally(f))) return null;
   // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
   if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
@@ -1414,7 +1422,7 @@ function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
     // a body file an earlier command on this line wrote holds text that does not exist yet: judged on the texts the line puts there; refused when they cannot be worked out
     const built = earlierWrittenTexts(ctx, abs);
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t))) return deny(REVIEW_MARKER_DENIED);
       continue;
     }
@@ -1461,7 +1469,7 @@ function apiReviewMarkerVerdict(ep, rawEp, haystack, body, dir, ctx) {
     if (dir === null) return deny('cannot tell which directory this runs in, so the input file cannot be checked for the pipeline markers (review-complete, triage). Use an absolute path, or chain the cd with &&.');
     const built = earlierWrittenTexts(ctx, path.resolve(dir, file));
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t) || mentionsReviewMarker(decodeUnicodeEscapes(t)))) return deny(REVIEW_MARKER_DENIED);
     }
   }

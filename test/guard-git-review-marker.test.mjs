@@ -242,6 +242,26 @@ test('#663: a body file written by a quoted heredoc earlier on the line is allow
   assert.equal(decide(`printf 'plain body' > ${BF} && gh pr comment 5 --body-file ${BF}`), 'allow');
 });
 
+test('#1335: a body file written by an unquoted heredoc with nothing to expand is read as written', () => {
+  // catches: refusing `cat > F <<EOF ... EOF` then `gh ... --body-file F` only because the delimiter is not quoted, though a body without
+  // `$`, a backtick or a backslash reaches the file exactly as typed (so the agent had to rewrite an ordinary body with a quoted delimiter)
+  for (const site of GH_SITES) assert.equal(decide(heredoc('some text\nmore text - a (list), 50% done', '') + site(BF)), 'allow', site(BF));
+  // (and it is READ, not waved through: a refused pipeline marker in the plain unquoted body still refuses)
+  for (const body of [MARKER, '<!-- claude-pipeline:triage v1 -->', `intro\n${MARKER}\nend`]) {
+    for (const site of GH_SITES) assert.equal(decide(heredoc(body, '') + site(BF)), 'deny', `${body} | ${site(BF)}`);
+  }
+});
+
+test('#1335: an unquoted heredoc body that the shell would expand keeps the body file unreadable', () => {
+  // catches: the relaxed rule reading a body whose `$(...)`, `$VAR`, backtick or backslash makes the shell write other text than the guard sees
+  // (a marker built by the expansion would then be posted unseen)
+  for (const body of ['hi $(date)', 'hi $USER', 'hi ${USER}', 'hi `date`', 'a \\$b', 'tail \\', 'plain\nsecond line $X\nthird']) {
+    for (const site of GH_SITES) assert.equal(decide(heredoc(body, '') + site(BF)), 'deny', `${body} | ${site(BF)}`);
+  }
+  // (one plain and one expanding unquoted heredoc on the line: the expanding one decides)
+  assert.equal(decide(`cat > other.md <<EOF\nhi $USER\nEOF\n${heredoc('plain', '')}gh pr comment 5 --body-file ${BF}`), 'deny');
+});
+
 test('#663: a body file written earlier on the line is still refused when its text may hold a marker or cannot be known', () => {
   const marked = [
     heredoc(MARKER), // (the text holds the review-complete marker)
