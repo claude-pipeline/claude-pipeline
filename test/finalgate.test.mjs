@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   BLOCKING_LABELS, CANONICAL_CHECKS, GATE_MAX_AGE_MS, abandonMerge, blockingLabelsOf, expectedCheckNames, gateRefusals,
-  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitForMerge,
+  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitBlockers, waitForMerge,
 } from '../pipeline/lib/finalgate.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGoDir, recordPastRoundGrant, recordRoundGrant } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -273,6 +273,37 @@ test('waitForMerge: a blocker found on a poll whose re-read now says MERGED / CL
   assert.deepEqual(await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, { state: 'CLOSED' }]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'closed' });
   const failed = await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, new Error('502')]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() });
   assert.equal(failed.state, 'blocked');
+});
+
+// Failure caught (#888 review round 2): the re-read ran for a failed compare, a retargeted base, or a moved tip beside a pause issue, so the caller's auto-merge disarm waited behind another PR read.
+// Through the real waitBlockers: only a successful compare that names a different tip, and is the poll's only problem, earns the re-read.
+test('waitForMerge: a failed compare, a retargeted base, or a moved tip beside a pause issue ends blocked with no second PR read; a moved tip alone is re-read', async () => {
+  const evaluated = { branch: 'main', tip: 'c'.repeat(40) };
+  const head = 'h'.repeat(40);
+  const open = { state: 'OPEN', labels: [], baseRefName: 'main' };
+  const run = async ({ view = open, compare, pause = false }) => {
+    const gh = {
+      ...fakeGh([view, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]),
+      compare,
+      listIssues: ({ label }) => (pause && label === 'pipeline-pause' ? [{ number: 9 }] : []),
+    };
+    const r = await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers: waitBlockers(gh, { evaluated, head }), ...clock() });
+    return { r, reads: gh.calls.length };
+  };
+  const moved = () => ({ baseSha: 'd'.repeat(40) });
+  const failed = await run({ compare: () => { throw new Error('HTTP 502'); } });
+  assert.equal(failed.r.state, 'blocked');
+  assert.equal(failed.reads, 1, 'a failed compare: no re-read');
+  const retargeted = await run({ view: { ...open, baseRefName: 'release' }, compare: moved });
+  assert.equal(retargeted.r.state, 'blocked');
+  assert.equal(retargeted.reads, 1, 'a retargeted base: no re-read');
+  const withPause = await run({ compare: moved, pause: true });
+  assert.equal(withPause.r.state, 'blocked');
+  assert.equal(withPause.r.problems.length, 2);
+  assert.equal(withPause.reads, 1, 'a moved tip beside a pause issue: no re-read');
+  const alone = await run({ compare: moved });
+  assert.deepEqual(alone.r, { state: 'merged', mergeSha: 'own-merge' });
+  assert.equal(alone.reads, 2, 'a moved tip alone: re-read');
 });
 
 test('waitForMerge: MERGED without a merge commit is re-read three times before giving up', async () => {
