@@ -1111,6 +1111,7 @@ function unwrap(argv, trust = false) {
   const name = base(argv[0]);
   return Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name](argv, trust) : null;
 }
+export const unwrapWords = unwrap; // (#1350: the files guard re-walks a command's typed words through the same table, one wrapper at a time)
 
 // ---- interpreter invocations --------------------------------------------------------------------
 
