@@ -4493,11 +4493,12 @@ const SIDE_CHANNEL_HEADS = new Set(['exec', 'mkfifo', 'mknod', 'coproc', ...NAME
 const finishedBefore = (cmds, at) => {
   const NO = () => false;
   const g = cmds[at];
-  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape) || cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')')) return NO;
+  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape)) return NO;
   if (cmds.some((d) => d.bg === true || d.maybeBg === true || d.sep === '&' || (d !== g && d.spawn === true) || d.wrapperOuts?.length || SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || /[$`*?[]/.test(d.argv[0] ?? '') || (d.up ?? []).some((u) => u.psub === true || u.co === true))) return NO;
   const top = cmds.filter((d) => (d.depth ?? 0) === 0);
   const ta = top.indexOf(g);
   if (ta < 0 || (g.up?.length ?? 0) > 0) return NO;
+  if (cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')' && !(e.at > ta))) return NO; // (#1404 R1-B2: a brace group, `if`, loop or branch that opens at git or before it keeps the whole-line answer; one that opens only after git (`…; if test -s f; then …; fi`) cannot make an earlier command run again)
   const units = [];
   for (let k = 0, e = 0; k <= ta;) {
     const open = cmds.shape[e];

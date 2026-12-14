@@ -3379,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -3731,7 +3731,7 @@ class Parser {
         if (closed !== undefined) { this.pipeStart = Math.min(this.lastClosePS, this.pipeStart); if (nx !== '|') { this.pipeHead = Math.min(this.lastClosePH, this.pipeHead); this.pipeLead = this.lastClosePL; } }
         if (nx !== '|' && closed !== undefined && pl) pl.bad = pl.unplaced = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
         if (nx !== '|' && closedSeg) closedSeg.pipedAfter = true; // (#1366: this stage feeds a later one, see plLast)
-        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = true; } // (#662)
+        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) { pl.bad = true; if (pl.segs.length) pl.segs[pl.segs.length - 1].pipedAfter = true; } } // (#662; #1366 R1-F1: a `|` after a word-less group or glob word still feeds a later stage from the pipeline's last one)
         if (nx !== '|') this.markPipe(this.pipeHead); // (#352 R11-F1: the stage before a `|` ran in a subshell, whatever stage comes after it)
         if (nx === '|') { lastSep = '||'; this.i += 2; }
         else if (nx === '&') { lastSep = '|'; this.i += 2; }
@@ -3867,6 +3867,7 @@ class Parser {
   plLast(pl) {
     if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
     const last = pl.segs[pl.segs.length - 1];
+    if (pl.segs.some((x) => x.words.some((w) => w.qa < 0 && w.text === 'coproc'))) return; // (R1-F2: a zsh `coproc` in front makes the whole pipeline the coprocess: its last stage's stdout is the coprocess pipe)
     if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
     const c = this.ctx.out[last.span[0]];
     if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });

@@ -1382,8 +1382,8 @@ test('#662: pipeRec names the stages, the operators and wrappers of a pipeline; 
 // #1366. Failure caught: `(cat a; cat b) | git grep … '<guarded phrase>' docs` refused as if git fed a later stage, because a group stage leaves pipeRec off. pipeLast marks only a stage no `|` / `|&` came after.
 test('#1366: pipeLast marks the last stage of a pipeline with a group or subshell stage before it, never a stage that feeds another', () => {
   const last = (s) => simpleCommands(s).filter((x) => x.pipeLast === true).map((x) => x.argv.join(' '));
-  for (const line of ['(cat a; cat b) | git grep x', 'cat a | (cat b) | git grep x', '(cat a) |& git grep x && P', 'echo q; (cat a) | git grep x; P']) assert.deepEqual(last(line), ['git grep x'], line);
-  for (const line of ['(cat a) | git grep x | sh', '(cat a) | git grep x | (sh)', '(cat a) | git grep x |& sh', '(cat a) | git grep x | { sh; }', 'cat a | (cat b) | git grep x | cat', '(cat a) | git grep x <<EOF | sh\nx\nEOF', 'cat <<EOF | (cat) | git grep x\nbody\nEOF', 'git grep x', '(cat a; git grep x) | sh']) assert.deepEqual(last(line).filter((x) => x === 'git grep x'), [], line);
+  for (const line of ['(cat a; cat b) | git grep x', 'cat a | (cat b) | git grep x', '(cat a) |& git grep x && P', '(cat a; cat b) 2>/dev/null | git grep x', 'echo q; (cat a) | git grep x; P']) assert.deepEqual(last(line), ['git grep x'], line);
+  for (const line of ['(cat a) | git grep x | sh', '(cat a) | git grep x | (sh)', '(cat a) | git grep x |& sh', '(cat a) | git grep x | { sh; }', 'cat a | (cat b) | git grep x | cat', '(cat a) | git grep x <<EOF | sh\nx\nEOF', 'cat <<EOF | (cat) | git grep x\nbody\nEOF', 'git grep x', '(cat a; git grep x) | sh', 'cat a | git grep x (docs) | (sh)', 'coproc (cat a) | git grep x', 'coproc cat a | (cat b) | git grep x']) assert.deepEqual(last(line).filter((x) => x === 'git grep x'), [], line);
 });
 
 // #746 C1. Failure caught: `npx playwright test -c /abs/x.config.ts` is read as `sh -c /abs/x.config.ts` (npx's own -c), so a real TypeScript config is parsed as shell and the harmless run is refused.
