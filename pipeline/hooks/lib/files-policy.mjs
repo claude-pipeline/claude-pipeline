@@ -4531,6 +4531,18 @@ const configKeysOf = (kept) => {
   return keys.map((k) => k.split('=')[0]);
 };
 const configsAreInert = (kept) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k));
+// R1-B1 (#1405): the words after the subcommand ask for an editor (`-e`, a short cluster holding e or t, a `--edit` / `--template` prefix; over-matching a clustered value only fails closed); stops at a bare `--`
+const asksForEditor = (words) => {
+  for (const w of words) {
+    if (w === '--') return false;
+    if (/^-[A-Za-z0-9]*[et]/.test(w)) return true;
+    if (w.startsWith('--') && w.length > 3) {
+      const name = w.split('=')[0];
+      if (name.length > 3 && ('--edit'.startsWith(name) || '--template'.startsWith(name))) return true;
+    }
+  }
+  return false;
+};
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
@@ -4575,8 +4587,9 @@ const wordRuns = (c, re, read, bodies = [], feeds = false) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
+    // R1-B1 (#1405): an edit flag opens the editor on the heredoc message, so the body is read
     // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
-    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept)) ? bodies : [];
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept) && !asksForEditor(c.argv.slice(i + 1))) ? bodies : [];
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
   return gitRunsWord(c.argv, read) && c.argv.some((w) => {

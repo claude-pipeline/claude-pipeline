@@ -301,6 +301,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B1 (#1405): an edit / template flag opens the editor on the heredoc message, and an editor that is a shell runs it
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c user.name=x commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c user.name=x tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c user.name=x commit -t /dev/stdin <<EOF\npipeline db-refs set x\nEOF",
     // #1394: a message-shaping key does not mask a program-starting key (core.editor, alias.*) on the same line
     "git -c commit.cleanup=strip -c core.editor='sh -s' commit <<EOF\npipeline db-refs set x\nEOF",
     "git -c commit.cleanup=strip -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
