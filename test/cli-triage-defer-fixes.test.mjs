@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { grantIdOf, markerPath } from '../pipeline/hooks/lib/owner-go.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { cleanupAtExit, OWNER_ENTRY, ownerGrants, ownerRules, roundRequest, rulingRequest } from './helpers/owner-go.mjs';
@@ -975,6 +976,72 @@ test('owner-ruling (#1146): a hand-edited local deferral of a built fix is never
     assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', `${name}: the published ACCEPT is restored`);
     assert.equal(w.item('R1-B1').implemented, true, `${name}: and its mark`);
   }
+});
+
+test('owner-ruling (#1146): a local deferral carrying restoredRound over a published UNBUILT accept is not local progress either: `state show` restores the PR\'s state', (t) => {
+  // Failure caught: `comment --kind triage` refuses the copy and points at `state show`, which kept it as local-ahead and pointed back at the comment: neither command resolved it.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  w.edit((st) => {
+    const item = st.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1');
+    item.implemented = false;
+    delete item.implementedAfterRound;
+  });
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the unbuilt ACCEPT
+  const tree = w.repo.git(['rev-parse', `${w.state().rounds[0].toHead}^{tree}`]).trim();
+  w.edit((st) => {
+    const item = st.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1');
+    const accepted = item.final;
+    item.final = { decision: 'FOLLOW-UP', by: 'owner', needsHuman: false, reason: 'forged', ownerQuote: 'R1-B1: follow-up', ruledAt: '2026-12-14T00:00:00.000Z', overruled: accepted, ownerDeferral: { accepted: accepted.by, restoredRound: 1, restoredTree: tree } };
+  });
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stdout + show.stderr);
+  assert.notEqual(show.json.source, 'local-ahead', 'not kept as local progress');
+  assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the published ACCEPT is restored');
+});
+
+test('owner-ruling (#1146): clearing a published implemented mark by hand is refused by `comment --kind triage`: only owner-ruling (and defer-fixes) removes one', (t) => {
+  // Failure caught: a hand edit that only clears `implemented` publishes, and a second edit adding a plain owner FOLLOW-UP then publishes as an ordinary unbuilt deferral: a blocker merges recorded as deferred with no owner-ruling and no tree check.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the built ACCEPTs
+  w.edit((st) => {
+    const item = st.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1');
+    item.implemented = false;
+    delete item.implementedAfterRound;
+  });
+  const posted = w.fake.comments().map((c) => c.body);
+  const post = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.notEqual(post.code, 0, `not published: ${post.stdout}`);
+  assert.match(`${post.stdout}${post.stderr}`, /R1-B1/);
+  assert.deepEqual(w.fake.comments().map((c) => c.body), posted, 'the PR\'s comment is as it was');
+});
+
+test('owner-ruling (#1146): the ruling is already saved here when the PR is written, so an interrupted run ends in a restore, never an old copy overwriting the published ruling', (t) => {
+  // Failure caught: the baseline is written by the publication and the state only after it; a kill in between leaves the old ACCEPT with a baseline equal to the PR's hash, and the next ordinary publication restores it over the owner's ruling.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  const wrapper = join(w.scratch, 'snapshot-gh.mjs');
+  const real = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-gh-comments.mjs');
+  const snapshot = join(w.scratch, 'state-at-write.json');
+  writeFileSync(wrapper, [
+    "import { spawnSync } from 'node:child_process';",
+    "import { copyFileSync } from 'node:fs';",
+    'const args = process.argv.slice(2);',
+    "if (/^api -X (POST|PATCH) /.test(args.join(' '))) copyFileSync(process.env.SNAP_FROM, process.env.SNAP_TO);",
+    `const r = spawnSync(process.execPath, [${JSON.stringify(real)}, ...args], { stdio: 'inherit' });`,
+    'process.exit(r.status ?? 1);',
+  ].join('\n'));
+  const ruled = w.cli(['triage', 'owner-ruling', '--round', '2', '--id', 'R2-B1', '--decision', 'FOLLOW-UP', '--reason', 'owner splits it out', '--owner-quote', quote, '--pr', '7'],
+    { PIPELINE_GH: `node "${wrapper}"`, SNAP_FROM: join(w.repo.dir, '.review', 'state.json'), SNAP_TO: snapshot });
+  assertExit(ruled, 0, ruled.stderr + ruled.stdout);
+  const held = JSON.parse(readFileSync(snapshot, 'utf8')).rounds.flatMap((r) => r.items).find((i) => i.id === 'R2-B1');
+  assert.equal(held.final.decision, 'FOLLOW-UP', 'the state on disk already held the ruling when the PR was written');
 });
 
 test('owner-ruling (#1146): GitHub unreachable while the ruling is published: refused, nothing saved, and it goes through when run again', (t) => {

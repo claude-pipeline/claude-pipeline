@@ -118,8 +118,8 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * when GitHub fails (the caller decides: exit 3, or "local result stands").
  * `replaceGrants`: round numbers whose PUBLISHED owner grant may be replaced by this copy's (`state past-round-grant` re-approving a grant whose owner record is
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
- * `restoredDeferrals`: [{ n, id }] of the owner deferrals of a BUILT fix that `triage owner-ruling` has just written and publishes itself (cp #1146); only that command passes it. Any other
- * local item that defers a built fix (it carries a `restoredRound`, or it un-marks an item the PR holds as implemented) must already be on the PR exactly as it is here (except its `followupIssue` link),
+ * `restoredDeferrals`: [{ n, id }] of the built fixes whose implementation mark `triage owner-ruling` (the owner's deferral) or `triage defer-fixes` has just taken off and which publishes it itself (cp #1146); only those commands pass it. Any other
+ * local item that defers a built fix (it carries a `restoredRound`) or loses the implementation mark the PR holds must already be on the PR exactly as it is here (except its `followupIssue` link),
  * else Fail `unpublished-split-deferral`: no other command publishes one.
  */
 export function publishTriage({ gh, root, pr, state, replaceGrants = [], restoredDeferrals = [] }) {
@@ -175,9 +175,12 @@ function unpublishedSplitDeferral({ state, published, allowed }) {
   const same = (a, b) => canonicalJson({ ...a, followupIssue: undefined }) === canonicalJson({ ...b, followupIssue: undefined });
   for (const r of state?.rounds ?? []) {
     for (const i of r.items ?? []) {
-      const d = i?.final?.ownerDeferral;
-      if (d === undefined || d === null || exempt.has(key(r.n, i.id))) continue;
+      if (exempt.has(key(r.n, i.id))) continue;
       const was = theirs.get(key(r.n, i.id));
+      // Only the command that rules on a built fix (owner-ruling, defer-fixes) takes a published implementation mark off: a hand edit that clears one is refused, so a later plain FOLLOW-UP cannot ride on it.
+      if (was?.implemented === true && i.implemented !== true) return i.id;
+      const d = i?.final?.ownerDeferral;
+      if (d === undefined || d === null) continue;
       if ((d.restoredRound !== undefined || was?.implemented === true) && (was === undefined || !same(i, was))) return i.id;
     }
   }

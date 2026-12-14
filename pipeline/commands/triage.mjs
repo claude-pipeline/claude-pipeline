@@ -567,15 +567,17 @@ async function ownerRuling(rest, ctx) {
     const deferred = isOwnerDeferral(ruled);
     const filing = `the deferred fix is NOT in this merge: file its issue now with \`pipeline followups create --round ${n}\` (the review cannot complete until it is filed)`;
     if (restored !== null) {
-      // cp #1146 (owner decision 2026-12-14): the deferral of a built fix is published by this command, before anything is saved, and an unpublished local record of one is never trusted (`state show` restores the published state over it).
+      // cp #1146 (owner decision 2026-12-14): the deferral of a built fix is published by this command, and an unpublished local record of one is never trusted (`state show` restores the published state over it).
+      // Saved BEFORE the publication writes the baseline: a kill in between leaves a local deferral the PR does not hold (`state show` restores the PR's state over it) rather than an old copy whose baseline equals the PR's hash and which would overwrite the published ruling. A refused publication puts the previous state back: nothing saved.
+      saveState(root, covered.state);
       try {
         publishTriage({ gh, root, pr: prNum, state: covered.state, restoredDeferrals: [{ n, id }] });
       } catch (err) {
+        saveState(root, state);
         if (err instanceof GhError || err instanceof UnavailableError) return refuse('not published, nothing saved: GitHub could not be reached, and a deferral of a built fix is recorded only once it is on the PR; run it again when GitHub is back');
         if (err instanceof Fail && typeof err.output?.reason === 'string') return refuse(`not published, nothing saved: ${err.output.reason}; run it again after that`);
         throw err;
       }
-      saveState(root, covered.state);
       return { exitCode: EXIT.OK, output: { ok: true, round: n, id, final: ruled.final, published: true, ...(covered.recorded === null ? {} : { restoredCoverageRound: covered.recorded }), next: `published to the PR's triage comment; ${filing}` } };
     }
     saveState(root, covered.state);
@@ -590,9 +592,9 @@ async function ownerRuling(rest, ctx) {
 // result always stands. -> { published: true } when GitHub took it; { published: false, next } when GitHub could not be reached (`next` is the retry);
 // { published: false, publishError: 'stale-publication', next } when the PR holds a state this copy neither published nor restored (run state show);
 // { published: false, publishError: 'newer-format', next } when the PR's triage comment was written by a newer pipeline (`pipeline update`).
-function publishRuling({ ctx, root, pr, state }) {
+function publishRuling({ ctx, root, pr, state, restoredDeferrals = [] }) {
   try {
-    publishTriage({ gh: createGitHub({ cwd: root, env: ctx.env }), root, pr, state });
+    publishTriage({ gh: createGitHub({ cwd: root, env: ctx.env }), root, pr, state, restoredDeferrals });
     return { published: true };
   } catch (err) {
     if (err instanceof Fail && (err.output?.error === 'stale-publication' || err.output?.error === 'newer-format')) {
@@ -1498,7 +1500,7 @@ async function deferFixes(rest, ctx) {
     saveState(root, next);
     const wanted = new Set(want);
     const rounds = next.rounds.filter((r) => (r.items ?? []).some((i) => wanted.has(i.id))).map((r) => r.n).sort((a, b) => a - b);
-    return { exitCode: EXIT.OK, output: { ok: true, deferred: want, rounds, followUpClick, ...publishRuling({ ctx, root, pr, state: next }), ...(warnings.length ? { warnings } : {}) } };
+    return { exitCode: EXIT.OK, output: { ok: true, deferred: want, rounds, followUpClick, ...publishRuling({ ctx, root, pr, state: next, restoredDeferrals: next.rounds.flatMap((r) => (r.items ?? []).filter((i) => wanted.has(i.id)).map((i) => ({ n: r.n, id: i.id }))) }), ...(warnings.length ? { warnings } : {}) } };
   }, pr));
 }
 

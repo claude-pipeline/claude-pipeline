@@ -955,6 +955,8 @@ export function reuseRuled(items, ruledCache, { round } = {}) {
     const dismissal = final.decision === 'REJECT' || final.decision === 'FOLLOW-UP';
     if (dismissal && SECURITY_CATEGORIES.includes(next.category) && !isOwnerRuled({ final })) return next;
     next.final = { ...final, by: 'cache' };
+    // cp #1146: the round a built fix was reverted at belongs to the item that was ruled; on this round's item it would read as an unpublished split deferral, which publication refuses (still a deferral: `accepted`, `ruledAt` stay).
+    if (next.final.ownerDeferral) { const { restoredRound: _r, restoredTree: _t, ...kept } = next.final.ownerDeferral; next.final.ownerDeferral = kept; }
     // The issue filed for the earlier item is the issue for this one: carrying it keeps `followups create` from
     // filing the same suggestion again every round.
     if (typeof followupIssue === 'string' && followupIssue !== '' && !next.followupIssue) next.followupIssue = followupIssue;

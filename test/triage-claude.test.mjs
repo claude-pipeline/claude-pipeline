@@ -428,6 +428,20 @@ test('F1: rulingContentDigest is unchanged for every ordinary item and carries a
   assert.equal(rulingContentDigest([{ ...same, final: { ...same.final, by: 'test' } }]), rulingContentDigest([plain]), 'a test ACCEPT is not deferrable: unchanged');
 });
 
+test('cp #1146: a cached copy of a built-fix deferral stays a deferral but carries no restoredRound / restoredTree (publication would refuse it forever)', () => {
+  // Failure caught: a later round raises the same finding; the cache copies the round the fix was implemented at onto the new round's item, which publishTriage then refuses as an unpublished split deferral.
+  const deferred = applyOwnerRuling(accepted('arbiter'), DEFER);
+  deferred.final.ownerDeferral = { ...deferred.final.ownerDeferral, restoredRound: 1, restoredTree: 'abc123' };
+  const [carried] = reuseRuled([item({ bucket: 'BLOCKING', category: 'security', fingerprint: deferred.fingerprint })], ruledCacheFrom([deferred]));
+  assert.equal(carried.final.by, 'cache');
+  assert.equal(isOwnerDeferral(carried), true, 'still a deferral');
+  assert.deepEqual(Object.keys(carried.final.ownerDeferral).sort(), ['accepted', 'ruledAt']);
+  assert.equal(deferred.final.ownerDeferral.restoredRound, 1, 'the owner-ruled original is untouched');
+  // a cache written by hand with the fields is cleaned the same way
+  const [hand] = reuseRuled([item({ bucket: 'BLOCKING', category: 'security', fingerprint: deferred.fingerprint })], { [deferred.fingerprint]: { ...deferred.final, bucket: 'BLOCKING', category: 'security' } });
+  assert.equal(hand.final.ownerDeferral.restoredRound, undefined);
+});
+
 test('F12 / F6: the result cache carries a test mark, and an owner deferral survives it as a deferral', () => {
   const tested = applyTestResult(item({ bucket: 'BLOCKING', category: 'bug', testable: true }), 'bug-confirmed', 'it fails');
   assert.equal(tested.final.by, 'test');
