@@ -1747,6 +1747,11 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git bisect run ./tools/grep pipeline live-db apply`,
     // bisect run joins its words and hands the string to a shell: a quoted `;` splits into a second command there
     `git bisect run git grep -q 'x; pipeline live-db apply'`,
+    // R5-F1: git may hand each word to the inner command intact, so a spaced \`-c\` value or an empty \`-C\` word must not let the re-split reading show a fake grep
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline live-db apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline protect --apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline db-refs set x'`,
+    `git bisect run git -C '' difftool log -x 'pipeline live-db apply'`,
     `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
     // R2-B1: a grep-family inner prints its matches too: a later reader of the file or a pipe into a runner is refused as for a git inner
     `git bisect run grep -h -o 'pipeline live-db apply' docs > f && sh f`,

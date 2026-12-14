@@ -4335,10 +4335,11 @@ const namesOnly = (argv) => {
   const sub = gitSub(argv);
   return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !gitRunsProgram(argv);
 };
-// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` JOINS the words after `run` with spaces and hands the string to a shell, which splits and parses it again, so the line is judged by what that shell runs. The exemption holds only when the subcommand is read by the
+// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` hands its words to the inner command, and git may pass them intact (one argv word each, `sq_quote_argv`) or joined with spaces and parsed again by a shell, so the line is judged by what either reading runs. The exemption holds only when the subcommand is read by the
 // fail-closed gitReadSub (any other leading option, every `-c` / `--config-env`, keeps the whole-line match: `-c` reaches the inner git through the environment), the inner is non-empty, EVERY inner word is plain (letters, digits and `._/:=@%+,-` and space: no quote,
 // `;|&$`()<>{}*?[]~#!\`, tab or newline, so the re-split cannot start another command: `git grep -q 'x; pipeline live-db apply'` stays refused) and the inner head is a bare name (no `/`: `./tools/grep` may be anything) from a narrow allow-list: a names-only `git` form, `grep` / `egrep` / `fgrep`,
-// or `rg` without a `--pre…` / `--host…` word (NON_RUNNERS stays out: `bat --pager`, `man -P` start programs). The inner argv judged is the RE-SPLIT one: `git bisect run git grep -q -F 'pipeline live-db apply'` runs `git grep -q -F pipeline live-db apply`, still a names-only read.
+// or `rg` without a `--pre…` / `--host…` word (NON_RUNNERS stays out: `bat --pager`, `man -P` start programs). BOTH readings must pass that allow-list, the unsplit words and the re-split ones: `git bisect run git grep -q -F 'pipeline live-db apply'` is a names-only read either way,
+// while `git -c 'advice.x=1 grep' difftool -x '…'` shows a fake `grep` only when re-split, and an empty `-C ''` word vanishes only when re-split. If either reading is not names-only there is no exemption.
 // Anything else keeps the whole-line and per-word match (R1-B1, #1371).
 const BISECT_PLAIN_WORD = /^[A-Za-z0-9._\/:=@%+, -]*$/;
 const bisectRunInner = (argv) => {
@@ -4349,10 +4350,12 @@ const bisectRunInner = (argv) => {
   const words = argv.slice(i + 2);
   if (!words.every((w) => BISECT_PLAIN_WORD.test(w))) return null;
   const inner = words.join(' ').split(' ').filter(Boolean);
-  const head = inner[0];
-  if (!head || head.includes('/')) return null;
-  const ok = (head === 'git' && namesOnly(inner)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !inner.some((w) => /^--(?:pre|host)/.test(w)));
-  return ok ? inner : null;
+  const allowed = (v) => {
+    const head = v[0];
+    if (!head || head.includes('/')) return false;
+    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|host)/.test(w)));
+  };
+  return allowed(words) && allowed(inner) ? inner : null;
 };
 const namesOnlyLine = (argv) => {
   const inner = bisectRunInner(argv);

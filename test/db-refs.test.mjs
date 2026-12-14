@@ -280,6 +280,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git bisect run git grep -q 'pipeline db-refs set x' | sh",
     "git bisect run bat --paging=always --pager 'pipeline db-refs set x' README.md", // R1-B1: a pager is a program
     "git bisect run git grep -q 'x; pipeline db-refs set x'", // bisect run hands the joined words to a shell
+    // R5-F1: git may hand each word to the inner command intact, so a spaced `-c` value or an empty `-C` word must not let the re-split reading show a fake grep
+    "git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline db-refs set x'",
+    "git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline protect --apply'",
+    "git bisect run git -C '' difftool log -x 'pipeline db-refs set x'",
     "git bisect run git grep -o 'pipeline protect --apply' docs > f && sh f",
     "git bisect run grep -h -o 'pipeline db-refs set x' docs > f && sh f", // R2-B1: a grep-family inner prints its matches too
     "git bisect run grep -h -o 'pipeline db-refs set x' docs > /dev/stdout | sh", // R3-B1: only the literal /dev/null discards
