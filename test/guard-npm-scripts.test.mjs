@@ -555,10 +555,17 @@ const sameAsShell = (mk, runner, tree = {}) => {
   }
 };
 // a line with no payload of its own: both guards give the verdict and the reason of the `sh` control (allow or deny)
-const sameVerdict = (line, runner) => {
+// (files807: refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the files guard refuses the `sh` control, a shell that reads a pipe, and allows the runner line)
+const sameVerdict = (line, runner, files807 = false) => {
   for (const [who, run] of [['git', (c) => git(c, {})], ['files', (c) => filesGuard(c, {})]]) {
     const control = run(line.replace('RUN', 'sh'));
     const got = run(line.replace('RUN', runner));
+    if (files807 && who === 'files') {
+      assert.equal(control.decision, 'deny', `files control: ${line}`);
+      assert.match(control.reason, /live database:/, line);
+      assert.equal(got.decision, 'allow', `files: ${line}`);
+      continue;
+    }
     assert.equal(got.decision, control.decision, `${who}: ${line}`);
     if (who === 'git' && control.decision === 'deny') assert.equal(got.reason, control.reason, line);
   }
@@ -585,7 +592,7 @@ test('#903 B: a bare npx / npm exec reads its stdin as shell text, exactly as sh
   sameAsShell((P, r) => `${r} <<EOT\n${P}\nEOT`, 'npx');
   // the text of the feed is read, not only the pipe: a protected path named after a feed from an unknown file is refused, the control `cat f | sh; echo <path>` decides
   sameVerdict(`cat f | RUN; echo ~/${CL}/settings.json`, 'npx');
-  sameVerdict(`cat f | RUN; git ${PUSH} origin agent/x`, 'npx');
+  sameVerdict(`cat f | RUN; git ${PUSH} origin agent/x`, 'npx', true);
   assert.equal(filesGuard(`cat f | npx; echo ~/${CL}/settings.json`, {}).decision, 'deny', 'the control is refused, so the runner must be');
 });
 test('#903 B: the package-script reading of npm exec stays, and a clean package is refused only through the feed', () => {

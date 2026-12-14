@@ -25,7 +25,7 @@ import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, gitRunsProgram, gitWrit
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
-import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED } from './shell-parse.mjs';
+import { pathRunRecord, lineBindsPath, lineSetDirs, wrapperTargetsOf, REFUSED_WRAPPER_OUTS, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, REDEF_CMDS, exitFollows, shapeAt, simpleCommands, psLineEnds, commandName, scriptFileOf, scriptFeedsOf, startupFilesOf, startupVarsOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, sqlShellEscapes, sourcePathSearch, splicesOptions, spliceText, implicitBindsOf, MATCH_NAMES, ZSH_NAME_BINDERS, indirectExpansionOnLine, arithAssignedNames, refusalAdvice, withoutLiteralText, WRAPPER_NAMES, SHELLS, NAME_DISPATCHED, unwrapWords } from './shell-parse.mjs';
 import { flattenProgram, newWriteFrame, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, sedArgsUnsafe, sedWriteTargets, sedInPlaceArg, awkArgsPure, sortArgsPure, flowStart, inFlow, mayNotRun } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, execLineOf, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit, execLinesOf, paramReadings, readingsOf, UNKNOWN_WORD, assigningDefaults, spliceLines } from './script-candidates.mjs';
 import { SETS_BY_NAME, loopEpochName, loopAndPlain, LOOP_NAME_HINT } from './git-policy.mjs';
@@ -257,6 +257,16 @@ function defaultReadText(file) {
   }
 }
 
+// the raw bytes of a regular file up to the script cap (the psql guard decodes them strictly): { ok: Buffer } | { absent: true } (ENOENT) | { error: true } (anything else, not a regular file, too big)
+function defaultReadBytes(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() && st.size <= MAX_SCRIPT_BYTES ? { ok: fs.readFileSync(file) } : { error: true };
+  } catch (err) {
+    return err?.code === 'ENOENT' ? { absent: true } : { error: true };
+  }
+}
+
 function makeCtx(opts) {
   const platform = opts.platform ?? process.platform;
   drivePaths = platform === 'win32';
@@ -435,6 +445,7 @@ function makeCtx(opts) {
     vars: {}, // same-line shell assignments (D=$HOME/.claude), filled in once the line is parsed
     dynamic: false, // set when a scan had to be skipped for size; callers fail closed
     readText: opts.readText ?? defaultReadText,
+    readBytes: opts.readBytes ?? defaultReadBytes,
     readHead: opts.readHead ?? defaultReadHead, // the first bytes of a file readText refused (over the cap)
     ignoreUnmodelled: opts._ignoreUnmodelled === true, // inside a real-home startup file's judgment: see judgeStartupFile
     frames: opts._frames ?? [], // the files each command list being evaluated writes (see line-writes.mjs), outermost first
@@ -997,7 +1008,7 @@ function evaluateMcpGeneric(tool, ti, input, opts) {
   for (const [key, s] of f.values) {
     if (typeof s !== 'string' || !s) continue;
     if (MCP_COMMAND_KEYS.has(key)) {
-      const r = evaluateBashForFiles(s, { ...opts, cwd: input?.cwd, typedLine: false }); // (an MCP server, not the Bash tool's Git Bash, runs this text)
+      const r = evaluateBashForFiles(s, { ...opts, cwd: input?.cwd, typedLine: false, _remote: true }); // (an MCP server, not the Bash tool's Git Bash, runs this text; _remote: the line may run on another host, so the psql family's local proofs do not apply)
       if (r.decision === 'deny') return deny(`${tool} would run: ${r.reason}`);
       continue; // the Bash rules are the whole verdict for a command (a read of a protected file is fine)
     }
@@ -4334,7 +4345,8 @@ const envRunsHit = (c, re) => {
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-'));
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
-// (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere;
+// (A) terminal only: its stdout is not redirected and has no --output file, nothing is piped after it, it sits at top level (no substitution, group, subshell, loop or branch), and no `exec` redirect on the line moves stdout, and no wrapper (nohup, script, coproc, env …: the parser's wrapped / spawn / wrapperOuts) or `&` took its stdout elsewhere
+//     (#1350: the one exception is a chain made ONLY of `timeout` / `nice`, which keep the child's stdout on the shell's and run it once in the foreground, see foregroundWrapped);
 //     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
 //     setup steps end before git writes, see gitOutputAfterSetup). Anything else keeps the quoted-word check.
 const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
@@ -4348,14 +4360,32 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
 };
-// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped, grouped or moved by an `exec` redirect, so nothing later on the line can read it
-const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+// #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
+// through the parser's own table, and must end exactly on the parsed argv; anything the walk cannot read exactly (an unknown wrapper, an alternative reading, a changed directory, a typed word list that does not end on argv) is false, so the quoted-word check stays.
+const FOREGROUND_WRAPPERS = new Set(['timeout', 'nice']);
+const foregroundWrapped = (c) => {
+  if (!Array.isArray(c.typed) || !c.argv?.length || c.wrapperOuts?.length || Object.keys(c.env ?? {}).length > 0) return false;
+  if (/^\S+/.exec(c.raw ?? '')?.[0] !== c.typed[0]) return false; // (a leading `coproc` is dropped before `typed` is recorded: the line must start with the first wrapper word itself, else the chain is not read exactly)
+  let w = c.typed;
+  let stripped = 0;
+  while (FOREGROUND_WRAPPERS.has(baseOf(w[0] ?? ''))) {
+    const un = unwrapWords(w);
+    if (!un || un.alts?.length || un.chdir !== undefined || Object.keys(un.env ?? {}).length > 0 || un.argv.length >= w.length) return false;
+    w = un.argv;
+    if (++stripped > 8) return false;
+  }
+  return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
+};
+// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
+const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
+// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
+const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
   && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
-    || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
+    || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1')) || (r.op === '<&' && String(r.fd) === '1')); // (#1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
   const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile);
   return !terminal;
 };
@@ -4371,7 +4401,7 @@ const feedsFrom = (cmds, c, feeds, raw) => {
   const finished = (r, j) => j < at && flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''));
   if (!cmds.some((r, j) => j !== at && feedsShell([r]) && !finished(r, j))) return false;
   // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
-  const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op));
+  const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) || (r.op === '<&' && String(r.fd) === '1'));
   if (!gitStaysOnTerminal(cmds, c, raw, wroteOut)) return true;
   return cmds.some((r, j) => {
     if (j === at || !feedsShell([r])) return false;
@@ -5880,7 +5910,8 @@ function evaluateBashForFilesFrame(command, opts) {
   {
     // (B10: a quoted command string is parsed again with the same env and deadline; its own bashState, `{ bound: true }`: a prose word that binds BASH must not force the whole-evaluation rerun above)
     const reparse = (text) => simpleCommands(text, { env: opts.env ?? process.env, bashState: { bound: true }, expired: () => opts._budget.now() > opts._budget.deadline });
-    const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse); // #262: an agent-run supabase CLI line or Management API call that can reach a non-local database
+    const io = { depth: opts._depth ?? 0, cwd: opts.cwd, env: opts.env ?? process.env, home: opts.home || os.homedir(), readBytes: ctx.readBytes, platform: ctx.platform, remote: opts._remote === true };
+    const dbCli = findLiveDbCli(cmds, scanRaw, readDbRefs(opts.home || os.homedir()), wordsOf, reparse, io); // #262: an agent-run supabase CLI or psql-family line, or a Management API call, that can reach a non-local database
     if (dbCli) return deny(dbCli);
   }
   if (opts.subagent === true && findLiveDbApply(cmds, raw)) return deny('pipeline live-db apply spends the owner\'s go of the session that holds it; a subagent never runs it: the main session does, in the PR\'s checkout');

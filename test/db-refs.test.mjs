@@ -211,10 +211,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // R2-B1: a runner after `&&` that reads its own heredoc never sees git's output, even with an -o search
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
-    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md && sh -n < ci/check.sh', // R1-B1 (round 1): git prints to the terminal, the later reader has nothing of it
     'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt', // R2-B1 (round 2): a runner BEFORE git reads nothing git wrote, even when git is redirected to a file
+    // #1350: `timeout` / `nice` keep git's stdout on the terminal and run it once in the foreground, so a later command still has nothing of it to read
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "timeout -k 5 30 git grep -h -o 'pipeline protect --apply' docs; git status --short",
+    "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -243,6 +248,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: a builtin cannot be an alias, so its message is no shell input
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
+  assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
   for (const cmd of [
     'pipeline db-refs set x',
     `${PIPE} protect --apply`,
@@ -324,6 +331,26 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // R5-B1 / R5-F1: a wrapper moves git's stdout to a file or a pipe the terminal check does not see
     "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
     "script -q f git grep -h -o 'pipeline protect --apply' docs; sh f",
+    // #1350: the timeout / nice allowance holds only when EVERY wrapper in the chain is one of the two, and the other terminal conditions still apply
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs | sh",
+    "timeout 30 nohup git grep -h -o 'pipeline protect --apply' docs && sh nohup.out",
+    "nohup git grep -h -o 'pipeline protect --apply' docs && sh nohup.out",
+    "nice -n 5 script -q f git grep -h -o 'pipeline protect --apply' docs && sh f",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs > out.txt && sh out.txt",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs --output=out.txt && sh out.txt",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs & sh out.txt",
+    "env timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "script -q f timeout 30 git grep -h -o 'pipeline protect --apply' docs && sh f",
+    "timeout 30 env git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "LC_ALL=C timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "xargs timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
+    "(timeout 30 git grep -h -o 'pipeline protect --apply' docs) && git status --short",
+    // #1361 R1: a coproc in front of the wrapper, a pipe into a subshell, and a descriptor opened and copied onto stdout all still take git's stdout somewhere a later command reads
+    "coproc timeout 30 git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    "git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
+    "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
