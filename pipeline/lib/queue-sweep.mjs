@@ -19,6 +19,7 @@ import { canon, createQueueRoute, isDir, recheckGatedRecorded, recheckOwnerGo, r
 import { gitCommonDir } from './repo.mjs';
 import { loadMachineConfig } from './stacks/config.mjs';
 import { stackFiles, stacksRoot } from './stacks/paths.mjs';
+import { kickAutoUpdate } from './update-kick.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 const msg = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 300);
@@ -167,7 +168,7 @@ export function makeRequeue({ gh, root, env, say, now, sleep, log, loadCfg = loa
 // -> { root, settled: [{ pr, outcome, ... }], skipped: [{ pr, why }], errors: [text] }. Never throws.
 export async function sweepRepo({
   root, env = process.env, requeue = true, exceptPr = null, notify = null, makeGh = (r) => createGitHub({ cwd: r, env }), now = Date.now,
-  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = 2000, log = () => {}, alive, loadCfg, headOf, recheckFn, recheckGatedFn,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = 2000, log = () => {}, alive, loadCfg, headOf, recheckFn, recheckGatedFn, updateKick = {},
 }) {
   const out = { root, settled: [], skipped: [], errors: [] };
   let records;
@@ -207,10 +208,13 @@ export async function sweepRepo({
         continue;
       }
       const { outcome, terminal, hold, position, message, why, removal } = res;
+      // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-kick.mjs); never throws, never changes the result.
+      const updateKickResult = outcome === 'merged' ? kickAutoUpdate({ repo: ident.repo, ...updateKick }) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,
         ...(terminal ? { terminal } : {}), ...(hold ? { hold } : {}), ...(position !== undefined && position !== null ? { position } : {}),
         ...(removal?.reason ? { removalReason: removal.reason } : {}), ...(message ? { message } : {}), ...(why ? { why } : {}),
+        ...(updateKickResult ? { updateKick: updateKickResult } : {}),
       });
     } catch (err) {
       out.settled.push({ pr: rec.pr, outcome: 'error', why: msg(err) });

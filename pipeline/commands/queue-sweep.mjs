@@ -8,7 +8,7 @@ import { defaultNotify, sweepAll } from '../lib/queue-sweep.mjs';
 
 export const meta = {
   summary: 'carry every queued PR of the pipeline repos to its end (the renewable observer for queue mode).',
-  usage: 'pipeline queue-sweep [--repo <root>]   -> {ok, repos:[{root, settled:[{pr, outcome, terminal?, hold?, position?, removalReason?, message?, why?}], skipped:[{pr, why}], errors:[text]}]} ; settles each live merge-queue record once (merged | queued | requeued | ended | unsettled ...); no live record = no queue GitHub call (once per 6 h per repo it also removes in-progress marks a closed unmerged PR stranded, reported as `claims:{released, kept, warnings}`, never a failure); exit 0, 1 when a record could not be settled (unsettled / restore-failed / error)',
+  usage: 'pipeline queue-sweep [--repo <root>]   -> {ok, repos:[{root, settled:[{pr, outcome, terminal?, hold?, position?, removalReason?, message?, why?, updateKick?}], skipped:[{pr, why}], errors:[text]}]} ; settles each live merge-queue record once (merged | queued | requeued | ended | unsettled ...); no live record = no queue GitHub call (once per 6 h per repo it also removes in-progress marks a closed unmerged PR stranded, reported as `claims:{released, kept, warnings}`, never a failure); exit 0, 1 when a record could not be settled (unsettled / restore-failed / error)',
 };
 
 const BAD = new Set(['unsettled', 'restore-failed', 'error']);
