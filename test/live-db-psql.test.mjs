@@ -709,6 +709,8 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     'echo w > "/dev/stderr"; bash ok.sh', 'echo w >/dev/stderr; echo v >/dev/stdout; bash ok.sh', 'command echo w >/dev/stderr; bash ok.sh', 'echo w >/dev/stderr && source env.sh',
     // #1380: a quoted `{word}` argument is no named descriptor (only an unquoted `{name}` directly followed by < or > is)
     "echo '{log}' > /dev/stderr; bash ok.sh", "jq '{name}' f.json >/dev/stderr; bash ok.sh", 'echo "{log}" 2>/dev/stderr; source env.sh',
+    // #1380 R1-B1: a quoted or glued `{word}` next to `<` / `>` / `[` (markup, awk, a usage string) is no named descriptor either
+    "echo '<p>{name}</p>' >/dev/stderr; bash ok.sh", "awk '{a[$1]++} END{print 1}' f >/dev/stderr; bash ok.sh", 'echo "{cmd} <file>" >/dev/stderr; bash ok.sh',
   ]) mustAllow(line);
   for (const line of [
     // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
