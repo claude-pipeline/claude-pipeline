@@ -539,3 +539,4 @@ full record.
 - 2026-12-14 · #1403 · Guard: a finished earlier command, a closed bracket group and a loop's print-and-skip fallback no longer block a safe line (#1369 #1356 #699) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1449 runs (466 high)
 - 2026-12-14 · #1409 · Guard: a counted Git search and a readable --input contents write are allowed (#1353 #1345) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1447 runs (465 high)
 - 2026-12-14 · #1406 · Summary: retry once without the quoted finding lists when the outbound scan refuses them (#1396) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1445 runs (463 high)
+- 2026-12-14 · #1414 · Guard: a pretty-output search in a bisect and a quoted {word} printed to the screen are no longer refused (#1374 #1380) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1439 runs (465 high)
