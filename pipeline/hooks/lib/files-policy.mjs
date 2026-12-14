@@ -3813,19 +3813,70 @@ function substitutionSpan(text, at) {
 // caller counts every name the line gives as only known at run time: fail closed, never a longer scan)
 const MAX_CARRIED_LOOPS = 64;
 const MAX_CARRIED_TOKENS = 20_000;
+// The quoting level of each character: the start index of the innermost '…', "…", `…` or $(…) around it, -1 outside all of them (one pass; a `\` outside '…' escapes the next character).
+function quoteLevels(text) {
+  const level = new Int32Array(text.length);
+  const stack = []; // [kind, start, paren depth]
+  let escaped = -1; // the last character a `\` escaped
+  let closed = -1; // the last `)` that closed a `$(`
+  for (let i = 0; i < text.length; i++) {
+    const top = stack.at(-1);
+    level[i] = top ? top[1] : -1;
+    const ch = text[i];
+    const kind = top?.[0];
+    if (kind === "'") { if (ch === "'") stack.pop(); continue; }
+    if (ch === '\\') { if (i + 1 < text.length) level[i + 1] = level[i]; escaped = ++i; continue; }
+    if (kind === '"' && ch === '"') { stack.pop(); continue; }
+    if (kind === '`' && ch === '`') { stack.pop(); continue; }
+    if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
+    if (ch === '`') { stack.push(['`', i, 0]); continue; }
+    if (kind === '"') continue;
+    // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
+    // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
+    if (ch === '#' && (i === 0 || (escaped !== i - 1 && closed !== i - 1 && /[\s;&|()]/.test(text[i - 1])))) {
+      const end = text.indexOf('\n', i);
+      const tick = kind === '`' ? text.indexOf('`', i) : -1;
+      const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
+      for (let j = i; j < stop; j++) level[j] = i;
+      i = stop - 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
+    else if (kind === '$(' && ch === '(') top[2]++;
+    else if (kind === '$(' && ch === ')') { if (top[2] > 0) top[2]--; else { stack.pop(); closed = i; } }
+  }
+  return level;
+}
 function carriedLoopNames(text) {
   const out = new Set();
   const loops = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
   if (loops.length > MAX_CARRIED_LOOPS) return null;
   let tokens = 0;
+  const level = loops.length ? quoteLevels(text) : null;
   for (const m of loops) {
-    const rest = text.slice(m.index + m[0].length);
+    const off = m.index + m[0].length;
+    const rest = text.slice(off);
     const reads = new Set();
     let depth = 0;
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<![\w$.\/-])done\b/g)) {
+    let cases = 0;
+    // (#1386 R1-B4: a `done` closes the loop only at the loop's own quoting level, so the word in `echo "phase complete; done"` does not; inside a `case`, a `done` followed by `)` or `|`
+    // is a pattern label (`done) …;;`), not the loop's end. Both only read on: a real `done)` inside a case arm makes more names carried, never fewer)
+    // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
+    // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
+    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=[;&|\n(){][ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
-      if (t[3]) depth++;
-      else if (t[0].startsWith('done')) { if (--depth < 0) break; }
+      // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
+      // command position, so the word in `echo "test case passed"` opens no case)
+      const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
+      if (t[3]) { if (own) depth++; }
+      else if (t[5]) { if (own) cases++; }
+      else if (t[6]) { if (own && cases > 0) cases--; }
+      else if (t[4]) {
+        if (!own) continue;
+        if (cases > 0 && /^[ \t]*[|)]/.test(rest.slice(t.index + 4, t.index + 64))) continue;
+        if (--depth < 0) break;
+      }
       else if (t[2]) reads.add(t[2]);
       else if (t[1]) {
         // (#1287 R2-B1: a word assignmentWord cannot cut is read to the close of its `$(…)` / `(…)` / backticks: only the names THAT reads count, so `tmp=$(mktemp)` carries nothing; unclosed: null, every read counts)

@@ -218,3 +218,41 @@ deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); don
 // Failure caught (#1287 CI H2): the loop-carried scan read every loop to its `done`, so 200 kB of `for i in ` took two minutes; past 64 loops it stops and every name the line gives is only known at run time (a write through one is refused), never a longer scan.
 allow(`${'for q in x; do :; done; '.repeat(3)}D=ok; echo x > ~/$D/a.txt`);
 deny(`${'for q in x; do :; done; '.repeat(65)}D=ok; echo x > ~/$D/a.txt`);
+// Failure caught (#1291): any word starting with `done` ended the loop scan, so `done_count=0` (an assignment) or `echo done` (an argument) stopped it before `previous=$stage`: `previous`
+// was not counted as carried and the second pass's script `run-build-test.sh` (which writes a protected file) was run unjudged. Only a `done` in command position closes the loop.
+const RUN = { 'run-build-test.sh': BAD, 'run--build.sh': 'echo hi', 'run--test.sh': 'echo hi', 'run-build-build.sh': 'echo hi', 'run-test-test.sh': 'echo hi', 'run-test-build.sh': 'echo hi' };
+deny('for stage in build test; do done_count=0; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo done; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while a real `done` still closes the loop: a name assigned after it is not carried.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R1-B3): the scan's text starts in the loop's word list, so a line-start `done` matched the first WORD: `for state in done pending` closed at once and `previous` was not carried.
+deny('for state in done pending; do bash "run-$previous-$state.sh"; previous=$state; done', { 'run-done-pending.sh': BAD, 'run--done.sh': 'echo hi', 'run--pending.sh': 'echo hi', 'run-done-done.sh': 'echo hi', 'run-pending-pending.sh': 'echo hi', 'run-pending-done.sh': 'echo hi' });
+// Failure caught (#1386 R1-B1): a `done` before a closing quote (a loop inside `bash -c '…'`) no longer closed the loop, so the parent's later `dest=$dest.log` counted as carried and the harmless copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R1-B4): a `done` in quoted text (`echo "phase complete; done with checks"`) or a `done)` case label ended the scan, so `previous` was not carried and the second pass's
+// script `run-build-test.sh` was run unjudged. A `done` closes only at the loop's own quoting level, and inside a case a `done)` / `done|` is a label.
+deny('for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo "$(date) done with $stage"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
+allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R2-B1): a loop inside `$(…)` raised the depth, but its `done` (inside the substitution) was skipped, so the outer `done` did not close the loop and `previous=$stage`
+// after it counted as carried: the harmless script run was refused.
+allow('for stage in build test; do echo "$(for x in a b; do echo "$x"; done)"; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R2-B2): an apostrophe in a `#` comment opened a quote, so the real `done` on the next line was skipped and the same harmless run was refused.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; # don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... and a `done` inside a comment does not close the loop.
+deny('for stage in build test; do # all done; really\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R2-B3): the word `case` in a message opened a case, so the real `done | sort` read as a case label and the parent's `dest=$dest.log` counted as carried: the copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "test case passed: $dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R3-B1): a `#` after an escaped blank (`issue\ #123`, one word) was read as a comment, so the real `done` after it was skipped and the harmless run was refused.
+allow('for stage in build test; do echo issue\\ #123; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R3-B2): a `case` right after `if` opened no case, so its `done)` label closed the loop and `previous` was not carried: the script run was not judged.
+deny('for stage in build test; do if case $mode in\ndone) true;;\nesac; then :; fi; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-S1): a `done` in command position inside a `#` comment closed the loop (the comment's own level is what stops it).
+deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-F1): a comment inside backticks ran past the closing backtick, so the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R4-B1): a `#` right after a case label's `)` was not read as a comment, so the apostrophe in `# don't rebuild` opened a quote, the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do case $stage in build)# don\'t rebuild\n:;; esac; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
