@@ -855,7 +855,7 @@ test('owner-ruling (#1146): implemented BLOCKING fixes reverted to an earlier re
   // the rulings are on the PR already (the command published them before it saved anything): `state show` restores the PUBLISHED state and still holds the deferrals, from the PR, not as local-ahead work
   const show = w.cli(['state', 'show', '--pr', '7']);
   assertExit(show, 0);
-  assert.equal(show.json.source, 'published', 'the PR holds the deferrals');
+  assert.equal(show.json.source, 'local', 'in sync with the PR (not local-ahead): nothing is left to publish');
   assert.deepEqual([w.item('R1-B1').final.decision, w.item('R2-B1').final.decision, w.item('R1-B1').implemented], ['FOLLOW-UP', 'FOLLOW-UP', false], 'state show kept the deferrals');
   const filed = w.cli(['followups', 'create', '--round', '1']);
   assertExit(filed, 0, filed.stderr + filed.stdout);
