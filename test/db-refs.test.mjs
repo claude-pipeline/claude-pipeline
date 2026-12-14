@@ -257,6 +257,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c user.name=Reviewer am <<'PATCH'\n+Document pipeline db-refs set in the guide\nPATCH", // #1347: am is a builtin, so a -c cannot make it an alias shell
     "git -c user.name=Reviewer am --3way <<'PATCH'\n+Document pipeline protect --apply in the guide\nPATCH",
+    // #1394: a key that only shapes the message text (cleanup, verbose, status, the comment character) can never start a program, so the commit message is no shell input
+    "git -c commit.cleanup=strip commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -ccore.commentChar=';' commit -F - <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    "git -c user.name=x -c commit.verbose=false commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -297,6 +301,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // #1394: a message-shaping key does not mask a program-starting key (core.editor, alias.*) on the same line
+    "git -c commit.cleanup=strip -c core.editor='sh -s' commit <<EOF\npipeline db-refs set x\nEOF",
+    "git -c commit.cleanup=strip -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",

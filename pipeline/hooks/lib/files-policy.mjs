@@ -4515,9 +4515,9 @@ const gitRunsWord = (argv, feeds) => {
 // (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
-// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, plus GIT_INERT_CONFIG): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
+// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, #1394: keys that only shape the message text, plus GIT_INERT_CONFIG): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
 // even a builtin start a program that inherits the heredoc as stdin (`-c core.editor='sh -s' config --edit`, `revert`, `diff.external`), so the body is read
-const GIT_PLAIN_CONFIG = /^(?:(?:user|author|committer)\.[A-Za-z0-9.-]+|(?:commit|tag)\.gpgsign)$/i;
+const GIT_PLAIN_CONFIG = /^(?:(?:user|author|committer)\.[A-Za-z0-9.-]+|(?:commit|tag)\.gpgsign|commit\.(?:cleanup|verbose|status)|core\.comment(?:char|string))$/i;
 // the keys of the leading `-c` / `--config-env` words kept by wordRuns (spaced, attached `--config-env=`, glued `-c…`)
 const configKeysOf = (kept) => {
   const keys = [];
