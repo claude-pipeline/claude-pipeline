@@ -228,6 +228,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     '(sh -n < ci/check.sh) && git -C "$(git rev-parse --show-toplevel)" -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
     '(sh -n < ci/check.sh | cat) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
     '(sh -n < ci/check.sh) | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    // R1-B3 / R1-B4 / R1-F1: the finished runner before git stays proven whatever follows git or leads the line (an `if`, a `find`, the `[` test builtin: the base predicate only read the joins between the runner and git)
+    'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; if test -s matches.txt; then echo found; fi',
+    'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; find docs -name README.md',
+    '[ -f ci/check.sh ] && sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    '[ -f ci/check.sh ] && sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; [ -s matches.txt ] && echo found',
     // #1350: `timeout` / `nice` keep git's stdout on the terminal and run it once in the foreground, so a later command still has nothing of it to read
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout -k 5 30 git grep -h -o 'pipeline protect --apply' docs; git status --short",

@@ -4484,7 +4484,8 @@ const feedsFrom = (cmds, c, feeds, raw) => {
   if (at < 0 || !flat(c)) return true;
   // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts (#1369 #1356: finishedBefore, a pipeline or a subshell group the line's joins have ended)
   const done = finishedBefore(cmds, at);
-  const finished = (r, j) => j < at && done(r);
+  // (R1-B3 / R1-B4 / R1-F1: the base predicate stays as a fallback, so a line main allows is never denied by finishedBefore's whole-line gate; either one proving the runner finished is enough)
+  const finished = (r, j) => j < at && (done(r) || (flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''))));
   if (!cmds.some((r, j) => j !== at && feedsShell([r]) && !finished(r, j))) return false;
   // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
   const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) || (r.op === '<&' && String(r.fd) === '1'));
