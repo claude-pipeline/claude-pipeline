@@ -19,7 +19,6 @@ import {
   DARWIN_TZ_SOURCES, applyLaunchd, applySchedule, detectTimezone, findOnPath, scheduleLabel, scheduleLine, scheduleMarker, schedulePlist,
   systemCrontab, systemLaunchctl,
 } from './schedule.mjs';
-import { UPSTREAM_HOST, UPSTREAM_REPO } from './upstream.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 export const AUTO_UPDATE_NAME = 'auto-update';
@@ -141,7 +140,8 @@ export const runSchedule = guarded(async (rest, ctx = {}) => {
 // ---- the kick: a merged pipeline-repo PR starts the installed job right away (called by commands/merge.mjs and lib/queue-sweep.mjs) ----
 // The scheduled auto-update (the LaunchAgent above) runs every 15 minutes, so a PR of the pipeline's
 // own repo that has just merged would wait up to 15 minutes to reach this Mac. This starts that same job right after the merge instead.
-//  - only for a merged PR of UPSTREAM_REPO, on macOS, when the owner already installed the LaunchAgent (its plist exists); anything else does nothing.
+//  - only for a merged PR of UPSTREAM_REPO (the CALLER decides, `upstream`: lib/upstream.mjs isUpstreamRepo; this module must not import upstream.mjs, because
+//    the installer's import graph reaches it and an older installer is run against a newer checkout by `update`), on macOS, when the owner already installed the LaunchAgent (its plist exists); anything else does nothing.
 //    Linux/WSL (cron) has no job to start on demand: out of scope, it waits for its next scheduled run as before. Native Windows has no scheduled job at all
 //    (`update schedule --install` is unsupported-platform there): its update stays a manual `pipeline update`.
 //  - it only STARTS the owner-installed job (`launchctl kickstart`, without -k, so a run in progress is never killed). It never runs `pipeline update`
@@ -174,9 +174,6 @@ export const WAITER_SCRIPT = [
   'exit "$st"',
 ].join('\n');
 
-// The repository must be the upstream one ON github.com: the same owner/name on another host (gh can resolve a GitHub Enterprise server) is another repository.
-export const isUpstreamRepo = (slug, host) => typeof slug === 'string' && slug.toLowerCase() === UPSTREAM_REPO.toLowerCase() && typeof host === 'string' && host.toLowerCase() === UPSTREAM_HOST;
-
 const detachedSpawn = (file, args) => {
   const child = spawn(file, args, { detached: true, stdio: 'ignore' });
   child.on('error', () => {}); // a missing /bin/sh must not become an unhandled 'error' event
@@ -186,11 +183,11 @@ const detachedSpawn = (file, args) => {
 
 // -> 'scheduled' | 'skipped:not-upstream' | 'skipped:not-darwin' | 'skipped:not-installed' | 'failed'. Never throws.
 export function kickAutoUpdate({
-  repo, host, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), env = process.env, existsFn = existsSync,
+  upstream, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), env = process.env, existsFn = existsSync,
   spawnFn = detachedSpawn,
 }) {
   try {
-    if (!isUpstreamRepo(repo, host)) return 'skipped:not-upstream';
+    if (upstream !== true) return 'skipped:not-upstream';
     if (platform !== 'darwin') return 'skipped:not-darwin';
     if (!existsFn(autoUpdatePlistPath(userHome))) return 'skipped:not-installed';
     if (!Number.isInteger(pid) || pid < 1 || !Number.isInteger(uid) || uid < 0) return 'failed';
@@ -202,13 +199,13 @@ export function kickAutoUpdate({
   }
 }
 
-// A command result ({ exitCode, output }) that says the PR merged gets ONE added field, `updateKick`; any other result is returned as it is. `repo` is the PR's
-// repository as gh resolved it, { slug, host } (or a function returning it, read inside the try so a failing gh lookup cannot touch the result). Never throws; the exit code and every other field stay.
-export function withUpdateKick(result, { repo, ...seams } = {}) {
+// A command result ({ exitCode, output }) that says the PR merged gets ONE added field, `updateKick`; any other result is returned as it is. `upstream` says whether the PR's
+// repository is the pipeline's own (isUpstreamRepo of lib/upstream.mjs, true only for a boolean true), or is a function returning that (read inside the try so a failing gh lookup cannot touch the result). Never throws; the exit code and every other field stay.
+export function withUpdateKick(result, { upstream, ...seams } = {}) {
   try {
     if (result?.output?.merged !== true || result.output.dryRun === true) return result; // (a dry run never merges, so never kicks)
-    const found = typeof repo === 'function' ? repo() : repo;
-    return { ...result, output: { ...result.output, updateKick: kickAutoUpdate({ repo: found?.slug, host: found?.host, ...seams }) } };
+    const isUpstream = typeof upstream === 'function' ? upstream() : upstream;
+    return { ...result, output: { ...result.output, updateKick: kickAutoUpdate({ upstream: isUpstream, ...seams }) } };
   } catch {
     return result?.output?.merged === true ? { ...result, output: { ...result.output, updateKick: 'failed' } } : result;
   }

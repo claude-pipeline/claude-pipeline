@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { run as update } from '../pipeline/commands/update.mjs';
 import { AUTO_UPDATE_ARGS, AUTO_UPDATE_LABEL, DEFAULT_EVERY, EVERY_CHOICES, WAITER_SCRIPT, autoUpdateRemove, cronExpression, kickAutoUpdate, parseEvery, withUpdateKick } from '../pipeline/lib/update-schedule.mjs';
 import { scheduleLine, scheduleMarker, schedulePlist } from '../pipeline/lib/schedule.mjs';
-import { UPSTREAM_REPO } from '../pipeline/lib/upstream.mjs';
+import { UPSTREAM_REPO, isUpstreamRepo } from '../pipeline/lib/upstream.mjs';
 
 const made = [];
 process.on('exit', () => { for (const d of made) rmSync(d, { recursive: true, force: true }); });
@@ -378,7 +378,7 @@ const mergedResult = (over = {}) => ({ exitCode: 0, output: { ok: true, merged: 
 
 test('a merged PR of the pipeline repo on a Mac with the job installed spawns ONE waiter for the merge process (else the update waits up to 15 minutes)', () => {
   const k = kickSeams();
-  const out = withUpdateKick(mergedResult(), { repo: { slug: 'Claude-Pipeline/claude-pipeline', host: 'GitHub.com' }, ...k });
+  const out = withUpdateKick(mergedResult(), { upstream: isUpstreamRepo('Claude-Pipeline/claude-pipeline', 'GitHub.com'), ...k });
   assert.equal(out.output.updateKick, 'scheduled');
   assert.equal(out.exitCode, 0);
   assert.equal(out.output.merged, true);
@@ -396,7 +396,7 @@ test('a merged PR of the pipeline repo on a Mac with the job installed spawns ON
 test('another repo, a dry run, a PR that did not merge, a Linux machine and a Mac without the job spawn nothing (no launchd call for machines that never opted in)', () => {
   const none = (result, repo, over = {}) => {
     const k = kickSeams(over);
-    const out = withUpdateKick(result, { repo, ...k });
+    const out = withUpdateKick(result, { upstream: isUpstreamRepo(repo.slug, repo.host), ...k });
     assert.equal(k.spawned.length, 0);
     return out;
   };
@@ -415,15 +415,15 @@ test('another repo, a dry run, a PR that did not merge, a Linux machine and a Ma
 
 test('a spawn or repo lookup that throws leaves the merge result merged and exit 0 (a kick failure must not turn a done merge into a failed one)', () => {
   const boom = () => { throw new Error('spawn EAGAIN'); };
-  const a = withUpdateKick(mergedResult(), { repo: { slug: UPSTREAM_REPO, host: 'github.com' }, ...kickSeams({ spawnFn: boom }) });
+  const a = withUpdateKick(mergedResult(), { upstream: true, ...kickSeams({ spawnFn: boom }) });
   assert.equal(a.output.updateKick, 'failed');
   assert.equal(a.exitCode, 0);
   assert.equal(a.output.merged, true);
   assert.equal(a.output.mergeSha, 'c'.repeat(40));
-  const b = withUpdateKick(mergedResult(), { repo: boom, ...kickSeams() });
+  const b = withUpdateKick(mergedResult(), { upstream: boom, ...kickSeams() });
   assert.equal(b.output.updateKick, 'failed');
   assert.equal(b.exitCode, 0);
-  assert.equal(kickAutoUpdate({ repo: UPSTREAM_REPO, host: 'github.com', ...kickSeams({ pid: 0 }) }), 'failed');
+  assert.equal(kickAutoUpdate({ upstream: true, ...kickSeams({ pid: 0 }) }), 'failed');
 });
 
 test('the waiter script parses, polls the pid with kill -0 and gives up after 300 polls (a waiter that never ends would pile up)', { skip: process.platform === 'win32' }, () => {

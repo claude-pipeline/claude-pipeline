@@ -20,6 +20,7 @@ import { gitCommonDir } from './repo.mjs';
 import { loadMachineConfig } from './stacks/config.mjs';
 import { stackFiles, stacksRoot } from './stacks/paths.mjs';
 import { kickAutoUpdate } from './update-schedule.mjs';
+import { isUpstreamRepo } from './upstream.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 const msg = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 300);
@@ -211,7 +212,7 @@ export async function sweepRepo({
       // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-schedule.mjs, the kick section); never throws, never changes the result.
       // (a re-queue whose confirm read found the PR merged ends the record merged, but settleRecord still calls it `requeued`)
       const mergedNow = outcome === 'merged' || (outcome === 'requeued' && settled?.terminal === 'merged');
-      const updateKickResult = mergedNow ? kickAutoUpdate({ repo: ident.repo, host: ident.host, ...updateKick }) : undefined;
+      const updateKickResult = mergedNow ? kickAutoUpdate({ upstream: isUpstreamRepo(ident.repo, ident.host), ...updateKick }) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,
         ...(terminal ? { terminal } : {}), ...(hold ? { hold } : {}), ...(position !== undefined && position !== null ? { position } : {}),
