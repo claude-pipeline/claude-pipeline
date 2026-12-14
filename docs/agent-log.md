@@ -529,3 +529,4 @@ full record.
 - 2026-12-14 · #1373 · A merged pipeline PR starts this Mac's auto-update right away · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 1449 runs (464 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 9 · arbiter 9 (fix-verify 4, opus 7) · blocked · Codex 7d: 1451 runs (464 high)
 - 2026-12-14 · #1379 · Guard: Homebrew setup by full path and printing to the screen are no longer refused (#1218, #1238) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 4) · blocked · Codex 7d: 1458 runs (465 high)
+- 2026-12-14 · #1378 · Guard: a cd into each loop folder is no longer refused (#694 part, #1381) · risk high · rounds 6 · arbiter 6 (opus 5) · awaiting-owner-merge · Codex 7d: 1459 runs (464 high)
