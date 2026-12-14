@@ -390,6 +390,24 @@ test('a merged entry ends the record, tells the owner and does not restore the l
   assert.match(w.said[0], /PR #7 merged through the merge queue/);
 });
 
+test('a PR of the pipeline repo that merged through the queue starts the auto-update; another repo\'s does not (queue-merged PRs would wait 15 minutes)', async () => {
+  const spawned = [];
+  const seams = { platform: 'darwin', pid: 4242, uid: 501, userHome: '/Users/example', env: { PIPELINE_PRUNE_LOG_DIR: '/Users/example/logs' }, existsFn: () => true, spawnFn: (file, args) => { spawned.push([file, ...args.slice(2)]); } };
+  const merged = () => stub({ states: [st({ state: 'MERGED', mergeSha: 'c'.repeat(40) })] });
+  const upstream = Object.assign(merged(), { repo: () => ({ slug: 'claude-pipeline/claude-pipeline', host: 'github.com' }) });
+  const root = repoDir();
+  entryRecord(root);
+  const out = await sweep(root, world(), upstream, { updateKick: seams });
+  assert.equal(out.settled[0].outcome, 'merged');
+  assert.equal(out.settled[0].updateKick, 'scheduled');
+  assert.deepEqual(spawned, [['/bin/sh', 'sh', '4242', '501', 'com.claude-pipeline.auto-update', '/Users/example/logs/cron-auto-update.log']]);
+  const other = repoDir();
+  entryRecord(other);
+  const out2 = await sweep(other, world(), merged(), { updateKick: seams });
+  assert.equal(out2.settled[0].updateKick, 'skipped:not-upstream');
+  assert.equal(spawned.length, 1, 'nothing more was spawned');
+});
+
 // ---- the LaunchAgent ---------------------------------------------------------------------------------------------------------------------------------
 
 function launchd(loaded = new Set()) {
@@ -408,6 +426,23 @@ const machine = () => {
   return { userHome, home: join(userHome, '.claude'), env: { PIPELINE_PRUNE_LOG_DIR: join(userHome, 'logs'), PATH: '' } };
 };
 const base = (m, over = {}) => ({ home: m.home, env: m.env, userHome: m.userHome, platform: 'darwin', uid: 501, nodePath: '/opt/node/bin/node', which: (c) => `/opt/bin/${c}`, tzFn: () => 'Asia/Manila', ...over });
+
+test('a re-queue that the confirm read finds already merged also starts the auto-update (the record ends merged, the owner is told, and no later sweep sees it again)', async () => {
+  const spawned = [];
+  const seams = { platform: 'darwin', pid: 4242, uid: 501, userHome: '/Users/example', env: { PIPELINE_PRUNE_LOG_DIR: '/Users/example/logs' }, existsFn: () => true, spawnFn: (file, args) => { spawned.push([file, ...args.slice(2, 5)]); } };
+  const root = repoDir();
+  const w = world();
+  entryRecord(root);
+  const gh = Object.assign(stub({ states: [st(), st({ state: 'MERGED', mergeSha: 'c'.repeat(40) })], events: [[addedAt(), removedAt('failed_checks')]] }), {
+    repo: () => ({ slug: 'claude-pipeline/claude-pipeline', host: 'github.com' }),
+  });
+  const out = await sweep(root, w, gh, { updateKick: seams });
+  assert.equal(out.settled[0].outcome, 'requeued');
+  assert.equal(readQueueRecord(root, 7).terminal, 'merged');
+  assert.match(w.said[0], /PR #7 merged through the merge queue/);
+  assert.equal(out.settled[0].updateKick, 'scheduled');
+  assert.deepEqual(spawned, [['/bin/sh', 'sh', '4242', '501']]);
+});
 
 test('the LaunchAgent: installed with a 10-minute interval and RunAtLoad, then unchanged, reported healthy, and removed', () => {
   const m = machine();

@@ -17,6 +17,8 @@ export { removeTree };
 
 export const UPSTREAM_HOST = 'github.com';
 export const UPSTREAM_REPO = 'claude-pipeline/claude-pipeline';
+// The repository must be the upstream one ON github.com: the same owner/name on another host (gh can resolve a GitHub Enterprise server) is another repository.
+export const isUpstreamRepo = (slug, host) => typeof slug === 'string' && slug.toLowerCase() === UPSTREAM_REPO.toLowerCase() && typeof host === 'string' && host.toLowerCase() === UPSTREAM_HOST;
 export const UPSTREAM_URL = 'https://github.com/claude-pipeline/claude-pipeline';
 
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
