@@ -801,6 +801,10 @@ const BYPASS_DENY = [
   ['git --config-env push.default=V push'],
   ['K=remote.origin.push; git --config-env=$K=V push'],
   ['git --config-env=${K:-remote.origin.push}=V push'],
+  // #1344 #1376: a --config-env key built at run time is refused like a -c one (whether it sets core.hooksPath cannot be verified)
+  ['git --config-env=$K=V push origin agent/x'],
+  ['git --config-env $K=V push origin agent/x'],
+  ['git --config-env=${UNSET_K}=V push origin agent/x'],
   // in-line aliases
   ['git config alias.p push && git p origin main'],
   ['git -c alias.p=push p origin main'],
@@ -914,6 +918,7 @@ const BYPASS_ALLOW = [
   ['git -c push.default=simple push'],
   ['git -c push.followTags=true push'],
   ['git --config-env=user.name=NAME push'], // #706: a harmless --config-env key leaves a bare push as it was
+  ['git --config-env=user.name=NAME push origin agent/x'], // #1344: a literal key is still verified, only a run-time one is refused
   ['git --config-env push.followTags=V push'],
   ['git --config-env=push.default=V push -u origin agent/x'], // an explicit destination does not depend on the key
   // cp #661: other keys, reads and ordinary pushes stay open

@@ -774,7 +774,9 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
     // cp #661: no override of core.hooksPath (-c in any key casing, --config-env, GIT_CONFIG_* env); --no-verify is refused in pushReading
     const hooksKey = g.configs.find((c) => HOOKS_KEY(c.key));
     if (hooksKey || g.configEnvKeys.some(HOOKS_KEY)) return deny(hooksPushReason(hooksKey ? '-c' : '--config-env'));
-    if (g.configs.some((c) => DYNAMIC.test(c.key))) return deny('a -c key on this push is built at run time, so whether it sets core.hooksPath (the repository\'s git hooks) cannot be verified. Write the key out.');
+    // (#1344 #1376: a --config-env key built at run time is as unverifiable as a -c one)
+    const dynamicOpt = g.configs.some((c) => DYNAMIC.test(c.key)) ? '-c' : g.configEnvKeys.some((k) => DYNAMIC.test(k)) ? '--config-env' : null;
+    if (dynamicOpt) return deny(`a ${dynamicOpt} key on this push is built at run time, so whether it sets core.hooksPath (the repository\'s git hooks) cannot be verified. Write the key out.`);
     const envWhy = envHooksPathReason(env, ctx);
     if (envWhy) return deny(envWhy);
     // #706: a --config-env key is a -c config whose value (an env var's content) is unknown, so push.default there is risky whatever it holds
