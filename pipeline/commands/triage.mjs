@@ -385,6 +385,7 @@ function lightLaneLocked(n, root) {
 const OWNER_TEXT_MAX = 1000;
 
 // The dialogs that recommended a dismissal, by variant: the decision a click on the recommended option records, and the recommendation the click-time recheck asks again (rule 4 does not depend on which reject code).
+const SECOND_REVIEW_ROW = 'Second review said ACCEPT for '; // the row the ruling dialog adds for a forced second-review ACCEPT (read back by the click recheck)
 const CLAIMS = Object.freeze({
   'ruling-v2-follow-up': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'minor-later' },
   'ruling-v2-follow-up-any': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'fix-separately' },
@@ -475,6 +476,10 @@ async function ownerRuling(rest, ctx) {
             else if (nowPrHead !== askedPrHead) moved = `the PR head on GitHub moved from ${askedPrHead.slice(0, 12)} to ${nowPrHead.slice(0, 12)} since Claude recommended this, so the code it checked may have changed`;
           }
         }
+        // cp #1413: a forced second-review ACCEPT the dialog did not name (the second review ran after it was issued, or the item is a cached copy of one) was not part of the question the owner answered
+        const disclosed = issuedAt?.ok === true ? String(issuedAt.ask.dialog?.question ?? '').split('\n').filter((l) => l.startsWith(SECOND_REVIEW_ROW)).flatMap((l) => l.slice(SECOND_REVIEW_ROW.length).split(';')[0].split(', ')) : null;
+        const undisclosed = disclosed === null ? [] : waiting.filter((i) => isSecondReviewForcedAccept(i) && !disclosed.includes(i.id)).map((i) => i.id);
+        if (moved === null && undisclosed.length > 0) moved = `a second review has since forced ACCEPT for ${undisclosed.join(', ')} and the dialog did not say so`;
         return { variant: r.ask.variant, waiting, stale: moved ?? recommendationRefusal({ root, config, state, items: waiting, recommend: claim.recommend, code: claim.code }) };
       });
       if (checks.every((c) => c.stale !== null)) {
@@ -1090,7 +1095,7 @@ async function rulingRequest(rest, ctx) {
     // The question: one summary row per item, then exactly the printed line (presentedRuling reads the LAST line, so the rows bind nothing and the owner sees what is asked).
     // cp #1413: a second review's forced ACCEPT is overruled by a differing recommendation, so the dialog says both (fixed text and ids only; the row must not start with the recommendation row's prefix, the installed check counts those).
     const forcedIds = recommended && values.recommend !== 'accept' ? items.filter(isSecondReviewForcedAccept).map((i) => i.id) : [];
-    const forcedRow = forcedIds.length > 0 ? [`Second review said ACCEPT for ${forcedIds.join(', ')}; Claude's recommendation below differs, so both are shown for you to choose.`] : [];
+    const forcedRow = forcedIds.length > 0 ? [`${SECOND_REVIEW_ROW}${forcedIds.join(', ')}; Claude's recommendation below differs, so both are shown for you to choose.`] : [];
     const block = [...items.map(summaryRow), ...forcedRow, ...(recommended ? [rulingWhyRow(values.recommend, values.why)] : []), line].join('\n');
     const built = rulingAsk({ repo: slug, pr, ids: items.map((i) => i.id), line: block, variant: variantNow });
     const parts = built !== null && heads !== null ? { ...built, ...heads } : built;
