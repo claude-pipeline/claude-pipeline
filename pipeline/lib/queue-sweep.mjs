@@ -19,7 +19,7 @@ import { canon, createQueueRoute, isDir, recheckGatedRecorded, recheckOwnerGo, r
 import { gitCommonDir } from './repo.mjs';
 import { loadMachineConfig } from './stacks/config.mjs';
 import { stackFiles, stacksRoot } from './stacks/paths.mjs';
-import { kickAutoUpdate } from './update-kick.mjs';
+import { kickAutoUpdate } from './update-schedule.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 const msg = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 300);
@@ -208,7 +208,7 @@ export async function sweepRepo({
         continue;
       }
       const { outcome, terminal, hold, position, message, why, removal } = res;
-      // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-kick.mjs); never throws, never changes the result.
+      // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-schedule.mjs, the kick section); never throws, never changes the result.
       const updateKickResult = outcome === 'merged' ? kickAutoUpdate({ repo: ident.repo, ...updateKick }) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,

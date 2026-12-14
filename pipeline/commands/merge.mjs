@@ -35,7 +35,7 @@ const trustedBranchOf = (gate) => (typeof gate?.trustedBranch === 'string' && ga
 import { QueueUnreadable, clearSessionHold, endRecord, guardLinks, guardQueuedCapMs, guardRerunGraceMs, holdOnSignal, predatesQueueMessage, queueCatchUpState, queueModeFor, readQueueRecord, recordOwnsHold, recordedHold, recoverQueuedLift, repeatedFailure, restoreHoldLabel, setHold, settleGuardStatuses, SAME_FAILURE_MESSAGE } from '../lib/merge-queue.mjs';
 import { approvalGapSince, createQueueRoute, queueTiming, isDefaultMergeCommand, gateFreshSince, recheckGated, recheckOwnerGo, restoreHoldOnTerminal } from '../lib/queue-route.mjs';
 import { bestEffortSweep, defaultNotify } from '../lib/queue-sweep.mjs';
-import { withUpdateKick } from '../lib/update-kick.mjs';
+import { withUpdateKick } from '../lib/update-schedule.mjs';
 import { checkHolds, holdBeforeUpdate, holdGate, holdGateFrom, holdsConfigured, queuedBehindFrom, queuedBehindRefusal, recordSuccessor, releaseHold, unreleasedWarning } from '../lib/merge-hold.mjs';
 
 export const meta = {
@@ -152,7 +152,7 @@ export const run = guarded(async (argv, ctx) => {
   const root = resolveRepo(values, ctx);
   const { config } = await requireConfig(root);
   const gh = createGitHub({ cwd: root, env: ctx.env });
-  // A merged pipeline-repo PR starts this Mac's scheduled auto-update right away (lib/update-kick.mjs; adds the one `updateKick` field, never changes the outcome).
+  // A merged pipeline-repo PR starts this Mac's scheduled auto-update right away (lib/update-schedule.mjs, the kick section; adds the one `updateKick` field, never changes the outcome).
   const kicked = async (outcome) => withUpdateKick(await outcome, { repo: () => gh.repo().slug, ...(ctx.updateKick ?? {}) });
 
   // Other queued PRs of this repo are carried on first (best effort: a failure is logged, never changes this merge). The dry run writes nothing, so it does not sweep;

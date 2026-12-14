@@ -9,9 +9,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run as update } from '../pipeline/commands/update.mjs';
-import { AUTO_UPDATE_ARGS, AUTO_UPDATE_LABEL, DEFAULT_EVERY, EVERY_CHOICES, autoUpdateRemove, cronExpression, parseEvery } from '../pipeline/lib/update-schedule.mjs';
+import { AUTO_UPDATE_ARGS, AUTO_UPDATE_LABEL, DEFAULT_EVERY, EVERY_CHOICES, WAITER_SCRIPT, autoUpdateRemove, cronExpression, kickAutoUpdate, parseEvery, withUpdateKick } from '../pipeline/lib/update-schedule.mjs';
 import { scheduleLine, scheduleMarker, schedulePlist } from '../pipeline/lib/schedule.mjs';
-import { WAITER_SCRIPT, kickAutoUpdate, withUpdateKick } from '../pipeline/lib/update-kick.mjs';
 import { UPSTREAM_REPO } from '../pipeline/lib/upstream.mjs';
 
 const made = [];
