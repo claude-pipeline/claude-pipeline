@@ -229,3 +229,11 @@ allow('for stage in build test; do bash "run-$previous-$stage.sh"; done; previou
 deny('for state in done pending; do bash "run-$previous-$state.sh"; previous=$state; done', { 'run-done-pending.sh': BAD, 'run--done.sh': 'echo hi', 'run--pending.sh': 'echo hi', 'run-done-done.sh': 'echo hi', 'run-pending-pending.sh': 'echo hi', 'run-pending-done.sh': 'echo hi' });
 // Failure caught (#1386 R1-B1): a `done` before a closing quote (a loop inside `bash -c '…'`) no longer closed the loop, so the parent's later `dest=$dest.log` counted as carried and the harmless copy was refused.
 allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R1-B4): a `done` in quoted text (`echo "phase complete; done with checks"`) or a `done)` case label ended the scan, so `previous` was not carried and the second pass's
+// script `run-build-test.sh` was run unjudged. A `done` closes only at the loop's own quoting level, and inside a case a `done)` / `done|` is a label.
+deny('for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo "$(date) done with $stage"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
+allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
