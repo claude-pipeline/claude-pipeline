@@ -191,7 +191,7 @@ export function kickAutoUpdate({
     if (platform !== 'darwin') return 'skipped:not-darwin';
     if (!existsFn(autoUpdatePlistPath(userHome))) return 'skipped:not-installed';
     if (!Number.isInteger(pid) || pid < 1 || !Number.isInteger(uid) || uid < 0) return 'failed';
-    const logFile = path.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`); // (where `update schedule --install` points the plist's log)
+    const logFile = path.posix.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`); // (POSIX: the waiter only runs on darwin; where `update schedule --install` points the plist's log)
     spawnFn('/bin/sh', ['-c', WAITER_SCRIPT, 'sh', String(pid), String(uid), AUTO_UPDATE_LABEL, logFile]);
     return 'scheduled';
   } catch {

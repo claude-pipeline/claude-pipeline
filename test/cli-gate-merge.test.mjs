@@ -127,7 +127,7 @@ test('merge: runs the configured command with the approved pr and head, then exi
   assertExit(s.gate(), 0);
   const r = s.merge();
   assertExit(r, 0);
-  assert.deepEqual(r.json, { ok: true, merged: true, mergeSha: MERGE_SHA });
+  assert.deepEqual(r.json, { ok: true, merged: true, mergeSha: MERGE_SHA, updateKick: 'skipped:not-upstream' });
   assert.deepEqual(s.mergeCalls(), [`${PR} ${s.head}`]);
   assert.ok(!s.fake.lines().some((l) => l.includes('--disable-auto')));
 });
@@ -214,7 +214,7 @@ test('merge: with production configured it merges without any deployments call a
   assertExit(s.gate(), 0);
   const r = s.merge();
   assertExit(r, 0);
-  assert.deepEqual(r.json, { ok: true, merged: true, mergeSha: MERGE_SHA });
+  assert.deepEqual(r.json, { ok: true, merged: true, mergeSha: MERGE_SHA, updateKick: 'skipped:not-upstream' });
   assert.deepEqual(s.mergeCalls(), [`${PR} ${s.head}`]);
   assert.equal(existsSync(join(s.repo.dir, '.review', 'prod-before.json')), false);
   const lines = s.fake.lines();
