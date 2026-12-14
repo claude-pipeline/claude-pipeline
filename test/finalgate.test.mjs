@@ -245,7 +245,7 @@ test('waitForMerge: with a log, one "waiting" line per heartbeat (not per poll) 
 });
 
 test('waitForMerge: a blocker found on an OPEN poll ends the wait at once; MERGED is never second-guessed', async () => {
-  const gh = fakeGh([{ state: 'OPEN', labels: [] }, { state: 'OPEN', labels: [{ name: 'needs-human' }] }, { state: 'OPEN' }, { state: 'MERGED', mergeCommit: { oid: 'abc' } }]);
+  const gh = fakeGh([{ state: 'OPEN', labels: [] }, { state: 'OPEN', labels: [{ name: 'needs-human' }] }, { state: 'MERGED', mergeCommit: { oid: 'abc' } }]);
   const seen = [];
   const blockers = async (view) => {
     seen.push(view.labels.length);
@@ -255,6 +255,8 @@ test('waitForMerge: a blocker found on an OPEN poll ends the wait at once; MERGE
   assert.deepEqual(r, { state: 'blocked', problems: ['blocking label(s): needs-human'] });
   assert.deepEqual(seen, [0, 1]);
   assert.deepEqual(gh.calls[0].fields, ['state', 'mergeCommit', 'labels']);
+  // Failure caught (#888 review): a label / pause blocker waited behind a second PR read before the caller could disarm auto-merge; only the tip-moved problem earns that read.
+  assert.equal(gh.calls.length, 2, 'a non-tip blocker returns at once: no re-read');
 
   const merged = fakeGh([{ state: 'MERGED', mergeCommit: { oid: 'abc' }, labels: [{ name: 'needs-human' }] }]);
   const never = async () => { throw new Error('blockers must not run for a merged PR'); };
@@ -264,7 +266,7 @@ test('waitForMerge: a blocker found on an OPEN poll ends the wait at once; MERGE
 // Failure caught (#888): the PR's own auto-merge lands between the state read and the blockers' base-tip read, the tip check sees the PR's own merge commit as "main moved",
 // and the wait ends 'blocked' on a PR that just merged (abandonMerge then disables auto-merge on it and can report not-merged if GitHub's state lags).
 test('waitForMerge: a blocker found on a poll whose re-read now says MERGED / CLOSED ends merged / closed (the PR\'s own merge moved the tip); a failed re-read stays blocked', async () => {
-  const blockers = async () => ['main moved since the check (aaaaaaaa → bbbbbbbb): scan again'];
+  const blockers = async () => Object.assign(['main moved since the check (aaaaaaaa → bbbbbbbb): scan again'], { tipMoved: true });
   const gh = fakeGh([{ state: 'OPEN', labels: [] }, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]);
   assert.deepEqual(await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'merged', mergeSha: 'own-merge' });
   assert.deepEqual(gh.calls[1].fields, ['state', 'mergeCommit']);

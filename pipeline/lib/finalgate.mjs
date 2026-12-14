@@ -1407,7 +1407,10 @@ export function waitBlockers(gh, { base = null, exemptHold = false, evaluated = 
     if (base !== null && view?.baseRefOid !== base) problems.push(`PR base is now ${short(view?.baseRefOid)}, the merge was evaluated on ${short(base)}`);
     if (evaluated !== null && head !== null) {
       const moved = baseTipProblem({ gh, evaluated, head, branch: view?.baseRefName });
-      if (moved !== null) problems.push(moved);
+      if (moved !== null) {
+        problems.push(moved);
+        problems.tipMoved = true;
+      }
     }
     const blocking = validLabels(view?.labels) ? withoutHold(blockingLabelsOf(view.labels), exemptHold) : [];
     if (!validLabels(view?.labels)) problems.push('PR labels could not be read (labels is missing or malformed)');
@@ -1459,15 +1462,18 @@ export async function waitForMerge({ gh, pr, waitMs, pollMs, now = Date.now, sle
           problems = [`could not check for blockers: ${String(err?.message ?? err)}`];
         }
         if (problems.length > 0) {
-          // The PR's own auto-merge can land between the state read above and the blockers' base-tip read (which then sees the PR's own merge commit as a moved tip): look again before calling it blocked. A failed re-read keeps 'blocked'.
-          let again = null;
-          try {
-            again = gh.prView(pr, ['state', 'mergeCommit']);
-          } catch {
-            again = null;
+          // The PR's own auto-merge can land between the state read above and the blockers' base-tip read (which then sees the PR's own merge commit as a moved tip): for that
+          // problem only (`problems.tipMoved`, set by waitBlockers), look again before calling it blocked. Every other blocker returns at once (the caller disarms auto-merge). A failed re-read keeps 'blocked'.
+          if (problems.tipMoved === true) {
+            let again = null;
+            try {
+              again = gh.prView(pr, ['state', 'mergeCommit']);
+            } catch {
+              again = null;
+            }
+            if (again?.state === 'MERGED') return { state: 'merged', mergeSha: await readMergeSha({ gh, pr, first: again.mergeCommit?.oid, sleep, pollMs }) };
+            if (again?.state === 'CLOSED') return { state: 'closed' };
           }
-          if (again?.state === 'MERGED') return { state: 'merged', mergeSha: await readMergeSha({ gh, pr, first: again.mergeCommit?.oid, sleep, pollMs }) };
-          if (again?.state === 'CLOSED') return { state: 'closed' };
           return { state: 'blocked', problems };
         }
       }
