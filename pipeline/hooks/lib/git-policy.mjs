@@ -2938,14 +2938,16 @@ function withoutHeredocBodies(str, cmds) {
 
 // #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
 // Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
+const CD_REDIRECT = /(?:\d+|&)?(?:>>?|<|>&|>\|)\s*(?:'[^']*'|"[^"]*"|\S+)/g;
 const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
 function loopWordsAtCd(cmds, ctx, str) {
   const reached = new Set();
   for (const c of cmds) {
     if (!c.argv.length || !DIR_CHANGERS.includes(baseName(c.argv[0]))) continue;
     for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
-      // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header)
-      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header.
+      // R2-B2: the file name of a redirect is no word of the cd (`cd "$d" 2>'cd.err'`), so the redirects are cut out of the text first; a redirected cd is still not trusted in a loop body (redirectsFirm), so this only matters once that changes)
+      if (/['\\]/.test(String(c.raw ?? "'").replace(CD_REDIRECT, ' '))) return null;
       reached.add(m[1] ?? m[2]);
     }
   }
