@@ -778,7 +778,13 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
       }
       v = v.decision === 'deny' ? v : null;
     } else {
-      v = checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
+      // (R4-B1: a builtin-named alias never runs, so what its text would change (a switch, an alias, a branch) is unknown, not recorded: forgetChildChanges)
+      const spec = GIT_BUILTINS.has(sub) ? markChildState(ctx) : null;
+      try {
+        v = checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
+      } finally {
+        if (spec) forgetChildChanges(ctx, spec);
+      }
     }
     if (!GIT_BUILTINS.has(sub)) return v;
     if (v?.decision === 'deny') return v;

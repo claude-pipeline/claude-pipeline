@@ -816,6 +816,9 @@ const BYPASS_DENY = [
   ["PAIR='alias.p=push origin HEAD'; git -c \"$PAIR\" p", { branch: 'main' }],
   ['PAIR=alias.push=status; git -c "$PAIR" push origin main'],
   ['git -c alias.status=\'push origin main\' status'], // R3-B1: a builtin-named alias is still judged, its deny stands
+  // R4-B1: a builtin-named alias never runs, so its `switch` leaves the session on main and the later bare push is no push from agent/x
+  ["git -c 'alias.status=switch agent/x' status && git push", { branch: 'main' }],
+  ["PAIR='alias.status=switch agent/x'; git -c \"$PAIR\" status && git push", { branch: 'main' }],
   ["PAIR='alias.p=push origin main --push-option'; git -c \"$PAIR=x\" p"], // R3-B2: the value is the expanded rest plus the written one
   // R2-B2: the value of a variable-held pair keeps its case, like the literal pair (an alias body with an upper-case refspec)
   // in-line aliases
