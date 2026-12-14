@@ -933,14 +933,14 @@ test('summary reads model proofs from the state rounds, the files only as a fall
 });
 
 // #1396: the Outliers list quotes a reviewer's finding with its file path, and a path the repository's outbound scan refuses made `P summary` fail forever (the author cannot reword generated text).
-function scannedSummaryWorld(t, { comments = [] } = {}) {
+function scannedSummaryWorld(t, { comments = [], title, cleanFindings = false } = {}) {
   const url = 'https://github.com/acme/widgets/pull/7#issuecomment-5';
   const w = ownerWorld(t, {
-    gh: [...GH, { match: '^api user', stdout: 'me\n' }, { match: 'issues/7/comments --paginate', stdoutJson: comments },
+    gh: [...(title === undefined ? [] : [{ match: '^pr view 7', stdoutJson: { title, body: 'Adds compute() to a.js', headRefName: 'feat/x', id: 'PR_node7' } }]), ...GH,{ match: '^api user', stdout: 'me\n' }, { match: 'issues/7/comments --paginate', stdoutJson: comments },
       { match: '^api -X POST repos/acme/widgets/issues/7/comments ', stdoutJson: { id: 5, html_url: url } },
       { match: '^api -X PATCH repos/acme/widgets/issues/comments/9 ', stdoutJson: { id: 9, html_url: url } }],
   });
-  assertExit(w.codex(1, findingsOf([finding({ file: `src/${PLANTED}/a.js` })])), 0);
+  assertExit(w.codex(1, findingsOf([finding({ file: cleanFindings ? 'src/a.js' : `src/${PLANTED}/a.js` })])), 0);
   assertExit(w.judge(1, { 'R1-B1': ['REJECT'] }), 0); // a BLOCKING finding the judge rejects is an outlier
   const scanner = makeScanner(join(w.scratch, 'scan'), 'scan');
   writeScanConfig(w.fake.scanHome, { [w.slug]: { command: scanner.command } });
@@ -982,6 +982,14 @@ test('summary: a refused word in the author\'s --built text still fails after th
   assert.equal(r.json.error, 'outbound-scan-blocked');
   assert.equal(r.json.outliersOmitted, undefined);
   assert.equal(posted().length, 0, 'the retry does not launder the author text');
+});
+
+test('summary: a refused word only in the PR title (it rides in the run record) still fails, and nothing is posted (#1396)', (t) => {
+  const { w, posted } = scannedSummaryWorld(t, { title: `Adds ${PLANTED}`, cleanFindings: true });
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', 'Adds compute()']);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'outbound-scan-blocked');
+  assert.equal(posted().length, 0, 'the title is not published inside the record');
 });
 
 test('triage owner-ruling: refused in label mode, for an item that needs no human, a missing item, an empty quote or reason', (t) => {

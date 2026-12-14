@@ -175,7 +175,8 @@ export const run = guarded(async (argv, ctx) => {
     };
     // The review-finding lists are rendered by the pipeline from the reviewers' text (file paths included), which the author cannot reword: when the outbound scan refuses them, they are left out (#1396).
     // Decided BEFORE the single write, from the lists alone (not the author's --built text, not the outcome detail), so a refusal of the run-resumed event or of the author's text fails exactly as it always did.
-    // The title and the agent-log line are never in the scanned text: they ride in the run record.
+    // The PR title rides in the agent-log line inside the run record, which the body scan cannot read: scan the line itself, and a refusal fails like a refused body (nothing is posted, no retry).
+    gh.scanOutbound(() => [{ kind: 'agent-log line', text: agentLogLine }]);
     try {
       gh.scanOutbound(() => [{ kind: 'body', text: summarySections(state, { outcome, modelProofs, followups: followupsOf(state) }) }]);
     } catch (err) {
