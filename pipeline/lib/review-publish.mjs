@@ -120,9 +120,10 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  * `restoredDeferrals`: [{ n, id }] of the built fixes whose implementation mark `triage owner-ruling` (the owner's deferral) or `triage defer-fixes` has just taken off and which publishes it itself (cp #1146); only those commands pass it. Any other
  * local item that defers a built fix (it carries a `restoredRound`) or loses the implementation mark the PR holds must already be on the PR exactly as it is here (except its `followupIssue` link),
- * else Fail `unpublished-split-deferral`: no other command publishes one.
+ * else Fail `unpublished-split-deferral`: no other command publishes one; so does a published implemented item the local state lacks altogether.
+ * `recordBaseline: false`: the caller saves `state` after the write and writes the baseline itself, LAST (only `triage owner-ruling` and `defer-fixes`, so that a kill after the GitHub write leaves the OLD copy with its OLD baseline, which `state show` restores from the PR).
  */
-export function publishTriage({ gh, root, pr, state, replaceGrants = [], restoredDeferrals = [] }) {
+export function publishTriage({ gh, root, pr, state, replaceGrants = [], restoredDeferrals = [], recordBaseline = true }) {
   // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
   // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
@@ -134,7 +135,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [], restore
     if (loose !== null) {
       throw new Fail(EXIT.FAILED, {
         ok: false, error: 'unpublished-split-deferral',
-        reason: `${loose} defers a built fix, and a split deferral is published only by \`pipeline triage owner-ruling\` (the PR's triage comment does not hold it as it is here): run \`pipeline state show --pr ${pr}\` to restore the published state here`,
+        reason: `${loose} is a built fix this copy defers, un-marks or no longer holds, and a split deferral is published only by \`pipeline triage owner-ruling\` (the PR's triage comment does not hold it as it is here): run \`pipeline state show --pr ${pr}\` to restore the published state here`,
         pr,
       });
     }
@@ -162,7 +163,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [], restore
     else r = gh.upsertComment(pr, MARKERS.triage, body);
     result = { action: r.action, url: r.url, id: r.id };
   }
-  writeBaseline(root, pr, mine);
+  if (recordBaseline) writeBaseline(root, pr, mine);
   return result;
 }
 
@@ -172,9 +173,11 @@ function unpublishedSplitDeferral({ state, published, allowed }) {
   const exempt = new Set(allowed.map((a) => key(a.n, a.id)));
   const theirs = new Map();
   for (const r of published?.rounds ?? []) for (const i of r.items ?? []) theirs.set(key(r.n, i.id), i);
+  const seen = new Set();
   const same = (a, b) => canonicalJson({ ...a, followupIssue: undefined }) === canonicalJson({ ...b, followupIssue: undefined });
   for (const r of state?.rounds ?? []) {
     for (const i of r.items ?? []) {
+      seen.add(key(r.n, i.id));
       if (exempt.has(key(r.n, i.id))) continue;
       const was = theirs.get(key(r.n, i.id));
       // Only the command that rules on a built fix (owner-ruling, defer-fixes) takes a published implementation mark off: a hand edit that clears one is refused, so a later plain FOLLOW-UP cannot ride on it.
@@ -184,6 +187,8 @@ function unpublishedSplitDeferral({ state, published, allowed }) {
       if ((d.restoredRound !== undefined || was?.implemented === true) && (was === undefined || !same(i, was))) return i.id;
     }
   }
+  // A published built blocker this copy lacks altogether: publishing would drop it from the PR, and a later plain FOLLOW-UP added back would ride on no mark.
+  for (const [k, was] of theirs) if (was?.implemented === true && !seen.has(k) && !exempt.has(k)) return was.id;
   return null;
 }
 

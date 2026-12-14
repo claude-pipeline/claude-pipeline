@@ -47,7 +47,7 @@ import {
   MAX_INVALID_SECOND_ATTEMPTS, SECOND_EVIDENCE_KINDS, TAG_RE, checkSecondInputOnDisk, countedSecondInvalid, firstPromptFor, inputPathOf, packetIdOf, prepareSecondAttempt, readSecondAttempts,
   routeFileFor, saveSecondAttempts,
 } from '../lib/second-review-substitute.mjs';
-import { establishBaseline, pastRoundHistoryProblem, publishTriage, readPublished } from '../lib/review-publish.mjs';
+import { establishBaseline, pastRoundHistoryProblem, publishTriage, readPublished, writeBaseline } from '../lib/review-publish.mjs';
 import { pastApprovalFirst, pastRoundsNeedingApproval } from '../lib/owner-grants.mjs';
 
 export const meta = {
@@ -568,16 +568,8 @@ async function ownerRuling(rest, ctx) {
     const filing = `the deferred fix is NOT in this merge: file its issue now with \`pipeline followups create --round ${n}\` (the review cannot complete until it is filed)`;
     if (restored !== null) {
       // cp #1146 (owner decision 2026-12-14): the deferral of a built fix is published by this command, and an unpublished local record of one is never trusted (`state show` restores the published state over it).
-      // Saved BEFORE the publication writes the baseline: a kill in between leaves a local deferral the PR does not hold (`state show` restores the PR's state over it) rather than an old copy whose baseline equals the PR's hash and which would overwrite the published ruling. A refused publication puts the previous state back: nothing saved.
-      saveState(root, covered.state);
-      try {
-        publishTriage({ gh, root, pr: prNum, state: covered.state, restoredDeferrals: [{ n, id }] });
-      } catch (err) {
-        saveState(root, state);
-        if (err instanceof GhError || err instanceof UnavailableError) return refuse('not published, nothing saved: GitHub could not be reached, and a deferral of a built fix is recorded only once it is on the PR; run it again when GitHub is back');
-        if (err instanceof Fail && typeof err.output?.reason === 'string') return refuse(`not published, nothing saved: ${err.output.reason}; run it again after that`);
-        throw err;
-      }
+      const failed = publishThenSave({ gh, root, pr: prNum, state: covered.state, restoredDeferrals: [{ n, id }] });
+      if (failed !== null) return refuse(failed);
       return { exitCode: EXIT.OK, output: { ok: true, round: n, id, final: ruled.final, published: true, ...(covered.recorded === null ? {} : { restoredCoverageRound: covered.recorded }), next: `published to the PR's triage comment; ${filing}` } };
     }
     saveState(root, covered.state);
@@ -586,15 +578,31 @@ async function ownerRuling(rest, ctx) {
   }, pr));
 }
 
+// The two rulings that publish a built-fix deferral themselves (`owner-ruling`, `defer-fixes`; cp #1146). One order: the PR is written FIRST, then the state is saved, then the baseline is written LAST.
+// A kill after the GitHub write leaves the old local copy with its old baseline, which `state show` already treats as stale and restores from the PR (it holds the ruling); a refused publication saves
+// nothing, and the retry is running the same command again. -> null when published and saved, else the refusal text.
+function publishThenSave({ gh, root, pr, state, restoredDeferrals }) {
+  try {
+    publishTriage({ gh, root, pr, state, restoredDeferrals, recordBaseline: false });
+  } catch (err) {
+    if (err instanceof GhError || err instanceof UnavailableError) return 'not published, nothing saved: GitHub could not be reached, and a deferral of a built fix is recorded only once it is on the PR; run it again when GitHub is back';
+    if (err instanceof Fail && typeof err.output?.reason === 'string') return `not published, nothing saved: ${err.output.reason}; run it again after that`;
+    throw err;
+  }
+  saveState(root, state);
+  writeBaseline(root, pr, reviewContentHash(state));
+  return null;
+}
+
 // Claude's own ruling (plan 2026-11-05-claude-rulings.md section 10). The rules are all in triage.mjs#claudeRulingRefusal / applyClaudeRuling; this
 // checks what only the command can (mode, PR, the text), writes the state under the lock, and says what is left to publish.
 // Publication (claude-ruling and second-review both end here), still under the review lock: the compare-and-swap of review-publish.mjs. The local
 // result always stands. -> { published: true } when GitHub took it; { published: false, next } when GitHub could not be reached (`next` is the retry);
 // { published: false, publishError: 'stale-publication', next } when the PR holds a state this copy neither published nor restored (run state show);
 // { published: false, publishError: 'newer-format', next } when the PR's triage comment was written by a newer pipeline (`pipeline update`).
-function publishRuling({ ctx, root, pr, state, restoredDeferrals = [] }) {
+function publishRuling({ ctx, root, pr, state }) {
   try {
-    publishTriage({ gh: createGitHub({ cwd: root, env: ctx.env }), root, pr, state, restoredDeferrals });
+    publishTriage({ gh: createGitHub({ cwd: root, env: ctx.env }), root, pr, state });
     return { published: true };
   } catch (err) {
     if (err instanceof Fail && (err.output?.error === 'stale-publication' || err.output?.error === 'newer-format')) {
@@ -1377,7 +1385,7 @@ function roundAskFields({ root, config, state, pr, gh, head, grants, grantGap, w
 
 // `defer-fixes`: the safe alternative to an extra round when what is left is only low-severity accepted fixes (plan 2026-11-11-round-discipline-one-implementer.md, Item 1b).
 // The rules are triage.mjs#deferEligibility (refusals 1, 2 and 5, on the state) plus the two that need git (3: the tree is back at the reviewed content, 4: --fix-head). Nothing is
-// saved unless all pass. It is published at once, like a Claude ruling: the item changed from ACCEPT/implemented to FOLLOW-UP, which `state show` would not keep as unpublished work.
+// saved unless all pass. It publishes itself BEFORE saving (publishThenSave): the item changed from ACCEPT/implemented to FOLLOW-UP, which `state show` would not keep as unpublished work; when GitHub cannot be reached nothing is saved and it is run again.
 async function deferFixes(rest, ctx) {
   const { values } = parseCommandArgs(rest, { pr: { type: 'string' }, ids: { type: 'string' }, 'fix-head': { type: 'string' }, reason: { type: 'string' }, repo: { type: 'string' }, 'typed-follow-up': { type: 'boolean' } }, { allowPositionals: false });
   const pr = intOption(values, 'pr', { required: true, min: 1 });
@@ -1497,10 +1505,12 @@ async function deferFixes(rest, ctx) {
     seedBaseline({ ctx, root, pr, state });
     // Format version 3: a pre-deferral pipeline reads version 2 and would drop the deferral rows from the Rulings block and let Claude reopen them (state.mjs SUPPORTED_STATE_VERSION).
     const next = withStateVersion(deferItemsInState(state, want, { reason, ruledAt: new Date().toISOString(), fixHead: fixFull, reviewedHead: reviewedHead ?? anchor.toHead }), STATE_VERSION_DEFERRAL);
-    saveState(root, next);
     const wanted = new Set(want);
     const rounds = next.rounds.filter((r) => (r.items ?? []).some((i) => wanted.has(i.id))).map((r) => r.n).sort((a, b) => a - b);
-    return { exitCode: EXIT.OK, output: { ok: true, deferred: want, rounds, followUpClick, ...publishRuling({ ctx, root, pr, state: next, restoredDeferrals: next.rounds.flatMap((r) => (r.items ?? []).filter((i) => wanted.has(i.id)).map((i) => ({ n: r.n, id: i.id }))) }), ...(warnings.length ? { warnings } : {}) } };
+    // Published first, saved after (publishThenSave): a refused publication leaves nothing saved, and the retry is this same command.
+    const failed = publishThenSave({ gh, root, pr, state: next, restoredDeferrals: next.rounds.flatMap((r) => (r.items ?? []).filter((i) => wanted.has(i.id)).map((i) => ({ n: r.n, id: i.id }))) });
+    if (failed !== null) return refuse(failed);
+    return { exitCode: EXIT.OK, output: { ok: true, deferred: want, rounds, followUpClick, published: true, ...(warnings.length ? { warnings } : {}) } };
   }, pr));
 }
 

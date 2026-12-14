@@ -138,7 +138,7 @@ const replacedBy = (final) => (isOwnerRuled({ final }) ? final.overruled : isPro
 const continuesPublished = (mine, theirs) => {
   const published = theirs.final;
   if (mine.final === undefined || published === undefined || canonicalJson(mine.final) === canonicalJson(published)) return false;
-  if (Number.isInteger(mine.final.ownerDeferral?.restoredRound)) return false; // cp #1146: a built-fix deferral is never local progress: only `triage owner-ruling` publishes one
+  if (mine.final?.ownerDeferral?.restoredRound !== undefined) return false; // cp #1146: a built-fix deferral is never local progress: only `triage owner-ruling` publishes one
   const target = canonicalJson(published);
   // A published final that is neither protected nor waiting for a human (a plain ACCEPT) is continued only by the owner's deferral as the single step onto it.
   if (!isProtectedFinal(theirs) && published.needsHuman !== true

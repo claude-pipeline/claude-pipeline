@@ -1019,8 +1019,8 @@ test('owner-ruling (#1146): clearing a published implemented mark by hand is ref
   assert.deepEqual(w.fake.comments().map((c) => c.body), posted, 'the PR\'s comment is as it was');
 });
 
-test('owner-ruling (#1146): the ruling is already saved here when the PR is written, so an interrupted run ends in a restore, never an old copy overwriting the published ruling', (t) => {
-  // Failure caught: the baseline is written by the publication and the state only after it; a kill in between leaves the old ACCEPT with a baseline equal to the PR's hash, and the next ordinary publication restores it over the owner's ruling.
+test('owner-ruling (#1146): the ruling is saved only AFTER the PR is written, so a kill between the two ends in a restore from the PR, never an old copy overwriting the published ruling', (t) => {
+  // Failure caught: the state is saved (or the baseline written) before the PR holds the ruling; a kill in between leaves a local deferral the PR does not hold (unpublishable: owner-ruling then finds the item decided), or an old ACCEPT whose baseline equals the PR's hash.
   const w = roundWorld(t);
   blockingLoop(w);
   withOrigin(t, w);
@@ -1028,20 +1028,75 @@ test('owner-ruling (#1146): the ruling is already saved here when the PR is writ
   const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
   const wrapper = join(w.scratch, 'snapshot-gh.mjs');
   const real = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-gh-comments.mjs');
-  const snapshot = join(w.scratch, 'state-at-write.json');
+  const snapState = join(w.scratch, 'state-at-write.json');
+  const snapBase = join(w.scratch, 'baseline-at-write.json');
+  const reviewDir = join(w.repo.dir, '.review');
   writeFileSync(wrapper, [
     "import { spawnSync } from 'node:child_process';",
     "import { copyFileSync } from 'node:fs';",
     'const args = process.argv.slice(2);',
-    "if (/^api -X (POST|PATCH) /.test(args.join(' '))) copyFileSync(process.env.SNAP_FROM, process.env.SNAP_TO);",
+    "if (/^api -X (POST|PATCH) /.test(args.join(' '))) { copyFileSync(process.env.SNAP_DIR + '/state.json', process.env.SNAP_STATE); copyFileSync(process.env.SNAP_DIR + '/published-baseline.json', process.env.SNAP_BASE); }",
     `const r = spawnSync(process.execPath, [${JSON.stringify(real)}, ...args], { stdio: 'inherit' });`,
     'process.exit(r.status ?? 1);',
   ].join('\n'));
   const ruled = w.cli(['triage', 'owner-ruling', '--round', '2', '--id', 'R2-B1', '--decision', 'FOLLOW-UP', '--reason', 'owner splits it out', '--owner-quote', quote, '--pr', '7'],
-    { PIPELINE_GH: `node "${wrapper}"`, SNAP_FROM: join(w.repo.dir, '.review', 'state.json'), SNAP_TO: snapshot });
+    { PIPELINE_GH: `node "${wrapper}"`, SNAP_DIR: reviewDir, SNAP_STATE: snapState, SNAP_BASE: snapBase });
   assertExit(ruled, 0, ruled.stderr + ruled.stdout);
-  const held = JSON.parse(readFileSync(snapshot, 'utf8')).rounds.flatMap((r) => r.items).find((i) => i.id === 'R2-B1');
-  assert.equal(held.final.decision, 'FOLLOW-UP', 'the state on disk already held the ruling when the PR was written');
+  const atWrite = JSON.parse(readFileSync(snapState, 'utf8')).rounds.flatMap((r) => r.items).find((i) => i.id === 'R2-B1');
+  assert.equal(atWrite.final.decision, 'ACCEPT', 'the state on disk is still the old one when the PR is written');
+  // the kill: the disk is as it was at the moment of the write
+  writeFileSync(join(reviewDir, 'state.json'), readFileSync(snapState, 'utf8'));
+  writeFileSync(join(reviewDir, 'published-baseline.json'), readFileSync(snapBase, 'utf8'));
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stdout + show.stderr);
+  assert.equal(w.item('R2-B1').final.decision, 'FOLLOW-UP', 'restored from the PR, which holds the ruling');
+  assert.equal(w.item('R2-B1').implemented, false);
+});
+
+test('defer-fixes (#1146): GitHub down while the deferral is published: refused, nothing saved, and the same command goes through when run again', (t) => {
+  // Failure caught: the deferral is saved before the post and the post fails: the advertised retry (`comment --kind triage`) refuses the unpublished split, and defer-fixes finds nothing left to defer.
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the built fix as implemented
+  w.revert(h2);
+  const before = w.stateText();
+  w.fake.setFail({ write: true });
+  const down = defer(w, 'R2-S1', h2);
+  assert.equal(down.code, 1, down.stdout + down.stderr);
+  assert.match(down.json.reason, /not published, nothing saved/);
+  assert.doesNotMatch(down.json.reason, /comment --pr/);
+  assert.equal(w.stateText(), before, 'local state unchanged');
+  w.fake.setFail({});
+  const again = defer(w, 'R2-S1', h2);
+  assertExit(again, 0, again.stderr + again.stdout);
+  assert.equal(again.json.published, true);
+  assert.equal(w.item('R2-S1').final.decision, 'FOLLOW-UP');
+});
+
+test('comment --kind triage (#1146): a published implemented item the local copy no longer holds at all is refused, not dropped from the PR', (t) => {
+  // Failure caught: the mark-loss check visits only local items; a copy that omits a published built blocker publishes, and a later plain owner FOLLOW-UP added back then rides on no mark.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  w.edit((st) => { st.rounds.find((r) => r.n === 2).items = []; });
+  const posted = w.fake.comments().map((c) => c.body);
+  const post = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.notEqual(post.code, 0, `not published: ${post.stdout}`);
+  assert.match(`${post.stdout}${post.stderr}`, /R2-B1/);
+  assert.deepEqual(w.fake.comments().map((c) => c.body), posted, 'the PR\'s comment is as it was');
+});
+
+test('state show (#1146): a pending local item (final null) over a published ACCEPT is restored from the PR, not a crash', (t) => {
+  // Failure caught: `mine.final.ownerDeferral` is read through a null final and `state show --pr` throws instead of restoring the published decision.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w);
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0);
+  w.edit((st) => { st.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1').final = null; });
+  const show = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(show, 0, show.stdout + show.stderr);
+  assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', 'the published ACCEPT is restored');
 });
 
 test('owner-ruling (#1146): GitHub unreachable while the ruling is published: refused, nothing saved, and it goes through when run again', (t) => {
