@@ -526,3 +526,4 @@ full record.
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 7) · blocked · Codex 7d: 1482 runs (472 high)
 - 2026-12-14 · #1368 · Guard: a version check no longer blocks a search, and git bisect run of a search is judged as the search (#1301 #1281 #1302) · risk high · rounds 7 · arbiter 7 (opus 4) · awaiting-owner-merge · Codex 7d: 1488 runs (471 high)
 - 2026-12-14 · #1329 · Guard: a body file the same line writes with fixed text is checked for markers, not refused (#663) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1449 runs (464 high)
+- 2026-12-14 · #1373 · A merged pipeline PR starts this Mac's auto-update right away · risk high · rounds 4 · arbiter 4 (opus 2) · awaiting-owner-merge · Codex 7d: 1449 runs (464 high)
