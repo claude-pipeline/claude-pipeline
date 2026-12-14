@@ -805,6 +805,10 @@ const BYPASS_DENY = [
   ['git --config-env=$K=V push origin agent/x'],
   ['git --config-env $K=V push origin agent/x'],
   ['git --config-env=${UNSET_K}=V push origin agent/x'],
+  // R1-B2: a variable that holds the whole key=value pair is cut at its first `=` before the hooksPath check
+  ['PAIR=core.hooksPath=hp; git -c "$PAIR" push origin agent/x'],
+  ['PAIR=core.hooksPath=hp; git --config-env "$PAIR" push origin agent/x'],
+  ['PAIR=core.hooksPath=hp; git --config-env="$PAIR" push origin agent/x'],
   // in-line aliases
   ['git config alias.p push && git p origin main'],
   ['git -c alias.p=push p origin main'],

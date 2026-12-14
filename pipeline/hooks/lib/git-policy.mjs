@@ -604,7 +604,8 @@ function parseGitGlobal(argv, dir, env, ctx) {
     if (t === '--config-env' || t.startsWith('--config-env=')) {
       const kv = t === '--config-env' ? (argv[++i] ?? '') : t.slice('--config-env='.length);
       const eq = splitIndex(kv, '=');
-      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase());
+      // (R1-B2: a variable that holds the whole pair, `--config-env "$PAIR"`, has no `=` before the expansion: the expanded key is cut at its own first `=`)
+      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase().split('=')[0]);
       continue;
     }
     if (t === '-C') { d = joinDir(d, argv[++i], ctx); continue; }
@@ -613,7 +614,9 @@ function parseGitGlobal(argv, dir, env, ctx) {
       // runs in its own shell, where the line's variables are not the ones it sees.
       const kv = argv[++i] ?? '';
       const eq = splitIndex(kv, '=');
-      configs.push({ raw: kv, key: expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase(), value: eq < 0 ? '' : kv.slice(eq + 1) });
+      const key = expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase();
+      const cut = key.indexOf('='); // R1-B2: a variable that holds the whole pair (`-c "$PAIR"`) expands to `key=value`
+      configs.push({ raw: kv, key: cut < 0 ? key : key.slice(0, cut), value: eq >= 0 ? kv.slice(eq + 1) : cut < 0 ? '' : key.slice(cut + 1) });
       continue;
     }
     if (t.startsWith('--git-dir=')) { gitDir = joinDir(d, t.slice('--git-dir='.length), ctx); gitDirUnknown = false; continue; }
