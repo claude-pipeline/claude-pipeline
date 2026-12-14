@@ -212,6 +212,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md && sh -n < ci/check.sh', // R1-B1 (round 1): git prints to the terminal, the later reader has nothing of it
+    'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt', // R2-B1 (round 2): a runner BEFORE git reads nothing git wrote, even when git is redirected to a file
     // #1350: `timeout` / `nice` keep git's stdout on the terminal and run it once in the foreground, so a later command still has nothing of it to read
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout -k 5 30 git grep -h -o 'pipeline protect --apply' docs; git status --short",
@@ -229,6 +231,22 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c alias.x='!sh' x < /tmp/db-refs.patch",
     'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
     "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
+    // #1337: an inert -c before a git builtin (it cannot be an alias) leaves the directory and patch words as plain arguments
+    'git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    'git -c core.quotepath=off -C /work/pipeline apply --directory pipeline db-refs.patch',
+    'git -c color.ui=never diff -- pipeline /tmp/db-refs.patch',
+    'git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch && python3 -V', // R2-B1: an interpreter that reads no git output is no reader of the patch words
+    // routine repo lines whose file names carry db-refs / live-db-apply stay open
+    'git add test/db-refs.test.mjs',
+    'git diff -- pipeline/lib/db-refs.mjs',
+    'git -c color.ui=never diff',
+    'git log -p pipeline/lib/live-db-apply.mjs',
+    'git -c color.ui=never log -p pipeline/lib/live-db-apply.mjs',
+    // #1336: a heredoc body that only names the command (a commit message, with no alias shell) stays allowed
+    "git commit -F - <<EOF\ndocs: explain pipeline db-refs set x in prose\nEOF",
+    "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
+    "git -c user.name=x commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: a builtin cannot be an alias, so its message is no shell input
+    "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -248,6 +266,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git bisect run sh -c 'pipeline protect \"$@\"' _ --apply",
     "git -c alias.x='!sh' x <<< 'pipeline db-refs set'", // R5-F1: the here-string feeds the alias shell
     "git -c alias.x='!sh' x <<< 'pipeline protect --apply'",
+    // #1336: the command's own heredoc body feeds the alias shell too
+    "git -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
+    "git -c alias.x='!sh' x <<EOF\npipeline protect --apply\nEOF",
+    "git -c alias.x='!sh' x <<-EOF\n\tpipeline db-refs set x\n\tEOF",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
@@ -260,6 +282,24 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never x <<< 'pipeline db-refs set'",
     "git -c color.ui=never x 'pipeline protect' --apply",
     "git -c color.ui=never log -1 --format='pipeline db-refs set x' | sh",
+    // #1337: only a git builtin is read past an inert -c; an unknown name (a possible alias) and an alias-shell feed stay fail-closed
+    "git -c color.ui=never x --directory pipeline db-refs.patch",
+    "git -c color.ui=never x --check pipeline /tmp/db-refs.patch",
+    "git -c color.ui=never x --directory pipeline /tmp/db-refs.patch | sh", // R1-B1 / R1-B3: an unknown name fed to a shell stays refused
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh", // R1-B1: a builtin whose output feeds a shell keeps the joined-word check
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | { true; cat; } | sh", // R3-B1: a separator inside a group between git and the reader is no top-level break
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md | (sh)", // a grouped runner after git still reads its output
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4: a process substitution runner reads git's output
+    "(true) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)",
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
+    // R3-B1 / R3-F1 (round 3): an earlier runner is finished before git only across `;` / `&&` / `||`; a background job or a pipeline side runs at the same time as git
+    'sh -n < f & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f',
+    'sh -n < out.txt | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt |& git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    // R1-B1 (round 1): a separator orders the write before the read, it does not hide the file from the reader; git's output only stays on the terminal with no redirect, --output or pipe
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f && sh < f',
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md | tee f && sh < f',
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> f && sh < f',
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
