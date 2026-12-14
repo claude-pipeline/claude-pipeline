@@ -605,7 +605,7 @@ function parseGitGlobal(argv, dir, env, ctx) {
       const kv = t === '--config-env' ? (argv[++i] ?? '') : t.slice('--config-env='.length);
       const eq = splitIndex(kv, '=');
       // (R1-B2: a variable that holds the whole pair, `--config-env "$PAIR"`, has no `=` before the expansion: the expanded key is cut at its own first `=`)
-      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase().split('=')[0]);
+      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).split('=')[0].toLowerCase());
       continue;
     }
     if (t === '-C') { d = joinDir(d, argv[++i], ctx); continue; }
@@ -614,9 +614,9 @@ function parseGitGlobal(argv, dir, env, ctx) {
       // runs in its own shell, where the line's variables are not the ones it sees.
       const kv = argv[++i] ?? '';
       const eq = splitIndex(kv, '=');
-      const key = expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase();
-      const cut = key.indexOf('='); // R1-B2: a variable that holds the whole pair (`-c "$PAIR"`) expands to `key=value`
-      configs.push({ raw: kv, key: cut < 0 ? key : key.slice(0, cut), value: eq >= 0 ? kv.slice(eq + 1) : cut < 0 ? '' : key.slice(cut + 1) });
+      const word = expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx);
+      const cut = word.indexOf('='); // R1-B2: a variable that holds the whole pair (`-c "$PAIR"`) expands to `key=value`; only the key is lower-cased (R2-B2)
+      configs.push({ raw: kv, key: (cut < 0 ? word : word.slice(0, cut)).toLowerCase(), value: eq >= 0 ? kv.slice(eq + 1) : cut < 0 ? '' : word.slice(cut + 1) });
       continue;
     }
     if (t.startsWith('--git-dir=')) { gitDir = joinDir(d, t.slice('--git-dir='.length), ctx); gitDirUnknown = false; continue; }
@@ -735,6 +735,18 @@ function trackGit(sub, args, g, ctx) {
   }
 }
 
+// the git subcommands that are builtins (git.c commands[]): an alias of the same name is ignored. Only names that are certainly builtin: one wrongly listed would skip an alias git does run (bisect, submodule, filter-branch, mergetool and the
+// external scripts stay out)
+const GIT_BUILTINS = new Set([
+  'add', 'am', 'annotate', 'apply', 'archive', 'blame', 'branch', 'bugreport', 'bundle', 'cat-file', 'check-attr', 'check-ignore', 'check-mailmap', 'check-ref-format', 'checkout', 'checkout-index', 'cherry', 'cherry-pick', 'clean', 'clone',
+  'column', 'commit', 'commit-graph', 'commit-tree', 'config', 'count-objects', 'credential', 'describe', 'diagnose', 'diff', 'diff-files', 'diff-index', 'diff-tree', 'difftool', 'fast-export', 'fast-import', 'fetch', 'fetch-pack',
+  'fmt-merge-msg', 'for-each-ref', 'format-patch', 'fsck', 'gc', 'get-tar-commit-id', 'grep', 'hash-object', 'help', 'hook', 'index-pack', 'init', 'interpret-trailers', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'mailinfo', 'mailsplit',
+  'maintenance', 'merge', 'merge-base', 'merge-file', 'merge-index', 'merge-tree', 'mktag', 'mktree', 'mv', 'name-rev', 'notes', 'pack-objects', 'pack-refs', 'patch-id', 'prune', 'prune-packed', 'pull', 'push', 'range-diff', 'read-tree',
+  'rebase', 'receive-pack', 'reflog', 'remote', 'repack', 'replace', 'rerere', 'reset', 'restore', 'rev-list', 'rev-parse', 'revert', 'rm', 'send-pack', 'shortlog', 'show', 'show-branch', 'show-ref', 'sparse-checkout', 'stage', 'stash',
+  'status', 'stripspace', 'switch', 'symbolic-ref', 'tag', 'unpack-file', 'unpack-objects', 'update-index', 'update-ref', 'update-server-info', 'upload-pack', 'var', 'verify-commit', 'verify-pack', 'verify-tag', 'version', 'whatchanged',
+  'worktree', 'write-tree',
+]);
+
 function checkGit(argv, env, dir, ctx, raw, level = 0) {
   const g = parseGitGlobal(argv, dir, env, ctx);
   const { sub, args } = g;
@@ -750,7 +762,8 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
   // aliases defined on this very line (`git config alias.p push && git p …`, `git -c alias.p=push p …`)
   const aliasConfig = g.configs.find((c) => c.key === `alias.${sub.toLowerCase()}`);
   if (ctx.aliasUnsure.has(`git:${sub.toLowerCase()}`)) return deny(`the git alias "${sub}" may have been (re)defined by a script that may or may not run, so what it expands to cannot be verified. Write the command out.`);
-  const alias = aliasConfig ? aliasConfig.value : ctx.gitAliases[sub.toLowerCase()];
+  // (R2-B1: git ignores an alias that shadows a builtin, so `git -c alias.push=status push origin main` still pushes: the name is matched as written, `PUSH` is no builtin and does reach the alias)
+  const alias = GIT_BUILTINS.has(sub) ? undefined : aliasConfig ? aliasConfig.value : ctx.gitAliases[sub.toLowerCase()];
   if (alias !== undefined && level < MAX_NESTING) {
     if (alias.startsWith('!')) {
       // (#570: a `!` alias runs in a child shell: what its text changed, or may have changed, is unknown afterwards, as for any child text, see forgetChildChanges)

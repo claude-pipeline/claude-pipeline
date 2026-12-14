@@ -809,6 +809,13 @@ const BYPASS_DENY = [
   ['PAIR=core.hooksPath=hp; git -c "$PAIR" push origin agent/x'],
   ['PAIR=core.hooksPath=hp; git --config-env "$PAIR" push origin agent/x'],
   ['PAIR=core.hooksPath=hp; git --config-env="$PAIR" push origin agent/x'],
+  // R2-B1: git ignores an alias that shadows a builtin, so `push` still pushes to main whatever the alias says
+  ['git -c alias.push=status push origin main'],
+  // R2-B2: a variable-held pair keeps its value's case: `HEAD` (the current branch, main) is no lower-case branch name `head`, as in the literal pair
+  ["git -c 'alias.p=push origin HEAD' p", { branch: 'main' }],
+  ["PAIR='alias.p=push origin HEAD'; git -c \"$PAIR\" p", { branch: 'main' }],
+  ['PAIR=alias.push=status; git -c "$PAIR" push origin main'],
+  // R2-B2: the value of a variable-held pair keeps its case, like the literal pair (an alias body with an upper-case refspec)
   // in-line aliases
   ['git config alias.p push && git p origin main'],
   ['git -c alias.p=push p origin main'],
