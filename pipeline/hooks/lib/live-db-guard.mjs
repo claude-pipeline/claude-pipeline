@@ -9,7 +9,7 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
+import { commandName, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
@@ -1368,11 +1368,19 @@ const passesDescriptors = (c, fns) => {
   });
 };
 const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || passesDescriptors(c, fns));
-const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensDescriptor(r)
+// (#1238: an OUTPUT redirect of fd 1 / 2 onto the process's own stdout / stderr, spelled exactly `/dev/stdout`, `/dev/stderr`, `/dev/fd/1` or `/dev/fd/2`, on a plain simple command, closes when that command exits: no later shell can reach it.
+// Not on `exec` (it stays open), a shell / `source` / `.` or anything that passes descriptors down (a function the line defines, eval, an expanded word), a group / loop closer (no argv): there it keeps counting)
+// (R1-B3: a named-descriptor redirect `{log}>f` stays open after the command, and the parser leaves its `{log}` word in argv after a `]]`: no exemption)
+const NAMED_FD_WORD = /^\{[A-Za-z_]\w*(?:\[.*\])?\}$/s;
+const OWN_OUTPUT_TARGETS = new Set(['/dev/stdout', '/dev/stderr', '/dev/fd/1', '/dev/fd/2']);
+const ownOutputRedirect = (r, c, fns) => ['>', '>>', '>|', '&>', '&>>'].includes(r.op) && (destFd(r) === 1 || destFd(r) === 2) && OWN_OUTPUT_TARGETS.has(String(r.target ?? ''))
+  && skipAssignments(c.argv ?? []).length > 0 && !(c.argv ?? []).some((w) => NAMED_FD_WORD.test(w)) && !execCommand(c) && !launchesShell(c) && !passesDescriptors(c, fns);
+const opensHiddenDescriptor = (r, c, fns) => opensDescriptor(r) && !ownOutputRedirect(r, c, fns);
+const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensHiddenDescriptor(r, c, fns)
   || reachesHiddenFd(r, c, fns)
   || (execCommand(c) && String(r.op).startsWith('<') && !closesFd(r) && !(r.op === '<' && (r.target === '/dev/null' || (r.fd >= 3 && stdinRedirectReadable(r))))) // (`exec 3< x.sh` opens a plain file the line names, `exec < /dev/null` reads nothing; fd 0 or anything else is rewired text)
   || (!c.argv?.length && stdinFd(r) && !stdinRedirectReadable(r)));
-const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensDescriptor(r) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || String(r.op).startsWith('<'))));
+const outputOnlyHidden = (c, fns) => cmdOpensHiddenFd(c, fns) && !(c.redirects ?? []).some((r) => opensHiddenDescriptor(r, c, fns) || (expandedTarget(r) && (destFd(r) === 0 || destFd(r) >= 3 || String(r.op).startsWith('<'))));
 // the separators that pipe (`|`, `|&`), exactly: `||` joins by exit status and feeds nothing (shell-parse.mjs `piped`)
 const PIPE_SEP = /^\|&?$/;
 const hiddenFdCache = new WeakMap();
@@ -1500,7 +1508,8 @@ const stdinTextUnreadable = (c, cmds = [], raw = '') => {
 };
 // Env-printing tools (owner decision 2026-11-24, "allow known env tools only"): the one exception to rule (3). Text one of them prints (each optionally through grep / cut / head / tail with literal words) may be
 // eval'd, sourced (`source <(…)`, `. <(…)`) or piped to a plain bash / sh / zsh, and only on a line that names no psql family program anywhere.
-const ENV_TOOLS = [/^supabase status -o env(?: --?[\w-]+(?:=[\w./-]+)?)*$/, /^brew shellenv(?: (?:bash|zsh|sh|fish|csh|tcsh|ksh))?$/, /^ssh-agent(?: -[A-Za-z])*$/, /^direnv export [a-z]+$/, /^fnm env(?: --[\w-]+(?:=[\w./-]+)?)*$/, /^(?:pyenv|rbenv) init -$/];
+// (#1218: `brew` is the bare word or one of Homebrew's four fixed install paths, exactly: never any other path, which could be any file named brew)
+const ENV_TOOLS = [/^supabase status -o env(?: --?[\w-]+(?:=[\w./-]+)?)*$/, /^(?:brew|\/opt\/homebrew\/bin\/brew|\/usr\/local\/bin\/brew|\/home\/linuxbrew\/\.linuxbrew\/bin\/brew) shellenv(?: (?:bash|zsh|sh|fish|csh|tcsh|ksh))?$/, /^ssh-agent(?: -[A-Za-z])*$/, /^direnv export [a-z]+$/, /^fnm env(?: --[\w-]+(?:=[\w./-]+)?)*$/, /^(?:pyenv|rbenv) init -$/];
 const ENV_FILTERS = new Set(['grep', 'cut', 'head', 'tail']);
 // the stages of a command text as word lists, or null when anything in it is not literal (an expansion, a redirect, a list operator, a glob character outside quotes)
 function literalStages(text) {
@@ -1568,9 +1577,23 @@ function filterReadsStdin(s) {
   }
   return operands <= patterns;
 }
-const envStages = (stages) => stages !== null && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s));
+// (R1-B1: the tool's words are matched joined, so one quoted word holding a space (a file named `brew shellenv`) is refused. R1-F1: a stage whose program word is a function the line defines is not the tool)
+// (R2-F1: a name rebound on the line by `alias`, `hash`, `enable`, `unhash`..., or a zsh table assignment (`functions[brew]=…`): the exception's `eval` / `source` / `.` / `trap` are not rebinding commands)
+const NOT_REBINDING = new Set(['eval', 'source', '.', 'trap']);
+const rebindsNames = (cmds) => (cmds ?? []).some((c) => {
+  const argv = skipAssignments(c.argv ?? []);
+  const names = argv.length > 0 ? [commandName(argv[afterBuiltins(argv)]), commandName(argv[0])] : [];
+  if (argv.length === 2 && argv[0] === 'hash' && argv[1] === '-r') return Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k)); // (R3-B1: `hash -r` alone only empties the lookup cache)
+  // (R3-B2: a table name as a plain operand counts only on a command that writes names (`read -A aliases`, `typeset functions`); `name[…]=` / `name=` count on any command)
+  const optEnd = (c.argv ?? []).findIndex((a) => a === '--' && c.litWords?.has(a));
+  const optionWords = optEnd < 0 ? (c.argv ?? []) : c.argv.slice(0, optEnd);
+  const tableWord = (w) => REDEF_TABLE.test(w) && (/[[=]/.test(w) || names.some((n) => WRITES_NAMES.has(n)) || (names.includes('set') && optionWords.some((a) => /^[-+][a-zA-Z]*A/.test(a) || !c.litWords?.has(a)))); // (R4-B1: `set -A` / `set +A` writes an array or table; R5-F1: so may a word the parser cannot read as literal, e.g. `set $o commands …`; R6-B1: only words before a literal `--` are options)
+  return names.some((n) => REDEF_CMDS.has(n) && !NOT_REBINDING.has(n)) || (c.argv ?? []).some(tableWord) || Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k));
+});
+const envStages = (stages, cmds) => stages !== null && stages[0].every((w) => !/\s/.test(w)) && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s))
+  && !stages.some((s) => calledFn(s[0], cmds?.fns)) && !rebindsNames(cmds);
 // `$(TOOL …)` / `<(TOOL …)` as one word
-const envWord = (w, open) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)));
+const envWord = (w, open, cmds) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)), cmds);
 // `TOOL … | bash`: the plain shell's stdin is a pipe whose stages (same depth, all literal, no redirect or assignment) are an env tool and filters only
 function envPipedShell(cmds, c) {
   const typed = typedWords(c); // (a wrapper the parser unwrapped, `sudo bash`, is not a plain shell)
@@ -1580,10 +1603,10 @@ function envPipedShell(cmds, c) {
   for (let cur = c; PIPE_SEP.test(cur.sep ?? ''); cur = cmds[at]) {
     at -= 1;
     const p = cmds[at];
-    if (!p?.argv?.length || p.depth !== c.depth || p.redirects?.length || Object.keys(p.env ?? {}).length || !p.argv.every((w) => p.litWords?.has(w))) return false;
+    if (!p?.argv?.length || typedWords(p).length !== p.argv.length || typedWords(p).some((w, k) => w !== p.argv[k]) || p.depth !== c.depth || p.redirects?.length || Object.keys(p.env ?? {}).length || !p.argv.every((w) => p.litWords?.has(w))) return false;
     stages.unshift(p.argv);
   }
-  return stages.length > 0 && envStages(stages);
+  return stages.length > 0 && envStages(stages, cmds);
 }
 // the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
@@ -1598,7 +1621,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   const envSubs = new Set(); // the `$(TOOL …)` words an eval takes: the parser also lists each as a command head
   for (const c of reading) {
     const argv = c.argv;
-    if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(')) envSubs.add(w);
+    if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(', cmds)) envSubs.add(w);
   }
   for (const c of reading) {
     const argv = skipAssignments(c.argv);
@@ -1620,7 +1643,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
       if (files.some((w) => stdinDescriptorTarget(w) && !(isStdin(w) && stdinOk()))) return UNREADABLE;
       if (first !== undefined && !/^[<=]\(/.test(first) && !isStdin(first) && readFileUnreadable(first, lineOpensHiddenFd(cmds), false, written, c)) return UNREADABLE;
     }
-    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(')))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
+    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(', cmds)))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
       for (const q of [r, ...(r.alt ? [r.alt] : [])]) {

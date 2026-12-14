@@ -2826,7 +2826,7 @@ function zshAlternationAt(s, i) {
 // off (enable -n, zsh disable), `hash -p` / `hash name=path` (rebinds a command name), zsh's functions / aliases / builtins / commands tables (`functions[echo]=:`, `read -A aliases`, `commands[echo]=path`), autoload, a sourced or eval'd text, a trap --
 // switches the rebuild off for the whole line (as does any function it defines: ctx.fns). Codex review 4 of #50; the owner chose this over chasing each name.
 export const REDEF_CMDS = new Set(['alias', 'unalias', 'enable', 'disable', 'functions', 'unfunction', 'unhash', 'hash', 'autoload', 'source', '.', 'eval', 'emulate', 'zmodload', 'trap']);
-const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
+export const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
 function noteRedef(ctx, argv, env) {
   if (!ctx.defs || ctx.defs.redef) return;
   if (argv.length && REDEF_CMDS.has(base(argv[0]))) ctx.defs.redef = true;
