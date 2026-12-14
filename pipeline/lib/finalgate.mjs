@@ -1458,7 +1458,18 @@ export async function waitForMerge({ gh, pr, waitMs, pollMs, now = Date.now, sle
         } catch (err) {
           problems = [`could not check for blockers: ${String(err?.message ?? err)}`];
         }
-        if (problems.length > 0) return { state: 'blocked', problems };
+        if (problems.length > 0) {
+          // The PR's own auto-merge can land between the state read above and the blockers' base-tip read (which then sees the PR's own merge commit as a moved tip): look again before calling it blocked. A failed re-read keeps 'blocked'.
+          let again = null;
+          try {
+            again = gh.prView(pr, ['state', 'mergeCommit']);
+          } catch {
+            again = null;
+          }
+          if (again?.state === 'MERGED') return { state: 'merged', mergeSha: await readMergeSha({ gh, pr, first: again.mergeCommit?.oid, sleep, pollMs }) };
+          if (again?.state === 'CLOSED') return { state: 'closed' };
+          return { state: 'blocked', problems };
+        }
       }
     } catch (err) {
       errors += 1;
