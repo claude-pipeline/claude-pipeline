@@ -4391,10 +4391,13 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
-  const g = bisectRunInner(c.argv) ?? c.argv;
-  if (baseOf(g[0]) !== 'git' || !gitWritesOutput(g)) return false;
+  // (R2-B1: a vetted non-git inner, grep / egrep / fgrep / rg, prints its matches whatever its options, so it is an output writer too: anything on the line that can read them keeps the quoted-word match)
+  const inner = bisectRunInner(c.argv);
+  const g = inner ?? c.argv;
+  const gitInner = baseOf(g[0]) === 'git';
+  if (gitInner ? !gitWritesOutput(g) : !inner) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
-  const stdoutFile = gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
+  const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
   const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);

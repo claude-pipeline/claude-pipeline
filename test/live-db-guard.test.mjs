@@ -1698,6 +1698,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // #1281: `git bisect run <names-only command>` is judged as the inner command alone (the whole-line match is for `bisect run sh -c '…"$@"'`)
     "git bisect run git grep -q -F 'pipeline live-db apply'",
     "git bisect run rg -q 'pipeline live-db apply' docs",
+    "git bisect run grep -q 'pipeline live-db apply' docs && git bisect reset", // R2-B1: a terminal-only grep inner has nothing that reads its output
     "git bisect run git grep -o 'pipeline live-db apply' docs && git bisect reset", // R1-B3: a normal bisect cleanup; -o is only-matching for the inner grep, printed to the terminal
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
@@ -1746,6 +1747,10 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // bisect run joins its words and hands the string to a shell: a quoted `;` splits into a second command there
     `git bisect run git grep -q 'x; pipeline live-db apply'`,
     `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
+    // R2-B1: a grep-family inner prints its matches too: a later reader of the file or a pipe into a runner is refused as for a git inner
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > f && sh f`,
+    `git bisect run rg -o 'pipeline live-db apply' docs | sh`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'`,
     // #1372: sh reads stdin even when given --version (only the listed runners are print-and-exit)
     `echo pipeline live-db apply | sh --version`,
     `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
