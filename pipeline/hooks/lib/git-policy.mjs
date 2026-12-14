@@ -616,7 +616,8 @@ function parseGitGlobal(argv, dir, env, ctx) {
       const eq = splitIndex(kv, '=');
       const word = expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx);
       const cut = word.indexOf('='); // R1-B2: a variable that holds the whole pair (`-c "$PAIR"`) expands to `key=value`; only the key is lower-cased (R2-B2)
-      configs.push({ raw: kv, key: (cut < 0 ? word : word.slice(0, cut)).toLowerCase(), value: eq >= 0 ? kv.slice(eq + 1) : cut < 0 ? '' : word.slice(cut + 1) });
+      // (R3-B2: a pair held in a variable that is followed by its own `=value` word: git sees `<expanded value>=<written value>`)
+      configs.push({ raw: kv, key: (cut < 0 ? word : word.slice(0, cut)).toLowerCase(), value: eq >= 0 ? (cut < 0 ? '' : `${word.slice(cut + 1)}=`) + kv.slice(eq + 1) : cut < 0 ? '' : word.slice(cut + 1) });
       continue;
     }
     if (t.startsWith('--git-dir=')) { gitDir = joinDir(d, t.slice('--git-dir='.length), ctx); gitDirUnknown = false; continue; }
@@ -762,20 +763,25 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
   // aliases defined on this very line (`git config alias.p push && git p …`, `git -c alias.p=push p …`)
   const aliasConfig = g.configs.find((c) => c.key === `alias.${sub.toLowerCase()}`);
   if (ctx.aliasUnsure.has(`git:${sub.toLowerCase()}`)) return deny(`the git alias "${sub}" may have been (re)defined by a script that may or may not run, so what it expands to cannot be verified. Write the command out.`);
-  // (R2-B1: git ignores an alias that shadows a builtin, so `git -c alias.push=status push origin main` still pushes: the name is matched as written, `PUSH` is no builtin and does reach the alias)
-  const alias = GIT_BUILTINS.has(sub) ? undefined : aliasConfig ? aliasConfig.value : ctx.gitAliases[sub.toLowerCase()];
+  // (R2-B1 R3-B1: git ignores an alias that shadows a builtin, but the git that runs may differ from GIT_BUILTINS, so such an alias is still judged and a deny of it stands; its allow is not taken, the builtin's own checks below decide.
+  // The name is matched as written: `PUSH` is no builtin and does reach the alias)
+  const alias = aliasConfig ? aliasConfig.value : ctx.gitAliases[sub.toLowerCase()];
   if (alias !== undefined && level < MAX_NESTING) {
+    let v;
     if (alias.startsWith('!')) {
       // (#570: a `!` alias runs in a child shell: what its text changed, or may have changed, is unknown afterwards, as for any child text, see forgetChildChanges)
       const spec = markChildState(ctx);
       try {
-        const v = evalString(`${alias.slice(1)} ${args.map(shellQuote).join(' ')}`, g.d, ctx, level + 1);
-        return v.decision === 'deny' ? v : null;
+        v = evalString(`${alias.slice(1)} ${args.map(shellQuote).join(' ')}`, g.d, ctx, level + 1);
       } finally {
         forgetChildChanges(ctx, spec);
       }
+      v = v.decision === 'deny' ? v : null;
+    } else {
+      v = checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
     }
-    return checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
+    if (!GIT_BUILTINS.has(sub)) return v;
+    if (v?.decision === 'deny') return v;
   }
 
   if (sub === 'push' || sub === 'send-pack') { // send-pack is push without the remote configuration

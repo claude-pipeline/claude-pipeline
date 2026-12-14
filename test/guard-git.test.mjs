@@ -815,6 +815,8 @@ const BYPASS_DENY = [
   ["git -c 'alias.p=push origin HEAD' p", { branch: 'main' }],
   ["PAIR='alias.p=push origin HEAD'; git -c \"$PAIR\" p", { branch: 'main' }],
   ['PAIR=alias.push=status; git -c "$PAIR" push origin main'],
+  ['git -c alias.status=\'push origin main\' status'], // R3-B1: a builtin-named alias is still judged, its deny stands
+  ["PAIR='alias.p=push origin main --push-option'; git -c \"$PAIR=x\" p"], // R3-B2: the value is the expanded rest plus the written one
   // R2-B2: the value of a variable-held pair keeps its case, like the literal pair (an alias body with an upper-case refspec)
   // in-line aliases
   ['git config alias.p push && git p origin main'],
@@ -929,6 +931,7 @@ const BYPASS_ALLOW = [
   ['git -c push.default=simple push'],
   ['git -c push.followTags=true push'],
   ['git --config-env=user.name=NAME push'], // #706: a harmless --config-env key leaves a bare push as it was
+  ["PAIR='alias.search=log --grep'; git -c \"$PAIR=push\" search origin main"], // R3-B2: a read-only log search, as the literal pair
   ['git --config-env=user.name=NAME push origin agent/x'], // #1344: a literal key is still verified, only a run-time one is refused
   ['git --config-env push.followTags=V push'],
   ['git --config-env=push.default=V push -u origin agent/x'], // an explicit destination does not depend on the key
