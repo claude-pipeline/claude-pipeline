@@ -864,20 +864,24 @@ function gatherBody(flags, dir, ctx) {
   let text = '';
   let unknown = false;
   let hasInput = false; // an --input flag is on the line (whatever its file holds)
+  let inputUnknown = false; // an --input body cannot be read (stdin or an unreadable file): unlike `unknown`, a -F @file field does not set it
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
+  let writeUnknown = false; // the last fromFile read a file an earlier command on the line rewrites with a text that cannot be worked out (the disk text is stale)
   const inputs = []; // the texts each --input file may hold, one list per file (every one is a request body of its own)
   // The texts a body file may hold when the request is sent: its text now, or (#663) every text an earlier command on the line may put there
   // (a case apiReviewMarkerVerdict refuses when they cannot be worked out: the old read stays, and its check of the write runs after).
   const fromFile = (p) => {
     files.push(p);
+    writeUnknown = false;
     const named = dir !== null && !/^~|[*?[\]{}]/.test(p) && !DYNAMIC.test(p);
     const built = named ? earlierWrittenTexts(ctx, path.resolve(dir, p)) : undefined;
     if (Array.isArray(built)) {
       for (const t of built) text += `\n${t}`;
       return built;
     }
+    if (built === null) writeUnknown = true;
     if (dir !== null) countScript(ctx.budget); // a file read like any other (its size is up to 1 MB), so it is counted
     const t = dir === null ? null : ctx.readText(path.resolve(dir, p));
     if (typeof t === 'string') { text += `\n${t}`; return [t]; }
@@ -894,15 +898,20 @@ function gatherBody(flags, dir, ctx) {
       const key = eq < 0 ? f.value : f.value.slice(0, eq);
       let value = eq < 0 ? '' : f.value.slice(eq + 1);
       const at = typed ? /^@(.+)$/.exec(value) : null;
-      const values = at ? (fromFile(at[1]) ?? ['']) : [value];
+      if (at?.[1] === '-') { unknown = true; writeUnknown = false; } // (`@-` is gh's stdin, never a file named `-`)
+      const read = at ? (at[1] === '-' ? null : fromFile(at[1])) : undefined;
+      const unreadable = at !== null && (read === null || writeUnknown); // (stdin, an unreadable file or a stale one: the field's text is not known)
+      const values = at ? (read ?? ['']) : [value];
       for (const v of values) {
-        fields.push({ key, value: v, written: f.value }); // (written: the flag as on the line, before any @file was read)
+        fields.push({ key, value: v, written: f.value, unreadable }); // (written: the flag as on the line, before any @file was read)
         if (key === 'query') queries.push(v);
       }
     } else if (!f.short && f.name === 'input') {
       hasInput = true;
-      if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
-      const candidates = fromFile(f.value) ?? [];
+      if (f.value === '-') { unknown = true; inputUnknown = true; text += `\n${ctx.fullText}`; continue; }
+      const read = fromFile(f.value);
+      if (read === null || writeUnknown) inputUnknown = true;
+      const candidates = read ?? [];
       if (candidates.length) inputs.push(candidates);
       for (const t of candidates) {
         try {
@@ -913,7 +922,7 @@ function gatherBody(flags, dir, ctx) {
       }
     }
   }
-  return { text, unknown, fields, queries, files, inputs, hasInput };
+  return { text, unknown, inputUnknown, fields, queries, files, inputs, hasInput };
 }
 
 // ---- graphql mutation allowlist ---------------------------------------------------------------------------
@@ -1054,8 +1063,13 @@ function checkApi(rest, env, dir, ctx) {
     const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
     // (with --input gh sends the file as the body and moves -f/-F fields to the query string: only the files name the branch then)
     // (an --input whose text is unknown (stdin, an unreadable file) or empty hides the body that picks the branch: never fall back to the fields then)
-    if (body.hasInput && (body.unknown || !sent.length)) {
+    // (with a readable --input the unreadable -F @file fields are query-string params: only the body's own uncertainty counts, #1353)
+    if (body.hasInput && (body.inputUnknown || !sent.length)) {
       return deny(`${method} to the contents API with --input from stdin or an unreadable/empty file: the body picks the branch and cannot be verified. Write the request to a file first and name a non-main branch in it.`);
+    }
+    // (no --input: a branch field read from stdin or an unreadable / rewritten file is the branch itself, and its text is not known)
+    if (!body.hasInput && body.fields.some((f) => f.key === 'branch' && !f.input && f.unreadable)) {
+      return deny(`${method} to the contents API with a branch field read from stdin or an unreadable file: the branch cannot be verified. Name a non-main branch with -f branch=agent/<slug>, or use git.`);
     }
     const named = body.hasInput ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
     if (named.some((n) => n === undefined || DYNAMIC.test(n) || isProtectedBranch(stripHeads(n)))) {

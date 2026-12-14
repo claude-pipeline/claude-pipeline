@@ -4462,8 +4462,29 @@ const foregroundWrapped = (c) => {
 };
 // #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
 const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
-// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
-const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+// #1345: every stage after `c` in its pipeline is a consumer that cannot run its input as a program or write it to a file, so what `c` prints ends on the terminal. A small exact list: wc, head, tail (they only read their operands), uniq with letter flags only (its
+// second operand is a file it writes); NOT sort (--compress-program), grep, xargs, tee, sh, env, awk, sed. Read from the parser's own pipeline record (pipeRec: every stage, plain `|` only, one command per later stage), so a substitution, group or
+// wrapper in a later stage leaves the record without it and the answer false. A redirect, an assignment, a wrapper or a background flag on a consumer disqualifies it.
+const TERMINAL_CONSUMERS = new Set(['wc', 'head', 'tail', 'uniq']);
+const UNIQ_FLAGS = /^(?:-[cdDiuz]+|--(?:count|repeated|unique|ignore-case|zero-terminated))$/;
+const onlyTerminalConsumers = (cmds, c) => {
+  let k = cmds.indexOf(c) + 1;
+  if (k < 1 || cmds[k]?.sep !== '|') return false;
+  while (cmds[k + 1]?.sep === '|') k += 1;
+  const rec = cmds[k].pipeRec;
+  const at = rec?.stages?.findIndex((st) => st.includes(c)) ?? -1;
+  if (at < 0 || !rec.ops.every((o) => o === '|')) return false;
+  const later = rec.stages.slice(at + 1);
+  return later.length > 0 && later.every((st) => {
+    const d = st.length === 1 ? st[0] : null;
+    if (!d || !TERMINAL_CONSUMERS.has(d.argv[0]) || d.argv.some((w) => /[<>]\(|=\(/.test(w))) return false;
+    if (d.argv[0] === 'uniq' && !d.argv.slice(1).every((w) => UNIQ_FLAGS.test(w))) return false;
+    return Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && (d.depth ?? 0) === 0
+      && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean);
+  });
+};
+// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
+const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
   && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
@@ -4476,7 +4497,7 @@ const outputRead = (cmds, c, raw) => {
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1')); // (R3-B1: a stdout redirect to exactly /dev/null discards the output, so it is no file a later command reads; any other target, `/dev/stdout`, `/dev/fd/N`, `$…`, keeps counting; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
-  const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile);
+  const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile, !stdoutFile && onlyTerminalConsumers(cmds, c));
   return !terminal;
 };
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
