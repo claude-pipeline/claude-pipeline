@@ -3829,6 +3829,14 @@ function quoteLevels(text) {
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
+    // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing)
+    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
+      const end = text.indexOf('\n', i);
+      const stop = end < 0 ? text.length : end;
+      for (let j = i; j < stop; j++) level[j] = i;
+      i = stop - 1;
+      continue;
+    }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && ch === '(') top[2]++;
     else if (kind === '$(' && ch === ')') { if (top[2] > 0) top[2]--; else stack.pop(); }
@@ -3852,13 +3860,16 @@ function carriedLoopNames(text) {
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<![\w$.\/-])(case)\s|(?<![\w$.\/-])(esac)\b/g)) {
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){]|(?<![\w$.\/-])(?:do|then|else))[ \t]*)(case)\s|(?<=[;&|\n(){][ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
-      if (t[3]) depth++;
-      else if (t[5]) cases++;
-      else if (t[6]) { if (cases > 0) cases--; }
+      // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
+      // command position, so the word in `echo "test case passed"` opens no case)
+      const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
+      if (t[3]) { if (own) depth++; }
+      else if (t[5]) { if (own) cases++; }
+      else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
-        if (level[off + t.index] !== level[m.index]) continue;
+        if (!own) continue;
         if (cases > 0 && /^[ \t]*[|)]/.test(rest.slice(t.index + 4, t.index + 64))) continue;
         if (--depth < 0) break;
       }

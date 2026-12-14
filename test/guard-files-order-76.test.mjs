@@ -237,3 +237,12 @@ deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run
 // ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
 allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
 allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R2-B1): a loop inside `$(…)` raised the depth, but its `done` (inside the substitution) was skipped, so the outer `done` did not close the loop and `previous=$stage`
+// after it counted as carried: the harmless script run was refused.
+allow('for stage in build test; do echo "$(for x in a b; do echo "$x"; done)"; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R2-B2): an apostrophe in a `#` comment opened a quote, so the real `done` on the next line was skipped and the same harmless run was refused.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; # don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... and a `done` inside a comment does not close the loop.
+deny('for stage in build test; do # all done; really\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R2-B3): the word `case` in a message opened a case, so the real `done | sort` read as a case label and the parent's `dest=$dest.log` counted as carried: the copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "test case passed: $dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
