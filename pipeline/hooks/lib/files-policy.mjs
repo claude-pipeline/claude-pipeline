@@ -4431,13 +4431,60 @@ const outputRead = (cmds, c, raw) => {
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
 // a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
 // so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group)
+const JOIN_ENDS = ['', ';', '&&', '||']; // (the joins after which the command before is DONE: a newline, `;`, `&&`, `||`; `|` joins its stages, `&` starts a job)
+const SIDE_CHANNEL_HEADS = new Set(['exec', 'mkfifo', 'mknod', 'coproc', ...NAME_DISPATCHED]); // (NAME_DISPATCHED: eval, source, `.`, trap … run text in THIS shell, where they could open a descriptor or a fifo the parser never saw)
+// #1369 #1356: the ONE proof that a command BEFORE git on the line is finished when git starts, read only from the parser's records (never the raw text), shared by every earlier runner and every earlier group. It returns a test on the index of the earlier command.
+// The whole line must be proven first, or no command is finished: the parse is complete (not truncated / ctlBroken; `dynamic` only says a child runs a script file the parser cannot read, which opens nothing in this shell, but a command NAME that is an expansion may be anything, so none is allowed) and the parser gave a `shape` made only of top-level subshell groups (no brace group, `if`, loop, branch, function, trap or coproc);
+// no `&` job, no wrapped / spawned or wrapper-output command, and no side channel that lets a reader outlive its place in the text: a process substitution (the parser's `up[].psub`, which it emits BEFORE the host command with a default `;`, so `git … > >(sh)` looks like a group that closed),
+// an `exec` (a descriptor opened for later), a fifo (`mkfifo` / `mknod`) or a `coproc`. Then the text's own commands (depth 0) are cut into units, a plain command or one subshell group (the shape events: `(` at k opens before top-level command k, `)` closes before command k);
+// a unit is joined to the one before by its own `sep` (a group by its opener's), and a `|` join makes both stages of one pipeline. An earlier command is finished when its whole pipeline (all its stages and groups: top level, no background, wrapper, spawn or branch) is followed, up to git, only by `;` `&&` `||` newline joins,
+// and git is a plain unit of its own, in no group and no pipeline with it. Anything the records cannot place gives "not finished" (the caller then keeps the line-wide answer).
+const finishedBefore = (cmds, at) => {
+  const NO = () => false;
+  const g = cmds[at];
+  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape) || cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')')) return NO;
+  if (cmds.some((d) => d.bg === true || d.maybeBg === true || d.sep === '&' || (d !== g && d.spawn === true) || d.wrapperOuts?.length || SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || /[$`*?[]/.test(d.argv[0] ?? '') || (d.up ?? []).some((u) => u.psub === true || u.co === true))) return NO;
+  const top = cmds.filter((d) => (d.depth ?? 0) === 0);
+  const ta = top.indexOf(g);
+  if (ta < 0 || (g.up?.length ?? 0) > 0) return NO;
+  const units = [];
+  for (let k = 0, e = 0; k <= ta;) {
+    const open = cmds.shape[e];
+    if (open?.at === k) {
+      const close = cmds.shape[e + 1];
+      if (open.kind !== '(' || close?.kind !== ')' || close.at <= k || close.at > ta) return NO; // (a group must close before git: git is never inside one)
+      units.push({ from: k, to: close.at - 1, lead: open.sep ?? ';' });
+      k = close.at;
+      e += 2;
+    } else {
+      if (open !== undefined && open.at < k) return NO;
+      units.push({ from: k, to: k, lead: top[k].sep ?? '' });
+      k += 1;
+    }
+  }
+  const ug = units.length - 1;
+  if (units[ug].from !== ta || units[ug].to !== ta) return NO;
+  return (r) => {
+    const tj = top.indexOf(r);
+    const u = units.findIndex((x) => tj >= x.from && tj <= x.to);
+    if (tj < 0 || u < 0 || u >= ug) return false;
+    let a = u;
+    while (a > 0 && units[a].lead === '|') a -= 1;
+    let b = u;
+    while (b + 1 <= ug && units[b + 1].lead === '|') b += 1;
+    if (b >= ug) return false; // (git is a stage of the pipeline)
+    for (let x = b + 1; x <= ug; x += 1) if (!JOIN_ENDS.includes(units[x].lead)) return false;
+    return top.slice(units[a].from, units[b].to + 1).every((d) => d.bg !== true && d.maybeBg !== true && d.wrapped !== true && d.spawn !== true && !(d.wrapperOuts?.length) && !Object.values(d.ctl ?? {}).some(Boolean) && (d.up ?? []).every((x) => x.kind === 'sub') && (d.grp?.length ?? 0) <= 1);
+  };
+};
 const feedsFrom = (cmds, c, feeds, raw) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
   const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
   if (at < 0 || !flat(c)) return true;
-  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts: not background / wrapped / spawned, and only `;` `&&` `||` newline between it and git
-  const finished = (r, j) => j < at && flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''));
+  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts (#1369 #1356: finishedBefore, a pipeline or a subshell group the line's joins have ended)
+  const done = finishedBefore(cmds, at);
+  const finished = (r, j) => j < at && done(r);
   if (!cmds.some((r, j) => j !== at && feedsShell([r]) && !finished(r, j))) return false;
   // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
   const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) || (r.op === '<&' && String(r.fd) === '1'));
