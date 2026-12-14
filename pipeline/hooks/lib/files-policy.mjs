@@ -3818,6 +3818,7 @@ function quoteLevels(text) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth]
   let escaped = -1; // the last character a `\` escaped
+  let closed = -1; // the last `)` that closed a `$(`
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
@@ -3831,8 +3832,8 @@ function quoteLevels(text) {
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
-    // R3-B1: not after an escaped blank (`issue\\ #1` is one word) nor after a `)`; R3-F1: inside backticks the comment also ends at the closing backtick)
-    if (ch === '#' && (i === 0 || (escaped !== i - 1 && /[\s;&|(]/.test(text[i - 1])))) {
+    // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
+    if (ch === '#' && (i === 0 || (escaped !== i - 1 && closed !== i - 1 && /[\s;&|()]/.test(text[i - 1])))) {
       const end = text.indexOf('\n', i);
       const tick = kind === '`' ? text.indexOf('`', i) : -1;
       const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
@@ -3842,7 +3843,7 @@ function quoteLevels(text) {
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && ch === '(') top[2]++;
-    else if (kind === '$(' && ch === ')') { if (top[2] > 0) top[2]--; else stack.pop(); }
+    else if (kind === '$(' && ch === ')') { if (top[2] > 0) top[2]--; else { stack.pop(); closed = i; } }
   }
   return level;
 }

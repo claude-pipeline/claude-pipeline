@@ -254,3 +254,5 @@ deny('for stage in build test; do if case $mode in\ndone) true;;\nesac; then :; 
 deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1386 R3-F1): a comment inside backticks ran past the closing backtick, so the real `done` was skipped and the harmless run was refused.
 allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R4-B1): a `#` right after a case label's `)` was not read as a comment, so the apostrophe in `# don't rebuild` opened a quote, the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do case $stage in build)# don\'t rebuild\n:;; esac; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
