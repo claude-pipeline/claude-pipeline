@@ -321,6 +321,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -- --file=- <<EOF\npipeline db-refs set x\nEOF", // R3-B1: after `--` the word is a pathspec, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF", // R3-F1: a value-taking option swallows -F
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --author -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit --amend <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip tag -a v1 <<EOF\npipeline db-refs set x\nEOF",
