@@ -3817,22 +3817,25 @@ const MAX_CARRIED_TOKENS = 20_000;
 function quoteLevels(text) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth]
+  let escaped = -1; // the last character a `\` escaped
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
     const ch = text[i];
     const kind = top?.[0];
     if (kind === "'") { if (ch === "'") stack.pop(); continue; }
-    if (ch === '\\') { if (i + 1 < text.length) level[i + 1] = level[i]; i++; continue; }
+    if (ch === '\\') { if (i + 1 < text.length) level[i + 1] = level[i]; escaped = ++i; continue; }
     if (kind === '"' && ch === '"') { stack.pop(); continue; }
     if (kind === '`' && ch === '`') { stack.pop(); continue; }
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
-    // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing)
-    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
+    // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
+    // R3-B1: not after an escaped blank (`issue\\ #1` is one word) nor after a `)`; R3-F1: inside backticks the comment also ends at the closing backtick)
+    if (ch === '#' && (i === 0 || (escaped !== i - 1 && /[\s;&|(]/.test(text[i - 1])))) {
       const end = text.indexOf('\n', i);
-      const stop = end < 0 ? text.length : end;
+      const tick = kind === '`' ? text.indexOf('`', i) : -1;
+      const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
       for (let j = i; j < stop; j++) level[j] = i;
       i = stop - 1;
       continue;
@@ -3860,7 +3863,7 @@ function carriedLoopNames(text) {
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){]|(?<![\w$.\/-])(?:do|then|else))[ \t]*)(case)\s|(?<=[;&|\n(){][ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=[;&|\n(){][ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)

@@ -246,3 +246,11 @@ allow('for stage in build test; do bash "run-$previous-$stage.sh"; # don\'t reus
 deny('for stage in build test; do # all done; really\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1386 R2-B3): the word `case` in a message opened a case, so the real `done | sort` read as a case label and the parent's `dest=$dest.log` counted as carried: the copy was refused.
 allow(`export dest=report; bash -c 'for item in a b; do echo "test case passed: $dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R3-B1): a `#` after an escaped blank (`issue\ #123`, one word) was read as a comment, so the real `done` after it was skipped and the harmless run was refused.
+allow('for stage in build test; do echo issue\\ #123; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R3-B2): a `case` right after `if` opened no case, so its `done)` label closed the loop and `previous` was not carried: the script run was not judged.
+deny('for stage in build test; do if case $mode in\ndone) true;;\nesac; then :; fi; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-S1): a `done` in command position inside a `#` comment closed the loop (the comment's own level is what stops it).
+deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-F1): a comment inside backticks ran past the closing backtick, so the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
