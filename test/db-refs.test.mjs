@@ -290,6 +290,13 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x bisect run sh <<EOF\npipeline db-refs set x\nEOF",
     "git -c user.name=x rebase -x sh main <<EOF\npipeline db-refs set x\nEOF",
     "git -c user.name=x submodule foreach sh <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B1 / #1348: a builtin can start core.editor / diff.external / a merge-index operand with the heredoc as inherited stdin, so only identity / inert -c keys let the body go unread
+    "git -c core.editor='sh -s' config --edit <<EOF\npipeline db-refs set x\nEOF",
+    "git -c core.editor='sh -s' revert HEAD <<EOF\npipeline db-refs set x\nEOF",
+    "git -c diff.external='sh -s' diff <<EOF\npipeline db-refs set x\nEOF",
+    "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
+    "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
+    "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
