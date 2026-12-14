@@ -349,6 +349,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git() { command git \"$@\" > f; }; { cat a; } | echo \\ } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     "git() { command git \"$@\" > f; }; { cat a; } | echo '}' | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     "git() { command git \"$@\" > f; }; { cat 'a'; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    // (#1378 R4-F1: a `}` in a comment or as an argument is no group end either: no cut where the line defines a function, the span holds a `#`, the braces in it do not balance, or the cut point is not a `{` that starts a command)
+    "git() { command git $@ > f; }; { cat a # }\n} | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    "git() { command git $@ > f; }; { echo } a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    "function git { command git $@ > f; }; { cat a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",

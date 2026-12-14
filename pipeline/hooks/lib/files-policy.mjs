@@ -4396,7 +4396,13 @@ const withoutProducerGroup = (before) => {
       depth += toks[k].ch === '}' ? 1 : -1;
       if (depth === 0) cut = toks[k].at;
     }
-    if (cut < 0 || /['"\\]/.test(q.slice(cut))) return p; // (R3-F1: the count above reads no quote or backslash, so a span that holds one is not trusted: nothing is cut)
+    // Fail closed (R3-F1, R4-F1: the text-based cut leaked three times): nothing is cut, the base's whole-line scan stays, unless the span from the cut point to the git stage is plain: no quote, backslash or `#` (the count above reads none),
+    // its `{` and `}` characters in ANY context balance exactly (never a `}` ahead of its `{`), and the cut point is a `{` that starts a command (only the start of the text or `;` `&` `|` newline before it)
+    if (cut < 0) return p;
+    const span = q.slice(cut);
+    let level = 0;
+    for (const ch of span) { if (ch === '{') level++; else if (ch === '}' && --level < 0) break; }
+    if (/['"\\#]/.test(span) || level !== 0 || !/(?:^|[;&|\n])\s*$/.test(q.slice(0, cut))) return p;
     p = q.slice(0, cut);
   }
 };
@@ -4408,7 +4414,8 @@ const outputRead = (cmds, c, raw) => {
   // (#1366: the brace scan below leaves out only the producer group's own `{ … }`, the balanced group that ends right before the `|` into the last stage of a pipeline; every other `{` of the line stays in it: an enclosing group, a function body defined earlier,
   // R1-B1 / R1-F1. A copy of the stage's text earlier in the line, or a group that does not balance, only widens the scan)
   const from = c.pipeEnd === true && typeof c.raw === 'string' ? raw.indexOf(c.raw) : -1;
-  const braceText = from > 0 ? withoutProducerGroup(raw.slice(0, from)) + raw.slice(from) : raw;
+  const definesFn = (cmds.fns?.size ?? 0) > 0 || /\(\s*\)\s*[{(]|(?:^|[\s;&|(])function(?:\s|$)/.test(raw); // (R4-F1: a line that defines a function anywhere keeps the whole-line scan: the wrapper's own `{` is what it must hold)
+  const braceText = from > 0 && !definesFn ? withoutProducerGroup(raw.slice(0, from)) + raw.slice(from) : raw;
   const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(braceText) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
   return !terminal;
