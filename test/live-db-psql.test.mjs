@@ -685,6 +685,9 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
     'eval "$(supabase status -o env)" && supabase functions serve', 'eval "$(fnm env)" && cd functions && npm test', 'eval "$(brew shellenv)"; gcloud functions list', 'eval "$(brew shellenv)"; brew commands', 'ls functions; eval "$(brew shellenv)"',
   ]) mustAllow(line);
   for (const line of ['typeset functions; brew shellenv | bash', 'read -A aliases; eval "$(brew shellenv)"', "echo x; functions+='y'; brew shellenv | bash"]) mustRefuse(line);
+  // R4-B1: `set -A` / `set +A` assigns an array or table, so a bare table operand on it is a write; `set` without that option word is not
+  for (const line of ['set -A commands brew ./p.sh; brew shellenv | bash', "set +A aliases brew 'cat x.sh'; eval \"$(brew shellenv)\""]) mustRefuse(line);
+  mustAllow('set -e; eval "$(brew shellenv)"');
   for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
     mustRefuse(`eval "$(${b} shellenv)"`);
     mustRefuse(`${b} shellenv | bash`);
