@@ -4277,7 +4277,7 @@ function findDbRefsWrite(cmds, raw) {
       const at = rest.indexOf('db-refs');
       if (at >= 0 && rest[at + 1] !== 'show') return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true;
+    if ((i < 0 && c.raw.includes('\\') && DB_REFS_RAW.test(toPosix(c.raw))) || wordRuns(c, DB_REFS_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds, raw))) return true;
   }
   return !!cmds.truncated && DB_REFS_RAW.test(toPosix(raw));
 }
@@ -4348,23 +4348,28 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
 };
+// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped, grouped or moved by an `exec` redirect, so nothing later on the line can read it
+const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+  && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
-  const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile);
   return !terminal;
 };
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
 // a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
 // so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group)
-const feedsFrom = (cmds, c, feeds) => {
+const feedsFrom = (cmds, c, feeds, raw) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
   const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
   if (at < 0 || !flat(c)) return true;
+  // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
+  const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op));
+  if (!gitStaysOnTerminal(cmds, c, raw, wroteOut)) return true;
   return cmds.some((r, j) => {
     if (j === at || !feedsShell([r])) return false;
     if (!flat(r)) return true;
@@ -4444,7 +4449,7 @@ function findLiveDbApply(cmds, raw) {
       const at = rest.indexOf('live-db');
       if (at >= 0 && rest.slice(at + 1).includes('apply')) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true; 
+    if ((i < 0 && c.raw.includes('\\') && LIVE_DB_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, LIVE_DB_APPLY_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds, raw))) return true; 
   }
   return !!cmds.truncated && LIVE_DB_APPLY_RAW.test(toPosix(raw));
 }
@@ -4460,7 +4465,7 @@ function findProtectApply(cmds, raw) {
       const rest = c.argv.slice(i + 1);
       if (rest.includes('protect') && rest.some((a) => a === '--apply' || a.startsWith('--apply='))) return true;
     }
-    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds))) return true;
+    if ((i < 0 && c.raw.includes('\\') && PROTECT_APPLY_RAW.test(toPosix(c.raw))) || wordRuns(c, PROTECT_APPLY_RAW, read, heredocBodies(cmds, raw), feedsFrom(cmds, c, feeds, raw))) return true;
   }
   return !!cmds.truncated && PROTECT_APPLY_RAW.test(toPosix(raw));
 }

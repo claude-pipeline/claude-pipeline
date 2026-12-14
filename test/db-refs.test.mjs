@@ -213,6 +213,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
     "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md && sh -n < ci/check.sh', // R1-B1 (round 1): git prints to the terminal, the later reader has nothing of it
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -283,6 +284,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4: a process substitution runner reads git's output
     "(true) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)",
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
+    // R1-B1 (round 1): a separator orders the write before the read, it does not hide the file from the reader; git's output only stays on the terminal with no redirect, --output or pipe
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f && sh < f',
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md | tee f && sh < f',
+    'git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> f && sh < f',
     "git -C /work/pipeline rebase -x 'pipeline db-refs set x' main", // R2-B2: a -C directory named pipeline is no reason to skip the runner word
     "git fetch --upload-pack='pipeline db-refs set x' ../repo",
     `gh api repos/x -f body="${BT}pipeline db-refs set x${BT}"`,
