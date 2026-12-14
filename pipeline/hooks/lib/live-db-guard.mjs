@@ -1582,8 +1582,11 @@ function filterReadsStdin(s) {
 const NOT_REBINDING = new Set(['eval', 'source', '.', 'trap']);
 const rebindsNames = (cmds) => (cmds ?? []).some((c) => {
   const argv = skipAssignments(c.argv ?? []);
-  return (argv.length > 0 && [commandName(argv[afterBuiltins(argv)]), commandName(argv[0])].some((n) => REDEF_CMDS.has(n) && !NOT_REBINDING.has(n)))
-    || (c.argv ?? []).some((w) => REDEF_TABLE.test(w)) || Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k));
+  const names = argv.length > 0 ? [commandName(argv[afterBuiltins(argv)]), commandName(argv[0])] : [];
+  if (argv.length === 2 && argv[0] === 'hash' && argv[1] === '-r') return Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k)); // (R3-B1: `hash -r` alone only empties the lookup cache)
+  // (R3-B2: a table name as a plain operand counts only on a command that writes names (`read -A aliases`, `typeset functions`); `name[…]=` / `name=` count on any command)
+  const tableWord = (w) => REDEF_TABLE.test(w) && (/[[=]/.test(w) || names.some((n) => WRITES_NAMES.has(n)));
+  return names.some((n) => REDEF_CMDS.has(n) && !NOT_REBINDING.has(n)) || (c.argv ?? []).some(tableWord) || Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k));
 });
 const envStages = (stages, cmds) => stages !== null && stages[0].every((w) => !/\s/.test(w)) && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s))
   && !stages.some((s) => calledFn(s[0], cmds?.fns)) && !rebindsNames(cmds);

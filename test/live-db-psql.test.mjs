@@ -676,7 +676,15 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
     'hash brew=./p.sh; brew shellenv | bash', 'hash -p ./p.sh brew; brew shellenv | bash', "alias brew='cat x.sh'\nbrew shellenv | bash", "functions[brew]='cat x.sh'; brew shellenv | bash",
     'hash brew=./p.sh; eval "$(brew shellenv)"', 'hash -p ./p.sh brew; source <(brew shellenv)', "alias grep='cat x.sh'; brew shellenv | grep X | bash", "aliases[brew]='cat x.sh'; eval \"$(brew shellenv)\"",
     "commands[brew]=./p.sh; brew shellenv | bash", 'enable -n brew; brew shellenv | bash',
-  ]) mustRefuse(line, {}, /./);
+  ]) mustRefuse(line);
+  // R3-B1: `hash -r` alone only empties the lookup cache; any other `hash` form still rebinds
+  mustAllow('eval "$(/opt/homebrew/bin/brew shellenv)"; hash -r');
+  for (const line of ['hash -r brew=./p.sh; brew shellenv | bash', 'hash -r -p ./p.sh brew; brew shellenv | bash', 'hash -r; hash brew=./p.sh; eval "$(brew shellenv)"']) mustRefuse(line);
+  // R3-B2: a plain operand spelled like a zsh table (`supabase functions serve`, `cd functions`) is no table write; only a name-writing command or an assignment form counts
+  for (const line of [
+    'eval "$(supabase status -o env)" && supabase functions serve', 'eval "$(fnm env)" && cd functions && npm test', 'eval "$(brew shellenv)"; gcloud functions list', 'eval "$(brew shellenv)"; brew commands', 'ls functions; eval "$(brew shellenv)"',
+  ]) mustAllow(line);
+  for (const line of ['typeset functions; brew shellenv | bash', 'read -A aliases; eval "$(brew shellenv)"', "echo x; functions+='y'; brew shellenv | bash"]) mustRefuse(line);
   for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
     mustRefuse(`eval "$(${b} shellenv)"`);
     mustRefuse(`${b} shellenv | bash`);
