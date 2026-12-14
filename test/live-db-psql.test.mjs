@@ -661,6 +661,16 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
     mustAllow(`source <(${b} shellenv)`);
     mustAllow(`${b} shellenv | bash`);
   }
+  // R1-B1: one quoted word holding a space is ONE file name, not the program and its argument
+  for (const line of ['"/opt/homebrew/bin/brew shellenv" | bash', 'eval "$("/opt/homebrew/bin/brew shellenv")"', "'/opt/homebrew/bin/brew shellenv' | bash", 'source <("/usr/local/bin/brew shellenv")']) mustRefuse(line);
+  // R1-B2: a wrapper the parser unwrapped (a workspace file named nice) supplies the text the shell runs; the producer is judged as typed
+  for (const line of ['./nice brew shellenv | bash', './nice /opt/homebrew/bin/brew shellenv | bash', 'sudo brew shellenv | bash', 'env brew shellenv | bash', 'brew shellenv | ./nice grep X | bash']) mustRefuse(line);
+  // R1-F1: a function the line defines under the tool's name (or a filter's) is not the tool
+  for (const line of [
+    'brew() { cat x.sh; }; brew shellenv | bash', 'brew() { cat x.sh; }; eval "$(brew shellenv)"', 'brew() { cat x.sh; }; source <(brew shellenv)',
+    '/opt/homebrew/bin/brew() { cat x.sh; }; /opt/homebrew/bin/brew shellenv | bash', '/opt/homebrew/bin/brew() { cat x.sh; }; eval "$(/opt/homebrew/bin/brew shellenv)"',
+    'function brew { cat x.sh; }; brew shellenv | bash', 'grep() { cat x.sh; }; brew shellenv | grep X | bash', 'head() { cat x.sh; }; eval "$(brew shellenv | head -n 1)"',
+  ]) mustRefuse(line);
   for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
     mustRefuse(`eval "$(${b} shellenv)"`);
     mustRefuse(`${b} shellenv | bash`);
@@ -686,10 +696,13 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     'bash ok.sh >/dev/stderr', 'bash ok.sh 2>/dev/stderr', 'source env.sh >/dev/stderr', '. env.sh >/dev/stderr', 'builtin source env.sh >/dev/stderr', 'command . env.sh 2>/dev/stderr',
     // a group, subshell or loop closer carries descriptors down to the shell inside it
     '{ echo x; } >/dev/stderr; bash ok.sh', '{ bash ok.sh; } >/dev/stderr', '( bash ok.sh ) >/dev/stderr', 'while true; do bash ok.sh; done >/dev/stderr',
+    // R1-B3: a named descriptor (`{log}>`) stays open after the command
     // another path through a descriptor, an odd shape of the four literals, a target the line does not spell
     'echo x > /proc/self/fd/2; bash ok.sh', 'echo x > /proc/self/fd/1; bash ok.sh', 'echo x > /dev/../dev/stderr/../fd/3; bash ok.sh', 'echo x > /dev/stderr/x; bash ok.sh', 'echo x > /tmp/../dev/stderr; bash ok.sh',
     'echo x > "$ERR"; source env.sh 3>"$ERR"', 'echo x > ~/dev/stderr; source env.sh 0<"$X"',
     // the allowed redirect does not excuse a hidden descriptor opened elsewhere on the line
     'echo w >/dev/stderr; exec 3< <(cat x.sh); bash /dev/fd/3', 'echo w >/dev/stderr; exec 3</dev/tcp/h/80; bash ok.sh', 'echo w >/dev/stderr; cat x 3>/dev/tcp/h/80; bash ok.sh',
   ]) mustRefuse(line);
+  // R1-B3: a named descriptor (`{log}>`) stays open after the command (any refusal reason: the parser may refuse the shape first)
+  for (const line of ['[[ x ]] {log}>/dev/stderr; bash ok.sh', '[[ x ]] {log}>>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stdout; source env.sh', 'echo hi {log}&>/dev/stderr; bash ok.sh', 'true {fd}>/dev/fd/2; bash ok.sh']) mustRefuse(line, {}, /./);
 });
