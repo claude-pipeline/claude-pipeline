@@ -135,13 +135,13 @@ const validStep = (cur, prev) => {
   return !(isProtectedFinal({ final: prev }) && prev.decision === 'ACCEPT');
 };
 const replacedBy = (final) => (isOwnerRuled({ final }) ? final.overruled : isProtectedFinal({ final }) ? final.claude?.overruled : undefined);
-const continuesPublished = (mine, theirs) => {
+const continuesPublished = (mine, theirs, restores) => {
   const published = theirs.final;
   if (mine.final === undefined || published === undefined || canonicalJson(mine.final) === canonicalJson(published)) return false;
   const target = canonicalJson(published);
   // A published final that is neither protected nor waiting for a human (a plain ACCEPT) is continued only by the owner's deferral as the single step onto it.
   if (!isProtectedFinal(theirs) && published.needsHuman !== true
-    && !((isDeferrableAccept(theirs) || (isBuiltDeferrableAccept(theirs) && mine.implemented === false && Number.isInteger(mine.final.ownerDeferral?.restoredRound))) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
+    && !((isDeferrableAccept(theirs) || (isBuiltDeferrableAccept(theirs) && mine.implemented === false && restores(mine))) && isOwnerDeferral(mine) && isOwnerRuled(mine) && canonicalJson(mine.final.overruled) === target)) return false;
   let cur = mine.final;
   for (;;) {
     const prev = replacedBy(cur);
@@ -163,14 +163,22 @@ const rest = (i) => itemKey({ ...i, final: undefined, secondReview: undefined })
 // cp #1146: the owner's deferral of a BUILT accept (its fix was reverted) also un-marks it, so the mark fields are not part of "the rest" for that one step. The published ACCEPT may be unbuilt too, when the mark and its
 // removal both happened between publications (`implemented: false` locally against no key published).
 const unbuilt = (i) => itemKey({ ...i, final: undefined, secondReview: undefined, implemented: undefined, implementedVia: undefined, implementedAfterRound: undefined, baseMergeSha: undefined });
-function savedRulingIsAhead(i, before) {
-  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && Number.isInteger(i.final.ownerDeferral.restoredRound);
+// cp #1146: the owner's deferral of a built fix is only what the ruling command writes when its restoredRound is a REVIEWED round of this state and its restoredTree is the tree of that round's reviewed head
+// (triage.mjs#restoredRound records both): a round number that names nothing, or no / another tree, is not saved ruling work. A head this clone no longer holds proves nothing.
+function deferralRestoresReviewedTree(i, rounds, root) {
+  const d = i.final?.ownerDeferral;
+  const round = Number.isInteger(d?.restoredRound) ? rounds.find((r) => r.n === d.restoredRound) : undefined;
+  if (round === undefined || round.baseOnly === true || typeof round.toHead !== 'string' || round.toHead === '' || typeof d.restoredTree !== 'string' || d.restoredTree === '') return false;
+  try { return revParse(`${round.toHead}^{tree}`, { cwd: root }) === d.restoredTree; } catch { return false; }
+}
+function savedRulingIsAhead(i, before, restores) {
+  const builtDeferral = (isBuiltDeferrableAccept(before) || isDeferrableAccept(before)) && isOwnerDeferral(i) && i.implemented === false && restores(i);
   if (builtDeferral ? unbuilt(i) !== unbuilt(before) : rest(i) !== rest(before)) return false;
   const verdictAdded = i.secondReview !== undefined && before.secondReview === undefined;
   if (!verdictAdded && canonicalJson(i.secondReview) !== canonicalJson(before.secondReview)) return false;
   // The writers never reopen a settled final (triage.mjs secondReviewRefusal / claudeRulingRefusal), so neither a verdict nor a ruling over one is saved work.
   if (canonicalJson(i.final) === canonicalJson(before.final)) return verdictAdded && finalIsReopenable(before);
-  if (continuesPublished(i, before)) return true;
+  if (continuesPublished(i, before, restores)) return true;
   // (a Claude ACCEPT over a post-limit FOLLOW-UP is reopening it on purpose: claudeRulingRefusal allows exactly that)
   if (!isProtectedFinal(i) || isProtectedFinal(before) || isOwnerRuled(before) || !(finalIsReopenable(before) || (i.final.decision === 'ACCEPT' && isPostMaxFinal(before)))) return false;
   const overruled = i.final.claude?.overruled;
@@ -180,12 +188,12 @@ function savedRulingIsAhead(i, before) {
 // One item of the local copy against the published one: a permitted "ahead" change. Either saved ruling work on its own (savedRulingIsAhead above), or a mark
 // added where the published item had none (`state mark-implemented`, `followups create`) with the item otherwise unchanged, so neither carries an unrelated edit
 // with it. A changed or removed mark is not ahead.
-function itemIsAhead(i, before) {
-  if (savedRulingIsAhead(i, before)) return true;
+function itemIsAhead(i, before, restores) {
+  if (savedRulingIsAhead(i, before, restores)) return true;
   const addImplemented = Boolean(i.implemented) && before.implemented === undefined;
   const addFollowup = Boolean(i.followupIssue) && before.followupIssue === undefined;
   // An owner deferral of the published ACCEPT whose follow-up issue was filed before the ruling was published: the deferral is saved work, the new issue link rides with it.
-  if (addFollowup && !addImplemented && isOwnerDeferral(i) && savedRulingIsAhead({ ...i, followupIssue: undefined }, before)) return true;
+  if (addFollowup && !addImplemented && isOwnerDeferral(i) && savedRulingIsAhead({ ...i, followupIssue: undefined }, before, restores)) return true;
   if (!addImplemented && !addFollowup) return false;
   return itemKey({ ...i, ...(addImplemented ? { implemented: undefined } : {}), ...(addFollowup ? { followupIssue: undefined } : {}) }) === itemKey(before);
 }
@@ -193,7 +201,8 @@ function itemIsAhead(i, before) {
 // Kept as local-ahead only when the local copy still holds EVERYTHING the PR holds (every published round with the same n, toHead and contentHashAtToHead, and
 // every published item of it), each item either unchanged or ahead by a permitted change, and at least one is ahead: the next publication replaces the PR's
 // state with this copy, so a copy that lost a published item or round would drop it from the PR. Extra local rounds and items (an unpublished trailing round) are fine.
-function localAheadOfPublished(local, published, baseline) {
+function localAheadOfPublished(local, published, baseline, root) {
+  const restores = (i) => deferralRestoresReviewedTree(i, local.rounds ?? [], root);
   if (baseline === null || published.hash !== baseline) return false;
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   let ahead = false;
@@ -205,7 +214,7 @@ function localAheadOfPublished(local, published, baseline) {
       const i = have.get(before.id);
       if (i === undefined) return false;
       if (itemKey(i) === itemKey(before)) continue;
-      if (!itemIsAhead(i, before)) return false;
+      if (!itemIsAhead(i, before, restores)) return false;
       ahead = true;
     }
   }
@@ -349,7 +358,7 @@ async function showLocked(values, n, pr, root, ctx) {
     const seen = found?.state ? readBaseline(root, pr) : null;
     const grantsOnly = seen !== null && found.hash !== seen && reviewContentHash(publishedAtLocalGrants(found.state, state)) === seen;
     if (found?.state && !stateExtends(state, found.state)) {
-      if (localAheadOfPublished(state, found, grantsOnly ? found.hash : seen)) {
+      if (localAheadOfPublished(state, found, grantsOnly ? found.hash : seen, root)) {
         source = 'local-ahead';
         warnings.push(`the local review state holds a second-review verdict, a Claude ruling (or a change to one), an owner ruling, an implementation mark or a follow-up issue link that the published triage comment lacks (it was saved but not published): kept as is; publish it now with \`pipeline comment --pr ${pr} --kind triage\``);
       } else {

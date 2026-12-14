@@ -932,6 +932,35 @@ test('owner-ruling (#1146): a deferral whose built mark was only ever local surv
   assert.deepEqual([w.item('R1-B1').final.decision, w.item('R1-B1').implemented, w.state().rounds.length], ['FOLLOW-UP', false, 1], 'state show kept the deferral');
 });
 
+test('owner-ruling (#1146): `state show --pr` keeps a built-fix deferral only when its restoredRound is a reviewed round and its restoredTree is that round\'s tree', (t) => {
+  // Failure caught: a hand-edited deferral (restoredRound -1, a round that never existed, no restoredTree, or another tree) is taken as local progress and kept for the next publication, though the ruling command could never have produced it.
+  const w = roundWorld(t);
+  blockingLoop(w);
+  withOrigin(t, w); // (the proof refreshes the base from the PR's own repository)
+  assertExit(w.cli(['comment', '--pr', '7', '--kind', 'triage']), 0); // the PR holds the built ACCEPTs
+  const quote = ownerWord(t, w, ['R1-B1', 'R2-B1']);
+  for (const [round, id] of [[2, 'R2-B1'], [1, 'R1-B1']]) assertExit(ruleOne(w, round, id, quote), 0);
+  const good = w.stateText();
+  const stateFile = join(w.repo.dir, '.review', 'state.json');
+  const recorded = w.item('R1-B1').final.ownerDeferral;
+  assert.deepEqual([recorded.restoredRound, typeof recorded.restoredTree], [1, 'string'], 'the command records both');
+  assert.equal(w.cli(['state', 'show', '--pr', '7']).json.source, 'local-ahead', 'allow: the real command-produced deferral is kept');
+  const forged = {
+    'restoredRound -1': (d) => { d.restoredRound = -1; },
+    'a round that does not exist': (d) => { d.restoredRound = 9; },
+    'no restoredTree': (d) => { delete d.restoredTree; },
+    'a restoredTree that is not the round\'s': (d) => { d.restoredTree = '0'.repeat(40); },
+  };
+  for (const [name, change] of Object.entries(forged)) {
+    writeFileSync(stateFile, good);
+    w.edit((s) => { change(s.rounds.flatMap((r) => r.items).find((i) => i.id === 'R1-B1').final.ownerDeferral); });
+    const show = w.cli(['state', 'show', '--pr', '7']);
+    assertExit(show, 0, show.stdout + show.stderr);
+    assert.notEqual(show.json.source, 'local-ahead', `${name}: refused, not kept as local progress`);
+    assert.equal(w.item('R1-B1').final.decision, 'ACCEPT', `${name}: the published ACCEPT is restored`);
+  }
+});
+
 // cp #1146 round 1 (R1-B1, R1-B2, R1-B4, R1-B5): what the tree identity alone does not prove.
 // Both fixes named, as the owner must name them: the request is not offered and the ruling is refused as an item that needs no decision (no restored round), the state untouched.
 const splitNotOffered = (w, label) => {
