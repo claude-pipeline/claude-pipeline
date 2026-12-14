@@ -604,7 +604,8 @@ function parseGitGlobal(argv, dir, env, ctx) {
     if (t === '--config-env' || t.startsWith('--config-env=')) {
       const kv = t === '--config-env' ? (argv[++i] ?? '') : t.slice('--config-env='.length);
       const eq = splitIndex(kv, '=');
-      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase());
+      // (R1-B2: a variable that holds the whole pair, `--config-env "$PAIR"`, has no `=` before the expansion: the expanded key is cut at its own first `=`)
+      configEnvKeys.push(expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).split('=')[0].toLowerCase());
       continue;
     }
     if (t === '-C') { d = joinDir(d, argv[++i], ctx); continue; }
@@ -613,7 +614,10 @@ function parseGitGlobal(argv, dir, env, ctx) {
       // runs in its own shell, where the line's variables are not the ones it sees.
       const kv = argv[++i] ?? '';
       const eq = splitIndex(kv, '=');
-      configs.push({ raw: kv, key: expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx).toLowerCase(), value: eq < 0 ? '' : kv.slice(eq + 1) });
+      const word = expandVars(eq < 0 ? kv : kv.slice(0, eq), ctx);
+      const cut = word.indexOf('='); // R1-B2: a variable that holds the whole pair (`-c "$PAIR"`) expands to `key=value`; only the key is lower-cased (R2-B2)
+      // (R3-B2: a pair held in a variable that is followed by its own `=value` word: git sees `<expanded value>=<written value>`)
+      configs.push({ raw: kv, key: (cut < 0 ? word : word.slice(0, cut)).toLowerCase(), value: eq >= 0 ? (cut < 0 ? '' : `${word.slice(cut + 1)}=`) + kv.slice(eq + 1) : cut < 0 ? '' : word.slice(cut + 1) });
       continue;
     }
     if (t.startsWith('--git-dir=')) { gitDir = joinDir(d, t.slice('--git-dir='.length), ctx); gitDirUnknown = false; continue; }
@@ -732,6 +736,18 @@ function trackGit(sub, args, g, ctx) {
   }
 }
 
+// the git subcommands that are builtins (git.c commands[]): an alias of the same name is ignored. Only names that are certainly builtin: one wrongly listed would skip an alias git does run (bisect, submodule, filter-branch, mergetool and the
+// external scripts stay out)
+const GIT_BUILTINS = new Set([
+  'add', 'am', 'annotate', 'apply', 'archive', 'blame', 'branch', 'bugreport', 'bundle', 'cat-file', 'check-attr', 'check-ignore', 'check-mailmap', 'check-ref-format', 'checkout', 'checkout-index', 'cherry', 'cherry-pick', 'clean', 'clone',
+  'column', 'commit', 'commit-graph', 'commit-tree', 'config', 'count-objects', 'credential', 'describe', 'diagnose', 'diff', 'diff-files', 'diff-index', 'diff-tree', 'difftool', 'fast-export', 'fast-import', 'fetch', 'fetch-pack',
+  'fmt-merge-msg', 'for-each-ref', 'format-patch', 'fsck', 'gc', 'get-tar-commit-id', 'grep', 'hash-object', 'help', 'hook', 'index-pack', 'init', 'interpret-trailers', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'mailinfo', 'mailsplit',
+  'maintenance', 'merge', 'merge-base', 'merge-file', 'merge-index', 'merge-tree', 'mktag', 'mktree', 'mv', 'name-rev', 'notes', 'pack-objects', 'pack-refs', 'patch-id', 'prune', 'prune-packed', 'pull', 'push', 'range-diff', 'read-tree',
+  'rebase', 'receive-pack', 'reflog', 'remote', 'repack', 'replace', 'rerere', 'reset', 'restore', 'rev-list', 'rev-parse', 'revert', 'rm', 'send-pack', 'shortlog', 'show', 'show-branch', 'show-ref', 'sparse-checkout', 'stage', 'stash',
+  'status', 'stripspace', 'switch', 'symbolic-ref', 'tag', 'unpack-file', 'unpack-objects', 'update-index', 'update-ref', 'update-server-info', 'upload-pack', 'var', 'verify-commit', 'verify-pack', 'verify-tag', 'version', 'whatchanged',
+  'worktree', 'write-tree',
+]);
+
 function checkGit(argv, env, dir, ctx, raw, level = 0) {
   const g = parseGitGlobal(argv, dir, env, ctx);
   const { sub, args } = g;
@@ -747,19 +763,31 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
   // aliases defined on this very line (`git config alias.p push && git p …`, `git -c alias.p=push p …`)
   const aliasConfig = g.configs.find((c) => c.key === `alias.${sub.toLowerCase()}`);
   if (ctx.aliasUnsure.has(`git:${sub.toLowerCase()}`)) return deny(`the git alias "${sub}" may have been (re)defined by a script that may or may not run, so what it expands to cannot be verified. Write the command out.`);
+  // (R2-B1 R3-B1: git ignores an alias that shadows a builtin, but the git that runs may differ from GIT_BUILTINS, so such an alias is still judged and a deny of it stands; its allow is not taken, the builtin's own checks below decide.
+  // The name is matched as written: `PUSH` is no builtin and does reach the alias)
   const alias = aliasConfig ? aliasConfig.value : ctx.gitAliases[sub.toLowerCase()];
   if (alias !== undefined && level < MAX_NESTING) {
+    let v;
     if (alias.startsWith('!')) {
       // (#570: a `!` alias runs in a child shell: what its text changed, or may have changed, is unknown afterwards, as for any child text, see forgetChildChanges)
       const spec = markChildState(ctx);
       try {
-        const v = evalString(`${alias.slice(1)} ${args.map(shellQuote).join(' ')}`, g.d, ctx, level + 1);
-        return v.decision === 'deny' ? v : null;
+        v = evalString(`${alias.slice(1)} ${args.map(shellQuote).join(' ')}`, g.d, ctx, level + 1);
       } finally {
         forgetChildChanges(ctx, spec);
       }
+      v = v.decision === 'deny' ? v : null;
+    } else {
+      // (R4-B1: a builtin-named alias never runs, so what its text would change (a switch, an alias, a branch) is unknown, not recorded: forgetChildChanges)
+      const spec = GIT_BUILTINS.has(sub) ? markChildState(ctx) : null;
+      try {
+        v = checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
+      } finally {
+        if (spec) forgetChildChanges(ctx, spec);
+      }
     }
-    return checkGit(['git', ...splitArgs(alias), ...args], env, g.d, ctx, raw, level + 1);
+    if (!GIT_BUILTINS.has(sub)) return v;
+    if (v?.decision === 'deny') return v;
   }
 
   if (sub === 'push' || sub === 'send-pack') { // send-pack is push without the remote configuration
@@ -774,7 +802,9 @@ function checkGit(argv, env, dir, ctx, raw, level = 0) {
     // cp #661: no override of core.hooksPath (-c in any key casing, --config-env, GIT_CONFIG_* env); --no-verify is refused in pushReading
     const hooksKey = g.configs.find((c) => HOOKS_KEY(c.key));
     if (hooksKey || g.configEnvKeys.some(HOOKS_KEY)) return deny(hooksPushReason(hooksKey ? '-c' : '--config-env'));
-    if (g.configs.some((c) => DYNAMIC.test(c.key))) return deny('a -c key on this push is built at run time, so whether it sets core.hooksPath (the repository\'s git hooks) cannot be verified. Write the key out.');
+    // (#1344 #1376: a --config-env key built at run time is as unverifiable as a -c one)
+    const dynamicOpt = g.configs.some((c) => DYNAMIC.test(c.key)) ? '-c' : g.configEnvKeys.some((k) => DYNAMIC.test(k)) ? '--config-env' : null;
+    if (dynamicOpt) return deny(`a ${dynamicOpt} key on this push is built at run time, so whether it sets core.hooksPath (the repository\'s git hooks) cannot be verified. Write the key out.`);
     const envWhy = envHooksPathReason(env, ctx);
     if (envWhy) return deny(envWhy);
     // #706: a --config-env key is a -c config whose value (an env var's content) is unknown, so push.default there is risky whatever it holds
