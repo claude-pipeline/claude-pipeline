@@ -211,7 +211,6 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // R2-B1: a runner after `&&` that reads its own heredoc never sees git's output, even with an -o search
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
-    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n", // R3-B2: a runner in another pipeline never sees git's output
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
     // #1350: `timeout` / `nice` keep git's stdout on the terminal and run it once in the foreground, so a later command still has nothing of it to read
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
@@ -231,6 +230,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'git --git-dir=.git apply --check --directory pipeline < /tmp/db-refs.patch', // R1-S1: option-led, so the joined text is built and must leave the file name out
     "git --git-dir=.git apply --check --directory pipeline < '/tmp/db-refs (1).patch'", // R2-B2: a literal parenthesis in a quoted file name is no process substitution
   ]) assert.equal(bash(cmd), 'allow', cmd);
+  // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
+  assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
   for (const cmd of [
     'pipeline db-refs set x',
     `${PIPE} protect --apply`,

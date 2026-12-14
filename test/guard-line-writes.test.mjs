@@ -76,6 +76,11 @@ const denyBoth = (line, spec = SPEC, alias = false) => {
   assert.equal(x.git.r.decision, 'deny', `git: ${x.git.cmd}`);
   assert.equal(x.files.r.decision, 'deny', `files: ${x.files.cmd}`);
 };
+// a line the files guard refuses through the live-database visible-program rule (#807) while the git policy has no objection
+const denyFilesOnly = (line, spec = SPEC, alias = false) => {
+  const x = run(line, spec, alias);
+  assert.equal(x.files.r.decision, 'deny', `files: ${x.files.cmd}`);
+};
 const allowBoth = (line, spec = SPEC, alias = false) => {
   const x = run(line, spec, alias);
   assert.equal(x.git.r.decision, 'allow', `git: ${x.git.cmd} -> ${x.git.r.reason}`);
@@ -1291,7 +1296,8 @@ test('L2b: <> (open for reading and writing) is always a write of unknown conten
   denyBoth((_, mid) => `exec 3<> ok.sh; ${mid}; bash ok.sh`);
   allowBoth('cat < ok.sh; bash ok.sh');
   allowBoth('exec 3< ok.sh; bash ok.sh');
-  allowBoth((_, _m, calm) => `exec 3<> m.log; ${calm}; bash ok.sh`);
+  // (a `<>` descriptor opened on a line that runs a shell: refused by the `<>` rule, owner-accepted false refusal 2026-11-24)
+  denyFilesOnly((_, _m, calm) => `exec 3<> m.log; ${calm}; bash ok.sh`);
 });
 
 test('L2b: a leading ~+ / ~- / ~user in a write target is a tilde prefix (the directory is the command\'s, unknown, anywhere), not a literal name', () => {

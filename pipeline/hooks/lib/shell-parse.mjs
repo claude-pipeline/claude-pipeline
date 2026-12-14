@@ -65,7 +65,8 @@ const ANSI_C = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\
 
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\r';
 // Why: zsh EQUALS expansion: a command word `=git` runs the `git` found on PATH, so it names the same command (`=` alone and `==x` are ordinary words).
-const base = (w) => String(w).split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, '');
+// (the last segment is cut by position: a 200 kB word of separators is not split into 200 000 pieces, and this runs on a word many times)
+const base = (w) => { const s = String(w); return s.slice(Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')) + 1).toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, ''); };
 
 // The name hooks should compare against: basename, lowercased, without .exe/.cmd/.bat/.com.
 // Handles /usr/bin/git, C:\Git\bin\Git.EXE and .\git.exe alike.
@@ -558,10 +559,19 @@ function unwrapScreen(argv) {
 }
 
 // GNU parallel [opts] template ::: args  — the template is a shell command line; {} stands for an argument
-function unwrapParallel(argv) {
+const parallelTemplate = (argv) => {
   const i = skipOpts(argv, 1, 'jNnSaIdLmsTEUCwoteqXr', ['--jobs', '--sshlogin', '--arg-file', '--delimiter', '--max-args', '--header', '--colsep']);
   const sep = argv.findIndex((w, k) => k >= i && /^::::?$/.test(w));
-  const template = argv.slice(i, sep < 0 ? argv.length : sep);
+  return { template: argv.slice(i, sep < 0 ? argv.length : sep), sep };
+};
+// the words a GNU parallel line runs, as written (replacement strings not yet filled in), transparent wrappers unwrapped: [] when it names no command (the live-database guard reads the program from them)
+export function parallelProgram(argv) {
+  let a = parallelTemplate(argv).template;
+  for (let guard = 0; guard < 32 && a.length; guard++) { const un = unwrap(a); if (!un) break; a = un.argv; }
+  return a;
+}
+function unwrapParallel(argv) {
+  const { template, sep } = parallelTemplate(argv);
   if (!template.length) return null;
   const args = sep < 0 ? [] : argv.slice(sep + 1);
   const text = template.join(' ');
@@ -1112,6 +1122,12 @@ function unwrap(argv, trust = false) {
   return Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name](argv, trust) : null;
 }
 export const unwrapWords = unwrap; // (#1350: the files guard re-walks a command's typed words through the same table, one wrapper at a time)
+// a wrapper the parser unwraps that stands with nothing to run left (`xargs env`, `xargs sudo`): the program is not on the line. npm / pnpm / yarn are wrappers only for exec / dlx / x
+export const wrapperWithoutProgram = (argv) => {
+  const name = base(argv[0] ?? '');
+  if (!Object.hasOwn(WRAPPERS, name)) return false;
+  return !['npm', 'pnpm', 'yarn'].includes(name) || ['exec', 'x', 'dlx'].includes(argv[1]);
+};
 
 // ---- interpreter invocations --------------------------------------------------------------------
 
@@ -1164,7 +1180,7 @@ const isProcSub = (w) => w.startsWith('<(') || w.startsWith('=(') || /^\$\{[^}]*
 // R17-F1: bash lets EVERY o / O in an option cluster take the next argv word, wherever it sits in the cluster (`bash -abouo emacs ignoreeof -hP`, `bash -oe pipefail f.sh`: o takes `pipefail`);
 // zsh ends the cluster at its first LOWERCASE o (the rest of the cluster is the option name: `zsh -ocdablevars f`, and `-oe` is the name `e`); R18-F3: in zsh an uppercase O is a plain flag (`zsh -Oc TEXT`, `zsh -O -c TEXT`, `zsh -cO TEXT` run TEXT). Where the two readings lead to another operand the record is ambiguous
 // (amb: every word is a candidate for the file kind) and `alt` holds the zsh reading, so a -c text is parsed both ways.
-function shellInvocation(argv) {
+export function shellInvocation(argv) {
   const bashReading = shellScan(argv, false);
   const zshReading = shellScan(argv, true);
   if (bashReading.at === zshReading.at && bashReading.kind === zshReading.kind) return bashReading; // (R18-F3: `zsh -O -c TEXT` ends at the same word, but there it is the -c text)
@@ -1207,6 +1223,17 @@ function shellScan(argv, zshGlued) {
 // ---- script files -------------------------------------------------------------------------------
 
 export const INTERPRETER = /^(?:node|nodejs|deno|bun|tsx|ts-node|python\d*(?:\.\d+)*|ruby|perl|php)$/;
+// the replacement strings an xargs / parallel word list defines (`{}` always; `-I X`, `-IX`, `-J X`, `-iX`, `--replace=X`)
+export const replaceTokens = (fan) => {
+  const repl = new Set(['{}']);
+  for (let k = 1; k < fan.length; k++) {
+    const t = fan[k];
+    if ((t === '-I' || t === '-J') && fan[k + 1] !== undefined) repl.add(fan[k + 1]);
+    else if (/^-[IJ]./.test(t) || /^--replace=./.test(t)) repl.add(t.startsWith('--') ? t.slice(10) : t.slice(2));
+    else if (/^-i./.test(t)) repl.add(t.slice(2));
+  }
+  return repl;
+};
 export const SCRIPT_EXT = /\.(?:m?[jt]s|cjs|jsx|tsx|py|rb|pl|php|sh|bash|zsh)$/i;
 const SYSTEM_BIN = /^(?:\/usr)?(?:\/local)?\/(?:s?bin|libexec)\/|^\/opt\/homebrew\/s?bin\//;
 // Flags that make an interpreter run inline code, a module or a test runner instead of a file.
@@ -2821,6 +2848,8 @@ function emit(ctx, argv, env, raw, depth, redirects = [], sep = ';', afterClose 
   const cmd = { argv, env, raw, depth, redirects };
   // up (#352 R9-B1 R9-F1): the operator and negation of every level that holds the text this command is in (a `bash -c` / eval text: the holder's own operator, negation included; a substitution: its holder's operator), outermost first. Not enumerable
   Object.defineProperty(cmd, 'up', { value: ctx.up, enumerable: false });
+  // holds: the levels that hold the text this command runs, when it holds one (its own `up` plus a level of kind `text`, the same object the commands of that text carry at that level): proves which command holds a text. Not enumerable
+  if (ctx.upHold) Object.defineProperty(cmd, 'holds', { value: ctx.upHold, enumerable: false });
   // grp: the subshells (`$( )`, `( )`, backticks, `<( )`) it runs inside, outermost first, as ids: a cd in one is lost when it ends. Not enumerable
   Object.defineProperty(cmd, 'grp', { value: ctx.grp, enumerable: false });
   // ctl: it is in a loop (may run again after a later command), a function body or a trap action (runs when called / when the signal fires: maybe after any command),
@@ -4041,7 +4070,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk' }];
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);
@@ -4403,6 +4432,7 @@ class Parser {
     if (cmd && wrapped) Object.defineProperty(cmd, 'wrapped', { value: true, enumerable: false });
     if (cmd && extCd) Object.defineProperty(cmd, 'extCd', { value: true, enumerable: false });
     if (cmd && viaRunner) Object.defineProperty(cmd, 'viaRunner', { value: true, enumerable: false });
+    if (cmd && fan) Object.defineProperty(cmd, 'fanWords', { value: fan, enumerable: false }); // (the exact xargs / parallel words, the launched command's included, as the replace-token reading of fanOut sees them: the live-database guard reads the launcher's own options from them)
     if (cmd && fanRuns) Object.defineProperty(cmd, 'fan', { value: true, enumerable: false }); // (R11-F2: xargs / parallel is the command that runs, not a word among the arguments: the live-database guard)
     if (cmd && (seg.negated || segNeg(seg))) Object.defineProperty(cmd, 'negated', { value: true, enumerable: false }); // (#352 R8: see git-policy's may-not-run rule)
     if (cmd && runnerDirs.length) Object.defineProperty(cmd, 'runnerDirs', { value: runnerDirs, enumerable: false });
@@ -4484,13 +4514,10 @@ class Parser {
   fanOut(seg, fan, argv, cmd) {
     if (!SHELLS.has(base(argv[0]))) return;
     const r = shellInvocation(argv);
-    const repl = new Set(['{}']);
+    const repl = replaceTokens(fan);
     let argFile = null;
     for (let k = 1; k < fan.length; k++) {
       const t = fan[k];
-      if ((t === '-I' || t === '-J') && fan[k + 1] !== undefined) repl.add(fan[k + 1]);
-      else if (/^-[IJ]./.test(t) || /^--replace=./.test(t)) repl.add(t.startsWith('--') ? t.slice(10) : t.slice(2));
-      else if (/^-i./.test(t)) repl.add(t.slice(2));
       if (t === '-a' || t === '--arg-file') argFile = fan[k + 1] ?? null;
       else if (/^-a./.test(t) && t[1] !== '-') argFile = t.slice(2);
       else if (t.startsWith('--arg-file=')) argFile = t.slice(11);
