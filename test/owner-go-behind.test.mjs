@@ -480,11 +480,12 @@ test('main moves while the queued merge waits (baseRefOid unchanged, compare tip
 // A squash is named in the merge command: only then is a single parent that is not the evaluated tip read as movement of main (a rebase puts PR commits there).
 const squashed = () => ({ yml: disjointYml().replace('--match-head-commit {sha}', '--squash --match-head-commit {sha}') });
 
+// (the wait's own re-read before it says blocked (#888) is the first look, still OPEN; the look after the abandon is the second, MERGED)
 test('main moves during the wait but the cancellation re-read says MERGED -> the merged outcome is kept, with baseMoved from the merge commit\'s parent', (t) => {
   const s = fresh(squashed());
   const tip = mainMoves(s, (repo) => repo.write('other.txt', 'x\n'));
   const moved = 'b'.repeat(40);
-  behindScript(s, tip, { commitParents: { [MERGE_SHA]: [A_PARENT] }, extra: [pollOpen(s, s.baseTip)[0], { match: COMPARE, stdoutJsonSeq: [cmpReply(tip), cmpReply(tip), cmpReply(moved)] }] });
+  behindScript(s, tip, { commitParents: { [MERGE_SHA]: [A_PARENT] }, extra: [pollOpen(s, s.baseTip)[0], { match: '^pr view 12 --json state,mergeCommit$', stdoutJsonSeq: [{ state: 'OPEN', mergeCommit: null }, { state: 'MERGED', mergeCommit: { oid: MERGE_SHA } }] }, { match: COMPARE, stdoutJsonSeq: [cmpReply(tip), cmpReply(tip), cmpReply(moved)] }] });
   withRecord(t, s);
   const r = goMerge(s, QUICK);
   assertExit(r, 0);
