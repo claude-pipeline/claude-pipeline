@@ -3043,7 +3043,7 @@ class Parser {
     // (`$((` is arithmetic, where `a > b` compares, only when it closes as `))`; else it is a subshell in a command substitution -- `$((cmd > f) )` RUNS cmd and writes f, in bash and zsh -- and its redirects count)
     const outerBrace = this.dbrace; // (a real command substitution inside a declined ${…} is commands again: its own comments and newlines are the shell's)
     this.dbrace = 0;
-    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }))); } finally { this.dbrace = outerBrace; }
+    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }), undefined, s[start] === '$' ? undefined : { psub: true })); } finally { this.dbrace = outerBrace; }
     // (#269 R19-B1, R19-F1) The proof counts raw parentheses; the shell skips a `)` inside `${…}`, a heredoc body or a comment of a nested `$( )`. When the parser
     // closed the construct anywhere else than where the proof did, the proof read a different text than the shell runs: refused (`$(( ${x:-0))} + $'$(cmd)' ))`).
     if (arithAt >= 0 && this.i !== start + arithAt) this.markRefused(REFUSED_ARITH);
@@ -4177,7 +4177,8 @@ class Parser {
   // (#352 R8-F2: op = the operator that came before the subshell, { sep, afterClose }: a walk applies the may-not-run rule for it when it enters the subshell, so what it saves is settled.
   // A substitution takes the operator of the command it is in (lexOp); anything else, none known: `;`, which trusts nothing.)
   // (holds: a substitution, which runs under the operator of the command it is in: its commands carry that operator, see emit: up. R9-F2: a may-skip mark still owed at this level is part of the operator)
-  inGroup(fn, opIn) {
+  // (#1356: extra = marks added to this level's `up` entry; a process substitution `<( )` / `>( )` / zsh `=( )` passes `psub: true`, which no command substitution, subshell or text carries: the one record that tells a reader running beside its host command from a substitution the host waits for)
+  inGroup(fn, opIn, extra) {
     let op = opIn ?? this.lexOp?.() ?? { sep: ';', afterClose: false };
     const saved = this.ctx.grp;
     const savedUp = this.ctx.up;
@@ -4186,7 +4187,7 @@ class Parser {
     if (op.sep === '&&' && !op.afterClose && owed && relLevel(owed, saved, owed.depth) === 'same') op = { sep: op.sep, afterClose: true, lead: op.lead };
     this.ctx.grp = [...saved, id];
     this.ctx.grpOps.set(id, op);
-    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub' }];
+    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub', ...extra }];
     try { return fn(); } finally { this.ctx.grp = saved; this.ctx.up = savedUp; }
   }
 

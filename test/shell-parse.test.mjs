@@ -1836,3 +1836,14 @@ test('PR #1163 R3-B2: an explicit out / in log option replaces the default types
   for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
     ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
 });
+
+// #1356 #1369: the commands inside a process substitution (a reader that runs beside its host command: `git … > >(sh)`) carry `up[].psub`; a command substitution, a backtick, a subshell and a plain command never do.
+// Failure caught: the files guard cannot tell `git … > >(sh)` (the substitution's `sh` is emitted before git with a default `;`) from a `(sh)` group that closed before git, and either denies every grouped line or allows the process-substitution reader.
+test('#1356: a command inside a process substitution carries up.psub; other substitutions and groups do not', () => {
+  const psub = (l) => simpleCommands(l).filter((c) => (c.up ?? []).some((u) => u.psub === true)).map((c) => c.argv[0]);
+  assert.deepEqual(psub('git grep x > >(sh)'), ['sh']);
+  assert.deepEqual(psub('git grep x 2> >(sh)'), ['sh']);
+  assert.deepEqual(psub('cat <(sh -n f) f'), ['sh']);
+  assert.deepEqual(psub('exec 3> >(sh); git grep x >&3'), ['sh']);
+  for (const l of ['echo $(sh)', 'echo `sh`', '(sh) && git grep x', 'git -C "$(git rev-parse --show-toplevel)" apply x', 'sh -n f | cat && git grep x']) assert.deepEqual(psub(l), [], l);
+});
