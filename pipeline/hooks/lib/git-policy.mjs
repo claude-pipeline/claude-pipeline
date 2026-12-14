@@ -2943,13 +2943,17 @@ function loopWordsAtCd(cmds, ctx, str) {
   const reached = new Set();
   for (const c of cmds) {
     if (!c.argv.length || !DIR_CHANGERS.includes(baseName(c.argv[0]))) continue;
-    for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) reached.add(m[1] ?? m[2]);
+    for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
+      // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header)
+      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      reached.add(m[1] ?? m[2]);
+    }
   }
   if (reached.size === 0) return null;
   const names = onceAssignedNames(cmds, ctx, str);
   const mine = [...reached].map((k) => names.find((n) => n.k === k));
   if (mine.some((n) => !n || !n.modes.every((m) => typeof m === 'object' && m.expand !== true && m.split === undefined && CD_LOOP_WORD.test(m.val)))) return null;
-  return names;
+  return mine; // (R1-B3: only the names a cd reads are pinned; another loop beside it is judged as before)
 }
 
 // An unsure variable (assigned more than once, or where it may not run) that reaches a command whose effect may depend on

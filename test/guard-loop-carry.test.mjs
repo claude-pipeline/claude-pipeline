@@ -884,10 +884,16 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     ['a word naming a directory on main', loop('cd "$d" || continue', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
     ['the same with break', loop('cd "$d" || break', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
     ['the same with exit 1', loop('cd "$d" || exit 1', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    // (#1378 R1-B2: a single-quoted or backslashed `$d` is a directory literally named `$d`, not the loop word)
+    ["a single-quoted cd operand", loop("cd '$d' || continue"), BRANCH],
+    ['a backslashed cd operand', loop('cd \\$d || continue'), BRANCH],
   ]) {
     denies(what, line, files, reason);
     denies(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files }, reason);
   }
+  // (#1378 R1-B3: only the names a cd reads are pinned; a harmless second loop over an unknown variable beside it is judged as on main, which allows it)
+  const echoLoop = 'for label in "$LABEL"; do echo "$label"; done';
+  allows('an unrelated echo loop beside the cd loop', `for d in sub1 sub2; do cd "$d" || continue; pwd; cd ..; done; ${echoLoop}`, files);
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);

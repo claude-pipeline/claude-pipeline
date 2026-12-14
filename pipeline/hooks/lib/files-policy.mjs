@@ -4378,14 +4378,28 @@ const foregroundWrapped = (c) => {
 };
 // #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`; #1366: the last stage of one with a group in front carries `pipeEnd`)
 const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeEnd !== true));
+// the text in front of a pipeline's last stage without the brace group that is the stage in front of it (`… | { cat a; } | `), or the text unchanged when it ends in no such balanced group
+const withoutProducerGroup = (before) => {
+  const end = /\}\s*\|&?\s*$/.exec(before);
+  if (!end) return before;
+  const toks = [...before.slice(0, end.index + 1).matchAll(/(?:^|[\s;&|(])([{}])(?=\s|$)/g)].map((m) => ({ ch: m[1], at: m.index + m[0].length - 1 }));
+  if (toks.length === 0 || toks[toks.length - 1].at !== end.index) return before;
+  let depth = 0;
+  for (let i = toks.length - 1; i >= 0; i--) {
+    depth += toks[i].ch === '}' ? 1 : -1;
+    if (depth === 0) return before.slice(0, toks[i].at);
+  }
+  return before;
+};
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1')) || (r.op === '<&' && String(r.fd) === '1')); // (#1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
-  // (#1366: the brace scan below starts at the last stage of a pipeline with a group in front, whose own `{ … }` is the producer; a copy of the stage's text earlier in the line only widens the scan)
+  // (#1366: the brace scan below leaves out only the producer group's own `{ … }`, the balanced group that ends right before the `|` into the last stage of a pipeline; every other `{` of the line stays in it: an enclosing group, a function body defined earlier,
+  // R1-B1 / R1-F1. A copy of the stage's text earlier in the line, or a group that does not balance, only widens the scan)
   const from = c.pipeEnd === true && typeof c.raw === 'string' ? raw.indexOf(c.raw) : -1;
-  const braceText = from > 0 ? raw.slice(from) : raw;
+  const braceText = from > 0 ? withoutProducerGroup(raw.slice(0, from)) + raw.slice(from) : raw;
   const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(braceText) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
   return !terminal;
