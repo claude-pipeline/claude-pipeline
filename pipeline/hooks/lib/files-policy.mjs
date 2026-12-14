@@ -3822,10 +3822,12 @@ function carriedLoopNames(text) {
     const rest = text.slice(m.index + m[0].length);
     const reads = new Set();
     let depth = 0;
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<![\w$.\/-])done\b/g)) {
+    // (#1291: only a `done` in command position, after a line start or `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
+    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=(?:^|[;&|\n(){])[ \t]*)(done)(?=$|[\s;&|)<>])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       if (t[3]) depth++;
-      else if (t[0].startsWith('done')) { if (--depth < 0) break; }
+      else if (t[4]) { if (--depth < 0) break; }
       else if (t[2]) reads.add(t[2]);
       else if (t[1]) {
         // (#1287 R2-B1: a word assignmentWord cannot cut is read to the close of its `$(…)` / `(…)` / backticks: only the names THAT reads count, so `tmp=$(mktemp)` carries nothing; unclosed: null, every read counts)

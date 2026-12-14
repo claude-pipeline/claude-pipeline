@@ -218,3 +218,10 @@ deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); don
 // Failure caught (#1287 CI H2): the loop-carried scan read every loop to its `done`, so 200 kB of `for i in ` took two minutes; past 64 loops it stops and every name the line gives is only known at run time (a write through one is refused), never a longer scan.
 allow(`${'for q in x; do :; done; '.repeat(3)}D=ok; echo x > ~/$D/a.txt`);
 deny(`${'for q in x; do :; done; '.repeat(65)}D=ok; echo x > ~/$D/a.txt`);
+// Failure caught (#1291): any word starting with `done` ended the loop scan, so `done_count=0` (an assignment) or `echo done` (an argument) stopped it before `previous=$stage`: `previous`
+// was not counted as carried and the second pass's script `run-build-test.sh` (which writes a protected file) was run unjudged. Only a `done` in command position closes the loop.
+const RUN = { 'run-build-test.sh': BAD, 'run--build.sh': 'echo hi', 'run--test.sh': 'echo hi', 'run-build-build.sh': 'echo hi', 'run-test-test.sh': 'echo hi', 'run-test-build.sh': 'echo hi' };
+deny('for stage in build test; do done_count=0; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo done; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while a real `done` still closes the loop: a name assigned after it is not carried.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
