@@ -19,7 +19,7 @@ import {
   DARWIN_TZ_SOURCES, applyLaunchd, applySchedule, detectTimezone, findOnPath, scheduleLabel, scheduleLine, scheduleMarker, schedulePlist,
   systemCrontab, systemLaunchctl,
 } from './schedule.mjs';
-import { UPSTREAM_REPO } from './upstream.mjs';
+import { UPSTREAM_HOST, UPSTREAM_REPO } from './upstream.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 export const AUTO_UPDATE_NAME = 'auto-update';
@@ -142,20 +142,23 @@ export const runSchedule = guarded(async (rest, ctx = {}) => {
 // The scheduled auto-update (the LaunchAgent above) runs every 15 minutes, so a PR of the pipeline's
 // own repo that has just merged would wait up to 15 minutes to reach this Mac. This starts that same job right after the merge instead.
 //  - only for a merged PR of UPSTREAM_REPO, on macOS, when the owner already installed the LaunchAgent (its plist exists); anything else does nothing.
-//    Linux/WSL (cron) and native Windows have no job to start on demand: out of scope, they wait for their next scheduled run as before.
+//    Linux/WSL (cron) has no job to start on demand: out of scope, it waits for its next scheduled run as before. Native Windows has no scheduled job at all
+//    (`update schedule --install` is unsupported-platform there): its update stays a manual `pipeline update`.
 //  - it only STARTS the owner-installed job (`launchctl kickstart`, without -k, so a run in progress is never killed). It never runs `pipeline update`
 //    itself, and `update schedule --install` stays owner-only.
 //  - the race: the merge command (and the `pipeline job` wrapper that usually runs it) holds a process lease, and the auto-update defers while any
 //    pipeline command runs, so kicking at once would just defer. One detached waiter waits until this process has exited (poll `kill -0` every 2 s,
-//    give up after 10 minutes), then 15 s more for a job wrapper to record "done", then kicks. pid / uid / label are positional arguments of the
-//    script, never part of its text.
+//    give up after 10 minutes), then 15 s more for a job wrapper to record "done", then kicks. pid / uid / label / log file are positional arguments
+//    of the script, never part of its text.
+//  - the waiter outlives this process with no terminal, so it appends one line to the job's own log (<log dir>/cron-auto-update.log, the plist's
+//    StandardOutPath): when it kicked, the pid it waited for, launchctl's exit status and stderr. A refused kick is visible there, not silent.
 //  - it never blocks or fails the caller: nothing is awaited and every failure is the answer 'failed'.
 
 export const KICK_POLL_SECONDS = 2;
 export const KICK_GIVE_UP_POLLS = 300; // 300 x 2 s = 10 minutes
 export const KICK_GRACE_SECONDS = 15;
 
-// $1 pid, $2 uid, $3 label (see the header: never interpolated).
+// $1 pid, $2 uid, $3 label, $4 log file (see the header: never interpolated).
 export const WAITER_SCRIPT = [
   'i=0',
   'while kill -0 "$1" 2>/dev/null; do',
@@ -164,10 +167,15 @@ export const WAITER_SCRIPT = [
   `  /bin/sleep ${KICK_POLL_SECONDS}`,
   'done',
   `/bin/sleep ${KICK_GRACE_SECONDS}`,
-  'exec /bin/launchctl kickstart "gui/$2/$3"',
+  'err=$(/bin/launchctl kickstart "gui/$2/$3" 2>&1)',
+  'st=$?',
+  `err=$(printf '%s' "$err" | /usr/bin/tr '\\n' ' ')`,
+  `printf '%s update-kick: waited for pid %s; launchctl kickstart exit %s%s\\n' "$(/bin/date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$st" "\${err:+: $err}" >> "$4" 2>/dev/null`,
+  'exit "$st"',
 ].join('\n');
 
-export const isUpstreamRepo = (slug) => typeof slug === 'string' && slug.toLowerCase() === UPSTREAM_REPO.toLowerCase();
+// The repository must be the upstream one ON github.com: the same owner/name on another host (gh can resolve a GitHub Enterprise server) is another repository.
+export const isUpstreamRepo = (slug, host) => typeof slug === 'string' && slug.toLowerCase() === UPSTREAM_REPO.toLowerCase() && typeof host === 'string' && host.toLowerCase() === UPSTREAM_HOST;
 
 const detachedSpawn = (file, args) => {
   const child = spawn(file, args, { detached: true, stdio: 'ignore' });
@@ -178,14 +186,16 @@ const detachedSpawn = (file, args) => {
 
 // -> 'scheduled' | 'skipped:not-upstream' | 'skipped:not-darwin' | 'skipped:not-installed' | 'failed'. Never throws.
 export function kickAutoUpdate({
-  repo, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), existsFn = existsSync, spawnFn = detachedSpawn,
+  repo, host, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), env = process.env, existsFn = existsSync,
+  spawnFn = detachedSpawn,
 }) {
   try {
-    if (!isUpstreamRepo(repo)) return 'skipped:not-upstream';
+    if (!isUpstreamRepo(repo, host)) return 'skipped:not-upstream';
     if (platform !== 'darwin') return 'skipped:not-darwin';
     if (!existsFn(autoUpdatePlistPath(userHome))) return 'skipped:not-installed';
     if (!Number.isInteger(pid) || pid < 1 || !Number.isInteger(uid) || uid < 0) return 'failed';
-    spawnFn('/bin/sh', ['-c', WAITER_SCRIPT, 'sh', String(pid), String(uid), AUTO_UPDATE_LABEL]);
+    const logFile = path.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`); // (where `update schedule --install` points the plist's log)
+    spawnFn('/bin/sh', ['-c', WAITER_SCRIPT, 'sh', String(pid), String(uid), AUTO_UPDATE_LABEL, logFile]);
     return 'scheduled';
   } catch {
     return 'failed';
@@ -193,12 +203,12 @@ export function kickAutoUpdate({
 }
 
 // A command result ({ exitCode, output }) that says the PR merged gets ONE added field, `updateKick`; any other result is returned as it is. `repo` is the PR's
-// repository slug (a function is read inside the try, so a failing gh lookup cannot touch the result). Never throws; the exit code and every other field stay.
+// repository as gh resolved it, { slug, host } (or a function returning it, read inside the try so a failing gh lookup cannot touch the result). Never throws; the exit code and every other field stay.
 export function withUpdateKick(result, { repo, ...seams } = {}) {
   try {
     if (result?.output?.merged !== true || result.output.dryRun === true) return result; // (a dry run never merges, so never kicks)
-    const slug = typeof repo === 'function' ? repo() : repo;
-    return { ...result, output: { ...result.output, updateKick: kickAutoUpdate({ repo: slug, ...seams }) } };
+    const found = typeof repo === 'function' ? repo() : repo;
+    return { ...result, output: { ...result.output, updateKick: kickAutoUpdate({ repo: found?.slug, host: found?.host, ...seams }) } };
   } catch {
     return result?.output?.merged === true ? { ...result, output: { ...result.output, updateKick: 'failed' } } : result;
   }

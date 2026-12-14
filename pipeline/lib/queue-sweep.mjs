@@ -184,7 +184,7 @@ export async function sweepRepo({
   let ident;
   try {
     gh = makeGh(root);
-    ident = { repo: gh.repo().slug, repoId: typeof gh.repoId === 'function' ? gh.repoId() : null };
+    ident = { repo: gh.repo().slug, host: gh.repo().host ?? null, repoId: typeof gh.repoId === 'function' ? gh.repoId() : null };
   } catch (err) {
     out.errors.push(`could not read the GitHub repository of ${root} (${msg(err)})`);
     return out;
@@ -207,9 +207,11 @@ export async function sweepRepo({
         out.skipped.push({ pr: rec.pr, why: 'a `P merge` for this PR is running (merge-in-progress)' });
         continue;
       }
-      const { outcome, terminal, hold, position, message, why, removal } = res;
+      const { outcome, terminal, hold, position, message, why, removal, rec: settled } = res;
       // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-schedule.mjs, the kick section); never throws, never changes the result.
-      const updateKickResult = outcome === 'merged' ? kickAutoUpdate({ repo: ident.repo, ...updateKick }) : undefined;
+      // (a re-queue whose confirm read found the PR merged ends the record merged, but settleRecord still calls it `requeued`)
+      const mergedNow = outcome === 'merged' || (outcome === 'requeued' && settled?.terminal === 'merged');
+      const updateKickResult = mergedNow ? kickAutoUpdate({ repo: ident.repo, host: ident.host, ...updateKick }) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,
         ...(terminal ? { terminal } : {}), ...(hold ? { hold } : {}), ...(position !== undefined && position !== null ? { position } : {}),

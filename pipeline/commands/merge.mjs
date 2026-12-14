@@ -153,7 +153,7 @@ export const run = guarded(async (argv, ctx) => {
   const { config } = await requireConfig(root);
   const gh = createGitHub({ cwd: root, env: ctx.env });
   // A merged pipeline-repo PR starts this Mac's scheduled auto-update right away (lib/update-schedule.mjs, the kick section; adds the one `updateKick` field, never changes the outcome).
-  const kicked = async (outcome) => withUpdateKick(await outcome, { repo: () => gh.repo().slug, ...(ctx.updateKick ?? {}) });
+  const kicked = async (outcome) => withUpdateKick(await outcome, { repo: () => gh.repo(), ...(ctx.updateKick ?? {}) });
 
   // Other queued PRs of this repo are carried on first (best effort: a failure is logged, never changes this merge). The dry run writes nothing, so it does not sweep;
   // this PR's own record is left to the merge below (its precheck reconciles it).
