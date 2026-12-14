@@ -933,11 +933,12 @@ test('summary reads model proofs from the state rounds, the files only as a fall
 });
 
 // #1396: the Outliers list quotes a reviewer's finding with its file path, and a path the repository's outbound scan refuses made `P summary` fail forever (the author cannot reword generated text).
-function scannedSummaryWorld(t) {
+function scannedSummaryWorld(t, { comments = [] } = {}) {
   const url = 'https://github.com/acme/widgets/pull/7#issuecomment-5';
   const w = ownerWorld(t, {
-    gh: [...GH, { match: '^api user', stdout: 'me\n' }, { match: 'issues/7/comments --paginate', stdoutJson: [] },
-      { match: '^api -X POST repos/acme/widgets/issues/7/comments ', stdoutJson: { id: 5, html_url: url } }],
+    gh: [...GH, { match: '^api user', stdout: 'me\n' }, { match: 'issues/7/comments --paginate', stdoutJson: comments },
+      { match: '^api -X POST repos/acme/widgets/issues/7/comments ', stdoutJson: { id: 5, html_url: url } },
+      { match: '^api -X PATCH repos/acme/widgets/issues/comments/9 ', stdoutJson: { id: 9, html_url: url } }],
   });
   assertExit(w.codex(1, findingsOf([finding({ file: `src/${PLANTED}/a.js` })])), 0);
   assertExit(w.judge(1, { 'R1-B1': ['REJECT'] }), 0); // a BLOCKING finding the judge rejects is an outlier
@@ -960,6 +961,18 @@ test('summary: a refused path in the quoted findings is retried once without the
   assert.ok(bodies[0].includes('Adds compute()') && bodies[0].includes('**merged**'), 'the author text and the outcome stay');
   // the agent-log line has no finding text: the one printed is the one stored in the posted record
   assert.equal(decodeRecord(bodies[0]).record.agentLogLine, r.json.agentLogLine);
+});
+
+test('summary: an invalid stored record and a refused finding path post the run-resumed event exactly once (#1396)', (t) => {
+  const invalid = { id: 9, user: { login: 'me' }, body: `${MARKERS.summary}\n\nsome text\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->` };
+  const { w, posted } = scannedSummaryWorld(t, { comments: [invalid] });
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', 'Adds compute()']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.outliersOmitted, true);
+  assert.equal(posted().filter((b) => b.includes('claude-pipeline:event:run-resumed:')).length, 1, 'a second write must not post a second append-only event');
+  const patched = w.fake.calls().filter((c) => c.argv.includes('PATCH')).map((c) => JSON.parse(c.stdin).body);
+  assert.equal(patched.length, 1, 'the summary is written once');
+  assert.ok(!patched[0].includes(PLANTED));
 });
 
 test('summary: a refused word in the author\'s --built text still fails after the retry, and nothing is posted (#1396)', (t) => {

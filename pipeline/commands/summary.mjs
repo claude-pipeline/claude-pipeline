@@ -173,18 +173,17 @@ export const run = guarded(async (argv, ctx) => {
       // a function of the room the writer leaves beside the status block and the record: the lists shrink to fit it (#1202)
       return (room) => summarySections(state, { outcome: detail ? `${outcome} — ${detail}` : outcome, built: values.built, followups: followupsOf(state), modelProofs, testsAdded: testsAddedLine, ciNote, room, omitFindings });
     };
-    const write = () => writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
-    // The review-finding lists are rendered by the pipeline from the reviewers' text (file paths included), which the author cannot reword: when the outbound scan refuses the body, ONE retry leaves
-    // them out (#1396). Still refused, the block stands as before (the author's own --built text, the title). The agent-log line has no finding text and rides in the record: it is the same on both tries.
-    let posted;
+    // The review-finding lists are rendered by the pipeline from the reviewers' text (file paths included), which the author cannot reword: when the outbound scan refuses them, they are left out (#1396).
+    // Decided BEFORE the single write, from the lists alone (not the author's --built text, not the outcome detail), so a refusal of the run-resumed event or of the author's text fails exactly as it always did.
+    // The title and the agent-log line are never in the scanned text: they ride in the run record.
     try {
-      posted = write();
+      gh.scanOutbound(() => [{ kind: 'body', text: summarySections(state, { outcome, modelProofs, followups: followupsOf(state) }) }]);
     } catch (err) {
       if (!(err instanceof OutboundScanBlocked) || typeof err.extra?.exited !== 'number' || !err.extra.kinds?.split(', ').includes('body')) throw err;
       omitFindings = true;
-      posted = write();
       warnings.push('the outbound scan refused the review-finding lists of the summary comment: they were left out (Outliers, Suggestions implemented, Follow-up issues, Rejected ideas)');
     }
+    const posted = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
     if (carried === undefined) warnings.push(...ciUsage.warnings);
     for (const w of posted.warnings) if (!warnings.includes(w)) warnings.push(w);
     for (const w of posted.cost?.warnings ?? []) if (!warnings.includes(w)) warnings.push(w);
