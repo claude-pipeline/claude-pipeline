@@ -285,6 +285,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4: a process substitution runner reads git's output
     "(true) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)",
     "git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
+    // R3-B1 / R3-F1 (round 3): an earlier runner is finished before git only across `;` / `&&` / `||`; a background job or a pipeline side runs at the same time as git
+    'sh -n < f & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f',
+    'sh -n < out.txt | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt |& git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
     // R1-B1 (round 1): a separator orders the write before the read, it does not hide the file from the reader; git's output only stays on the terminal with no redirect, --output or pipe
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f && sh < f',
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md | tee f && sh < f',

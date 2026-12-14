@@ -4367,8 +4367,9 @@ const feedsFrom = (cmds, c, feeds, raw) => {
   const at = cmds.indexOf(c);
   const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
   if (at < 0 || !flat(c)) return true;
-  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout
-  if (!cmds.some((r, j) => j !== at && feedsShell([r]) && (j > at || !flat(r)))) return false;
+  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts: not background / wrapped / spawned, and only `;` `&&` `||` newline between it and git
+  const finished = (r, j) => j < at && flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''));
+  if (!cmds.some((r, j) => j !== at && feedsShell([r]) && !finished(r, j))) return false;
   // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
   const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op));
   if (!gitStaysOnTerminal(cmds, c, raw, wroteOut)) return true;
