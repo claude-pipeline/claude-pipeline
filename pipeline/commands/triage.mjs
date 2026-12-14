@@ -47,7 +47,7 @@ import {
   MAX_INVALID_SECOND_ATTEMPTS, SECOND_EVIDENCE_KINDS, TAG_RE, checkSecondInputOnDisk, countedSecondInvalid, firstPromptFor, inputPathOf, packetIdOf, prepareSecondAttempt, readSecondAttempts,
   routeFileFor, saveSecondAttempts,
 } from '../lib/second-review-substitute.mjs';
-import { establishBaseline, pastRoundHistoryProblem, publishTriage, readPublished, writeBaseline } from '../lib/review-publish.mjs';
+import { establishBaseline, pastRoundHistoryProblem, publishTriage, readPublished, reviewContentHash as publishedHash, writeBaseline } from '../lib/review-publish.mjs';
 import { pastApprovalFirst, pastRoundsNeedingApproval } from '../lib/owner-grants.mjs';
 
 export const meta = {
@@ -92,7 +92,7 @@ export const meta = {
     'pipeline triage defer-fixes --pr N --ids ID[,ID…] --fix-head SHA --reason TEXT [--typed-follow-up] [--repo DIR]',
     '  -> every answer, a refusal or a success, from the eligibility check on carries followUpClick {state, note[, override]}: what became of the owner\'s click on a "Follow up" button of the round dialog (state none|instructed|waiting|refused|unverified|recorded|declined; a refused or unreadable click on a Follow up button, also one refused at once by the click hook (an Enter under 2 s) and one on an ask a newer ask has replaced, stays `refused` / `unverified` across newer asks until a verified later answer; an unreadable clicked ask or spent marker also gives `unverified`; no click, or a newest ask without a Follow up button and no click in force, is none). A click that was received but could not be verified (refused) or read (unverified) REFUSES the deferral (state untouched): the owner clicked, and nothing here proves it. Ask for the round dialog again and have the owner click again or TYPE "follow up"; only after the owner typed it, pass --typed-follow-up, which lifts just that refusal (echoed as override: "typed"; every other refusal still applies). Run defer-fixes once BEFORE reverting anything after a click you cannot see the result of: it refuses "tree is not back" (expected) and prints followUpClick.state',
     '  -> {ok, deferred: [ids], rounds: [every round number holding a deferred item], published, next?}: closes the round limit without another round when the unreviewed fixes are all LOW severity. Each fix is taken out of the tree FIRST (the caller reverted',
-    '     every commit since the last reviewed head, pushed and waited for CI); then those ACCEPTs become FOLLOW-UPs (final.by claude, cause round-cap, the overruled ACCEPT kept, the item-level roundCapDeferral {fixHead, reviewedHead, at}), published at once like claude-ruling.',
+    '     every commit since the last reviewed head, pushed and waited for CI); then those ACCEPTs become FOLLOW-UPs (final.by claude, cause round-cap, the overruled ACCEPT kept, the item-level roundCapDeferral {fixHead, reviewedHead, at}), published BEFORE they are saved ({published: true}; when GitHub cannot be reached nothing is saved: exit 1, "not published, nothing saved", and the same command is run again).',
     '     Run `followups create --round R` for EACH returned round afterwards (a retry is safe: it de-duplicates by fingerprint). Every deferral is a labelled row of the merge Rulings block, so the owner\'s "merge" binds each one by name',
     '  -> only with owner_approval: chat; exit 1 (state untouched) unless ALL hold: the round limit is reached and nothing is pending, waiting for a human, open BLOCKING, unimplemented or owed a Fable pass, and no unspent owner grant exists for the next round at any head (the lookup is STRICT: a records folder or session file that cannot be read, a record file over the size limit or not a regular file, an unreadable repo-moves file, an unsafe consumed-grants folder, or a record whose provenance cannot be confirmed as the owner\'s, refuses too; a records folder that does not exist is no grant; round-request applies the same lookup to its follow-up recommendation);',
     '     --ids is exactly the set of accepts no round has reviewed, each low severity (non-BLOCKING; category performance, maintainability, testing, design, docs or other; its file in the reviewed diff, on no risk.high_risk_paths / review.arbiter_always_paths glob,',
@@ -590,7 +590,7 @@ function publishThenSave({ gh, root, pr, state, restoredDeferrals }) {
     throw err;
   }
   saveState(root, state);
-  writeBaseline(root, pr, reviewContentHash(state));
+  writeBaseline(root, pr, publishedHash(state));
   return null;
 }
 
