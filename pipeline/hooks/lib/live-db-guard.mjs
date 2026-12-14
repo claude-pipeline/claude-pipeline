@@ -1372,9 +1372,12 @@ const reachesHiddenFd = (r, c, fns) => expandedTarget(r) && (destFd(r) === 0 || 
 // Not on `exec` (it stays open), a shell / `source` / `.` or anything that passes descriptors down (a function the line defines, eval, an expanded word), a group / loop closer (no argv): there it keeps counting)
 // (R1-B3: a named-descriptor redirect `{log}>f` stays open after the command, and the parser leaves its `{log}` word in argv after a `]]`: no exemption)
 const NAMED_FD_WORD = /^\{[A-Za-z_]\w*(?:\[.*\])?\}$/s;
+// (#1380: a named descriptor is an UNQUOTED `{name}` directly followed by `<`, `>` or `&>`: an argv `{word}` counts only when the command's raw text (line continuations removed) also shows the shape, so a quoted `'{log}'` argument keeps the exemption while quoted or glued `{x}<` text (markup, awk) never loses it; no raw text: the argv check alone)
+const NAMED_FD_RAW = /(?<!\$)\{[A-Za-z_]\w*(?:\}[^\S\n]*(?:[<>]|&>)|\[)/;
+const namesDescriptor = (c) => (c.argv ?? []).some((w) => NAMED_FD_WORD.test(w)) && (!c.raw || NAMED_FD_RAW.test(String(c.raw).replace(/\\\r?\n/g, '')));
 const OWN_OUTPUT_TARGETS = new Set(['/dev/stdout', '/dev/stderr', '/dev/fd/1', '/dev/fd/2']);
 const ownOutputRedirect = (r, c, fns) => ['>', '>>', '>|', '&>', '&>>'].includes(r.op) && (destFd(r) === 1 || destFd(r) === 2) && OWN_OUTPUT_TARGETS.has(String(r.target ?? ''))
-  && skipAssignments(c.argv ?? []).length > 0 && !(c.argv ?? []).some((w) => NAMED_FD_WORD.test(w)) && !execCommand(c) && !launchesShell(c) && !passesDescriptors(c, fns);
+  && skipAssignments(c.argv ?? []).length > 0 && !namesDescriptor(c) && !execCommand(c) && !launchesShell(c) && !passesDescriptors(c, fns);
 const opensHiddenDescriptor = (r, c, fns) => opensDescriptor(r) && !ownOutputRedirect(r, c, fns);
 const cmdOpensHiddenFd = (c, fns) => (c.redirects ?? []).some((r) => opensHiddenDescriptor(r, c, fns)
   || reachesHiddenFd(r, c, fns)
