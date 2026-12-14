@@ -522,3 +522,4 @@ full record.
 - 2026-12-14 · #1358 · Guard checks heredocs fed to git shortcuts and push settings from the environment; lets a coloured-off patch check through (#1336 #1337 #706) · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 1478 runs (469 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 7) · blocked · Codex 7d: 1482 runs (469 high)
 - 2026-12-14 · #1320 · Owner can split a PR after its fixes are built, proven by an exact reviewed tree (#1146) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 7) · needs-human · Codex 7d: 1481 runs (469 high)
+- 2026-12-14 · #1358 · Guard checks heredocs fed to git shortcuts and push settings from the environment; lets a coloured-off patch check through (#1336 #1337 #706) · risk high · rounds 5 · arbiter 5 (opus 3) · awaiting-owner-merge · Codex 7d: 1486 runs (473 high)
