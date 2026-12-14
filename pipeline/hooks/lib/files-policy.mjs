@@ -849,7 +849,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const disk = ctx.readText(P);
       // a source that is not on disk and that nothing on the line writes cannot be copied: that write fails and changes nothing (the same reading as for a script that is missing)
       const present = { ...w, files: w.files.filter((x) => ctx.readText(x) !== null || ctx.api.existsSync(x) || writtenTo(ctx.frames, x, { exists: (y) => ctx.api.existsSync(y), readText: ctx.readText, ignoreUnmodelled: true }) !== null) };
-      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q));
+      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q), ctx.api.existsSync(P));
       if (cands === null) return `the command writes ${P}, a file that can declare hooks, with content only known when it runs, so it cannot be compared with the file`;
       for (const after of cands) {
         const why = hooksDifference(kind, typeof disk === 'string' ? disk : '', after, P, variantsOf(after).some((x) => /hooks/i.test(x)));
@@ -5029,7 +5029,7 @@ function judgeJoinedScripts(sf, dirs, ctx, opts, scanRaw = '') {
         const own = writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true });
         const wr = own ?? writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: sf.startup === true || ctx.ignoreUnmodelled });
         if (wr) {
-          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q)) : null;
+          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q), exists) : null;
           // (a part the line itself rewrites with a text the guard cannot build: the stream cannot be rebuilt; Codex recheck of a5c0e5a)
           if (own && cands === null && sf.kind !== 'scan') return deny(`${abs} is rewritten earlier on the line with a text that cannot be worked out, and it is fed to one program together with other files, so what runs cannot be verified`);
           if (cands === null) {

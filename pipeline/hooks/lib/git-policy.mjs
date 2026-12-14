@@ -1332,7 +1332,7 @@ function earlierWrittenTexts(ctx, abs) {
   // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
   if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
-  return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q));
+  return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q), ctx.pathExists(abs));
 }
 
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
@@ -2095,7 +2095,7 @@ function checkJoinedScripts(sf, dir, ctx, level) {
     const own = writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: true });
     const wr = own ?? writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: sf.startup === true || ctx.ignoreUnmodelled === true });
     if (wr) {
-      cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q)) : null;
+      cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q), ctx.pathExists(abs)) : null;
       // (a part the line itself rewrites with a text the guard cannot build, `tr X s < src > b.sh`: the stream cannot be rebuilt; Codex recheck of a5c0e5a)
       if (own && cands === null && sf.kind !== 'scan') return deny(`${w} is rewritten earlier on the line with a text that cannot be worked out, and it is fed to one program together with other files, so what runs cannot be verified. Run the files one by one, or write the text out.`);
       if (cands === null) {

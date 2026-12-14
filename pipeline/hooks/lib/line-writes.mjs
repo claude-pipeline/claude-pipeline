@@ -1760,7 +1760,8 @@ const MAX_CHAIN = 24; // a file copied from a file copied from a file ... (longe
 // `pieces`: it is built from pieces and cannot be put together (a piece unknown, computed or too many), so no single piece can be judged for what the file runs.
 // The texts a file may hold after the line's writes to it (w: a writtenTo result), with `disk` its text now (null when missing: '' then, as a write may fail),
 // or null when they cannot be built (a content only known at run time, pieces, an inline program's output, a rewrite of other files, a copied file we cannot read).
-export function writtenCandidates(w, disk, readText) {
+// (#1334: `exists` true says the file IS on disk: a `disk` that is no string then is a text we could not read (over the 1,000,000-byte limit, no permission), not an empty one, so the texts are unknown, as they are for a file read directly; a missing file stays '')
+export function writtenCandidates(w, disk, readText, exists = false) {
   if (w.unknown || w.pieces || w.authored || w.programs.length || w.scans.length) return null;
   const out = [...w.texts, ...w.joined]; // ('' too: an edit that empties the part changes the stream -- Codex recheck of a5c0e5a)
   for (const f of w.files) {
@@ -1768,6 +1769,7 @@ export function writtenCandidates(w, disk, readText) {
     if (typeof t !== 'string') return null;
     out.push(t);
   }
+  if (exists === true && typeof disk !== 'string') return null;
   out.push(typeof disk === 'string' ? disk : '');
   return [...new Set(out)];
 }

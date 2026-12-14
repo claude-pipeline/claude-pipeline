@@ -1768,6 +1768,20 @@ test('a shell script that exists but cannot be read is denied; one that does not
   assert.equal(evaluate('bash big.sh', { readText: () => null, pathExists: () => false }).decision, 'allow');
 });
 
+// #1334: an existing body file the guard cannot read (over the 1,000,000-byte limit) may still hold its old text when a same-line overwrite fails; the candidates must be unknown, not '' (a harmless empty file)
+test('a request / body file that exists unreadable and is overwritten on the line is denied when posted next; a missing one is not (#1334)', () => {
+  const big = { readText: () => null, pathExists: (p) => /\/(?:r\.json|b\.md)$/.test(p) };
+  const none = { readText: () => null, pathExists: () => false };
+  for (const cmd of [
+    `printf '{"title":"x"}' > r.json; gh api -X POST repos/o/r/issues/12/labels --input r.json`,
+    `printf '{"title":"x"}' > r.json && gh api -X POST repos/o/r/issues/12/labels --input r.json`,
+    `printf 'hi' > b.md; gh issue comment 5 --body-file b.md`,
+  ]) {
+    assert.equal(evaluate(cmd, big).decision, 'deny', cmd);
+    assert.equal(evaluate(cmd, none).decision, 'allow', cmd);
+  }
+});
+
 test('a script whose name is only known at run time is denied only when the line mentions a guarded operation', () => {
   assert.equal(evaluate('bash "$SCRIPT"').decision, 'allow');
   assert.equal(evaluate('bash "$SCRIPT" && git push origin x').decision, 'deny');
