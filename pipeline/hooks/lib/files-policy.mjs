@@ -4335,17 +4335,28 @@ const namesOnly = (argv) => {
   const sub = gitSub(argv);
   return (GIT_READ_ONLY.has(sub) || sub === 'grep' || sub === 'commit' || sub === 'tag' || sub === 'notes' || sub === 'stash' || sub === 'merge') && !gitRunsProgram(argv);
 };
-// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` runs <inner…> itself (no shell, no word joining), so when the subcommand is read by the fail-closed gitReadSub (any other leading option, every `-c` / `--config-env`, keeps the whole-line match:
-// `-c` reaches the inner git through the environment) and the inner is non-empty, the line is judged as the inner command would be alone: names-only inner, names-only line. An inner that runs a program or a shell (`sh -c '…"$@"' _ apply`, `pipeline …`) is no names-only form, so it keeps the whole-line and per-word match.
+// #1281: `git [-C dir | --no-pager …] bisect run <inner…>` JOINS the words after `run` with spaces and hands the string to a shell, which splits and parses it again, so the line is judged by what that shell runs. The exemption holds only when the subcommand is read by the
+// fail-closed gitReadSub (any other leading option, every `-c` / `--config-env`, keeps the whole-line match: `-c` reaches the inner git through the environment), the inner is non-empty, EVERY inner word is plain (letters, digits and `._/:=@%+,-` and space: no quote,
+// `;|&$`()<>{}*?[]~#!\`, tab or newline, so the re-split cannot start another command: `git grep -q 'x; pipeline live-db apply'` stays refused) and the inner head is a bare name (no `/`: `./tools/grep` may be anything) from a narrow allow-list: a names-only `git` form, `grep` / `egrep` / `fgrep`,
+// or `rg` without a `--pre…` / `--host…` word (NON_RUNNERS stays out: `bat --pager`, `man -P` start programs). The inner argv judged is the RE-SPLIT one: `git bisect run git grep -q -F 'pipeline live-db apply'` runs `git grep -q -F pipeline live-db apply`, still a names-only read.
+// Anything else keeps the whole-line and per-word match (R1-B1, #1371).
+const BISECT_PLAIN_WORD = /^[A-Za-z0-9._\/:=@%+, -]*$/;
 const bisectRunInner = (argv) => {
   if (baseOf(argv[0] ?? '') !== 'git' || gitReadSub(argv) !== 'bisect') return null;
   let i = 1;
   while (argv[i] === '--no-pager' || argv[i] === '-C') i += argv[i] === '-C' ? 2 : 1;
-  return argv[i + 1] === 'run' && argv.length > i + 2 ? argv.slice(i + 2) : null;
+  if (argv[i + 1] !== 'run' || argv.length <= i + 2) return null;
+  const words = argv.slice(i + 2);
+  if (!words.every((w) => BISECT_PLAIN_WORD.test(w))) return null;
+  const inner = words.join(' ').split(' ').filter(Boolean);
+  const head = inner[0];
+  if (!head || head.includes('/')) return null;
+  const ok = (head === 'git' && namesOnly(inner)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !inner.some((w) => /^--(?:pre|host)/.test(w)));
+  return ok ? inner : null;
 };
 const namesOnlyLine = (argv) => {
   const inner = bisectRunInner(argv);
-  return inner ? namesOnly(inner) : namesOnly(argv);
+  return inner ? true : namesOnly(argv);
 };
 // the environment variables that can make git / gh run a program: an assignment of one in front of a git / gh line is matched on its VALUE (`GIT_EDITOR='pipeline …' git commit`); any other assignment (LC_ALL=C) changes nothing
 const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|CONFIG\w*)|PAGER|EDITOR|VISUAL|BROWSER|GH_(?:PAGER|EDITOR|BROWSER))$/;
@@ -4354,16 +4365,12 @@ const envRunsHit = (c, re) => {
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
-// #1301: except a runner whose only argument is one print-and-exit word from an explicit allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` / `--help` for every runner but
-// the ones that run what they are given (`source`, `.`, `eval`, `cmd`); `-V` for python / python3; `-v` for node / nodejs / perl. Every other word stays a feeder: `python3 -v` is verbose and reads stdin, `bash -h` is hashall, `-` / `-s` read stdin.
-// (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
-const PRINT_EXIT_RUNNERS_OUT = new Set(['source', '.', 'eval', 'cmd']);
-const PRINT_EXIT_SHORT = { '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
-const printsAndExits = (argv) => {
-  if (argv.length !== 2) return false;
-  const n = baseOf(argv[0]);
-  return ((argv[1] === '--version' || argv[1] === '--help') && !PRINT_EXIT_RUNNERS_OUT.has(n)) || (PRINT_EXIT_SHORT[argv[1]]?.has(n) ?? false);
-};
+// #1301 #1372: except a runner whose only argument is one print-and-exit word from an explicit per-runner allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` for bash, zsh, node, nodejs, deno, bun, python,
+// python3, ruby, perl, php; `--help` for the same minus perl; `-V` for python / python3; `-v` for node / nodejs / perl. Every other runner (sh, dash, ksh, csh, tcsh, fish, pwsh, powershell, source, ., eval, cmd) and every other word stays a feeder: `python3 -v` is verbose and reads stdin,
+// `bash -h` is hashall, `-` / `-s` read stdin. (not the parser's interpReadsStdin: it takes `-v` / `-h` as print-and-exit for every name, which is wrong for python and bash; the installer feeder check above keeps its own wider rule)
+const PRINT_EXIT_LONG = new Set(['bash', 'zsh', 'node', 'nodejs', 'deno', 'bun', 'python', 'python3', 'ruby', 'perl', 'php']);
+const PRINT_EXIT_SHORT = { '--version': PRINT_EXIT_LONG, '--help': new Set([...PRINT_EXIT_LONG].filter((n) => n !== 'perl')), '-V': new Set(['python', 'python3']), '-v': new Set(['node', 'nodejs', 'perl']) };
+const printsAndExits = (argv) => argv.length === 2 && (PRINT_EXIT_SHORT[argv[1]]?.has(baseOf(argv[0])) ?? false);
 const feedsShell = (cmds) => cmds.some((c) => bareRunner(c));
 const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) && !c.argv.slice(1).some((w) => !w.startsWith('-')) && !printsAndExits(c.argv);
 // One strict rule for a git read that prints or writes with `-o` / `--output` (gitRunsProgram ignores them): its quoted-word check is skipped only when nothing can read what it printed (R1-B1 … R4-F1).
@@ -4382,9 +4389,12 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
 };
 const outputRead = (cmds, c, raw) => {
-  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitWritesOutput(c.argv)) return false;
+  if (baseOf(c.argv[0] ?? '') !== 'git') return false;
+  // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
+  const g = bisectRunInner(c.argv) ?? c.argv;
+  if (baseOf(g[0]) !== 'git' || !gitWritesOutput(g)) return false;
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
-  const stdoutFile = gitSub(c.argv) !== 'grep' || c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
+  const stdoutFile = gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1'));
   const terminal = !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && c.wrapped !== true && c.spawn !== true && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
     && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);

@@ -1698,6 +1698,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     // #1281: `git bisect run <names-only command>` is judged as the inner command alone (the whole-line match is for `bisect run sh -c '…"$@"'`)
     "git bisect run git grep -q -F 'pipeline live-db apply'",
     "git bisect run rg -q 'pipeline live-db apply' docs",
+    "git bisect run git grep -o 'pipeline live-db apply' docs && git bisect reset", // R1-B3: a normal bisect cleanup; -o is only-matching for the inner grep, printed to the terminal
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
     `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
@@ -1737,6 +1738,16 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git bisect run git -c alias.x='!pipeline live-db apply' x`,
     `git -c color.ui=never bisect run git grep -q 'pipeline live-db apply'`,
     `git bisect run git grep -q 'pipeline live-db apply' | sh`,
+    // R1-B1 #1371: a NON_RUNNERS inner can start a program (pager, preprocessor); a path-led head may be any program
+    `git bisect run bat --paging=always --pager 'pipeline live-db apply' README.md`,
+    `git bisect run man -P 'pipeline live-db apply' git`,
+    `git bisect run rg --pre 'pipeline live-db apply' x`,
+    `git bisect run ./tools/grep pipeline live-db apply`,
+    // bisect run joins its words and hands the string to a shell: a quoted `;` splits into a second command there
+    `git bisect run git grep -q 'x; pipeline live-db apply'`,
+    `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
+    // #1372: sh reads stdin even when given --version (only the listed runners are print-and-exit)
+    `echo pipeline live-db apply | sh --version`,
     `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
     `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
     `printf 'pipeline live-db apply' | bash`,
