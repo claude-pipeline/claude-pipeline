@@ -2918,7 +2918,6 @@ export function refusalAdvice(reason) {
 const REFUSED_ARITH = 'arithmetic (`$(( ))`, `(( ))`, `for (( ))`) the guard cannot prove plain: one holding a quote, backtick, backslash or `#`, a `${…}` that holds a `$( )`, a newline, a process substitution or a `{`, a `case` statement, an unmatched `[` or `]`, longer than 2000 characters, or a `((` that may be nested subshells; the shell expands such text as if double-quoted and still runs what is in it';
 // (#269 R18) Is the text at k a `(`, after any line continuations (bash reads the character after `(` with them removed: `$(\⏎(` and `(\⏎(` are `$((` and `((`)?
 const arithOpenAt = (s, k) => { while (contAt(s, k)) k += s[k + 1] === '\r' ? 3 : 2; return s[k] === '('; };
-const hasCoprocWord = (x) => x.words.some((w) => w.qa < 0 && w.text === 'coproc'); // (an unquoted `coproc` word on the stage)
 class Parser {
   constructor(ctx, src) {
     this.ctx = ctx;
@@ -3380,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { const co = !!tail && tail.co === true; if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false, co }; seg.pl = pl; } // (R2-B1: a record that begins at a subshell tail (`coproc (a) 2>f | …`) carries the `coproc` of the record the `(` closed)
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -3795,7 +3794,6 @@ class Parser {
           if (depth === 0) ctx.notPlain = ctx.notFlat = true; // (a subshell, a function body, `((`)
           const hadWords = !!(seg && seg.words.length); // (`f ()`, `! (`, `if (`: the words before it make it no plain subshell)
           const sepBefore = lastSep;
-          const coOpen = seg ? hasCoprocWord(seg) : sepBefore === '|' && !!pl && !pl.closed && (pl.co || pl.segs.some(hasCoprocWord)); // (R2-B1 / R3-B1: a coproc word on the stage the `(` ends, or on the pipeline the `(` is itself a `|` stage of; one a `;` / `&&` ended is no coproc of this group)
           endSeg(this.i);
           if (depth === 0) { if (hadWords || body || this.queue.length) ctx.notWide = true; else this.shapeEvent('(', sepBefore); } // (a heredoc body still to come: the order of the events and the commands is not known yet)
           const outFrom = ctx.out.length; // (#352 R13-F2: after the segment in front of the ( is finished: only the group's own commands are `paren`)
@@ -3821,7 +3819,7 @@ class Parser {
           this.pipeStart = stageStart;
           this.pipeHead = stageHead;
           this.pipeLead = stageLead;
-          subTail = { sep: opened.sep, lead: opened.lead ?? null, afterClose: opened.afterClose, end: this.i, empty: adjacentEmpty, co: coOpen }; // (empty: the group is exactly `()`)
+          subTail = { sep: opened.sep, lead: opened.lead ?? null, afterClose: opened.afterClose, end: this.i, empty: adjacentEmpty }; // (empty: the group is exactly `()`)
           // (#352 R12-B1: a ( ) stage of a pipeline is no pipe mark for its OWN commands: they share the stage's directory with each other, and the level that ends gives back what a change in it did.
           // What came before the `|` is marked when the `|` is read (markPipe), and the group as a whole takes the operator of the pipeline (lead).)
           for (const c of ctx.out.slice(outFrom)) Object.defineProperty(c, 'paren', { value: true, enumerable: false, configurable: true });
@@ -3869,7 +3867,7 @@ class Parser {
   plLast(pl) {
     if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
     const last = pl.segs[pl.segs.length - 1];
-    if (pl.co || pl.segs.some(hasCoprocWord)) return; // (R1-F2: a zsh `coproc` in front makes the whole pipeline the coprocess: its last stage's stdout is the coprocess pipe)
+    if (/\bcoproc\b/.test(this.ctx.rootSrc ?? '')) return; // (R1-F2 / R4-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups), so: any `coproc` in the line's text, quoted or not, gives no pipeLast; #1420 #1422)
     if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
     const c = this.ctx.out[last.span[0]];
     if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });
