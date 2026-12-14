@@ -898,7 +898,8 @@ function gatherBody(flags, dir, ctx) {
       const key = eq < 0 ? f.value : f.value.slice(0, eq);
       let value = eq < 0 ? '' : f.value.slice(eq + 1);
       const at = typed ? /^@(.+)$/.exec(value) : null;
-      const read = at ? fromFile(at[1]) : undefined;
+      if (at?.[1] === '-') { unknown = true; writeUnknown = false; } // (`@-` is gh's stdin, never a file named `-`)
+      const read = at ? (at[1] === '-' ? null : fromFile(at[1])) : undefined;
       const unreadable = at !== null && (read === null || writeUnknown); // (stdin, an unreadable file or a stale one: the field's text is not known)
       const values = at ? (read ?? ['']) : [value];
       for (const v of values) {

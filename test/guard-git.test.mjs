@@ -916,6 +916,8 @@ const BYPASS_DENY = [
   // (R1-B2: with no --input, a branch field read from stdin or an unreadable file is the branch: unknown, not an empty string)
   ['gh api -X PUT repos/o/r/contents/x -F branch=@- -f message=m -f content=Y29udGVudA=='],
   ['gh api -X PUT repos/o/r/contents/x -F branch=@nobranch.txt -f message=m -f content=Y29udGVudA==', { readText: () => null }],
+  // (R2-S1: `@-` is stdin for gh, never a disk file named `-`)
+  ['gh api -X PUT repos/o/r/contents/x -F branch=@- -f message=m -f content=Y29udGVudA==', { readText: (p) => (/(^|\/)-$/.test(p) ? 'feature' : null) }],
   ['gh api repos/o/r/branches/main/rename -X POST -f new_name=old'],
 ];
 
