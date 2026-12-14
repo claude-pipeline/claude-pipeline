@@ -741,6 +741,9 @@ test('triage ruling-request --recommend: a forced second-review ACCEPT is refuse
   await refused(forcedAccept({}), 'follow-up', 'fix-separately', /not readable/);
   await refused(forcedAccept({ ...LOW_CONF, by: undefined }), 'follow-up', 'fix-separately', /not readable/);
   await refused(forcedAccept({ ...LOW_CONF, decision: 'MAYBE' }), 'follow-up', 'fix-separately', /not readable/);
+  await refused(forcedAccept({ decision: 'REJECT', by: 'arbiter', cause: 'low-confidence' }), 'follow-up', 'fix-separately', /not readable/); // (no needsHuman: the unmarked-scope check would be skipped)
+  // a forced marker next to a recorded second review that is not ACCEPT is contradictory, not forced
+  await refused(forcedAccept(LOW_CONF, { secondReview: { decision: 'REJECT', confidence: 'high', reasoning: 'x' } }), 'reject', 'not-a-bug', /not waiting for a human decision/);
   await refused(forcedAccept({ decision: 'ACCEPT', by: 'claude', needsHuman: false, claude: { ruledAt: 'a', cause: 'low-confidence' } }), 'follow-up', 'fix-separately', /not readable/);
   await refused(forcedAccept(LOW_CONF, { final: { ...forcedAccept(LOW_CONF).final, claude: { ruledAt: 'a', cause: 'model-proof', critical: false, overruled: LOW_CONF } } }), 'reject', 'not-a-bug', /model-proof malfunction/);
   // a second review that says ACCEPT while the final is NOT its forced ACCEPT stays refused

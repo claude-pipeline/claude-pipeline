@@ -838,9 +838,9 @@ export function ownerRulingRefusal(item, id, round, decision) {
 //     checks run on the final the second review overruled (a bounded walk down `claude.overruled`), and an unreadable one refuses fix-separately (scope unknown). minor-later stays refused for it;
 //  5. anything else (an unknown decision, or a FOLLOW-UP code that is not one of those two) is refused.
 const FOLLOW_UP_CODES = ['minor-later', 'fix-separately'];
-// The final a Codex ACCEPT forced (settleSecondReview) and that is still the item's final (the owner's ruling or a later writer replaces it). Judged on the final alone: a cached copy (reuseRuled) keeps
-// `forcedBy` and `claude.overruled` but not the item's `secondReview`.
-export const isSecondReviewForcedAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.forcedBy === 'second-review';
+// The final a Codex ACCEPT forced (settleSecondReview) and that is still the item's final (the owner's ruling or a later writer replaces it). Judged on the final: a cached copy (reuseRuled) keeps
+// `forcedBy` and `claude.overruled` but not the item's `secondReview` (absent is fine; a recorded verdict that is not ACCEPT contradicts the marker).
+export const isSecondReviewForcedAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.forcedBy === 'second-review' && (item.secondReview === undefined || item.secondReview.decision === 'ACCEPT');
 // The same-on-base scope problem a forced ACCEPT's overruled finals hide, or null: the chain item.final.claude.overruled -> .claude?.overruled ... (bounded; fails closed: every link needs a known decision and a
 // writer, and a Claude-ruled or forced link must keep the final it overruled, else the chain is unknown).
 const FORCED_CHAIN_DEPTH = 6;
@@ -848,7 +848,7 @@ function overruledScopeProblem(item) {
   let final = item.final?.claude?.overruled;
   const unreadable = 'the final the second review overruled is not readable';
   for (let depth = 0; depth < FORCED_CHAIN_DEPTH; depth++) {
-    if (!isObject(final) || !DECISIONS.includes(final.decision) || typeof final.by !== 'string') return unreadable;
+    if (!isObject(final) || !DECISIONS.includes(final.decision) || typeof final.by !== 'string' || typeof final.needsHuman !== 'boolean') return unreadable;
     if (final.scopeContradicted === true || final.reason === SCOPE_CONTRADICTED_REASON) return 'contradicted';
     if (final.needsHuman === true && final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause({ final })) && typeof final.scopeContradicted !== 'boolean') return 'unmarked';
     if (!isClaudeRuled({ final }) && typeof final.forcedBy !== 'string') return null;
