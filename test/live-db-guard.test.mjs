@@ -1699,6 +1699,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     "git bisect run git grep -q -F 'pipeline live-db apply'",
     "git bisect run rg -q 'pipeline live-db apply' docs",
     "git bisect run grep -q 'pipeline live-db apply' docs && git bisect reset", // R2-B1: a terminal-only grep inner has nothing that reads its output
+    "git bisect run grep -q 'pipeline live-db apply' README.md > /dev/null && git bisect reset", // R3-B1: a redirect to /dev/null discards the output, it is no file a later command reads
     "git bisect run git grep -o 'pipeline live-db apply' docs && git bisect reset", // R1-B3: a normal bisect cleanup; -o is only-matching for the inner grep, printed to the terminal
   ]) assert.equal(verdict(command).decision, 'allow', command);
   for (const command of [
@@ -1749,6 +1750,8 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
     // R2-B1: a grep-family inner prints its matches too: a later reader of the file or a pipe into a runner is refused as for a git inner
     `git bisect run grep -h -o 'pipeline live-db apply' docs > f && sh f`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/stdout | sh`, // R3-B1: only the literal /dev/null discards; /dev/stdout is still stdout
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/null | sh`, // R3-B1: the pipe check still applies
     `git bisect run rg -o 'pipeline live-db apply' docs | sh`,
     `git bisect run grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'`,
     // #1372: sh reads stdin even when given --version (only the listed runners are print-and-exit)

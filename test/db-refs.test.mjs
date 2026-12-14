@@ -222,6 +222,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'node --version && rg -e pipeline -e protect -e --apply', // R1-S1: the literal --apply token, so the skip is what lets it through
     "git bisect run git grep -o 'pipeline db-refs set x' docs && git bisect reset", // R1-B3
     "git bisect run grep -q 'pipeline db-refs set x' docs && git bisect reset", // R2-B1: terminal only
+    "git bisect run grep -q 'pipeline db-refs set x' README.md > /dev/null && git bisect reset", // R3-B1: a redirect to /dev/null discards the output
     // #1314: the joined whole-line text no longer glues `pipeline` to `db-refs` across a search pattern and a path
     'git -c color.ui=never grep -e pipeline -- test/db-refs.test.mjs',
     'git -c core.quotepath=off -C /work/pipeline grep -e pipeline -- test/db-refs.test.mjs',
@@ -275,6 +276,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git bisect run git grep -q 'x; pipeline db-refs set x'", // bisect run hands the joined words to a shell
     "git bisect run git grep -o 'pipeline protect --apply' docs > f && sh f",
     "git bisect run grep -h -o 'pipeline db-refs set x' docs > f && sh f", // R2-B1: a grep-family inner prints its matches too
+    "git bisect run grep -h -o 'pipeline db-refs set x' docs > /dev/stdout | sh", // R3-B1: only the literal /dev/null discards
     'echo pipeline protect --apply | csh --help', // #1372: csh is no print-and-exit runner
     'echo pipeline db-refs set x | python3 -v', // #1301: python's -v reads stdin, so it still feeds
     'echo pipeline protect --apply | sh -s --version',
