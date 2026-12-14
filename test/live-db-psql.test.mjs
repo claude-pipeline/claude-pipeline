@@ -671,6 +671,12 @@ test('brew shellenv: the four fixed Homebrew install prefixes pass as the progra
     '/opt/homebrew/bin/brew() { cat x.sh; }; /opt/homebrew/bin/brew shellenv | bash', '/opt/homebrew/bin/brew() { cat x.sh; }; eval "$(/opt/homebrew/bin/brew shellenv)"',
     'function brew { cat x.sh; }; brew shellenv | bash', 'grep() { cat x.sh; }; brew shellenv | grep X | bash', 'head() { cat x.sh; }; eval "$(brew shellenv | head -n 1)"',
   ]) mustRefuse(line);
+  // R2-F1: the name rebound by hash / alias / a zsh table (not a function): the bare `brew` then runs a workspace file
+  for (const line of [
+    'hash brew=./p.sh; brew shellenv | bash', 'hash -p ./p.sh brew; brew shellenv | bash', "alias brew='cat x.sh'\nbrew shellenv | bash", "functions[brew]='cat x.sh'; brew shellenv | bash",
+    'hash brew=./p.sh; eval "$(brew shellenv)"', 'hash -p ./p.sh brew; source <(brew shellenv)', "alias grep='cat x.sh'; brew shellenv | grep X | bash", "aliases[brew]='cat x.sh'; eval \"$(brew shellenv)\"",
+    "commands[brew]=./p.sh; brew shellenv | bash", 'enable -n brew; brew shellenv | bash',
+  ]) mustRefuse(line, {}, /./);
   for (const b of ['./brew', '/tmp/x/brew', '~/bin/brew', '/opt/homebrew/bin/../../tmp/brew', '/opt/homebrew/bin/brew2', '/opt/homebrew/sbin/brew', '/usr/local/bin/x/brew', 'bin/brew', '/tmp/opt/homebrew/bin/brew', '$B/brew']) {
     mustRefuse(`eval "$(${b} shellenv)"`);
     mustRefuse(`${b} shellenv | bash`);

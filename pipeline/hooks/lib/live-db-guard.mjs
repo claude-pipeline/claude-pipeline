@@ -9,7 +9,7 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, parallelProgram, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
+import { commandName, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
@@ -1578,10 +1578,17 @@ function filterReadsStdin(s) {
   return operands <= patterns;
 }
 // (R1-B1: the tool's words are matched joined, so one quoted word holding a space (a file named `brew shellenv`) is refused. R1-F1: a stage whose program word is a function the line defines is not the tool)
-const envStages = (stages, fns) => stages !== null && stages[0].every((w) => !/\s/.test(w)) && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s))
-  && !stages.some((s) => calledFn(s[0], fns));
+// (R2-F1: a name rebound on the line by `alias`, `hash`, `enable`, `unhash`..., or a zsh table assignment (`functions[brew]=…`): the exception's `eval` / `source` / `.` / `trap` are not rebinding commands)
+const NOT_REBINDING = new Set(['eval', 'source', '.', 'trap']);
+const rebindsNames = (cmds) => (cmds ?? []).some((c) => {
+  const argv = skipAssignments(c.argv ?? []);
+  return (argv.length > 0 && [commandName(argv[afterBuiltins(argv)]), commandName(argv[0])].some((n) => REDEF_CMDS.has(n) && !NOT_REBINDING.has(n)))
+    || (c.argv ?? []).some((w) => REDEF_TABLE.test(w)) || Object.keys(c.env ?? {}).some((k) => REDEF_TABLE.test(k));
+});
+const envStages = (stages, cmds) => stages !== null && stages[0].every((w) => !/\s/.test(w)) && ENV_TOOLS.some((re) => re.test(stages[0].join(' '))) && stages.slice(1).every((s) => ENV_FILTERS.has(s[0]) && filterReadsStdin(s))
+  && !stages.some((s) => calledFn(s[0], cmds?.fns)) && !rebindsNames(cmds);
 // `$(TOOL …)` / `<(TOOL …)` as one word
-const envWord = (w, open, fns) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)), fns);
+const envWord = (w, open, cmds) => w.startsWith(open) && w.endsWith(')') && envStages(literalStages(w.slice(open.length, -1)), cmds);
 // `TOOL … | bash`: the plain shell's stdin is a pipe whose stages (same depth, all literal, no redirect or assignment) are an env tool and filters only
 function envPipedShell(cmds, c) {
   const typed = typedWords(c); // (a wrapper the parser unwrapped, `sudo bash`, is not a plain shell)
@@ -1594,7 +1601,7 @@ function envPipedShell(cmds, c) {
     if (!p?.argv?.length || typedWords(p).length !== p.argv.length || typedWords(p).some((w, k) => w !== p.argv[k]) || p.depth !== c.depth || p.redirects?.length || Object.keys(p.env ?? {}).length || !p.argv.every((w) => p.litWords?.has(w))) return false;
     stages.unshift(p.argv);
   }
-  return stages.length > 0 && envStages(stages, cmds.fns);
+  return stages.length > 0 && envStages(stages, cmds);
 }
 // the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
@@ -1609,7 +1616,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
   const envSubs = new Set(); // the `$(TOOL …)` words an eval takes: the parser also lists each as a command head
   for (const c of reading) {
     const argv = c.argv;
-    if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(', cmds.fns)) envSubs.add(w);
+    if (commandName(argv[0]) === 'eval' && !family) for (const w of argv.slice(1)) if (envWord(w, '$(', cmds)) envSubs.add(w);
   }
   for (const c of reading) {
     const argv = skipAssignments(c.argv);
@@ -1631,7 +1638,7 @@ function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
       if (files.some((w) => stdinDescriptorTarget(w) && !(isStdin(w) && stdinOk()))) return UNREADABLE;
       if (first !== undefined && !/^[<=]\(/.test(first) && !isStdin(first) && readFileUnreadable(first, lineOpensHiddenFd(cmds), false, written, c)) return UNREADABLE;
     }
-    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(', cmds.fns)))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
+    if ((name === 'source' || name === '.' || SHELLS.has(name)) && argv.slice(1).some((w) => /^[<=]\(/.test(w) && !(!family && (name === 'source' || name === '.') && envWord(w, '<(', cmds)))) return UNREADABLE; // (a script that a process substitution prints is text the line does not hold)
     if (SHELLS.has(name)) {
       const r = shellInvocation(argv);
       for (const q of [r, ...(r.alt ? [r.alt] : [])]) {
