@@ -858,6 +858,14 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     ['cd "$d" || break', loop('cd "$d" || break')],
     ['cd "$d" || exit 1', loop('cd "$d" || exit 1')],
     ['cd -- "$d" || continue', loop('cd -- "$d" || continue')],
+    // (#1378 R3-B2: a stderr-only redirect to a literal file (or `2>&1`) can only fail the cd, and the plain leave right after it then runs: the same proof as with no redirect)
+    ['cd "$d" 2>/dev/null || continue', loop('cd "$d" 2>/dev/null || continue')],
+    ['cd "$d" 2>/dev/null || break', loop('cd "$d" 2>/dev/null || break')],
+    ['cd "$d" 2>/dev/null || exit 1', loop('cd "$d" 2>/dev/null || exit 1')],
+    ['cd "$d" 2>>cd.err || continue', loop('cd "$d" 2>>cd.err || continue')],
+    ['cd "$d" 2>&1 || continue', loop('cd "$d" 2>&1 || continue')],
+    ['cd -- "$d" 2>/dev/null || continue', loop('cd -- "$d" 2>/dev/null || continue')],
+    ['cd sub1 2>/dev/null || continue (a literal operand)', loop('cd sub1 2>/dev/null || continue')],
   ]) {
     allows(what, line, files);
     allows(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files });
@@ -887,6 +895,27 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     // (#1378 R1-B2: a single-quoted or backslashed `$d` is a directory literally named `$d`, not the loop word)
     ["a single-quoted cd operand", loop("cd '$d' || continue"), BRANCH],
     ['a backslashed cd operand', loop('cd \\$d || continue'), BRANCH],
+    // (#1378 R3-B2: only that exact shape is proven: no leave after it, a redirect of anything but stderr to a literal file, or a target that expands, stays unknown)
+    ['a stderr redirect with no leave after it', loop('cd "$d" 2>/dev/null'), BRANCH],
+    ['a stderr redirect and an echo, not a leave', loop('cd "$d" 2>/dev/null || echo skipped'), BRANCH],
+    ['a stdout redirect', loop('cd "$d" >out || continue'), BRANCH],
+    ['a stdin redirect', loop('cd "$d" <in || continue'), BRANCH],
+    ['a stderr redirect to a variable', loop('cd "$d" 2>"$LOG" || continue'), BRANCH],
+    ['a stderr redirect to a bare variable', loop('cd "$d" 2>$LOG || continue'), BRANCH],
+    ['a stderr redirect to a glob', loop('cd "$d" 2>*.err || continue'), BRANCH],
+    ['a stderr redirect to a command substitution', loop('cd "$d" 2>$(echo x) || continue'), BRANCH],
+    ['&> both streams', loop('cd "$d" &>/dev/null || continue'), BRANCH],
+    ['>&2 a stdout duplication', loop('cd "$d" >&2 || continue'), BRANCH],
+    ['a here-string', loop('cd "$d" <<< x || continue'), BRANCH],
+    ['stderr to a file and stdout too', loop('cd "$d" 2>/dev/null >out || continue'), BRANCH],
+    ['a redirected literal cd with no leave', loop('cd sub1 2>/dev/null'), BRANCH],
+    ['a redirected cd, push after done', `${loop('cd "$d" 2>/dev/null || continue')}; ${H}`, BRANCH],
+    ['a redirected cd, push at the top of the next iteration', `for d in sub1 ${O}; do ${H}; cd "$d" 2>/dev/null || continue; done`, DIRS],
+    ['a redirected cd, no cd back', loop('cd "$d" 2>/dev/null || continue', 'sub1 sub2', H), BRANCH],
+    ['a redirected cd that is a word naming a directory on main', loop('cd "$d" 2>/dev/null || continue', `sub1 ${O}`), /pushing to main is blocked|cannot determine/],
+    // (#1378 R3-B1: a `>` inside a quoted word of the cd is no redirect: the cd's text is read with no redirect cut, so the quote after it still marks `$d` as literal)
+    ['a quoted > then a single-quoted operand', loop(`cd "archive>"'$d' || continue`), BRANCH],
+    ['a quoted > then a backslashed operand', loop('cd "a>"\\$d || continue'), BRANCH],
   ]) {
     denies(what, line, files, reason);
     denies(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files }, reason);

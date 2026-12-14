@@ -345,6 +345,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git() { command git \"$@\" > f; }; { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     "{ { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok",
     "{ cat a; } > f; { cat b; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    // (#1378 R3-F1: a quote or backslash in the span that would be cut makes the brace count unreliable, so nothing is cut: an escaped or quoted `}` is no group end)
+    "git() { command git \"$@\" > f; }; { cat a; } | echo \\ } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    "git() { command git \"$@\" > f; }; { cat a; } | echo '}' | git grep -h -o 'pipeline protect --apply' docs; echo ok",
+    "git() { command git \"$@\" > f; }; { cat 'a'; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",

@@ -4396,7 +4396,7 @@ const withoutProducerGroup = (before) => {
       depth += toks[k].ch === '}' ? 1 : -1;
       if (depth === 0) cut = toks[k].at;
     }
-    if (cut < 0) return p;
+    if (cut < 0 || /['"\\]/.test(q.slice(cut))) return p; // (R3-F1: the count above reads no quote or backslash, so a span that holds one is not trusted: nothing is cut)
     p = q.slice(0, cut);
   }
 };
