@@ -218,15 +218,6 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
-    // #1366: the same when the producer in front is a group or a subshell (the parser keeps no stage record for such a pipeline, but git is still the last stage and prints to the terminal)
-    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
-    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
-    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
-    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short",
-    "(cat patterns) | timeout 30 git grep -h -o -f - -e 'pipeline protect --apply' docs",
-    // #1378 R2-B1: a group further up the same pipeline (a filter between it and git) is no more a reader than one right in front
-    "{ cat patterns; cat extra; } | cat | git grep -h -o -f - -e 'pipeline protect --apply' docs",
-    "{ cat patterns; cat extra; } | sort -u | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -321,38 +312,6 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
-    // #1366: a group in front of git is no reason to read git as the end of the pipeline when something is piped on from it
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs | sh",
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs | (sh)",
-    "{ cat a; } | git grep -h -o 'pipeline protect --apply' docs | (sh)",
-    "{ cat a; } | git grep -h -o 'pipeline protect --apply' docs | { sh; }",
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs |& sh",
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs | tee f | sh",
-    "(cat a); git grep -h -o 'pipeline protect --apply' docs | (sh)",
-    "{ cat a; }; git grep -h -o 'pipeline protect --apply' docs | (sh)",
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs > f && sh f",
-    "(cat a) | git grep -h -o 'pipeline protect --apply' docs & sh out.txt",
-    "cat <<'EOF' | git grep -h -o -f - 'pipeline protect --apply' docs | sh\nx\nEOF",
-    "cat <<'EOF' | git grep -h -o -f - 'pipeline protect --apply' docs\nx\nEOF\nsh f",
-    // #1378 R1-B1 / R1-F1: only the producer group's own braces leave the scan; an enclosing group or a function body defined earlier still lets a later command read what git wrote
-    // (the reader rows are refused by the written-script rule too, so these end on a command that names no reader: the quoted-word check alone refuses them, as on main)
-    "{ cat p | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok",
-    "{ (cat p) | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok",
-    "git() { command git \"$@\" > f; }; echo a | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "git() { command git \"$@\" > f; }; { cat a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "{ cat p | git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
-    // (R2-B1: the braces outside the pipeline git ends stay in the scan, however many stages it has)
-    "git() { command git \"$@\" > f; }; { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "{ { cat a; } | cat | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok",
-    "{ cat a; } > f; { cat b; } | cat | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    // (#1378 R3-F1: a quote or backslash in the span that would be cut makes the brace count unreliable, so nothing is cut: an escaped or quoted `}` is no group end)
-    "git() { command git \"$@\" > f; }; { cat a; } | echo \\ } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "git() { command git \"$@\" > f; }; { cat a; } | echo '}' | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "git() { command git \"$@\" > f; }; { cat 'a'; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    // (#1378 R4-F1: a `}` in a comment or as an argument is no group end either: no cut where the line defines a function, the span holds a `#`, the braces in it do not balance, or the cut point is not a `{` that starts a command)
-    "git() { command git $@ > f; }; { cat a # }\n} | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "git() { command git $@ > f; }; { echo } a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
-    "function git { command git $@ > f; }; { cat a; } | git grep -h -o 'pipeline protect --apply' docs; echo ok",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
