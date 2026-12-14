@@ -4464,6 +4464,16 @@ const gitRunsWord = (argv, feeds) => {
 // (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
+// #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
+// given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
+const GIT_BUILTIN_DOC_EXEMPT = new Set([
+  'add', 'am', 'annotate', 'apply', 'blame', 'branch', 'bugreport', 'bundle', 'cat-file', 'check-attr', 'check-ignore', 'check-mailmap', 'check-ref-format', 'checkout', 'checkout-index', 'cherry', 'cherry-pick', 'clean', 'column', 'commit',
+  'commit-graph', 'commit-tree', 'config', 'count-objects', 'describe', 'diagnose', 'diff', 'diff-files', 'diff-index', 'diff-tree', 'fast-export', 'fast-import', 'fmt-merge-msg', 'for-each-ref', 'format-patch', 'fsck', 'gc',
+  'get-tar-commit-id', 'grep', 'hash-object', 'index-pack', 'init', 'interpret-trailers', 'log', 'ls-files', 'ls-tree', 'mailinfo', 'mailsplit', 'merge', 'merge-base', 'merge-file', 'merge-index', 'merge-tree', 'mktag', 'mktree',
+  'multi-pack-index', 'mv', 'name-rev', 'notes', 'pack-objects', 'pack-redundant', 'pack-refs', 'patch-id', 'prune', 'prune-packed', 'range-diff', 'read-tree', 'reflog', 'repack', 'replace', 'rerere', 'reset', 'restore', 'rev-list',
+  'rev-parse', 'revert', 'rm', 'shortlog', 'show', 'show-branch', 'show-index', 'show-ref', 'sparse-checkout', 'stage', 'stash', 'status', 'stripspace', 'switch', 'symbolic-ref', 'tag', 'unpack-file', 'unpack-objects', 'update-index',
+  'update-ref', 'update-server-info', 'var', 'verify-commit', 'verify-pack', 'verify-tag', 'version', 'whatchanged', 'worktree', 'write-tree',
+]);
 const gitJoinsWords = (argv, feeds = false) => {
   const bare = withoutInertConfig(argv);
   if (!feeds && bare.length < argv.length && GIT_BUILTIN_PLAIN.has(gitSub(bare))) argv = bare;
@@ -4498,8 +4508,8 @@ const wordRuns = (c, re, read, bodies = [], feeds = false) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
-    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
-    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env') && !GIT_BUILTIN_PLAIN.has(c.argv[i]) ? bodies : [];
+    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv)) ? bodies : [];
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
   return gitRunsWord(c.argv, read) && c.argv.some((w) => {

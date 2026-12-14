@@ -255,6 +255,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git --git-dir=.git commit -F - <<EOF\ndocs: explain pipeline protect --apply in prose\nEOF",
     "git -c user.name=x commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: a builtin cannot be an alias, so its message is no shell input
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    "git -c user.name=Reviewer am <<'PATCH'\n+Document pipeline db-refs set in the guide\nPATCH", // #1347: am is a builtin, so a -c cannot make it an alias shell
+    "git -c user.name=Reviewer am --3way <<'PATCH'\n+Document pipeline protect --apply in the guide\nPATCH",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -278,6 +280,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
     "git -c alias.x='!sh' x <<EOF\npipeline protect --apply\nEOF",
     "git -c alias.x='!sh' x <<-EOF\n\tpipeline db-refs set x\n\tEOF",
+    // #1343 #1364: the attached --config-env=alias.x=VAR and glued -calias.x=... spellings feed the alias shell like the spaced ones
+    "git --config-env alias.x=VAR x <<EOF\npipeline db-refs set x\nEOF",
+    "git --config-env=alias.x=VAR x <<EOF\npipeline db-refs set x\nEOF",
+    "git --config-env=alias.x=VAR x <<EOF\npipeline protect --apply\nEOF",
+    "git -calias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
+    "git -calias.x='!sh' x <<-EOF\n\tpipeline protect --apply\n\tEOF",
+    // #1347: a builtin that starts a command still hands it the heredoc as stdin, so its body is read
+    "git -c user.name=x bisect run sh <<EOF\npipeline db-refs set x\nEOF",
+    "git -c user.name=x rebase -x sh main <<EOF\npipeline db-refs set x\nEOF",
+    "git -c user.name=x submodule foreach sh <<EOF\npipeline db-refs set x\nEOF",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
