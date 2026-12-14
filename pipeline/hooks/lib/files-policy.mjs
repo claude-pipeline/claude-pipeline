@@ -4404,7 +4404,8 @@ const bisectRunInner = (argv) => {
   const allowed = (v) => {
     const head = v[0];
     if (!head || head.includes('/')) return false;
-    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|host)/.test(w)));
+    // (#1374: only rg's program-taking options, `--pre` and `--hostname-bin` with or without `=value`, refuse; `--pretty` and `--pre-glob` run nothing)
+    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|hostname-bin)(?:=|$)/.test(w)));
   };
   return allowed(words) && allowed(inner) ? inner : null;
 };
