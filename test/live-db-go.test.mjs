@@ -359,6 +359,9 @@ test('#1500 #1516 data SQL or a short migration holding a soft hyphen, direction
     assert.match(r.problem, new RegExp(`line 2 .*U\\+${hex}, a character that cannot be re-typed.*invisible format character.*chr\\(${dec}\\)`), `U+${hex}: ${r.problem}`);
     assert.equal(migrationLayout(`select regexp_replace(a, '[${ch}]', ' ') from t;\n`), 'summary', `layout U+${hex}`);
   }
+  // above U+FFFF the advised Postgres escape is \U with eight hex digits, not \u
+  const supp = canonicalDataSql("select 1;\nselect '\u{e0100}';");
+  assert.match(supp.problem, /U\+E0100.*E'\\U000e0100'.*chr\(917760\)/);
   assert.equal(canonicalDataSql("\ufeffselect 'ünï ✓';").sql, "select 'ünï ✓';", 'one leading BOM is still stripped');
 });
 

@@ -806,6 +806,7 @@ test('auto: an after-deploy marker written with a look-alike letter, a full-widt
     `-- pipeline\uff1aapply-after-deploy\n${SQL}`,
     `-- pipeline: \uff41\uff50\uff50\uff4c\uff59-after-deploy\n${SQL}`,
     `-- pipeline: apply\u2010after-deploy\n${SQL}`,
+    `-- pipe\u2160ine: apply-after-deploy\n${SQL}`,
   ];
   for (const query of queries) {
     const s = await autoScene(t);
@@ -815,7 +816,10 @@ test('auto: an after-deploy marker written with a look-alike letter, a full-widt
     assert.match(r.reason, /apply-after-deploy/);
     assert.deepEqual(hist(s), []);
   }
-  for (const query of [`-- pipeline: apply now\n${SQL}`, `-- apply after deploy, pipeline\n${SQL}`]) {
+  // Failure caught: an ordinary box-drawing ruler or a run of CJK text read as a marker, so a plain migration waits for the deploy or is refused for a marker that is not there.
+  const ruler = '\u2500'.repeat(40);
+  const cjk = '\u4e2d'.repeat(40);
+  for (const query of [`-- pipeline: apply now\n${SQL}`, `-- apply after deploy, pipeline\n${SQL}`, `-- ${ruler}\n${SQL}`, `-- ${cjk}\n${SQL}`]) {
     const s = await autoScene(t);
     s.answer = () => ghBase({ text: query });
     assert.equal(apply(s, { query }).decision, 'allow', JSON.stringify(query.slice(0, 30)));
