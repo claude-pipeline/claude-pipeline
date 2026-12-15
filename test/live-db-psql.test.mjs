@@ -711,6 +711,8 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     "echo '{log}' > /dev/stderr; bash ok.sh", "jq '{name}' f.json >/dev/stderr; bash ok.sh", 'echo "{log}" 2>/dev/stderr; source env.sh',
     // #1380 R1-B1: a quoted or glued `{word}` next to `<` / `>` / `[` (markup, awk, a usage string) is no named descriptor either
     "echo '<p>{name}</p>' >/dev/stderr; bash ok.sh", "awk '{a[$1]++} END{print 1}' f >/dev/stderr; bash ok.sh", 'echo "{cmd} <file>" >/dev/stderr; bash ok.sh',
+    // #1418: the argv word `{log}` and the raw text `{name}<` were two different quoted words: only a `{` that is itself unquoted makes a descriptor
+    "echo '{log}' '<p>{name}</p>' >/dev/stderr; bash ok.sh", 'echo "{log}" "<b>{x}</b>" >/dev/stderr; bash ok.sh', "echo '{log}' \"{a} <b>\" 2>/dev/stderr; source env.sh", "echo '{log}' '{b[0]}' >/dev/stderr; bash ok.sh",
   ]) mustAllow(line);
   for (const line of [
     // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
@@ -731,5 +733,8 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
   ]) mustRefuse(line);
   // R1-B3: a named descriptor (`{log}>`) stays open after the command (any refusal reason: the parser may refuse the shape first)
   for (const line of ['[[ x ]] {log}>/dev/stderr; bash ok.sh', '[[ x ]] {log}>>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stderr; bash ok.sh', 'echo hi {log}>/dev/stdout; source env.sh', 'echo hi {log}&>/dev/stderr; bash ok.sh', 'true {fd}>/dev/fd/2; bash ok.sh',
-    'echo hi {log}>f; bash ok.sh', '[[ x ]] {log}>f; bash ok.sh', 'echo hi {a[1]}>f; bash ok.sh', '{k}>/dev/stderr; bash ok.sh', 'echo hi {log}\\\n>/dev/stderr; bash ok.sh', "echo '{x}' {log}>/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
+    'echo hi {log}>f; bash ok.sh', '[[ x ]] {log}>f; bash ok.sh', 'echo hi {a[1]}>f; bash ok.sh', '{k}>/dev/stderr; bash ok.sh', 'echo hi {log}\\\n>/dev/stderr; bash ok.sh', "echo '{x}' {log}>/dev/stderr; bash ok.sh",
+    // #1418: a quoted `{word}` and a quoted `{x}<` elsewhere never hide a real unquoted descriptor: a plain one, one with a quoted subscript, one split by a line continuation, a quote that never closes
+    "echo '{log}' '<p>{name}</p>' {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' {a['0']}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' {fd}\\\n>/dev/stderr; bash ok.sh",
+    "echo \"{log}\" \"<b>{x}</b>\" {fd}>>/dev/stderr; source env.sh", "echo '{log}' {fd}>/dev/stderr '<p>{name}</p>; bash ok.sh", "echo '{log}' \"$(echo {fd}>f)\" '<p>{x}</p>' >/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
 });
