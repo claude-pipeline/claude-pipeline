@@ -4491,6 +4491,8 @@ const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) 
 //     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
 //     setup steps end before git writes, see gitOutputAfterSetup). Anything else keeps the quoted-word check.
 const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
+// #1355: the raw ` { ` test (a brace group is invisible in the per-command records) is waived when the parse is exact and flat (flatSeq: only simple commands, so no group at all) with no `$'…'` / `$"…"` reading, no substitution or nested script and nothing cut short: the brace then sits inside a quoted word.
+const braceText = (cmds, raw) => /(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !(cmds.flatSeq === true && cmds.ansiC !== true && cmds.dqTrans !== true && cmds.dynamic !== true && cmds.truncated !== true && !cmds.some((d) => (d.depth ?? 0) > 0));
 // #1346: git is the last command at top level, every other command is a plain top-level `cd` / `pushd` / `mkdir` (no env, no group, loop, trap, function body, substitution or background), and the separators are only `&&`, `;`, `||`, newline.
 // Nothing on such a line can read the file git writes: the setup steps are done before git starts, and none of them registers a later reader (an EXIT trap, a `zshexit` / `TRAPEXIT` function, a background job all show up as a non-listed head or as a command with trap / fn / grp / bg set).
 // (NON_RUNNERS stays out: `rg --pre`, `man -P`, `bat --pager`, `less` start programs, `export` / `hash` change what later runs)
@@ -4499,7 +4501,7 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   if (!(GIT_READ_ONLY.has(gitSub(c.argv)) || gitSub(c.argv) === 'grep')) return false; // (R1-B1: only a read: `commit -o` is --only and hands its message to the editor)
   const top = (d) => d.depth === 0 && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean) && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && !(d.wrapperOuts?.length);
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
-    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
+    && !braceText(cmds, raw);
 };
 const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
@@ -4548,24 +4550,32 @@ const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
-  if (at < 1 || at !== cmds.length - 1 || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  // (#1417: a later command is fine when it only follows git on `&&` / `;` / `||` (git is the pipeline's last stage); a later `&` or group is not. #1448 R1-B1: after that join a command may be a `|` stage of a LATER pipeline, which cannot read git's output; the command right after git is never a `|` stage)
+  if (at < 1 || cmds[at + 1]?.sep === '|' || !cmds.slice(at + 1).every((d) => ['', ';', '&&', '||', '|'].includes(d.sep ?? '')) || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
   for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
-  if (sh[sh.length - 1].at !== at) return false;
+  // (#1417: the group's own `2>/dev/null` comes out as an empty-argv record of the group right before git; that one stderr discard is the only group redirect let through)
+  const gr = cmds[at - 1];
+  const groupDiscard = gr !== undefined && sh[sh.length - 1].at === at - 1 && gr.argv.length === 0 && gr.up?.length === 1 && gr.up[0].kind === 'brace' && gr.pipe === true && Object.keys(gr.env ?? {}).length === 0
+    && gr.redirects?.length === 1 && gr.redirects[0].op === '>' && String(gr.redirects[0].fd) === '2' && gr.redirects[0].target === '/dev/null';
+  if (sh[sh.length - 1].at !== at && !groupDiscard) return false;
   const inGroup = (k) => { for (let e = 0; e < sh.length; e += 2) if (k >= sh[e].at && k < sh[e + 1].at) return true; return false; };
   return cmds.every((d, k) => {
     if (d.bg === true || d.maybeBg === true || d.wrapped === true || d.spawn === true || d.sep === '&' || d.wrapperOuts?.length || (d.depth ?? 0) !== 0 || (d.grp?.length ?? 0) !== 0) return false;
     // (a producer's only enclosing record is its flat brace group; no other command is inside any substitution, subshell or group)
+    if (groupDiscard && d === gr) return true;
     if (inGroup(k) ? !(d.up?.length === 1 && d.up[0].kind === 'brace') : (d.up?.length ?? 0) !== 0) return false;
     if (SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || d.ctl?.loop || d.ctl?.fn || d.ctl?.trap) return false;
     if (d === c) return k === at && !d.ctl?.cond;
     // (the producers and any plain command before them; an empty argv is an assignment-only command)
     if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
+    // (#1448 R1-B1: a command after git may be a stage of its own later pipeline, with no `<(` / `>(` word; one before git never is)
+    if (k > at) return d.argv.length > 0 && !(d.pipe === true && d.argv.some((w) => /[<>]\(|=\(/.test(w)));
     return d.pipe !== true && d.argv.length > 0;
   });
 };
 // the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
 const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || groupFeedsGit(cmds, c) || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-  && (!/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  && (!braceText(cmds, raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)

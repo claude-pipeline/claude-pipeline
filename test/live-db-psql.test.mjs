@@ -165,6 +165,10 @@ test('docker psql: a SQL file with any meta-command outside the allow-list, raw 
   // the same checks apply to -c
   mustRefuse("docker exec supabase_db_x psql -X -c '\\c other'");
   mustRefuse("docker exec supabase_db_x psql -X -c 'select :uid'");
+  // #809: an `&` inside the single-quoted -c text is SQL (the allow row in the first test); one OUTSIDE it, after the closing quote, is a background job or `&&` and stays refused
+  mustRefuse("docker exec supabase_db_x psql -X -c 'select 1' &");
+  mustRefuse("docker exec supabase_db_x psql -X -c 'select 7 & 3' &");
+  mustRefuse("docker exec supabase_db_x psql -X -c 'select 1' && rm x");
 });
 
 // Catches: the file the guard reads not being the file psql reads (missing, a directory, too big, a path the shell rewrites), or stdin arriving some other way.
