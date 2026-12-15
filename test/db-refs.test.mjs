@@ -301,6 +301,13 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c user.name=Reviewer am <<'PATCH'\n+Document pipeline db-refs set in the guide\nPATCH", // #1347: am is a builtin, so a -c cannot make it an alias shell
     "git -c user.name=Reviewer am --3way <<'PATCH'\n+Document pipeline protect --apply in the guide\nPATCH",
+    // #1394: a key that only shapes the message text (cleanup, verbose, status, the comment character) can never start a program, so the commit message is no shell input
+    "git -c commit.cleanup=strip commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -ccore.commentChar=';' commit -F - <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    "git -c user.name=x -c commit.verbose=false commit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    "git -c commit.cleanup=strip commit --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c user.name=x hash-object -t blob --stdin <<'EOF'\nDocument pipeline db-refs set x\nEOF", // #1407: -t is no editor flag for a non-commit builtin under an identity key
     // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
     "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
     "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
@@ -349,6 +356,33 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B1 / R2-B1 / R2-F1 (#1405): a message-shape key is inert only for commit / tag reading -F - with no edit / template / reedit option; every other editor-opening form keeps the heredoc body read
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -F - -m x -- --edit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -m -- --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -t /dev/stdin <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -c HEAD <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --reedit-message=HEAD <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit -C HEAD -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --reuse-message=HEAD -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -p -F - <<EOF\ne\npipeline db-refs set x\nEOF", // an interactive add reads the heredoc first: its `e` answer opens the editor on the rest
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --interactive -F - <<EOF\ne\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -- --file=- <<EOF\npipeline db-refs set x\nEOF", // R3-B1: after `--` the word is a pathspec, the default editor opens
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF", // R3-F1: a value-taking option swallows -F
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --author -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip commit --amend <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip tag -a v1 <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip notes add <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git -c commit.cleanup=strip branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // #1394: a message-shaping key does not mask a program-starting key (core.editor, alias.*) on the same line
+    "git -c commit.cleanup=strip -c core.editor='sh -s' commit <<EOF\npipeline db-refs set x\nEOF",
+    "git -c commit.cleanup=strip -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
     // #1408: an editor variable that is no bare editor makes the heredoc the editor shell's script (an env prefix, an identity -c, EDITOR / VISUAL / GIT_SEQUENCE_EDITOR, an earlier export on the line)
     "GIT_EDITOR='sh -s' git commit <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
