@@ -569,3 +569,4 @@ full record.
 - 2026-12-15 · #1463 · Ruling dialog shows Claude's pick and reason on the button; owner-go fixes (#1453 #552 #597 #275) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 1418 runs (465 high)
 - 2026-12-15 · #1486 · Guard: git notes --ref keeps the stdin-message exemption; Codex tests stay off the real ~/.codex (#1454, #1031) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1420 runs (467 high)
 - 2026-12-15 · #1488 · Review: a retried forced arbiter review keeps its --force (#1449) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1417 runs (466 high)
+- 2026-12-15 · #1498 · live-db: a migration with invisible characters gets the summary block; auto-apply compares by blob id (#1495) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1421 runs (466 high)
