@@ -2317,6 +2317,12 @@ test('#754: a switch followed by ; may have failed: a push of HEAD / bare runs o
     'git switch agent/y || true; git push origin HEAD',
   ];
   for (const c of denyCmds) assert.equal(evaluate(c, o).decision, 'deny', c);
+  // #842: both reasons name the common cause (a switch not joined by &&) and its remedy, so an agent does not retry variants
+  for (const c of ['git checkout -b agent/y; git add -A; git commit -m x; git push -u origin HEAD', 'git checkout -b agent/y; git add -A; git commit -m x; git push']) {
+    const v = evaluate(c, o);
+    assert.equal(v.decision, 'deny', c);
+    assert.match(v.reason, /switch.*`&&`.*`\|\| exit 1`/, `${c}: ${v.reason}`);
+  }
   const allowCmds = [
     'git switch agent/y && git push origin HEAD', // the push runs only when the switch did
     'git switch agent/y || exit 1; git push origin HEAD',

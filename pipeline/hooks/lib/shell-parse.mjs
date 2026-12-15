@@ -3414,7 +3414,8 @@ class Parser {
       if (mode === 'file') {
         // >&2 / 2>&1 duplicate a descriptor: the target is recorded as &2 / &1 so it is not mistaken for a file name
         const dup = (rop === '>&' || rop === '<&') && /^(?:[0-9]+|-)$/.test(text);
-        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd });
+        // (`dup` on the record: the word was an unquoted literal number; a quoted / ANSI-C / escaped word that decodes to `&1` names a file, and its target reads the same)
+        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd, ...(dup && q < 0 ? { dup: true } : {}) });
         if (rop === '&>' || rop === '&>>') seg.ampDone = true; // (#529: the words after the target of a `&>` are read differently by the shells, see below)
         if (subs.length && text.startsWith('>(')) seg.outSubs.push(subs); // `cat f > >(bash)`: the substitution's commands read what this command writes
         // Why: `exec 3< f.sh; bash <&3`: a descriptor opened from a file earlier on the line (or a `{fd}<` named one) is read by the shell that gets it as stdin
@@ -4321,9 +4322,11 @@ class Parser {
       setEnv(env, ps[1], value);
       return emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
     }
+    const repeated = new Set(); // (R1-B2: a name assigned twice by the prefixes of ONE command keeps its last value in env, but zsh reads the earlier one in the later (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): collectAssignments makes it unsure)
     for (; i < words.length; i++) {
       const a = assignOf(words[i]);
       if (!a) break;
+      if (Object.prototype.hasOwnProperty.call(env, a[0])) repeated.add(a[0]);
       setEnv(env, a[0], a[1]);
     }
     for (let k = 0; k < words.length; k++) {
@@ -4349,6 +4352,7 @@ class Parser {
     }
     seg.typed = words.slice(i).map((w) => w.text); // (the command's words as typed, before any wrapper is unwrapped: see the `typed` property of process)
     const cmd = this.process(argv, env, seg, false);
+    if (cmd && repeated.size) Object.defineProperty(cmd, 'envRepeated', { value: repeated, enumerable: false });
     // (a leading `coproc` was stripped above: its command runs in a background child process, like env / nohup: it is `spawn`ed (its cd moves that child, nothing it does is certain) and wrapped (no plainExit). R1-B3: not when a
     // compound follows it (`coproc if cd D && P; then …`): the whole compound is the child, its level carries `co` (coChild), and the commands in it are judged as the group's are, so only `wrapped`)
     const coAt = words.slice(0, i).findIndex((w) => w.text === 'coproc' && w.qa < 0);

@@ -1077,8 +1077,11 @@ function dockerPsqlRefusal(c, x, p) {
     return null;
   }
   if (!interactive) return 'psql reads stdin, so `docker exec` needs `-i` (without it nothing is forwarded)';
-  const only = redirects[0];
-  if (redirects.length !== 1 || only.op !== '<' || (only.fd !== null && only.fd !== undefined && only.fd !== 0) || typeof only.target !== 'string') return 'the line must hold exactly one redirect, a plain `<` from a literal file';
+  // (#810: a descriptor duplicate onto stdout / stderr (`2>&1`, `>&2`) cannot change what psql reads; every other redirect, one that writes a file included, stays refused; the parser marks `dup` only on an unquoted literal number, so `>& '&1'` or `>& $'\x261'`, which name a file `&1`, are no duplicate)
+  const isDup = (r) => r.dup === true && r.op === '>&' && (r.fd === null || r.fd === undefined || r.fd === 1 || r.fd === 2) && /^&[12]$/.test(r.target ?? '');
+  const inputs = redirects.filter((r) => !isDup(r));
+  const only = inputs[0];
+  if (inputs.length !== 1 || only.op !== '<' || (only.fd !== null && only.fd !== undefined && only.fd !== 0) || typeof only.target !== 'string') return 'the line must hold exactly one redirect, a plain `<` from a literal file';
   if (only.target === '' || !/^[A-Za-z0-9_./@+=,-]+$/.test(only.target)) return `the input file \`${only.target}\` is not a plain literal path`;
   // a `..` is collapsed by path.resolve before the filesystem sees a symlink in front of it, while the shell lets the kernel follow the symlink first: the guard would read another file than psql
   if (only.target.split('/').includes('..')) return `the input file \`${only.target}\` has a \`..\` component`;

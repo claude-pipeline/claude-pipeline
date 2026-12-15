@@ -757,7 +757,7 @@ test('false positives stay at zero for text that merely mentions commands', () =
 // ==== redirects are exposed on every command ======================================================
 
 const redirs = (s) => simpleCommands(s).map((c) => c.redirects);
-const R = (op, target, fd = null) => ({ op, target, fd });
+const R = (op, target, fd = null) => ({ op, target, fd, ...(/^[<>]&$/.test(op) && /^&(?:[0-9]+|-)$/.test(target) ? { dup: true } : {}) }); // (a descriptor duplicate from an unquoted number carries `dup: true`)
 
 test('redirects: every command has an array, empty when there is none', () => {
   for (const c of simpleCommands('git status; echo a | cat; FOO=1; bash -c "ls"')) assert.deepEqual(c.redirects, []);
