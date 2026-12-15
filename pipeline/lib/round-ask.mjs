@@ -45,7 +45,7 @@ const PICK_VARIANTS = {
   'round-v2-follow-up': { yes: 'round-v2-follow-up-yes', park: 'round-v2-follow-up-park', 'follow-up': 'round-v2-follow-up' },
 };
 // -> { variant, row } | { error }. `base` = the variant the pipeline would issue (issuedRoundVariant); `why` is Claude's one line (untrusted text: ASCII, one line, never able to add a line of its own).
-export function roundPickDialog({ pick, why, base, env }) {
+export function roundPickDialog({ pick, why, base, env, open }) {
   if (!ROUND_PICKS.includes(pick)) return { error: `--recommend must be ${ROUND_PICKS.join('|')}` };
   const reason = asciiLine(why, ROUND_WHY_MAX);
   if (reason === '') return { error: '--why must not be empty: say why' };
@@ -53,7 +53,8 @@ export function roundPickDialog({ pick, why, base, env }) {
   if (base === 'round-v2-chosen') return { error: 'the owner already chose one more round at the process review (--after-process-review), so no recommendation is shown on that dialog' };
   const variant = PICK_VARIANTS[base]?.[pick];
   if (variant === undefined) return { error: `--recommend ${pick} is not offered by this dialog (${base}): ${Object.keys(PICK_VARIANTS[base] ?? {}).join(' | ') || 'none'}` };
-  const advice = BASE_ADVICE[base] === pick || ADVICE_WORDS[base] === undefined ? '' : `Pipeline advises: ${ADVICE_WORDS[base]}; `;
+  const words = base === 'round-v2-park' && splitMovesNothing(open) ? 'stop and park (a blocking loop)' : ADVICE_WORDS[base]; // every open fix is built: the summary offers no split, so the question must not advise one (#1146)
+  const advice = BASE_ADVICE[base] === pick || words === undefined ? '' : `Pipeline advises: ${words}; `;
   return { variant, row: `${advice}Claude recommends ${PICK_WORDS[pick]} because ${reason.replace(/[.\s]+$/, '')}.` };
 }
 
@@ -88,7 +89,7 @@ export function roundsFrom(state) {
   };
 }
 
-// Every item that keeps the outcome from clean, as { id, round, bucket, category, severity, title, file }. A severity or config error makes every item high
+// Every item that keeps the outcome from clean, as { id, round, bucket, category, severity, title, file, implemented }. A severity or config error makes every item high
 // (and adds a warning): the ask is still written. `baseConfig`: the trusted base config (itemSeverity takes the union of both sensitive lists); `baseProblem` (why it
 // could not be read) shows every item as high, as defer-fixes refuses on it.
 export function openItems(state, outcome, { config, files, baseConfig, baseProblem }, warnings) {
@@ -109,7 +110,7 @@ export function openItems(state, outcome, { config, files, baseConfig, baseProbl
         warnings.push(`severity could not be judged (${asciiLine(err?.message, 120)}): every open item is shown as high`);
       }
     }
-    return { id: String(item.id), round, bucket: item.bucket ?? null, category: asciiLine(item.category, 40) || null, severity, title: asciiLine(item.title, 100), file: asciiLine(item.file, 100) };
+    return { id: String(item.id), round, bucket: item.bucket ?? null, category: asciiLine(item.category, 40) || null, severity, title: asciiLine(item.title, 100), file: asciiLine(item.file, 100), implemented: item.implemented === true };
   }).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
@@ -189,6 +190,10 @@ export function longReviewOf(state, k) {
 // machine value (follow-up | extra-round), which stays as it was.
 export const recommendedWords = (recommend, longReview) => (longReview?.blockingLoop === true ? 'stop and park or split' : recommend === 'follow-up' ? 'follow up' : 'one more round');
 
+// True when every open item is an accepted fix already marked implemented: no CLI path moves such a fix out of the PR (owner-ruling defers only unimplemented accepts, a revert keeps the mark),
+// so a split has nothing to move and must not be offered.
+const splitMovesNothing = (open) => Array.isArray(open) && open.length > 0 && open.every((i) => i.implemented === true);
+
 const longReviewLines = (longReview) => {
   if (!longReview) return [];
   const lines = [`Long review (this would be counted round ${longReview.k}): the findings of the last ${plural(longReview.rounds.length, 'counted round')}.`];
@@ -217,20 +222,22 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
     lines.push(`Fix scope since the last review: ${verdict}.${typeof baseNote === 'string' ? ` Note: ${asciiLine(baseNote, 500)}.` : ''}`);
   }
   lines.push(...longReviewLines(longReview));
-  const words = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
-  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), split the PR, or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
+  const recWords = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
+  const words = recWords === 'stop and park or split' && splitMovesNothing(open) ? 'stop and park' : recWords; // display only: no split is on offer, so none is recommended (longReview.recommended keeps the value)
+  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), ${splitMovesNothing(open) ? 'park the PR (a split cannot move these fixes: they are already built and stay with the code they fix), ' : 'split the PR (a new PR can take only a part whose accepted fixes are not built yet), '}or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
   return { headline, summary: lines.join('\n') };
 }
 
 // The plain-English block the agent pastes above the closing line, and the one-sentence why. `follow` = deferEligibility's answer; `longReview` = longReviewOf's answer (counted round 6 or
 // later: the last rounds' findings and the blocking-loop flag are added, and a blocking loop changes the recommendation to stop and park or split). The recommendation line opens with
-// exactly one of `Recommended: follow up`, `Recommended: one more round`, `Recommended: stop and park or split`.
+// exactly one of `Recommended: follow up`, `Recommended: one more round`, `Recommended: stop and park or split` (shown as `Recommended: stop and park` when every open fix is already built: a split has nothing to move).
 export function askSummary({ rounds, cost, open, notClean, follow, discard, longReview = null }) {
   const lines = statusLines({ rounds, cost, open, notClean });
   lines.push(...longReviewLines(longReview));
   const words = recommendedWords(follow.eligible ? 'follow-up' : 'extra-round', longReview);
+  const noSplit = splitMovesNothing(open);
   if (words === 'stop and park or split') {
-    lines.push('Recommended: stop and park or split (a dependency-aware split plan, never a carve-out of files): the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.');
+    lines.push(`Recommended: ${noSplit ? 'stop and park (a split cannot move the open fixes: they are already built and stay with the code they fix)' : 'stop and park or split (a dependency-aware split plan, never a carve-out of files)'}: the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.`);
   } else if (follow.eligible) {
     lines.push(`Recommended: follow up. File them as follow-up issues and merge what was reviewed (say "follow up"), or type "extra round". Following up takes out ${plural(discard.count, 'commit')} made since the last review (listed under discard): the fixes and anything else in them.`);
   } else {
@@ -238,7 +245,7 @@ export function askSummary({ rounds, cost, open, notClean, follow, discard, long
   }
   // A blocking loop says the same thing here as in the Recommended line above: the one-sentence why must not argue for the round the summary advises against.
   const why = words === 'stop and park or split'
-    ? 'The last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it: stop and park, or split the PR with a dependency-aware plan.'
+    ? `The last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it: ${noSplit ? 'stop and park (a split cannot move the open fixes: they are already built and stay with the code they fix).' : 'stop and park, or split the PR with a dependency-aware plan.'}`
     : follow.eligible
     ? 'Every open item is low severity and each fix can be taken out and filed as a follow-up, so nothing unreviewed would ship.'
     : sentence(`Another round is the safe path: ${follow.refusals[0] ?? 'the open items cannot be deferred'}`);
