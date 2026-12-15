@@ -309,6 +309,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "EDITOR=/usr/bin/vim git commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "EDITOR=/usr/bin/vim git tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    // #1435 #1432: the stdin exemption holds only for a real `-F -` among known flag-only options (exact spellings) before any `--`
+    "GIT_EDITOR='sh -s' git commit -a -F- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --file=- -- some/path <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git tag -a v1 -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -361,6 +366,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git commit --pat -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --interactive -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --int -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // #1435: an option VALUE is no option (`--author -F -` / `-t -F -`: -F is the value, the editor still starts); notes add -c / --reedit-message start it too; #1432: words after `--` are pathspecs; an unlisted cluster is no stdin option
+    "GIT_EDITOR='sh -s' git commit --author -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -t -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --date -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -- --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add -c HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add --reedit-message=HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add --reedit HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -mF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes show -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
     "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
     "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
