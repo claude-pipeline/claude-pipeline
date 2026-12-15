@@ -293,6 +293,20 @@ test('review-complete: a local item that keeps its file path but has another tit
   refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(edited), rowDigest: rulingsRowDigest(edited), stateHash: reviewContentHash(edited) } }))), /holds a different text or stamp than the PR for R1-B1/);
 });
 
+// Catches: a restored stamped copy whose stand-in title was rewritten (redactedHash recomputed, fullHash kept) passing with a re-issued marker that shows the rewritten rows; the genuine full-text checkout must still pass.
+test('review-complete: a local item with text that does not hash to the stamp the PR holds is refused; the genuine full checkout passes', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  const rewritten = structuredClone(restored);
+  rewritten.rounds[0].items[0].title = 'a rewritten title';
+  rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
+  saveState(w.repo.dir, rewritten);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), /holds a different text or stamp than the PR for R1-B1/);
+  saveState(w.repo.dir, w.st);
+  const ok = await w.check(gh(covers(w, { state: restored })));
+  assert.equal(ok.ok, true, ok.detail);
+});
+
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });
   const r = await none.check(gh([]));
