@@ -762,40 +762,25 @@ function mergePickFrom(values, many) {
   return { pick: values.recommend, reason };
 }
 
-// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks, also after list markers, and 4-space-indented code are never headings), comments dropped, white space collapsed,
+// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings; the row is left out when the heading appears more than once anywhere, even in examples, or only indented), comments dropped, white space collapsed,
 // common typographic punctuation mapped to ASCII, printable ASCII only, at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
 export const MERGE_DONE_MAX = 600;
 export function whatWasDoneOf(body) {
   const lines = String(body ?? '').replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/);
-  // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in, after list markers, or on a list item's continuation line) and closes at the same character, at least as long; inside a list item (content indent k) a less indented line ends the item and the fence
+  // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in) and closes at the same character, at least as long
   let fence = null;
-  const colsOf = (t) => [...t].reduce((c, ch) => (ch === '\t' ? c + 4 - (c % 4) : c + 1), 0); // columns, a tab advancing to the next multiple of 4
-  const leadOf = (l, k) => { let cols = 0; let cut = 0; let pad = 0; for (let i = 0; i < l.length && (l[i] === ' ' || l[i] === '\t'); i++) { const next = l[i] === '\t' ? cols + 4 - (cols % 4) : cols + 1; if (cols < k) { cut = i + 1; pad = Math.max(0, next - k); } cols = next; } return { cols, cut, pad }; }; // leading indentation in columns, where k columns of it end, and the columns a tab carries past k
-  const items = []; // content columns of the open list items, outermost first: a fence on a continuation line sits in the deepest one it reaches
-  let para = false; // the last line was paragraph text, which a less indented line continues lazily
   const level = lines.map((l) => {
-    const lead0 = leadOf(l, 0);
-    if (fence && l.trim() !== '' && lead0.cols < fence.k) fence = null;
-    if (fence) {
-      const c = /^[ \t]*(`+|~+)[ \t]*$/.exec(l);
-      if (lead0.cols - fence.k <= 3 && c && c[1][0] === fence.ch && c[1].length >= fence.len) fence = null;
-      return 0;
-    }
-    const base = items.filter((c) => c <= lead0.cols).pop() ?? 0;
-    const lead = base > 0 ? leadOf(l, base) : lead0;
-    const rest = base > 0 ? ' '.repeat(lead.pad) + l.slice(lead.cut) : l;
-    const f = /^( {0,3})((?:(?:[-*+]|\d{1,9}[.)])[ \t]{1,4})+)?(`{3,}|~{3,})/.exec(rest);
-    const m = f?.[2] ? f : /^( {0,3})((?:(?:[-*+]|\d{1,9}[.)])[ \t]{1,4})+)/.exec(rest);
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
+    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`+|~+)[ \t]*$/.test(l)) fence = null; return 0; }
+    if (f && !(f[1][0] === '`' && l.slice(l.indexOf(f[1]) + f[1].length).includes('`'))) { fence = f[1]; return 0; } // a backtick fence's info string holds no backtick: "```x```" is inline code
     const h = /^ {0,3}(#{1,6})([ \t]|$)/.exec(l);
-    const open = f && !(f[3][0] === '`' && rest.slice(f[0].length).includes('`')); // a backtick fence's info string holds no backtick: "```x```" is inline code
-    if (l.trim() !== '' && !(para && !m && !h && !open)) while (items.length > 0 && items[items.length - 1] > lead0.cols) items.pop();
-    if (m) items.push(base + colsOf(m[1] + m[2]));
-    para = l.trim() !== '' && !h && !open;
-    if (open) { fence = { ch: f[3][0], len: f[3].length, k: m ? base + colsOf(f[1] + f[2]) : base }; return 0; }
     return h ? h[1].length : 0;
   });
-  const start = lines.findIndex((l, i) => level[i] > 0 && /^ {0,3}#{1,6}[ \t]+in plain english[ \t#]*$/i.test(l));
-  if (start < 0) return null;
+  // fail-safe: any line that looks like the heading (after spaces, blockquote markers, list markers; fences ignored) must be exactly one, at column 0 and seen as a heading above; otherwise no row
+  const lookalike = /^(?:[ \t]|>|(?:[-*+]|\d{1,9}[.)])[ \t])*#{1,6}[ \t]+in plain english[ \t#]*$/i;
+  const looks = lines.flatMap((l, i) => (lookalike.test(l) ? [i] : []));
+  if (looks.length !== 1 || !/^#{1,6}[ \t]+in plain english[ \t#]*$/i.test(lines[looks[0]]) || level[looks[0]] === 0) return null;
+  const start = looks[0];
   const end = level.findIndex((n, i) => i > start && n > 0 && n <= level[start]);
   const flat = lines.slice(start + 1, end < 0 ? undefined : end).join(' ').replace(/[\u2013\u2014]/g, '-').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u2026/g, '...').replace(/\u2192/g, '->');
   const text = asciiLine(flat, Number.MAX_SAFE_INTEGER);
