@@ -322,6 +322,12 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   // failure caught (#1527): the same miss for an ordered-list marker
   const ordered = await dry(s, { home, gh: { body: '1. ```\n   ## In plain English\n   ex\n   ```\n\n## In plain English\nOrdered ok.' } });
   assert.match(ordered.output.ask.questions[0].question, /\n\nWhat was done: Ordered ok\.\n/);
+  // failure caught (#1527 review): a fence indented with spaces but NOT in a list taking that indent as a list item's content column, so an unindented line inside it ends the fence early and the example heading becomes the summary
+  const indented = await dry(s, { home, gh: { body: '  ```md\n## In plain English\nExample.\n```\n\n## In plain English\nActual.' } });
+  assert.match(indented.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
+  // failure caught (#1527 review): a tab-indented code line inside a list-item fence counted as one column, ending the fence before the example heading that follows it
+  const tabbed = await dry(s, { home, gh: { body: '- ```md\n\tcode\n  ## In plain English\n  Example.\n  ```\n\n## In plain English\nActual change.' } });
+  assert.match(tabbed.output.ask.questions[0].question, /\n\nWhat was done: Actual change\.\n/);
   const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
   assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
