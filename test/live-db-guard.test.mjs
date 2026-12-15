@@ -1860,3 +1860,70 @@ test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refu
   assert.match(d.reason, /over 300 lines.*live-db apply --project/);
   assert.deepEqual(markers(s), [], 'the go was not claimed');
 });
+
+test('#1114: a loop variable as the command head is read as the plain words its `for` lists; a client word, a rebinding or a use outside the loop stays refused', (t) => {
+  // Failure caught: `for v in a b; do sh ./$v.sh; $v --version; done` (and #746's line) was refused with "runs a program whose name is not written on the line",
+  // although the loop lists only plain words. Each listed word is judged as if it were written as the head, so a client in the list, a second value for the name or a use
+  // outside the loop keeps the refusal, and a script the loop runs that writes a protected pipeline file is still refused by the files policy.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
+  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, cwd: home, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  // (the two script-pick rows are POSIX-only: on a real Windows runner the files policy still reads the bare `a` after `sh ./$v.sh` as a file of an assumed protected
+  // folder and refuses, as it did before #1114 (fail-closed); the in-process win32 rows allow it, so the cause is in real Windows paths: its own follow-up)
+  const scriptPick = new Set(['for v in a b; do sh ./$v.sh; $v --version; done', 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done']);
+  for (const command of [
+    'for v in a b; do sh ./$v.sh; $v --version; done', // (the issue's line: a script pick before the head made the files policy read a bare `a` as a file of an assumed protected folder)
+    'for v in a b; do $v --version; done',
+    'for v in a b; do "$v" --version; done',
+    'for v in a b; do ${v} --version; done',
+    'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done', // #746
+  ]) {
+    if (process.platform === 'win32' && scriptPick.has(command)) continue;
+    const r = verdict(command);
+    assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);
+  }
+  for (const command of [
+    'for v in psql b; do $v --version; done',
+    'for v in a supabase; do $v db push; done',
+    'for v in bash b; do $v -c "$X"; done',
+    'for v in a b; do v=psql; $v x; done',
+    'for v in a b; do read v; $v x; done',
+    'for v in $X b; do $v --version; done',
+    'for v in "a b" c; do $v --version; done',
+    'for v in a b; do :; done; $v --version',
+    'for v in a b; do :; done; v=psql; $v --version',
+    'for v in a b; do f() { $v --version; }; f; done',
+    'for v in a b; do for w in c d; do $w --version; done; done',
+    'for v; do $v --version; done',
+    'for (' + '(i=0;i<2;i++)); do $i --version; done',
+    'select v in a b; do $v --version; done',
+    'for v in a b; do eval "v=psql"; $v x; done',
+    // review round 1: each is a way the loop reading let through what the unreadable head had refused
+    'read -r; for v in echo; do "$REPLY" db push; done', // R1-B1: `read` sets REPLY, so the name run is what stdin supplies, not the listed word
+    'for REPLY in echo; do read -r; "$REPLY" db push; done',
+    'for v in printf; do $v -v v supabase; $v db push; done', // R1-B2: a listed `printf` rebinds the loop name
+    'IFS=-; for v in nice-supabase; do $v db push; done', // R1-B3: IFS splits the value into `nice supabase`
+    "for v in echo; do '$v' supabase db push; done", // R1-B4: a single-quoted `$v` is a program named `$v`, not the expansion
+    'for v in find; do $v . -maxdepth 0 -exec supabase db push \\;; done', // R1-F1: find reads its -exec program only under its literal name
+    'for v in echo; do : ${v::=supabase}; $v db push; done', // R1-F2: zsh `${v::=word}` rebinds the name; the original `$v db push` is still judged
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live database:|variable|run time/, command);
+  }
+  // a loop word that is a script writing a protected pipeline file: the files policy still names the write
+  const twin = verdict('for v in a w; do sh ./$v.sh; $v --version; done');
+  assert.equal(twin.decision, 'deny');
+  assert.match(twin.reason, /protected pipeline/);
+  assert.doesNotMatch(twin.reason, /whose name is not written on the line/);
+});

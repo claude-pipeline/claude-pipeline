@@ -3491,7 +3491,7 @@ function bindSitesOf(cmds, k) {
   }
   return sites;
 }
-const isLoopHeaderOf = (c, k) => c.argv[0] === 'for' && c.argv[1] === k && c.argv[2] === 'in' && c.argv.length > 3;
+export const isLoopHeaderOf = (c, k) => c.argv[0] === 'for' && c.argv[1] === k && c.argv[2] === 'in' && c.argv.length > 3;
 // Every mention of `k` in the text the shell reads (quoted text blanked): how many are assignments (`k=`, the loop's own `for k`), and whether one is odd (`${k:=…}`, `k[…]`, a bare word that could bind it).
 // (`forSite`: the first `for k in` header, whose list words are no assignment; `anyFor`: a `for k` in the text is the loop's own name)
 function scanMentions(text, k, forSite, anyFor) {
