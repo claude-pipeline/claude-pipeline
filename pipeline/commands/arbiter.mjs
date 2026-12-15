@@ -911,6 +911,10 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
       `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,
       { transcript: found.jsonlPath, retry: { backoffSeconds: TRANSIENT_BACKOFF_SECONDS, maxTries: TRANSIENT_BACKOFF_SECONDS.length } });
   }
+  // Another round's outage transcript can say nothing about this round: refuse it before anything is published, so this round's items and proof files stay as they were.
+  if (proof.transientApiError && !promptOk) {
+    throw new Fail(EXIT.FAILED, { ok: false, error: 'transcript-mismatch', message: `the transcript is not this round's (round ${n}): nothing was ruled or saved`, errors, transcript: found.jsonlPath });
+  }
   errors.push(...checkInputFile(path.join(roundDir(root, n), 'arbiter-input.md'), n, stored.inputDigest, stored, isFableRound(round)));
   // The mode comes from the ROUND, not from the stored input: a Fable round whose input was written in dispute mode (an
   // older install, a restored or edited state) must never be proven by a plain {rulings} answer that reviewed nothing.

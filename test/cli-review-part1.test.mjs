@@ -1049,10 +1049,16 @@ test('arbiter apply: another round\'s transcript ending in a temporary API error
   const { w } = twoFableRounds(t);
   const digest1 = w.state().rounds[0].arbiter.inputDigest;
   const projects = installTranscript(w, { agentId: 'a9', jsonl: apiErrorTranscript(digest1), meta: { agentType: 'arbiter', description: 'x' } });
+  const itemsBefore = JSON.stringify(w.state().rounds[1].items);
+  const proofFiles = ['rulings.json', 'model-proof.json'];
+  const filesBefore = proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null));
   const r = w.cli(['arbiter', 'apply', '--round', '2', '--agent-id', 'a9', '--projects-dir', projects]);
   assert.notEqual(r.json?.error, 'transient-api-error');
   assert.ok(r.json.errors.some((e) => /does not carry ROUND: 2/.test(e)), JSON.stringify(r.json));
   assert.notEqual(w.state().rounds[1].arbiter.failure?.cause, 'transient-api-error');
+  // Failure caught: the other round's transcript was still published, rewriting this round's items and proof files with a transcript that says nothing about it.
+  assert.equal(JSON.stringify(w.state().rounds[1].items), itemsBefore);
+  assert.deepEqual(proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null)), filesBefore);
 });
 
 // Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.
