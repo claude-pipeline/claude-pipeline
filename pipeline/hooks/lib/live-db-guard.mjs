@@ -12,6 +12,7 @@ import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
 import { commandName, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
+import { isLoopHeaderOf, loopEpochName } from './git-policy.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
 import { AUTO_MIN_CLAIM_MS, autoApply, claimGoMarker, claimNext, history } from './live-db-auto.mjs';
 
@@ -1654,6 +1655,54 @@ function envPipedShell(cmds, c) {
   }
   return stages.length > 0 && envStages(stages, cmds);
 }
+// #1114: a command head that is a `for` loop's own variable (`$v`, `${v}`, quoted or not) names one of the plain words the loop lists: `for v in a b; do $v --version; done` runs `a` or `b`.
+// Read only when nothing else can give the name a value at that command (the header is its one binder, or the one working loop of #746 D, loopEpochName), the command stands in that loop's body, and every
+// listed word is a plain literal that is no wrapper, shell, launcher or name-writing builtin. Each word is then judged as if it were written as the head (a clone of the command with the word in place).
+// null: not readable, the head stays an unreadable program.
+const LOOP_HEAD = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
+const LOOP_PLAIN_WORD = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/;
+const LOOP_HEAD_REFUSED = new Set([...WRAPPER_NAMES, ...SHELLS, ...WRITES_ALL, ...WRITES_NAMES, 'exec', 'command', 'builtin', 'xargs', 'parallel', 'at', 'batch', 'crontab', 'alias', 'unalias', 'env', 'time', 'coproc', 'set', 'shopt', 'test', 'cd', 'pushd', 'popd', 'hash']);
+const MAX_LOOP_HEAD_WORDS = 16;
+const cloneOf = new WeakMap(); // (clone -> the parsed command it stands for: the caller's own per-command tables are keyed by that one)
+function loopHeadWords(c, cmds, str) {
+  const m = LOOP_HEAD.exec(String(c.argv?.[0] ?? ''));
+  if (!m || Object.keys(c.env ?? {}).length || cmds.truncated || cmds.ctlBroken || cmds.dynamicOther || cmds.undecidable || cmds.fns?.size > 0) return null;
+  const k = m[1] ?? m[2];
+  const headers = cmds.filter((x) => isLoopHeaderOf(x, k));
+  let header;
+  if (headers.length === 1) {
+    // (the header alone binds k: take it out and nothing on the rest of the line writes the name, by a command, an assignment prefix or the text scans)
+    const rest = writtenNames(cmds.filter((x) => x !== headers[0]), str);
+    if (rest.all || rest.blocked.has(k) || rest.once.has(k)) return null;
+    header = headers[0];
+  } else {
+    const epoch = headers.length > 1 ? loopEpochName(cmds, k, str, { tainted: false }) : null;
+    if (!epoch) return null;
+    header = cmds[epoch.site];
+  }
+  const id = header.loops?.[0];
+  const inBody = id !== undefined && header.loops.length === 1 && header.ctl?.loop === true && header.depth === 0 && !header.ctl.fn && !header.ctl.trap && !(header.subWords?.size > 0)
+    && c.loops?.length === 1 && c.loops[0] === id && c.depth === 0 && !c.ctl?.fn && !c.ctl?.trap && cmds.indexOf(c) > cmds.indexOf(header);
+  if (!inBody) return null;
+  const words = header.argv.slice(3);
+  if (!words.length || words.length > MAX_LOOP_HEAD_WORDS || !words.every((w) => LOOP_PLAIN_WORD.test(w) && !/^\.+$/.test(w) && !LOOP_HEAD_REFUSED.has(commandName(w)))) return null;
+  return [...new Set(words)];
+}
+// the readings of the line: each command with a words-list loop variable as its head stands as one clone per listed word (judged like the word written there); everything else as it is
+function readingsOf(cmds, str) {
+  return cmds.filter((c) => c.argv?.length).flatMap((c) => {
+    const words = loopHeadWords(c, cmds, str);
+    if (!words || (Array.isArray(c.typed) && (c.typed.length !== c.argv.length || c.typed.some((w, i) => w !== c.argv[i])))) return [c];
+    return words.map((w) => {
+      const argv = [w, ...c.argv.slice(1)];
+      const own = { argv: { value: argv, enumerable: true }, raw: { value: String(c.raw ?? '').replace(/^(\s*(?:do\s+)?)"?\$(?:\{\w+\}|\w+)"?/, (_, lead) => `${lead}${w}`), enumerable: true } };
+      if (Array.isArray(c.typed)) own.typed = { value: argv, enumerable: true };
+      const clone = Object.create(c, own);
+      cloneOf.set(clone, c);
+      return clone;
+    });
+  });
+}
 // the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
@@ -1800,7 +1849,9 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
 // `io` ({ cwd, env, home, readBytes, platform, depth }): what the psql family reads from the world (the docker config, the SQL file); an absent seam refuses
 export function findLiveDbCli(cmds, scanRaw, state, wordsOf = (c) => c.argv, reparse = null, io = {}) {
   const refuse = (why) => `live database: ${why}; ${OWNER_RUNS}.`;
-  const reading = cmds.filter((c) => c.argv?.length);
+  const reading = readingsOf(cmds, String(scanRaw ?? ''));
+  const wordsOfCmd = wordsOf;
+  wordsOf = (c) => { const o = cloneOf.get(c); return o ? [c.argv[0], ...wordsOfCmd(o).slice(1)] : wordsOfCmd(c); };
   const lineText = [scanRaw, ...cmds.map((c) => c.raw)].join('\n');
   const pg = pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse);
   if (pg) return refuse(pg);
