@@ -571,3 +571,4 @@ full record.
 - 2026-12-15 · #1488 · Review: a retried forced arbiter review keeps its --force (#1449) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1417 runs (466 high)
 - 2026-12-15 · #1498 · live-db: a migration with invisible characters gets the summary block; auto-apply compares by blob id (#1495) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1421 runs (466 high)
 - 2026-12-15 · #1497 · Guard: three everyday false refusals fixed (#810 #678 #842) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1420 runs (464 high)
+- 2026-12-15 · #1483 · Files guard: stop lookups after the time limit, PATH-run script startup env, pin benign shapes (#1033 #1085 #746) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1414 runs (463 high)
