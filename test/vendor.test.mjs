@@ -538,6 +538,24 @@ test('vendor from an installed copy stamps the installed identity (.modified whe
   }
 });
 
+// #1525 R1-B8: failure caught = every clean versioned install vendoring `<base>+unknown.unverified`, because the identity was looked up one folder too high (pipeline-versions/ instead of the home).
+test('vendor from a versioned install (<home>/pipeline links to pipeline-versions/<id>/) stamps the installed identity', () => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-vendor-versioned-')));
+  try {
+    const dir = join(home, 'pipeline-versions', 'abcdef012345-20261215');
+    cpSync(join(root, 'pipeline'), dir, { recursive: true });
+    symlinkSync(dir, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+    const files = {};
+    for (const r of walkFiles(join(home, 'pipeline'))) files[`pipeline/${r}`] = sha256File(join(home, 'pipeline', ...r.split('/')));
+    writeFileSync(join(home, ...MANIFEST_REL.split('/')), JSON.stringify({ version: '7.7.7', sourceSha: 'abcdef0123456789abcdef0123456789abcdef01', complete: true, files }));
+    const target = createTmpRepo();
+    vendorFrom(join(home, 'pipeline'), target.dir);
+    assert.equal(stampOf(target.dir), '7.7.7+abcdef0');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('vendor --check warns when the project stamp has no sha or carries .unverified/.modified/.incomplete; a clean stamp is quiet', async () => {
   const repo = createTmpRepo();
   await vendorInto(repo.dir);

@@ -12,6 +12,7 @@ import { EXIT, UsageError, parseCommandArgs, requireOption } from '../lib/cli.mj
 import { checkoutIdentity, formatStamp, installedIdentity, parseStamp } from '../lib/identity.mjs';
 import { isAncestor } from '../lib/git.mjs';
 import { repoRoot } from '../lib/repo.mjs';
+import { claudeHomeOf } from '../lib/seams.mjs';
 
 export const meta = {
   summary: 'copy the CI-side scripts into a project (scripts/pipeline/); --check reports drift',
@@ -49,7 +50,7 @@ function layout() {
 // +unknown instead of passing for a clean build. Returns { base, stamp }.
 function vendorIdentity({ versionDir, pipelineDir }, items) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
-    const id = installedIdentity(resolve(pipelineDir, '..'));
+    const id = installedIdentity(claudeHomeOf(pipelineDir));
     if (id) return { base: id.base, stamp: id.stamp };
     let base = 'unknown';
     try { base = readFileSync(join(pipelineDir, VERSION_FILE), 'utf8').trim() || 'unknown'; } catch { /* unknown */ }
