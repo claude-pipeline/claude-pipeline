@@ -13,7 +13,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { ymlFor } from './helpers/gate-env.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { run as runLiveDb } from '../pipeline/commands/live-db.mjs';
-import { buildBlock, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { claimLiveDbGo, evaluateSupabaseMcp } from '../pipeline/hooks/lib/live-db-guard.mjs';
 import { asksDir, clickProvenance, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { readRecords } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -551,8 +551,7 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
     ['a wide glyph at column 80', Array.from({ length: 13 }, () => `${'a'.repeat(79)}界${'a'.repeat(79)}`).join('\n')],
     // R4-B2: leading whitespace counts: 70 spaces then two 41-character words is 3 rows when word-wrapped, not 2
     ['indented words', Array.from({ length: 13 }, () => `${' '.repeat(70)}${'a'.repeat(41)} ${'b'.repeat(41)}`).join('\n')],
-    // R5-B1: a no-break space is no break point for a wrapper that splits at ordinary spaces only; any whitespace or control character but a plain space and newline keeps the fallback closed
-    ['a no-break space', Array.from({ length: 41 }, () => `${'a'.repeat(20)} ${'b'.repeat(20)}`).join(' ')],
+    // R5-B1: any whitespace or control character but a plain space and newline keeps the fallback closed (a no-break space can no longer reach here: #1499, canonicalDataSql refuses it, asserted below; the tab covers the guard's own check)
     ['a tab in a short block', 'update t set a = 1,\tb = 2 where id = 7']]) {
     const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql });
     assert.ok((await x.hook()).recorded, what);
@@ -560,6 +559,8 @@ test('R1-F1: a block longer than the fallback bound is not claimed on a progress
     assert.equal(xc.status, 'unverified', what);
     assert.match(xc.reason, /at most 40 screen rows/, what);
   }
+  // #1499: a no-break space inside data SQL is refused at `present`, so no block (and no click) can exist for it
+  assert.match(canonicalDataSql('update t set a = 1,\u00a0b = 2 where id = 7').problem, /U\+00A0/);
 });
 
 test('#983: a progress note followed by another turn\'s text before the dialog is still refused', async (t) => {

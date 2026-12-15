@@ -340,13 +340,12 @@ test('SQL the block could not show in full is refused: an indented closing fence
   }
 });
 
-test('#1499 data SQL holding an interior character a model cannot re-type is refused with a reason that names it; plain SQL still passes', () => {
+test('#1499 data SQL holding an interior character a model cannot re-type is refused with a reason that names that character; plain SQL still passes', () => {
   // failure caught: present returned a block the model re-typed with a plain space, so the owner was asked for a go that verifyBlock could never match
-  for (const ch of [' ', ' ', ' ', '　', '​', '‍', '⁠', '﻿']) {
-    const r = canonicalDataSql(`update t set a = replace(a, '${ch}', ' ') where id = 1;`);
-    assert.equal(r.sql, undefined, JSON.stringify(ch));
-    assert.match(r.problem, /cannot be re-typed/, JSON.stringify(ch));
-    assert.match(r.problem, /chr\(160\)/);
+  for (const [ch, hex, dec] of [['\u00a0', '00A0', 160], ['\u2028', '2028', 8232], ['\u2029', '2029', 8233], ['\u3000', '3000', 12288], ['\u200b', '200B', 8203], ['\u200d', '200D', 8205], ['\u2060', '2060', 8288], ['\ufeff', 'FEFF', 65279]]) {
+    const r = canonicalDataSql(`select 1;\nupdate t set a = replace(a, '${ch}', ' ') where id = 1;`);
+    assert.equal(r.sql, undefined, `U+${hex}`);
+    assert.match(r.problem, new RegExp(`line 2 .*U\\+${hex}, a character that cannot be re-typed.*chr\\(${dec}\\)`), `U+${hex}: ${r.problem}`);
   }
   const ascii = "update t set a = replace(a, chr(160), ' ') where id = 1;";
   assert.equal(canonicalDataSql(ascii).sql, ascii);

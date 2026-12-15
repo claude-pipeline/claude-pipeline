@@ -200,7 +200,12 @@ export function canonicalDataSql(text) {
   if (lines.some((l) => /^\s*```/.test(l))) return { problem: 'a line of the SQL starts with three backticks (indented or not)' };
   if (HIDING_CHARS.test(sql)) return { problem: 'the SQL holds a control or bidirectional-text character (it could hide lines on screen)' };
   if (lines.some((l) => /\s$/.test(l))) return { problem: 'a line of the SQL ends with whitespace (it could not be copied byte for byte): remove it' };
-  if (UNTYPABLE_CHARS.test(sql)) return { problem: 'the SQL holds a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): write it with an escape such as E\'\\u00a0\' or chr(160), or make it a migration' };
+  const odd = UNTYPABLE_CHARS.exec(sql);
+  if (odd) {
+    const cp = odd[0].codePointAt(0);
+    const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): write it with an escape such as E'\\u${hex.toLowerCase()}' or chr(${cp}), or make it a migration` };
+  }
   if (lines.length > DATA_MAX_LINES || sql.length > DATA_MAX_CHARS) return { problem: `a data fix is at most ${DATA_MAX_LINES} lines and ${DATA_MAX_CHARS} characters: make it a migration` };
   return { sql };
 }
