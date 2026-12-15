@@ -272,6 +272,38 @@ test('#1335: an unquoted heredoc body that the shell would expand keeps the body
   assert.equal(decide(`cat > other.md <<EOF\nhi $USER\nEOF\n${heredoc('plain', '')}gh pr comment 5 --body-file ${BF}`), 'deny');
 });
 
+test('#1421: an expanding heredoc that runs only AFTER the gh read does not make the body file unreadable', () => {
+  // catches: a later diagnostic `cat <<END ... $USER ... END` (stdout only, after the post) refusing an ordinary body file written by a plain heredoc and posted
+  // before it, so the agent had to drop the diagnostic or rewrite the body for nothing
+  const gh = 'gh pr comment 5 --body-file ' + BF;
+  const later = 'cat <<END\nPosted by $USER\nEND\n';
+  assert.equal(decide(heredoc('notes', '') + gh + '\n' + later), 'allow', 'newline');
+  assert.equal(decide(heredoc('notes', '') + gh + '; ' + later), 'allow', ';');
+  assert.equal(decide(heredoc('notes', '') + gh + ' && ' + later), 'allow', '&&');
+  // (it is still READ: a marker in the earlier plain body refuses, the later heredoc changes nothing)
+  assert.equal(decide(heredoc(MARKER, '') + gh + '\n' + later), 'deny', 'marker');
+});
+
+test('#1421: an expanding heredoc that can run BEFORE the gh read keeps the body file unreadable', () => {
+  const gh = 'gh pr comment 5 --body-file ' + BF;
+  const expanding = 'cat > ' + BF + ' <<END\nhi $USER\nEND\n';
+  // catches: only the heredocs after gh being skipped by position text: one before it (alone, or after a plain write) writes text the shell expands
+  assert.equal(decide(expanding + gh), 'deny', 'before gh');
+  assert.equal(decide(heredoc('plain', '') + expanding + gh), 'deny', 'plain write, then an expanding rewrite, then gh');
+  // catches: the same command order read as straight-line inside a loop, where the later write of one pass is read by the next pass's gh
+  assert.equal(decide(heredoc('plain') + 'for i in 1 2; do ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\ndone\n'), 'deny', 'loop');
+  assert.equal(decide(heredoc('plain') + 'while true; do ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\ndone\n'), 'deny', 'while loop');
+  // catches: a later expanding rewrite that is a background job, a pipeline stage with gh, or in a group with it (their order is not provable)
+  assert.equal(decide(heredoc('plain') + gh + ' &\ncat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'gh in the background');
+  assert.equal(decide(heredoc('plain') + gh + ' | cat <<END\n$USER\nEND\n'), 'deny', 'pipeline with gh');
+  assert.equal(decide(heredoc('plain') + '{ ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n} &\n'), 'deny', 'backgrounded group');
+  assert.equal(decide(heredoc('plain') + '( ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n)\n'), 'deny', 'subshell');
+  // catches: a function that rewrites the file and is called before gh (its body sits after the call in the text, or before it: both refused)
+  assert.equal(decide(heredoc('plain') + 'f() {\ncat > ' + BF + ' <<END\n$USER\nEND\n}\nf\n' + gh + '\n'), 'deny', 'function called before gh');
+  // catches: gh judged inside a nested frame (sh -c / eval), where the line's later heredocs are not ordered against it
+  assert.equal(decide(heredoc('plain') + 'sh -c "' + gh + '"\ncat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'sh -c');
+});
+
 test('#663: a body file written earlier on the line is still refused when its text may hold a marker or cannot be known', () => {
   const marked = [
     heredoc(MARKER), // (the text holds the review-complete marker)

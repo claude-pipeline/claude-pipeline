@@ -21,7 +21,7 @@ export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes befo
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
 import { catchAllReason, guardedCommandText, dataLessArgs } from './guarded-text.mjs';
 import { REVIEW_MARKER_TEXT } from '../../lib/review-marker.mjs';
-import { flattenProgram, newWriteFrame, writesUnderGit, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, flowStart, mayNotRun } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, writesUnderGit, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, flowStart, mayNotRun, visible } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, spliceLines, execLinesOf, assigningDefaults, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit } from './script-candidates.mjs';
 
 // (what proves the shell left on a `|| exit`: shell-parse's plainExit, which also refuses a wrapped / spawned exit)
@@ -1320,10 +1320,33 @@ const SHORT_FLAGS = {
 // must add nothing to `own`.
 // (#1335) Whether every heredoc body of the frame reaches its file as written: a quoted one always; an unquoted one only when its body (the span the parser placed, from the frame's own text)
 // holds no `$`, backtick or backslash. A heredoc the parser could not place (no spans array, a span outside the text) is not readable.
-function heredocsReadLiterally(f) {
+// (#1421: `after`: the indexes of the spans that cannot run before the read, see heredocsAfterRead: only the rest are judged)
+function heredocsReadLiterally(f, after = new Set()) {
   const spans = f.cmds?.heredocSpans;
   if (!Array.isArray(spans)) return false;
-  return spans.every(([a, b, quoted]) => quoted === true || (typeof f.text === 'string' && Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b && b <= f.text.length && !/[$`\\]/.test(f.text.slice(a, b))));
+  return spans.every(([a, b, quoted], k) => after.has(k) || quoted === true || (typeof f.text === 'string' && Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b && b <= f.text.length && !/[$`\\]/.test(f.text.slice(a, b))));
+}
+// (#1421) The indexes of the heredoc spans whose command can only run AFTER the command being judged (the gh read), so what they print or write cannot reach its body file: a later
+// `cat <<END ... $USER ... END` after the post. Only for the one straight-line frame the read is in (not nested in a sh -c / eval, whose callers' heredocs keep counting) and only when the
+// order is proven: no loop, function, trap, background job, pipeline or group puts that command before the read (the visible() test the write records use), no `&` or function / trap /
+// eval anywhere in the frame, no substitution (the spans are matched to the commands' `<<` redirects in order, which holds for top-level commands only, and the counts must agree).
+// Anything else: empty, every heredoc of the frame counts as before. The command's own heredoc (gh ... <<END) is never later.
+function heredocsAfterRead(frames) {
+  const none = new Set();
+  if (frames.length !== 1) return none;
+  const f = frames[0];
+  const cmds = f.cmds;
+  const spans = cmds?.heredocSpans;
+  const at = f.i;
+  if (!Array.isArray(spans) || !Number.isInteger(at) || at < 0 || at >= cmds.length) return none;
+  if (cmds.truncated || cmds.undecidable || cmds.ctlBroken || cmds.subshell || f.opaque || f.deferred || f.bgWork || f.bgFrom !== Infinity) return none;
+  if (cmds.some((c) => c.depth !== 0 || c.bg === true || c.maybeBg === true || c.sep === '&')) return none;
+  const owners = [];
+  cmds.forEach((c, j) => { for (const r of c.redirects ?? []) if (r.op === '<<') owners.push(j); });
+  if (owners.length !== spans.length) return none;
+  const after = new Set();
+  owners.forEach((j, k) => { if (j > at && !visible(f, at, j)) after.add(k); });
+  return after;
 }
 function earlierWrittenTexts(ctx, abs) {
   const frames = ctx.writeFrames ?? [];
@@ -1336,7 +1359,8 @@ function earlierWrittenTexts(ctx, abs) {
   const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
   // (#1335: unless its body holds none of `$`, a backtick or a backslash, the only characters an unquoted heredoc body expands through in bash and zsh: the file then holds exactly the body text)
-  if (frames.some((f) => !heredocsReadLiterally(f))) return null;
+  const after = heredocsAfterRead(frames);
+  if (frames.some((f) => !heredocsReadLiterally(f, f === frames[0] ? after : undefined))) return null;
   // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
   if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
