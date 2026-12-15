@@ -182,6 +182,7 @@ test('guard (#649): db-refs --help / -h on a plain line is allowed; a write dres
     `cd /tmp && ${PIPE} db-refs --help`,
     `${PIPE} db-refs show`,
     `cd /x/agent-db-refs-help && ${PIPE} db-refs --help`, // a worktree name holding db-refs is no second subcommand
+    `cd db-refs && ${PIPE} db-refs --help`, // a directory named exactly db-refs: the `cd` operand is no second subcommand
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `${PIPE} db-refs set x`,

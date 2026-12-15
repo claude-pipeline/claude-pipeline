@@ -4378,10 +4378,11 @@ const DB_REFS_HELP_BAIL = /[$`\\'"{}()<>|;=#*?[\]]/;
 function isDbRefsHelpOnly(cmds, raw) {
   if (DB_REFS_HELP_BAIL.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
   const body = raw.replace(/^\s*cd\s+[\w./~-]+\s+&&\s+/, '');
-  if (body.includes('&') || cmds.reduce((n, c) => n + c.argv.filter((w) => w === 'db-refs').length, 0) !== 1) return false; // (exact words: a directory or worktree name holding `db-refs` is no second subcommand)
+  if (body.includes('&')) return false;
   if (cmds.some((c) => c.wrapped === true || c.spawn === true || c.fanWords || c.viaRunner || (c.depth ?? 0) > 0)) return false; // (an xargs / parallel / env / sudo / timeout / nohup / npx word, a group or a child: the words the parser unwraps are not the words the CLI is handed)
   const last = cmds[cmds.length - 1];
   if (!last || cmds.length !== (body === raw ? 1 : 2) || (cmds.length === 2 && (cmds[0].argv.length !== 2 || cmds[0].argv[0] !== 'cd'))) return false;
+  if (last.argv.filter((w) => w === 'db-refs').length !== 1) return false; // (the pipeline command's own exact words: the `cd DIR` operand, e.g. a directory named `db-refs`, is no second subcommand)
   const i = last.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
   if (i !== (last.argv[0] === 'node' ? 1 : 0)) return false;
   const rest = last.argv.slice(i + 1);
