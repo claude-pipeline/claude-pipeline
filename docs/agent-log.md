@@ -601,3 +601,4 @@ full record.
 - 2026-12-15 · #1511 · Guard: protect the user config scripts folder that scheduled jobs run (#805) · risk high · rounds 9 · arbiter 9 (opus 8) · needs-human · Codex 7d: 1503 runs (496 high)
 - 2026-12-15 · #1541 · Auto-update no longer waits all day: each version gets its own folder, running jobs keep theirs (#1525) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 4) · blocked · Codex 7d: 1502 runs (498 high)
 - 2026-12-15 · #1557 · Guard: GitHub search / perl edit naming a database tool, keyword arguments before case, repeated bare PATH (#1547 #1492 #1503) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1499 runs (495 high)
+- 2026-12-15 · #1561 · Codex review: a GitHub rate limit after Codex answered no longer throws the paid answer away (#334) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1490 runs (493 high)
