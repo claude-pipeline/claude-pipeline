@@ -581,3 +581,4 @@ full record.
 - 2026-12-15 · #1510 · Guard: safe stdin commit/tag messages (-sF -, --no-… / --cleanup= / tag name before -F -, signing key letters) go through (#1485 #1480 #1482) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
 - 2026-12-15 · #1518 · Guard: a continued blank line before esac is no longer refused; lock in the array-index shift fix (#1470 #1490) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
 - 2026-12-15 · #1515 · Guard: cd -- DIR / quoted find before ls -lt, and a backslash in a single-quoted search pattern, are no longer refused (#1505 #1476, part of #1506) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1453 runs (481 high)
+- 2026-12-15 · #1524 · Merge dialog: show what the PR did (What was done row) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1483 runs (492 high)
