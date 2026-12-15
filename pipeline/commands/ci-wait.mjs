@@ -28,8 +28,9 @@ const realClock = () => ({ now: () => Date.now(), sleep: (ms) => new Promise((re
 // come from the working tree because it only ever adds a wait). A PR whose base is not the default branch has no list. A file that is absent or an
 // invalid config is no list (the check is then judged like any non-required one); a read that could not look THROWS, and the wait retries it.
 function advisoryChecksAtDefault(gh, base) {
-  const def = gh.repo().defaultBranch;
-  if (typeof def !== 'string' || def === '' || base !== def) return [];
+  const repo = gh.repo();
+  const def = repo.defaultBranch;
+  if (repo.defaultBranchReported !== true || typeof def !== 'string' || def === '' || base !== def) return []; // a fallback 'main' (no default branch reported) is no confirmation
   const file = gh.fileAt('.claude/pipeline.yml', def);
   if (file?.found !== true) return [];
   let parsed;

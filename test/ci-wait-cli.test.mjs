@@ -317,13 +317,13 @@ test('meta: the usage names the new output fields and verdict', () => {
 });
 
 // #1211 (R1-F3): the REAL advisory reader. The list comes from the default branch's file through gh, never from the working tree (the PR's own copy).
-function advisoryRun({ working, defaultFile, prBase = 'main', fileAt } = {}) {
+function advisoryRun({ working, defaultFile, prBase = 'main', fileAt, reported = true } = {}) {
   const repo = createTmpRepo();
   repo.write('.claude/pipeline.yml', `${pipelineYml('github', ['ci'])}${working ? `  advisory_checks: [${working}]\n` : ''}`);
   repo.commit('init');
   const gh = {
     prView: () => pr({ baseRefName: prBase }),
-    repo: () => ({ defaultBranch: 'main' }),
+    repo: () => ({ defaultBranch: 'main', defaultBranchReported: reported }),
     fileAt: fileAt ?? ((path, ref) => (ref === 'main' && defaultFile !== undefined ? { found: true, text: defaultFile } : { found: false, why: 'absent' })),
     protection: () => ({ status: 200, json: { required_status_checks: { checks: [{ context: 'ci', app_id: 15368 }] } } }),
     branchRules: () => [],
@@ -353,4 +353,10 @@ test('ci-wait #1211 deny: only the PR\'s own working tree lists the red check (a
 test('ci-wait #1211 deny: a default-branch read that could not look (API error) is retried and ends `github`, never a pass', async () => {
   const r = await advisoryRun({ working: 'claude-review', fileAt: () => { throw new Error('HTTP 502'); } });
   assert.equal(r.output.verdict, 'github', JSON.stringify(r.output));
+});
+
+test('ci-wait #1211 deny (R2-B1): GitHub reported no default branch (defaultBranchRef null, repoSlug falls back to main), so a PR on a branch named main gets no advisory list from it: failed, source unrequired', async () => {
+  const r = await advisoryRun({ defaultFile: withAdvisory, reported: false });
+  assert.equal(r.output.verdict, 'failed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['claude-review', 'unrequired']]);
 });
