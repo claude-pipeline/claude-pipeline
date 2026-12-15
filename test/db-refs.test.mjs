@@ -171,6 +171,41 @@ test('guard: an agent line running `pipeline db-refs set|remove|server` is refus
   for (const cmd of [`${PIPE} db-refs show`, `${PIPE} preflight`, 'git commit -m "pipeline db-refs set"']) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// cp #649: failure caught = `pipeline db-refs --help` / `db-refs set --help` refused as a registry write although the CLI prints usage and exits without running the command (an exact `--help` / `-h`
+// before any `--`). Only a strictly plain line qualifies (no quote, expansion, redirect, pipe, `;`, `=`, glob, brace or a second `&&`); every other db-refs line keeps today's refusal.
+test('guard (#649): db-refs --help / -h on a plain line is allowed; a write dressed as help, or help on any non-plain line, stays refused', () => {
+  for (const cmd of [
+    `${PIPE} db-refs --help`,
+    `${PIPE} db-refs set --help`,
+    `${PIPE} db-refs -h`,
+    `${PIPE} db-refs remove --help`,
+    `cd /tmp && ${PIPE} db-refs --help`,
+    `${PIPE} db-refs show`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `${PIPE} db-refs set x`,
+    `${PIPE} db-refs set {--help,x}`, // brace expansion: with `set +B` the CLI gets ONE word and runs the write
+    `${PIPE} db-refs set --ref ${REF} --name {production,--help}`,
+    `${PIPE} db-refs set -- --help`, // after `--` the CLI does not read the flag
+    `${PIPE} db-refs set --help; ${PIPE} db-refs set x`,
+    `${PIPE} db-refs set --help && ${PIPE} db-refs set x`,
+    `cd /tmp && cd /var && ${PIPE} db-refs --help`, // more than one leading `cd … &&`
+    `${PIPE} db-refs --help | sh`,
+    `${PIPE} db-refs --help | awk 'NR <= 5 {print}'`,
+    `${PIPE} db-refs set "$X" --help`,
+    `echo ${PIPE} db-refs set x | sh`,
+    `${PIPE} db-refs set x --help=1`,
+    `${PIPE} db-refs set --help db-refs set x`, // a second db-refs word
+    `${PIPE} db-refs set --help > /tmp/out`,
+    `${PIPE} db-refs --help &`,
+    `set +B; echo db-refs | ${PIPE} 'db'-refs set --ref ${REF} --name {production,--help}`,
+    `set +B; eval "${PIPE} db-refs set --ref ${REF} --name" {production,--help}`,
+    `${PIPE} db-refs set --ref=${REF} --help`, // an `=` word: not plain
+    `${PIPE} db-refs set --help *`,
+    `X=1 ${PIPE} db-refs set --help`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 test('guard (#1265 #1283): a search or message that only names db-refs / protect --apply is allowed in the main session; git forms that run the word stay refused', () => {
   // Failure caught: `git grep -e pipeline -e db-refs`, `rg pipeline docs protect --apply` and a backticked commit message refused as if they ran the command; and the skip letting `git rebase -x` through.
   const BT = '\\`';
