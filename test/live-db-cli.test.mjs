@@ -754,17 +754,18 @@ test('an unreadable registry still lets local-only lines run and refuses remote 
 });
 
 // #1114 review round 1: the loop-variable head reading (loopHeadWords) judged on its own, without the files policy's other layers that may refuse the same line for another reason.
+// (`--version` is the operand on purpose: `$v db push` is refused on its original words by variableHeadRefusal whatever the loop reading decides, which would leave a row green with its fix removed)
 // Failure caught: each line below was read as plain data commands (`echo db push`, `printf ...`) although the shell runs `supabase db push`; the unreadable head used to refuse them.
 test('#1114: a loop variable head is not read as its listed word where the name can be rebound, split, quoted or hides a program', () => {
   const state = { ok: true, refs: [] };
   const judge = (line) => findLiveDbCli(simpleCommands(line), line, state);
   assert.equal(judge('for v in a b; do $v --version; done'), null);
   for (const line of [
-    'for REPLY in echo; do read -r; "$REPLY" db push; done', // R1-B1: `read` gives REPLY the name it reads
-    'for v in printf; do $v -v v supabase; $v db push; done', // R1-B2: a listed printf rebinds the loop name
-    'IFS=-; for v in nice-supabase; do $v db push; done', // R1-B3: IFS splits the value into `nice supabase`
-    "for v in echo; do '$v' supabase db push; done", // R1-B4: a quoted `$v` is a program of that name
+    'for REPLY in echo; do read -r; "$REPLY" --version; done', // R1-B1: `read` gives REPLY the name it reads
+    'for v in printf; do $v -v v supabase; $v --version; done', // R1-B2: a listed printf rebinds the loop name
+    'IFS=-; for v in nice-supabase; do $v --version; done', // R1-B3: IFS splits the value into `nice supabase`
+    "for v in echo; do '$v' supabase --version; done", // R1-B4: a quoted `$v` is a program of that name
     'for v in find; do $v . -maxdepth 0 -exec supabase db push \\;; done', // R1-F1: find reads its -exec program only under its literal name
-    'for v in echo; do : ${v::=supabase}; $v db push; done', // R1-F2: zsh `${v::=word}` rebinds the name
+    'for v in echo; do : ${v::=supabase}; $v --version; done', // R1-F2: zsh `${v::=word}` rebinds the name
   ]) assert.match(String(judge(line)), /live database/, line);
 });
