@@ -989,6 +989,22 @@ test('arbiter apply: a transcript ending in a temporary API error is transient-a
   assert.equal(w.state().rounds[0].arbiter.proofOk, true);
 });
 
+// Failure caught (#1449): `needed --force` was not stored, so the retry the transient-api-error advice prescribes (a plain `needed`) dropped the items only --force selects and the forced dispute review was silently skipped.
+test('arbiter needed --force sticks: after a transient-api-error the plain retry still selects the items only --force selects', (t) => {
+  // No judge ran: only --force selects these items (a plain `needed` says needed:false).
+  const w = world(t);
+  assertExit(w.codex(1, standardFindings()), 0);
+  assert.equal(w.cli(['arbiter', 'needed', '--round', '1']).json.needed, false);
+  const forced = w.cli(['arbiter', 'needed', '--round', '1', '--force']).json;
+  assert.deepEqual(forced.items, ['R1-B1', 'R1-S1', 'R1-S2', 'R1-W1']);
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(forced.digest) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.error, 'transient-api-error');
+  const again = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  assert.equal(again.needed, true);
+  assert.deepEqual(again.items, forced.items);
+});
+
 // A mid-run transient API error followed by the arbiter's own answer: the transcript the pipeline used to refuse as "unexpected model <synthetic>" (and park for) although the arbiter did answer.
 function midRunErrorTranscript(digest, over = {}, { wrongModel = false } = {}) {
   const api = JSON.parse(apiErrorTranscript(digest, over).split('\n')[1]);

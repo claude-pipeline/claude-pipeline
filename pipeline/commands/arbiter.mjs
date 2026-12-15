@@ -41,6 +41,7 @@ export const meta = {
     'pipeline arbiter needed --round R [--pr N] [--force] [--full] [--reviewer fable] [--repo DIR]',
     '  reviewer / reviewerReason: `fable` (agent arbiter / arbiter-fix) or `opus` (arbiter-opus / arbiter-opus-fix, an ORDINARY LATER ROUND: scope round, a plain previous-round slice that starts at the previous round\'s head, an earlier Fable whole-PR round, review.later_rounds_reviewer not fable in the working-tree, fork-point and trusted configs, a readable Fable floor registry, no sensitive file (risk.high_risk_paths / review.arbiter_always_paths, both sides of every entry) outside what an earlier Fable round read, first review not an Opus substitute). Stored on the round with range and the sensitive-path inventory; the input\'s Reviewer / Brief / Scope / Range lines bind them by digest',
     '  --reviewer fable: force the Fable arbiter for this round (sticky, also across a stale-terminal stop; toward Fable only). For when arbiter-opus cannot be started or Opus fails stale-opus / unrecognised-opus. A Fable pass reopens cached Codex-item finals an Opus pass made',
+    '  --force: on a dispute round, send every judged-but-unsettled item, not only the ones the rules pick. It sticks like --full: the round stores arbiter.forced, so a later plain `needed` (the retry after a transient-api-error, an unproven pass or a malfunction) keeps the forced selection until a pass is proven',
     '  -> {needed:false, items:[], mode} | {needed:true, mode, items, inputPath, digest, digest8, tag, promptHeader, brief[, briefReason], effort, agent[, diffPath, scope]}',
     '  brief / effort / agent: which Fable agent to call. `fix-verify` / `medium` / `arbiter-fix` for a FIX ROUND: mode review, scope round (never whole-pr, a Fable refresh or a resolution-only round), a plain previous-round review base',
     '    (never a whole-pr fallback base after a conflicting base merge, never a synthetic tree base after a clean base merge, never a resolution base), the previous counted round had an ACCEPT item, and the round\'s own range',
@@ -573,6 +574,9 @@ async function neededLocked(values, n, root, ctx) {
   const forcedFull = review && (values.full === true || round.arbiter?.forcedFull === true);
   // --reviewer fable sticks the same way (toward Fable only: there is no --reviewer opus).
   const forcedFable = review && (values.reviewer === 'fable' || round.arbiter?.forcedFable === true);
+  // --force on a dispute round sticks the same way (a review round always judges every item): the retry after a transient-api-error, an unproven pass or a malfunction is a plain `needed` and must keep the forced selection.
+  // It stops once a pass is proven (the items are settled then); PIPELINE_TEST_FORCE_ARBITER is a test switch and is never stored.
+  const forcedAll = !review && (values.force === true || (round.arbiter?.forced === true && round.arbiter.proofOk !== true));
 
   if (review && round.arbiter?.proofOk === true) return { exitCode: EXIT.OK, output: { needed: false, items: [], mode, done: true } };
   // A terminal that runs an older Claude Code than the installed one resolves the old `fable` alias: stop before anything is written or spent.
@@ -611,14 +615,14 @@ async function neededLocked(values, n, root, ctx) {
         const { final, arbiter, ...rest } = item;
         return rest;
       });
-      const again = finalizeWithoutArbiter(cleared, { lightLane: state.lightLane, force: values.force === true || forceArbiter(ctx.env) });
+      const again = finalizeWithoutArbiter(cleared, { lightLane: state.lightLane, force: forcedAll || forceArbiter(ctx.env) });
       state = updateItems(state, n, again);
       round = findRound(state, n);
       clearedMalfunction = true; // saved with the retry metadata once the input is written (or on the nothing-to-rule-on return): a refused or failed retry writes nothing
     }
   }
 
-  const force = review || values.force === true || forceArbiter(ctx.env);
+  const force = review || forcedAll || forceArbiter(ctx.env);
   let items = round.items.filter((item) => arbiterNeeded(item, { lightLane: state.lightLane, force }));
   if (!review && items.length === 0) {
     if (clearedMalfunction) saveState(root, state);
@@ -686,7 +690,7 @@ async function neededLocked(values, n, root, ctx) {
   const ids = items.map((i) => i.id);
   const kept = round.arbiter?.failure;
   // The brief rides with a Fable review round only: a dispute round (and any round stored before this existed) has none, which `apply` reads as full.
-  const stored = { inputDigest: digest, items: ids, tag, mode, ...(review ? { brief: expectation.brief, briefReason, effort: expectation.effort, agent: expectation.agent, reviewer, reviewerReason, range, ...(inventory === null ? {} : { inventory }) } : {}), ...(forcedFull ? { forcedFull: true } : {}), ...(forcedFable ? { forcedFable: true } : {}), ...(kept ? { failure: kept } : {}), ...(diff ? { diffPath: diff.diffPath, diffDigest: diff.diffDigest, scope: diff.scope } : {}), ...(diff?.sidesPath ? { conflictSides: { path: diff.sidesPath, digest: diff.sidesDigest } } : {}), ...(tm?.names.length > 0 ? { threatModels: tm.names, diffFrom: diff.tmFrom } : {}), ...(regression ? { regressionOnly: regression } : {}) };
+  const stored = { inputDigest: digest, items: ids, tag, mode, ...(review ? { brief: expectation.brief, briefReason, effort: expectation.effort, agent: expectation.agent, reviewer, reviewerReason, range, ...(inventory === null ? {} : { inventory }) } : {}), ...(forcedFull ? { forcedFull: true } : {}), ...(forcedFable ? { forcedFable: true } : {}), ...(forcedAll ? { forced: true } : {}), ...(kept ? { failure: kept } : {}), ...(diff ? { diffPath: diff.diffPath, diffDigest: diff.diffDigest, scope: diff.scope } : {}), ...(diff?.sidesPath ? { conflictSides: { path: diff.sidesPath, digest: diff.sidesDigest } } : {}), ...(tm?.names.length > 0 ? { threatModels: tm.names, diffFrom: diff.tmFrom } : {}), ...(regression ? { regressionOnly: regression } : {}) };
   saveState(root, patchRound(state, n, { arbiter: stored, ...(tm?.pin ? { trustedConfigSha: tm.sha } : {}) }));
   const promptHeader = `ROUND: ${n}\nINPUT-DIGEST: ${digest}`;
   return {
