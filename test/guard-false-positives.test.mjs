@@ -472,6 +472,10 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
     const cmd = `PATH=/opt/homebrew/bin:$PATH gh pr view 1 ${sep} PATH=/opt/homebrew/bin:$PATH gh pr checks 1`;
     assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   }
+  // R1-B2: one command with two prefixes of the same name reads the earlier one in zsh (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): the name is unsure, alone or next to the allowed single prefix
+  for (const cmd of ['PATH=./tools:$PATH PATH=$PATH gh pr checks 1', 'PATH=$PATH gh pr view 1 && PATH=./tools:$PATH PATH=$PATH gh pr checks 1']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
   // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
   for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
