@@ -427,6 +427,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit --no-status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // R2-B1 of #1528: words after `--` are pathspecs, never options (the editor-variable path stops there too)
+    "git -c commit.cleanup=strip commit -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit --no-status -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "GIT_EDITOR='sh -s' git constructor --short <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B3: an Object.prototype name is no subcommand and must not crash the flag table
@@ -557,6 +560,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R1-B1 of #1528: on the -c path a run-time word AFTER -F - may be --no-file / --edit too
     "git -c commit.cleanup=strip commit -F - \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --author -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG", // R2-B1: a value-taking option right before `--` takes it as its value
     "git -c commit.cleanup=strip commit -F - --no-status \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --no-status \"$M\" -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit '$M x' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
