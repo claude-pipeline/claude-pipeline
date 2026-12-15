@@ -807,6 +807,9 @@ test('auto: an after-deploy marker written with a look-alike letter, a full-widt
     `-- pipeline: \uff41\uff50\uff50\uff4c\uff59-after-deploy\n${SQL}`,
     `-- pipeline: apply\u2010after-deploy\n${SQL}`,
     `-- pipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u2212after-deploy\n${SQL}`,
+    `-- \u{1d429}ipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: ap\u0323ply-after-deploy\n${SQL}`,
   ];
   for (const query of queries) {
     const s = await autoScene(t);
