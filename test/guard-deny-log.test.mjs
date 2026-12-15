@@ -200,7 +200,14 @@ function spawnHook(hooksDir, name, input, home, extraEnv = {}, timeout = undefin
   return spawnSync(process.execPath, [join(hooksDir, name)], { input: JSON.stringify(input), encoding: 'utf8', env, timeout });
 }
 const bashInput = (command, cwd) => ({ session_id: 'sess-h', cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
-const decisionOf = (r) => (r.stdout.trim() === '' ? 'allow' : JSON.parse(r.stdout).hookSpecificOutput.permissionDecision);
+// #1298: an empty stdout is an allow only when the hook ran to the end and exited 0 (a crash or a timeout also prints nothing).
+// A deny already written before a kill (the blocked-logger tests) still reads as that deny.
+const decisionOf = (r) => {
+  if (r.stdout.trim() !== '') return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision;
+  assert.equal(r.error, undefined, `the hook did not run to the end: ${r.error?.message}`);
+  assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
+  return 'allow';
+};
 const reasonOf = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
 const FORCE_CMD = 'git push --force origin agent/x';
 
