@@ -2381,10 +2381,22 @@ test('#805 R2-B1: a script in the folder that copies, moves or deletes a sibling
     [`${SD}/cp2.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync(process.env.HOME + '/.claude/scripts/sched.mjs', 'x');\n",
     [`${SD}/outer.sh`]: '#!/bin/sh\nbash ~/.claude/scripts/cp.sh\n',
     [`${SD}/note.sh`]: '#!/bin/sh\n# sibling: ~/.claude/scripts/b.sh\necho "see ~/.claude/scripts/b.sh" > /tmp/note.txt\n',
-    [`${SD}/note.mjs`]: "// sibling: ~/.claude/scripts/b.mjs\nimport fs from 'node:fs';\nconst USAGE = 'node ~/.claude/scripts/note.mjs';\nconsole.log(USAGE);\n\n\n\n\nfs.writeFileSync('/tmp/note.txt', 'x');\n",
+    [`${SD}/note.mjs`]: "// sibling: ~/.claude/scripts/b.mjs\n// Usage: node ~/.claude/scripts/note.mjs\nimport fs from 'node:fs';\nfs.writeFileSync('/tmp/note.txt', 'x');\n",
+    [`${SD}/notestr.mjs`]: "import fs from 'node:fs';\nconst USAGE = 'node ~/.claude/scripts/notestr.mjs';\nconsole.log(USAGE);\nfs.writeFileSync('/tmp/note.txt', 'x');\n", // (R3-B1: a mention in code is a reference again, as before the exemption)
   });
-  for (const cmd of ['bash ~/.claude/scripts/cp.sh', 'bash ~/.claude/scripts/rm.sh', 'node ~/.claude/scripts/cp.mjs', 'node ~/.claude/scripts/cp2.mjs', 'bash ~/.claude/scripts/outer.sh']) assert.equal(bash(cmd, files), 'deny', cmd);
+  for (const cmd of ['bash ~/.claude/scripts/cp.sh', 'bash ~/.claude/scripts/rm.sh', 'node ~/.claude/scripts/cp.mjs', 'node ~/.claude/scripts/cp2.mjs', 'bash ~/.claude/scripts/outer.sh', 'node ~/.claude/scripts/notestr.mjs']) assert.equal(bash(cmd, files), 'deny', cmd);
   for (const cmd of ['bash ~/.claude/scripts/note.sh', 'node ~/.claude/scripts/note.mjs']) assert.equal(bash(cmd, files), 'allow', cmd);
+});
+// cp #805 R3-B1: failure caught = the own-folder name masked where it is a real write destination (assigned before the write call, or behind a `/* */` that starts the line): the script overwrites a sibling scheduled script.
+test('#805 R3-B1: a script in the folder whose destination is a variable assigned lines before the write, or sits after a block comment, is refused; a single-line usage comment stays allowed', () => {
+  const files = scriptFs({
+    [`${SD}/far.mjs`]: "import fs from 'node:fs';\nconst d = '/home/u/.claude/scripts/s.mjs';\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst e = 4;\nfs.copyFileSync('/tmp/new', d);\n",
+    [`${SD}/blk.mjs`]: "import fs from 'node:fs';\n/* x */ const d = '/home/u/.claude/scripts/s.mjs';\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/star.mjs`]: "import fs from 'node:fs';\n* const d = '/home/u/.claude/scripts/s.mjs';\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/usage.mjs`]: "// Usage: node ~/.claude/scripts/usage.mjs --out report.md\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+  });
+  for (const f of ['far', 'blk', 'star']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
+  assert.equal(bash('node ~/.claude/scripts/usage.mjs', files), 'allow');
 });
 test('#805 R2-B2: a program in the folder that writes a listed dialog-hook script (an exact protected root of its own) is refused', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
@@ -2412,6 +2424,9 @@ test('#805 R2-B4: a script run through an inherited $CLAUDE_CONFIG_DIR is judged
   const files = { ...scriptFs({ [`${CD}/report.mjs`]: "console.log('ok');\n", [`${CD}/bad.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync('/home/u/.claude/settings.json', '{}');\n" }), env: { CLAUDE_CONFIG_DIR: '/home/u/.claude-other' } };
   for (const cmd of ['node "$CLAUDE_CONFIG_DIR/scripts/report.mjs"', 'node ${CLAUDE_CONFIG_DIR}/scripts/report.mjs --dry-run']) assert.equal(bash(cmd, files), 'allow', cmd);
   for (const cmd of ['node $CLAUDE_CONFIG_DIR/scripts/bad.mjs', 'node $CLAUDE_CONFIG_DIR/scripts/report.mjs ~/.claude/settings.json', 'node $CLAUDE_CONFIG_DIR/scripts/../settings.json']) assert.equal(bash(cmd, files), 'deny', cmd);
+  // R3-B2: `node --test` with the variable operand is exempted AND inspected (its top-level code writing the owner settings is refused)
+  assert.equal(bash('node --test "$CLAUDE_CONFIG_DIR/scripts/bad.mjs"', files), 'deny', 'inspected, not only exempted');
+  assert.equal(bash('node --test "$CLAUDE_CONFIG_DIR/scripts/report.mjs"', files), 'allow');
 });
 test('#805 R2-B5: a read-only mention of the script beside its run (`test -f S && bash S`, `ls S; bash S`) is allowed as on base; one that feeds a shell or xargs stays refused', () => {
   for (const cmd of ['test -f ~/.claude/scripts/x.sh && bash ~/.claude/scripts/x.sh', `ls ${SD}/x.sh; bash ${SD}/x.sh`, `[ -x ${SD}/x.sh ] && bash ${SD}/x.sh`]) assert.equal(bash(cmd, SCRIPT_FILES), 'allow', cmd);

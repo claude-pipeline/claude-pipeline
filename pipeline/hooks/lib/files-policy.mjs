@@ -84,7 +84,7 @@ const ownScriptsRoot = (own, r, platform) => typeof own === 'string' && posix.ba
 function nodeTestInScripts(argv, raw, line, ctx) {
   if (argv.length < 3 || !['node', 'nodejs'].includes(posix.basename(String(argv[0]))) || argv[1] !== '--test') return null;
   const sf = scriptFileOf([argv[0], ...argv.slice(2)], raw, line);
-  if (!sf || sf.kind !== 'interp' || sf.ambiguous || sf.unresolvable || typeof sf.file !== 'string') return null;
+  if (!sf || sf.kind !== 'interp' || sf.unresolvable || typeof sf.file !== 'string') return null; // (R3-B2: an ambiguous operand (`$CLAUDE_CONFIG_DIR/scripts/x.mjs`) is read as `node S` is, so the run exemption and the content inspection see the same operand)
   const e = expandRefs(sf.file, ctx);
   return ctx.lexRoots.some((r) => posix.basename(r) === 'scripts' && insideStrict(e, r, ctx.platform)) ? sf : null;
 }
@@ -5417,18 +5417,16 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts, own = false) {
   }
   // program text in another language: the admin switch, the hook switch, or a write next to a protected path
   if (variantsOf(text).some((t) => setsAdmin(t, ctx.platform) || hasDisableAll(t))) return deny(`the program ${sf.file} sets PIPELINE_ADMIN or mentions disableAllHooks; only the owner may switch the pipeline guard off`);
-  // cp #805 R1-F1 / R2-B1: for the ONE real script file `abs` (own: never a joined or line-written text), the scripts folder that holds it is a plain name where the text only MENTIONS it (a usage comment or string, its own path),
-  // unless a `..` follows in the same word (`<folder>/../settings.json` still names that file). It stays a protected path on a line that writes, or within three lines after one (a call split over lines), and a listed dialog hook
-  // inside the folder is never read as a name. Every other protected root (settings.json ...) counts as always. (A shell script needs none of this: its words are judged by the shell rules, where the folder stays a write target.)
+  // cp #805 R1-F1 / R3-B1: for the ONE real script file `abs` (own: never a joined or line-written text), the scripts folder that holds it is a plain name on a line that is ONLY a single-line comment (`// ...` JS-like, `# ...` shell / python:
+  // a usage line), unless a `..` follows in the same word (`<folder>/../settings.json` still names that file) or a listed dialog hook follows it. Every mention in code stays a reference (a destination assigned before the write,
+  // `/* x */ code`). Every other protected root (settings.json ...) counts as always. (A shell script needs none of this: its words are judged by the shell rules, where the folder stays a write target.)
   const ownRoot = own === true ? ctx.lexRoots.find((r) => ownScriptsRoot(abs, r, ctx.platform)) : undefined;
   let ptext = text;
   if (ownRoot) {
     const nameRe = new RegExp(`(?<![\\w.-])(?:${escapeRe(`${posix.basename(posix.dirname(ownRoot))}/scripts`)}|\\$\\{?CLAUDE_CONFIG_DIR\\}?/scripts)(?=/|['"\`\\s)\\]},;]|$)(?![^\\s'"\`]*\\.\\.)`, 'g');
     const listedHooks = ctx.lexRoots.filter((r) => r !== ownRoot && insideStrict(r, ownRoot, ctx.platform)).map((r) => r.slice(ownRoot.length));
-    const lines = text.split('\n');
-    ptext = lines.map((line, i) => {
-      if (!line.includes('scripts')) return line;
-      if (!/^\s*(?:\/\/|#|\/?\*)/.test(line) && writeHintIn(lines.slice(Math.max(0, i - 3), i + 1).join('\n'), interp, sf.file)) return line;
+    ptext = text.split('\n').map((line) => {
+      if (!line.includes('scripts') || !/^\s*(?:\/\/|#)/.test(line)) return line;
       return line.replace(nameRe, (m, ...a) => {
         const tail = line.slice(a[a.length - 2] + m.length);
         return listedHooks.some((h) => tail.startsWith(h) && /^(?:['"`\s)\]},;]|$)/.test(tail.slice(h.length))) ? m : '_own_scripts_';
