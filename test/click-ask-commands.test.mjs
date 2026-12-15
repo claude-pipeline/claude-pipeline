@@ -310,6 +310,9 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   // failure caught: a fenced / indented template with the heading shown to the owner instead of the real section (or a "# comment" in a fence cutting it short), and a level-3 heading swallowing the sibling sections after it
   const fenced = await dry(s, { home, gh: { body: '```md\n## In plain English\nEXAMPLE text\n```\n\n    ## In plain English\n    indented example\n\n## In plain English\nReal summary.\n```sh\n# comment\n```\nmore real.\n\n## Tests\nnot shown' } });
   assert.match(fenced.output.ask.questions[0].question, /\n\nWhat was done: Real summary\. ```sh # comment ``` more real\.\n/);
+  // failure caught: a line of inline code that starts with three backticks opening a fence and hiding the real heading, so the dialog loses its row
+  const inline = await dry(s, { home, gh: { body: '```example```\n\n## In plain English\nOwners can export reports.' } });
+  assert.match(inline.output.ask.questions[0].question, /\n\nWhat was done: Owners can export reports\.\n/);
   const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
   assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {

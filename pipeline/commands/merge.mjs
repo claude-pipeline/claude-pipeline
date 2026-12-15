@@ -772,7 +772,7 @@ export function whatWasDoneOf(body) {
   const level = lines.map((l) => {
     const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
     if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`+|~+)[ \t]*$/.test(l)) fence = null; return 0; }
-    if (f) { fence = f[1]; return 0; }
+    if (f && !(f[1][0] === '`' && l.slice(l.indexOf(f[1]) + f[1].length).includes('`'))) { fence = f[1]; return 0; } // a backtick fence's info string holds no backtick: "```x```" is inline code
     const h = /^ {0,3}(#{1,6})([ \t]|$)/.exec(l);
     return h ? h[1].length : 0;
   });
