@@ -5378,6 +5378,36 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
   return judgeScriptText(text, sf, abs, dir, ctx, opts, true); // (the one real file at `abs`, read as it is: the only text the own-folder reading below may apply to)
 }
 
+// R4-B1 / R4-B2: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like: never `#` (a private field `#dest = '...'`),
+// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no quote, backtick or `${` in it: any other case masks nothing.
+const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl|php)$/;
+function commentLinesOf(lines, interp) {
+  const out = new Array(lines.length).fill(false);
+  if (HASH_COMMENT_INTERP.test(interp)) {
+    lines.forEach((l, i) => { out[i] = /^\s*#/.test(l); });
+    return out;
+  }
+  if (!JS_INTERP.test(interp)) return out;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t.startsWith('//')) { out[i] = true; continue; }
+    if (!t.startsWith('/*')) continue;
+    let end = -1;
+    for (let k = i; k < lines.length; k++) {
+      const tk = lines[k].trim();
+      const at = tk.indexOf('*/', k === i ? 2 : 0);
+      if (at < 0) continue;
+      if (at === tk.length - 2) end = k;
+      break; // code after the first `*/` (or the span closed early): not a comment span
+    }
+    if (end < 0) continue;
+    if (lines.slice(i, end + 1).some((l) => /['"`]|\$\{/.test(l))) continue;
+    for (let k = i; k <= end; k++) out[k] = true;
+    i = end;
+  }
+  return out;
+}
+
 // The text of a script file (as read, or as the line writes it), judged by what kind of file it is.
 function judgeScriptText(text, sf, abs, dir, ctx, opts, own = false) {
   countScript(ctx.budget); // every script read and judged counts, named or candidate: the work multiplies with each level
@@ -5425,8 +5455,10 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts, own = false) {
   if (ownRoot) {
     const nameRe = new RegExp(`(?<![\\w.-])(?:${escapeRe(`${posix.basename(posix.dirname(ownRoot))}/scripts`)}|\\$\\{?CLAUDE_CONFIG_DIR\\}?/scripts)(?=/|['"\`\\s)\\]},;]|$)(?![^\\s'"\`]*\\.\\.)`, 'g');
     const listedHooks = ctx.lexRoots.filter((r) => r !== ownRoot && insideStrict(r, ownRoot, ctx.platform)).map((r) => r.slice(ownRoot.length));
-    ptext = text.split('\n').map((line) => {
-      if (!line.includes('scripts') || !/^\s*(?:\/\/|#)/.test(line)) return line;
+    const lines = text.split('\n');
+    const commentLine = commentLinesOf(lines, String(interp ?? '').split('/').pop());
+    ptext = lines.map((line, i) => {
+      if (!line.includes('scripts') || !commentLine[i]) return line;
       return line.replace(nameRe, (m, ...a) => {
         const tail = line.slice(a[a.length - 2] + m.length);
         return listedHooks.some((h) => tail.startsWith(h) && /^(?:['"`\s)\]},;]|$)/.test(tail.slice(h.length))) ? m : '_own_scripts_';

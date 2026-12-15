@@ -2398,6 +2398,20 @@ test('#805 R3-B1: a script in the folder whose destination is a variable assigne
   for (const f of ['far', 'blk', 'star']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('node ~/.claude/scripts/usage.mjs', files), 'allow');
 });
+// cp #805 R4-B1 / R4-B2: failures caught = (B1) a JS private field `#dest = '<folder>/s.mjs'` read as a `#` comment, so the destination of a later write is masked; (B2) a JSDoc usage line ` * Usage: node <folder>/report.mjs` no longer masked, refusing a script that writes elsewhere.
+test('#805 R4: comments are read by the program\'s own syntax: a JS `#field` or a block span with code / a quote is a reference (refused); a JSDoc block or a `#` usage line in python / ruby stays allowed', () => {
+  const files = scriptFs({
+    [`${SD}/priv.mjs`]: "import fs from 'node:fs';\nclass W {\n  #dest = '/home/u/.claude/scripts/s.mjs';\n  go() { fs.writeFileSync(this.#dest, 'x'); }\n}\nnew W().go();\n",
+    [`${SD}/after.mjs`]: "import fs from 'node:fs';\n/*\n * note\n */ const d = '/home/u/.claude/scripts/s.mjs';\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/quote.mjs`]: "import fs from 'node:fs';\n/*\n * const d = '/home/u/.claude/scripts/s.mjs';\n */\nfs.writeFileSync('/tmp/a', 'x');\nfs.writeFileSync('/home/u/.claude/scripts/s.mjs', 'x');\n",
+    [`${SD}/quote2.mjs`]: "import fs from 'node:fs';\n/* start\nconst d = '/home/u/.claude/scripts/s.mjs';\n*/\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/jsdoc.mjs`]: "/**\n * Usage: node ~/.claude/scripts/jsdoc.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+    [`${SD}/usage.py`]: "# Usage: python3 ~/.claude/scripts/usage.py\nopen('report.md', 'w').write('x')\n",
+  });
+  for (const f of ['priv', 'after', 'quote', 'quote2']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
+  assert.equal(bash('node ~/.claude/scripts/jsdoc.mjs', files), 'allow', 'jsdoc');
+  assert.equal(bash('python3 ~/.claude/scripts/usage.py', files), 'allow', 'python usage');
+});
 test('#805 R2-B2: a program in the folder that writes a listed dialog-hook script (an exact protected root of its own) is refused', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
   try {
