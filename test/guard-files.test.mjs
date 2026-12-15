@@ -2303,6 +2303,10 @@ test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted 
     `ls -lt "$HOME/.codex/sessions"; printf %d 1 -lt`,
     `echo 'a' ; printf %d 1 -lt; ls ${S}/`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
+  // only `ls` names the protected path and the find has no brace or backslash, so the arithmetic gate (the unsafe-find leg of its lister-only check) is the one that refuses
+  const r = evaluateBashForFiles(`find /tmp/notes -fls /dev/null; ls -lt ${S}/`, { ...LINUX, cwd: '/repo' });
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /arithmetic context/);
 });
 
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
