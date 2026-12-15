@@ -2462,7 +2462,11 @@ test('R1-B6 / R1-B11: a fetch joined by && lets the guess stand without the remo
     'git fetch origin && git checkout -p agent/x && git push origin HEAD',
     'git fetch origin && git checkout main && git push origin HEAD', // a protected name
     'git fetch origin && git checkout agent/x; git push origin HEAD',
+    // R2-B1: a switch earlier on the line replaces the index the lookup read (doc tracked only on main)
+    'git switch main && git fetch origin && git checkout doc && git push origin HEAD',
+    'git switch agent/y && git fetch origin && git checkout agent/x && git push origin HEAD',
   ]) assert.equal(evaluate(c, fetchedOnly).decision, 'deny', c);
+  assert.equal(evaluate('git switch agent/y && git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [], remoteGuess: () => true }).decision, 'deny', 'the plain guess too');
   // B6: a bare push of a guessed or made branch is judged by the push configuration
   const guess = { branch: 'main', labels: [], remoteGuess: () => true };
   for (const c of ['git checkout agent/x && git push origin', 'git checkout agent/x && git push', 'git branch agent/x && git checkout agent/x && git push origin']) {
@@ -2499,6 +2503,17 @@ test('R1-B6 / R1-B11: real repository: agent/x never fetched, a tracked path of 
     g(work, 'config', 'remote.origin.push', 'HEAD:refs/heads/main');
     assert.equal(run('git fetch origin && git checkout agent/x && git push origin').decision, 'deny', 'remote.origin.push names main');
     assert.equal(run('git fetch origin && git checkout agent/x && git push origin HEAD').decision, 'allow', 'an explicit HEAD refspec is judged as before');
+    // R2-B2 / B3 / B4: other configuration that can send a not-yet-existing branch's bare push to main
+    g(work, 'config', '--unset-all', 'remote.origin.push');
+    const bare = 'git fetch origin && git checkout agent/x && git push origin';
+    assert.equal(run(bare).decision, 'allow', 'back to the plain configuration');
+    for (const [key, val] of [['push.default', 'upstream'], ['push.default', 'tracking'], ['push.default', 'matching'], ['remote.origin.mirror', 'true'], ['includeIf.onbranch:topic.path', 'extra.cfg']]) {
+      g(work, 'config', key, val);
+      assert.equal(run(bare).decision, 'deny', `${key}=${val}`);
+      g(work, 'config', '--unset-all', key);
+    }
+    g(work, 'config', 'push.default', 'current');
+    assert.equal(run(bare).decision, 'allow', 'push.default=current');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -87,17 +87,18 @@ export function realGitWiring() {
   };
 
   // #845 R1-B6: a branch the line makes or guesses has no local ref yet, so `<branch>@{push}` cannot say where a bare push goes: true only when nothing could send it elsewhere
-  // (no remote.<r>.push at all, push.default unset / simple / current / upstream: a branch made or guessed from origin/NAME tracks NAME; one made from origin/main is judged by the policy's trackMain). Any failed read is false.
+  // (no remote.<r>.push or .mirror, no includeIf onbranch:, push.default unset / simple / current: such a push goes to the branch's own name). Any failed read is false.
   const pushConfigPlain = (dir, { gitDir, leftMs } = {}) => {
     const git = (args) => {
       const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(PUSH_LOOKUP_TIMEOUT_MS, leftMs) });
       if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
       return r;
     };
-    if (git(['config', '--get-regexp', '^remote\\..*\\.push$']).code !== 1) return false; // (0: one is set; anything else: unreadable)
+    // (exit 1 = none set; 0 = one is set; anything else = unreadable: all but 1 are false). R2-B3: remote.<r>.mirror pushes every local ref; R2-B4: an includeIf onbranch: file may set remote.<r>.push once the line has switched branch, which the read here (made on the branch being left) cannot see
+    for (const key of ['^remote\\..*\\.push$', '^remote\\..*\\.mirror$', '^includeif\\..*onbranch:']) if (git(['config', '--get-regexp', key]).code !== 1) return false;
     const pd = git(['config', '--get', 'push.default']);
     if (pd.code === 1) return true;
-    return pd.code === 0 && ['simple', 'current', 'upstream', 'tracking'].includes(pd.stdout.trim().toLowerCase());
+    return pd.code === 0 && ['simple', 'current'].includes(pd.stdout.trim().toLowerCase()); // (R2-B2: not upstream / tracking: a branch made from main, origin/HEAD or @{upstream} can track main, e.g. branch.autoSetupMerge=inherit)
   };
 
   // throws when the lookup fails, so the policy denies instead of guessing

@@ -692,10 +692,12 @@ function trackSwitch(sub, args, d, ctx, g) {
     const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
     const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
     if (made && made.name === x && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
-    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
+    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && ctx.branchesUnknown !== true && !(ctx.budget.branchLog ?? []).includes(d) && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
       // (R1-B11: a `git fetch` right before, joined by &&, may be what brings the remote branch in: the lookup then needs no remote ref yet, only that NAME is no path in the index)
-      const fetched = ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
+      // (R2-B1: not once the line has already switched branches here: the index the lookup reads is then the old branch's)
+      const switchedHere = ctx.branchesUnknown === true || (ctx.budget.branchLog ?? []).includes(d);
+      const fetched = !switchedHere && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
       let guessed = false;
       try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
       if (guessed) { setBranch(ctx, d, x, false, true); return; }
@@ -4547,7 +4549,7 @@ function evaluateGitOnce(command, {
   home = os.homedir(),
   currentBranch = () => null,
   pushDestination = () => null,
-  pushConfigPlain = () => false, // #845 R1-B6: (dir, { gitDir, leftMs }) -> is the push configuration the plain one (no remote.<r>.push, push.default unset / simple / current / upstream)? false = no (fail closed)
+  pushConfigPlain = () => false, // #845 R1-B6: (dir, { gitDir, leftMs }) -> is the push configuration the plain one (no remote.<r>.push / .mirror, no includeIf onbranch:, push.default unset / simple / current)? false = no (fail closed)
   remoteGuess = () => false, // #845: (dir, name, { gitDir, leftMs }) -> would git's checkout guess make a local branch NAME from a remote one? false = no (fail closed)
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
   readText = defaultReadText,
