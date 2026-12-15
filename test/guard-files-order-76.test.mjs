@@ -256,3 +256,8 @@ deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"
 allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
 // Failure caught (#1386 R4-B1): a `#` right after a case label's `)` was not read as a comment, so the apostrophe in `# don't rebuild` opened a quote, the real `done` was skipped and the harmless run was refused.
 allow('for stage in build test; do case $stage in build)# don\'t rebuild\n:;; esac; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1399): the backslash-newline before a comment line counted as an escaped character, so the `#` at the start of the next line was not read as a comment, the apostrophe in `don't` opened a quote,
+// the real `done` was skipped and the harmless run was refused. Bash removes `\<newline>`, so the `#` follows the blank before the backslash and starts a comment.
+allow('for stage in build test; do bash "run-$previous-$stage.sh" \\\n# don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... while a `done` inside such a comment still closes nothing (the second pass's script is judged).
+deny('for stage in build test; do \\\n# status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);

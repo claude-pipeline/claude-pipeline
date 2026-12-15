@@ -3819,13 +3819,28 @@ function quoteLevels(text) {
   const stack = []; // [kind, start, paren depth]
   let escaped = -1; // the last character a `\` escaped
   let closed = -1; // the last `)` that closed a `$(`
+  let joined = -2; // the last character of the last `\<newline>` (or `\<CR><LF>`) seen, and where its run of them began
+  let joinFrom = -2;
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
     const ch = text[i];
     const kind = top?.[0];
     if (kind === "'") { if (ch === "'") stack.pop(); continue; }
-    if (ch === '\\') { if (i + 1 < text.length) level[i + 1] = level[i]; escaped = ++i; continue; }
+    if (ch === '\\') {
+      // (#1399: bash removes `\<newline>`, so it escapes nothing: a `#` after it is judged by the character before the backslash, see `before` below)
+      const nl = text[i + 1] === '\n' ? 1 : text[i + 1] === '\r' && text[i + 2] === '\n' ? 2 : 0;
+      if (nl) {
+        if (joined !== i - 1) joinFrom = i;
+        for (let k = 1; k <= nl; k++) level[i + k] = level[i];
+        i += nl;
+        joined = i;
+        continue;
+      }
+      if (i + 1 < text.length) level[i + 1] = level[i];
+      escaped = ++i;
+      continue;
+    }
     if (kind === '"' && ch === '"') { stack.pop(); continue; }
     if (kind === '`' && ch === '`') { stack.pop(); continue; }
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
@@ -3833,7 +3848,8 @@ function quoteLevels(text) {
     if (kind === '"') continue;
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
     // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
-    if (ch === '#' && (i === 0 || (escaped !== i - 1 && closed !== i - 1 && /[\s;&|()]/.test(text[i - 1])))) {
+    const before = joined === i - 1 ? joinFrom - 1 : i - 1; // the character that precedes this one once every `\<newline>` is removed (-1: none)
+    if (ch === '#' && (before < 0 || (escaped !== before && closed !== before && /[\s;&|()]/.test(text[before])))) {
       const end = text.indexOf('\n', i);
       const tick = kind === '`' ? text.indexOf('`', i) : -1;
       const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
