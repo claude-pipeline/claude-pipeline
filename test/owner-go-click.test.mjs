@@ -402,6 +402,31 @@ test('a superseded ask cannot be answered; a newer ask of the same kind, repo an
   assert.equal(existsSync(join(asksDir(w.home), `${newer.askId}.superseded`)), false, 'another PR leaves it alone');
 });
 
+test('#275 pruning: a superseded, never-answered ask older than twice the click age goes with its marker; a spent one, one with a click pointer, a recent one and a live one stay', () => {
+  // failure caught: the asks folder only grows (every dry run re-reads and re-hashes all of it), or a prune removes an ask a record or a refused click still needs (clickProvenance / clickNotes read it for as long as the record is read)
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const DAY = 24 * 3600 * 1000;
+  const T0 = Date.parse('2026-12-01T00:00:00Z');
+  const issue = (pr, at) => issueAsk({ ...mergeParts(pr), home, now: () => at }).askId;
+  const files = (id) => readdirSync(asksDir(home)).filter((n) => n.startsWith(`${id}.`)).sort();
+  // each PR: an old ask superseded at once by a newer one of the same PR; the old one then gets the files the case names
+  const make = (pr) => ({ old: issue(pr, T0), fresh: issue(pr, T0 + 1000) });
+  const plain = make(61);
+  const spent = make(62);
+  writeFileSync(join(asksDir(home), `${spent.old}.spent`), `${JSON.stringify({ v: 1, askId: spent.old, clickId: 'c0ffee0000000000', toolUseId: 'toolu_x', answeredAt: new Date(T0 + 5000).toISOString(), dialogSha256: 'a'.repeat(64) })}\n`);
+  const pointer = make(63);
+  writeFileSync(join(asksDir(home), `${pointer.old}.c0ffee0000000000.settled`), '{}\n');
+  const HOUR = 3600 * 1000;
+  const youngOld = issue(64, T0 + 3 * DAY - HOUR);
+  const youngFresh = issue(64, T0 + 3 * DAY - HOUR + 1000); // supersedes youngOld an hour before the scans below
+  for (const pr of [61, 62, 63]) issue(pr, T0 + 3 * DAY);
+  assert.deepEqual(files(plain.old), [], 'the superseded, unanswered ask and its marker are gone');
+  assert.equal(files(spent.old).length, 3, 'a spent (answered) ask is kept whole: json, spent, superseded');
+  assert.equal(files(pointer.old).length, 3, 'an ask with a click pointer is kept whole');
+  assert.equal(files(youngOld).length, 2, 'an ask superseded an hour ago stays');
+  assert.equal(files(youngFresh).includes(`${youngFresh}.json`), true, 'a live ask is never pruned');
+});
+
 test('an ask older than 24 h at answer time, or answered before it was issued, is refused', async (t) => {
   const old = world(t, { issueBeforeUseMs: 25 * 3600 * 1000 });
   assert.deepEqual(await old.click(), { refused: 'expired' });

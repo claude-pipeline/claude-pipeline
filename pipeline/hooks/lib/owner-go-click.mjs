@@ -23,7 +23,7 @@
 // Residuals: (unchanged from the typed path, owner-go.mjs) keystrokes injected into the owner's terminal look human; and a hand-written script FILE that imports this library is not refused (the test runs are such files), so it can
 // write a pointer with a made-up capture-time hook result. That skips only the dialog-hook check: everything else is re-derived from the protected transcript when the click is settled.
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
@@ -478,15 +478,28 @@ export function issueAsk({ kind, repo, prs, header, title, block, options, actio
 
 const isInstruction = (a) => isObj(a) && Object.keys(a).length === 1 && a.instruction === 'follow-up';
 
-// An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it).
+// The typed go(s) an ask binds (the string answers of its action map: `go migration <name>` / `go data <sha12>` for a live-db ask).
+const boundGo = (a) => sortedJson(Object.values(a.actions).filter((v) => typeof v === 'string').sort());
+// #275: a superseded ask nobody ever answered is pruned once it is older than this (twice the age a click is accepted at, never under a day), together with its marker. Only an ask whose files are
+// exactly `<id>.json` + `<id>.superseded` goes: a spent marker, a pending / settled click pointer (clickProvenance, clickNotes and followUpClickState read them with the ask) keep the whole set.
+const pruneAfterMs = () => 2 * Math.max(MAX_AGE_MS, 24 * 60 * 60 * 1000); // (a function: MAX_AGE_MS is an owner-go.mjs binding, which may not be read while this module loads)
+// An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it). (#597) A live-db ask is one change: two asks for DIFFERENT
+// changes (another migration of the same PR, another data fix) do not replace each other; only a re-present of the same typed go does.
 function supersedeOlder(ask, home) {
-  let names = [];
-  try { names = readdirSync(asksDir(home)).filter((n) => /^ask-[0-9a-f]{12}\.json$/.test(n)); } catch { return; }
+  let all = [];
+  try { all = readdirSync(asksDir(home)); } catch { return; }
+  const names = all.filter((n) => /^ask-[0-9a-f]{12}\.json$/.test(n));
   for (const n of names) {
     const id = n.slice(0, -5);
     if (id === ask.askId) continue;
     const old = readAsk(id, { home });
-    if (!old.ok || old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
+    if (!old.ok) continue;
+    if (all.includes(`${id}.superseded`) && Date.parse(ask.issuedAt) - Date.parse(old.ask.issuedAt) > pruneAfterMs() && all.every((f) => !f.startsWith(`${id}.`) || f === `${id}.json` || f === `${id}.superseded`) && !marked(id, 'spent', home)) {
+      try { unlinkSync(askFile(id, 'superseded', home)); unlinkSync(askFile(id, 'json', home)); } catch { /* a later ask prunes it */ }
+      continue;
+    }
+    if (old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
+    if (ask.kind === 'live-db' && boundGo(old.ask) !== boundGo(ask)) continue;
     if (Date.parse(old.ask.issuedAt) > Date.parse(ask.issuedAt) || marked(id, 'spent', home) || marked(id, 'superseded', home)) continue;
     writeExclusive(askFile(id, 'superseded', home), { v: 1, askId: id, supersededBy: ask.askId }, home);
   }
