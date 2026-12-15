@@ -277,6 +277,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short | wc -l",
     "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short | wc -l",
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs || git status --short | head -n 3",
+    // #1457: a quoted `=(` / `<(` in a later pipeline's word is a literal, not a zsh process substitution
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=('",
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"=(\"",
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '<(' -e '>('",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -639,6 +643,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs ; eval x | cat",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | sh &",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | tee >(sh)",
+    // #1457: only a QUOTED `=(` is cleared; an unquoted one, one next to a quote, an escaped or ANSI-C one, an unterminated quote or a substitution in double quotes keeps the refusal
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=' =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=('=(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '='(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' <(sh)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' =\\(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F $'=(' =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"$(echo =(sh))\"",
     // #1448 R1-S1: an unquoted group after a terminal-only search keeps the refusal
     "git grep -h -o -F 'pipeline protect --apply' docs && { sh out; }",
     "coproc { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
