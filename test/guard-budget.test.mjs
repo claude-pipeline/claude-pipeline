@@ -638,6 +638,26 @@ test('#1033 guard-files: with the clock gone at lookup N of a many-word writer, 
     assert.match(r.reason, /took too long|too busy/, `N=${N}`);
     assert.ok(gone.calls <= N + 3, `N=${N}: ${gone.calls - N} lookups after the clock was gone`);
   }
+  // (R1-B3) one deep target that does not exist: the walk up its missing ancestors reads the clock too (gone at its first lookup: the other 40 levels are not looked up)
+  const deep = `cp /tmp/w/src /tmp/w/${Array.from({ length: 40 }, (_, i) => `d${i}`).join('/')}/x`;
+  const deepGone = { t: 5, calls: 0 };
+  const rd = files(deep, lookups(deepGone, 0, 1), { now: () => deepGone.t, cpu: () => deepGone.t });
+  assert.equal(rd.decision, 'deny');
+  assert.match(rd.reason, /took too long|too busy/);
+  assert.ok(deepGone.calls <= 4, `deep path: ${deepGone.calls - 1} lookups after the clock was gone`);
+  // (R1-B2) the clock gone while the parser runs: the refusal is the parser's, and the working-folder hint does not build a second context (~160 more lookups of the protected folders)
+  const long = 'true; '.repeat(600);
+  const roots = (line, clockAfter) => {
+    let nowCalls = 0, n = 0;
+    const now = () => (++nowCalls > clockAfter ? EVAL_DEADLINE_MS * 2 : 0);
+    const r = files(line, { readText: () => null, pathExists: () => { n++; return false; }, readDir: () => null }, { now, cpu: now });
+    return { r, n };
+  };
+  const one = roots('true', Infinity); // (what one context costs in lookups)
+  const parsed = roots(long, 2);
+  assert.equal(parsed.r.decision, 'deny');
+  assert.match(parsed.r.reason, /parser gave up/);
+  assert.ok(parsed.n <= one.n + 5, `${parsed.n} lookups with the parser cut off, ${one.n} for one context`);
 });
 
 // #746 item 5: the owner's setup script (`FILES="a b"; for f in $FILES; do cp "$MOD/$f" "$B/$f.$SUF"; done`, run as `bash setup.sh /x/wt`) was refused from its first such loop. Failure caught:
