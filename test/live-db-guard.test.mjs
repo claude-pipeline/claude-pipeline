@@ -1860,3 +1860,57 @@ test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refu
   assert.match(d.reason, /over 300 lines.*live-db apply --project/);
   assert.deepEqual(markers(s), [], 'the go was not claimed');
 });
+
+test('#1114: a loop variable as the command head is read as the plain words its `for` lists; a client word, a rebinding or a use outside the loop stays refused', (t) => {
+  // Failure caught: `for v in a b; do sh ./$v.sh; $v --version; done` (and #746's line) was refused with "runs a program whose name is not written on the line",
+  // although the loop lists only plain words. Each listed word is judged as if it were written as the head, so a client in the list, a second value for the name or a use
+  // outside the loop keeps the refusal, and a script the loop runs that writes a protected pipeline file is still refused by the files policy.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
+  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, cwd: home, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  for (const command of [
+    'for v in a b; do $v --version; done',
+    'for v in a b; do "$v" --version; done',
+    'for v in a b; do ${v} --version; done',
+    'for v in a b c; do $v --version; done; v=z; for v in d e; do echo $v; done', // (#746's shape without its script pick)
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);
+  }
+  for (const command of [
+    'for v in psql b; do $v --version; done',
+    'for v in a supabase; do $v db push; done',
+    'for v in bash b; do $v -c "$X"; done',
+    'for v in a b; do v=psql; $v x; done',
+    'for v in a b; do read v; $v x; done',
+    'for v in $X b; do $v --version; done',
+    'for v in "a b" c; do $v --version; done',
+    'for v in a b; do :; done; $v --version',
+    'for v in a b; do :; done; v=psql; $v --version',
+    'for v in a b; do f() { $v --version; }; f; done',
+    'for v in a b; do for w in c d; do $w --version; done; done',
+    'for v; do $v --version; done',
+    'for (' + '(i=0;i<2;i++)); do $i --version; done',
+    'select v in a b; do $v --version; done',
+    'for v in a b; do eval "v=psql"; $v x; done',
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live database:|variable|run time/, command);
+  }
+  // a loop word that is a script writing a protected pipeline file: the files policy still names the write
+  const twin = verdict('for v in a w; do sh ./$v.sh; $v --version; done');
+  assert.equal(twin.decision, 'deny');
+  assert.match(twin.reason, /protected pipeline/);
+  assert.doesNotMatch(twin.reason, /whose name is not written on the line/);
+});

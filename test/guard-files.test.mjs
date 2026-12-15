@@ -2863,12 +2863,23 @@ test('#746 D (files): a loop name also assigned plainly is allowed when one loop
     assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
     assert.deepEqual(r.reads, reads, line);
   }
-  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): `$v --version` runs a loop variable as the program)
-  for (const line of [D_LINE_F, 'sh /work/line.sh', 'bash /work/line.sh']) {
+  // (#1114: `$v --version` runs a loop variable as the program; it names one of the plain words the loop lists, so the line, alone or in a script, is allowed.
+  // Failure caught: the live-database check refused it as "a program whose name is not written on the line")
+  for (const line of [D_LINE_F, 'sh /work/line.sh', 'bash /work/line.sh', 'for v in a b; do sh ./$v.sh; $v --version; done']) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+  }
+  // a loop word that is a client, a second value for the name, a use outside the loop, or a listed word that is no plain literal keeps the refusal; a loop word whose script writes a protected file is named by the files policy
+  for (const line of [
+    'for v in a psql; do sh ./$v.sh; $v --version; done', 'for v in a b; do sh ./$v.sh; v=c; $v --version; done', 'for v in a b; do sh ./$v.sh; done; $v --version',
+    'for v in a $X; do sh ./$v.sh; $v --version; done', 'for v in a b; do sh ./$v.sh; $v --version; done; v=z; $v --version',
+  ]) {
     const r = judgedF746(line);
     assert.equal(r.v.decision, 'deny', line);
-    assert.match(r.v.reason ?? '', /live database:/, line);
   }
+  const writer = judgedF746('for v in a bad2; do sh ./$v.sh; $v --version; done');
+  assert.equal(writer.v.decision, 'deny');
+  assert.match(writer.v.reason ?? '', /^the script \.\/bad2\.sh would run: the command redirects output to \/home\/u\/\.claude\/settings\.json, which is a protected pipeline file/);
 });
 
 test('#746 D (files): the working loop is still judged word by word, a write outside it and a second use keep the refusal', () => {
