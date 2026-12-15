@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { claimGrantMarkers, grantIdOf, ownerGrantLookups, ownerGrantedRounds, verifyOwnerGrant } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -617,6 +618,29 @@ test('#613 a standalone refusal still answers when its ask file became unreadabl
   const orphan = readState(w);
   assert.deepEqual([orphan.state, orphan.askId], ['unverified', w.askId], 'a refusal whose ask file is gone is not "no click"');
   assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
+});
+
+test('R3-B1 a refusal the listing showed with its ask JSON is still click evidence when the pruner unlinks the JSON before the ask is read', async (t) => {
+  // failure caught: pruneSuperseded unlinks the ask JSON after followUpClickState listed the folder (JSON + the click hook's refusal) but before readAsk: the id is not in the orphan set (the listing held its JSON),
+  // readAsk says `none`, the refusal the listing already showed is skipped and `triage defer-fixes` files the deferral without the owner's follow-up
+  const w = followWorld(t, { mutate: tooFast });
+  assert.deepEqual(await w.click(), { refused: 'too-fast' });
+  assert.equal(readState(w).state, 'refused', 'the baseline: the ask is readable and the refusal is on record');
+  const real = fs.readdirSync;
+  fs.readdirSync = (...args) => {
+    const names = real(...args);
+    if (String(args[0]) === asksDir(w.home)) unlinkSync(join(asksDir(w.home), `${w.askId}.json`)); // the pruner wins the race right after the listing
+    return names;
+  };
+  syncBuiltinESMExports();
+  let raced;
+  try {
+    raced = readState(w);
+  } finally {
+    fs.readdirSync = real;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual([raced.state, raced.askId], ['unverified', w.askId], 'a refusal on record for an ask that vanished mid-read is not "no click"');
 });
 
 // ---- 9 the ruling dialog's variants (cp #771) ------------------------------------------------------------------------------------------------------

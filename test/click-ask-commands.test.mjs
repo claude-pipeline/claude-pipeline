@@ -676,6 +676,11 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   const sevPlusWait = (await askRec(triageWorld(CHAT(), { final: waiting('security-dismissal') }), '--recommend', 'follow-up', '--why', 'minor-later')).output;
   assert.deepEqual([sevPlusWait.recommend, sevPlusWait.dialogVariant, 'recommendWarned' in sevPlusWait], [null, 'ruling-v1', false], 'minor-later: severity + another wait reason: no pick');
   assert.match(sevPlusWait.recommendRefused, /not low severity.*waits for a human for a reason other than low confidence/);
+  // R3-B3: the same for a serious item that is NOT waiting at all (a protected Claude ACCEPT the owner-ruling check admits). failure caught: ONE severity-warned pick for a final that is no longer waiting for a human, so a click recheck
+  // after the low-confidence wait became a Claude ACCEPT still passed; two causes: no pick. (The forced second-review ACCEPT stays exempt: pinned below.)
+  const sevPlusClaudeAccept = (await askRec(triageWorld(CHAT(), { final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false } } }), '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([sevPlusClaudeAccept.recommend, sevPlusClaudeAccept.dialogVariant, 'recommendWarned' in sevPlusClaudeAccept], [null, 'ruling-v1', false], 'minor-later: severity + a non-waiting Claude ACCEPT: no pick');
+  assert.match(sevPlusClaudeAccept.recommendRefused, /not low severity.*waits for a human for a reason other than low confidence/);
   const sevPlusSecond = (await askRec(triageWorld(CHAT(), { final: DEFERRABLE, secondReview: { decision: 'ACCEPT', confidence: 'high' } }), '--recommend', 'follow-up', '--why', 'fix-separately')).output;
   assert.deepEqual([sevPlusSecond.recommend, sevPlusSecond.dialogVariant, 'recommendWarned' in sevPlusSecond], [null, 'ruling-v1', false], 'fix-separately: severity + second-review ACCEPT: no pick');
   assert.match(sevPlusSecond.recommendRefused, /not low severity.*second review says ACCEPT/);

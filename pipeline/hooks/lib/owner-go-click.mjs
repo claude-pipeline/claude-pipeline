@@ -1191,7 +1191,8 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     for (const name of [...names, ...orphans]) {
       if (!/^ask-[0-9a-f]{12}\.json$/.test(name)) continue;
       const loaded = readAsk(name.slice(0, -5), { home });
-      if (!loaded.ok && (loaded.reason !== 'none' || orphans.includes(name))) {
+      // R3-B1: the JSON can vanish AFTER the listing too (the pruner unlinks it between the listing and this read), so any click pointer or refusal the listing holds for the id counts, its JSON listed or not
+      if (!loaded.ok && (loaded.reason !== 'none' || names.some((n) => (PENDING_RE.exec(n) ?? SETTLED_RE.exec(n))?.[1] === name.slice(0, -5)))) {
         const evidenceMs = unreadableClick(name.slice(0, -5));
         if (evidenceMs !== null && (blocking === null || evidenceMs > blocking.evidenceMs)) blocking = { id: name.slice(0, -5), evidenceMs };
       }
