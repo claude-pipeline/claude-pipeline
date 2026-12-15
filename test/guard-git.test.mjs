@@ -2384,7 +2384,29 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     ['git branch agent/x; git checkout agent/x; git push origin HEAD', { branch: 'main', labels: [] }],
     ['git branch agent/x origin/main && git checkout agent/x && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
     ['git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }],
+    // review round 1: R1-B1 a creation that may have failed (`;`, a missing start) must not answer the checkout (tracked file `doc` is restored, main is pushed)
+    ['git branch agent/x; git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }],
+    ['git branch doc missing-start; git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    // R1-B2 / R1-F1: patch mode (and --track, --pathspec-from-file) switches nothing
+    ['git branch topic && git checkout -p topic && git push origin HEAD', { branch: 'main', labels: [] }],
+    ['git branch topic && git checkout --patch topic && git push origin HEAD', { branch: 'main', labels: [] }],
+    ['git checkout -p agent/x && git push origin HEAD', guess],
+    ['git checkout --track agent/x && git push origin HEAD', guess],
+    ['git checkout --pathspec-from-file=f agent/x && git push origin HEAD', guess],
+    // R1-B3: a rename or delete after the creation leaves the old name no branch
+    ['git branch doc && git branch -m doc tmp && git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    ['git branch doc && git branch -D doc && git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    // R1-B4: a branch made in another repository is no branch here
+    ['git --git-dir=/other/.git branch doc && git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    ['GIT_DIR=/other/.git git branch doc && git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    // R1-B5: a start spelled in full still tracks origin/main (a bare push under push.default=upstream goes there)
+    ['git branch topic refs/remotes/origin/main && git checkout topic && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
+    ['git branch topic remotes/origin/main && git checkout topic && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
+    ['git checkout -b topic refs/remotes/origin/main && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
+    // R1-B9: checkout.guess handed in through --config-env
+    ['git --config-env=checkout.guess=GUESS checkout agent/x && git push origin HEAD', guess],
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
+  assert.equal(evaluate('git fetch origin && git checkout -q agent/x && git push -u origin HEAD', guess).decision, 'allow', 'a quiet checkout still switches');
   assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
 });
 
@@ -2411,6 +2433,38 @@ test('#845: realGitWiring remoteGuess follows git: one remote, defaultRemote, lo
     assert.equal(guess('both'), true, 'defaultRemote holds it');
     g(work, 'config', 'checkout.guess', 'false');
     assert.equal(guess('solo'), false, 'checkout.guess=false');
+    // R1-B8: git's effective value: an empty setting is false, the last setting wins
+    g(work, 'config', 'checkout.guess', '');
+    assert.equal(guess('solo'), false, 'checkout.guess empty = false');
+    g(work, 'config', '--replace-all', 'checkout.guess', 'false');
+    g(work, 'config', '--add', 'checkout.guess', 'true');
+    assert.equal(guess('solo'), true, 'false then true: on');
+    // R1-B7: a remote that fetches only some branches maps nothing for the others, whatever stale ref sits under refs/remotes
+    g(work, 'config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main');
+    assert.equal(guess('solo'), false, 'a narrowed fetch refspec');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// R1-F1: git reads `checkout -p agent/x` as a path, prints "No changes." and exits 0 on main. Failure caught: the remote-guess shortcut recorded the directory as on agent/x, so the push of HEAD (main) was allowed.
+test('R1-F1: git checkout -p NAME on a remote-only branch stays on main, and the policy refuses the push after it', async () => {
+  const { realGitWiring } = await import('../pipeline/hooks/lib/git-wiring.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'guard-patch-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { env, stdio: 'pipe' }).toString();
+  try {
+    const work = join(root, 'work');
+    execFileSync('git', ['init', '-q', '-b', 'main', work], { env });
+    g(work, 'commit', '-q', '--allow-empty', '-m', 'x');
+    execFileSync('git', ['init', '-q', '--bare', join(root, 'origin')], { env });
+    g(work, 'remote', 'add', 'origin', join(root, 'origin'));
+    g(work, 'push', '-q', 'origin', 'HEAD:refs/heads/agent/x');
+    g(work, 'fetch', '-q', 'origin');
+    const w = realGitWiring();
+    const run = (c) => evaluateGitCommand(c, { cwd: work, home: '/home/u', env, currentBranch: w.currentBranch, pushDestination: w.pushDestination, remoteGuess: w.remoteGuess, issueLabels: () => [], readText: () => null });
+    assert.equal(run('git checkout agent/x && git push origin HEAD').decision, 'allow', 'the plain guess still switches');
+    spawnSync('git', ['-C', work, 'checkout', '-p', 'agent/x'], { env, input: '' });
+    assert.equal(g(work, 'symbolic-ref', '--short', 'HEAD').trim(), 'main', 'git itself stays on main');
+    assert.equal(run('git checkout -p agent/x && git push origin HEAD').decision, 'deny');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

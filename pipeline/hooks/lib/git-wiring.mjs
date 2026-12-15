@@ -46,6 +46,7 @@ export function realGitWiring() {
   };
 
   // #845: would `git checkout NAME` (no such local branch, not a path) create NAME from a remote-tracking branch? Git's guess: NAME on exactly one remote (or on checkout.defaultRemote), checkout.guess not false.
+  // checkout.guess is read as git reads it (the effective typed boolean: last setting wins, empty is false, missing is on); a remote whose fetch refspec is not the default one maps branches elsewhere (git's guess goes through it), so it answers false.
   // A lookup that is cut off throws (a GuardLimit); any other failure answers false: the branch stays unknown.
   const remoteGuess = (dir, name, { gitDir, leftMs } = {}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes('..') || /[./]$/.test(name) || name.endsWith('.lock')) return false;
@@ -54,15 +55,22 @@ export function realGitWiring() {
       if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
       return r;
     };
-    let defaultRemote = '';
-    for (const l of git(['config', '--get-regexp', '^checkout\\.(guess|defaultremote)$']).stdout.split(/\r?\n/)) {
-      const [k, ...v] = l.trim().split(/\s+/);
-      if (k === 'checkout.guess' && /^(false|no|off|0)$/i.test(v.join(' '))) return false;
-      if (k === 'checkout.defaultremote') defaultRemote = v.join(' ');
-    }
+    const guessSetting = git(['config', '--type=bool', '--get', 'checkout.guess']);
+    if (guessSetting.code === 0 ? guessSetting.stdout.trim() !== 'true' : guessSetting.code !== 1) return false; // (exit 1: not set, so on; any other failure: unreadable)
+    const defaultRemoteLookup = git(['config', '--get', 'checkout.defaultRemote']);
+    if (defaultRemoteLookup.code !== 0 && defaultRemoteLookup.code !== 1) return false;
+    const defaultRemote = defaultRemoteLookup.code === 0 ? defaultRemoteLookup.stdout.trim() : '';
     const list = git(['remote']);
     if (list.code !== 0) return false;
     const remotes = list.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 50);
+    const fetchLines = git(['config', '--get-regexp', '^remote\\..*\\.fetch$']);
+    if (fetchLines.code !== 0 && fetchLines.code !== 1) return false;
+    const specs = new Map();
+    for (const l of fetchLines.stdout.split(/\r?\n/)) {
+      const m = /^remote\.(.+)\.fetch\s+(.*)$/.exec(l.trim());
+      if (m) specs.set(m[1], [...(specs.get(m[1]) ?? []), m[2].trim()]);
+    }
+    if (!remotes.every((r) => (specs.get(r) ?? []).length === 1 && specs.get(r)[0] === `+refs/heads/*:refs/remotes/${r}/*`)) return false;
     const refs = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`, ...remotes.map((r) => `refs/remotes/${r}/${name}`)]);
     if (refs.code !== 0) return false;
     const got = new Set(refs.stdout.split(/\r?\n/).map((s) => s.trim()));

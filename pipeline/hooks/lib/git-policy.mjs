@@ -632,6 +632,8 @@ function parseGitGlobal(argv, dir, env, ctx) {
 // checkout / switch: which branch is the directory on afterwards?
 // #845: a branch name safe to look up and to compare (git's own rules, narrowed: no glob, no `..`, no trailing `/`, `.` or `.lock`)
 const SAFE_BRANCH = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n) && !n.includes('..') && !n.includes('//') && !/[./]$/.test(n) && !n.endsWith('.lock');
+// (a start that is main / master or a remote's: `origin/main`, `refs/remotes/origin/main`, `remotes/origin/main`; the branch made from it tracks it)
+const startIsMain = (start) => isProtectedRef(String(start).replace(/^remotes\//, ''));
 const madeKey = (d, n) => `${d}\0made\0${n}`; // (a branch made earlier on the line: an entry of ctx.branches, so every rule that forgets a doubtful change forgets it too)
 function trackSwitch(sub, args, d, ctx, g) {
   const isSwitch = sub === 'switch';
@@ -644,7 +646,7 @@ function trackSwitch(sub, args, d, ctx, g) {
   if (create) {
     const start = positionals[0];
     const noTrack = flags.some((f) => !f.short && f.name === 'no-track');
-    setBranch(ctx, d, expandVars(create.value, ctx), !noTrack && start !== undefined && /^[^/]+\/(main|master)$/i.test(start));
+    setBranch(ctx, d, expandVars(create.value, ctx), !noTrack && start !== undefined && startIsMain(expandVars(start, ctx)));
     return;
   }
   if (flags.some((f) => (f.short ? f.name === 'd' : f.name === 'detach'))) { setBranch(ctx, d, null); return; }
@@ -659,9 +661,11 @@ function trackSwitch(sub, args, d, ctx, g) {
     // (#789: a one-operand checkout restores a file or switches, and only git knows which: the branch is unknown, with a hint for the push denial)
     // #845: git's own reading of `checkout NAME`: a branch made earlier on this line is a local branch (a ref wins over a file of that name); else the guess: no local branch, exactly one remote
     // (or checkout.defaultRemote) holds it, nothing of that name in the worktree (git's check_filename), no --no-guess and no checkout.* setting changed here. A guess is created from <remote>/NAME and tracks NAME.
-    const made = d === null ? undefined : ctx.branches.get(madeKey(d, x));
+    // (R1-B2 / R1-F1: both shortcuts only for flags that still switch, none or -q / -f: `-p` / `--patch` reads the word as a path and switches nothing, `--track` / `--pathspec-from-file` and the rest are git's own business. R1-B4: not with another repository selected, a branch made there is no branch here)
+    const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
+    const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
     if (made && made.name === x) { setBranch(ctx, d, x, made.trackMain); return; }
-    if (d !== null && SAFE_BRANCH(x) && ctx.guessOff !== true && !ctx.cfgDirty && !ctx.envCfgDirty && !flags.some((f) => !f.short && f.name === 'no-guess') && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.'))
+    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
       let guessed = false;
       try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx) })) === true; } catch { guessed = false; }
@@ -676,12 +680,17 @@ function trackSwitch(sub, args, d, ctx, g) {
 
 const checkoutHint = (ctx) => (ctx.checkoutDoubt === true ? ' A one-word `git checkout NAME` may restore a file instead of switching: use `git switch NAME` (or `git checkout -b NAME`), or name the branch in the push.' : '');
 
-function trackBranch(args, d, gitDir, ctx) {
+function trackBranch(args, d, gitDir, ctx, gitDirUnknown = false) {
   const { flags, positionals } = parseOpts(args, { longValue: ['set-upstream-to', 'contains', 'merged', 'no-merged', 'sort', 'format'], shortValue: 'u' });
   if (flags.some((f) => (f.short ? f.name === 'u' : ['set-upstream-to', 'unset-upstream', 'set-upstream'].includes(f.name)))) ctx.cfgDirty = true;
-  if (flags.length === 0 && d !== null && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
+  // (R1-B3: any `git branch` with a flag (rename, delete, copy ...) may change or remove a branch made earlier on the line: those records are forgotten, for this directory or, when it is unknown, for all)
+  if (flags.length > 0) for (const [k, e] of ctx.branches) if (k.includes('\0made\0') && (d === null || k.startsWith(`${d}\0made\0`))) e.name = null;
+  if (flags.length === 0 && d !== null && !gitDir && !gitDirUnknown && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
     const name = expandVars(positionals[0], ctx);
-    if (SAFE_BRANCH(name)) ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && /^[^/]+\/(main|master)$/i.test(expandVars(positionals[1], ctx)) });
+    if (SAFE_BRANCH(name)) {
+      ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && startIsMain(expandVars(positionals[1], ctx)) });
+      ctx.switches = (ctx.switches ?? 0) + 1; // (R1-B1: counted like a switch, so a `;` or `||` after it forgets the record: the creation may have failed (a missing start), and only && or a plain `|| exit` proves it ran)
+    }
   }
   if (flags.some((f) => (f.short ? 'mM'.includes(f.name) : f.name === 'move'))) {
     if (positionals.length === 1) setBranch(ctx, d, expandVars(positionals[0], ctx));
@@ -732,7 +741,7 @@ function trackConfig(args, ctx) {
 function trackGit(sub, args, g, ctx) {
   const { d } = g;
   if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx, g); } // (#754: counted, so the walk can tell a command that switched a branch)
-  else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx);
+  else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx, g.gitDirUnknown);
   else if (sub === 'config') return trackConfig(args, ctx);
   else if (sub === 'remote' && args.some((w) => ['add', 'set-url', 'rename', 'remove', 'rm'].includes(w))) ctx.ghRepoDirty = true; // (aliases expanded: see directMergeVerdict)
   else if (sub === 'rebase') {
