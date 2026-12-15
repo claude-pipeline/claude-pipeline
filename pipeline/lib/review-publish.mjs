@@ -5,7 +5,8 @@
 //   .review/published-baseline.json {pr, hash}   (local only, not part of the state) what THIS copy last published or restored.
 //   readPublished(gh, pr)      what the PR holds: the newest viewer-authored triage state, its hash, and the facts the merge check needs.
 //   publishTriage(...)         under the review lock: publish only when the PR holds nothing, holds what this copy last saw (baseline), or already
-//                              holds this very copy (a retry after a crash between the upsert and the baseline write). Otherwise refuse
+//                              holds this very copy (a retry after a crash between the upsert and the baseline write; a restored redacted copy whose
+//                              own rounds the PR holds under another claim adopts that claim, #1469). Otherwise refuse
 //                              `stale-publication`: another checkout published since, and publishing would erase its work.
 //                              On EVERY path it also refuses `history-loss` when the state would drop a published round or change a published owner grant
 //                              (the baseline only lets DECISIONS be replaced; a forged or stale baseline must not shorten the history).
@@ -193,6 +194,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   let baseline = mine;
   if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
+    baseline = reviewContentHash(state); // a claim adopted by the check above changed what this copy hashes as
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
     const chosen = candidate ?? pickCandidate();
@@ -237,6 +239,12 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
         reason: `publishing would remove published review history from the PR's triage comment: ${lossText(kept)}; this copy is behind or on another history: run \`pipeline state show --pr ${pr}\` to restore the published state here (decisions can still change, history cannot shrink)`,
         pr,
       });
+    }
+    // A restored REDACTED copy whose own rounds the PR holds exactly, under another claim: its own republish landed but died before adoptWrittenClaim and the baseline (#1469). Nothing is lost by taking
+    // the published claim (same rounds), so the retry is judged as the copy it is; any other rounds fall through to the baseline rule.
+    if (state?.redacted === true && roundsHash(published.state) === roundsHash(state)) {
+      adoptWrittenClaim(root, state, published.state);
+      if (sameAsPublished(published, state)) return;
     }
     const baseline = readBaseline(root, pr);
     const allowed = baseline !== null ? published.hash === baseline : stateExtends(state, published.state);
