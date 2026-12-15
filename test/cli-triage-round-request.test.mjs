@@ -4,9 +4,10 @@
 // Real CLI, real git, a fake gh that remembers the PR's comments (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { UsageError } from '../pipeline/lib/cli.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -286,6 +287,97 @@ test('round-request trip-wire: --ask on a tripped follow-up case carries the fol
   assert.deepEqual([out.discard.anchor, out.discard.count, out.discard.commits], [h1.slice(0, 12), 1, [`${h2.slice(0, 7)} fix 2`]]);
   assert.match(out.processReview.summary, /by the click on the dialog below/);
   assert.doesNotMatch(out.processReview.summary, /usual extra-round words are still needed/, 'an issued dialog: the summary no longer contradicts the Yes click');
+});
+
+// ---- #1437: Claude's pick on the dialog (`--ask --recommend yes|park|follow-up --why ...`) -------------------------------------------------------------------------------
+
+// In process with a temp account home (the ask is written there, never into the developer's real store).
+function pickRun(t, w, extra = [], env = {}) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-pick-home-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const base = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), ...floorEnv(), AI_AGENT: 'claude-code_2-1-323_agent', ...env };
+  return { home, run: (args) => triageRun(['round-request', '--pr', '7', ...args], { cwd: w.repo.dir, env: base, home, managedPaths: [] }) };
+}
+const labelsOf = (out) => out.ask.questions[0].options.map((o) => o.label);
+
+test('round-request --ask --recommend: each pick goes FIRST with "(Recommended)", the question shows the pipeline\'s advice next to Claude\'s, and every label records the answer it records without --recommend', async (t) => {
+  // failure caught (#1437): Claude\'s pick differing from the pipeline\'s advice only in the reply text (the dialog hides it) so the owner clicks the pipeline\'s default; or a label the pick re-wrote that no longer maps to its old answer (a park click granting a round, a Yes click recorded as a decline)
+  const w = roundWorld(t);
+  w.atCap();
+  const { home, run } = pickRun(t, w);
+  const plain = await run(['--ask']);
+  assert.equal(plain.exitCode, 0, JSON.stringify(plain.output));
+  assert.equal(plain.output.dialogVariant, 'round-v2-follow-up');
+  assert.deepEqual(labelsOf(plain.output), ['Follow up (Recommended)', 'Yes, one more round', 'No']);
+  assert.equal(plain.output.ask.questions[0].question, `One more review round for #7? (${plain.output.ask.askId})\n\n${plain.output.line}`, 'no --recommend: the question is the title and exactly the line');
+  const expect = {
+    yes: ['round-v2-follow-up-yes', ['Yes, one more round (Recommended)', 'Follow up', 'No'], 'Pipeline advises: follow up; Claude recommends one more round because the fix is one line and closes the whole family.'],
+    park: ['round-v2-follow-up-park', ['No, stop and park (Recommended)', 'Follow up', 'Yes, one more round'], 'Pipeline advises: follow up; Claude recommends stop and park because it needs a split.'],
+    'follow-up': ['round-v2-follow-up', ['Follow up (Recommended)', 'Yes, one more round', 'No'], 'Claude recommends follow up because they are cosmetic.'],
+  };
+  const whys = { yes: 'the fix is one line and closes the whole family.', park: 'it needs a split', 'follow-up': 'they are cosmetic' };
+  for (const pick of ['yes', 'park', 'follow-up']) {
+    const r = await run(['--ask', '--recommend', pick, '--why', whys[pick]]);
+    assert.equal(r.exitCode, 0, `${pick} ${JSON.stringify(r.output)}`);
+    const [variant, labels, row] = expect[pick];
+    assert.equal(r.output.dialogVariant, variant, pick);
+    assert.deepEqual(labelsOf(r.output), labels, pick);
+    assert.equal(labelsOf(r.output).filter((l) => l.endsWith('(Recommended)')).length, 1, `${pick}: one recommended label, the first`);
+    assert.equal(r.output.ask.questions[0].question, `One more review round for #7? (${r.output.ask.askId})\n\n${row}\n${r.output.line}`, `${pick}: the row sits above the binding line, which stays last`);
+    assert.deepEqual([r.output.claudeRecommend, r.output.recommend], [pick, 'follow-up'], 'the pipeline\'s own recommendation field is not overwritten');
+    // the stored ask (what the click hook verifies against): the picked label means what the same button means without --recommend
+    const stored = readAsk(r.output.ask.askId, { home });
+    assert.equal(stored.ok, true, pick);
+    const meaning = (label) => (stored.ask.actions[label] === null ? 'decline' : typeof stored.ask.actions[label] === 'string' ? 'grant' : 'instruction');
+    assert.deepEqual(labels.map(meaning), labels.map((l) => (/^Yes/.test(l) ? 'grant' : /^Follow up/.test(l) ? 'instruction' : 'decline')), `${pick}: every label keeps its answer`);
+    assert.equal(meaning(labels[0]), { yes: 'grant', park: 'decline', 'follow-up': 'instruction' }[pick], `${pick}: the recommended first option does what the pick says`);
+  }
+});
+
+test('round-request --ask --recommend yes over a blocking loop: Yes goes first and the park decline stays (round-v2-park-yes), and both pipeline-advised buttons keep their answers', async (t) => {
+  // failure caught (#1437 R1-B2): Claude's yes over the park dialog replacing "No, stop and park" with a plain "No", so an owner who sides with the pipeline's displayed advice (stop and park) has no button that parks
+  const w = roundWorld(t, NO_WIRE);
+  w.atCap();
+  withRounds(w, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const { home, run } = pickRun(t, w);
+  const r = await run(['--ask', '--recommend', 'yes', '--why', 'the last fix closes the loop']);
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.dialogVariant, 'round-v2-park-yes');
+  assert.deepEqual(labelsOf(r.output), ['Yes, one more round (Recommended)', 'No, stop and park']);
+  assert.match(r.output.ask.questions[0].question, /Pipeline advises: stop and park or split \(a blocking loop\); Claude recommends one more round because the last fix closes the loop\.\n/);
+  const stored = readAsk(r.output.ask.askId, { home });
+  assert.equal(stored.ok, true);
+  assert.deepEqual(stored.ask.actions, { 'Yes, one more round (Recommended)': 'extra round', 'No, stop and park': null });
+});
+
+test('round-request --recommend: a usage error (exit 2) changes nothing: without --ask, without --why, an unknown value, a pick the dialog does not offer, with --past, after --after-process-review, with the legacy lever, over-long or blank --why', async (t) => {
+  // failure caught: a half-valid call that still issued a dialog (or recorded the process-review state) without Claude\'s pick, so the owner clicks a button the reply did not recommend
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const { home, run } = pickRun(t, w);
+  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const bad = [
+    [['--recommend', 'yes', '--why', 'x'], /needs --ask/],
+    [['--ask', '--recommend', 'yes'], /go together/],
+    [['--ask', '--why', 'x'], /go together/],
+    [['--ask', '--recommend', 'maybe', '--why', 'x'], /must be yes\|park\|follow-up/],
+    [['--ask', '--past', '--recommend', 'yes', '--why', 'x'], /does not apply to --past/],
+    [['--ask', '--recommend', 'yes', '--why', '   '], /1 to 300/],
+    [['--ask', '--recommend', 'yes', '--why', 'x'.repeat(301)], /1 to 300/],
+    [['--ask', '--after-process-review', '--recommend', 'yes', '--why', 'x'], /already chose/],
+  ];
+  for (const [args, re] of bad) {
+    await assert.rejects(() => run(args), (err) => err instanceof UsageError && re.test(err.message), args.join(' '));
+  }
+  const spawned = w.cli(['triage', 'round-request', '--pr', '7', '--recommend', 'yes', '--why', 'x']);
+  assertExit(spawned, 2, spawned.stderr + spawned.stdout);
+  assert.match(spawned.stderr + spawned.stdout, /--recommend needs --ask/);
+  // the lever narrows the dialog to the plain legacy one: no recommendation can be shown on it (and the trip-wire refusal below still runs first without --recommend)
+  const lever = pickRun(t, w, [], { PIPELINE_ROUND_DIALOG: 'legacy' });
+  await assert.rejects(() => lever.run(['--ask', '--recommend', 'yes', '--why', 'x']), (err) => err instanceof UsageError && /PIPELINE_ROUND_DIALOG=legacy/.test(err.message));
+  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before, 'no process-review record, no PR comment');
+  assert.equal(existsSync(join(home, '.claude', 'owner-go')), false, 'no ask file');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
