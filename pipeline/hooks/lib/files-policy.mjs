@@ -21,7 +21,7 @@ import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
-import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
+import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
@@ -6047,7 +6047,8 @@ function steersWrites(ctx, abs) {
     // (the command word as written: the keywords a segment may start with (`then`, `do`, `if`, `!` ...) and the prefix assignments come before it, as in git-policy's headResolves)
     const word = (c.raw ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:do|then|else|elif|if|while|until|\{|\(|!)$/.test(w)) ?? '';
     // (a program named by the variable is plain only where the word is the parsed command word itself: a wrapper the parser unwrapped is not)
-    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && plainVarProgram(word, c, f.cmds, ctx);
+    // (#1114: a loop variable head whose loop lists only plain words (loopHeadWords) names each as plainly as the literal word is: judged by the STEERABLE test on every word)
+    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && (plainVarProgram(word, c, f.cmds, ctx) || (loopHeadWords(c, f.cmds, ctx.ghLine ?? '')?.every((w) => !startsPrograms(baseOf(w))) ?? false));
     return STEERABLE.test(baseOf(c.argv[0] ?? '')) || STEERABLE.test(baseOf(word.replace(/^['"]|['"]$/g, ''))) || runsInlineCode(c, ctx) || (c.raw ?? '').includes(name) || (/[$`]/.test(c.argv[0] ?? '') && !plain);
   }));
 }

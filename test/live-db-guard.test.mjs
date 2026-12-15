@@ -1879,10 +1879,11 @@ test('#1114: a loop variable as the command head is read as the plain words its 
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
   for (const command of [
+    'for v in a b; do sh ./$v.sh; $v --version; done', // (the issue's line: a script pick before the head made the files policy read a bare `a` as a file of an assumed protected folder)
     'for v in a b; do $v --version; done',
     'for v in a b; do "$v" --version; done',
     'for v in a b; do ${v} --version; done',
-    'for v in a b c; do $v --version; done; v=z; for v in d e; do echo $v; done', // (#746's shape without its script pick)
+    'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done', // #746
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);

@@ -1664,7 +1664,7 @@ const LOOP_PLAIN_WORD = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/;
 const LOOP_HEAD_REFUSED = new Set([...WRAPPER_NAMES, ...SHELLS, ...WRITES_ALL, ...WRITES_NAMES, 'exec', 'command', 'builtin', 'xargs', 'parallel', 'at', 'batch', 'crontab', 'alias', 'unalias', 'env', 'time', 'coproc', 'set', 'shopt', 'test', 'cd', 'pushd', 'popd', 'hash']);
 const MAX_LOOP_HEAD_WORDS = 16;
 const cloneOf = new WeakMap(); // (clone -> the parsed command it stands for: the caller's own per-command tables are keyed by that one)
-function loopHeadWords(c, cmds, str) {
+export function loopHeadWords(c, cmds, str) {
   const m = LOOP_HEAD.exec(String(c.argv?.[0] ?? ''));
   if (!m || Object.keys(c.env ?? {}).length || cmds.truncated || cmds.ctlBroken || cmds.dynamicOther || cmds.undecidable || cmds.fns?.size > 0) return null;
   const k = m[1] ?? m[2];
