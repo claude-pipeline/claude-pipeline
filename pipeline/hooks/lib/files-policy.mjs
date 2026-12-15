@@ -4792,8 +4792,8 @@ const messageFromStdin = (sub, w) => {
   const lead = STDIN_LEAD[sub];
   const cluster = new RegExp(`^-[${lead.letters}]+$`);
   let i = 0;
-  // #1480: the exact negations of SAFE_NEGATIONS, `--cleanup=<mode>` (attached value only) and a plain positional (a tag name, a pathspec: no dash, it consumes nothing) may also come before -F -
-  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || /^[^-]/.test(w[i]))) i += 1;
+  // #1480: the exact negations of SAFE_NEGATIONS, `--cleanup=<mode>` (attached value only) and a plain LITERAL positional (a tag name, a pathspec: no dash, it consumes nothing; R1-B1 of #1510: never a `$`, backtick, glob or `~` word, which may expand to --edit) may also come before -F -
+  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (/^[^-]/.test(w[i]) && literalWord(w[i])))) i += 1;
   const [a, b] = [w[i], w[i + 1]];
   return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
 };

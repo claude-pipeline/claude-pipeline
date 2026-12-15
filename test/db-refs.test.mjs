@@ -523,6 +523,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit --trailer -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git commit --no-gpg-sig -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --no-gpg-sig -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // R1-B1 of #1510: an unexpanded run-time word (a variable, a backtick, a glob, a tilde) before -F - may be --edit at run time: only a literal word is a plain positional
+    "git -c commit.cleanup=strip commit \"$M\" -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit `echo --edit` -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit *dit -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -a ~v1 -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -m -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git commit -u -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -u -F - v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
