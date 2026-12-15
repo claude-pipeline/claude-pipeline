@@ -299,7 +299,11 @@ export function summarySections(state, { room, ...opts }) {
   return renderSections(state, opts, lo);
 }
 
-function renderSections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null }, scale) {
+// What stands in for a generated list left out by `omitFindings` (the outbound scan refused the quoted review-finding text: pipeline/commands/summary.mjs retries once without it).
+const LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this list quotes._';
+
+// `omitFindings`: the sections that quote generated review-finding text (Outliers, Suggestions implemented, Follow-up issues, Rejected ideas) are replaced by a note; the author's own text (`built`) and the outcome stay.
+function renderSections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null, omitFindings = false }, scale) {
   const entries = entriesOf(state);
   const implemented = unique(entries.filter(({ item }) => item.final?.decision === 'ACCEPT' && item.implemented)).map(
     ({ item, n }) => `- ${findingLabel(item)} (round ${n})`,
@@ -310,15 +314,15 @@ function renderSections(state, { outcome, built, followups = [], modelProofs = [
   });
   const section = (heading, body) => `${heading}\n\n${body}`;
   return [
-    section('### Outliers', outliersSection(entries, modelProofs, state, scale)),
+    section('### Outliers', omitFindings ? LEFT_OUT : outliersSection(entries, modelProofs, state, scale)),
     '',
     section('### What was built', (built ? defuse(String(built).trim()) : '_Not provided_') + (typeof testsAdded === 'string' && testsAdded !== '' ? `\n\n${line(testsAdded)}` : '')),
     '',
-    section('### Suggestions implemented', implemented.length ? fitList(implemented, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
+    section('### Suggestions implemented', omitFindings ? LEFT_OUT : implemented.length ? fitList(implemented, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
-    section('### Follow-up issues', followupsSection(entries, followups, scale)),
+    section('### Follow-up issues', omitFindings ? LEFT_OUT : followupsSection(entries, followups, scale)),
     '',
-    section('### Rejected ideas', rejected.length ? fitList(rejected, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
+    section('### Rejected ideas', omitFindings ? LEFT_OUT : rejected.length ? fitList(rejected, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
     ...(ciNote ? ['', line(ciNote)] : []),

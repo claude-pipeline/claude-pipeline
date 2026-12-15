@@ -393,6 +393,20 @@ test('a merged PR of the pipeline repo on a Mac with the job installed spawns ON
   assert.doesNotMatch(WAITER_SCRIPT, /kickstart -k/, 'a run in progress is never killed');
 });
 
+// Failure caught (#1375): the schedule was installed with PIPELINE_PRUNE_LOG_DIR set, the merge runs from a shell without it, so the waiter appended the kick result to a
+// directory that may not exist and a refused kick was lost; the plist's StandardOutPath is where the job's log really is.
+test('the waiter logs to the installed plist\'s StandardOutPath, whatever this process\'s PIPELINE_PRUNE_LOG_DIR says; an unreadable or path-less plist falls back to the env path', () => {
+  const plistWith = (p) => schedulePlist({ nodePath: '/usr/bin/node', binPath: '/Users/example/.claude/pipeline/bin/pipeline.mjs', root: '/Users/example', label: AUTO_UPDATE_LABEL, pathDirs: ['/usr/bin'], logFile: p, args: [...AUTO_UPDATE_ARGS], interval: 900 });
+  const logArg = (over) => { const k = kickSeams(over); assert.equal(kickAutoUpdate({ upstream: true, ...k }), 'scheduled'); return k.spawned[0][1].at(-1); };
+  const read = (text) => (f) => { assert.ok(f.endsWith('com.claude-pipeline.auto-update.plist'), f); return text; };
+  assert.equal(logArg({ env: {}, readFn: read(plistWith('/Volumes/logs/A & B/cron-auto-update.log')) }), '/Volumes/logs/A & B/cron-auto-update.log');
+  assert.equal(logArg({ env: { PIPELINE_PRUNE_LOG_DIR: '/Users/example/other' }, readFn: read(plistWith('/Volumes/logs/A/cron-auto-update.log')) }), '/Volumes/logs/A/cron-auto-update.log');
+  const fallback = '/Users/example/logs/cron-auto-update.log';
+  assert.equal(logArg({ readFn: () => { throw new Error('ENOENT'); } }), fallback);
+  assert.equal(logArg({ readFn: read('<plist><dict><key>Label</key><string>x</string></dict></plist>') }), fallback);
+  assert.equal(logArg({ readFn: read(plistWith('relative/cron-auto-update.log')) }), fallback);
+});
+
 test('another repo, a dry run, a PR that did not merge, a Linux machine and a Mac without the job spawn nothing (no launchd call for machines that never opted in)', () => {
   const none = (result, repo, over = {}) => {
     const k = kickSeams(over);

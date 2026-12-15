@@ -399,3 +399,18 @@ test('install.mjs --check (what the installer runs while it holds admission) nev
     releaseAdmission(held);
   }
 });
+
+// Failure caught (#1326): test/vendor.test.mjs ran `vendor` from an installed copy (it honours no lease seam) without noClaudeSession, so a suite run inside a Claude Code session left the
+// SESSION's review lease for a throwaway cp-git repo in the account's real folder, and the Mac's scheduled auto-update deferred behind it. Any test that spawns an installed copy's leased command must say how it keeps out of that folder.
+test('every test that spawns a leased command from a copy of the CLI uses noClaudeSession (an installed copy takes real leases)', () => {
+  const offenders = [];
+  for (const name of readdirSync(here).filter((f) => f.endsWith('.test.mjs') && f !== 'review-lease-wiring.test.mjs')) {
+    const text = readFileSync(join(here, name), 'utf8');
+    if (!/INSTALLED\.json|MANIFEST_REL/.test(text)) continue;
+    // Each spawn statement (up to its closing `);`) of a leased command must itself carry noClaudeSession(: an import elsewhere in the file proves nothing about what the child gets.
+    const bare = [...text.matchAll(/spawnSync\([^;]*?'bin', 'pipeline\.mjs'\)[^\n]{0,40}?, '([a-z][a-z-]*)'[^;]*;/g)]
+      .filter((m) => LEASED_COMMANDS.has(m[1]) && !m[0].includes('noClaudeSession('));
+    if (bare.length > 0) offenders.push(`${name} (${[...new Set(bare.map((m) => m[1]))].join(', ')})`);
+  }
+  assert.deepEqual(offenders, []);
+});

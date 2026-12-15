@@ -255,7 +255,7 @@ export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.
 const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
 // The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
 // and in no subshell, substitution, `bash -c` text, process substitution, coproc or pipeline stage of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
-// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. Only the plain `|| continue` / `|| break` form: `|| { …; continue; }` stays refused in loop texts, see #699.)
+// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. The plain `|| continue` / `|| break` form; `|| { echo no >&2; continue; }` is the git guard's leaveGroupEnd, #699, which asks plainLeave of the group's last command.)
 export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
   && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc && u.sep !== '|'));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
@@ -2826,7 +2826,7 @@ function zshAlternationAt(s, i) {
 // off (enable -n, zsh disable), `hash -p` / `hash name=path` (rebinds a command name), zsh's functions / aliases / builtins / commands tables (`functions[echo]=:`, `read -A aliases`, `commands[echo]=path`), autoload, a sourced or eval'd text, a trap --
 // switches the rebuild off for the whole line (as does any function it defines: ctx.fns). Codex review 4 of #50; the owner chose this over chasing each name.
 export const REDEF_CMDS = new Set(['alias', 'unalias', 'enable', 'disable', 'functions', 'unfunction', 'unhash', 'hash', 'autoload', 'source', '.', 'eval', 'emulate', 'zmodload', 'trap']);
-const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
+export const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
 function noteRedef(ctx, argv, env) {
   if (!ctx.defs || ctx.defs.redef) return;
   if (argv.length && REDEF_CMDS.has(base(argv[0]))) ctx.defs.redef = true;
@@ -3043,7 +3043,7 @@ class Parser {
     // (`$((` is arithmetic, where `a > b` compares, only when it closes as `))`; else it is a subshell in a command substitution -- `$((cmd > f) )` RUNS cmd and writes f, in bash and zsh -- and its redirects count)
     const outerBrace = this.dbrace; // (a real command substitution inside a declined ${…} is commands again: its own comments and newlines are the shell's)
     this.dbrace = 0;
-    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }))); } finally { this.dbrace = outerBrace; }
+    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }), undefined, s[start] === '$' ? undefined : { psub: true })); } finally { this.dbrace = outerBrace; }
     // (#269 R19-B1, R19-F1) The proof counts raw parentheses; the shell skips a `)` inside `${…}`, a heredoc body or a comment of a nested `$( )`. When the parser
     // closed the construct anywhere else than where the proof did, the proof read a different text than the shell runs: refused (`$(( ${x:-0))} + $'$(cmd)' ))`).
     if (arithAt >= 0 && this.i !== start + arithAt) this.markRefused(REFUSED_ARITH);
@@ -3379,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -3729,8 +3729,9 @@ class Parser {
         endSeg(this.i);
         if (nx !== '|') this.markClosedOut(closed);
         if (closed !== undefined) { this.pipeStart = Math.min(this.lastClosePS, this.pipeStart); if (nx !== '|') { this.pipeHead = Math.min(this.lastClosePH, this.pipeHead); this.pipeLead = this.lastClosePL; } }
-        if (nx !== '|' && closed !== undefined && pl) pl.bad = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
-        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = true; } // (#662)
+        if (nx !== '|' && closed !== undefined && pl) pl.bad = pl.unplaced = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
+        if (nx !== '|' && closedSeg) closedSeg.pipedAfter = true; // (#1366: this stage feeds a later one, see plLast)
+        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) { pl.bad = true; if (pl.segs.length) pl.segs[pl.segs.length - 1].pipedAfter = true; } } // (#662; #1366 R1-F1: a `|` after a word-less group or glob word still feeds a later stage from the pipeline's last one)
         if (nx !== '|') this.markPipe(this.pipeHead); // (#352 R11-F1: the stage before a `|` ran in a subshell, whatever stage comes after it)
         if (nx === '|') { lastSep = '||'; this.i += 2; }
         else if (nx === '&') { lastSep = '|'; this.i += 2; }
@@ -3860,7 +3861,24 @@ class Parser {
   // (#662: the pipeline record, on the command of the LAST stage: pipeRec = { from: the ctx.out index where the pipeline began (its first stage's substitutions are inside), stages: the commands each stage emitted, ops: the operators as written
   // (`|` or `|&`), wrapped: a stage had a wrapper stripped (command / env / nohup / exec / time ...), pending: false }. Attached once the pipeline has closed and every stage is finished. None when the parser cannot tell: a stage waiting for
   // a heredoc, a group / subshell stage, a last stage that emitted anything but one command. Not enumerable.)
+  // (#1366: the command of the LAST stage of a pipeline whose earlier stages the pipeline record cannot place (a group or subshell stage in front: `(a; b) | git grep …`): pipeLast = true. Only the order of the stages is
+  // unknown there, never what follows the last stage: it is a stage that no `|` / `|&` came after (pipedAfter), alone in its pipeline (it emitted one command), with no heredoc or subshell tail or loop closer behind the record (unplaced).
+  // The last stage prints on the shell's own stdout; the unplaced stages before it only feed it. Not enumerable; pipeRec stays the proof of a fully placed pipeline.)
+  plLast(pl) {
+    if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
+    const last = pl.segs[pl.segs.length - 1];
+    if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
+    // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
+    // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
+    // R6-B1: the letters anywhere, no word boundary: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`); removing one never splits these letters)
+    this.ctx.hasCoproc ??= /coproc/.test((this.ctx.rootSrc ?? '').replace(/\\\r?\n/g, ''));
+    if (this.ctx.hasCoproc) return;
+    const c = this.ctx.out[last.span[0]];
+    if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });
+  }
+
   plDone(pl) {
+    this.plLast(pl);
     if (pl.attached || !pl.closed || pl.bad || pl.segs.length < 2 || pl.ops.length !== pl.segs.length - 1) return;
     if (!pl.segs.every((x) => x.span !== undefined && x.pending === 0 && !x.pipeOut && !x.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')')))) return;
     const last = pl.segs[pl.segs.length - 1];
@@ -4070,7 +4088,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition)
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}), ...(kind === 'brace' || kind === 'cbrace' ? { group: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition; group: a `{ }` group, the one record that tells it from an if / else / elif block, which shares kind 'blk' and the `||` after it: R1-B1)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);
@@ -4177,7 +4195,8 @@ class Parser {
   // (#352 R8-F2: op = the operator that came before the subshell, { sep, afterClose }: a walk applies the may-not-run rule for it when it enters the subshell, so what it saves is settled.
   // A substitution takes the operator of the command it is in (lexOp); anything else, none known: `;`, which trusts nothing.)
   // (holds: a substitution, which runs under the operator of the command it is in: its commands carry that operator, see emit: up. R9-F2: a may-skip mark still owed at this level is part of the operator)
-  inGroup(fn, opIn) {
+  // (#1356: extra = marks added to this level's `up` entry; a process substitution `<( )` / `>( )` / zsh `=( )` passes `psub: true`, which no command substitution, subshell or text carries: the one record that tells a reader running beside its host command from a substitution the host waits for)
+  inGroup(fn, opIn, extra) {
     let op = opIn ?? this.lexOp?.() ?? { sep: ';', afterClose: false };
     const saved = this.ctx.grp;
     const savedUp = this.ctx.up;
@@ -4186,7 +4205,7 @@ class Parser {
     if (op.sep === '&&' && !op.afterClose && owed && relLevel(owed, saved, owed.depth) === 'same') op = { sep: op.sep, afterClose: true, lead: op.lead };
     this.ctx.grp = [...saved, id];
     this.ctx.grpOps.set(id, op);
-    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub' }];
+    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub', ...extra }];
     try { return fn(); } finally { this.ctx.grp = saved; this.ctx.up = savedUp; }
   }
 

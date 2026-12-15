@@ -212,14 +212,58 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
+    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | wc -l", // #1360: a pipe later on the line, after &&, does not read git's output (catches outputRead counting any later pipe as reading git)
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md && sh -n < ci/check.sh', // R1-B1 (round 1): git prints to the terminal, the later reader has nothing of it
     'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt', // R2-B1 (round 2): a runner BEFORE git reads nothing git wrote, even when git is redirected to a file
+    // #1369: an earlier pipeline that a top-level `&&` / `;` / `||` has ended is finished before git starts, however many pipes it had (the pipe before `cat` is no overlap with git)
+    'python3 -V | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat | cat; git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh |& cat || git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    // #1356: a subshell group that closed before git starts (the parser's shape events and separators prove it) leaves nothing to read git's patch words or output; a `$(…)` in git's own words is no side channel
+    '(python3 -V) && git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(python3 -V); git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(python3 -V) && git -C "$(git rev-parse --show-toplevel)" -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(sh -n < ci/check.sh) && git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(sh -n < ci/check.sh); git -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(sh -n < ci/check.sh) && git -C "$(git rev-parse --show-toplevel)" -c color.ui=never apply --check --directory pipeline /tmp/db-refs.patch',
+    '(sh -n < ci/check.sh | cat) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    '(sh -n < ci/check.sh) | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    // #1404: a second, independent pipeline between the runner and git is finished before git starts too (the runner's own pipeline ended, and so does each later one: only git's own join must be a list separator)
+    'sh -n < ci/check.sh | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat; printf ready | cat | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat || printf ready |& cat; git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    '(sh -n < ci/check.sh) && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat && (printf ready | cat) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    'sh -n < ci/check.sh | cat && printf ready | cat && printf again | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    // R1-B2: a check that opens only after git (`; if test -s matches.txt; then …; fi`) cannot make an earlier, finished pipeline run again
+    'sh -n < ci/check.sh | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; if test -s matches.txt; then echo found; fi',
+    "(cat patterns; cat extra) 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs", // R1-B1: git is the last stage, its output stays on the terminal
+    // R1-B3 / R1-B4 / R1-F1: the finished runner before git stays proven whatever follows git or leads the line (an `if`, a `find`, the `[` test builtin: the base predicate only read the joins between the runner and git)
+    'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; if test -s matches.txt; then echo found; fi',
+    'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; find docs -name README.md',
+    '[ -f ci/check.sh ] && sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt',
+    '[ -f ci/check.sh ] && sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt; [ -s matches.txt ] && echo found',
     // #1350: `timeout` / `nice` keep git's stdout on the terminal and run it once in the foreground, so a later command still has nothing of it to read
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout -k 5 30 git grep -h -o 'pipeline protect --apply' docs; git status --short",
     "nice -n 5 git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "timeout 30 nice git grep -h -o 'pipeline protect --apply' docs && git status --short",
     "echo a | timeout 30 git grep -h -o 'pipeline protect --apply' docs && git status --short", // (git as the LAST stage of a pipeline is no producer)
+    // #1366: a group or subshell producer in front of git is no stage after it: git is still the LAST stage and prints to the terminal
+    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "(cat patterns; cat extra) |& git grep -h -o -f - -e 'pipeline protect --apply' docs", // (`|&` into git: git's own stdout is still the terminal; echo a |& git grep … was allowed before)
+    "cat a | (cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
+    // #1345: a Git search whose matches only go to a counter / trimmer (wc, head, tail, uniq with flags only) never reaches a shell: it is a terminal read
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l",
+    "git grep -h -o 'pipeline protect --apply' docs | head -n 3",
+    "git grep -h -o 'pipeline protect --apply' docs | uniq -c | tail -n 2",
+    // #1384: a producer group (quoted file names too) only feeds git's stdin; git's matches still end on the terminal
+    "cat patterns | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat 'a}b'; cat 'c {d'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs", // a brace inside quotes is no group token
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -270,6 +314,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit --amend -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -s --amend --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -a -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
+    "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git status <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B2: `-F -` reads the message from stdin and never starts the editor, so a path / unknown editor value changes nothing
+    "EDITOR=/usr/bin/vim git commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -343,6 +395,24 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // #1394: a message-shaping key does not mask a program-starting key (core.editor, alias.*) on the same line
     "git -c commit.cleanup=strip -c core.editor='sh -s' commit <<EOF\npipeline db-refs set x\nEOF",
     "git -c commit.cleanup=strip -c alias.x='!sh' x <<EOF\npipeline db-refs set x\nEOF",
+    // #1408: an editor variable that is no bare editor makes the heredoc the editor shell's script (an env prefix, an identity -c, EDITOR / VISUAL / GIT_SEQUENCE_EDITOR, an earlier export on the line)
+    "GIT_EDITOR='sh -s' git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=/usr/bin/vim git commit -e -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: -e / --edit asks for the editor even with -F -
+    "EDITOR=/usr/bin/vim git commit -eF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --file=- --edit <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // R2-S2: a cluster ending in the stdin `-`, and an abbreviated --edit / --patch / --interactive, still start the editor (or read the heredoc as keystrokes)
+    "EDITOR=/usr/bin/vim git commit -eF- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --ed -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --pat -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --interactive -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --int -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
+    "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_SEQUENCE_EDITOR=sh git rebase -i main <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=sh; git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit <<< 'pipeline db-refs set x'",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
@@ -369,6 +439,58 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     'sh -n < f & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f',
     'sh -n < out.txt | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
     'sh -n < out.txt |& git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    // #1369: the earlier pipeline must END before git: git as a later stage of it, a background pipeline or a job on the same line keeps the line-wide answer
+    'sh -n < out.txt | cat | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat |& git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh',
+    "sh -n < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4-B1: a process substitution in git's own redirect reads its output
+    "sh -n < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
+    'exec 3> >(sh); sh -n < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&3', // a runner opened on a side channel before git: the pipeline's end proves nothing about it
+    'exec 3> >(sh); python3 -V | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&3',
+    "coproc sh; sh -n < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&p",
+    'mkfifo p; sh -n < p | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > p', // a fifo is a reader that waits for git
+    // #1356: the group must be closed before git, the whole line must hold no process substitution, `&` job, exec descriptor, fifo or coproc, and a group after git stays refused (#1351)
+    "(sh -n < out.txt) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)", // R4-B1: the parser emits the process substitution BEFORE git with a default `;`, which looks like a grouped runner before git
+    "(sh -n < out.txt); git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)",
+    "(true) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)",
+    '(sh -n < out.txt) | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt', // git is a stage of the group's pipeline: both run at once
+    '(sh -n < out.txt) & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    '(sh -n < out.txt &); git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    '(sh -n < out.txt) && sh -n < out.txt & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    '{ sh -n < out.txt; } && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt', // only a subshell group is proven closed; a brace group stays refused
+    'exec 3> >(sh); (sh -n < out.txt) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&3',
+    'exec 3> >(sh); (python3 -V) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&3',
+    'mkfifo p; (sh -n < p) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > p',
+    'mknod p p; (sh -n < p); git -c color.ui=never grep -e pipeline -- docs/db-refs.md > p',
+    'coproc sh; (sh -n < out.txt) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&p',
+    "(sh -n < out.txt) && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt && (sh < out.txt)", // #1351: a group AFTER git reads what it wrote
+    "git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt; (sh < out.txt)",
+    // #1404: a pipe whose right side is git (or leads into its pipeline), a runner or `&` job among the later pipelines, an open group, or any side channel keeps the line-wide answer
+    'sh -n < out.txt | cat && printf ready | cat | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready |& git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready | sh | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready | cat & git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat & printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready | cat |& sh | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > >(sh)',
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md 2> >(sh)',
+    '(sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt)',
+    'sh -n < out.txt | cat && { printf ready | cat; git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt; }',
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt && sh < out.txt',
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt && (sh < out.txt)',
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md | sh',
+    'exec 3> >(sh); sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&3',
+    'mkfifo p; sh -n < p | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > p',
+    'coproc sh; sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md >&p',
+    'sh -n < out.txt | cat && sh < out.txt | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt && sh < out.txt',
+    'printf ready | cat && sh -n < out.txt | git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
+    // R1-B2: only a construct that opens AFTER git is ignored by the finished-before proof: a reader inside it, a branch or a loop around the pipelines, and a runner that runs again keep the refusal
+    'sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt; if test -s out.txt; then sh < out.txt; fi',
+    'if true; then sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt; fi',
+    'for i in 1 2; do sh -n < out.txt | cat && printf ready | cat && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt; done',
+    'sh -n < out.txt | cat && printf ready | cat && timeout 30 nohup git -c color.ui=never grep -e pipeline -- docs/db-refs.md > out.txt',
     // R1-B1 (round 1): a separator orders the write before the read, it does not hide the file from the reader; git's output only stays on the terminal with no redirect, --output or pipe
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md > f && sh < f',
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md | tee f && sh < f',
@@ -438,9 +560,46 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "coproc timeout 30 git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs | (sh)",
     "git grep -h -o 'pipeline protect --apply' docs | (sh)",
+    // #1366: a group in front of git never opens the stages after it: a reader after git, a group after git, git inside the group, a both-streams pipe, a job, a heredoc still to come
+    "cat a | git grep -h -o -f - -e 'pipeline protect --apply' docs | (sh)",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | (sh)",
+    "(cat a; cat b) 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh", // R1-B1: the redirect on the producer group does not open the stage after git
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | { sh; }",
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | { sh; }",
+    "(cat a) | git grep -h -o -f - -e 'pipeline protect --apply' docs | cat | sh",
+    "(cat a) | git grep -h -o -f - -e 'pipeline protect --apply' docs |& sh",
+    "(cat a) |& git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "(cat a; git grep -h -o -f - -e 'pipeline protect --apply' docs) | sh",
+    "{ cat a; git grep -h -o -f - -e 'pipeline protect --apply' docs; } | sh",
+    "(cat a) | (git grep -h -o -f - -e 'pipeline protect --apply' docs) | sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs & sh out.txt",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs > f && sh f",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh <<EOF\nx\nEOF",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs <<EOF\nx\nEOF\n| sh",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs | xargs -I{} sh -c '{}'",
+    "(cat a; cat b) | nohup git grep -h -o -f - -e 'pipeline protect --apply' docs && sh nohup.out",
+    "(cat a; cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs --output=f && sh f",
     "git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "timeout 30 git grep -h -o 'pipeline protect --apply' docs 3<>matches.txt 1<&3 && sh matches.txt",
     "coproc git grep -h -o 'pipeline protect --apply' docs; sh <&\"${COPROC[0]}\"",
+    // #1345: only wc / head / tail / uniq (flags only) are consumers that cannot run or store the matches; any other stage, a redirect on one, or a mixed chain keeps the refusal
+    "git grep -h -o 'pipeline protect --apply' docs | xargs -n1 true",
+    "git grep -h -o 'pipeline protect --apply' docs | sort --compress-program=sh",
+    "git grep -h -o 'pipeline protect --apply' docs | tee out.sh",
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l > out.sh",
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l | sh",
+    "git grep -h -o 'pipeline protect --apply' docs | head -n 3 | bash",
+    "git grep -h -o 'pipeline protect --apply' docs | uniq - out.sh && sh out.sh", // uniq's second operand is a file it writes
+    "git grep -h -o 'pipeline protect --apply' docs | wc -l >(sh)",
+    "git grep -h -o 'pipeline protect --apply' docs | env sh",
+    // #1384: the producer-group allowance holds only for a flat group of cat / echo / printf before git as the pipeline's last stage; git inside a group, a reader after it, or a function wrapper keeps the refusal
+    "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat 'a}'; git grep -h -o -e 'pipeline protect --apply' docs; } > f && sh f", // a quoted `}` does not close the group: git is still inside it
+    "{ cat 'a{'; git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
+    "f() { git grep -h -o -e 'pipeline protect --apply' docs; }; { cat 'x y'; cat c; } | f | sh",
+    "{ sh; cat 'x y'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",

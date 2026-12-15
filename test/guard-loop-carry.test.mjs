@@ -648,7 +648,7 @@ test('C: a branch switch in a directory the walk cannot name makes the tracked b
 
 // D: in a loop body a cd / switch followed by a plain `|| exit 1` is proven (the exit leaves when the move failed), so the commands after it in the SAME body run where the cd went: `for d in …; do cd d || exit 1; git push origin HEAD;
 // cd ..; done` was refused (the next `;` forgot the move). The move is still unknown once the body is left (a break / continue before the cd skips it, a loop over no words), and the next iteration still starts where the body ended.
-// (`|| continue` / `|| break` are the next test, #694; the `|| { …; exit 1; }` group form stays refused in a loop text, #699.)
+// (`|| continue` / `|| break` are the next test, #694; the inert `|| { echo no >&2; exit 1; }` group form is the #699 test below; any other group stays refused in a loop text.)
 test('D: a plain `|| exit` after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
   const H = `${PB} origin HEAD`;
@@ -709,7 +709,7 @@ test('#1055: a coprocess / subshell exit after a cd at the end of a loop body do
 });
 
 // #694: the same proof for a plain `|| continue` / `|| break` of that loop (shell-parse's plainLeave, one rule with the plain exit): it leaves the body before its next command. Proven for the REST OF THAT BODY only: not after the loop,
-// not for the next iteration, not when an early break / continue may skip the cd. The failure-group form `|| { …; exit 1; }` / `|| { …; continue; }` stays refused in a loop text (#699): the deny rows pin it.
+// not for the next iteration, not when an early break / continue may skip the cd. Only the inert failure-group form `|| { echo no >&2; continue; }` is read too (#699, below): the deny rows here pin every other group as refused.
 // (The issue's `cd "$d"` form over a loop of literal words is read word by word: see the next-but-one test. `|| return` in a function stays refused: a text that defines a function makes the guard forget its state before every command.)
 test('#694: a plain continue / break after a cd / switch in a loop body keeps it known for the rest of that body only', () => {
   const sub = { 'sub1/x': '', 'sub2/x': '' };
@@ -863,6 +863,12 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     ['cd "$d" 2>/dev/null || break', loop('cd "$d" 2>/dev/null || break')],
     ['cd "$d" 2>/dev/null || exit 1', loop('cd "$d" 2>/dev/null || exit 1')],
     ['cd "$d" 2>>cd.err || continue', loop('cd "$d" 2>>cd.err || continue')],
+    // (#1385: a quoted file name of the stderr redirect is the same redirect; its quotes are no mark of a literal operand)
+    ["cd \"$d\" 2>>'cd.err' || continue", loop("cd \"$d\" 2>>'cd.err' || continue")],
+    ['cd "$d" 2>>"cd.err" || continue', loop('cd "$d" 2>>"cd.err" || continue')],
+    ["cd \"$d\" 2> 'cd.err' 2>&1 || continue", loop("cd \"$d\" 2> 'cd.err' 2>&1 || continue")],
+    // (several blanks between the redirects: the whole run is cut with each redirect, not one blank)
+    ["cd \"$d\" 2>>'cd.err'   2>&1 || continue", loop("cd \"$d\" 2>>'cd.err'   2>&1 || continue")],
     ['cd "$d" 2>&1 || continue', loop('cd "$d" 2>&1 || continue')],
     ['cd -- "$d" 2>/dev/null || continue', loop('cd -- "$d" 2>/dev/null || continue')],
     ['cd sub1 2>/dev/null || continue (a literal operand)', loop('cd sub1 2>/dev/null || continue')],
@@ -916,6 +922,12 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     // (#1378 R3-B1: a `>` inside a quoted word of the cd is no redirect: the cd's text is read with no redirect cut, so the quote after it still marks `$d` as literal)
     ['a quoted > then a single-quoted operand', loop(`cd "archive>"'$d' || continue`), BRANCH],
     ['a quoted > then a backslashed operand', loop('cd "a>"\\$d || continue'), BRANCH],
+    // (#1385: only the redirects' own tail is cut: a quoted operand still marks `$d` as literal, and a quoted target must be the plain file name the parser read)
+    ["a single-quoted operand and a single-quoted stderr file", loop("cd '$d' 2>>'cd.err' || continue"), BRANCH],
+    ["a quoted > then a single-quoted operand and a quoted stderr file", loop("cd \"archive>\"'$d' 2>>'cd.err' || continue"), BRANCH],
+    ["a quoted stderr file that expands", loop("cd \"$d\" 2>>'$x' || continue"), BRANCH],
+    ["a quoted stderr file with a blank", loop("cd \"$d\" 2>>'a b' || continue"), BRANCH],
+    ["a stderr file with a quote inside its name", loop("cd \"$d\" 2>>c'd'.err || continue"), BRANCH],
   ]) {
     denies(what, line, files, reason);
     denies(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files }, reason);
@@ -923,6 +935,109 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
   // (#1378 R1-B3: only the names a cd reads are pinned; a harmless second loop over an unknown variable beside it is judged as on main, which allows it)
   const echoLoop = 'for label in "$LABEL"; do echo "$label"; done';
   allows('an unrelated echo loop beside the cd loop', `for d in sub1 sub2; do cd "$d" || continue; pwd; cd ..; done; ${echoLoop}`, files);
+});
+
+// #699: the failure-group form of the leave, `cd D || { echo no >&2; exit 1; }` (and `continue` / `break`), in a loop body, is read like the plain `cd D || exit 1` / `|| continue` / `|| break` of #694 / #1378 when the group is flat and its
+// handler commands are inert (echo / printf to stderr or /dev/null, true, :) up to the one leaving command. Catches: the everyday `for d in …; do cd "$d" || { echo no >&2; continue; }; git push origin HEAD; cd ..; done` was refused
+// ("cannot determine the current branch": the parser gives a loop text no shape events, so the group's exit proved nothing) while the one-word `|| exit 1` form was allowed. Every other group (a push, a switch, a nested group,
+// a background / piped / subshell exit, a file write) keeps today's reading: the deny rows pin the holes four review rounds of #1026 found.
+test('#699: an inert `|| { …; exit 1 | continue | break; }` group after a cd in a loop body keeps the cd known for the rest of that body only', () => {
+  const H = `${PB} origin HEAD`;
+  const files = { 'sub1/x': '', 'sub2/x': '', '/work/other/.keep': '' };
+  const loop = (cd, words = 'sub1 sub2', rest = `${H}; cd ..`) => `for d in ${words}; do ${cd}; ${rest}; done`;
+  for (const [what, line] of [
+    // (the issue's line, then the jumps, the loop-variable form and the stderr-only redirect rule of #1378)
+    ['#699 the issue line: cd sub1 || { echo no >&2; exit 1; }', loop('cd sub1 || { echo no >&2; exit 1; }')],
+    ['#699 group ending in continue', loop('cd sub1 || { echo no >&2; continue; }')],
+    ['#699 group ending in break', loop('cd sub1 || { echo no >&2; break; }')],
+    ['#699 cd "$d", group ending in continue', loop('cd "$d" || { echo no >&2; continue; }')],
+    ['#699 cd "$d", group ending in break', loop('cd "$d" || { echo no >&2; break; }')],
+    ['#699 cd "$d", group ending in exit 1', loop('cd "$d" || { echo no >&2; exit 1; }')],
+    ['#699 cd "$d" 2>/dev/null, group ending in continue', loop('cd "$d" 2>/dev/null || { echo no >&2; continue; }')],
+    ['#699 a printf handler to stderr', loop('cd "$d" || { printf "no %s\\n" "$d" >&2; continue; }')],
+    ['#699 a handler of two echoes', loop('cd sub1 || { echo no >&2; echo again >/dev/null; exit 1; }')],
+    ['#699 a handler of true / : then break', loop('cd sub1 || { true; :; break; }')],
+    ['#699 a one-command group ending in continue', loop('cd sub1 || { continue; }')],
+    ['#699 the group on its own lines', loop('cd sub1 || {\n echo no >&2\n continue\n}')],
+  ]) {
+    allows(what, line, files);
+    allows(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files });
+  }
+  // (cwd /work/other is a repository on main; /work/repo is on agent/x: a push judged in /work/repo is allowed, one judged where the failed cd left the shell is refused)
+  const at = (cmd) => evaluateGitCommand(cmd, {
+    cwd: '/work/other', home: '/home/u', currentBranch: (d) => (unwin(d).startsWith(GIT_ROOT) ? 'agent/x' : MAIN), pushDestination: () => null, issueLabels: () => [], realpath: (p) => p, ...fakeFs('/work/other', { [`${GIT_ROOT}/.keep`]: '', [`${GIT_ROOT}/sub/.keep`]: '', '/work/other/.keep': '' }),
+  });
+  const denied = (what, line, reason) => {
+    const r = at(line);
+    assert.equal(r.decision, 'deny', `${what}: allowed`);
+    assert.match(r.reason, reason, `${what}: ${r.reason}`);
+  };
+  const R = GIT_ROOT;
+  const DENY = /cannot determine the current branch|pushing to main is blocked|only known at run time/; // (the reason is not the point of these rows: the push is refused)
+  const rest = (cd, tail = `${H}; echo hi`) => `for d in a; do ${cd}; ${tail}; done`;
+  // (the proof is for the rest of that body: the push after done, and one at the top of the next iteration, meet the place the failed cd leaves)
+  for (const [what, line, reason] of [
+    ['#699 push after done', `${rest(`cd ${R} || { echo no >&2; exit 1; }`, 'echo hi')}; ${H}`, BRANCH],
+    ['#699 push after done, group ending in continue', `${rest(`cd ${R} || { echo no >&2; continue; }`, 'echo hi')}; ${H}`, BRANCH],
+    ['#699 push after done, group ending in break', `${rest(`cd ${R} || { echo no >&2; break; }`, 'echo hi')}; ${H}`, BRANCH],
+    ['#699 an early break may skip the cd: push after done', `for d in a; do [ -e stop ] && break; cd ${R} || { echo no >&2; continue; }; echo hi; done; ${H}`, BRANCH],
+    ['#699 an early continue may skip the cd: push after done', `for d in a; do [ -d x ] || continue; cd ${R} || { echo no >&2; exit 1; }; echo hi; done; ${H}`, BRANCH],
+    ['#699 the group last in the body, an early break before it: push after done', `for d in a; do [ -e stop ] && break; cd ${R} || { echo no >&2; break; }; done; ${H}`, BRANCH],
+    ['#699 next iteration starts where the body ended: cd other', `for d in a b; do ${H}; cd /work/other || { echo no >&2; exit 1; }; done`, DENY],
+    ['#699 next iteration starts where the body ended: cd other, continue', `for d in a b; do ${H}; cd /work/other || { echo no >&2; continue; }; done`, DENY],
+    // (a cd inside the group does not prove the body's: only the plain leave after a plain cd does)
+    ['#699 the cd of a switch: only a cd is read, the switch group stays refused', `for b in a b; do git switch agent/x || { echo no >&2; continue; }; ${H}; done`, DENY],
+    // (the handler is not inert: a push inside it runs where the cd FAILED, on main here, whatever the cd did when it worked)
+    ['#699 a push inside the handler', rest(`cd ${R} || { echo no >&2; ${H}; exit 1; }`, 'echo hi'), DENY],
+    ['#699 pwd then a push inside the handler', rest(`cd ${R} || { pwd; ${H}; continue; }`, 'echo hi'), DENY],
+    ['#699 a switch in the handler, then break', rest(`cd ${R} || { echo no >&2; ${SWITCH_MAIN}; break; }`), DENY],
+    ['#699 a cd in the handler, then continue', rest(`cd ${R} || { echo no >&2; cd /work/other; continue; }`), DENY],
+    // (a handler that writes a file or runs a command keeps today's reading: the directory is unknown after it)
+    ['#699 a log write in the handler', rest(`cd ${R} || { echo x >> log; exit 1; }`), DENY],
+    ['#699 pwd in the handler', rest(`cd ${R} || { pwd; exit 1; }`), DENY],
+    ['#699 a printf -v assignment in the handler', rest(`cd ${R} || { printf -v d x; exit 1; }`), DENY],
+    ['#699 an assigning expansion in the handler', rest(`cd ${R} || { echo \${d:=x}; exit 1; }`), DENY],
+    ['#699 a command substitution in the handler', rest(`cd ${R} || { echo $(pwd); exit 1; }`), DENY],
+    // (the leaving command may not leave: in the background, in a pipeline, in a subshell, a wrapper, a redirect, a count, joined by &&)
+    ['#699 exit in the background', rest(`cd ${R} || { echo no >&2; exit 1 & }`), DENY],
+    ['#699 a pipeline as the last command', rest(`cd ${R} || { echo no >&2; echo x | exit 1; }`), DENY],
+    ['#699 exit piped on', rest(`cd ${R} || { echo no >&2; exit 1 | cat; }`), DENY],
+    ['#699 a subshell exit inside the group', rest(`cd ${R} || { echo no >&2; ( exit 1 ); }`), DENY],
+    ['#699 a $( ) exit inside the group', rest(`cd ${R} || { echo no >&2; $( exit 1 ); }`), DENY],
+    ['#699 a bash -c exit inside the group', rest(`cd ${R} || { echo no >&2; bash -c "exit 1"; }`), DENY],
+    ['#699 a nested group', rest(`cd ${R} || { echo no >&2; { exit 1; }; }`), DENY],
+    ['#699 a nested if', rest(`cd ${R} || { echo no >&2; if true; then exit 1; fi; }`), DENY],
+    ['#699 an if instead of a group', rest(`cd ${R} || if true; then echo no >&2; exit 1; fi`), DENY],
+    ['#699 a process substitution in the handler', rest(`cd ${R} || { echo <(${H}); exit 1; }`), DENY],
+    ['#699 a cd in an inner loop is proven for the inner body only', `for d in a b; do for e in c; do cd ${R} || { echo no >&2; continue; }; ${H}; done; ${H}; done`, BRANCH],
+    ['#699 a command wrapper before the exit', rest(`cd ${R} || { echo no >&2; command exit 1; }`), DENY],
+    ['#699 a coproc exit', rest(`cd ${R} || { echo no >&2; coproc exit 1; }`), DENY],
+    ['#699 the group does not end in a leave', rest(`cd ${R} || { echo no >&2; true; }`), DENY],
+    ['#699 a handler line joined by &&', rest(`cd ${R} || { echo no >&2 && exit 1; }`), DENY],
+    ['#699 a handler line joined by ||', rest(`cd ${R} || { echo no >&2 || exit 1; }`), DENY],
+    ['#699 a redirect on the exit', rest(`cd ${R} || { echo no >&2; exit 1 2>/dev/null; }`), DENY],
+    ['#699 a redirect on the closer', rest(`cd ${R} || { echo no >&2; exit 1; } < f`), DENY],
+    ['#699 the group in the background', rest(`cd ${R} || { echo no >&2; exit 1; } &`), DENY],
+    ['#699 the group piped on', rest(`cd ${R} || { echo no >&2; exit 1; } | cat`), DENY],
+    ['#699 the group followed by ||', rest(`cd ${R} || { echo no >&2; exit 1; } || true`), DENY],
+    // (R1-B1: an `if` / `else` / `elif` arm after || shares the brace group's level record, its sep and, with the keyword alone on a line, a bare first command: a false condition skips the break, so the push runs where the failed cd left the shell)
+    ['#699 R1-B1 an if after || with its condition and break on their own lines', rest(`cd ${R} || if\ntrue\nthen\nfalse\nbreak\nfi`), DENY],
+    ['#699 R1-B1 an if after ||, the then block on its own lines', rest(`cd ${R} || if true\nthen\nfalse\nbreak\nfi`), DENY],
+    ['#699 R1-B1 an else arm after || on its own line', rest(`cd ${R} || if false; then echo x; else\nfalse\nbreak\nfi`), DENY],
+    // (R1-B2: the exit of a multi-line coprocess ends the child only; the parent loop goes on where the cd failed)
+    ['#699 R1-B2 a coproc group on its own lines', rest(`cd ${R} || coproc {\necho err\nexit 1\n}`), DENY],
+    ['#699 continue 2 leaves an outer loop, not this body', rest(`cd ${R} || { echo no >&2; continue 2; }`), DENY],
+    ['#699 exit with two words', rest(`cd ${R} || { echo no >&2; exit 1 2; }`), DENY],
+    ['#699 a PATH assigned on the line makes echo no data command', `PATH=/work/other:$PATH; ${rest(`cd ${R} || { echo no >&2; exit 1; }`)}`, DENY],
+    ['#699 the cd not first of its list', rest(`true && cd ${R} || { echo no >&2; exit 1; }`), DENY],
+    ['#699 the cd negated', rest(`! cd ${R} || { echo no >&2; exit 1; }`), DENY],
+    ['#699 the cd redirected beyond stderr', rest(`cd ${R} >out || { echo no >&2; exit 1; }`), DENY],
+  ]) denied(what, line, reason);
+  // (continue / break outside a loop leave nothing)
+  denied('#699 continue outside a loop', `cd ${R} || { echo no >&2; continue; }; ${H}`, BRANCH);
+  denied('#699 break outside a loop', `cd ${R} || { echo no >&2; break; }; ${H}`, BRANCH);
+  // (a group that is not read still answers as on main: allowed where main allows)
+  allows('#699 a log-writing exit handler, the push names another worktree', `for d in a b; do cd ${R} || { echo x >> log; exit 1; }; done; git -C /work/repo2 ${PUSH} origin HEAD`, { '../repo2/.keep': '' });
 });
 
 // #569 pin (passes on main by design: the loop rule and #647 already hold it): an eval'd file that itself evals a file inside a literal loop does not hand its switch to the caller (the loop may have broken out first);

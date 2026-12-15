@@ -849,7 +849,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const disk = ctx.readText(P);
       // a source that is not on disk and that nothing on the line writes cannot be copied: that write fails and changes nothing (the same reading as for a script that is missing)
       const present = { ...w, files: w.files.filter((x) => ctx.readText(x) !== null || ctx.api.existsSync(x) || writtenTo(ctx.frames, x, { exists: (y) => ctx.api.existsSync(y), readText: ctx.readText, ignoreUnmodelled: true }) !== null) };
-      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q));
+      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q), ctx.api.existsSync(P));
       if (cands === null) return `the command writes ${P}, a file that can declare hooks, with content only known when it runs, so it cannot be compared with the file`;
       for (const after of cands) {
         const why = hooksDifference(kind, typeof disk === 'string' ? disk : '', after, P, variantsOf(after).some((x) => /hooks/i.test(x)));
@@ -3819,13 +3819,28 @@ function quoteLevels(text) {
   const stack = []; // [kind, start, paren depth]
   let escaped = -1; // the last character a `\` escaped
   let closed = -1; // the last `)` that closed a `$(`
+  let joined = -2; // the last character of the last `\<newline>` (or `\<CR><LF>`) seen, and where its run of them began
+  let joinFrom = -2;
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
     const ch = text[i];
     const kind = top?.[0];
     if (kind === "'") { if (ch === "'") stack.pop(); continue; }
-    if (ch === '\\') { if (i + 1 < text.length) level[i + 1] = level[i]; escaped = ++i; continue; }
+    if (ch === '\\') {
+      // (#1399: bash removes `\<newline>`, so it escapes nothing: a `#` after it is judged by the character before the backslash, see `before` below)
+      const nl = text[i + 1] === '\n' ? 1 : text[i + 1] === '\r' && text[i + 2] === '\n' ? 2 : 0;
+      if (nl) {
+        if (joined !== i - 1) joinFrom = i;
+        for (let k = 1; k <= nl; k++) level[i + k] = level[i];
+        i += nl;
+        joined = i;
+        continue;
+      }
+      if (i + 1 < text.length) level[i + 1] = level[i];
+      escaped = ++i;
+      continue;
+    }
     if (kind === '"' && ch === '"') { stack.pop(); continue; }
     if (kind === '`' && ch === '`') { stack.pop(); continue; }
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
@@ -3833,7 +3848,8 @@ function quoteLevels(text) {
     if (kind === '"') continue;
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
     // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
-    if (ch === '#' && (i === 0 || (escaped !== i - 1 && closed !== i - 1 && /[\s;&|()]/.test(text[i - 1])))) {
+    const before = joined === i - 1 ? joinFrom - 1 : i - 1; // the character that precedes this one once every `\<newline>` is removed (-1: none)
+    if (ch === '#' && (before < 0 || (escaped !== before && closed !== before && /[\s;&|()]/.test(text[before])))) {
       const end = text.indexOf('\n', i);
       const tick = kind === '`' ? text.indexOf('`', i) : -1;
       const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
@@ -4331,6 +4347,7 @@ function findDbRefsWrite(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, DB_REFS_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4404,7 +4421,8 @@ const bisectRunInner = (argv) => {
   const allowed = (v) => {
     const head = v[0];
     if (!head || head.includes('/')) return false;
-    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|host)/.test(w)));
+    // (#1374: only rg's program-taking options, `--pre` and `--hostname-bin` with or without `=value`, refuse; `--pretty` and `--pre-glob` run nothing)
+    return (head === 'git' && namesOnly(v)) || ['grep', 'egrep', 'fgrep'].includes(head) || (head === 'rg' && !v.some((w) => /^--(?:pre|hostname-bin)(?:=|$)/.test(w)));
   };
   return allowed(words) && allowed(inner) ? inner : null;
 };
@@ -4417,6 +4435,38 @@ const PROGRAM_ENV = /^(?:GIT_(?:EDITOR|SEQUENCE_EDITOR|PAGER|EXTERNAL_DIFF|SSH|S
 const envRunsHit = (c, re) => {
   const n = baseOf(c.argv[0] ?? '');
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
+};
+// #1408: a git subcommand that can start the editor (commit, tag, merge, notes, cherry-pick, revert; rebase -i; config --edit; branch --edit-description) hands it the heredoc as stdin: with GIT_EDITOR / EDITOR / VISUAL / GIT_SEQUENCE_EDITOR set to anything but a
+// bare editor on this line (an env prefix on the command, or an earlier assignment / export / declare), `GIT_EDITOR='sh -s' git commit <<EOF`, the heredoc (or here-string) body is a script: it is matched like the alias shell's. The allow-list is small; a value built at run time, a path, a shell: unknown.
+const EDITOR_ENV = /^(?:GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL)$/;
+const PLAIN_EDITOR = /^(?:vi|vim|nvim|nano|emacs|true|code --wait|code -w)$/;
+const GIT_EDITOR_SUBS = new Set(['commit', 'tag', 'merge', 'notes', 'cherry-pick', 'revert']);
+const gitEditorSub = (argv) => {
+  let i = 1;
+  while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
+  const sub = argv[i];
+  const rest = argv.slice(i + 1);
+  // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
+  if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
+    const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
+    // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
+    const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
+    if (fromStdin && !rest.some(startsEditor)) return false;
+  }
+  return GIT_EDITOR_SUBS.has(sub)
+    || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
+    || (sub === 'config' && rest.some((a) => /^(?:-[A-Za-z]*e|--ed)/.test(a)))
+    || (sub === 'branch' && rest.some((a) => /^--ed/.test(a)));
+};
+const unknownEditor = (cmds) => cmds.some((d) => [
+  ...Object.entries(d.env ?? {}),
+  ...(d.argv ?? []).map((w) => /^([A-Za-z_]+)=([\s\S]*)$/.exec(w)).filter(Boolean).map((m) => [m[1], m[2]]),
+].some(([k, v]) => EDITOR_ENV.test(k) && !PLAIN_EDITOR.test(String(v))));
+const editorHeredocHit = (cmds, c, raw, re) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitEditorSub(c.argv) || !unknownEditor(cmds)) return false;
+  const fed = (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-' || r.op === '<<<');
+  if (!fed.length) return false;
+  return re.test(toPosix([...heredocBodies(cmds, raw), ...fed.map((r) => r.target ?? '')].join(' ')));
 };
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 // #1301 #1372: except a runner whose only argument is one print-and-exit word from an explicit per-runner allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` for bash, zsh, node, nodejs, deno, bun, python,
@@ -4460,11 +4510,54 @@ const foregroundWrapped = (c) => {
   }
   return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
 };
-// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
-const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
-// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped, backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
-const gitStaysOnTerminal = (cmds, c, raw, stdoutFile) => !stdoutFile && !['|', '&'].includes(cmds[cmds.indexOf(c) + 1]?.sep) && !pipesOut(c) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-  && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`, and #1366 the last stage after a group or subshell stage the record cannot place carries `pipeLast`: no `|` came after it)
+const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeLast !== true));
+// #1345: every stage after `c` in its pipeline is a consumer that cannot run its input as a program or write it to a file, so what `c` prints ends on the terminal. A small exact list: wc, head, tail (they only read their operands), uniq with letter flags only (its
+// second operand is a file it writes); NOT sort (--compress-program), grep, xargs, tee, sh, env, awk, sed. Read from the parser's own pipeline record (pipeRec: every stage, plain `|` only, one command per later stage), so a substitution, group or
+// wrapper in a later stage leaves the record without it and the answer false. A redirect, an assignment, a wrapper or a background flag on a consumer disqualifies it.
+const TERMINAL_CONSUMERS = new Set(['wc', 'head', 'tail', 'uniq']);
+const UNIQ_FLAGS = /^(?:-[cdDiuz]+|--(?:count|repeated|unique|ignore-case|zero-terminated))$/;
+const onlyTerminalConsumers = (cmds, c) => {
+  let k = cmds.indexOf(c) + 1;
+  if (k < 1 || cmds[k]?.sep !== '|') return false;
+  while (cmds[k + 1]?.sep === '|') k += 1;
+  const rec = cmds[k].pipeRec;
+  const at = rec?.stages?.findIndex((st) => st.includes(c)) ?? -1;
+  if (at < 0 || !rec.ops.every((o) => o === '|')) return false;
+  const later = rec.stages.slice(at + 1);
+  return later.length > 0 && later.every((st) => {
+    const d = st.length === 1 ? st[0] : null;
+    if (!d || !TERMINAL_CONSUMERS.has(d.argv[0]) || d.argv.some((w) => /[<>]\(|=\(/.test(w))) return false;
+    if (d.argv[0] === 'uniq' && !d.argv.slice(1).every((w) => UNIQ_FLAGS.test(w))) return false;
+    return Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && (d.depth ?? 0) === 0
+      && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean);
+  });
+};
+// #1384: git is the last stage of ONE pipeline whose earlier stage is a brace group of plain producers (`{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e …`): the group only feeds git's stdin, and git's own stdout stays on the terminal. Read only from the parser's records
+// (shape: the shell tokens `{` / `}`, so a brace inside quotes (`cat 'a}b'`) is none). Every brace event is one flat `{ … }` pair (no nesting, no `(`, no function: a missing shape or a `fn` / loop / trap command fails), the last pair closes right before git and git is the pipeline's last command (a plain stage:
+// no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
+const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
+const groupFeedsGit = (cmds, c) => {
+  const at = cmds.indexOf(c);
+  const sh = cmds.shape;
+  if (at < 1 || at !== cmds.length - 1 || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
+  if (sh[sh.length - 1].at !== at) return false;
+  const inGroup = (k) => { for (let e = 0; e < sh.length; e += 2) if (k >= sh[e].at && k < sh[e + 1].at) return true; return false; };
+  return cmds.every((d, k) => {
+    if (d.bg === true || d.maybeBg === true || d.wrapped === true || d.spawn === true || d.sep === '&' || d.wrapperOuts?.length || (d.depth ?? 0) !== 0 || (d.grp?.length ?? 0) !== 0) return false;
+    // (a producer's only enclosing record is its flat brace group; no other command is inside any substitution, subshell or group)
+    if (inGroup(k) ? !(d.up?.length === 1 && d.up[0].kind === 'brace') : (d.up?.length ?? 0) !== 0) return false;
+    if (SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || d.ctl?.loop || d.ctl?.fn || d.ctl?.trap) return false;
+    if (d === c) return k === at && !d.ctl?.cond;
+    // (the producers and any plain command before them; an empty argv is an assignment-only command)
+    if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
+    return d.pipe !== true && d.argv.length > 0;
+  });
+};
+// the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
+const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || groupFeedsGit(cmds, c) || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+  && (!/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
@@ -4476,19 +4569,69 @@ const outputRead = (cmds, c, raw) => {
   if (cmds.length === 1 || gitOutputAfterSetup(cmds, c, raw)) return false;
   const stdoutFile = (gitInner && (gitSub(g) !== 'grep' || g.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])))) // (`-o` is only-matching for grep, a file option for any other subcommand)
     || (c.redirects ?? []).some((r) => (WRITE_OPS.has(r.op) && (r.fd == null || String(r.fd) === '1') && !(OUTPUT_DISCARD_OPS.has(r.op) && r.target === '/dev/null')) || (r.op === '<&' && String(r.fd) === '1')); // (R3-B1: a stdout redirect to exactly /dev/null discards the output, so it is no file a later command reads; any other target, `/dev/stdout`, `/dev/fd/N`, `$…`, keeps counting; #1361: `1<&3` copies a descriptor opened elsewhere onto stdout)
-  const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile);
+  const terminal = gitStaysOnTerminal(cmds, c, raw, stdoutFile, !stdoutFile && onlyTerminalConsumers(cmds, c));
   return !terminal;
 };
 // R2-B1: whether a stdin runner on the line can read THIS command's output, for gitJoinsWords. A runner later in the same flat pipeline (every command from the git command to the runner joined by `|` / `|&`, none in a group or substitution) reads it;
 // a runner beyond a `&&` / `;` / `||`, or one before the command, does not (`git … apply --check … && python3 -V`). Any other shape (a group, a substitution, a process substitution) keeps the line-wide answer: fail closed,
 // so does a grouped command between git and the runner (R3-B1: its own `;` orders only the group)
+const JOIN_ENDS = ['', ';', '&&', '||']; // (the joins after which the command before is DONE: a newline, `;`, `&&`, `||`; `|` joins its stages, `&` starts a job)
+const SIDE_CHANNEL_HEADS = new Set(['exec', 'mkfifo', 'mknod', 'coproc', ...NAME_DISPATCHED]); // (NAME_DISPATCHED: eval, source, `.`, trap … run text in THIS shell, where they could open a descriptor or a fifo the parser never saw)
+// #1369 #1356: the ONE proof that a command BEFORE git on the line is finished when git starts, read only from the parser's records (never the raw text), shared by every earlier runner and every earlier group. It returns a test on the index of the earlier command.
+// The whole line must be proven first, or no command is finished: the parse is complete (not truncated / ctlBroken; `dynamic` only says a child runs a script file the parser cannot read, which opens nothing in this shell, but a command NAME that is an expansion may be anything, so none is allowed) and the parser gave a `shape` made only of top-level subshell groups (no brace group, `if`, loop, branch, function, trap or coproc);
+// no `&` job, no wrapped / spawned or wrapper-output command, and no side channel that lets a reader outlive its place in the text: a process substitution (the parser's `up[].psub`, which it emits BEFORE the host command with a default `;`, so `git … > >(sh)` looks like a group that closed),
+// an `exec` (a descriptor opened for later), a fifo (`mkfifo` / `mknod`) or a `coproc`. Then the text's own commands (depth 0) are cut into units, a plain command or one subshell group (the shape events: `(` at k opens before top-level command k, `)` closes before command k);
+// a unit is joined to the one before by its own `sep` (a group by its opener's), and a `|` join makes both stages of one pipeline. An earlier command is finished when its whole pipeline (all its stages and groups: top level, no background, wrapper, spawn or branch) is followed, up to git, only by `;` `&&` `||` newline joins,
+// and git is a plain unit of its own, in no group and no pipeline with it. Anything the records cannot place gives "not finished" (the caller then keeps the line-wide answer).
+const finishedBefore = (cmds, at) => {
+  const NO = () => false;
+  const g = cmds[at];
+  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape)) return NO;
+  if (cmds.some((d) => d.bg === true || d.maybeBg === true || d.sep === '&' || (d !== g && d.spawn === true) || d.wrapperOuts?.length || SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || /[$`*?[]/.test(d.argv[0] ?? '') || (d.up ?? []).some((u) => u.psub === true || u.co === true))) return NO;
+  const top = cmds.filter((d) => (d.depth ?? 0) === 0);
+  const ta = top.indexOf(g);
+  if (ta < 0 || (g.up?.length ?? 0) > 0) return NO;
+  if (cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')' && !(e.at > ta))) return NO; // (#1404 R1-B2: a brace group, `if`, loop or branch that opens at git or before it keeps the whole-line answer; one that opens only after git (`…; if test -s f; then …; fi`) cannot make an earlier command run again)
+  const units = [];
+  for (let k = 0, e = 0; k <= ta;) {
+    const open = cmds.shape[e];
+    if (open?.at === k) {
+      const close = cmds.shape[e + 1];
+      if (open.kind !== '(' || close?.kind !== ')' || close.at <= k || close.at > ta) return NO; // (a group must close before git: git is never inside one)
+      units.push({ from: k, to: close.at - 1, lead: open.sep ?? ';' });
+      k = close.at;
+      e += 2;
+    } else {
+      if (open !== undefined && open.at < k) return NO;
+      units.push({ from: k, to: k, lead: top[k].sep ?? '' });
+      k += 1;
+    }
+  }
+  const ug = units.length - 1;
+  if (units[ug].from !== ta || units[ug].to !== ta) return NO;
+  return (r) => {
+    const tj = top.indexOf(r);
+    const u = units.findIndex((x) => tj >= x.from && tj <= x.to);
+    if (tj < 0 || u < 0 || u >= ug) return false;
+    let a = u;
+    while (a > 0 && units[a].lead === '|') a -= 1;
+    let b = u;
+    while (b + 1 <= ug && units[b + 1].lead === '|') b += 1;
+    if (b >= ug) return false; // (git is a stage of the pipeline)
+    // (#1404: between the runner's pipeline and git, a later pipeline of its own is complete before git starts, however many pipes it has: a `|` there joins two stages of THAT pipeline, which a list separator then ends. Git's own join must be a list separator: a `|` into git, whatever feeds it, keeps the line-wide answer)
+    for (let x = b + 1; x <= ug; x += 1) if (!(x < ug ? [...JOIN_ENDS, '|'] : JOIN_ENDS).includes(units[x].lead)) return false;
+    return top.slice(units[a].from, units[b].to + 1).every((d) => d.bg !== true && d.maybeBg !== true && d.wrapped !== true && d.spawn !== true && !(d.wrapperOuts?.length) && !Object.values(d.ctl ?? {}).some(Boolean) && (d.up ?? []).every((x) => x.kind === 'sub') && (d.grp?.length ?? 0) <= 1);
+  };
+};
 const feedsFrom = (cmds, c, feeds, raw) => {
   if (!feeds) return false;
   const at = cmds.indexOf(c);
   const flat = (x) => (x.depth ?? 0) === 0 && (x.up?.length ?? 0) === 0;
   if (at < 0 || !flat(c)) return true;
-  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts: not background / wrapped / spawned, and only `;` `&&` `||` newline between it and git
-  const finished = (r, j) => j < at && flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''));
+  // R2-B1 (round 2): a runner only before git (and flat) reads nothing git writes, whatever git does with its stdout; R3-B1 / R3-F1: only when it is finished before git starts (#1369 #1356: finishedBefore, a pipeline or a subshell group the line's joins have ended)
+  const done = finishedBefore(cmds, at);
+  // (R1-B3 / R1-B4 / R1-F1: the base predicate stays as a fallback, so a line main allows is never denied by finishedBefore's whole-line gate; either one proving the runner finished is enough)
+  const finished = (r, j) => j < at && (done(r) || (flat(r) && r.bg !== true && r.maybeBg !== true && r.wrapped !== true && r.spawn !== true && cmds.slice(j + 1, at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? ''))));
   if (!cmds.some((r, j) => j !== at && feedsShell([r]) && !finished(r, j))) return false;
   // R1-B1 (round 1): a separator orders a file write before a later read but hides nothing from it, so the line-wide answer stays unless git's stdout stays on the terminal (no write redirect on any descriptor, no --output, no pipe after it)
   const wroteOut = c.argv.some((w) => w.startsWith('--') && gitWritesOutput(['git', w])) || (gitSub(c.argv) !== 'grep' && gitWritesOutput(c.argv)) || (c.redirects ?? []).some((r) => WRITE_OPS.has(r.op) || (r.op === '<&' && String(r.fd) === '1'));
@@ -4610,6 +4753,7 @@ function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, LIVE_DB_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4627,6 +4771,7 @@ function findProtectApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, PROTECT_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4950,7 +5095,7 @@ function judgeJoinedScripts(sf, dirs, ctx, opts, scanRaw = '') {
         const own = writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true });
         const wr = own ?? writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: sf.startup === true || ctx.ignoreUnmodelled });
         if (wr) {
-          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q)) : null;
+          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q), exists) : null;
           // (a part the line itself rewrites with a text the guard cannot build: the stream cannot be rebuilt; Codex recheck of a5c0e5a)
           if (own && cands === null && sf.kind !== 'scan') return deny(`${abs} is rewritten earlier on the line with a text that cannot be worked out, and it is fed to one program together with other files, so what runs cannot be verified`);
           if (cands === null) {

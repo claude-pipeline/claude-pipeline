@@ -1379,6 +1379,13 @@ test('#662: pipeRec names the stages, the operators and wrappers of a pipeline; 
   for (const line of ['echo x | { git switch b; } && P', 'cat <<EOF | git switch b && P\nbody\nEOF', 'echo x', '(echo x) | git switch b']) assert.equal(rec(line), null, line);
 });
 
+// #1366. Failure caught: `(cat a; cat b) | git grep … '<guarded phrase>' docs` refused as if git fed a later stage, because a group stage leaves pipeRec off. pipeLast marks only a stage no `|` / `|&` came after.
+test('#1366: pipeLast marks the last stage of a pipeline with a group or subshell stage before it, never a stage that feeds another', () => {
+  const last = (s) => simpleCommands(s).filter((x) => x.pipeLast === true).map((x) => x.argv.join(' '));
+  for (const line of ['(cat a; cat b) | git grep x', 'cat a | (cat b) | git grep x', '(cat a) |& git grep x && P', '(cat a; cat b) 2>/dev/null | git grep x', '(cat a) 2>/dev/null | (cat b) 2>/dev/null | git grep x', 'echo q; (cat a) | git grep x; P']) assert.deepEqual(last(line), ['git grep x'], line);
+  for (const line of ['(cat a) | git grep x | sh', '(cat a) | git grep x | (sh)', '(cat a) | git grep x |& sh', '(cat a) | git grep x | { sh; }', 'cat a | (cat b) | git grep x | cat', '(cat a) | git grep x <<EOF | sh\nx\nEOF', 'cat <<EOF | (cat) | git grep x\nbody\nEOF', 'git grep x', '(cat a; git grep x) | sh', 'cat a | git grep x (docs) | (sh)', 'coproc (cat a) | git grep x', 'coproc (cat a) 2>/dev/null | git grep x', 'coproc (cat a) 2>/dev/null | (cat) 2>/dev/null | git grep x', 'coproc (cat a) 2>/dev/null | (cat) 2>/dev/null | (cat) 2>/dev/null | git grep x', 'coproc cat a | (cat b) 2>/dev/null | git grep x', 'coproc cat a | 2>/dev/null (cat) 2>/dev/null | git grep x', 'coproc cat a | ! (cat b) 2>/dev/null | git grep x', 'coproc (cat a) 2>f | ! (cat b) 2>f | git grep x', 'echo coproc; (cat a) 2>/dev/null | git grep x', /* fail closed: any coproc word on the line, #1420 #1422 */ 'coproc cat a | (cat b) | git grep x', /* a line continuation inside the keyword is no break (R5-B1) */ 'copr\\\noc (cat a) 2>/dev/null | git grep x', 'co\\\nproc cat a | 2>/dev/null (cat) 2>/dev/null | git grep x', /* a comment ending in a backslash does not join the next line's keyword to it (R6-B1) */ '# note\\\ncoproc (cat a) 2>/dev/null | git grep x']) assert.deepEqual(last(line).filter((x) => x === 'git grep x'), [], line);
+});
+
 // #746 C1. Failure caught: `npx playwright test -c /abs/x.config.ts` is read as `sh -c /abs/x.config.ts` (npx's own -c), so a real TypeScript config is parsed as shell and the harmless run is refused.
 test('#746 C1: `npx playwright test` with one config option runs playwright; every other npx shape keeps the -c / --call shell reading', () => {
   for (const line of ['npx playwright test -c /abs/x.config.ts', 'npx playwright test --config /abs/x.config.ts', 'npx playwright test --config=/abs/x.config.ts', 'command npx playwright test -c /abs/x.config.ts', 'env npx playwright test -c /abs/x.config.ts']) {
@@ -1835,4 +1842,15 @@ test('PR #1163 R3-B2: an explicit out / in log option replaces the default types
     ['script -q -t0 x.log ls', ['x.log', '0']], ['script -q x.log', ['x.log']], ['script -q', ['typescript']]]) assert.deepEqual(outsOf(l), want, l);
   for (const [l, want] of [['script -O /tmp/l', ['/tmp/l']], ['script --log-out=/tmp/l', ['/tmp/l']], ['script -I /tmp/l', ['/tmp/l']], ['script -B /tmp/l', ['/tmp/l']], ['script --log-io /tmp/l', ['/tmp/l']],
     ['script -t/tmp/l', ['typescript', '/tmp/l']], ['script --log-timing=/tmp/l', ['/tmp/l', 'typescript']], ['script -O /tmp/l /tmp/f', ['/tmp/l', '/tmp/f']]]) assert.deepEqual(outsOf(l), want, l);
+});
+
+// #1356 #1369: the commands inside a process substitution (a reader that runs beside its host command: `git … > >(sh)`) carry `up[].psub`; a command substitution, a backtick, a subshell and a plain command never do.
+// Failure caught: the files guard cannot tell `git … > >(sh)` (the substitution's `sh` is emitted before git with a default `;`) from a `(sh)` group that closed before git, and either denies every grouped line or allows the process-substitution reader.
+test('#1356: a command inside a process substitution carries up.psub; other substitutions and groups do not', () => {
+  const psub = (l) => simpleCommands(l).filter((c) => (c.up ?? []).some((u) => u.psub === true)).map((c) => c.argv[0]);
+  assert.deepEqual(psub('git grep x > >(sh)'), ['sh']);
+  assert.deepEqual(psub('git grep x 2> >(sh)'), ['sh']);
+  assert.deepEqual(psub('cat <(sh -n f) f'), ['sh']);
+  assert.deepEqual(psub('exec 3> >(sh); git grep x >&3'), ['sh']);
+  for (const l of ['echo $(sh)', 'echo `sh`', '(sh) && git grep x', 'git -C "$(git rev-parse --show-toplevel)" apply x', 'sh -n f | cat && git grep x']) assert.deepEqual(psub(l), [], l);
 });
