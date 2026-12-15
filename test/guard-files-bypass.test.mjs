@@ -839,6 +839,18 @@ test('#942: everyday PATH settings keep their verdicts: a binary or nothing foun
   ok('PATH=bin:$PATH echo x', { 'bin/echo': SH_WRITE }); // echo is a shell builtin: the shell never looks it up
 });
 
+// #1085: a `#!/bin/bash` helper found on a PATH the line sets was judged without the hook's own environment, so the BASH_ENV file bash reads before the helper body was never read (the same helper run by its path was).
+test('#1085: a PATH-run bash helper reads the BASH_ENV of the hook environment like the same helper run by its path (allow and deny rows)', () => {
+  const helper = { 'bin/helper': '#!/bin/bash\necho ok\n' };
+  const env = { BASH_ENV: '/h/hookrc' };
+  const withRc = (rc) => inProj({ ...helper, '/h/hookrc': rc });
+  for (const l of ['bin/helper x', 'PATH=bin:$PATH helper x']) {
+    assert.equal(bash(l, PROJ, { ...withRc(F_TEXT), env }).decision, 'deny', `${l}: a hookrc that writes a protected file is refused`);
+    assert.equal(bash(l, PROJ, { ...withRc('echo ok'), env }).decision, 'allow', `${l}: a harmless hookrc`);
+    assert.equal(bash(l, PROJ, { ...withRc(F_TEXT), env: {} }).decision, 'allow', `${l}: no BASH_ENV in the environment`);
+  }
+});
+
 // ---- #963: sudo -D DIR ./prog is looked up in DIR (the files guard) -------------------------------------------------------------------------------------------------------
 // The failure: `sudo -D DIR ./prog` set the command's directory to "unknown" and the files guard never looked for ./prog in DIR, so a planted DIR/prog that writes a protected file was allowed.
 test('#963: sudo -D DIR / --chdir=DIR runs the program in DIR: the file there is read', () => {

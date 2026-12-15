@@ -5221,7 +5221,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
             if (e.byName) v = pathRunRefusal({ rec: { file, lookup: e.name } }, [''], ctx, opts);
             else if (e.final) {
               const outer = ctx.execCmd;
-              ctx.execCmd = { c, cmds };
+              ctx.execCmd = { c, cmds, env: ctx.env, inherited: (n) => opts._startup?.[n] ?? [] }; // (#1085: the same startup context as a program run by its path, so a BASH_ENV of the hook's environment is read)
               try { v = judgeScriptFile({ kind: 'exec', file, candidate: true }, dirs, ctx, opts, scanRaw); } finally { ctx.execCmd = outer; }
             }
             if (v) return v;
