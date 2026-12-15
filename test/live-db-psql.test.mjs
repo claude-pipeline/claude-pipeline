@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { evaluateBashForFiles, evaluateFileTool } from '../pipeline/hooks/lib/files-policy.mjs';
+import { unquotedNamedFd } from '../pipeline/hooks/lib/live-db-guard.mjs';
 
 const home = mkdtempSync(join(tmpdir(), 'cp-live-db-psql-home-'));
 const work = mkdtempSync(join(tmpdir(), 'cp-live-db-psql-work-'));
@@ -713,6 +714,9 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     "echo '<p>{name}</p>' >/dev/stderr; bash ok.sh", "awk '{a[$1]++} END{print 1}' f >/dev/stderr; bash ok.sh", 'echo "{cmd} <file>" >/dev/stderr; bash ok.sh',
     // #1418: the argv word `{log}` and the raw text `{name}<` were two different quoted words: only a `{` that is itself unquoted makes a descriptor
     "echo '{log}' '<p>{name}</p>' >/dev/stderr; bash ok.sh", 'echo "{log}" "<b>{x}</b>" >/dev/stderr; bash ok.sh', "echo '{log}' \"{a} <b>\" 2>/dev/stderr; source env.sh", "echo '{log}' '{b[0]}' >/dev/stderr; bash ok.sh",
+    // #1434: a trailing comment (a real one: the shell lexer's own rule) is skipped to the end of its line, the next line is read on
+    "echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\nbash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # it's {fd}> a note\nbash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # a\n# b\nbash ok.sh",
+    "echo '{log}' '<p>{name}</p>' \"${x}\" >/dev/stderr # progress\nbash ok.sh",
   ]) mustAllow(line);
   for (const line of [
     // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
@@ -736,5 +740,21 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     'echo hi {log}>f; bash ok.sh', '[[ x ]] {log}>f; bash ok.sh', 'echo hi {a[1]}>f; bash ok.sh', '{k}>/dev/stderr; bash ok.sh', 'echo hi {log}\\\n>/dev/stderr; bash ok.sh', "echo '{x}' {log}>/dev/stderr; bash ok.sh",
     // #1418: a quoted `{word}` and a quoted `{x}<` elsewhere never hide a real unquoted descriptor: a plain one, one with a quoted subscript, one split by a line continuation, a quote that never closes
     "echo '{log}' '<p>{name}</p>' {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' {a['0']}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' {fd}\\\n>/dev/stderr; bash ok.sh",
-    "echo \"{log}\" \"<b>{x}</b>\" {fd}>>/dev/stderr; source env.sh", "echo '{log}' {fd}>/dev/stderr '<p>{name}</p>; bash ok.sh", "echo '{log}' \"$(echo {fd}>f)\" '<p>{x}</p>' >/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
+    "echo \"{log}\" \"<b>{x}</b>\" {fd}>>/dev/stderr; source env.sh", "echo '{log}' {fd}>/dev/stderr '<p>{name}</p>; bash ok.sh", "echo '{log}' \"$(echo {fd}>f)\" '<p>{x}</p>' >/dev/stderr; bash ok.sh",
+    // #1434: skipping a comment never hides a real descriptor: one before the comment, one on a later line, one after a `#` that is no comment (inside `${…}` or arithmetic, escaped, glued to a word)
+    "echo '{log}' '<p>{name}</p>' {fd}>/dev/stderr # progress\nbash ok.sh", "if true; then echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\ntrue {fd}>f; fi; bash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\necho hi {fd}>/dev/stderr\nbash ok.sh",
+    "echo '{log}' '<p>{name}</p>' ${x:- # } {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' \"${x:- # }\" {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' ${x#y} {fd}>file >/dev/stderr; bash ok.sh",
+    "echo '{log}' '<p>{name}</p>' $(( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' a\\ # b {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' (( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
+});
+
+// Catches (#1434): the scanner that decides whether a `{name}` before `<` / `>` is an UNQUOTED named descriptor fell back to the whole-text regex at any word-start `#`, so a progress comment after a quoted `{name}<` refused a harmless line;
+// and the skip growing too far: it may hide only what the shell itself reads as a comment (nothing inside `${…}`, arithmetic, after an escaped blank), never a real `{fd}>` before the comment or on a later line.
+test('unquotedNamedFd skips a real trailing comment to its line end and still counts a descriptor outside it', () => {
+  for (const t of [
+    "echo '{log}' '<p>{name}</p>' >/dev/stderr # progress", "echo '{log}' '<p>{name}</p>' # it's {fd}> a note\nbash ok.sh", "echo '{log}' '<p>{name}</p>' # a\n# b\nbash ok.sh", '# {fd}>f', "echo \"${x}\" '{n}<' # c",
+  ]) assert.equal(unquotedNamedFd(t), false, t);
+  for (const t of [
+    'echo {fd}>f # progress', "echo '<p>{name}</p>' # progress\necho {fd}>f", "echo '{a}' # c\n# d\n{fd}<f", 'echo ${x:- # } {fd}>f', 'echo "${x:- # }" {fd}>f', 'echo $(( 1 # 2 )) {fd}>f', 'echo $[ 1 # 2 ] {fd}>f', 'echo (( 1 # 2 )) {fd}>f',
+    'echo a\\ # b {fd}>f', 'echo ${x:-"}" # c } {fd}>f', 'echo ${x#y} {fd}>f', "echo '{a}' $(echo hi) # it's {fd}>f", 'echo ${x:-a # c {fd}>f',"echo '{a}' # c' \n{fd}>f",
+  ]) assert.equal(unquotedNamedFd(t), true, t);
 });
