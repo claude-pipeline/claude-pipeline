@@ -280,8 +280,11 @@ test('#1421: an expanding heredoc that runs only AFTER the gh read does not make
   assert.equal(decide(heredoc('notes', '') + gh + '\n' + later), 'allow', 'newline');
   assert.equal(decide(heredoc('notes', '') + gh + '; ' + later), 'allow', ';');
   assert.equal(decide(heredoc('notes', '') + gh + ' && ' + later), 'allow', '&&');
-  // (it is still READ: a marker in the earlier plain body refuses, the later heredoc changes nothing)
-  assert.equal(decide(heredoc(MARKER, '') + gh + '\n' + later), 'deny', 'marker');
+  // catches: skipping the body-file read whenever a later heredoc is present: a marker split over a printf and a plain heredoc append is on no line of the command,
+  // so only the rebuilt file holds it (the harmless suffix is the allow control)
+  const split = (suffix) => `printf 'claude-pipeline:review-' > ${BF}\ncat >> ${BF} <<EOF\n${suffix}\nEOF\n`;
+  assert.equal(decide(split('complete') + gh + '\n' + later), 'deny', 'split marker, later heredoc');
+  assert.equal(decide(split('finished') + gh + '\n' + later), 'allow', 'harmless suffix, later heredoc');
 });
 
 test('#1421: an expanding heredoc that can run BEFORE the gh read keeps the body file unreadable', () => {
@@ -298,6 +301,12 @@ test('#1421: an expanding heredoc that can run BEFORE the gh read keeps the body
   assert.equal(decide(heredoc('plain') + gh + ' | cat <<END\n$USER\nEND\n'), 'deny', 'pipeline with gh');
   assert.equal(decide(heredoc('plain') + '{ ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n} &\n'), 'deny', 'backgrounded group');
   assert.equal(decide(heredoc('plain') + '( ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n)\n'), 'deny', 'subshell');
+  // catches: a heredoc on a group closer or on `fi` / `esac` (the shell feeds it to the whole group before its commands run, but the parser lists it after gh)
+  assert.equal(decide('{ cat > ' + BF + '; ' + gh + '; } <<END\n$USER\nEND\n'), 'deny', 'heredoc on a group closer');
+  assert.equal(decide('if true; then cat > ' + BF + '; ' + gh + '; fi <<END\n$USER\nEND\n'), 'deny', 'heredoc on fi');
+  // catches: a multi-command group in the stage after gh (its `;` hides the shared pipeline), and gh in a group that is an earlier stage
+  assert.equal(decide(heredoc('plain') + gh + ' | { true; cat > ' + BF + ' <<END\n$USER\nEND\n}\n'), 'deny', 'later pipe stage group');
+  assert.equal(decide(heredoc('plain') + '{ ' + gh + '; true; } | cat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'gh in an earlier pipe stage group');
   // catches: a function that rewrites the file and is called before gh (its body sits after the call in the text, or before it: both refused)
   assert.equal(decide(heredoc('plain') + 'f() {\ncat > ' + BF + ' <<END\n$USER\nEND\n}\nf\n' + gh + '\n'), 'deny', 'function called before gh');
   // catches: gh judged inside a nested frame (sh -c / eval), where the line's later heredocs are not ordered against it

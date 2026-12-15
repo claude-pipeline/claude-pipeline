@@ -1328,7 +1328,8 @@ function heredocsReadLiterally(f, after = new Set()) {
 }
 // (#1421) The indexes of the heredoc spans whose command can only run AFTER the command being judged (the gh read), so what they print or write cannot reach its body file: a later
 // `cat <<END ... $USER ... END` after the post. Only for the one straight-line frame the read is in (not nested in a sh -c / eval, whose callers' heredocs keep counting) and only when the
-// order is proven: no loop, function, trap, background job, pipeline or group puts that command before the read (the visible() test the write records use), no `&` or function / trap /
+// order is proven: the parser's plainSeq (commands joined by newline, `;` and `&&` only: no group, pipe, `||`, `&` or compound command, whose closer or stage can carry a heredoc that feeds the read
+// before it runs), and then no loop, function, trap, background job or pipeline puts that command before the read (the visible() test the write records use), no `&` or function / trap /
 // eval anywhere in the frame, no substitution (the spans are matched to the commands' `<<` redirects in order, which holds for top-level commands only, and the counts must agree).
 // Anything else: empty, every heredoc of the frame counts as before. The command's own heredoc (gh ... <<END) is never later.
 function heredocsAfterRead(frames) {
@@ -1339,7 +1340,7 @@ function heredocsAfterRead(frames) {
   const spans = cmds?.heredocSpans;
   const at = f.i;
   if (!Array.isArray(spans) || !Number.isInteger(at) || at < 0 || at >= cmds.length) return none;
-  if (cmds.truncated || cmds.undecidable || cmds.ctlBroken || cmds.subshell || f.opaque || f.deferred || f.bgWork || f.bgFrom !== Infinity) return none;
+  if (cmds.plainSeq !== true || cmds.truncated || cmds.undecidable || cmds.ctlBroken || cmds.subshell || f.opaque || f.deferred || f.bgWork || f.bgFrom !== Infinity) return none;
   if (cmds.some((c) => c.depth !== 0 || c.bg === true || c.maybeBg === true || c.sep === '&')) return none;
   const owners = [];
   cmds.forEach((c, j) => { for (const r of c.redirects ?? []) if (r.op === '<<') owners.push(j); });
