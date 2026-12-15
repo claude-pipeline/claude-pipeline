@@ -311,6 +311,9 @@ function makeCtx(opts) {
   // (one evaluation asks about the same words again and again: the answers are kept, bounded)
   const memo = (fn) => { const seen = new Map(); return (p) => { const k = String(p); let v = seen.get(k); if (v === undefined) { v = fn(k); if (seen.size < 4096) seen.set(k, v); } return v; }; };
   const pipelineHit = memo((p) => { const q = unFirm(p); return roots.some((r) => isInside(q, r, platform)); });
+  // cp #805: the scripts folder is protected from writes but its scripts are NOT trusted programs: the owner keeps arbitrary scripts there, so running one is judged by its content like any script (as before the folder was protected)
+  const scriptsRoots = unique([...withWindowsAliases(lexRoots.filter((r) => posix.basename(r) === 'scripts'), homePosix, platform), ...lexRoots.filter((r) => posix.basename(r) === 'scripts').map((r) => realResolve(r, api))]);
+  const pipelineTrusted = memo((p) => { const q = unFirm(p); return pipelineHit(p) && !scriptsRoots.some((r) => isInside(q, r, platform)); });
   const pipelineAncestor = memo((p) => { const q = unFirm(p); return ancestors.some((a) => sameSpelling(q, a, platform)); });
   let rootIds = null;
   // #111: a symlink (or any other spelling) of the cwd's review folder. dev:ino of <cwd>/.review and of each existing
@@ -463,7 +466,7 @@ function makeCtx(opts) {
     // (hit / hitAncestor: the installed pipeline files and, in any directory, a repo's review state (REVIEW_FILE_SRC). trusted: only
     // the installed pipeline files, whose programs are not judged on their content when run.)
     hit: (p) => pipelineHit(p) || reviewFile.test(unFirm(p)) || transcripts.files.some((re) => re.test(unFirm(p))),
-    trusted: pipelineHit,
+    trusted: pipelineTrusted,
     hitAncestor: (p) => pipelineAncestor(p) || reviewDir.test(unFirm(p)),
     // #128: a transcript folder (R1-B1) is a protected reference when a word IS it; a shell sitting in one (cwd, a cd target) may write only what is not a transcript
     // (hit), but runs of its own (tar -x, cp -R x .) land in it, so there ctx.hitTranscriptBelow counts like an ancestor (R8-B1: projects/ itself too; the same folders as hitTranscriptDir, see transcriptRes; notes stay writable in projects/<proj>/memory/)
@@ -2722,8 +2725,7 @@ function isPipelineTool(arg, ctx) {
   // pipeline directory is another, agent-writable one. When the disk cannot answer (a stat error, a missing file) only the EXACT spelling matches,
   // never a fold (sameFileStrict / insideStrict). (The protect checks stay on sameSpelling: a false match there denies.)
   return sameFileStrict(e, `${ctx.homePosix}/.claude/pipeline/bin/pipeline.mjs`, ctx.platform)
-    || insideStrict(e, `${ctx.homePosix}/.claude/pipeline/hooks`, ctx.platform)
-    || insideStrict(e, `${ctx.homePosix}/.claude/scripts`, ctx.platform); // (cp #805: the folder is protected now, so only the owner writes what runs from it and running one is as safe as running the pipeline's own tools)
+    || insideStrict(e, `${ctx.homePosix}/.claude/pipeline/hooks`, ctx.platform);
 }
 
 // The PowerShell tool only: there a backslash is a path separator, but the shell-text parser below reads it as an escape and drops it from argv (`node C:\Users\u\x.mjs` arrives as
@@ -6204,7 +6206,31 @@ function evaluateBashForFilesFrame(command, opts) {
   // prose flags: what a commit message, PR body or test name says is not a reference (the values come out of every scan)
   const prose = new Map(cmds.map((c) => [c, proseWords(c.argv)]));
   const proseValues = [...prose.values()].flatMap((p) => p.values);
-  const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw;
+  // cp #805: running a script that sits in a protected scripts folder (`node <script> args`, `sh <script>`, the path run directly) is judged as before the folder was protected: by the script's content and the
+  // arguments (judgeScriptFile reads it whatever this step says). Only the script operand itself is no reference here, like a prose value, so the rule "a protected path word and not read-only" does not refuse the run.
+  // Narrow: a plain absolute or ~ spelling inside the folder (no run-time part, no `..`), the interpreter or the path as the written first word, no env prefix, and the operand text appears NOWHERE else on the line
+  // (`echo x > S; node S` keeps S as a reference). Every other word of the command, a redirect included, is judged as always.
+  const scriptRoots = ctx.lexRoots.filter((r) => posix.basename(r) === 'scripts');
+  const scriptRunText = (c) => {
+    if (!scriptRoots.length || ctx.platform === 'win32' || ctx.shell === 'powershell' || Object.keys(c.env ?? {}).length > 0 || c.argv.length === 0) return null;
+    const head = baseOf(c.argv[0]);
+    const i = c.argv[0].includes('/') ? 0 : ['node', 'sh', 'bash', 'zsh'].includes(head) && c.argv[0] === head && c.argv.length > 1 ? 1 : -1;
+    if (i < 0 || !(c.raw ?? '').trimStart().startsWith(c.argv[0])) return null;
+    const t = c.argv[i];
+    if (!/^~?(?:\/[A-Za-z0-9_.@+-]+)+$/.test(t) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(t)) return null;
+    const e = expandRefs(t, ctx);
+    if (!isAbs(e) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(e)) return null;
+    return scriptRoots.some((r) => insideStrict(e, r, ctx.platform)) ? { t, i } : null;
+  };
+  const scriptRuns = new Map();
+  for (const c of cmds) { const r = scriptRunText(c); if (r) scriptRuns.set(r.t, [...(scriptRuns.get(r.t) ?? []), { c, i: r.i }]); }
+  const scriptOperands = [];
+  for (const [t, uses] of scriptRuns) {
+    if (raw.split(t).length - 1 !== uses.length) continue; // (the text is named elsewhere too: it stays a reference)
+    scriptOperands.push(t);
+    for (const { c, i } of uses) { const p = prose.get(c); p.values.push(t); p.drop.add(i); }
+  }
+  const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw; // (a script operand stays in it: the line's other rules read the whole text; only step 5's protected-reference scan masks it, see protectedInRaw)
   const rawOfCmd = (c) => maskProse(c.raw, prose.get(c).values);
   const wordsOf = (c) => { const d = prose.get(c).drop; return d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv; };
   for (const c of cmds) {
@@ -6602,10 +6628,10 @@ function evaluateBashForFilesFrame(command, opts) {
   const tooMany = totalWords > 5000; // per-token scans are skipped; the raw-text scans still run
   if (tooMany) ctx.dynamic = true;
   const insideRoot = opts._writesOnly !== true && dirs.some((d) => ctx.hit(d) || ctx.hitAncestor(d) || ctx.hitTranscriptBelow(d) || (/[*?[]/.test(d) && m.configDirGlob(d))); // cwd or a `cd` target is a protected dir (or its parent): relative words and bare commands reach it
-  const protectedInRaw = m.rawHit(scanRaw, dirs);
+  const protectedInRaw = m.rawHit(scriptOperands.length ? maskProse(scanRaw, scriptOperands) : scanRaw, dirs);
   // (post-push 3 of #288) protectedInRaw reads the line with prose values (a commit message, a PR body) masked out: right for the prose exemption itself (a literal mention in a message stays allowed: `unaccounted` below).
   // A gate about a name resolved at RUN TIME ($_ / ${_} carry the last word of the previous command, which may be that prose value; a scan cut short) reads the UNMASKED line too: protectedAnywhere.
-  const protectedAnywhere = protectedInRaw || m.rawHit(raw, dirs);
+  const protectedAnywhere = protectedInRaw || m.rawHit(raw, dirs); // (cp #805: a script operand is masked in protectedInRaw only: `node S; echo x > $_` names S at run time through the last word)
 
   // The PowerShell tool only, decided once for the whole line (R10-B1 / F1 / F3): the commands the Bash parser cut the line into are not what PowerShell runs when the text holds anything PowerShell reads
   // differently, so neither a command's read-only judgement nor the destination-only filter of cp / rsync / install (which never asks it) can be relied on. A line that names a protected path (in the raw text,

@@ -2319,6 +2319,24 @@ test('#805 the user config scripts folder (~/.claude/scripts) is protected from 
   assert.equal(read.stdout, '', 'the Read tool is not the guard\'s: no refusal');
   assert.equal(file('Write', { file_path: '/home/u/.claude/projects/p/notes.md', content: 'x' }), 'allow', 'an unrelated sibling');
   assert.equal(file('Write', { file_path: '/home/u/.claude/scripts-old/a.md', content: 'x' }), 'allow', 'a prefix lookalike');
+  // running a script from the folder is judged by its content and arguments, as before the folder was protected (not trusted, not refused for the path word alone)
+  const S = '/home/u/.claude/scripts/worktree-autoclean.mjs';
+  const body = (text) => ({ existsSync: (p) => p === S, readText: (p) => (p === S ? text : null) });
+  const benign = body("console.log(process.argv.slice(2));\n");
+  const writer = body("import fs from 'node:fs'; fs.writeFileSync('/home/u/.claude/settings.json', '{}');\n");
+  for (const cmd of ['node ~/.claude/scripts/worktree-autoclean.mjs --dry-run', `node ${S} --dry-run`, `node ${S} /repo/x.json`]) assert.equal(bash(cmd, benign), 'allow', cmd);
+  // (base, before this change, also denied: a script body that writes a protected file; the arguments naming a protected file for a non-read-only command; a redirect into the folder)
+  assert.equal(bash(`node ${S} --dry-run`, writer), 'deny', 'a script in the folder whose body writes a protected file is refused as on base');
+  assert.equal(bash(`node ${S} /home/u/.claude/settings.json`, benign), 'deny', 'an argument naming a protected file is refused as on base');
+  assert.equal(bash(`node ${S} > /home/u/.claude/scripts/b.mjs`, benign), 'deny', 'a redirect into the folder stays refused');
+  assert.equal(bash(`echo x > ${S}; node ${S}`, benign), 'deny', 'a line that also writes the script it runs stays refused');
+  assert.equal(bash('node ~/.claude/scripts/worktree-autoclean.mjs --dry-run', writer), 'deny', 'the ~ spelling is read by content too');
+  // a write through the last word of the run (`$_`, `${_}`) would land in the folder: the masked operand must stay visible to the run-time-name gates
+  for (const cmd of [`node ${S}; echo x > $_`, `node ${S}; echo x > "$_"`, `node ${S}; echo x > \${_}`, `node ${S}; cp /tmp/x "\${_}"`, 'node ~/.claude/scripts/a.mjs; echo x > $_'])
+    assert.equal(bash(cmd, benign), 'deny', `${cmd} (a write through the last word reaches the script just run)`);
+  // spellings that are not a plain path inside the folder are not exempted: the path word is refused as before
+  for (const cmd of ['node ~/.claude/scripts/../settings.json', `node ${S}/../../settings.json`, 'node $HOME/.claude/scripts/a.mjs', 'D=~/.claude/scripts; node "$D/a.mjs"', 'FOO=1 node ~/.claude/scripts/a.mjs', 'node ~/.claude/scripts/a.mjs; echo ~/.claude/scripts/a.mjs'])
+    assert.equal(bash(cmd, benign), 'deny', cmd);
   // another account's config dir (~/.claude-other) holds the same folder
   const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-other', '.claude'] : null) };
   assert.equal(file('Write', { file_path: '/home/u/.claude-other/scripts/x.mjs', content: 'x' }, acct), 'deny');
