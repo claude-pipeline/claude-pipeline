@@ -36,30 +36,23 @@ export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere
 // #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped; #1502: look-alike letters (Cyrillic a, full-width letters and colon) count as marked too (below)
 const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
 const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
-// #1502: the query as a reviewer reads it, one character at a time: a dash or colon look-alike becomes '-' or ':', a letter that is one ASCII letter once compatibility-folded (full-width, bold math, ligature) becomes it, a combining mark is dropped,
-// and a look-alike letter (Cyrillic, Greek, another Latin letter, a Roman numeral) becomes WILD, which stands for any marker letter. Anything else (a box-drawing ruler, CJK text) stays and matches nothing of the marker.
-// Reading a look-alike as marked is the safe direction (marked = not applied before the deploy). Detection only: the bytes applied stay exact.
-const WILD = '\u0001';
-const COLON_LIKE = /^[：∶꞉﹕ː]$/u;
-const DASH_LIKE = /^[\p{Pd}−⁃˗﹣➖‑]$/u;
-const WILD_LIKE = /^[\p{Nl}\p{Script=Cyrillic}\p{Script=Greek}]$/u;
+// #1502: the query as a reviewer reads it, one character at a time, without guessing which ASCII character a look-alike copies: a non-ASCII letter or number (Cyrillic, Greek, full-width, math, Roman numeral, accented) becomes LW,
+// which stands for any marker letter; a non-ASCII punctuation mark or symbol (any dash, minus or colon look-alike) becomes PW, which stands for the marker's '-' and ':'; a lone combining mark is dropped; the rest stays.
+// A box-drawing ruler (all symbols) fails at the first letter and a CJK or Thai run (all letters) fails at the colon, so neither reads as a marker. Reading a look-alike as marked is the safe direction (marked = not applied before the deploy).
+// Detection only: the bytes applied stay exact.
+const LW = '\u0001';
+const PW = '\u0002';
 const skeletonOf = (query) => {
   let out = '';
   for (const c of query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' ')) {
-    if (c.charCodeAt(0) < 0x80) { out += c === WILD ? ' ' : c; continue; }
-    const f = c.normalize('NFKD').replace(/\p{M}/gu, '').normalize('NFKC').toLowerCase();
-    const cp = c.codePointAt(0);
-    if (DASH_LIKE.test(c)) out += '-';
-    else if (COLON_LIKE.test(c)) out += ':';
-    else if (/^[a-z]$/.test(f) && ((cp >= 0xff21 && cp <= 0xff5a) || (cp >= 0x1d400 && cp <= 0x1d7ff))) out += f;
-    else if (f === '') continue;
-    else if (WILD_LIKE.test(c) || /^\p{Script=Latin}$/u.test(c)) out += WILD;
-    else out += /^[\x00-\x7F]+$/.test(f) ? f : c;
+    if (c.charCodeAt(0) < 0x80) out += c === LW || c === PW ? ' ' : c;
+    else if (/^\p{M}$/u.test(c)) continue;
+    else out += /^[\p{L}\p{N}]$/u.test(c) ? LW : /^[\p{P}\p{S}]$/u.test(c) ? PW : c;
   }
   return out;
 };
-const lettersOf = (text) => [...text].map((c) => (/[a-z]/.test(c) ? `[${c}${WILD}]` : c)).join('');
-const AFTER_DEPLOY_SKELETON_RE = new RegExp(`${lettersOf('pipeline:')}[ \\t]*${lettersOf('apply-after-deploy')}`, 'i');
+const markerOf = (text) => [...text].map((c) => (/[a-z]/.test(c) ? `[${c}${LW}]` : `[${c}${PW}]`)).join('');
+const AFTER_DEPLOY_SKELETON_RE = new RegExp(`${markerOf('pipeline:')}[ \\t]*${markerOf('apply-after-deploy')}`, 'i');
 const markedAfterDeploy = (query) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_SKELETON_RE.test(skeletonOf(query));
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
