@@ -328,6 +328,12 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   // failure caught (#1527 review): a tab-indented code line inside a list-item fence counted as one column, ending the fence before the example heading that follows it
   const tabbed = await dry(s, { home, gh: { body: '- ```md\n\tcode\n  ## In plain English\n  Example.\n  ```\n\n## In plain English\nActual change.' } });
   assert.match(tabbed.output.ask.questions[0].question, /\n\nWhat was done: Actual change\.\n/);
+  // failure caught (#1527 review 2): a fence opened on a list item's continuation line taking no list indent, so its closer (two columns past the item's content) is refused and the fence swallows the real heading
+  const cont = await dry(s, { home, gh: { body: '- Example\n  ~~~md\n  sample\n    ~~~\n\n## In plain English\nActual.' } });
+  assert.match(cont.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
+  // failure caught (#1527 review 2): a tab that crosses the list indent being cut whole, so a code line "\t  ~~~" (four columns past the content) closes the fence and the example heading shows
+  const tabcloser = await dry(s, { home, gh: { body: '- ~~~md\n\t  ~~~\n  ## In plain English\n  Example only.\n  ~~~\n\n## In plain English\nActual.' } });
+  assert.match(tabcloser.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
   const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
   assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
