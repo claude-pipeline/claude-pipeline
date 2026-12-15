@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
@@ -415,7 +415,9 @@ test('supabase not found: exit 3, nothing claimed, a later apply with a binary s
 
 const NOW = Date.parse('2026-11-17T12:00:00Z');
 const COMMIT = 'a'.repeat(40);
-const ghAnswer = (text) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40), file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: new Date(NOW - 3_600_000).toISOString(), associatedPullRequests: { nodes: [{ number: 42, merged: true, mergedAt: new Date(NOW - 3_600_000).toISOString(), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ path: FILE, changeType: 'ADDED' }] } }] } }] } } } } } });
+// GitHub's git blob id for text (sha1 of `blob <bytes>\0` + bytes)
+const blobOid = (text) => { const b = Buffer.from(text, 'utf8'); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
+const ghAnswer = (text) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40), file: { object: { oid: blobOid(text), isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: new Date(NOW - 3_600_000).toISOString(), associatedPullRequests: { nodes: [{ number: 42, merged: true, mergedAt: new Date(NOW - 3_600_000).toISOString(), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ path: FILE, changeType: 'ADDED' }] } }] } }] } } } } } });
 
 test('auto path: auto-apply on and a merged-PR stub runs the committed file with no go (via auto); a second run is refused and supabase is not run again', async (t) => {
   // Failure caught: the post-merge apply still needing a retyped query (no way to run a long file), or an auto apply that can run twice.

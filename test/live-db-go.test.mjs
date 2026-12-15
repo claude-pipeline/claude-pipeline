@@ -12,7 +12,7 @@ import { OWNER_ENTRY, linesOf, runHook } from './helpers/owner-go.mjs';
 import { run } from '../pipeline/commands/live-db.mjs';
 import { runOwnerCli, seedRegistry } from './helpers/db-refs-owner.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
-import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, migrationVersionOf, liveDbGoOutcome, liveDbRecords, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, migrationVersionOf, liveDbGoOutcome, liveDbRecords, migrationLayout, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { lastReply, queuedNudge } from '../pipeline/hooks/lib/owner-go.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { matchCatalogQuery } from '../pipeline/hooks/lib/live-db-catalog.mjs';
@@ -139,6 +139,27 @@ test('#1190 a 301-line migration: present builds a summary block the recorder ac
   assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
   const full = [...lines.slice(0, 3), '```sql', ...big.trimEnd().split('\n'), '```', ...lines.slice(4)];
   assert.equal(say(w, t, GO, full).record, undefined);
+});
+
+test('#1495 a short migration holding a character a model cannot re-type (U+2028, NBSP, zero-width) gets the summary layout; present builds it and the recorder accepts it', async (t) => {
+  // Failure caught: the full layout shows such a line, the model re-types U+2028 as a newline and NBSP as a space, and neither the click nor the typed go can ever verify the block.
+  for (const ch of ['\u2028', '\u00a0', '\u3000', '\u200b', '\ufeff']) {
+    const sql = `select regexp_replace(a, '[${ch}]', ' ') from t;\n`;
+    assert.equal(migrationLayout(sql), 'summary', JSON.stringify(ch));
+  }
+  assert.equal(migrationLayout("select 'tab\there';\n-- plain ascii only\n"), 'full');
+  const odd = 'select regexp_replace(a, \'[\u2028\u00a0]\', \' \') from t;\n';
+  const w = world(t, { sql: odd });
+  await setup(w);
+  const gh = { prView: () => ({ headRefOid: w.head }) };
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'odd'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.equal(lines[3], `SQL not shown (1 lines, ${Buffer.byteLength(odd)} bytes; holds characters that cannot be re-typed): https://github.com/acme/widgets/blob/${w.head}/${FILE}`);
+  assert.ok(!r.output.block.includes('\u2028'), 'the unusual character is not in the block');
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
 });
 
 test('R1-B8: a statement-heavy summary block lists counts per kind (flags kept) and verifies; a full-layout block still lists every statement', async (t) => {

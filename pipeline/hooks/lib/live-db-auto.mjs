@@ -33,6 +33,10 @@ const REGISTRY_LOCK_WAIT_MS = 1000; // the longest the final registry check wait
 const REGISTRY_LOCK_POLL_MS = 25;
 export const STEM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere in the query: detection only, the bytes stay exact
+// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped
+const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
+const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
+const markedAfterDeploy = (query) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_RE.test(query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' '));
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
@@ -269,8 +273,15 @@ export function claimNext({ home, via, session, now, facts, seen, leftMs, io = {
 
 // ---- the auto check -----------------------------------------------------------------------------------------------------------------------
 
+// #1495: the file is compared by its git blob id (sha1 of `blob <byte length>\0` + the bytes; the format of a repository on GitHub), not by the text GitHub decodes: that text is not reliable byte for byte
+// for a file holding characters such as U+2028 or NBSP, which refused a file whose bytes were right.
+const gitBlobOid = (text) => {
+  const bytes = Buffer.from(text, 'utf8');
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+};
+
 const GRAPHQL = `query($o:String!,$n:String!,$p:String!){ repository(owner:$o,name:$n){ nameWithOwner defaultBranchRef { name target { ... on Commit {
-  oid file(path:$p){ object { ... on Blob { text isBinary isTruncated } } }
+  oid file(path:$p){ object { ... on Blob { oid isBinary isTruncated } } }
   history(path:$p, first:2){ nodes { oid committedDate associatedPullRequests(first:5){ nodes { number merged mergedAt baseRefName
     baseRepository { nameWithOwner } mergeCommit { oid }
     files(first:100){ pageInfo { hasNextPage endCursor } nodes { path changeType } } } } } } } } } } }`;
@@ -433,7 +444,7 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
-  const marked = AFTER_DEPLOY_RE.test(query);
+  const marked = markedAfterDeploy(query);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';
   if (marked && !registered) return notEligible('the file is marked apply-after-deploy: it takes the owner\'s go after the deploy (the owner can register the production deploy with `pipeline db-refs after-deploy on`, and marked files then apply once GitHub shows it succeeded)');
   if (typeof name !== 'string' || !STEM_RE.test(name)) return notEligible('the migration name is not a plain file name');
@@ -460,8 +471,8 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   const branch = repo.defaultBranchRef;
   if (!isObj(branch) || typeof branch.name !== 'string' || !isObj(branch.target)) return notEligible('GitHub shows no default branch for the repository');
   const blob = branch.target.file?.object;
-  if (!isObj(blob) || typeof blob.text !== 'string' || blob.isBinary !== false || blob.isTruncated !== false) return notEligible(`${file} is not on the default branch of ${entry.repo} as a whole text file`);
-  if (!Buffer.from(query, 'utf8').equals(Buffer.from(blob.text, 'utf8'))) return notEligible(`the query is not byte for byte the file ${file} on the default branch`);
+  if (!isObj(blob) || typeof blob.oid !== 'string' || blob.isBinary !== false || blob.isTruncated !== false) return notEligible(`${file} is not on the default branch of ${entry.repo} as a whole text file`);
+  if (gitBlobOid(query) !== blob.oid) return notEligible(`the query is not byte for byte the file ${file} on the default branch`);
   const nodes = branch.target.history?.nodes;
   if (!Array.isArray(nodes) || nodes.length !== 1 || !isObj(nodes[0])) return notEligible(`${file} was not added by exactly one commit on the default branch (it was edited, or re-added)`);
   const commit = nodes[0];

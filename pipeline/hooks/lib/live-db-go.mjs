@@ -5,7 +5,7 @@
 //   🗄️ LIVE database change — <label> (<ref>)
 //   Migration <name> · <file> @ <head12>        |   Data fix
 //   Statements: <kinds>   ⚠ <destructive>        (the ⚠ part only when there is one)
-//   ```sql  <the WHOLE sql: no hidden lines>  ```      (a migration over 300 lines: ONE line `SQL not shown (<N> lines, <B> bytes; over 300 lines): <GitHub link to the file at the bound head>`, no fence; the 'summary' layout)
+//   ```sql  <the WHOLE sql: no hidden lines>  ```      (a migration over 300 lines, or one holding a character a model cannot re-type: ONE line `SQL not shown (<N> lines, <B> bytes; over 300 lines | holds characters that cannot be re-typed): <GitHub link to the file at the bound head>`, no fence; the 'summary' layout)
 //   Claude's summary: <one line>
 //   Live-DB <migration|data> · project <ref> · sql <sha256> · head <head40|-> · file <path|-> · repo <owner/name|-> · dir <abs top-level|->
 //   🗄️ Apply to LIVE <label> — say "go migration <name>"      (data: say "go data <sha12>")
@@ -32,7 +32,7 @@ export { parseGo };
 
 export const LIVE_DB_KIND = 'live-db-go';
 export const LIVE_DB_MAX_AGE_MS = 2 * 60 * 60 * 1000; // a go is used right after it is typed; a day-old one is more likely a mistake
-export const MIGRATION_MAX_LINES = 300; // the most lines a migration block shows in full; a longer file gets the summary layout (#1190)
+export const MIGRATION_MAX_LINES = 300; // the most lines a migration block shows in full; a longer file gets the summary layout (#1190), and so does a file with a character a model cannot re-type (#1495)
 export const MIGRATION_MAX_BYTES = 1024 * 1024; // a bigger file is refused: bounds the hook's work (hashing, statement classification)
 export const DATA_MAX_LINES = 60;
 export const DATA_MAX_CHARS = 4000;
@@ -87,8 +87,8 @@ export function migrationBytesProblem(sql) {
 }
 
 // The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, is empty, or is over MIGRATION_MAX_BYTES,
-// and, for a file shown in full (at most MIGRATION_MAX_LINES lines), has a line starting with three backticks, indented or not (it would close the block's fence early). A longer file is shown as a
-// summary block (no SQL, so no fence to close): `migrationLayout` says which.
+// and, for a file shown in full (at most MIGRATION_MAX_LINES lines), has a line starting with three backticks, indented or not (it would close the block's fence early). A longer file (or one with a character a model cannot re-type)
+// is shown as a summary block (no SQL, so no fence to close): `migrationLayout` says which.
 export function migrationSqlProblem(sql) {
   const bytes = migrationBytesProblem(sql);
   if (bytes !== null) return bytes;
@@ -180,8 +180,13 @@ export function migrationNoTxProblem(sql) {
   return null;
 }
 
-// How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines, else 'summary' (one "SQL not shown" line with a link). Decided by the file alone.
-export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES ? 'summary' : 'full');
+// #1495: a character a model cannot reliably re-type: Unicode white space other than space, tab and newline (NBSP and the other \p{Zs} come back as a plain space, U+2028/U+2029 as a newline) and the
+// zero-width / format characters (they come back dropped). A block that showed such a line could never be re-typed byte for byte, by the click or by the typed go.
+const UNTYPABLE_CHARS = /(?! )[\p{Zs}\p{Zl}\p{Zp}]|[\u200B-\u200D\u2060\uFEFF]/u;
+
+// How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines and with no character a model cannot re-type, else 'summary' (one "SQL not shown" line with a link).
+// Decided by the file alone.
+export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES || UNTYPABLE_CHARS.test(sql) ? 'summary' : 'full');
 
 // Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped. Returns { sql } or { problem }.
 export function canonicalDataSql(text) {
@@ -245,10 +250,10 @@ export function statementsLine(sql, { counts = false } = {}) {
 // The line a summary block shows in place of the SQL: its size and a link to the exact file at the bound head (the owner can open it; the hash binds the bytes).
 export const SQL_NOT_SHOWN = 'SQL not shown (';
 export function sqlNotShownLine({ sql, repo, head, file }) {
-  return `${SQL_NOT_SHOWN}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes; over ${MIGRATION_MAX_LINES} lines): https://github.com/${repo}/blob/${head}/${file.split('/').map(encodeURIComponent).join('/')}`;
+  return `${SQL_NOT_SHOWN}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes; ${displayLines(sql).length > MIGRATION_MAX_LINES ? `over ${MIGRATION_MAX_LINES} lines` : 'holds characters that cannot be re-typed'}): https://github.com/${repo}/blob/${head}/${file.split('/').map(encodeURIComponent).join('/')}`;
 }
 
-// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines. A migration over MIGRATION_MAX_LINES lines is built in the summary layout, which needs a repo
+// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines. A migration over MIGRATION_MAX_LINES lines (or with a character a model cannot re-type) is built in the summary layout, which needs a repo
 // (the link); callers check `migrationLayout` and the repo first, so a missing one here is a programming error.
 export function buildBlock({ op, ref, label, name = null, file = null, head = null, repo = null, dir = null, sql, summary }) {
   const sha = sha256Of(sql);
@@ -328,7 +333,7 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const fail = (reason) => ({ ok: false, reason });
   const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines: one "SQL not shown" line instead of the fence, 7 lines)
+  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines or with a character a model cannot re-type: one "SQL not shown" line instead of the fence, 7 lines)
   const summaryLayout = lines.length >= 7 && lines[lines.length - 4].startsWith(SQL_NOT_SHOWN);
   if (lines.length < (summaryLayout ? 7 : 9)) return fail(NO_BLOCK_REASON);
   const n = lines.length;
@@ -376,7 +381,7 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
     const problem = migrationSqlProblem(sql);
     if (problem) return fail(problem);
     if (sha256Of(sql) !== sha) return fail('the bound hash is not the hash of the file at that commit');
-    if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit and the checkout has no origin remote, so the owner could not open it from a link');
+    if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit or holds characters that cannot be re-typed, and the checkout has no origin remote, so the owner could not open it from a link');
   } else {
     if (summaryLayout) return fail('a data block shows its SQL in full');
     if (headRaw !== '-' || fileRaw !== '-') return fail('a data block names no head and no file');
