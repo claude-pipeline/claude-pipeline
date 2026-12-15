@@ -23,9 +23,8 @@
 //   any other failure                 -> a notice once per (reason, main sha)
 //
 // Rollout (PR B): the first install of this code is the owner's manual `pipeline update`. From then on every pipeline command is a fresh
-// process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder until the cleanup below
-// removes it, so the job needs no restart.
-// Cleanup: every run (deps.cleanupVersions) removes retired pipeline-versions/ folders: after 1 hour when no live work is found, after 3 days whatever is running.
+// process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder, so the job needs no restart.
+// Old version folders in pipeline-versions/ are KEPT: nothing here removes them (their automatic removal is filed as #1565).
 //
 // STATUS FILE  <accountHome>/.claude/pipeline-state/update-status.json   (accountHome(): the passwd home, never $HOME). Written atomically
 // (a private temp file, then rename) on every run; a write that fails never fails the run. Read by the SessionStart hook, which must stay
@@ -287,12 +286,6 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
     writeStatus({ state: 'current', installedSha: sha, mainSha: sha });
     return done(EXIT.OK, { ok: true, action: 'none' }, true);
   };
-
-  // Old pipeline-versions/ folders (#1525) are cleaned up on every run, whatever else this run decides. Never fails the run.
-  try {
-    const cleaned = await auto.cleanupVersions?.({ home, env, accountHome: auto.accountHome ?? accountHome() });
-    for (const warning of cleaned?.warnings ?? []) say(`scheduled update: ${warning}`);
-  } catch { /* a failed cleanup is retried by the next run */ }
 
   try {
     main = auto.mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });

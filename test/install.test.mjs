@@ -7,14 +7,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
-  realpathSync, symlinkSync, lstatSync, chmodSync, statSync, utimesSync,
+  realpathSync, symlinkSync, lstatSync, chmodSync, statSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, dirname, delimiter } from 'node:path';
+import { join, dirname, delimiter, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { cleanupVersions, markRetired, switchLink } from '../pipeline/lib/installer.mjs';
+import { switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2360,132 +2360,35 @@ test('#1525 a link at <home>/pipeline that does not point into pipeline-versions
   assert.equal(existsSync(join(elsewhere, 'INSTALLED.json')), true, 'what it pointed at was not touched');
 });
 
-test('#1525 --uninstall removes the link and every pipeline version folder, the retired ones too', () => {
+// Failure caught: an uninstall (or an install) deleting an OLD version folder: a process may still run from it, or the owner may have restored a backup into it; their removal is #1565.
+test('#1525 --uninstall removes the link and the current version folder only: an old version folder stays, with a warning that names it kept', () => {
   const home = newHome();
   assert.equal(install(home, ['--json']).status, 0);
   const src = copyFixture();
   writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
   assert.equal(install(home, ['--json'], { source: src }).status, 0);
-  assert.equal(versionIds(home).length, 2);
+  const ids = versionIds(home);
+  assert.equal(ids.length, 2, 'the install itself did not remove the old version folder');
+  const current = basename(realpathSync(pipelineLinkOf(home)));
+  const oldName = ids.find((n) => n !== current);
+  const oldDir = join(home, 'pipeline-versions', oldName);
+  const oldFiles = listTree(oldDir);
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), [oldName], 'the current folder is gone, the old one is not');
+  assert.deepEqual(listTree(oldDir), oldFiles, 'and it is untouched');
+  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place.*old pipeline versions.*#1565/.test(w)));
+});
+
+test('#1525 --uninstall with only the current version folder removes the link, the folder and pipeline-versions/ itself, with no warning', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
   const u = install(home, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.equal(existsSync(pipelineLinkOf(home)), false);
   assert.equal(existsSync(join(home, 'pipeline-versions')), false);
   assert.deepEqual(JSON.parse(u.stdout).warnings, []);
-});
-
-// ---- the cleanup of retired version folders ----
-
-const HOUR_MS = 3600_000;
-const DAY_MS = 24 * HOUR_MS;
-// A home whose <home>/pipeline links to versions/cur plus retired folders by name -> how long ago they were retired (null: no marker, with `mtimeAgo` its age).
-function versionsHome(retired, { mtimeAgo = {} } = {}) {
-  const home = scratch('cp-versions');
-  const root = join(home, 'pipeline-versions');
-  const now = Date.now();
-  const make = (name, retiredAgo) => {
-    const dir = join(root, name);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
-    if (retiredAgo !== null) writeFileSync(join(dir, '.retired'), `${new Date(now - retiredAgo).toISOString()}\n`);
-    if (mtimeAgo[name] !== undefined) utimesSync(dir, new Date(now - mtimeAgo[name]), new Date(now - mtimeAgo[name]));
-  };
-  make('cur', 5 * DAY_MS); // the current one even carries an ancient marker: it must still never go
-  for (const [name, ago] of Object.entries(retired)) make(name, ago);
-  symlinkSync(join(root, 'cur'), join(home, 'pipeline'), linkKind);
-  return { home, root, names: () => readdirSync(root).sort() };
-}
-
-test('#1525 cleanup: retired >= 1 hour goes when nothing runs, stays while something runs, a scan that cannot answer leaves only the 3-day rule; the current folder never goes', () => {
-  const quiet = versionsHome({ fresh: 10 * 60_000, hours: 2 * HOUR_MS, ancient: 4 * DAY_MS });
-  const r = cleanupVersions(quiet.home, { scan: () => [] });
-  assert.deepEqual(r.removed.sort(), ['ancient', 'hours']);
-  assert.deepEqual(quiet.names(), ['cur', 'fresh']);
-
-  for (const [what, scan] of [['live work', () => [{ kind: 'job' }]], ['a scan error entry', () => [{ kind: 'scan-error', detail: 'x' }]], ['a deadline', () => { throw new Error('deadline'); }], ['no scan at all', undefined]]) {
-    const busy = versionsHome({ fresh: 10 * 60_000, hours: 2 * HOUR_MS, ancient: 4 * DAY_MS });
-    assert.deepEqual(cleanupVersions(busy.home, { scan }).removed, ['ancient'], what);
-    assert.deepEqual(busy.names(), ['cur', 'fresh', 'hours'], what);
-  }
-});
-
-test('#1525 cleanup: the scan is asked only when it can change an answer; a folder without a marker is judged by its own age; what is not a version folder is never touched; a failed removal is a warning', () => {
-  let asked = 0;
-  const scan = () => { asked += 1; return []; };
-  const none = versionsHome({ fresh: 10 * 60_000, ancient: 4 * DAY_MS });
-  cleanupVersions(none.home, { scan });
-  assert.equal(asked, 0, 'a folder retired minutes ago and one past 3 days need no scan');
-
-  const odd = versionsHome({ unmarked: null, 'unmarked-old': null }, { mtimeAgo: { unmarked: 5 * 60_000, 'unmarked-old': 4 * DAY_MS } });
-  mkdirSync(join(odd.root, 'no-manifest'));
-  utimesSync(join(odd.root, 'no-manifest'), new Date(Date.now() - 9 * DAY_MS), new Date(Date.now() - 9 * DAY_MS));
-  writeFileSync(join(odd.root, 'stray.txt'), 'x');
-  // R1-B4: a folder with no marker was retired at an unknown time (its install time says nothing: a version installed 4 days ago can have been replaced a second ago), so
-  // the first run only marks it and the clock starts there.
-  const first = cleanupVersions(odd.home, { scan });
-  assert.deepEqual(first.removed, [], 'an old folder with no marker is not removed on sight');
-  assert.deepEqual(odd.names(), ['cur', 'no-manifest', 'stray.txt', 'unmarked', 'unmarked-old']);
-  assert.equal(existsSync(join(odd.root, 'unmarked-old', '.retired')), true, 'its retirement is recorded now');
-  assert.equal(asked, 0);
-  assert.deepEqual(cleanupVersions(odd.home, { scan, now: Date.now() + 4 * DAY_MS }).removed.sort(), ['unmarked', 'unmarked-old'], 'then it goes by the usual rules');
-  assert.deepEqual(odd.names(), ['cur', 'no-manifest', 'stray.txt']);
-
-  const stuck = versionsHome({ ancient: 4 * DAY_MS });
-  const r = cleanupVersions(stuck.home, { scan, remove: () => { throw new Error('EBUSY: resource busy'); } });
-  assert.deepEqual(r.removed, []);
-  assert.equal(r.warnings.length, 1);
-  assert.match(r.warnings[0], /could not remove the old pipeline version .*ancient/);
-});
-
-// R1-B5 / R2-B4: failure caught = the retirement marker written THROUGH a link planted at `.retired`, truncating an unrelated file (the folder name is ours, the target is not).
-test('#1525 a link at .retired is replaced, never written through: the target keeps its contents and the folder still gets its clock', () => {
-  if (process.platform === 'win32') return; // file links need a privilege there
-  const h = versionsHome({ linked: null, garbled: null }, { mtimeAgo: { linked: 4 * DAY_MS } });
-  const victim = join(h.home, 'victim.txt');
-  writeFileSync(victim, 'precious\n');
-  symlinkSync(victim, join(h.root, 'linked', '.retired'));
-  writeFileSync(join(h.root, 'garbled', '.retired'), 'not a date\n');
-  const r = cleanupVersions(h.home, { scan: () => [] });
-  assert.deepEqual(r.warnings, []);
-  assert.equal(readFileSync(victim, 'utf8'), 'precious\n', 'the file the link led to is untouched');
-  for (const name of ['linked', 'garbled']) {
-    const mark = join(h.root, name, '.retired');
-    assert.equal(lstatSync(mark).isFile(), true, `${name}: a regular marker now`);
-    assert.ok(Number.isFinite(Date.parse(readFileSync(mark, 'utf8').trim())), `${name}: with a date`);
-  }
-  const fresh = join(h.root, 'cur');
-  rmSync(join(fresh, '.retired'), { force: true });
-  symlinkSync(victim, join(fresh, '.retired'));
-  markRetired(fresh);
-  assert.equal(readFileSync(victim, 'utf8'), 'precious\n', 'markRetired (the install path) does not write through a link either');
-});
-
-// R1-F1 / R1-B3: failure caught = the cleanup deleting the installed version (a 4-day-old folder with no marker) while <home>/pipeline is not our link, or deleting another home's
-// live version through a shared pipeline-versions/.
-test('#1525 cleanup does nothing unless <home>/pipeline is our link and pipeline-versions/ is a real directory of this home', () => {
-  const run = (h) => cleanupVersions(h.home, { scan: () => [], now: Date.now() + 9 * DAY_MS });
-
-  const foreign = versionsHome({ older: 5 * DAY_MS });
-  rmSync(join(foreign.home, 'pipeline'));
-  symlinkSync(scratch('cp-checkout'), join(foreign.home, 'pipeline'), linkKind);
-  assert.deepEqual(run(foreign).removed, [], 'a link the owner pointed at a checkout');
-  assert.deepEqual(foreign.names(), ['cur', 'older']);
-
-  const gone = versionsHome({ older: 5 * DAY_MS });
-  rmSync(join(gone.home, 'pipeline'));
-  assert.deepEqual(run(gone).removed, [], 'no link (a switch in progress on Windows, or one the owner removed)');
-  assert.deepEqual(gone.names(), ['cur', 'older']);
-
-  const other = versionsHome({ older: 5 * DAY_MS });
-  const mine = scratch('cp-mine');
-  mkdirSync(join(mine, 'pipeline-versions'), { recursive: true });
-  mkdirSync(join(mine, 'pipeline-versions', 'mine'));
-  writeFileSync(join(mine, 'pipeline-versions', 'mine', 'INSTALLED.json'), `${JSON.stringify({ folder: 'mine' })}\n`);
-  rmSync(join(mine, 'pipeline-versions'), { recursive: true });
-  symlinkSync(other.root, join(mine, 'pipeline-versions'), linkKind);
-  symlinkSync(join(other.root, 'older'), join(mine, 'pipeline'), linkKind);
-  assert.deepEqual(cleanupVersions(mine, { scan: () => [], now: Date.now() + 9 * DAY_MS }).removed, [], 'pipeline-versions/ that leads into another home');
-  assert.deepEqual(other.names(), ['cur', 'older']);
 });
 
 // R1-B1 / R1-B2: failure caught = an uninstall that reaches through a copied home's link into the ORIGINAL installation, and one that deletes what the owner keeps in pipeline-versions/.
@@ -2534,133 +2437,20 @@ test('#1525 --uninstall does not treat a sibling folder named `<home>\\archive` 
   assert.equal(readFileSync(join(archive, 'review', 'SKILL.md'), 'utf8'), readFileSync(join(FIXTURE, 'skills', 'review', 'SKILL.md'), 'utf8'), 'the archive folder\'s skill file is still there');
 });
 
-test('#1525 --uninstall keeps what is in pipeline-versions/ that is not a version folder of ours, and the folder with it', () => {
+test('#1525 --uninstall keeps what the owner put in pipeline-versions/ (a file, a copy of a version folder with notes in it), and the folder with it', () => {
   const home = newHome();
   assert.equal(install(home, ['--json']).status, 0);
-  const src = copyFixture();
-  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-  assert.equal(install(home, ['--json'], { source: src }).status, 0);
   writeFileSync(join(home, 'pipeline-versions', 'notes.txt'), 'mine\n');
+  const backup = join(home, 'pipeline-versions', 'my-backup');
+  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
+  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
   const u = install(home, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
-  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), ['notes.txt'], 'both version folders are gone, the owner\'s file is not');
-  assert.equal(existsSync(join(home, 'pipeline')), false);
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')).sort(), ['my-backup', 'notes.txt'], 'the current folder is gone, the owner\'s are not');
+  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
   assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place/.test(w)));
 });
-
-// R2-B3: failure caught = an uninstall deleting a version-shaped folder the owner made in pipeline-versions/ (a backup copy with their notes in it) because it holds an INSTALLED.json.
-test('#1525 --uninstall keeps a folder in pipeline-versions/ that carries no retirement marker of ours', () => {
-  const home = newHome();
-  assert.equal(install(home, ['--json']).status, 0);
-  const src = copyFixture();
-  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-  assert.equal(install(home, ['--json'], { source: src }).status, 0);
-  const backup = join(home, 'pipeline-versions', 'my-backup');
-  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
-  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
-  const u = install(home, ['--uninstall', '--json']);
-  assert.equal(u.status, 0, u.stderr + u.stdout);
-  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), ['my-backup'], 'the retired folder of ours is gone, the owner\'s copy is not');
-  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
-});
-
-// R4-B1: failure caught = the scheduled cleanup marking the owner's backup copy as retired (it holds an INSTALLED.json), after which the cleanup or the uninstall deletes it with their notes.
-test('#1525 a cleanup run does not turn an owner\'s copy of a version folder into one we may remove', () => {
-  const home = newHome();
-  assert.equal(install(home, ['--json']).status, 0);
-  const src = copyFixture();
-  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-  assert.equal(install(home, ['--json'], { source: src }).status, 0);
-  const backup = join(home, 'pipeline-versions', 'my-backup');
-  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
-  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
-  cleanupVersions(home, { scan: () => [] }); // the first run is the one that marks a folder with no marker
-  const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * 24 * 60 * 60 * 1000 });
-  assert.deepEqual(c.removed.filter((n) => n === 'my-backup'), [], 'the copy is not removed');
-  assert.equal(existsSync(join(backup, '.retired')), false, 'and not marked either');
-  const u = install(home, ['--uninstall', '--json']);
-  assert.equal(u.status, 0, u.stderr + u.stdout);
-  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
-});
-
-// R5-B2: failure caught = a backup of a retired version folder restored under its ORIGINAL name (so its `folder` field matches) being marked by the cleanup and removed later with the owner's notes in it.
-test('#1525 cleanup and uninstall keep a restored backup of a version folder that holds the owner\'s notes, even under its original name', () => {
-  const home = newHome();
-  assert.equal(install(home, ['--json']).status, 0);
-  const src = copyFixture();
-  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-  assert.equal(install(home, ['--json'], { source: src }).status, 0);
-  const current = realpathSync(join(home, 'pipeline'));
-  const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
-  const restored = join(home, 'pipeline-versions', oldName);
-  const keepCopy = join(scratch('cp-backup'), 'copy');
-  cpSync(restored, keepCopy, { recursive: true });
-  cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS }); // the retired folder goes; the owner's backup is restored over it afterwards
-  assert.equal(existsSync(restored), false);
-  cpSync(keepCopy, restored, { recursive: true });
-  rmSync(join(restored, '.retired'), { force: true });
-  writeFileSync(join(restored, 'notes.txt'), 'mine\n');
-  const first = cleanupVersions(home, { scan: () => [] });
-  const later = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
-  assert.deepEqual([...first.removed, ...later.removed], [], 'not removed');
-  assert.equal(existsSync(join(restored, '.retired')), false, 'and not marked');
-  assert.equal(later.warnings.length, 1, 'one warning');
-  assert.ok(later.warnings[0].includes(restored), 'naming the folder');
-  writeFileSync(join(restored, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`); // marked as retired long ago, so only the contents check (f.intact) stands between the uninstall and the notes
-  const u = install(home, ['--uninstall', '--json']);
-  assert.equal(u.status, 0, u.stderr + u.stdout);
-  assert.equal(readFileSync(join(restored, 'notes.txt'), 'utf8'), 'mine\n', 'and the uninstall leaves it');
-});
-
-// R6-B2: failure caught = a planted manifest key `pipeline/../outside` making the contents check hash a file outside the version folder (an oversized one exhausts memory), and a match deleting the folder.
-test('#1525 a retired folder whose manifest lists a path escaping the folder is kept, and that path is not read', () => {
-  const home = newHome();
-  assert.equal(install(home, ['--json']).status, 0);
-  const src = copyFixture();
-  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-  assert.equal(install(home, ['--json'], { source: src }).status, 0);
-  const current = realpathSync(join(home, 'pipeline'));
-  const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
-  const old = join(home, 'pipeline-versions', oldName);
-  const outside = join(home, 'pipeline-versions', 'outside');
-  writeFileSync(outside, 'elsewhere\n');
-  const manifestFile = join(old, 'INSTALLED.json');
-  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
-  manifest.files['pipeline/../outside'] = sha(outside); // its hash is right, so only the key itself can keep the folder
-  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
-  writeFileSync(join(old, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
-  const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
-  assert.deepEqual(c.removed, [], 'not removed');
-  assert.equal(existsSync(old), true);
-  assert.equal(c.warnings.length, 1, 'with a warning');
-});
-
-// R6-B1: failure caught = the contents check skipping a top-level test/ and every node_modules, so a restored backup whose only owner file sits there looked "intact" and cleanup and uninstall deleted it.
-for (const rel of ['test/notes.txt', 'node_modules/notes.txt']) {
-  test(`#1525 cleanup and uninstall keep a restored version folder whose only owner file is ${rel}`, () => {
-    const home = newHome();
-    assert.equal(install(home, ['--json']).status, 0);
-    const src = copyFixture();
-    writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
-    assert.equal(install(home, ['--json'], { source: src }).status, 0);
-    const current = realpathSync(join(home, 'pipeline'));
-    const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
-    const restored = join(home, 'pipeline-versions', oldName);
-    const keepCopy = join(scratch('cp-backup'), 'copy');
-    cpSync(restored, keepCopy, { recursive: true });
-    cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
-    assert.equal(existsSync(restored), false);
-    cpSync(keepCopy, restored, { recursive: true });
-    mkdirSync(dirname(join(restored, ...rel.split('/'))), { recursive: true });
-    writeFileSync(join(restored, ...rel.split('/')), 'mine\n');
-    writeFileSync(join(restored, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
-    const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
-    assert.deepEqual(c.removed, [], 'not removed');
-    const u = install(home, ['--uninstall', '--json']);
-    assert.equal(u.status, 0, u.stderr + u.stdout);
-    assert.equal(readFileSync(join(restored, ...rel.split('/')), 'utf8'), 'mine\n', 'and the uninstall leaves it');
-  });
-}
 
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
 test('#1525 an install over an edited old pipeline/ whose backup cannot be written leaves the old directory in place, not a dangling link', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
@@ -2720,7 +2510,7 @@ test('#1525 the CLI still runs its command when the link moves to the next versi
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });
 
-// R1-B13: failure caught = a process that outlives its version folder (removed by the cleanup) reading the test seams from its environment as a "checkout" would.
+// R1-B13: failure caught = a process that outlives its version folder (removed by the owner) reading the test seams from its environment as a "checkout" would.
 test('#1525 a root inside pipeline-versions/ is an installed copy even after its folder, and INSTALLED.json with it, was removed', async () => {
   const { isInstalledCopy, seamValue } = await import('../pipeline/lib/seams.mjs');
   const gone = join(scratch('cp-gone'), 'pipeline-versions', 'abc123-2026');
@@ -2753,7 +2543,7 @@ test('#1525 --uninstall of a home whose pipeline-versions/ leads into another ho
   assert.equal(readFileSync(join(b, listed), 'utf8'), '# my own skill, same path\n', 'a file that is not what the manifest lists is not removed');
 });
 
-// Failure caught: an install into B planting its new version inside A's pipeline-versions/ and marking A's live folder retired, which A's cleanup then reads as a version to delete (a dangling link in B).
+// Failure caught: an install into B planting its new version inside A's pipeline-versions/ (a version planted in someone else's folder dangles once they remove it).
 test('#1525 an install into a home whose pipeline-versions/ is a link refuses and writes nothing through it', () => {
   const { a, b } = sharedRootHomes();
   const before = readdirSync(join(a, 'pipeline-versions')).sort();
@@ -2761,7 +2551,6 @@ test('#1525 an install into a home whose pipeline-versions/ is a link refuses an
   assert.notEqual(r.status, 0, 'the install refuses');
   assert.match(r.stderr + r.stdout, /pipeline-versions is not a real directory/);
   assert.deepEqual(readdirSync(join(a, 'pipeline-versions')).sort(), before, 'no folder was added to the other home');
-  assert.equal(existsSync(join(a, 'pipeline', '.retired')), false, 'A\'s live folder was not marked retired');
   assert.deepEqual(driftOf(a), { status: 0, items: [] });
 });
 

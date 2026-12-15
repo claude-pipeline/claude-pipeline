@@ -7,7 +7,7 @@
 // session (an agent must not be able to reinstall or remove its own guards) unless PIPELINE_ADMIN=1. "Inside" means
 // CLAUDECODE=1 in the environment OR a Claude Code ancestor process (the variable can be stripped, the parent cannot).
 // Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/installer.mjs), so a
-// process still running from the previous install keeps its own files. Old version folders are removed when nothing runs (1 hour) or after 3 days.
+// process still running from the previous install keeps its own files. Old version folders are KEPT (removing them automatically: #1565).
 // All decisions live in pipeline/lib/installer.mjs; this file does the disk work, the report and the exit code.
 // PIPELINE_INSTALL_NO_PROBES=1 skips the claude/codex/gh version probes (tests and CI).
 // PIPELINE_INSTALL_RETIRED_SKILLS=a,b (a test seam: honoured only with PIPELINE_TEST_MODE=1, like the other seams) adds skill names to I.RETIRED_SKILLS.
@@ -31,7 +31,7 @@ import { hasClaudeCodeAncestor } from './pipeline/lib/claude-ancestry.mjs';
 import { tryAcquire, release } from './pipeline/lib/locks.mjs';
 import { fileProvenance, installedIdentity } from './pipeline/lib/identity.mjs';
 import { ScanDeadline, scanLiveWork } from './pipeline/lib/live-work-scan.mjs';
-import { RETIRED_MARK, cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
+import { pipelineLayout, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
 import { LEASE_DIR_ENV, acquireAdmission, releaseAdmission, sweepDeadLeases } from './pipeline/lib/review-lease.mjs';
 import { stacksUninstall } from './pipeline/lib/stacks/uninstall.mjs';
 import { stacksSeam } from './pipeline/lib/stacks/paths.mjs';
@@ -145,12 +145,6 @@ function stageUnit(home, unit, ts, manifestText) {
   return staging;
 }
 
-// The manifest written through <home>/pipeline keeps the name of the version folder it lands in (see swapInPipeline).
-function withFolder(home, manifestObj) {
-  const layout = pipelineLayout(home);
-  return layout.kind === 'ours' ? { ...manifestObj, folder: path.basename(layout.dir) } : manifestObj;
-}
-
 function uniquePath(base) {
   let candidate = base;
   for (let i = 1; I.lexists(candidate); i++) candidate = `${base}-${i}`;
@@ -204,16 +198,13 @@ function refuseForeignVersionsRoot(home) {
 
 // The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, pipeline/lib/installer.mjs): a process already running keeps
 // loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
-// and that one swap is the only one with a gap. A link of ours is replaced in one step and its folder is marked retired for the cleanup.
+// and that one swap is the only one with a gap. A link of ours is replaced in one step; the old version folder stays (nothing removes it: #1565).
 function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
   refuseForeignVersionsRoot(home);
   const target = I.unitTarget(home, unit);
   const layout = pipelineLayout(home);
   fs.mkdirSync(versionsRoot(home), { recursive: true });
   const versionDir = uniquePath(path.join(versionsRoot(home), `${(sourceSha ?? 'local').slice(0, 12)}-${ts}`));
-  // The manifest records the folder it lives in: the proof (a copy of the folder cannot carry it) that cleanup and uninstall may remove this folder (R4-B1).
-  const stagedManifest = path.join(staging, 'INSTALLED.json');
-  fs.writeFileSync(stagedManifest, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(stagedManifest, 'utf8')), folder: path.basename(versionDir) }, null, 2)}\n`);
   I.renameWithRetry(staging, versionDir);
   let backup = null;
   let published = false; // the link points at versionDir: while it does, the new folder must not be removed
@@ -260,8 +251,6 @@ function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha 
     if (!published) rm(versionDir);
     throw err;
   }
-  rm(path.join(versionDir, RETIRED_MARK)); // a cleanup that met this folder before the switch may have marked it; the current folder carries none
-  if (layout.kind === 'ours') markRetired(layout.dir);
   return backup;
 }
 
@@ -361,17 +350,6 @@ function testSwapGate(env) {
 
 // ---- install -----------------------------------------------------------------------------------------------
 
-// Never throws. The live-work scan gets its own short deadline and is asked only when it can change an answer (installer.mjs cleanupVersions); a scan that fails or
-// overruns leaves only the 3-day rule.
-const CLEANUP_SCAN_MS = 30_000;
-function removeOldVersions(home, env) {
-  try {
-    return cleanupVersions(home, { scan: () => scanLiveWork({ env, deadlineAt: Date.now() + CLEANUP_SCAN_MS }) });
-  } catch (err) {
-    return { removed: [], kept: [], warnings: [`could not clean up the old pipeline versions: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`] };
-  }
-}
-
 function doInstall(ctx) {
   const { opts, home, source } = ctx;
   const warnings = [];
@@ -421,7 +399,7 @@ function doInstall(ctx) {
       if (states.get(unit.rel) === 'same') {
         unchanged += unit.files.length;
         // The pipeline files stay, but a later unit is about to change: the manifest must say "unfinished" until the end.
-        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, `${JSON.stringify(withFolder(home, manifestObj), null, 2)}\n`, I.lexists(manifestFile));
+        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, `${JSON.stringify(manifestObj, null, 2)}\n`, I.lexists(manifestFile));
         continue;
       }
       const foreign = conflicts.includes(unit.rel);
@@ -454,14 +432,11 @@ function doInstall(ctx) {
   if (settingsChanged) writeSettingsFile(current.file, merged, current.exists);
 
   // Everything is in place: mark the install complete. A byte-identical no-op run keeps its file (only the time differs).
-  const finalObj = withFolder(home, { ...manifestObj, complete: true });
+  const finalObj = { ...manifestObj, complete: true };
   // (any unit change means the manifest on disk is now the staged, incomplete copy)
   const alreadyFinal = manifest && !anyUnitChanges && I.manifestComplete(manifest)
     && isDeepStrictEqual(I.manifestWithoutTime({ ...manifest, complete: true }), I.manifestWithoutTime(finalObj));
   if (!alreadyFinal) writeFileAtomic(manifestFile, `${JSON.stringify(finalObj, null, 2)}\n`, I.lexists(manifestFile));
-
-  // Old version folders (#1525): a failed removal is a warning, never a failed install.
-  warnings.push(...removeOldVersions(home, ctx.env).warnings);
 
   // The merge-queue sweep's LaunchAgent (macOS, the user's own ~/.claude only; anything else is left alone). A failure is a warning: the files are in place.
   const queueSweep = queueSweepSchedule({ action: 'install', home, env: ctx.env });
@@ -583,27 +558,24 @@ function doUninstall(ctx) {
     if (removeInstalledFile(home, rel, keep)) removed.push(rel);
   }
   if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
-  // The versioned layout (#1525): our link and every version folder we made go; anything else in pipeline-versions/ stays (and so does the folder). What the owner added to
-  // the current version stays, as it does in a real directory: then that folder and the link stay (reported below) and only the old folders go.
+  // The versioned layout (#1525): our link and the CURRENT version folder go, as the installed pipeline unit does in a real directory. Every other folder in pipeline-versions/
+  // stays (old versions are kept: their removal is #1565), and so does pipeline-versions/ while it holds anything. What the owner added to the current version stays too: then that
+  // folder and the link stay (reported below). pipelineLayout only says 'ours' when pipeline-versions/ is a real directory of this home, so the rmdirs below stay inside it.
   if (layout.kind === 'ours') {
     try {
-      const retired = retiredFolders(home); // asked while the link is still there: it lists nothing without it
-      const ownRoot = fs.lstatSync(versionsRoot(home)).isDirectory();
       const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
-      // Only a folder carrying our retirement marker is known to be ours; a version-shaped folder the owner made (a backup copy) has none and stays.
-      // ... and one whose contents are not exactly what its own manifest lists (a restored backup with notes added) stays too (R5-B2).
-      for (const f of retired) if (f.marked && f.intact) rm(f.dir);
       if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
-        if (ownRoot) {
-          try { fs.rmdirSync(layout.dir); } catch { /* not empty after all: reported below */ }
-          try { fs.rmdirSync(versionsRoot(home)); } catch { /* holds something that is not ours: reported below */ }
-        }
+        try { fs.rmdirSync(layout.dir); } catch { /* not empty after all: reported below */ }
+        try { fs.rmdirSync(versionsRoot(home)); } catch { /* holds old versions or something that is not ours: reported below */ }
       }
-    } catch (err) { warnings.push(`could not remove the old pipeline versions in ${versionsRoot(home)}: ${err.message}`); }
+    } catch (err) { warnings.push(`could not remove the current pipeline version in ${versionsRoot(home)}: ${err.message}`); }
   }
   for (const left of ['pipeline', ...(layout.kind === 'ours' ? ['pipeline-versions'] : []), ...I.SKILLS.map((s) => `skills/${s}`)]) {
-    if (I.lexists(I.fromRel(home, left))) warnings.push(`left ${left}/ in place: it holds files that claude-pipeline did not install`);
+    if (!I.lexists(I.fromRel(home, left))) continue;
+    warnings.push(left === 'pipeline-versions'
+      ? 'left pipeline-versions/ in place: it holds old pipeline versions (kept, see #1565) or files that claude-pipeline did not install'
+      : `left ${left}/ in place: it holds files that claude-pipeline did not install`);
   }
   return {
     ok: true,
