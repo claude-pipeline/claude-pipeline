@@ -16,6 +16,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { EXIT, OutboundScanBlocked } from './cli.mjs';
 import { Fail } from './cmd-common.mjs';
+import { fieldsOfJson } from './github.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
@@ -30,6 +31,12 @@ export const reviewContentHash = (state) => {
   const own = roundsHash(state);
   return state?.redacted === true && HEX64.test(state.fullHash ?? '') && state.redactedHash === own ? state.fullHash : own;
 };
+
+// The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
+// cannot make other rounds look equal (hash equality means round equality again).
+const projectionHash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map(redactRound) });
+export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
+  && ((published.state.redacted !== true && state?.redacted !== true) || projectionHash(state) === projectionHash(published.state));
 
 const startsWithAny = (c, markers) => typeof c?.body === 'string' && markers.some((m) => c.body.startsWith(m));
 
@@ -99,7 +106,7 @@ export function writeBaseline(root, pr, hash) {
 export function establishBaseline({ gh, root, pr, state, published }) {
   if (readBaseline(root, pr) !== null) return false; // checked first: with a baseline there is nothing to establish, so no GitHub read
   published ??= readPublished(gh, pr);
-  if (published.state === null || published.hash !== reviewContentHash(state)) return false;
+  if (!sameAsPublished(published, state)) return false;
   writeBaseline(root, pr, published.hash);
   return true;
 }
@@ -139,11 +146,12 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const mine = reviewContentHash(state);
   const judge = (published) => {
     if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
-    checkPublication({ published, mine, root, pr, state, replaceGrants });
+    checkPublication({ published, root, pr, state, replaceGrants });
   };
   let candidate = null;
   const pickCandidate = () => {
-    const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }];
+    // The state is read twice: as JSON text (keys, and what the marker holds) and as its decoded string values (JSON escaping hides a quote, a newline or a backslash of a value from a literal pattern).
+    const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }, ...fieldsOfJson(s, 'state').map((f) => ({ kind: 'state', text: f.text }))];
     const full = { state, body: triageComment(state), omitted: false };
     if (typeof gh.scanOutbound !== 'function') return full;
     try {
@@ -162,7 +170,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const check = () => {
     let published = readPublished(gh, pr);
     judge(published);
-    if (!(published.state !== null && published.hash === mine)) {
+    if (!sameAsPublished(published, state)) {
       candidate ??= pickCandidate(); // the scan decides what is written BEFORE the last read, so a ruling another machine published during it is judged below, not patched over
       published = readPublished(gh, pr); // the lookup of the write's target, as close to the write as a read can be
       judge(published);
@@ -172,7 +180,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const published = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
   let result;
   let findingsOmitted = false;
-  if (published.state !== null && published.hash === mine) {
+  if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
@@ -189,8 +197,8 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
 }
 
 // The history-loss and stale-publication checks of publishTriage (they throw Fail).
-function checkPublication({ published, mine, root, pr, state, replaceGrants }) {
-  if (published.state !== null && published.hash !== mine) {
+function checkPublication({ published, root, pr, state, replaceGrants }) {
+  if (published.state !== null && !sameAsPublished(published, state)) {
     // Before the baseline question, and on both paths: a baseline equal to the PR's hash proves only that this copy saw it, not that it kept it.
     const kept = historyPreserved(state, published.state);
     kept.lostGrants = kept.lostGrants.filter((n) => !replaceGrants.includes(n));

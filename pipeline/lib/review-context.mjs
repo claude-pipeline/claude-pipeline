@@ -12,6 +12,7 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
+import { SCOPE_CONTRADICTED_REASON } from './triage.mjs';
 
 export const EXCERPT_RADIUS = 20;
 
@@ -258,11 +259,21 @@ export function canonicalJson(value) {
 export const STAND_IN = '(left out)';
 // Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
 // categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
-const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'evidence', 'cmd']);
-function redactDeep(value) {
-  if (Array.isArray(value)) return value.map(redactDeep);
+// `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
+const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'cmd']);
+// A final (or the final it overruled) whose REASON is what the rules read, not its text: a cached test ACCEPT of the legacy form (reason 'test confirmed: ...', isTestAccept in triage.mjs) keeps its test marker as
+// `evidence: 'test'`, and the fixed scope-contradicted reason becomes the `scopeContradicted` flag, before the reason is replaced.
+function readByRules(final) {
+  if (typeof final.reason !== 'string') return {};
+  if (final.by === 'cache' && final.evidence === undefined && final.reason.startsWith('test confirmed: ')) return { evidence: 'test' };
+  if (final.reason === SCOPE_CONTRADICTED_REASON && final.scopeContradicted !== true) return { scopeContradicted: true };
+  return {};
+}
+function redactDeep(value, parent = '') {
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent));
   if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && FREE_TEXT_KEYS.has(k) && v !== '' ? STAND_IN : redactDeep(v)]));
+  const kept = parent === 'final' || parent === 'overruled' ? readByRules(value) : {};
+  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? STAND_IN : redactDeep(v, k)])), ...kept };
 }
 export const redactItem = (item) => redactDeep(item);
 // A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
@@ -285,11 +296,12 @@ export function decidedItemsKey(round) {
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
 // contentHashAtToHead and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
-// A REDACTED published state (`redacted: true`) is compared with the local one redacted the same way: the text differs, never the decisions.
+// A REDACTED published state (`redacted: true`) is compared with the local one redacted the same way, BOTH sides: the text differs, never the decisions (a restored copy keeps the flag and may publish a later round in full).
 export function stateExtends(local, published) {
   const view = published.redacted === true ? redactRound : (r) => r;
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, view(r)]));
-  return (published.rounds ?? []).every((p) => {
+  return (published.rounds ?? []).every((raw) => {
+    const p = view(raw);
     const r = mine.get(p.n);
     return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && decidedItemsKey(r) === decidedItemsKey(p);
   });

@@ -22,7 +22,7 @@ import { roundStats } from '../lib/round-stats.mjs';
 import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs';
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
 import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
-import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
+import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, sameAsPublished, writeBaseline } from '../lib/review-publish.mjs';
 import { adoptPublishedGrants, allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, redactItem, redactRound, refreshBaseRef, requireState, reviewBaseRef, roundDir, setAsideRemedy, stateExtends, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
@@ -196,7 +196,8 @@ function localAheadOfPublished(local, published, baseline) {
     const r = mine.get(p.n);
     if (r === undefined || r.toHead !== p.toHead || r.contentHashAtToHead !== p.contentHashAtToHead) return false;
     const have = new Map((r.items ?? []).map((i) => [i.id, i]));
-    for (const before of p.items ?? []) {
+    for (const raw of p.items ?? []) {
+      const before = view(raw); // both sides: a restored copy keeps the flag and may publish a later round in full
       const i = have.get(before.id);
       if (i === undefined) return false;
       if (itemKey(i) === itemKey(before)) continue;
@@ -240,7 +241,7 @@ function equalsPublishedApartFromGrants(local, published) {
     const { ownerGrant: _g, admission: _a, ...bare } = view(r);
     kept.push({ ...bare, ...(p.ownerGrant === undefined ? {} : { ownerGrant: p.ownerGrant }), ...(p.admission === undefined ? {} : { admission: p.admission }) });
   }
-  return kept.length === theirs.size && canonicalJson(kept) === canonicalJson(published.rounds ?? []);
+  return kept.length === theirs.size && canonicalJson(kept) === canonicalJson((published.rounds ?? []).map(view));
 }
 
 // The repository identity the owner's recorded approval is checked against: the gh slug (what past-round-grant and the gates use), read from the client that already
@@ -355,7 +356,7 @@ async function showLocked(values, n, pr, root, ctx) {
         writeBaseline(root, pr, found.hash);
         source = 'quarantined';
       }
-    } else if (found?.state && found.hash === reviewContentHash(state) && readBaseline(root, pr) !== found.hash) {
+    } else if (found?.state && sameAsPublished(found, state) && readBaseline(root, pr) !== found.hash) {
       // Local IS the published state: that is what this copy last saw, whatever the file says (none: a checkout from before the baseline existed). Without it the
       // first decision on a published item would be quarantined here and refused as stale at publication (lib/review-publish.mjs#establishBaseline).
       writeBaseline(root, pr, found.hash);

@@ -9,10 +9,12 @@ import { fileURLToPath } from 'node:url';
 import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
-import { decodeFromComment } from '../pipeline/lib/state.mjs';
+import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
 import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
-import { decisionsDiff } from '../pipeline/lib/review-context.mjs';
-import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
+import { canonicalJson, decisionsDiff, redactItem, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
+import { SCOPE_CONTRADICTED_REASON, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
+import { triageComment } from '../pipeline/lib/render.mjs';
+import { PLANTED, PLANTED_ESCAPED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -219,6 +221,72 @@ test('publish: a refusal the stand-in does not cure, or a scan that cannot run, 
   assertExit(two, 1, two.stdout);
   assert.deepEqual([two.json.step, two.json.error, two.json.result.findingsOmitted], ['comment', 'outbound-scan-blocked', undefined]);
   assert.equal(broken.fake.comments().length, 0);
+});
+
+test('publish: a refused value that JSON escaping hides (a quote and a newline in a hidden detail) is found in the decoded state and left out (#1424)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low({ title: 'Fix me', detail: `hidden ${PLANTED_ESCAPED} tail` })])), 0);
+  assertExit(w.judge(1, { 'R1-S1': ['ACCEPT'] }), 0);
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.scratch, 'scan'), 'literal').command } });
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.findingsOmitted, true, 'the decoded value was scanned, not only its escaped JSON text');
+  assert.ok(!JSON.stringify(decodeFromComment(w.fake.comments()[0].body)).includes('SECOND-LINE'), 'the escaped value is not in the posted marker');
+});
+
+test('publish: a hand-edited state that claims a redacted copy\'s hashes does not read as what the PR holds (#1424)', (t) => {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const decoded = decodeFromComment(w.fake.comments()[0].body);
+  w.edit((s) => {
+    s.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT';
+    s.redacted = true; s.fullHash = decoded.fullHash; s.redactedHash = sha256(canonicalJson(s.rounds));
+  });
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.action, 'updated', 'three self-declared fields do not make other rounds equal');
+  assert.equal(decoded.version, 16, 'a redacted marker needs a reader that knows it');
+});
+
+test('redaction: the codes the rules read survive (final.evidence test, the legacy test-confirmed reason, secondReview.evidence, the scope reason); free text does not (#1424)', () => {
+  const item = (final, extra = {}) => ({ id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: `t ${PLANTED}`, final: { decision: 'ACCEPT', needsHuman: false, ...final }, implemented: false, ...extra });
+  const cached = redactItem(item({ by: 'cache', evidence: 'test', reason: `test confirmed: ${PLANTED}` }, { test: { status: 'confirmed', evidence: `ran ${PLANTED}`, cmd: 'x' } }));
+  const legacy = redactItem(item({ by: 'cache', reason: `test confirmed: ${PLANTED}` }));
+  for (const copy of [cached, legacy]) {
+    assert.equal(copy.final.evidence, 'test');
+    assert.ok(!JSON.stringify(copy).includes(PLANTED));
+    assert.notEqual(ownerRulingRefusal(copy, 'R1-B1', 1, 'FOLLOW-UP'), null, 'a restored copy still refuses the owner deferral of a test-confirmed ACCEPT');
+  }
+  assert.equal(cached.test.evidence, '(left out)');
+  const scope = redactItem(item({ by: 'arbiter', decision: 'FOLLOW-UP', needsHuman: true, reason: SCOPE_CONTRADICTED_REASON }));
+  assert.equal(scope.final.scopeContradicted, true);
+  const model = redactItem(item({ by: 'arbiter', reason: 'r' }, { secondReview: { by: 'substitute-opus', evidence: 'model', codexModelRefused: 'gpt-x', reason: `why ${PLANTED}` } }));
+  assert.equal(model.secondReview.evidence, 'model');
+  assert.match(triageComment({ pr: 7, rounds: [{ n: 1, items: [model] }] }, { omitFindings: true }), /Codex refused the configured model gpt-x/);
+  assert.equal(requiredStateVersion({ rounds: [] }), 1, 'a state that is not redacted keeps its version');
+});
+
+test('publish: a restored redacted copy that publishes a new round in full is still the published state (state show does not quarantine it) (#1424)', (t) => {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const published = decodeFromComment(w.fake.comments()[0].body);
+  w.edit((s) => { // a fresh checkout: the redacted copy restored from the PR, plus a clean round 2 with its reasons in full
+    for (const k of Object.keys(s)) delete s[k];
+    Object.assign(s, structuredClone(published));
+    const r2 = structuredClone(s.rounds[0]);
+    Object.assign(r2, { n: 2, toHead: 'b'.repeat(40), contentHashAtToHead: 'c'.repeat(64) });
+    r2.items = [{ ...structuredClone(s.rounds[0].items[0]), id: 'R2-S1', title: 'Clean', judge: { ...s.rounds[0].items[0].judge, reason: 'a clean judge reason' }, final: { ...s.rounds[0].items[0].final, reason: 'a clean final reason' } }];
+    s.rounds.push(r2);
+  });
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(again.json.findingsOmitted, undefined, 'round 2 passes the scan: published in full');
+  const now = decodeFromComment(w.fake.comments()[0].body);
+  assert.ok(stateExtends(w.state(), now), 'the local copy extends what it just published');
+  w.edit((s) => { s.rounds[1].items[0].implemented = true; });
+  const shown = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(shown, 0, shown.stdout + shown.stderr);
+  assert.equal(shown.json.source, 'local-ahead', 'the mark is kept, not quarantined');
 });
 
 test('publish: a rerun after a stand-in follow-up issue reuses it by its marker and files no second one (#1424)', (t) => {
