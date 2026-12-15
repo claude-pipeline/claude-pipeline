@@ -1,6 +1,6 @@
 // Why (#261): the PostToolUse half of hooks/owner-go.mjs, kept here so a test can hand it a home and a recorder (the hook script itself always runs, takes the account's real home
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
-import { readAsk, recordClick } from './owner-go-click.mjs';
+import { ROUND_FOLLOW_UP_VARIANTS, readAsk, recordClick } from './owner-go-click.mjs';
 import { replyBeforeToolUse } from './owner-go.mjs';
 import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
@@ -41,13 +41,20 @@ function pendingLine(p) {
     const all = runs.length > 1 ? `${runs.slice(0, -1).join(', ')} and ${runs[runs.length - 1]}` : runs[0];
     return all ? `${said}: if the owner chose to approve, run ${all} now (one per PR the owner ticked; a PR that was not ticked is refused); if they chose not to, stop: nothing is approved` : said;
   }
+  // #1437: Claude's pick of Not yet puts it first as "Not yet (Recommended)": name the labels, as the word "Not yet" alone does not say which label is the decline
+  if (p?.kind === 'merge' && p.variant === 'merge-v2-claude-not-yet') return prs.length ? `${said}: if the owner chose "Merge", run P merge --pr ${prs[0]} --owner-go now; if they chose "Not yet (Recommended)", stop: nothing is approved` : said;
   if (p?.kind === 'merge') return prs.length ? `${said}: if the owner chose to approve, run P merge --pr ${prs[0]} --owner-go now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'live-db') return `${said} (live-database go): if the owner chose to apply, call the Supabase write (apply_migration or execute_sql) with exactly the SQL shown now, the guard verifies the click then; if they chose not to, stop: nothing is applied`;
-  if (p?.kind === 'round' && p.variant === 'round-v2-follow-up') {
+  if (p?.kind === 'round' && ROUND_FOLLOW_UP_VARIANTS.includes(p.variant)) {
+    // The labels of THIS variant (#1437: Claude's pick carries the "(Recommended)" suffix on whichever option it chose; the meaning of each label is the same in all three)
+    const yes = p.variant === 'round-v2-follow-up-yes' ? 'Yes, one more round (Recommended)' : 'Yes, one more round';
+    const follow = p.variant === 'round-v2-follow-up' ? 'Follow up (Recommended)' : 'Follow up';
+    const no = p.variant === 'round-v2-follow-up-park' ? 'No, stop and park (Recommended)' : 'No';
     // Follow up grants nothing: the session first asks the CLI whether the click was verified, BEFORE it reverts anything (defer-fixes refuses "tree is not back" on that probe and prints followUpClick.state)
-    return where ? `${said} (extra round or follow-up for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "Follow up (Recommended)", that is NOT a grant and approves no merge: FIRST run P triage defer-fixes once (before reverting anything) and continue only if its followUpClick.state is "instructed"; otherwise stop and ask the owner to type "follow up"; if they chose "No", stop: nothing is approved` : said;
+    return where ? `${said} (extra round or follow-up for ${where}): if the owner chose "${yes}", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "${follow}", that is NOT a grant and approves no merge: FIRST run P triage defer-fixes once (before reverting anything) and continue only if its followUpClick.state is "instructed"; otherwise stop and ask the owner to type "follow up"; if they chose "${no}", stop: nothing is approved` : said;
   }
   if (p?.kind === 'round' && p.variant === 'round-v2-chosen') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round (your choice)", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park", stop and park the PR: nothing is approved` : said;
+  if (p?.kind === 'round' && p.variant === 'round-v2-park-yes') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round (Recommended)", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round' && p.variant === 'round-v2-park') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park (Recommended)", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round') return where ? `${said} (extra round for ${where}): if the owner chose to approve, run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'ruling') {
@@ -115,7 +122,7 @@ function refusedFollowUp(input, result, home) {
     const ids = typeof asked === 'string' ? [...new Set(asked.split('\n')[0].match(/\bask-[0-9a-f]{12}\b/g) ?? [])] : [];
     if (ids.length !== 1) return false;
     const loaded = readAsk(ids[0], home === undefined ? {} : { home });
-    return loaded.ok === true && loaded.ask.kind === 'round' && loaded.ask.variant === 'round-v2-follow-up';
+    return loaded.ok === true && loaded.ask.kind === 'round' && ROUND_FOLLOW_UP_VARIANTS.includes(loaded.ask.variant);
   } catch {
     return false;
   }
