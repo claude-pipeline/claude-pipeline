@@ -3814,13 +3814,20 @@ function substitutionSpan(text, at) {
 const MAX_CARRIED_LOOPS = 64;
 const MAX_CARRIED_TOKENS = 20_000;
 // The quoting level of each character: the start index of the innermost '…', "…", `…` or $(…) around it, -1 outside all of them (one pass; a `\` outside '…' escapes the next character).
+// (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
+const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
+const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
+const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
+const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
 function quoteLevels(text) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth]
   let escaped = -1; // the last character a `\` escaped
-  let closed = -1; // the last `)` that closed a `$(`
+  let closed = -1; // the last `)` that closed a `$(` or a `<(` / `>(`
+  const ps = []; // the open process substitutions (#1433)
   let joined = -2; // the last character of the last `\<newline>` (or `\<CR><LF>`) seen, and where its run of them began
   let joinFrom = -2;
+  let commentNl = -2; // the newline that ended the last comment: a command boundary even after a `\` in the comment (#1440 R4-B1)
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
@@ -3846,6 +3853,9 @@ function quoteLevels(text) {
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
+    // (#1433: an unquoted `<(…)` / `>(…)` opens no quoting level (its loops and `done`s count as the base counted them), but its closing `)` sets `closed`, so a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`.
+    // #1440 R1-F1: inside it a `)` closes it only at paren depth 0 and outside a `case … esac` (a case pattern's `)` is no closer); `ps` holds [paren depth, open cases, stack depth it was opened at])
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); i++; continue; }
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
     // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
     const before = joined === i - 1 ? joinFrom - 1 : i - 1; // the character that precedes this one once every `\<newline>` is removed (-1: none)
@@ -3854,8 +3864,19 @@ function quoteLevels(text) {
       const tick = kind === '`' ? text.indexOf('`', i) : -1;
       const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
       for (let j = i; j < stop; j++) level[j] = i;
+      if (stop === end) commentNl = end;
       i = stop - 1;
       continue;
+    }
+    const proc = ps.at(-1);
+    if (proc && proc[2] === stack.length) {
+      if (ch === '(') { proc[0]++; continue; }
+      if (ch === ')') { if (proc[0] > 0) proc[0]--; else if (!proc[1]) { ps.pop(); closed = i; } continue; }
+      // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case)
+      // (#1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation)
+      const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^[ \t]*$/.test(text.slice(commentNl + 1, i));
+      if (ch === 'c') { PROC_CASE.lastIndex = i; if (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) proc[1]++; }
+      else if (ch === 'e' && proc[1]) { PROC_ESAC.lastIndex = i; if (PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5)))) proc[1]--; }
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && ch === '(') top[2]++;
