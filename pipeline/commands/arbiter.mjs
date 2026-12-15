@@ -636,7 +636,8 @@ async function neededLocked(values, n, root, ctx) {
     } catch (err) {
       if (!(err instanceof GitError)) throw err;
       // Write-free on purpose: nothing is saved, so the retry must carry --force itself (a plain retry has no forced selection and would skip the forced review).
-      const retry = `arbiter needed --round ${round.n}${values.force === true ? ' --force' : ''}`;
+      // --pr and --repo are kept when given: without them the retry would run against the cwd and lose the wrong-PR guard.
+      const retry = `arbiter needed --round ${round.n}${values.pr === undefined ? '' : ` --pr ${Number(values.pr)}`}${values.repo === undefined ? '' : ` --repo '${values.repo.replaceAll("'", "'\\''")}'`}${values.force === true ? ' --force' : ''}`;
       throw new Fail(EXIT.USAGE, { ok: false, error: 'head-unavailable', retry, message: `round ${round.n} was reviewed at ${round.toHead.slice(0, 12)}, which this clone does not have: fetch that commit, then run \`${retry}\` again` });
     }
   }
