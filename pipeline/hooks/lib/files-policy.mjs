@@ -2579,11 +2579,17 @@ function arithView(raw) {
 // #1505 / #1506: the allowlist was widened for `cd -- DIR && ls -lt` and `find DIR -name '*.jsonl' | …; ls -lt` (a `| xargs …` stage on a protected path is still refused by the separate fan-out gate below). Quotes are fine: every command is judged from the parser's de-quoted argv (`'printf'`, `pr''intf` and `"test"` are still printf / test, so
 // still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
 const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+// #1506: the end-of-word alternative of the operator (`printf %d 1 -lt;`: the word stands last before `;` `&` `|` `)` or the line end) can only mean a numeric test where a command that evaluates operators (test, [, [[, printf, let, eval, a shell,
+// a wrapper that runs another command) or a run-time word (`$` / backtick / backslash, a parser that gave up) can be on the line; elsewhere `ls DIR -lt` is an option cluster, as on the merge base (whitespace after the operator still counts everywhere).
+const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\s;&|)]|$)', '(?=\\s)'), 'u');
+const OPERATOR_EVALUATORS = new Set(['test', '[', '[[', 'printf', 'let', 'eval', 'command', 'builtin', 'exec', 'env', 'sudo', 'nice', 'nohup', 'time', 'noglob', 'nocorrect', 'xargs', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'source', '.', 'integer', 'typeset', 'declare', 'local']);
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => OPERATOR_EVALUATORS.has(baseOf(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
 const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
+const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));
 const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '')
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
-  || (c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2]))))); // (a plain `cd DIR` evaluates nothing)
+  || plainCd(c)); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
@@ -7474,7 +7480,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : ARITH_CONTEXT).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

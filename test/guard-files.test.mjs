@@ -2314,6 +2314,25 @@ test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted 
   assert.match(r.reason, /arithmetic context/);
 });
 
+// cp #1506: failure caught = a line that is not lister-only (a git or npm command, a pipe stage) and ends in `-lt` after a protected path refused as arithmetic: the end-of-word alternative of the operator exists
+// for `printf %d 1 -lt;` and applies only where a command that evaluates numeric operators (test, [, [[, printf, let, eval, a shell, a wrapper) or a run-time word can be on the line.
+test('#1506 a word ending in -lt on a line with no evaluating command is no numeric test; every line that can evaluate it stays refused', () => {
+  const S = '~/.codex/sessions';
+  for (const cmd of [
+    `git status; ls ${S} -lt`,
+    `npm ls; ls ${S}/2026/11/20 -lt`,
+    `git log | ls ${S} -lt`,
+    `echo 'a b' | ls ${S} -lt`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `git x; test 1 -lt; ls ${S}`, `git x; test 1 -lt\nls ${S}`, `git x; [ 1 -lt ]; ls ${S}`, `git x; [ 1 -lt\nls ${S}`, `git x; [[ 1 -lt ]]; ls ${S}`,
+    `git x; printf %d 1 -lt; ls ${S}`, `git x; let 1 -lt; ls ${S}`, `git x; eval printf %d 1 -lt; ls ${S}`, `git x; command printf %d 1 -lt; ls ${S}`,
+    `git x; 'printf' %d 1 -lt; ls ${S}`, `git x; $c 1 -lt; ls ${S}`, `git x; sh -c printf %d 1 -lt; ls ${S}`, `git x; env test 1 -lt; ls ${S}`,
+    // the whitespace form was refused before and stays so on any non-lister line
+    `git status; ls -lt ${S}`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
   const F = '/home/u/.claude/pipeline-local/outbound-scan.json';
