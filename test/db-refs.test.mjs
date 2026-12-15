@@ -466,6 +466,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip tag -F - --no-sign -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -F - --force -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -F - -f -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // R6-B1 of #1528: the base's SAFE_NEGATIONS and tag's --create-reflog may stand right before `--` too
+    "git -c commit.cleanup=strip tag -F - --no-edit -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - --create-reflog -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --no-verify -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R4-B1 of #1528: ONE shape before `--`: flag-only letters, optionally ending in the attached-value letter with its value (commit S / u, tag u)
     "git -c commit.cleanup=strip commit -F - -sS0xabc -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - -S -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
