@@ -392,7 +392,7 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
     // a project path is in scope when it is, or sits above or below, a folder being checked: whole path components on real paths (a spelling is kept when a path cannot be resolved)
     const realOf = (x) => { try { return realpathSync.native(x); } catch { return x; } };
     const nested = (a, b) => { const rel = path.relative(a, b); return rel === '' || !(rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)); };
-    const inScope = (projectPath) => projectDirList.some((d) => { const root = path.dirname(d); const x = realOf(root); const y = realOf(projectPath); return sameFolder(root, projectPath) || nested(x, y) || nested(y, x); });
+    const inScope = (projectPath) => projectDirList.some((d) => { const root = path.dirname(d); const x = realOf(root); const y = realOf(projectPath); return sameFolder(root, projectPath) || nested(x, y) || nested(y, x) || nested(root, projectPath) || nested(projectPath, root); }); // the resolved paths AND the spellings: a removed child of a symlinked root only resolves on one side
     const installs = new Map(); // install path -> { layer: 'account' (an account-wide layer enables the plugin) | 'project' (only a project layer does), dirs: the project .claude folders enabling it }
     for (const d of configDirs) {
       const file = path.join(d, 'plugins', 'installed_plugins.json');
@@ -404,12 +404,14 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
         const entries = r.value.plugins[name];
         if (entries === undefined) continue;
         if (!Array.isArray(entries)) { errors.push({ source: file, why: `the entry for ${name} is not a list` }); continue; }
+        const usable = (x) => isObj(x) && typeof x.installPath === 'string' && path.isAbsolute(x.installPath);
+        const hasOwnEntry = entries.some((x) => usable(x) && typeof x.projectPath === 'string' && path.isAbsolute(x.projectPath) && inScope(x.projectPath)); // evidence: an entry that itself yields an install
         for (const e of entries) {
-          if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
+          if (!usable(e)) continue;
           // #1273: another project's own install is not inventoried here, but only on affirmative evidence: a project- or local-scoped entry whose absolute projectPath is foreign to every folder in scope, in a plugin no
           // account-wide layer enables and that also has an entry belonging to an in-scope folder (a plugin whose only entries are foreign, a user-scoped or scope-less entry, or any entry with no usable projectPath stays inventoried: fail closed)
           if (!enabledByAccount.has(name) && (e.scope === 'project' || e.scope === 'local') && typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && !inScope(e.projectPath)
-            && entries.some((x) => isObj(x) && typeof x.projectPath === 'string' && path.isAbsolute(x.projectPath) && inScope(x.projectPath))) continue;
+            && hasOwnEntry) continue;
           const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
           if (enabledByAccount.has(name)) cur.layer = 'account';
           // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is an explicitly user-scoped entry with no projectPath (an omitted scope proves nothing; every install is still inventoried; any other entry with no usable projectPath is tagged with no folder, so no project keeps it)
