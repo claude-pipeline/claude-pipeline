@@ -257,9 +257,9 @@ function flaggedEntry(home, ref) {
 // `server` / `carrier`: the hook's call came through an MCP server the owner trusts (`server`; re-checked under the registry lock); the command has no server, its target is the explicit project (`carrier: 'cli'`).
 // `transcript`: see claimLiveDbGo. -> { allowed: true, via: 'go' | 'auto' } | { allowed: false, claim, autoNote }
 export function authorizeMigration({ home, state, projectRef, name, query, sessionId, transcriptPath, transcript, server = null, carrier = 'mcp', now = Date.now, io, leftMs, env, links = null }) {
-  // R1-B9: a file over 300 lines is shown to the owner as a summary with a link; only `live-db apply` checks that the link opens (GitHub serves this blob), so a go for such a file is never spent through apply_migration (auto-apply is unchanged)
+  // R1-B9: a file over 300 lines (or with a character a model cannot re-type, #1495) is shown to the owner as a summary with a link; only `live-db apply` checks that the link opens (GitHub serves this blob), so a go for such a file is never spent through apply_migration (auto-apply is unchanged)
   const c = carrier === 'mcp' && migrationLayout(query) === 'summary'
-    ? { status: 'summary-mcp', reason: `this file is over 300 lines, so the owner's block shows a link instead of its SQL, and apply_migration cannot check that the link opens: apply it with \`${CLI} live-db apply --project ${projectRef} --file supabase/migrations/<file>.sql\` in the PR's checkout (it checks the link first)` }
+    ? { status: 'summary-mcp', reason: `this file is over 300 lines or holds characters a model cannot re-type, so the owner's block shows a link instead of its SQL, and apply_migration cannot check that the link opens: apply it with \`${CLI} live-db apply --project ${projectRef} --file supabase/migrations/<file>.sql\` in the PR's checkout (it checks the link first)` }
     : claimLiveDbGo({ home, sessionId, transcriptPath, transcript, op: 'migration', projectRef, name, sqlSha256: sha256Of(query), now, io, leftMs, links });
   if (c.status === 'claimed') return { allowed: true, via: 'go' };
   // the owner's go failed to apply: a migration of a project whose owner switched auto-apply on may still be applied with no go when a merged PR added exactly this file (live-db-auto.mjs). Not after an
