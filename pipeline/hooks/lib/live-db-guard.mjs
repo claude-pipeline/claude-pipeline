@@ -9,7 +9,7 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
+import { commandName, implicitBindsOf, NAME_DISPATCHED, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram, ZSH_NAME_BINDERS } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
 import { isLoopHeaderOf, loopEpochName } from './git-policy.mjs';
@@ -1235,7 +1235,7 @@ function writtenNames(cmds, text) {
   }
   // (linear on a long line: a name starts only where a word does, after a non-word character, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
   // (a match ends at an `=`: nothing after the last one is read, and a line with none is not scanned, so a long run of `a[` with no `]` costs one pass, not 1000 characters per `[`)
-  for (const m of text.slice(0, text.lastIndexOf('=') + 1).matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  for (const m of text.slice(0, text.lastIndexOf('=') + 1).matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:{0,2}=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
   if (/\w\[[^\]]{1001}/.test(text)) scanAll = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) scanAll = true;
@@ -1661,13 +1661,20 @@ function envPipedShell(cmds, c) {
 // null: not readable, the head stays an unreadable program.
 const LOOP_HEAD = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
 const LOOP_PLAIN_WORD = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/;
-const LOOP_HEAD_REFUSED = new Set([...WRAPPER_NAMES, ...SHELLS, ...WRITES_ALL, ...WRITES_NAMES, 'exec', 'command', 'builtin', 'xargs', 'parallel', 'at', 'batch', 'crontab', 'alias', 'unalias', 'env', 'time', 'coproc', 'set', 'shopt', 'test', 'cd', 'pushd', 'popd', 'hash']);
+// (the names a program-starting word is read under only by its literal spelling, NAME_DISPATCHED and STARTS_PROGRAMS: `find . -exec supabase db push \;`; the binders `printf -v` / zsh `print -v` and the zsh name binders)
+const LOOP_HEAD_REFUSED = new Set([...WRAPPER_NAMES, ...SHELLS, ...WRITES_ALL, ...WRITES_NAMES, ...NAME_DISPATCHED, ...STARTS_PROGRAMS, ...ZSH_NAME_BINDERS, 'printf', 'print', 'exec', 'command', 'builtin', 'xargs', 'parallel', 'at', 'batch', 'crontab', 'alias', 'unalias', 'env', 'time', 'coproc', 'set', 'shopt', 'test', 'cd', 'pushd', 'popd', 'hash']);
 const MAX_LOOP_HEAD_WORDS = 16;
 const cloneOf = new WeakMap(); // (clone -> the parsed command it stands for: the caller's own per-command tables are keyed by that one)
 export function loopHeadWords(c, cmds, str) {
   const m = LOOP_HEAD.exec(String(c.argv?.[0] ?? ''));
   if (!m || Object.keys(c.env ?? {}).length || cmds.truncated || cmds.ctlBroken || cmds.dynamicOther || cmds.undecidable || cmds.fns?.size > 0) return null;
+  // (a head in single quotes or behind a backslash is the text `$v`, a program of that name, not the expansion; the parser shows both as `$v`, but marks only the expansion as not literal)
+  if (c.litWords?.has(c.argv[0])) return null;
+  // (where IFS may be set an unquoted value splits into other words: `IFS=-; for v in nice-supabase; do $v db push; done` runs `nice supabase db push`)
+  if ([String(str), ...cmds.map((x) => String(x.raw ?? ''))].some((t) => /IFS/.test(t.replace(/['"\\]/g, '')))) return null;
   const k = m[1] ?? m[2];
+  // (a command that gives the name a value without naming it: `read` REPLY, `getopts` OPTARG, `printf -v`, `$_` ... see implicitBindsOf)
+  if (cmds.some((x) => isLoopHeaderOf(x, k) ? false : implicitBindsOf(x).includes(k))) return null;
   const headers = cmds.filter((x) => isLoopHeaderOf(x, k));
   let header;
   if (headers.length === 1) {
@@ -1872,7 +1879,9 @@ export function findLiveDbCli(cmds, scanRaw, state, wordsOf = (c) => c.argv, rep
         if (why) return refuse(why);
       }
     }
-    for (const words of [c.argv, typed]) {
+    // (a clone stands for a command whose head is a loop variable: that command's own words too, so a rebinding the loop reading did not see still meets the variable-head check)
+    const original = cloneOf.get(c);
+    for (const words of [c.argv, typed, ...(original ? [original.argv, typedWords(original)] : [])]) {
       const why = variableHeadRefusal(words, state);
       if (why) return refuse(why);
     }

@@ -1904,6 +1904,14 @@ test('#1114: a loop variable as the command head is read as the plain words its 
     'for (' + '(i=0;i<2;i++)); do $i --version; done',
     'select v in a b; do $v --version; done',
     'for v in a b; do eval "v=psql"; $v x; done',
+    // review round 1: each is a way the loop reading let through what the unreadable head had refused
+    'read -r; for v in echo; do "$REPLY" db push; done', // R1-B1: `read` sets REPLY, so the name run is what stdin supplies, not the listed word
+    'for REPLY in echo; do read -r; "$REPLY" db push; done',
+    'for v in printf; do $v -v v supabase; $v db push; done', // R1-B2: a listed `printf` rebinds the loop name
+    'IFS=-; for v in nice-supabase; do $v db push; done', // R1-B3: IFS splits the value into `nice supabase`
+    "for v in echo; do '$v' supabase db push; done", // R1-B4: a single-quoted `$v` is a program named `$v`, not the expansion
+    'for v in find; do $v . -maxdepth 0 -exec supabase db push \\;; done', // R1-F1: find reads its -exec program only under its literal name
+    'for v in echo; do : ${v::=supabase}; $v db push; done', // R1-F2: zsh `${v::=word}` rebinds the name; the original `$v db push` is still judged
   ]) {
     const r = verdict(command);
     assert.equal(r.decision, 'deny', command);
