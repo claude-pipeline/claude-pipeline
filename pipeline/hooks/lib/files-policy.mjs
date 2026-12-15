@@ -4446,12 +4446,20 @@ const gitEditorSub = (argv) => {
   while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
   const sub = argv[i];
   const rest = argv.slice(i + 1);
-  // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
-  if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
-    const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
-    // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
-    const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
-    if (fromStdin && !rest.some(startsEditor)) return false;
+  // R1-B2 #1435 #1432 (fail closed): commit / tag / notes add|append start no editor only with a real stdin message (`-F -`, `-F-`, `--file=-`, `--file -`) before any `--`, and every other word before it a plain positional or an exact flag-only option below;
+  // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check
+  const SAFE_FLAGS = { commit: ['-a', '--all', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force'], notes: ['-f', '--force', '--allow-empty'] };
+  if (SAFE_FLAGS[sub] && (sub !== 'notes' || rest[0] === 'add' || rest[0] === 'append')) {
+    const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+    let fromStdin = false;
+    let safe = true;
+    for (let k = 0; k < opts.length && safe; k++) {
+      const a = opts[k];
+      if (a === '-F-' || a === '--file=-') fromStdin = true;
+      else if ((a === '-F' || a === '--file') && opts[k + 1] === '-') { fromStdin = true; k++; }
+      else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a)) safe = false;
+    }
+    if (fromStdin && safe) return false;
   }
   return GIT_EDITOR_SUBS.has(sub)
     || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
