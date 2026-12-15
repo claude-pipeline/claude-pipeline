@@ -775,6 +775,26 @@ test('auto off (flag absent) and execute_sql with the switch on: the go is neede
   assert.deepEqual(hist(on), []);
 });
 
+test('auto: an after-deploy marker written with a Unicode space or a zero-width character between its words is still a marker (#1495)', async (t) => {
+  // Failure caught: a marker that looks right to a reviewer but holds NBSP or a zero-width character is not seen as a marker, and the file applies before its code is deployed (the blob id matches, so nothing else stops it).
+  const nbsp = String.fromCodePoint(0xa0);
+  const ideographic = String.fromCodePoint(0x3000);
+  const zeroWidth = String.fromCodePoint(0x200b);
+  const queries = [
+    `-- pipeline:${nbsp}apply-after-deploy\n${SQL}`,
+    `-- pipeline:${ideographic}apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply-${zeroWidth}after-deploy\n${SQL}`,
+  ];
+  for (const query of queries) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /apply-after-deploy/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
 test('auto: invisible characters (U+2028, NBSP) in the file are compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
   // Failure caught: a merged file with U+2028 / NBSP in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
   const odd = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;
