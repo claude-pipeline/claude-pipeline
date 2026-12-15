@@ -1142,7 +1142,7 @@ function assertRanClean(r) {
   assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
 }
 function hookOut(r) {
-  if (r.stdout.trim() !== '') return JSON.parse(r.stdout).hookSpecificOutput;
+  if (r.stdout?.trim()) return JSON.parse(r.stdout).hookSpecificOutput;
   assertRanClean(r);
   return { permissionDecision: 'allow' };
 }

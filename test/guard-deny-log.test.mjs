@@ -203,7 +203,7 @@ const bashInput = (command, cwd) => ({ session_id: 'sess-h', cwd, hook_event_nam
 // #1298: an empty stdout is an allow only when the hook ran to the end and exited 0 (a crash or a timeout also prints nothing).
 // A deny already written before a kill (the blocked-logger tests) still reads as that deny.
 const decisionOf = (r) => {
-  if (r.stdout.trim() !== '') return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision;
+  if (r.stdout?.trim()) return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision;
   assert.equal(r.error, undefined, `the hook did not run to the end: ${r.error?.message}`);
   assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
   return 'allow';
