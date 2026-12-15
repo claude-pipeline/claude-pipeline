@@ -799,6 +799,29 @@ test('auto: an after-deploy marker written with a Unicode space or an invisible 
   }
 });
 
+test('auto: an after-deploy marker written with a look-alike letter, a full-width colon or full-width letters is still a marker; a file with no marker is not (#1502)', async (t) => {
+  // Failure caught: a migration marked with a look-alike letter is auto-applied right after merge, before its code deploys.
+  const queries = [
+    `-- pipeline: \u0430pply-after-deploy\n${SQL}`,
+    `-- pipeline\uff1aapply-after-deploy\n${SQL}`,
+    `-- pipeline: \uff41\uff50\uff50\uff4c\uff59-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u2010after-deploy\n${SQL}`,
+  ];
+  for (const query of queries) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /apply-after-deploy/);
+    assert.deepEqual(hist(s), []);
+  }
+  for (const query of [`-- pipeline: apply now\n${SQL}`, `-- apply after deploy, pipeline\n${SQL}`]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    assert.equal(apply(s, { query }).decision, 'allow', JSON.stringify(query.slice(0, 30)));
+  }
+});
+
 test('auto: invisible characters (U+2028, NBSP) in the file are compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
   // Failure caught: a merged file with U+2028 / NBSP in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
   const odd = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;

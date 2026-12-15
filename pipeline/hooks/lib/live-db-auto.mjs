@@ -33,10 +33,21 @@ const REGISTRY_LOCK_WAIT_MS = 1000; // the longest the final registry check wait
 const REGISTRY_LOCK_POLL_MS = 25;
 export const STEM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere in the query: detection only, the bytes stay exact
-// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped
+// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped; #1502: look-alike letters (Cyrillic a, full-width letters and colon) count as marked too (below)
 const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
 const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
-const markedAfterDeploy = (query) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_RE.test(query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' '));
+// #1502: a look-alike letter (Cyrillic a, a hyphen from another script) stands for its ASCII twin: each character of the marker text may be itself or any one non-ASCII character. Reading it as marked is the safe direction (marked = not applied before the deploy).
+const escapeRe = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const lookalikeOf = (text) => [...text].map((c) => `(?:${escapeRe(c)}|[^\\x00-\\x7F])`).join('');
+const AFTER_DEPLOY_LOOKALIKE_RE = new RegExp(`${lookalikeOf('pipeline:')}[ \\t]*${lookalikeOf('apply-after-deploy')}`, 'iu');
+// the query as written, then as a reviewer sees it (invisible characters gone, Unicode spaces as a space; full-width letters and colon folded by NFKC), then with look-alike letters; detection only, the bytes applied stay exact
+const markedAfterDeploy = (query) => {
+  if (AFTER_DEPLOY_RE.test(query)) return true;
+  const seen = query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' ');
+  if (AFTER_DEPLOY_RE.test(seen)) return true;
+  const folded = seen.normalize('NFKC');
+  return AFTER_DEPLOY_RE.test(folded) || AFTER_DEPLOY_LOOKALIKE_RE.test(folded);
+};
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
