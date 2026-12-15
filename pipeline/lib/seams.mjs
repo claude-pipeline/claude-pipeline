@@ -28,6 +28,14 @@ export const SEAM_VARS = [
 ];
 export const isInstalledCopy = (dir = pipelineRoot()) => existsSync(path.join(dir, 'INSTALLED.json'));
 
+// The versioned install layout (#1525, lib/pipeline-versions.mjs): the code runs from <home>/pipeline-versions/<id>/ (Node resolves the <home>/pipeline link), and every
+// version folder carries its own INSTALLED.json, so isInstalledCopy stays true there and the seams stay off. The claude-home and the stable <home>/pipeline spelling of a
+// root, for what must outlive one version (a LaunchAgent's program path, the install's manifest).
+export const VERSIONS_DIR = 'pipeline-versions';
+const inVersionFolder = (root) => path.basename(path.dirname(root)) === VERSIONS_DIR;
+export const claudeHomeOf = (root = pipelineRoot()) => path.dirname(inVersionFolder(root) ? path.dirname(root) : root);
+export const stablePipelineRoot = (root = pipelineRoot()) => (inVersionFolder(root) ? path.join(path.dirname(path.dirname(root)), 'pipeline') : root);
+
 const warned = new Set();
 // The value of a test seam variable (call env first, then process.env), or undefined when unset or not honoured.
 // `root` and `warn` are injectable for tests.

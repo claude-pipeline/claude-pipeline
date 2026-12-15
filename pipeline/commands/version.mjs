@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, parseCommandArgs } from '../lib/cli.mjs';
 import { buildPlan } from '../lib/installer.mjs';
 import { checkoutIdentity, formatStamp, installedIdentity } from '../lib/identity.mjs';
+import { claudeHomeOf } from '../lib/seams.mjs';
 
 export const meta = {
   summary: 'print the pipeline version stamp (base+sha, with .modified/.incomplete/.unverified when not proven)',
@@ -17,10 +18,10 @@ export const meta = {
 const readText = (file) => { try { return readFileSync(file, 'utf8').trim(); } catch { return ''; } };
 
 // The report for the pipeline whose pipeline/ directory is `pipelineDir`: the installed copy when INSTALLED.json sits
-// in it, else the checkout holding it.
+// in it, else the checkout holding it. An installed copy runs from <home>/pipeline-versions/<id>/ (#1525): the report is of the install in that claude-home.
 export function versionReport(pipelineDir) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
-    const id = installedIdentity(dirname(pipelineDir));
+    const id = installedIdentity(claudeHomeOf(pipelineDir));
     if (id) {
       return { ok: true, version: id.stamp, base: id.base, sourceSha: id.sourceSha, complete: id.complete, modified: id.modified, missing: id.missing, extra: id.extra, ...(id.scanError.length > 0 ? { scanError: id.scanError } : {}), kind: 'installed' };
     }

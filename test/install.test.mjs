@@ -4,16 +4,17 @@
 // temp claude-homes (one with a space in its path) and the miniature repo in test/fixtures/src-tree.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
-  realpathSync, symlinkSync, lstatSync, chmodSync, statSync,
+  realpathSync, symlinkSync, lstatSync, chmodSync, statSync, utimesSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
+import { cleanupVersions } from '../pipeline/lib/pipeline-versions.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2248,4 +2249,184 @@ test('the auto-update job is machine-wide like the queue sweep: a scratch home u
   assert.deepEqual(out.autoUpdate, { removed: false });
   assert.ok(!out.warnings.some((w) => /auto-update/.test(w)), `no warning for a job that was never ours: ${out.warnings}`);
   assert.equal(existsSync(join(u.userHome, 'Library', 'LaunchAgents')), false);
+});
+
+// ---- #1525: the versioned layout (<home>/pipeline is a link to <home>/pipeline-versions/<id>/) ----------------------------------------------------
+// The failure these catch: an update that swaps one path under a process that is still running loads its LATER modules from the new copy, which is why the unattended update had to
+// wait for every running command and detached job to end.
+
+const pipelineLinkOf = (home) => join(home, 'pipeline');
+const versionIds = (home) => readdirSync(join(home, 'pipeline-versions'));
+const linkKind = process.platform === 'win32' ? 'junction' : 'dir';
+// What an install made before #1525 looks like: a real <home>/pipeline directory, no pipeline-versions/.
+function toOldLayout(home) {
+  const real = realpathSync(pipelineLinkOf(home));
+  rmSync(pipelineLinkOf(home));
+  cpSync(real, pipelineLinkOf(home), { recursive: true });
+  rmSync(join(home, 'pipeline-versions'), { recursive: true, force: true });
+}
+
+test('#1525 a fresh install puts the pipeline in pipeline-versions/<id>/ behind a link; --check passes and the version folder is still an installed copy, so test seams stay off', async () => {
+  const home = newHome();
+  const r = install(home, ['--json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), true);
+  const ids = versionIds(home);
+  assert.equal(ids.length, 1);
+  const dir = realpathSync(pipelineLinkOf(home));
+  assert.equal(dir, join(realpathSync(home), 'pipeline-versions', ids[0]));
+  assert.deepEqual(driftOf(home), { status: 0, items: [] });
+  const { isInstalledCopy, seamValue } = await import('../pipeline/lib/seams.mjs');
+  assert.equal(isInstalledCopy(dir), true, 'the manifest is inside the version folder');
+  assert.equal(seamValue('PIPELINE_GH', { PIPELINE_GH: '/tmp/fake-gh' }, { root: dir, warn() {} }), undefined, 'an installed copy ignores the test seams');
+});
+
+test('#1525 a process started through the link before an update keeps loading ITS version of a module it imports later; the link itself moves on', async () => {
+  const src = copyFixture();
+  mkdirSync(join(src, 'pipeline', 'lazy'));
+  writeFileSync(join(src, 'pipeline', 'lazy', 'dep.mjs'), "export const which = 'v1';\n");
+  writeFileSync(join(src, 'pipeline', 'lazy', 'main.mjs'), [
+    "import fs from 'node:fs';",
+    'const [dir] = process.argv.slice(2);',
+    "fs.writeFileSync(`${dir}/ready`, '1');",
+    "while (!fs.existsSync(`${dir}/go`)) await new Promise((r) => setTimeout(r, 20));",
+    "console.log((await import('./dep.mjs')).which);",
+  ].join('\n'));
+  const home = newHome();
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const sync = scratch('cp-sync');
+  const child = spawn(process.execPath, [join(pipelineLinkOf(home), 'lazy', 'main.mjs'), sync], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const exited = new Promise((resolve) => child.on('close', resolve));
+  try {
+    for (let i = 0; i < 400 && !existsSync(join(sync, 'ready')); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(join(sync, 'ready')), 'the child is running');
+    writeFileSync(join(src, 'pipeline', 'lazy', 'dep.mjs'), "export const which = 'v2';\n");
+    const again = install(home, ['--json'], { source: src });
+    assert.equal(again.status, 0, again.stderr + again.stdout);
+    assert.match(readFileSync(join(pipelineLinkOf(home), 'lazy', 'dep.mjs'), 'utf8'), /v2/, 'the link now leads to the new version');
+    assert.equal(versionIds(home).length, 2, 'the old version folder is still there for the running process');
+    writeFileSync(join(sync, 'go'), '1');
+    await exited;
+    assert.equal(out.trim(), 'v1', 'the running process loaded its own version, not the new one');
+  } finally {
+    child.kill();
+  }
+});
+
+test('#1525 an install over the old real pipeline/ directory moves it to the versioned layout: nothing of the old directory is left, no drift', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  toOldLayout(home);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), false);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  const r = install(home, ['--json'], { source: src });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), true);
+  assert.equal(versionIds(home).length, 1);
+  assert.equal(existsSync(join(pipelineLinkOf(home), 'newer.txt')), true);
+  assert.deepEqual(driftOf(home, src), { status: 0, items: [] });
+  assert.deepEqual(listTree(home).filter((f) => f.startsWith('backups/')), [], 'the unedited old directory is dropped, as before');
+});
+
+test('#1525 a link at <home>/pipeline that does not point into pipeline-versions/ is the owner\'s: read as modified (so the unattended update leaves it alone), and a manual install keeps it in backups/', async () => {
+  const { installedIdentity, isClean } = await import('../pipeline/lib/identity.mjs');
+  const { userEditedFiles } = await import('../pipeline/lib/installer.mjs');
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const unit = { kind: 'pipeline', name: 'pipeline', rel: 'pipeline' };
+  const manifest = readManifest(home);
+  assert.deepEqual(userEditedFiles(home, unit, manifest), [], 'our own link is not an edit');
+  assert.deepEqual(installedIdentity(home).modified, []);
+
+  const elsewhere = join(scratch('cp-elsewhere'), 'pipeline');
+  cpSync(realpathSync(pipelineLinkOf(home)), elsewhere, { recursive: true });
+  rmSync(pipelineLinkOf(home));
+  symlinkSync(elsewhere, pipelineLinkOf(home), linkKind);
+  assert.deepEqual(userEditedFiles(home, unit, manifest), ['pipeline']);
+  const id = installedIdentity(home);
+  assert.deepEqual(id.modified, ['pipeline']);
+  assert.equal(isClean(id), false);
+  const check = driftOf(home);
+  assert.equal(check.status, 1);
+  assert.ok(check.items.some((d) => d.kind === 'modified' && d.path === 'pipeline'), JSON.stringify(check.items));
+
+  const r = install(home, ['--json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(realpathSync(pipelineLinkOf(home)).startsWith(join(realpathSync(home), 'pipeline-versions')), true, 'now our link');
+  assert.equal(readdirSync(join(home, 'backups')).some((n) => n.startsWith('pipeline.')), true, 'the owner\'s link is kept in backups/');
+  assert.equal(existsSync(join(elsewhere, 'INSTALLED.json')), true, 'what it pointed at was not touched');
+});
+
+test('#1525 --uninstall removes the link and every pipeline version folder, the retired ones too', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  assert.equal(versionIds(home).length, 2);
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
+  assert.equal(existsSync(join(home, 'pipeline-versions')), false);
+  assert.deepEqual(JSON.parse(u.stdout).warnings, []);
+});
+
+// ---- the cleanup of retired version folders ----
+
+const HOUR_MS = 3600_000;
+const DAY_MS = 24 * HOUR_MS;
+// A home whose <home>/pipeline links to versions/cur plus retired folders by name -> how long ago they were retired (null: no marker, with `mtimeAgo` its age).
+function versionsHome(retired, { mtimeAgo = {} } = {}) {
+  const home = scratch('cp-versions');
+  const root = join(home, 'pipeline-versions');
+  const now = Date.now();
+  const make = (name, retiredAgo) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'INSTALLED.json'), '{}\n');
+    if (retiredAgo !== null) writeFileSync(join(dir, '.retired'), `${new Date(now - retiredAgo).toISOString()}\n`);
+    if (mtimeAgo[name] !== undefined) utimesSync(dir, new Date(now - mtimeAgo[name]), new Date(now - mtimeAgo[name]));
+  };
+  make('cur', 5 * DAY_MS); // the current one even carries an ancient marker: it must still never go
+  for (const [name, ago] of Object.entries(retired)) make(name, ago);
+  symlinkSync(join(root, 'cur'), join(home, 'pipeline'), linkKind);
+  return { home, root, names: () => readdirSync(root).sort() };
+}
+
+test('#1525 cleanup: retired >= 1 hour goes when nothing runs, stays while something runs, a scan that cannot answer leaves only the 3-day rule; the current folder never goes', () => {
+  const quiet = versionsHome({ fresh: 10 * 60_000, hours: 2 * HOUR_MS, ancient: 4 * DAY_MS });
+  const r = cleanupVersions(quiet.home, { scan: () => [] });
+  assert.deepEqual(r.removed.sort(), ['ancient', 'hours']);
+  assert.deepEqual(quiet.names(), ['cur', 'fresh']);
+
+  for (const [what, scan] of [['live work', () => [{ kind: 'job' }]], ['a scan error entry', () => [{ kind: 'scan-error', detail: 'x' }]], ['a deadline', () => { throw new Error('deadline'); }], ['no scan at all', undefined]]) {
+    const busy = versionsHome({ fresh: 10 * 60_000, hours: 2 * HOUR_MS, ancient: 4 * DAY_MS });
+    assert.deepEqual(cleanupVersions(busy.home, { scan }).removed, ['ancient'], what);
+    assert.deepEqual(busy.names(), ['cur', 'fresh', 'hours'], what);
+  }
+});
+
+test('#1525 cleanup: the scan is asked only when it can change an answer; a folder without a marker is judged by its own age; what is not a version folder is never touched; a failed removal is a warning', () => {
+  let asked = 0;
+  const scan = () => { asked += 1; return []; };
+  const none = versionsHome({ fresh: 10 * 60_000, ancient: 4 * DAY_MS });
+  cleanupVersions(none.home, { scan });
+  assert.equal(asked, 0, 'a folder retired minutes ago and one past 3 days need no scan');
+
+  const odd = versionsHome({ unmarked: null, 'unmarked-old': null }, { mtimeAgo: { unmarked: 5 * 60_000, 'unmarked-old': 4 * DAY_MS } });
+  mkdirSync(join(odd.root, 'no-manifest'));
+  utimesSync(join(odd.root, 'no-manifest'), new Date(Date.now() - 9 * DAY_MS), new Date(Date.now() - 9 * DAY_MS));
+  writeFileSync(join(odd.root, 'stray.txt'), 'x');
+  assert.deepEqual(cleanupVersions(odd.home, { scan }).removed, ['unmarked-old'], 'no marker: only the 3-day rule, by the folder\'s own age (it may be one an install is still putting in)');
+  assert.deepEqual(odd.names(), ['cur', 'no-manifest', 'stray.txt', 'unmarked']);
+  assert.equal(asked, 0);
+
+  const stuck = versionsHome({ ancient: 4 * DAY_MS });
+  const r = cleanupVersions(stuck.home, { scan, remove: () => { throw new Error('EBUSY: resource busy'); } });
+  assert.deepEqual(r.removed, []);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], /could not remove the old pipeline version .*ancient/);
 });

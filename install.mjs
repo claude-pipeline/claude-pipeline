@@ -6,12 +6,14 @@
 // It is idempotent, refuses to overwrite files it did not install, and refuses to run inside a Claude Code
 // session (an agent must not be able to reinstall or remove its own guards) unless PIPELINE_ADMIN=1. "Inside" means
 // CLAUDECODE=1 in the environment OR a Claude Code ancestor process (the variable can be stripped, the parent cannot).
+// Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/pipeline-versions.mjs), so a
+// process still running from the previous install keeps its own files. Old version folders are removed when nothing runs (1 hour) or after 3 days.
 // All decisions live in pipeline/lib/installer.mjs; this file does the disk work, the report and the exit code.
 // PIPELINE_INSTALL_NO_PROBES=1 skips the claude/codex/gh version probes (tests and CI).
 // PIPELINE_INSTALL_RETIRED_SKILLS=a,b (a test seam: honoured only with PIPELINE_TEST_MODE=1, like the other seams) adds skill names to I.RETIRED_SKILLS.
 // --require-no-live-reviews (the unattended `pipeline update --scheduled`, plan 2026-11-10 B1): see "admission" below. Exit codes: 0 ok, 1 failed (also a
-// failed own verification, and an --expect-installed mismatch), 2 refused (usage, wrong home, inside Claude Code), 3 deferred (something is live, the scan
-// overran its deadline, or another update holds admission). Test seams, all honoured only by a checkout WITH PIPELINE_TEST_MODE=1:
+// failed own verification, and an --expect-installed mismatch), 2 refused (usage, wrong home, inside Claude Code), 3 deferred (another update holds admission; or, only
+// while <home>/pipeline is not yet our link into pipeline-versions/ (the one install that moves an old real directory there), something is live or the scan overran its deadline). Test seams, all honoured only by a checkout WITH PIPELINE_TEST_MODE=1:
 //   PIPELINE_INSTALL_ACCOUNT_HOME=DIR   stands in for the account's home in the --require-no-live-reviews home check
 //   PIPELINE_INSTALL_SCAN_DELAY_MS=N    sleep N ms before the live-work scan (proves the deadline)
 //   PIPELINE_INSTALL_SWAP_GATE=DIR      just before the first unit swap, write DIR/reached and wait (up to 60 s) for DIR/go
@@ -29,6 +31,7 @@ import { hasClaudeCodeAncestor } from './pipeline/lib/claude-ancestry.mjs';
 import { tryAcquire, release } from './pipeline/lib/locks.mjs';
 import { fileProvenance, installedIdentity } from './pipeline/lib/identity.mjs';
 import { ScanDeadline, scanLiveWork } from './pipeline/lib/live-work-scan.mjs';
+import { cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/pipeline-versions.mjs';
 import { LEASE_DIR_ENV, acquireAdmission, releaseAdmission, sweepDeadLeases } from './pipeline/lib/review-lease.mjs';
 import { stacksUninstall } from './pipeline/lib/stacks/uninstall.mjs';
 import { stacksSeam } from './pipeline/lib/stacks/paths.mjs';
@@ -185,6 +188,51 @@ function swapIn(home, unit, staging, { keepOld, ts, warnings }) {
   return backup;
 }
 
+// The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, lib/pipeline-versions.mjs): a process already running keeps
+// loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
+// and that one swap is the only one with a gap. A link of ours is replaced in one step and its folder is marked retired for the cleanup.
+function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
+  const target = I.unitTarget(home, unit);
+  const layout = pipelineLayout(home);
+  fs.mkdirSync(versionsRoot(home), { recursive: true });
+  const versionDir = uniquePath(path.join(versionsRoot(home), `${(sourceSha ?? 'local').slice(0, 12)}-${ts}`));
+  I.renameWithRetry(staging, versionDir);
+  let backup = null;
+  try {
+    if (layout.kind === 'ours' || layout.kind === 'missing') {
+      // The old version folder stays where it is (a process may still run from it), so the owner's edits in it are COPIED to backups/.
+      if (keepOld && layout.kind === 'ours') {
+        fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
+        backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
+        fs.cpSync(layout.dir, backup, { recursive: true });
+      }
+      switchLink(home, versionDir, { rename: I.renameWithRetry });
+    } else {
+      const old = stagingName(home, unit, 'old', ts);
+      rm(old);
+      I.renameWithRetry(target, old);
+      try {
+        switchLink(home, versionDir, { rename: I.renameWithRetry });
+      } catch (err) {
+        try { I.renameWithRetry(old, target); } catch { /* the original error is the one that matters */ }
+        throw err;
+      }
+      if (keepOld) {
+        fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
+        backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
+        I.renameWithRetry(old, backup);
+      } else {
+        try { rm(old); } catch (err) { warnings.push(`could not remove ${old}: ${err.message}`); }
+      }
+    }
+  } catch (err) {
+    rm(versionDir);
+    throw err;
+  }
+  if (layout.kind === 'ours') markRetired(layout.dir);
+  return backup;
+}
+
 // Removes empty directories from `start` upwards, never the home itself or its skills/ and agents/ dirs.
 function pruneEmptyDirs(start, home) {
   const stops = new Set([home, path.join(home, 'skills'), path.join(home, 'agents')]);
@@ -281,6 +329,17 @@ function testSwapGate(env) {
 
 // ---- install -----------------------------------------------------------------------------------------------
 
+// Never throws. The live-work scan gets its own short deadline and is asked only when it can change an answer (pipeline-versions.mjs); a scan that fails or
+// overruns leaves only the 3-day rule.
+const CLEANUP_SCAN_MS = 30_000;
+function removeOldVersions(home, env) {
+  try {
+    return cleanupVersions(home, { scan: () => scanLiveWork({ env, deadlineAt: Date.now() + CLEANUP_SCAN_MS }) });
+  } catch (err) {
+    return { removed: [], kept: [], warnings: [`could not clean up the old pipeline versions: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`] };
+  }
+}
+
 function doInstall(ctx) {
   const { opts, home, source } = ctx;
   const warnings = [];
@@ -336,7 +395,10 @@ function doInstall(ctx) {
       const edited = !foreign && I.userEditedFiles(home, unit, manifest).length > 0;
       const staging = stageUnit(home, unit, ts, manifestText);
       try {
-        const kept = swapIn(home, unit, staging, { keepOld: foreign || edited, ts, warnings });
+        const keepOld = foreign || edited;
+        const kept = unit.kind === 'pipeline'
+          ? swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha: provenance.sourceSha })
+          : swapIn(home, unit, staging, { keepOld, ts, warnings });
         if (kept && foreign) foreignBackups.push(kept);
         else if (kept) editBackups.push({ rel: unit.rel, backup: kept });
       } catch (err) {
@@ -364,6 +426,9 @@ function doInstall(ctx) {
   const alreadyFinal = manifest && !anyUnitChanges && I.manifestComplete(manifest)
     && isDeepStrictEqual(I.manifestWithoutTime({ ...manifest, complete: true }), I.manifestWithoutTime(finalObj));
   if (!alreadyFinal) writeFileAtomic(manifestFile, `${JSON.stringify(finalObj, null, 2)}\n`, I.lexists(manifestFile));
+
+  // Old version folders (#1525): a failed removal is a warning, never a failed install.
+  warnings.push(...removeOldVersions(home, ctx.env).warnings);
 
   // The merge-queue sweep's LaunchAgent (macOS, the user's own ~/.claude only; anything else is left alone). A failure is a warning: the files are in place.
   const queueSweep = queueSweepSchedule({ action: 'install', home, env: ctx.env });
@@ -463,8 +528,22 @@ function doUninstall(ctx) {
   }
 
   const removed = [];
+  const layout = pipelineLayout(home);
   for (const rel of Object.keys(manifest?.files ?? {})) if (removeInstalledFile(home, rel)) removed.push(rel);
   if (manifest) removeInstalledFile(home, I.MANIFEST_REL);
+  // The versioned layout (#1525): our link and every version folder go. What the owner added to the current version stays, as it does in a real directory: then that folder
+  // and the link stay (reported below) and only the old folders go.
+  if (layout.kind === 'ours') {
+    const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
+    try {
+      if (holdsOwnFiles) {
+        for (const f of retiredFolders(home)) rm(f.dir);
+      } else {
+        try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
+        rm(versionsRoot(home));
+      }
+    } catch (err) { warnings.push(`could not remove the old pipeline versions in ${versionsRoot(home)}: ${err.message}`); }
+  }
   for (const left of ['pipeline', ...I.SKILLS.map((s) => `skills/${s}`)]) {
     if (I.lexists(I.fromRel(home, left))) warnings.push(`left ${left}/ in place: it holds files that claude-pipeline did not install`);
   }
@@ -676,18 +755,22 @@ async function main(argv, env) {
         if (err?.code === 'update-in-progress') return deferred('admission-busy', [], { message: err.message });
         throw err;
       }
-      const delay = Number(testSeam('PIPELINE_INSTALL_SCAN_DELAY_MS', env));
-      if (Number.isFinite(delay) && delay > 0) await sleep(delay);
-      let live;
-      try {
-        await sweepDeadLeases({ env });
-        live = scanLiveWork({ env, deadlineAt });
-        if (Date.now() > deadlineAt) throw new ScanDeadline();
-      } catch (err) {
-        if (err instanceof ScanDeadline) return deferred('deadline', [], { message: err.message, deadlineMs: opts.deadlineMs ?? DEFAULT_DEADLINE_MS });
-        throw err;
+      // #1525: when <home>/pipeline is already our link into pipeline-versions/, a running process keeps loading its own version's files, so nothing running
+      // defers the install. Only the install that moves a real directory (or anything else) to that layout still waits for a quiet moment.
+      if (pipelineLayout(home).kind !== 'ours') {
+        const delay = Number(testSeam('PIPELINE_INSTALL_SCAN_DELAY_MS', env));
+        if (Number.isFinite(delay) && delay > 0) await sleep(delay);
+        let live;
+        try {
+          await sweepDeadLeases({ env });
+          live = scanLiveWork({ env, deadlineAt });
+          if (Date.now() > deadlineAt) throw new ScanDeadline();
+        } catch (err) {
+          if (err instanceof ScanDeadline) return deferred('deadline', [], { message: err.message, deadlineMs: opts.deadlineMs ?? DEFAULT_DEADLINE_MS });
+          throw err;
+        }
+        if (live.length > 0) return deferred('live', live);
       }
-      if (live.length > 0) return deferred('live', live);
     }
     const report = opts.check ? doCheck(ctx) : opts.uninstall ? doUninstall(ctx) : doInstall(ctx);
     if (opts.requireNoLiveReviews && report.ok) {

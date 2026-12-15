@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalPath, toPosix } from './paths.mjs';
+import { pipelineLayout } from './pipeline-versions.mjs';
 
 // Kept exported from here: callers have imported it from the installer.
 export { canonicalPath };
@@ -69,8 +70,8 @@ const USAGE = `usage: node install.mjs [--claude-home DIR] [--source DIR] [--che
   --skip-file-guard   do not install the file-guard hook (guard-git is always installed)
   --force             overwrite a same-named skill/agent/pipeline dir this installer did not install (kept in backups/)
   --require-no-live-reviews  the unattended update's mode (the account's own claude-home only): after taking the install lock, take the
-                      machine-wide admission lock, scan for live reviews (leases, P jobs, state/merge locks, merge-queue records) and install
-                      only if there are none; otherwise exit 3 with {ok:false, deferred:true, live:[...]} and write nothing. Admission is held
+                      machine-wide admission lock and (only while <home>/pipeline is not yet our link into pipeline-versions/) scan for live reviews
+                      (leases, P jobs, state/merge locks, merge-queue records), installing only if there are none; otherwise exit 3 with {ok:false, deferred:true, live:[...]} and write nothing. Admission is held
                       through the swap and the installer's own --check pass. Exit 3 also covers deferred reason 'deadline' (the scan overran
                       --deadline-ms) and 'admission-busy' (another update holds admission).
   --deadline-ms N     with --require-no-live-reviews: give up before swapping (exit 3, reason 'deadline') if the scan is not done N ms after start (default 120000)
@@ -265,13 +266,16 @@ export function extraInstalledFiles(home, manifest) {
   return scanExtraInstalledFiles(home, manifest).extra;
 }
 
+// The pipeline unit's target is the link this installer makes into <home>/pipeline-versions/ (#1525, lib/pipeline-versions.mjs): ours, not an edit. Any OTHER link is the owner's.
+const isOurPipelineLink = (home, unit) => unit.kind === 'pipeline' && pipelineLayout(home).kind === 'ours';
+
 // 'missing' (nothing at the target), 'same' (exactly our files, byte for byte) or 'different'.
 export function unitState(home, unit) {
   const target = unitTarget(home, unit);
   if (!lexists(target)) return 'missing';
   let st;
   try { st = fs.lstatSync(target); } catch { return 'different'; }
-  if (st.isSymbolicLink()) return 'different';
+  if (st.isSymbolicLink() && !isOurPipelineLink(home, unit)) return 'different';
   const disk = scanUnitDisk(home, unit);
   if (disk.size !== unit.files.length) return 'different';
   for (const f of unit.files) if (disk.get(f.rel) !== f.sha256) return 'different';
@@ -279,14 +283,14 @@ export function unitState(home, unit) {
 }
 
 // Home-relative paths of files in an installed unit that the user changed since install: a file whose hash
-// differs from the manifest, or one the manifest does not list. A symlinked target counts as edited. Empty
+// differs from the manifest, or one the manifest does not list. A symlinked target counts as edited (the pipeline's own link into pipeline-versions/ excepted). Empty
 // when the unit is absent or there is no manifest (nothing says what we installed).
 export function userEditedFiles(home, unit, manifest) {
   if (!manifest) return [];
   const target = unitTarget(home, unit);
   let st;
   try { st = fs.lstatSync(target); } catch { return []; }
-  if (st.isSymbolicLink()) return [unit.rel];
+  if (st.isSymbolicLink() && !isOurPipelineLink(home, unit)) return [unit.rel];
   const edited = [];
   for (const [rel, hash] of scanUnitDisk(home, unit)) if (manifest.files[rel] !== hash) edited.push(rel);
   return edited;
@@ -741,6 +745,7 @@ export function computeDrift({ home, plan, manifest, settings, settingsProblem, 
   else if (!manifestComplete(manifest)) add('incomplete', MANIFEST_REL, 'incomplete: a previous install did not finish; re-run the installer');
   const states = new Map();
   for (const unit of plan.units) states.set(unit.rel, unitState(home, unit));
+  if (pipelineLayout(home).kind === 'foreign') add('modified', 'pipeline', 'modified: pipeline is a link that claude-pipeline did not make (it does not point into pipeline-versions/); install keeps the old one in backups/');
 
   for (const rel of findConflicts({ home, plan, manifest, states })) {
     add('conflict', rel, `conflict: ${rel} exists and was not installed by claude-pipeline (install refuses without --force)`);

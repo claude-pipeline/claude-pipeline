@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { installedIdentity, checkoutIdentity, parseStamp, formatStamp, fileProvenance } from '../pipeline/lib/identity.mjs';
 import { MANIFEST_REL, buildPlan, sha256File, walkFiles } from '../pipeline/lib/installer.mjs';
+import { claudeHomeOf, stablePipelineRoot } from '../pipeline/lib/seams.mjs';
 import { versionReport, meta as versionMeta } from '../pipeline/commands/version.mjs';
 
 const made = [];
@@ -252,6 +253,24 @@ test('pipeline version (installed copy): an edited file and an unfinished instal
   assert.equal(r.complete, false);
   assert.deepEqual(r.modified, ['pipeline/lib/identity.mjs']);
   assert.equal(r.kind, 'installed');
+});
+
+// #1525: the installed pipeline runs from <home>/pipeline-versions/<id>/ (import.meta.url is the real path). Failure caught: `pipeline version` read
+// <home>/pipeline-versions/pipeline/INSTALLED.json, found nothing and called a good install .unverified, and a schedule recorded the version folder (gone after the cleanup).
+test('pipeline version (versioned install): reports the install of the claude-home from inside the version folder; claudeHomeOf / stablePipelineRoot name the home and the stable link', () => {
+  const home = installedPipelineHome();
+  const dir = join(home, 'pipeline-versions', 'abc123def456-20261215T100000Z');
+  mkdirSync(dirname(dir), { recursive: true });
+  cpSync(join(home, 'pipeline'), dir, { recursive: true });
+  rmSync(join(home, 'pipeline'), { recursive: true });
+  symlinkSync(dir, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  const r = versionReport(dir);
+  assert.equal(r.version, '3.2.1+0123456');
+  assert.equal(r.kind, 'installed');
+  assert.equal(claudeHomeOf(dir), home);
+  assert.equal(stablePipelineRoot(dir), join(home, 'pipeline'));
+  assert.equal(claudeHomeOf(join(home, 'pipeline')), home, 'the old layout is unchanged');
+  assert.equal(stablePipelineRoot(join(home, 'pipeline')), join(home, 'pipeline'));
 });
 
 test('pipeline version (installed copy): a corrupt manifest is labelled unverified, not trusted', () => {

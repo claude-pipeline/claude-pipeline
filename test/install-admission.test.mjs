@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -488,4 +488,44 @@ test('the update notice is NOT behind the fail-closed loader: its registration i
   assert.ok(!JSON.stringify(handler).includes('could not be loaded'));
   const during = runHandler(handler); // the file does not exist
   assert.notEqual(during.status, 2, 'a missing notice must never deny a session start');
+});
+
+// ---- #1525: the versioned layout stops waiting for running work ----------------------------------------------------------------------------------
+// Failure caught: on a busy machine (a detached job or a running command is always there) the unattended update waited all day, because the swap replaced the one folder running
+// processes load later modules from. With <home>/pipeline a link into pipeline-versions/ each process keeps its own folder, so only the install that MOVES an old real directory waits.
+
+const changeSource = (w, name) => writeFileSync(join(w.src, 'pipeline', name), 'x\n');
+
+test('with <home>/pipeline already our link into pipeline-versions/, a running job no longer defers: the unattended install installs, the old folder stays for the process using it', async (t) => {
+  const w = world();
+  assert.equal(run(w, []).status, 0, 'the first install makes the versioned layout');
+  const before = realpathSync(join(w.home, 'pipeline'));
+  await SIGNALS['a running P job in a worktree of a known repo'].arm(w, t);
+  changeSource(w, 'newer-1525.txt');
+  const r = run(w, ['--require-no-live-reviews']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(r.json.ok, true);
+  assert.equal(r.json.verify.ok, true);
+  assert.notEqual(realpathSync(join(w.home, 'pipeline')), before, 'the link moved to a new version folder');
+  assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1525.txt')), true);
+  assert.equal(existsSync(join(before, 'INSTALLED.json')), true, 'the folder a running process loads from is still there');
+  assert.equal(existsSync(join(before, '.retired')), true, 'and is marked retired for the cleanup');
+  assert.equal(await admissionFree(w), true);
+});
+
+test('the install that moves an old real pipeline/ directory to the versioned layout still defers while work runs, and writes nothing', async (t) => {
+  const w = world();
+  assert.equal(run(w, []).status, 0);
+  const real = realpathSync(join(w.home, 'pipeline'));
+  rmSync(join(w.home, 'pipeline'));
+  cpSync(real, join(w.home, 'pipeline'), { recursive: true });
+  rmSync(join(w.home, 'pipeline-versions'), { recursive: true, force: true });
+  await SIGNALS['a running P job in a worktree of a known repo'].arm(w, t);
+  changeSource(w, 'newer-1525.txt');
+  const r = run(w, ['--require-no-live-reviews']);
+  assert.equal(r.status, 3, r.stderr + r.stdout);
+  assert.equal(r.json.reason, 'live');
+  assert.equal(lstatSync(join(w.home, 'pipeline')).isSymbolicLink(), false, 'still the real directory');
+  assert.equal(existsSync(join(w.home, 'pipeline-versions')), false);
+  assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1525.txt')), false);
 });

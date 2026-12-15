@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run } from './proc.mjs';
 import * as I from './installer.mjs';
+import { pipelineLayout } from './pipeline-versions.mjs';
 
 // A caller's GIT_DIR & co. would point git at some other repo than the one being identified. The second line is what
 // would let the environment rewrite git's configuration or transport rules behind a call's back (upstream.mjs builds
@@ -120,6 +121,8 @@ export function installedIdentity(home) {
     try { actual = I.sha256File(file); } catch { /* unreadable counts as modified */ }
     if (actual !== expected) modified.push(rel);
   }
+  // <home>/pipeline is the installer's own link into pipeline-versions/ or a real directory (the old layout); any other link is the owner's, so what runs is not what the manifest vouches for.
+  if (pipelineLayout(home).kind === 'foreign') modified.push('pipeline');
   // Extras are only listed, never hashed, so an unreadable file cannot hide the rest. A directory that cannot be listed,
   // or a scan that throws, leaves what is in it unknown: reported as `scanError` and the stamp is .modified.
   let extra = [];

@@ -282,8 +282,8 @@ export async function releaseHeldLease(held, ctx = {}) {
 export async function readInstalledStamp() {
   if (!isInstalledCopy()) return null;
   try {
-    const [{ readManifest }, { pipelineRoot }] = await Promise.all([import('./installer.mjs'), import('./seams.mjs')]);
-    const { manifest } = readManifest(path.dirname(pipelineRoot()));
+    const [{ readManifest }, { claudeHomeOf }] = await Promise.all([import('./installer.mjs'), import('./seams.mjs')]);
+    const { manifest } = readManifest(claudeHomeOf());
     return manifest ? JSON.stringify(manifest) : 'unreadable';
   } catch { return 'unreadable'; }
 }
