@@ -267,8 +267,8 @@ test('review-complete: a local copy shortened against a state the PR holds in fu
   const shortened = restoredOf(w.st);
   saveState(w.repo.dir, shortened);
   const bound = { stateHash: reviewContentHash(shortened) };
-  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...bound } }))), /has no text for R1-B1 but the PR holds it differently/);
-  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(shortened), rowDigest: rulingsRowDigest(shortened), ...bound } }))), /has no text for R1-B1 but the PR holds it differently/);
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...bound } }))), /holds a different text or stamp than the PR for R1-B1/);
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(shortened), rowDigest: rulingsRowDigest(shortened), ...bound } }))), /holds a different text or stamp than the PR for R1-B1/);
 });
 
 test('review-complete: a restored copy whose stamp differs from the one the PR holds is refused', async () => {
@@ -278,7 +278,19 @@ test('review-complete: a restored copy whose stamp differs from the one the PR h
   other.rounds[0].items[0].rulingText = 'e'.repeat(64);
   other.redactedHash = sha256(canonicalJson(other.rounds));
   saveState(w.repo.dir, other);
-  refusal(await w.check(gh(covers(w, { state: restored, marker: { stateHash: reviewContentHash(other) } }))), /has no text for R1-B1 but the PR holds it differently/);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { stateHash: reviewContentHash(other) } }))), /holds a different text or stamp than the PR for R1-B1/);
+});
+
+// Catches: `file` is a free-text key, so a copy that keeps the file path but replaces the title and reason projects like the published item, and a re-issued marker then shows rows the PR does not hold.
+test('review-complete: a local item that keeps its file path but has another title and reason than the PR holds is refused', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const edited = structuredClone(w.st);
+  Object.assign(edited.rounds[0].items[0], { title: '(left out)' });
+  edited.rounds[0].items[0].final.reason = '(left out)';
+  Object.assign(edited, { redacted: true, fullHash: reviewContentHash(w.st), redactedHash: sha256(canonicalJson(edited.rounds)) });
+  saveState(w.repo.dir, edited);
+  assert.notEqual(edited.rounds[0].items[0].file, '(left out)', 'the file path is kept');
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(edited), rowDigest: rulingsRowDigest(edited), stateHash: reviewContentHash(edited) } }))), /holds a different text or stamp than the PR for R1-B1/);
 });
 
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
