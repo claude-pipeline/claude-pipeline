@@ -485,6 +485,20 @@ const askTitle = (a) => String(a.dialog.question).split('\n\n')[0].replace(/ \(a
 // #275: a superseded ask nobody ever answered is pruned once it is older than this (twice the age a click is accepted at, never under a day), together with its marker. Only an ask whose files are
 // exactly `<id>.json` + `<id>.superseded` goes: a spent marker, a pending / settled click pointer (clickProvenance, clickNotes and followUpClickState read them with the ask) keep the whole set.
 const pruneAfterMs = () => 2 * Math.max(MAX_AGE_MS, 24 * 60 * 60 * 1000); // (a function: MAX_AGE_MS is an owner-go.mjs binding, which may not be read while this module loads)
+// R1-B5: the click writers (noteRefusal, captureClick, settlePendingClicks) read the ask JSON first and then create their pointer with an exclusive create, never taking a lock, so a pointer can appear
+// after supersedeOlder's directory snapshot. An ask's JSON must therefore never be gone while a pointer of it exists (followUpClickState skips a pointer whose ask cannot be read). Order: (1) re-list the
+// folder NOW and keep the set when anything but `<id>.json` + `<id>.superseded` is there; (2) unlink the JSON first, leaving `.superseded` in place so the ask is still never answerable; (3) re-list: a
+// pointer that was created between (1) and (2) puts the JSON back (the parsed ask re-serialises as written) and keeps the set, else the marker goes too. A reader inside the few microseconds of that
+// restore still sees a missing ask, an expired click on an ask over two days old.
+function pruneSuperseded(id, ask, home) {
+  const only = () => readdirSync(asksDir(home)).every((f) => !f.startsWith(`${id}.`) || f === `${id}.json` || f === `${id}.superseded`) && !marked(id, 'spent', home);
+  try {
+    if (!only()) return;
+    unlinkSync(askFile(id, 'json', home));
+    if (!only()) { writeExclusive(askFile(id, 'json', home), ask, home); return; }
+    unlinkSync(askFile(id, 'superseded', home));
+  } catch { /* a later ask prunes it */ }
+}
 // An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it). (#597) A live-db ask is one change: two asks for DIFFERENT
 // changes (another migration of the same PR, another data fix, the same go for another project) do not replace each other; only a re-present of the same typed go does.
 function supersedeOlder(ask, home) {
@@ -497,7 +511,7 @@ function supersedeOlder(ask, home) {
     const old = readAsk(id, { home });
     if (!old.ok) continue;
     if (all.includes(`${id}.superseded`) && Date.parse(ask.issuedAt) - Date.parse(old.ask.issuedAt) > pruneAfterMs() && all.every((f) => !f.startsWith(`${id}.`) || f === `${id}.json` || f === `${id}.superseded`) && !marked(id, 'spent', home)) {
-      try { unlinkSync(askFile(id, 'superseded', home)); unlinkSync(askFile(id, 'json', home)); } catch { /* a later ask prunes it */ }
+      pruneSuperseded(id, old.ask, home);
       continue;
     }
     if (old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
