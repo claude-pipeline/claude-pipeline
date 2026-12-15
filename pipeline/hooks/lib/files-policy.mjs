@@ -4568,6 +4568,28 @@ const onlyTerminalConsumers = (cmds, c) => {
 // (shape: the shell tokens `{` / `}`, so a brace inside quotes (`cat 'a}b'`) is none). Every brace event is one flat `{ … }` pair (no nesting, no `(`, no function: a missing shape or a `fn` / loop / trap command fails), the last pair closes right before git and git is the pipeline's last command (a plain stage:
 // no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
 const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
+// #1457: the process-substitution test for a word list judged after quote removal sees a quoted literal `'=('` as zsh `=(…)`; this reads the command's own still-quoted text instead. Only a word the plain test already flags can be cleared, and only when no `<(` / `>(` / `=(`
+// is left once every single- or double-quoted body is blanked. Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
+const PROC_SUB_WORD = /[<>]\(|=\(/;
+const procSubFlagged = (d) => {
+  if (!d.argv.some((w) => PROC_SUB_WORD.test(w))) return false;
+  const raw = d.raw;
+  if (typeof raw !== 'string' || !raw || raw.includes('\\') || /\$['"]/.test(raw)) return true;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const q = raw[i];
+    if (q !== "'" && q !== '"') { out += q; continue; }
+    let j = i + 1;
+    while (j < raw.length && raw[j] !== q) {
+      if (q === '"' && (raw[j] === '`' || (raw[j] === '$' && raw[j + 1] === '('))) return true;
+      j += q === '"' && raw[j] === '\\' ? 2 : 1;
+    }
+    if (j >= raw.length) return true;
+    out += q + q;
+    i = j;
+  }
+  return /[<>=]\(|['"]\(/.test(out);
+};
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
@@ -4590,7 +4612,7 @@ const groupFeedsGit = (cmds, c) => {
     // (the producers and any plain command before them; an empty argv is an assignment-only command)
     if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
     // (#1448 R1-B1: a command after git may be a stage of its own later pipeline, with no `<(` / `>(` word; one before git never is)
-    if (k > at) return d.argv.length > 0 && !(d.pipe === true && d.argv.some((w) => /[<>]\(|=\(/.test(w)));
+    if (k > at) return d.argv.length > 0 && !(d.pipe === true && procSubFlagged(d));
     return d.pipe !== true && d.argv.length > 0;
   });
 };
