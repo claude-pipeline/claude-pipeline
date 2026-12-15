@@ -832,9 +832,30 @@ export function ownerRulingRefusal(item, id, round, decision) {
 //  3. FOLLOW-UP 'minor-later' (the row says the pipeline rates it low): only when EVERY item is low severity (itemSeverity fails closed on BLOCKING, non-allowlisted categories, sensitive paths, same-file
 //     serious items, an unknown diff or config) AND is either an open deferrable ACCEPT or waits for a human with the plain 'low-confidence' cause (never a malfunction, security-dismissal, test-security or unknown one);
 //  4. FOLLOW-UP 'fix-separately' and REJECT (Claude's own rating, no severity claim): only items that wait for a human (any final decision) or, for 'fix-separately', an open deferrable ACCEPT (the owner's
-//     deferral) that is LOW severity (#956: the 'minor-later' bar; a serious accepted fix gets the neutral dialog, the owner can still click Follow-up all); never an implemented one, one waiting on a malfunction, one a second review says ACCEPT for, a round-cap deferral, or ('fix-separately') one whose same-on-base scope the PR diff contradicted;
+//     deferral) that is LOW severity (#956: the 'minor-later' bar; a serious accepted fix gets the neutral dialog, the owner can still click Follow-up all); never an implemented one, one waiting on a malfunction, one a second review says ACCEPT for, a round-cap deferral, or ('fix-separately') one whose same-on-base scope the PR diff contradicted.
+//     EXCEPTION (cp #1413, owner 2026-12-14): an item whose final IS the second review's forced ACCEPT (isSecondReviewForcedAccept) is treated like a waiting one, so the owner sees Claude's own pick beside the second review's
+//     verdict (the dialog adds a row naming that ACCEPT). The severity check does not apply to it (Claude's own rating, no severity claim); the malfunction check uses the cause the forced final kept; the same-on-base scope
+//     checks run on the final the second review overruled (a bounded walk down `claude.overruled`), and an unreadable one refuses fix-separately (scope unknown). minor-later stays refused for it;
 //  5. anything else (an unknown decision, or a FOLLOW-UP code that is not one of those two) is refused.
 const FOLLOW_UP_CODES = ['minor-later', 'fix-separately'];
+// The final a Codex ACCEPT forced (settleSecondReview) and that is still the item's final (the owner's ruling or a later writer replaces it). Judged on the final: a cached copy (reuseRuled) keeps
+// `forcedBy` and `claude.overruled` but not the item's `secondReview` (absent is fine; a recorded verdict that is not ACCEPT contradicts the marker).
+export const isSecondReviewForcedAccept = (item) => item?.final?.decision === 'ACCEPT' && item.final.forcedBy === 'second-review' && (item.secondReview === undefined || item.secondReview?.decision === 'ACCEPT');
+// The same-on-base scope problem a forced ACCEPT's overruled finals hide, or null: the chain item.final.claude.overruled -> .claude?.overruled ... (bounded; fails closed: every link needs a known decision and a
+// writer, and a Claude-ruled or forced link must keep the final it overruled, else the chain is unknown).
+const FORCED_CHAIN_DEPTH = 6;
+function overruledScopeProblem(item) {
+  let final = item.final?.claude?.overruled;
+  const unreadable = 'the final the second review overruled is not readable';
+  for (let depth = 0; depth < FORCED_CHAIN_DEPTH; depth++) {
+    if (!isObject(final) || !DECISIONS.includes(final.decision) || typeof final.by !== 'string' || typeof final.needsHuman !== 'boolean') return unreadable;
+    if (final.scopeContradicted === true || final.reason === SCOPE_CONTRADICTED_REASON) return 'contradicted';
+    if (final.needsHuman === true && final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause({ final })) && typeof final.scopeContradicted !== 'boolean') return 'unmarked';
+    if (!isClaudeRuled({ final }) && typeof final.forcedBy !== 'string') return null;
+    final = final.claude?.overruled; // (a Claude-ruled or forced link without one fails the next turn's readability check)
+  }
+  return 'the chain of overruled finals is too deep to read';
+}
 export function rulingRecommendationRefusal(items, decision, ctx = {}, code = undefined) {
   if (decision !== 'ACCEPT' && decision !== 'FOLLOW-UP' && decision !== 'REJECT') return 'only "accept", "follow-up" and "reject" may be recommended';
   if (decision === 'FOLLOW-UP' && !FOLLOW_UP_CODES.includes(code)) return `a recommendation to follow up needs one of the codes ${FOLLOW_UP_CODES.join(' | ')}`;
@@ -846,13 +867,14 @@ export function rulingRecommendationRefusal(items, decision, ctx = {}, code = un
   if (decision === 'ACCEPT') return null;
   if (decision === 'REJECT' || code === 'fix-separately') {
     for (const item of items) {
+      const forced = isSecondReviewForcedAccept(item);
       const waits = item.final?.needsHuman === true;
       if (isRoundCapDeferral(item)) return `${item.id} was deferred past the round limit, which only the owner's typed ruling can reopen`;
-      if (!waits && !(code === 'fix-separately' && isDeferrableAccept(item))) {
+      if (!waits && !forced && !(code === 'fix-separately' && isDeferrableAccept(item))) {
         return `${item.id} is not waiting for a human decision${decision === 'REJECT' ? '' : ' (and is not an accepted fix the owner raised the deferral of)'}, so Claude's own rating of it is not asked for`;
       }
       if (item.implemented === true) return `${item.id} is already implemented, so a recommendation to ${decision === 'REJECT' ? 'reject' : 'follow up'} (drop or move the built fix) would be wrong`;
-      if (code === 'fix-separately' && !waits) {
+      if (code === 'fix-separately' && !waits && !forced) {
         let severity;
         try {
           severity = itemSeverity(item, ctx);
@@ -861,11 +883,17 @@ export function rulingRecommendationRefusal(items, decision, ctx = {}, code = un
         }
         if (severity.level !== 'low') return `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`;
       }
-      if (waits && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`;
-      if (item.secondReview?.decision === 'ACCEPT') return `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`;
+      if ((waits || forced) && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`;
+      if (!forced && item.secondReview?.decision === 'ACCEPT') return `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`;
       // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
       // without a boolean marker cannot be told apart from a contradicted one: fail closed (every current writer stores the boolean, true or false)
       const unmarked = waits && item.final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause(item)) && typeof item.final.scopeContradicted !== 'boolean'; // (R3-F1: the released writer checked confidence first, so a contradicted scope left no trace on a low-confidence final either)
+      if (code === 'fix-separately' && forced) {
+        const problem = overruledScopeProblem(item);
+        if (problem === 'contradicted') return `${item.id}: the PR diff contradicted the "same on base" scope of the final the second review overruled (the pipeline has evidence it is this PR's change), which a follow-up row would deny`;
+        if (problem === 'unmarked') return `${item.id}: the final the second review overruled is an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`;
+        if (problem !== null) return `${item.id}: ${problem}, so whether the PR diff contradicted its "same on base" scope is unknown`;
+      }
       if (code === 'fix-separately' && waits && (item.final.scopeContradicted === true || item.final.reason === SCOPE_CONTRADICTED_REASON)) return `${item.id} waits because the PR diff contradicted its "same on base" scope (the pipeline has evidence it is this PR's change), which a follow-up row would deny`;
       if (code === 'fix-separately' && unmarked) return `${item.id} waits on an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`;
     }

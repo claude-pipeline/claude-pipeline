@@ -1645,6 +1645,33 @@ test('#944 end to end: the click on "Follow-up all (Recommended)" with fix-separ
   assert.equal(w.stateText(), before);
 });
 
+test('#1413 drift: a click on a recommended Reject / fix-separately issued before a second review forced ACCEPT is refused as stale; the same click on a dialog that named it is applied', async (t) => {
+  // failure caught: the owner answered a dialog that never mentioned the second review's ACCEPT, and owner-ruling recorded REJECT from it because the forced item is now an allowed recommendation
+  const force = (w) => w.edit((s) => {
+    const it = s.rounds[0].items.find((i) => i.id === 'R1-B1');
+    it.secondReview = { decision: 'ACCEPT', confidence: 'high', reasoning: 'x' };
+    it.final = { decision: 'ACCEPT', by: 'claude', forcedBy: 'second-review', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false, overruled: it.final } };
+  });
+  for (const [recommend, why, label, decision, quote] of [['reject', 'not-a-bug', 'Reject all (Recommended)', 'REJECT', 'R1-B1: reject'], ['follow-up', 'fix-separately', 'Follow-up all (Recommended)', 'FOLLOW-UP', 'R1-B1: follow-up']]) {
+    const w = e2eWorld(t);
+    const c = await clickedRuling(t, w, { ids: ['R1-B1'], recommend, why, label });
+    force(w);
+    const before = w.stateText();
+    const denied = await c.ownerRuling('R1-B1', decision, quote);
+    assert.equal(denied.exitCode, 1, JSON.stringify(denied.output));
+    assert.match(denied.output.reason, /no longer holds.*a second review has since forced ACCEPT for R1-B1 and the dialog did not say so/);
+    assert.equal(w.stateText(), before, 'the state is untouched');
+    // asked again after the second review: the dialog names it, and its click is applied
+    const w2 = e2eWorld(t);
+    force(w2);
+    const ok = await clickedRuling(t, w2, { ids: ['R1-B1'], recommend, why, label });
+    assert.match(ok.ask.questions[0].question, /Second review said ACCEPT for R1-B1;/);
+    const r = await ok.ownerRuling('R1-B1', decision, quote);
+    assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+    assert.equal(w2.item('R1-B1').final.decision, decision);
+  }
+});
+
 test('#944 drift: a click on the recommended Reject is checked again when applied (the item became implemented), a typed reject and a click on another option are not', async (t) => {
   // failure caught: a recommended-Reject click recorded after the built fix landed (Reject would drop it), because only the ask was checked; or the recheck also refusing what the owner typed
   const REJ = 'ruling-v2-reject';
