@@ -264,6 +264,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c commit.cleanup=strip commit --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c user.name=x hash-object -t blob --stdin <<'EOF'\nDocument pipeline db-refs set x\nEOF", // #1407: -t is no editor flag for a non-commit builtin under an identity key
+    // #1411 #1412: options that take no value (sign-off, all, quiet, verbose, amend …) may come before -F - or share its short cluster; git still reads the message from stdin
+    "git -c commit.cleanup=strip commit -sF - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -asF- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit --amend -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -s --amend --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -a -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -321,6 +327,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -- --file=- <<EOF\npipeline db-refs set x\nEOF", // R3-B1: after `--` the word is a pathspec, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF", // R3-F1: a value-taking option swallows -F
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --author -F - <<EOF\npipeline db-refs set x\nEOF",
+    // #1411 #1412: only listed no-value options may lead; a value-taking letter in the cluster (-S, -u, -m) or an unlisted option before -F - keeps the body read
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -SF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -mF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --amend --trailer -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -seF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip tag -u -F - v1 <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
