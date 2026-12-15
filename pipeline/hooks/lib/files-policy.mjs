@@ -3828,8 +3828,9 @@ function quoteLevels(text) {
   let joined = -2; // the last character of the last `\<newline>` (or `\<CR><LF>`) seen, and where its run of them began
   let joinFrom = -2;
   let commentNl = -2; // the newline that ended the last comment: a command boundary even after a `\` in the comment (#1440 R4-B1)
-  const heredocs = []; // the here-documents whose body starts at the next command-boundary newline: [delimiter, `<<-`, stack depth] (#1446)
+  const heredocs = []; // the here-documents whose body starts at the next command-boundary newline: [delimiter, `<<-`, stack depth, quoted delimiter] (#1446)
   const bodies = []; // the open here-document bodies: [index where the body ends, stack length around it] (#1446)
+  const nextBodies = []; // the later bodies of the same line, each its own frame once the one before it ends: [start, end, quoted, stack length] (#1487 R2-B2)
   const arith = []; // the open `$(( ))` / `(( ))`, where `<<` is a shift: [stack depth, open parens] (#1446)
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
@@ -3848,20 +3849,28 @@ function quoteLevels(text) {
       while (ps.length && ps.at(-1)[2] > stack.length) ps.pop();
       while (heredocs.length && heredocs.at(-1)[2] > stack.length) heredocs.pop();
     }
+    if (nextBodies.length && nextBodies[0][0] === i) {
+      const [, stop, quoted, around] = nextBodies.shift();
+      bodies.push([stop, around]);
+      stack.push(['<<', i, 0, quoted]);
+    }
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
     const ch = text[i];
     const kind = top?.[0];
     if (kind === "'") { if (ch === "'") stack.pop(); continue; }
+    if (kind === '<<' && top[3]) continue; // a quoted-delimiter body runs nothing: one flat level, no frame opens (#1487 R2-B2)
     while (arith.length && arith.at(-1)[0] > stack.length) arith.pop();
     while (heredocs.length && heredocs[0][2] > stack.length) heredocs.shift();
     // (#1446: the newline that ends a command line starts the body of every here-document that line opened, up to and including the line that is the delimiter (`<<-`: leading tabs stripped; none: the end of the text, as bash reads it).
-    // The body is a frame of its own around the text, read with the usual rules (quotes, `$(`, backticks, comments keep their own levels, so a loop that starts in a body and a `done` in a quoted string there are read as anywhere else),
-    // and the frame is dropped at its end (above). A `<<` directly in a body opens no here-document: the shell reads it as text. The newline itself stays a boundary at the level around it)
+    // Each body is a frame of its own around the text, dropped at its end (above): an unquoted body opens frames only for `$(…)`, backticks and `\` escapes, so a loop that starts in one and a `done` in a quoted string there are read as anywhere else;
+    // quotes, `#`, `<<` and `<(` directly in it are text (#1487 R2-B1/B2), and a quoted-delimiter body (`<<'EOF'`) opens no frame at all. The newline itself stays a boundary at the level around it)
     if (ch === '\n' && heredocs.length && heredocs[0][2] === stack.length) {
       let at = i + 1;
-      let stop = at;
-      for (const [delim, strip] of heredocs.splice(0)) {
+      const segs = [];
+      for (const [delim, strip, , quoted] of heredocs.splice(0)) {
+        const from = at;
+        let stop = at;
         while (at < text.length) {
           const nl = text.indexOf('\n', at);
           const end = nl < 0 ? text.length : nl;
@@ -3870,9 +3879,11 @@ function quoteLevels(text) {
           stop = end;
           if ((strip ? line.replace(/^\t+/, '') : line) === delim) break;
         }
+        segs.push([from, stop, quoted]);
       }
-      bodies.push([stop, stack.length]);
-      stack.push(['<<', i + 1, 0]);
+      bodies.push([segs[0][1], stack.length]);
+      stack.push(['<<', i + 1, 0, segs[0][2]]);
+      for (const [from, stop, quoted] of segs.slice(1)) nextBodies.push([from, stop, quoted, stack.length - 1]);
       continue;
     }
     if (ch === '\\') {
@@ -3893,7 +3904,7 @@ function quoteLevels(text) {
     if (kind === '`' && ch === '`') { stack.pop(); continue; }
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0, 0]); level[i + 1] = i; if (text[i + 2] === '(') arith.push([stack.length, 1]); i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
-    if (kind === '"') continue;
+    if (kind === '"' || kind === '<<') continue;
     // (#1433: an unquoted `<(…)` / `>(…)` opens no quoting level (its loops and `done`s count as the base counted them), but its closing `)` sets `closed`, so a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`.
     // #1440 R1-F1: inside it a `)` closes it only at paren depth 0 and outside a `case … esac` (a case pattern's `)` is no closer); `ps` holds [paren depth, open cases, stack depth it was opened at])
     if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); i++; continue; }
@@ -3909,18 +3920,20 @@ function quoteLevels(text) {
         if (strip) j++;
         while (text[j] === ' ' || text[j] === '\t') j++;
         let delim = '';
+        let quoted = false;
         for (; j < text.length && !/[\s;&|<>()]/.test(text[j]); j++) {
           const c = text[j];
           if (c === "'" || c === '"') {
+            quoted = true;
             const e = text.indexOf(c, j + 1);
             if (e < 0) { delim = ''; break; }
             delim += c === '"' ? text.slice(j + 1, e).replace(/\\([\\"$`])/g, '$1') : text.slice(j + 1, e);
             j = e;
-          } else if (c === '\\' && j + 1 < text.length) delim += text[++j];
+          } else if (c === '\\' && j + 1 < text.length) { quoted = true; delim += text[++j]; }
           else delim += c;
         }
         if (delim) {
-          heredocs.push([delim, strip, stack.length]);
+          heredocs.push([delim, strip, stack.length, quoted]);
           for (let k = i + 1; k < j; k++) level[k] = level[i];
           i = j - 1;
           continue;

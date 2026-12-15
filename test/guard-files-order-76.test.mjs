@@ -310,6 +310,15 @@ deny('cat <<EOF\n$(for stage in build test; do echo "phase complete; done with c
 allow('dest=report; cat <<EOF\n$(for s in a b; do echo "for example in x"; echo "$dest"; done; dest=$s; cp result "$dest")\nEOF');
 // Failure caught (#1446 review R1-S1): a line `done` INSIDE a heredoc body is text, not the loop's end (it closed the loop on the base), so the carried `previous` after the heredoc is still seen.
 deny('for stage in build test; do cat <<\'TEXT\'\ndone\nTEXT\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1487 R2-B1): a `#` in an unquoted heredoc body was read as a shell comment, so the loop and the quoted "for example in" after it on that line got one level (the quoted text counted as a nested loop), the real `done` was missed and the harmless copy after the heredoc was refused.
+allow('dest=report; cat <<EOF\n# $(for s in a b; do echo "for example in x"; echo "$dest"; done)\nEOF\ndest=out-$s; cp result "$dest"');
+// ... and a `#` before a `$(` in an unquoted body is no comment: the loop in it still runs, so the protected script run by its second pass is judged.
+deny('cat <<EOF\n# note $(for stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
+// Failure caught (#1487 R2-B2): the apostrophe in one heredoc body (text there) opened a quote frame that stayed open through the next body, so the second body's loop and its quoted "for example in" shared a level, the loop's end was missed and the harmless copy was refused.
+allow('dest=report; cat <<\'A\'; cat <<B\nit\'s ready\nA\n$(for s in a b; do echo "for example in x"; echo "$dest"; done)\nB\ndest=out-$s; cp result "$dest"');
+allow('dest=report; cat <<A; cat <<B\nit\'s ready\nA\n$(for s in a b; do echo "for example in x"; echo "$dest"; done)\nB\ndest=out-$s; cp result "$dest"');
+// ... and the missed carried name (#1494): an apostrophe in an unquoted body, then a loop in its `$(` whose quoted text holds a "; done": the loop's real `done` must still close it, so `previous` is seen as carried and the script is judged.
+deny('cat <<EOF\nit\'s ready\n$(for stage in build test; do echo "x; done y"; bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
 // `<<` is a shift inside `$(( ))` / `(( ))`, and `<<<` a here-string: neither opens a heredoc that would hide the real loop
 deny('dest=report; x=$((1<<2))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
 deny('dest=report; (( x = 1<<2 ))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
