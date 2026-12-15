@@ -912,7 +912,7 @@ test('a plugin installed under a .claude/skills folder is kept by the project th
 });
 
 test('another project\'s install of the same plugin is not kept through project A (#1247 R1-B2)', () => {
-  const { w, projectB, approveIn } = projectPlugin();
+  const { w, projectB, approveIn, checkIn } = projectPlugin();
   const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
   const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
   const v1Script = join(v1, 'hooks', 'ask.mjs');
@@ -928,6 +928,7 @@ test('another project\'s install of the same plugin is not kept through project 
   assert.equal(second.ok, true);
   assert.equal(second.hooks.some((h) => h.scriptPath === v1Script && h.enabledIn !== undefined), false, 'C\'s v1 is not tied to A');
   assert.equal(second.kept, 1, 'only A\'s v2 install is kept');
+  assert.equal(checkIn(w.cwd).ok, true, 'C\'s v1 is not A\'s to approve: A\'s check does not list it as unapproved (#1273)');
 });
 
 test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {

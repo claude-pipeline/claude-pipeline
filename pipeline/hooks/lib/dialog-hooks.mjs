@@ -402,6 +402,9 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
         if (!Array.isArray(entries)) { errors.push({ source: file, why: `the entry for ${name} is not a list` }); continue; }
         for (const e of entries) {
           if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
+          // an install whose projectPath names a project unrelated to every folder in scope (not the same folder, nor above or below one) and that no account-wide layer enables is another project's own install (#1273): it is not inventoried here; an entry with no usable projectPath stays inventoried (fail closed)
+          if (!enabledByAccount.has(name) && typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath)
+            && !projectDirList.some((d) => { const root = path.dirname(d); const rel = path.relative(root, e.projectPath); const up = path.relative(e.projectPath, root); return sameFolder(root, e.projectPath) || !(rel.startsWith('..') || path.isAbsolute(rel)) || !(up.startsWith('..') || path.isAbsolute(up)); })) continue;
           const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
           if (enabledByAccount.has(name)) cur.layer = 'account';
           // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is an explicitly user-scoped entry with no projectPath (an omitted scope proves nothing; every install is still inventoried; any other entry with no usable projectPath is tagged with no folder, so no project keeps it)
