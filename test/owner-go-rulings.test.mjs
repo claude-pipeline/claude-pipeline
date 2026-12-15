@@ -260,6 +260,27 @@ test('review-complete: a restored redacted copy passes on the row digest of a ne
   refusal(await w.check(gh(covers(w, { state: restored, marker: { rowDigest: 'e'.repeat(64) } }))), /does not carry the current rulings/);
 });
 
+// Catches: a checkout that shortens a dismissed item by hand (stand-ins, claimed fullHash) against a PR that holds it in full passing with a Rulings block that shows "(left out)" for text the PR holds,
+// whether the marker is the original one (row digest) or one re-issued from the shortened copy (review-complete then finds the copy "unchanged").
+test('review-complete: a local copy shortened against a state the PR holds in full is refused, on the row digest and on a re-issued marker alike', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const shortened = restoredOf(w.st);
+  saveState(w.repo.dir, shortened);
+  const bound = { stateHash: reviewContentHash(shortened) };
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...bound } }))), /has no text for R1-B1 but the PR holds it differently/);
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(shortened), rowDigest: rulingsRowDigest(shortened), ...bound } }))), /has no text for R1-B1 but the PR holds it differently/);
+});
+
+test('review-complete: a restored copy whose stamp differs from the one the PR holds is refused', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  const other = structuredClone(restored);
+  other.rounds[0].items[0].rulingText = 'e'.repeat(64);
+  other.redactedHash = sha256(canonicalJson(other.rounds));
+  saveState(w.repo.dir, other);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { stateHash: reviewContentHash(other) } }))), /has no text for R1-B1 but the PR holds it differently/);
+});
+
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });
   const r = await none.check(gh([]));

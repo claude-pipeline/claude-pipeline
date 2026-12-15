@@ -24,7 +24,7 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
@@ -1063,6 +1063,16 @@ const stripRulings = ({ rulings, substitute, ...rest }) => rest;
 // The substitute reviews of a state (triage.mjs#substituteInventory), as the owner-go scan needs them: the digest the marker must carry and the owner-merge item line (null = none).
 const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refusal: null });
 const substituteOf = (state, gate) => ({ digest: substituteDigest(state), line: substituteItemLine(state), count: substituteInventory(state).length, refusal: substituteRefusal(state, gate) });
+// #1458: items of `local` whose free text is gone while the published state holds that same item (round and id) with its text, or with another stamp. A restored redacted copy holds exactly the published
+// stand-in items, so it is never listed; a copy shortened by hand against a state the PR holds in full (or stamped otherwise) is.
+const shortenedAgainst = (local, published) => {
+  const held = new Map();
+  for (const r of published?.rounds ?? []) for (const i of r.items ?? []) held.set(`${r.n}:${i.id}`, i);
+  return (local.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => {
+    const h = held.get(`${r.n}:${i.id}`);
+    return textGone(i) && h !== undefined && (!textGone(h) || h[RULING_TEXT_KEY] !== i[RULING_TEXT_KEY]);
+  }).map((i) => i.id));
+};
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
   return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
@@ -1110,6 +1120,10 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     if (m.record.stateHash === 'none') return `the review-complete comment carries no review-state hash (written by an older pipeline), so it cannot show it covers this state: ${RUN}`;
     if (!sameAsPublished(p, local)) return `the review state on this machine differs from the one published on the PR: ${RUN} (it publishes this copy first), or restore the published one with \`pipeline state show --pr ${pr}\``;
     if (m.record.stateHash !== mine || m.record.rounds !== local.rounds.length) return `the review-complete comment was issued for another review state (${short(m.record.stateHash)} with ${m.record.rounds} round(s) there, ${short(mine)} with ${local.rounds.length} now: the state was republished or changed after it): ${RUN}`;
+    // #1458: the local copy may lack an item's text only where the PR holds the item the same way (text gone, same stamp), before any rulings digest is compared: the rows of a copy shortened by hand would show
+    // "(left out)" for a title and reason the PR holds, on either digest.
+    const shortened = shortenedAgainst(local, p.state);
+    if (shortened.length > 0) return `the review state on this machine has no text for ${shortened.slice(0, 5).join(', ')}${shortened.length > 5 ? ' and more' : ''} but the PR holds it differently: restore the published state with \`pipeline state show --pr ${pr}\``;
     // #1458: a restored REDACTED copy (its rows stand on stamps) cannot rebuild the rows rulingsDigest hashes; there, and only there, a marker that carries rulingsRowDigest is compared on that. A full state
     // never passes on it: its own rulingsDigest must match. A marker without the field (written before it) fails closed on a restored copy exactly as before.
     const rowsMatch = rulings.onStamps && m.record.rulingsRowDigest !== undefined && m.record.rulingsRowDigest === rulings.rowDigest;
