@@ -337,3 +337,9 @@ allow('dest=report; for stage in build test; do v=$(case $stage in build) echo b
 allow('dest=report; cat <<\'EOF\'\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
 // Failure caught (#1487 R3-F1): the same printed loop in an UNQUOTED-delimiter body (quotes there are text, one level) was refused the same way.
 allow('dest=report; cat <<EOF\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
+// Failure caught (#1487 pre-R4): a `<<` that is a shift (`$[1<<2]`, `${a[1<<2]}`, `a[1<<2]=x`, `let x=1<<2`) was read as a here-document with no delimiter line, its body ran to the end of the text and marked the REAL loop after it as printed text, so the loop was dropped,
+// `previous` was not carried and the second pass's script `run-build-test.sh` (which writes a protected file) was run unjudged. A misread `<<` must never drop a real loop.
+deny('x=$[1<<2]\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('x=${a[1<<2]}\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('a[1<<2]=x\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('let x=1<<2\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
