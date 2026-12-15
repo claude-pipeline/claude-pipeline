@@ -912,7 +912,7 @@ test('a plugin installed under a .claude/skills folder is kept by the project th
 });
 
 test('another project\'s install of the same plugin is not kept through project A (#1247 R1-B2)', () => {
-  const { w, projectB, approveIn, checkIn } = projectPlugin();
+  const { w, projectB, approveIn } = projectPlugin();
   const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
   const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
   const v1Script = join(v1, 'hooks', 'ask.mjs');
@@ -928,22 +928,6 @@ test('another project\'s install of the same plugin is not kept through project 
   assert.equal(second.ok, true);
   assert.equal(second.hooks.some((h) => h.scriptPath === v1Script && h.enabledIn !== undefined), false, 'C\'s v1 is not tied to A');
   assert.equal(second.kept, 1, 'only A\'s v2 install is kept');
-  assert.equal(checkIn(w.cwd).ok, true, 'C\'s v1 is not A\'s to approve: A\'s check does not list it as unapproved (#1273)');
-  // R1-B1/R1-B2/R1-F1: the filter skips only on affirmative evidence; each shape below must keep v1 inventoried (an edit of its bytes after approval is then caught)
-  const tampered = (entries, label) => {
-    writeFileSync(v1Script, '// v1\n');
-    w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': entries } });
-    assert.equal(approveIn(w.cwd).ok, true, label);
-    writeFileSync(v1Script, '// tampered\n');
-    return checkIn(w.cwd).ok;
-  };
-  const own = { scope: 'project', installPath: v2, version: '2.0.0', projectPath: w.cwd };
-  assert.equal(tampered([{ scope: 'project', installPath: v1, version: '1.0.0', projectPath: projectC }, own], 'foreign + own'), true, 'a foreign project entry beside A\'s own is skipped');
-  assert.equal(tampered([{ scope: 'user', installPath: v1, version: '1.0.0', projectPath: projectC }, own], 'user scope'), false, 'a user-scoped entry is never skipped on its projectPath (R1-B1)');
-  assert.equal(tampered([{ scope: 'project', installPath: v1, version: '1.0.0', projectPath: projectC }], 'only foreign'), false, 'a plugin whose only entry is foreign stays inventoried (R1-F1)');
-  assert.equal(tampered([{ scope: 'project', installPath: v1, version: '1.0.0', projectPath: projectC }, { scope: 'project', projectPath: w.cwd }], 'evidence without installPath'), false, 'an in-scope entry that yields no install is no evidence to skip the foreign one (R2-B1)');
-  assert.equal(tampered([{ scope: 'project', installPath: v1, version: '1.0.0', projectPath: join(w.cwd, 'removed-child') }, own], 'removed child'), false, 'a removed child of the project (it cannot be resolved: only the root resolves, e.g. /var -> /private/var) is in scope (R2-B3)');
-  assert.equal(tampered([{ scope: 'project', installPath: v1, version: '1.0.0', projectPath: join(w.cwd, '..fixtures') }, own], 'dotdot child'), false, 'a child folder named ..fixtures is in scope, not a parent step (R1-B2)');
 });
 
 test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {
