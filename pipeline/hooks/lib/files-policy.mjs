@@ -4615,9 +4615,13 @@ const gitEditorSub = (argv) => {
     let safe = true;
     for (let k = 0; k < opts.length && safe; k++) {
       const a = opts[k];
-      if (a === '-F-' || a === '--file=-') fromStdin = true;
-      else if ((a === '-F' || a === '--file') && opts[k + 1] === '-') { fromStdin = true; k++; }
-      else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a) && !(sub === 'commit' && /^(?:-S.|--gpg-sign=)/.test(a))) safe = false;
+      // #1485: a short cluster of this subcommand's flag-only letters ending in F (`-sF -`, `-asF-`), as messageFromStdin reads it; #1480: `--cleanup=<mode>` (attached value only: a separate `--cleanup -F -` swallows the -F)
+      const lead = STDIN_LEAD[sub]?.letters;
+      const clusterF = lead ? new RegExp(`^-[${lead}]*F(-?)$`).exec(a) : null;
+      if (a === '-F-' || a === '--file=-' || clusterF?.[1] === '-') fromStdin = true;
+      else if ((a === '-F' || a === '--file' || clusterF) && opts[k + 1] === '-') { fromStdin = true; k++; }
+      else if ((sub === 'commit' || sub === 'tag') && /^--cleanup=[a-z]+$/.test(a)) continue;
+      else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a) && !(sub === 'commit' && /^(?:-S.|--gpg-sign=)/.test(a)) && !(sub === 'tag' && /^-u./.test(a))) safe = false;
     }
     if (fromStdin && safe) return false;
   }
@@ -4886,15 +4890,24 @@ const messageFromStdin = (sub, w) => {
   const lead = STDIN_LEAD[sub];
   const cluster = new RegExp(`^-[${lead.letters}]+$`);
   let i = 0;
-  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]))) i += 1;
+  // #1480: the exact negations of SAFE_NEGATIONS, `--cleanup=<mode>` (attached value only) and a plain LITERAL positional (a tag name, a pathspec: no dash, it consumes nothing; R1-B1 of #1510: never a `$`, backtick, glob or `~` word, which may expand to --edit) may also come before -F -
+  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (/^[^-]/.test(w[i]) && literalWord(w[i])))) i += 1;
   const [a, b] = [w[i], w[i + 1]];
   return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
 };
 // (#1452: these exact negations keep -F - in effect and open no editor; any other `--no-…`, an abbreviation included, still counts as one)
 const SAFE_NEGATIONS = new Set(['--no-gpg-sign', '--no-sign', '--no-verify', '--no-signoff', '--no-edit']);
-const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+// #1482: the letters of a short cluster after the one that takes the rest of the word as its value (`-S<keyid>` for commit, `-u<keyid>` for tag) are that value, not options: the `c` of `-S0xcafe` is no -c
+const clusterOpensEditor = (a, sub) => {
+  for (const ch of /^-([A-Za-z0-9]*)/.exec(a)?.[1] ?? '') {
+    if ('ecCtp'.includes(ch)) return true;
+    if (ch === (sub === 'tag' ? 'u' : 'S')) return false;
+  }
+  return false;
+};
+const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
-  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1))));
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0])));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
