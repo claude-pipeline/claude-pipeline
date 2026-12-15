@@ -10,9 +10,9 @@ import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment, requiredStateVersion } from '../pipeline/lib/state.mjs';
-import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
-import { canonicalJson, decisionsDiff, redactItem, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
-import { SCOPE_CONTRADICTED_REASON, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
+import { reviewContentHash, sameAsPublished } from '../pipeline/lib/review-publish.mjs';
+import { canonicalJson, decisionsDiff, redactItem, redactRound, sha256, stateExtends } from '../pipeline/lib/review-context.mjs';
+import { SCOPE_CONTRADICTED_REASON, needsHumanCause, ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
 import { triageComment } from '../pipeline/lib/render.mjs';
 import { PLANTED, PLANTED_ESCAPED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
@@ -287,6 +287,49 @@ test('publish: a restored redacted copy that publishes a new round in full is st
   const shown = w.cli(['state', 'show', '--pr', '7']);
   assertExit(shown, 0, shown.stdout + shown.stderr);
   assert.equal(shown.json.source, 'local-ahead', 'the mark is kept, not quarantined');
+});
+
+test('publish: a refused value in a decoded property NAME of the state is found by the scan (nothing is posted) (#1424)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low({ title: 'Fix me' })])), 0);
+  w.edit((s) => { s[PLANTED_ESCAPED] = true; });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.scratch, 'scan'), 'literal').command } });
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.equal(r.json.error, 'outbound-scan-blocked', 'the name is refused (the redacted copy keeps it): fails closed');
+  assert.equal(w.fake.comments().length, 0, 'nothing posted');
+});
+
+test('publish: a full publish of a hand-edited redacted claim embeds no hash claim, so the PR does not hash as the old review (#1424)', (t) => {
+  const w = scannedWorld(t, { cleanTitles: true });
+  assertExit(pub(w), 0);
+  const oldHash = reviewContentHash(decodeFromComment(w.fake.comments()[0].body));
+  w.edit((s) => {
+    s.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT';
+    s.redacted = true; s.fullHash = oldHash; s.redactedHash = sha256(canonicalJson(s.rounds));
+  });
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.action, 'updated');
+  assert.equal(r.json.findingsOmitted, undefined, 'the full path');
+  const decoded = decodeFromComment(w.fake.comments()[0].body);
+  assert.notEqual(reviewContentHash(decoded), oldHash, 'the published rounds hash as themselves');
+  assert.equal(sameAsPublished({ state: decoded, hash: reviewContentHash(decoded) }, w.state()), false, 'the finalgate equality does not pass for the claim');
+});
+
+test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
+  const round = (n, reason) => ({ n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [{ id: `R${n}-S1`, title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] });
+  const published = { redacted: true, rounds: [redactRound(round(1, 'old text')), round(2, 'newer text')] };
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'newer text')] }, published), true, 'the redacted round compares without text, the full one with it');
+  assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'an older reason')] }, published), false, 'a stale reason of a full round is a real conflict');
+});
+
+test('redaction: a legacy malfunction reason (no cause yet) keeps its cause, also on an overruled final (#1424)', () => {
+  const final = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'invalid judge output' };
+  assert.equal(needsHumanCause({ final }), 'invalid-judge');
+  const copy = redactItem({ id: 'R1-S1', final: { ...final, claude: { overruled: { ...final } } } });
+  assert.equal(copy.final.reason, '(left out)');
+  assert.equal(needsHumanCause(copy), 'invalid-judge');
+  assert.equal(copy.final.claude.overruled.cause, 'invalid-judge');
 });
 
 test('publish: a rerun after a stand-in follow-up issue reuses it by its marker and files no second one (#1424)', (t) => {

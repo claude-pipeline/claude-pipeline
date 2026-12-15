@@ -12,7 +12,7 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
-import { SCOPE_CONTRADICTED_REASON } from './triage.mjs';
+import { SCOPE_CONTRADICTED_REASON, needsHumanCause } from './triage.mjs';
 
 export const EXCERPT_RADIUS = 20;
 
@@ -261,13 +261,19 @@ export const STAND_IN = '(left out)';
 // categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
 // `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
 const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'cmd']);
-// A final (or the final it overruled) whose REASON is what the rules read, not its text: a cached test ACCEPT of the legacy form (reason 'test confirmed: ...', isTestAccept in triage.mjs) keeps its test marker as
-// `evidence: 'test'`, and the fixed scope-contradicted reason becomes the `scopeContradicted` flag, before the reason is replaced.
+// A final (or the final it overruled) whose REASON is what the rules read, not its text, keeps that meaning before the reason is replaced: a cached test ACCEPT of the legacy form (reason 'test confirmed: ...',
+// isTestAccept in triage.mjs) keeps its test marker as `evidence: 'test'`, the fixed scope-contradicted reason becomes the `scopeContradicted` flag, and a legacy malfunction reason (no `cause` yet, LEGACY_CAUSES in
+// triage.mjs) becomes the `cause` needsHumanCause reads from it.
 function readByRules(final) {
   if (typeof final.reason !== 'string') return {};
-  if (final.by === 'cache' && final.evidence === undefined && final.reason.startsWith('test confirmed: ')) return { evidence: 'test' };
-  if (final.reason === SCOPE_CONTRADICTED_REASON && final.scopeContradicted !== true) return { scopeContradicted: true };
-  return {};
+  const kept = {};
+  if (final.by === 'cache' && final.evidence === undefined && final.reason.startsWith('test confirmed: ')) kept.evidence = 'test';
+  if (final.reason === SCOPE_CONTRADICTED_REASON && final.scopeContradicted !== true) kept.scopeContradicted = true;
+  if (final.cause === undefined && final.claude?.cause === undefined) {
+    const cause = needsHumanCause({ final });
+    if (cause !== 'unknown') kept.cause = cause;
+  }
+  return kept;
 }
 function redactDeep(value, parent = '') {
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent));
@@ -284,6 +290,10 @@ export function redactRound(round) {
   return out;
 }
 
+// How a LOCAL round is compared with PUBLISHED round `p`: a REDACTED published state (`redacted: true`) is sticky, but only the rounds that were redacted lack their text (a restored copy publishes a later round in full),
+// so the stand-in view is applied to the local round only where `p` is itself redacted (redacting it changes nothing); a round published in full is compared with its text.
+export const viewOfPublishedRound = (published, p) => (published?.redacted === true && canonicalJson(redactRound(p)) === canonicalJson(p) ? redactRound : (r) => r);
+
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the
 // published one from one that disagrees with it. Items are compared by id, in id order.
 export function decidedItemsKey(round) {
@@ -296,13 +306,12 @@ export function decidedItemsKey(round) {
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
 // contentHashAtToHead and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
-// A REDACTED published state (`redacted: true`) is compared with the local one redacted the same way, BOTH sides: the text differs, never the decisions (a restored copy keeps the flag and may publish a later round in full).
+// A round the PR holds REDACTED is compared with the local one redacted the same way (viewOfPublishedRound): the text differs, never the decisions.
 export function stateExtends(local, published) {
-  const view = published.redacted === true ? redactRound : (r) => r;
-  const mine = new Map((local.rounds ?? []).map((r) => [r.n, view(r)]));
-  return (published.rounds ?? []).every((raw) => {
-    const p = view(raw);
-    const r = mine.get(p.n);
+  const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
+  return (published.rounds ?? []).every((p) => {
+    const r0 = mine.get(p.n);
+    const r = r0 === undefined ? undefined : viewOfPublishedRound(published, p)(r0);
     return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && decidedItemsKey(r) === decidedItemsKey(p);
   });
 }

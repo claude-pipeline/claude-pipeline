@@ -38,6 +38,13 @@ const projectionHash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map(redactR
 export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
   && ((published.state.redacted !== true && state?.redacted !== true) || projectionHash(state) === projectionHash(published.state));
 
+// Every property name of a (decoded) JSON value: the names a reader of the marker recovers, which the scan of the values alone does not see.
+const namesOf = (v, out = []) => {
+  if (Array.isArray(v)) v.forEach((x) => namesOf(x, out));
+  else if (v !== null && typeof v === 'object') for (const [k, x] of Object.entries(v)) { out.push(k); namesOf(x, out); }
+  return out;
+};
+
 const startsWithAny = (c, markers) => typeof c?.body === 'string' && markers.some((m) => c.body.startsWith(m));
 
 /**
@@ -149,10 +156,13 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     checkPublication({ published, root, pr, state, replaceGrants });
   };
   let candidate = null;
+  // What is written never carries a hash claim of the local file: a hand-set `fullHash` / `redactedHash` would make the published copy hash as another review (hash equality means round equality); the redacted copy below
+  // sets its own, computed from the rounds it was made from. `redacted` itself stays (the sticky mark and the state version).
+  const { fullHash: _claimedFull, redactedHash: _claimedRedacted, ...bare } = state;
   const pickCandidate = () => {
     // The state is read twice: as JSON text (keys, and what the marker holds) and as its decoded string values (JSON escaping hides a quote, a newline or a backslash of a value from a literal pattern).
-    const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }, ...fieldsOfJson(s, 'state').map((f) => ({ kind: 'state', text: f.text }))];
-    const full = { state, body: triageComment(state), omitted: false };
+    const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }, ...fieldsOfJson(s, 'state').map((f) => ({ kind: 'state', text: f.text })), ...namesOf(s).map((text) => ({ kind: 'state', text }))];
+    const full = { state: bare, body: triageComment(bare), omitted: false };
     if (typeof gh.scanOutbound !== 'function') return full;
     try {
       gh.scanOutbound(() => scanned(full.state, full.body));
@@ -161,8 +171,8 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
       const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
       if (!kinds.includes('body') && !kinds.includes('state')) throw err;
     }
-    const rounds = (state.rounds ?? []).map(redactRound);
-    const redacted = { ...state, redacted: true, fullHash: mine, redactedHash: roundsHash({ rounds }), rounds };
+    const rounds = (bare.rounds ?? []).map(redactRound);
+    const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
     const out = { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
     gh.scanOutbound(() => scanned(out.state, out.body)); // still refused (the owner's own words): fails as before, nothing posted
     return out;
@@ -180,11 +190,14 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   const published = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
   let result;
   let findingsOmitted = false;
+  let baseline = mine;
   if (sameAsPublished(published, state)) {
     result = { action: 'unchanged' };
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
-    const { body, omitted } = candidate ?? pickCandidate();
+    const chosen = candidate ?? pickCandidate();
+    const { body, omitted } = chosen;
+    baseline = reviewContentHash(chosen.state);
     findingsOmitted = omitted;
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
@@ -192,7 +205,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     else r = gh.upsertComment(pr, MARKERS.triage, body);
     result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
   }
-  writeBaseline(root, pr, mine);
+  writeBaseline(root, pr, baseline);
   return result;
 }
 
