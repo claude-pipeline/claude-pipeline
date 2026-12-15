@@ -559,3 +559,4 @@ full record.
 - 2026-12-15 · #1465 · supabase-local: reset-and-test --tests runs only the named test folders (#127) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1371 runs (454 high)
 - 2026-12-15 · #1467 · Guard tests: an empty hook reply counts as allow only after a clean exit (#1298) · risk low · rounds 2 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1371 runs (454 high)
 - 2026-12-15 · #1441 · Round publish: a review finding the outbound scan refuses no longer blocks the round (#1424) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · awaiting-owner-merge · Codex 7d: 1371 runs (454 high)
+- 2026-12-15 · #1448 · Guard: a brace group feeding Git with a redirect or a later command, and a quoted brace in a Git search (#1417 #1355 #809) · risk high · rounds 2 · arbiter 2 (opus 1) · merged · Codex 7d: 1372 runs (454 high)
