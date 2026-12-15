@@ -313,6 +313,12 @@ deny('previous=report; for stage in build test; do case $stage in build) :;; ( c
 // ... while zsh's `;|` arm end before `esac` still closes the case (#1544 R2-B1): with only `||` kept, the `$(` stayed open / `done |` read as a pattern and the harmless copy after the loop was refused.
 allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;| esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do case $stage in build) echo ok;| esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1492): a keyword word that is only an ARGUMENT (`if` as rg's search pattern) made the `case` file name after it count as an opening case, so the `$(` stayed open, the loop's `done` was missed
+// and the harmless copy after the loop was refused. A keyword opens the way to a `case` only in command position; a real `if case` / `do case` inside `$(` still counts.
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(rg -l if case notes); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(grep -l -e then -e do case notes); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(if case $stage in build) :;; esac; then echo ok; fi); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(for y in a; do case $y in a) :;; esac; done); echo "$dest"; done; dest=$stage; cp result "$dest"');
 // Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
