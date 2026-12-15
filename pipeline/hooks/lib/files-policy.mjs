@@ -2182,8 +2182,8 @@ function cdUnknownShape(argv, ctx, cmd) {
 // R12: a word is provably literal when nothing in it is settled at run time. R13: a POSITIVE shape (letters, digits and `_ . , : / = @ % + -`), not a list of bad characters: zsh's `^ # ~ < > !`
 // (extendedglob, redirections, history) and whatever else a shell may read as more than the characters themselves make a word non-literal
 const literalWord = (w) => /^[A-Za-z0-9_.,:\/=@%+-]+$/.test(w);
-// #1514 #1519: a plain positional before a stdin message (a tag name, a pathspec): a literal word that does not start with a dash, spaces allowed once dequoted (`Release Notes.md`); never a `$`, backtick, glob or `~` word, which may expand to --edit
-const literalPositional = (w) => /^[A-Za-z0-9_.,:\/=@%+][A-Za-z0-9_.,:\/=@%+ -]*$/.test(w);
+// #1514 #1519: a plain positional before a stdin message (a tag name, a pathspec): a literal word that does not start with a dash, spaces allowed once dequoted (`Release Notes.md`), letters and digits of any script; never a `$`, backtick, glob or `~` word, which may expand to --edit
+const literalPositional = (w) => /^[\p{L}\p{N}_.,:\/=@%+][\p{L}\p{N}_.,:\/=@%+ -]*$/u.test(w); // (#1532: a letter or digit of any script, so `docs/café.md` is literal; still no `$`, backtick, glob, `~`, quote, backslash or leading dash)
 // R14-F3: a command word may also be `~/` + the literal shape (a path under HOME; never `~x` / `~+` / `~-`), and a literal-shape word with spaces that holds a `/` (a dequoted path such as `/Applications/Some App.app/.../tool`): neither can be a builtin or a modifier
 const spacedPath = (w) => w.includes('/') && /^[A-Za-z0-9_.,:\/=@%+ -]+$/.test(w);
 const literalCommand = (w) => w === '[' || literalWord(w) || spacedPath(w) || (w.startsWith('~/') && (literalWord(w.slice(2)) || spacedPath(w.slice(2)))); // (the test builtin `[` is a name, not a glob)

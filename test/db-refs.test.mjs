@@ -430,6 +430,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit --no-status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // #1532: a literal accented / non-ASCII pathspec is no more an editor request than an ASCII one, in both paths
+    "EDITOR=/usr/bin/vim git commit 'docs/café.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git commit -F - 'docs/日本 語.md' <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit 'docs/café.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - docs/café.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R2-B1 of #1528: words after `--` are pathspecs, never options (the editor-variable path stops there too)
     "git -c commit.cleanup=strip commit -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --no-status -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
@@ -611,6 +616,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "EDITOR=sh git tag -a `echo --edit` -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // #1532: a non-ASCII letter widens the literal shape only: `$`, glob, `~` and a leading dash still make the word a possible --edit
+    "EDITOR=sh git commit 'docs/café$X.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git commit 'docs/café*.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git commit '~café' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git commit '-édit' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit 'docs/café$X.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - 'docs/café*.md' <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - '~café' <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R1-B1 of #1528: on the -c path a run-time word AFTER -F - may be --no-file / --edit too
     "git -c commit.cleanup=strip commit -F - \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - -m -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
