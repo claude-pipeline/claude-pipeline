@@ -2554,7 +2554,7 @@ const WRITE_OPS = new Set(['>', '>>', '>|', '>&', '&>', '&>>', '<>']);
 const LAST_WORD_RE = /\$(?:_|\{_)(?![A-Za-z0-9_])/; // `$_` / `${_}`: the last word of the previous command (not `$_x`)
 // R7-F3 (#266): an arithmetic context on a line that names a protected file: `$((`, `((`, `$[`, a `let` word, a numeric test operator word (`-eq`, `-lt` ...), an integer declaration (`typeset -i`, `declare -i`, `local -i`, `integer`) and a lone `_` in ANY spelling (bare, quoted, escaped or assigned:
 // `${x:_}`, `$a[_]`, `printf %d "_"`, `n=_`, `[ "_" -gt 0 ]` read it as arithmetic; any `_` not touching a letter, digit or `_` fails closed; `$_` and `${_}` are expansions of the last word, not a name, and are judged by LAST_WORD_RE). Each alternative is a literal, a lookaround or a one-class run, so the scan is linear.
-const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=\s)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|\s-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u; // (#685: the operator word also ends at `;` `&` `|` `)` or the line end: `printf %d 1 -lt; ls …` hands zsh printf the word `-lt` to evaluate)
 // Items 5b/10 (guard false refusals): the line as the arithmetic gate reads it. The JavaScript of `node -e` / `-p` PROGRAM, when PROGRAM is the whole of one word, written at command position with nothing before it
 // that can open a quote, a comment, an expansion or a heredoc (no quote, `#`, `$`, backslash, backtick or `<<`: `node -e …` first on the line, or after `cd /repo && `), is not shell code: in a SINGLE-quoted program `((` and a `let` word are no arithmetic, in a DOUBLE-quoted
 // program with no `$` and no backtick in it (so no expansion can run) a `((` is none. Only those two spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
@@ -2570,6 +2570,13 @@ function arithView(raw) {
     return `${head}"${double.replace(/\((?=\()/g, '( ')}"`;
   });
 }
+// #685 (guard false refusal): `ls -lt ~/.codex/sessions/…` was refused because ls's option cluster `-lt` reads as the numeric test operator. ONLY that one alternative of ARITH_CONTEXT is skipped (ARITH_CONTEXT_NO_TEST is the
+// same pattern without it: `((`, `$[`, let, integer declarations and a lone `_` still apply), and only on a line where no command can perform a test: the line holds no `$`, backtick, backslash, quote, bracket, parenthesis, brace,
+// `#`, `=` or here-document (so no expansion, no alias or function definition, no `[[ ]]`), and the parse is complete with EVERY command a plain read-only word (READ_ONLY without `test`, `[` and `printf`: zsh printf
+// evaluates a %d argument as arithmetic). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
+const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
+const listersOnly = (cmds, raw) => !/[$`\\'"[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '') || (c.argv.length === 2 && c.argv[0] === 'cd' && /^[\w./~-]+$/.test(c.argv[1]))); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
@@ -4370,7 +4377,28 @@ const PROTECT_APPLY_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bprotect\b[^;&|\
 // (the command also refuses itself inside Claude Code; this is the same rule at the guard, so the refusal comes before the run).
 const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b)/i;
 
+// #649 (guard false refusal): the CLI prints usage and exits WITHOUT running the command when the words after the command name, before any `--`, include an exact `--help` or `-h` (pipeline/bin/pipeline.mjs). That
+// is no write, but only on a strictly plain line, so that the word the CLI sees is the word read here: no quote, expansion, brace, redirect, pipe, `;`, `=`, glob or comment, and no `&` but one leading `cd DIR && `;
+// one command (`node PIPELINE.mjs` or the bare binary), `db-refs` right after it, ONE `db-refs` word in that command's own words (a leading `cd db-refs` operand is not counted), and the flag before any `--`. Every other line is judged as before.
+const DB_REFS_HELP_BAIL = /[$`\\'"{}()<>|;=#*?[\]]/;
+function isDbRefsHelpOnly(cmds, raw) {
+  if (DB_REFS_HELP_BAIL.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
+  const body = raw.replace(/^\s*cd\s+[\w./~-]+\s+&&\s+/, '');
+  if (body.includes('&')) return false;
+  if (cmds.some((c) => c.wrapped === true || c.spawn === true || c.fanWords || c.viaRunner || (c.depth ?? 0) > 0)) return false; // (an xargs / parallel / env / sudo / timeout / nohup / npx word, a group or a child: the words the parser unwraps are not the words the CLI is handed)
+  const last = cmds[cmds.length - 1];
+  if (!last || cmds.length !== (body === raw ? 1 : 2) || (cmds.length === 2 && (cmds[0].argv.length !== 2 || cmds[0].argv[0] !== 'cd'))) return false;
+  if (last.argv.filter((w) => w === 'db-refs').length !== 1) return false; // (the pipeline command's own exact words: the `cd DIR` operand, e.g. a directory named `db-refs`, is no second subcommand)
+  const i = last.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
+  if (i !== (last.argv[0] === 'node' ? 1 : 0)) return false;
+  const rest = last.argv.slice(i + 1);
+  if (rest[0] !== 'db-refs') return false;
+  const own = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+  return own.slice(1).some((w) => w === '--help' || w === '-h');
+}
+
 function findDbRefsWrite(cmds, raw) {
+  if (isDbRefsHelpOnly(cmds, raw)) return false;
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
@@ -7306,7 +7334,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && ARITH_CONTEXT.test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : ARITH_CONTEXT).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

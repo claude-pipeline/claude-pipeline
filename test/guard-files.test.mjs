@@ -2243,6 +2243,43 @@ test('#256 the machine-wide Codex record and Codex\'s session logs are protected
   for (const cmd of [`cat ${R}/status.json`, `ls ${S}`, `grep token_count ${S}/2026/11/11/rollout-a.jsonl`, 'ls ~/.codex', 'cat ~/.codex/config.toml']) assert.equal(bash(cmd), 'allow', cmd);
 });
 
+// cp #685: failure caught = `ls -lt ~/.codex/sessions/…` (newest session log first) refused as "holds an arithmetic context": the gate read ls's option cluster `-lt` as the numeric test operator. Only that operator
+// is skipped, and only on a line where every command is a read-only lister and nothing can run a test or an expansion; every deny row keeps a command that really can compare numbers (or run one) on the line.
+test('#685 ls -lt on a protected session folder is allowed when only read-only listers run; every line where -lt can be a numeric test stays refused', () => {
+  const S = '~/.codex/sessions';
+  for (const cmd of [
+    `ls -lt ${S}/2026/11/20/`,
+    `ls -lt ${S}/2026/11/20/ | head -5`,
+    `ls -lt ${S}/2026/11/20/ 2>/dev/null | head -5`,
+    `ls -lt /home/u/.codex/sessions/2026/11/20/`,
+    `cd ~/.codex/sessions && ls -lt`, // a plain cd evaluates no arithmetic
+    `cd ~/.codex/sessions/2026/11/20 && ls -lt | head -5`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `[ 1 -lt 2 ] && ls ${S}/`,
+    `test 1 -lt 2; ls -lt ${S}/`,
+    `[[ -d /tmp && ls -lt 3 ]] && ls ${S}/`,
+    `c=test; $c 1 -lt 2; ls ${S}/`,
+    `eval ls -lt ${S}/`,
+    `printf %d 1 -lt; ls ${S}/`,
+    `sh -c 'ls -lt ${S}/'`,
+    `ls -lt ${S}/ && echo $((1))`,
+    `ls -lt ${S}/ _`,
+    `cd ${S} && [ 1 -lt 2 ]`, `cd ${S} && test 1 -lt 2`, `cd ${S} extra && ls -lt`,
+    // the other arithmetic alternatives still apply to a lister-only line
+    `ls ${S}/ ((x)); ls -lt ${S}/`,
+    `ls -lt ${S}/ $[1]`,
+    // a test whose word `ls` is only a redirect target or an operand, an open test around the ls word, a test glued to its operator (arithmetic-gate misses of an earlier attempt)
+    `[ x >| ls -lt 3 ]; cat ${S}/a`,
+    `test x >& ls -lt 3; cat ${S}/a`,
+    `[ -d /tmp ] && [[ x || ls -lt 3 ]]; cat ${S}/a`,
+    `[[ a =~ b|]] && ls -lt 3 ]]; cat ${S}/a`,
+    `[ -d ${S} ]&& ls -lt ${S}/`,
+    // a command that is not a plain read-only word (a path, an env prefix or an unknown program) keeps the gate
+    `/usr/bin/test 1 -lt 2; ls ${S}/`, `X=1 ls -lt ${S}/`, `unknowncmd 1 -lt 2; ls ${S}/`, `ls -lt ${S}/ | xargs test 1`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
   const F = '/home/u/.claude/pipeline-local/outbound-scan.json';
