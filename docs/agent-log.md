@@ -598,3 +598,4 @@ full record.
 - 2026-12-15 · #1549 · Guard: accented file names, numeric-test word endings, sort --compress-program (#1532 #1506 #1522) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1507 runs (499 high)
 - 2026-12-15 · #1542 · Guard: a loop that runs each listed name as a program ($v --version) is no longer refused (#1114) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1501 runs (497 high)
 - 2026-12-15 · #1529 · live-db: more invisible characters refused; a look-alike after-deploy marker counts as marked (#1500 #1516 #1502) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · needs-human · Codex 7d: 1501 runs (497 high)
+- 2026-12-15 · #1511 · Guard: protect the user config scripts folder that scheduled jobs run (#805) · risk high · rounds 9 · arbiter 9 (opus 8) · needs-human · Codex 7d: 1503 runs (496 high)
