@@ -334,6 +334,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git commit --file=- -- some/path <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git tag -a v1 -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // #1454: git notes' own `--ref` (one word `--ref=<ref>` or two words `--ref <ref>`, plain value) is stepped over before add / append
+    "EDITOR=/usr/bin/vim git notes --ref=review add -F - HEAD <<< 'Document pipeline db-refs set'",
+    "EDITOR=/usr/bin/vim git notes --ref review add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git notes --ref=review append -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -SABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R2-B1: -S with an attached key id and --gpg-sign[=key] take no separate value
     "GIT_EDITOR='sh -s' git commit --gpg-sign=ABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -S -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B1: exact -S (sign) stays exempt
@@ -427,6 +431,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git notes add --reedit HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -mF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes show -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // #1454: a `--ref` with no plain value (empty, a dash word, a missing value) or a non-add/append notes verb after it keeps the heredoc check
+    "GIT_EDITOR='sh -s' git notes --ref -F add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref= add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref --force add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref=-x add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref=review edit -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref review edit HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes --ref=review add <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
     "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
     "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
