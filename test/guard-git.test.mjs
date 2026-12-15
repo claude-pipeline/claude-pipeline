@@ -2427,12 +2427,16 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     ['echo $(git checkout doc) && git push origin HEAD', guess],
     ['sh -c "git checkout doc" && git push origin HEAD', guess],
     ['sh -c "git fetch origin && git checkout doc" && git push origin HEAD', fetchOnly],
+    // R5-B1 / R5-B2: a status flag cluster with any other letter, and anything but a read-only status between the fetch and the checkout
+    ['git status -sbu && git fetch origin && git checkout doc && git push origin HEAD', guess],
+    ['git fetch origin && git stash && git checkout doc && git push origin HEAD', fetchOnly],
     ['git status && git fetch origin && git checkout doc && git restore doc && git push origin HEAD', { ...fetchOnly, pathExists: (p) => p.endsWith('/doc') }],
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
   assert.equal(evaluate('git fetch origin && git checkout -q agent/x && git push -u origin HEAD', guess).decision, 'allow', 'a quiet checkout still switches');
   assert.equal(evaluate('cd /work/repo && git fetch origin && git checkout agent/x && git push origin HEAD', fetchOnly).decision, 'allow', 'a plain cd before the fetch is no index write (the fetched lookup answers)');
   // R4-B1 / R4-B2: the allowed prefixes of the clamp
   for (const c of ['git status && git fetch origin && git checkout agent/x && git push origin HEAD', 'git status -s -b && git fetch origin && git checkout agent/x && git push origin HEAD', 'cd /work/repo && git status --porcelain && git fetch origin && git checkout agent/x && git push origin HEAD']) assert.equal(evaluate(c, fetchOnly).decision, 'allow', c);
+  for (const c of ['git status -sb && git fetch origin && git checkout agent/x && git push origin HEAD', 'git fetch origin && git status --short && git checkout topic && git push origin HEAD']) assert.equal(evaluate(c, fetchOnly).decision, 'allow', c);
   assert.equal(evaluate('git checkout agent/x && git push origin HEAD', guess).decision, 'allow', 'no fetch before: the ordinary lookup answers when the remote ref exists');
   assert.equal(evaluate('cd /work/repo && git status && git checkout agent/x && git push origin HEAD', guess).decision, 'allow', 'cd and status before: the ordinary lookup');
   assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
@@ -2487,7 +2491,7 @@ test('R1-B6 / R1-B11: a fetch joined by && lets the guess stand without the remo
   for (const c of [
     'git fetch origin; git checkout agent/x && git push origin HEAD', // a `;` between the fetch and the checkout
     'git fetch origin || true && git checkout agent/x && git push origin HEAD',
-    'git fetch origin && git status && git checkout agent/x && git push origin HEAD', // not the very next command
+    'git fetch origin && git stash && git checkout agent/x && git push origin HEAD', // not the very next command, and no read-only status (R5-B2 allows that one)
     'git checkout agent/x && git push origin HEAD', // no fetch on the line
     'git fetch --dry-run origin && git checkout agent/x && git push origin HEAD',
     'git fetch origin refs/heads/*:refs/x/* && git checkout agent/x && git push origin HEAD',

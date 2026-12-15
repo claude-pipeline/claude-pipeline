@@ -691,28 +691,28 @@ function trackSwitch(sub, args, d, ctx, g) {
     // (R1-B2 / R1-F1: both shortcuts only for flags that still switch, none or -q / -f: `-p` / `--patch` reads the word as a path and switches nothing, `--track` / `--pathspec-from-file` and the rest are git's own business. R1-B4: not with another repository selected, a branch made there is no branch here)
     const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
     const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
-    // (R3-B1: records are keyed by the literal directory, so `git -C src switch main` is logged under `src` while the same worktree is checked here: once ANY switch is logged (or the log is unsure), neither shortcut answers. R3-B2: the fetched lookup reads the hook-time index, so it is trusted only when the commands before the checkout are the `git fetch` and, before it, plain `cd DIR`s)
+    // (R3-B1: records are keyed by the literal directory, so `git -C src switch main` is logged under `src` while the same worktree is checked here: once ANY switch is logged (or the log is unsure), neither shortcut answers. R3-B2: the fetched lookup reads the hook-time index, so neither lookup runs unless the clamp below proves what comes before the checkout)
     const switchedAny = ctx.branchesUnknown === true || (ctx.budget.branchLog ?? []).length > 0;
     if (made && made.name === x && !switchedAny && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
     if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !switchedAny && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
       // (R4-B1: one clamp for both lookups. They read the hook-time index, worktree and remote refs, so they run only when that state is provably still what the checkout sees: the checkout is at the line's own top level (no `$( )`, `sh -c`,
-      // function, group or loop) and EVERY command before it on the line is a plain `cd DIR`, a read-only `git status`, or one strict `git fetch` (no -p / --prune, no refspec) right before the checkout, all joined by &&.
+      // function, group or loop) and EVERY command before it on the line is a plain `cd DIR`, a read-only `git status`, or one strict `git fetch` (no -p / --prune, no refspec; only read-only status commands between it and the checkout), all joined by &&.
       // The fetch then makes the fetched lookup (the remote ref need not exist yet, R1-B11); without it the ordinary one. Anything else before (a restore, a stash, an index write, a pruning fetch, a `;`) leaves the branch unknown.)
       const at = ctx.gitAt;
       const top = (x) => x && !x.pipe && !x.bg && !x.maybeBg && !x.spawn && (x.up ?? []).length === 0 && (x.depth ?? 0) === 0 && (x.loops ?? []).length === 0;
-      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['-s', '--short', '-b', '--branch', '--porcelain'].includes(w));
+      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['--short', '--branch', '--porcelain'].includes(w) || /^-[sb]+$/.test(w));
+      // (R5-B2: the fetch may be followed by read-only `git status` commands only, still && joined: they change neither the index contents nor a ref)
+      const fi = at && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark) ? ctx.fetchMark.i : -1;
       let provable = at?.level === 0 && top(at.cmds[at.i]);
-      let sawFetch = false;
       for (let k = 0; provable && k < at.i; k++) {
         const x = at.cmds[k];
         const a = x.argv ?? [];
-        const isFetch = k === at.i - 1 && a[0] === 'git' && ctx.fetchMark?.d === d && ctx.fetchMark.i === k && andJoined(ctx, ctx.fetchMark, true);
-        if (isFetch) sawFetch = true;
-        provable = top(x) && x.chdir === undefined && (k === 0 || x.sep === '&&') && (isFetch || (a[0] === 'cd' && a.length === 2) || readOnlyStatus(a));
+        const ok = k === fi ? a[0] === 'git' : readOnlyStatus(a) || (k < fi || fi < 0) && a[0] === 'cd' && a.length === 2;
+        provable = ok && top(x) && x.chdir === undefined && (k === 0 || x.sep === '&&');
       }
+      const fetched = provable && fi >= 0;
       provable &&= at.i === 0 || at.cmds[at.i].sep === '&&';
-      const fetched = sawFetch;
       let guessed = false;
       if (provable) try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
       if (guessed) { setBranch(ctx, d, x, false, true); return; }
