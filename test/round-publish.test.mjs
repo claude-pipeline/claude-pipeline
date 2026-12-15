@@ -396,6 +396,7 @@ test('publish: the same retry still fails stale-publication when the PR holds th
   const { w, readGh } = republishCrashWorld(t);
   const other = decodeFromComment(w.fake.comments()[0].body);
   other.fullHash = 'f'.repeat(64); // the other checkout's full review differs only in text the stand-ins hide
+  other.redactedHash = sha256(canonicalJson(other.rounds)); // a consistent claim, so the comment hashes as its fullHash
   const g = readGh();
   g.comments[0].body = triageComment(other, { omitFindings: true });
   writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(g));
