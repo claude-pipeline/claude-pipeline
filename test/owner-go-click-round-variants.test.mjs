@@ -22,13 +22,13 @@ const V2 = ROUND_VARIANT_IDS.filter((id) => id !== 'round-v1');
 const parts = (variant) => roundAsk({ repo: REPO, pr: 58, line: LINE, variant });
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const tmpHome = () => mkdtempSync(join(tmpdir(), 'owner-go-click-variants-'));
-const YES = { 'round-v1': 'Yes, one more round', 'round-v2-follow-up': 'Yes, one more round', 'round-v2-extra-round': 'Yes, one more round (Recommended)', 'round-v2-park': 'Yes, one more round', 'round-v2-follow-up-yes': 'Yes, one more round (Recommended)', 'round-v2-follow-up-park': 'Yes, one more round', 'round-v2-chosen': 'Yes, one more round (your choice)' };
+const YES = { 'round-v1': 'Yes, one more round', 'round-v2-follow-up': 'Yes, one more round', 'round-v2-extra-round': 'Yes, one more round (Recommended)', 'round-v2-park': 'Yes, one more round', 'round-v2-follow-up-yes': 'Yes, one more round (Recommended)', 'round-v2-follow-up-park': 'Yes, one more round', 'round-v2-park-yes': 'Yes, one more round (Recommended)', 'round-v2-chosen': 'Yes, one more round (your choice)' };
 
 // ---- 1 the table ----------------------------------------------------------------------------------------------------------------------------
 
 test('variant table: a v2 dialog shows its recommended choice FIRST with the suffix, has exactly one grant label and at most one instruction; the legacy dialog has no recommendation and no variant key', () => {
   // failure caught: a shipped variant whose first button is not the one the summary recommends, or two buttons that grant a round
-  assert.deepEqual(ROUND_VARIANT_IDS, ['round-v1', 'round-v2-follow-up', 'round-v2-extra-round', 'round-v2-park', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-chosen']);
+  assert.deepEqual(ROUND_VARIANT_IDS, ['round-v1', 'round-v2-follow-up', 'round-v2-extra-round', 'round-v2-park', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-park-yes', 'round-v2-chosen']);
   // round-v2-chosen (#848) is the one v2 dialog with NO recommendation: it follows the owner's own choice at a process review, Yes first, and must not contradict a summary that recommends stopping
   const chosen = parts('round-v2-chosen');
   assert.deepEqual(chosen.options.map((o) => o.label), ['Yes, one more round (your choice)', 'No, stop and park']);
@@ -53,7 +53,7 @@ test('variant table: a v2 dialog shows its recommended choice FIRST with the suf
   assert.deepEqual(parts('round-v2-follow-up').actions['Follow up (Recommended)'], { instruction: 'follow-up' });
   // #1437: a "(Recommended)" label on ANY option keeps its meaning: the label's answer is the plain twin's (a decline stays a decline, only the Yes label grants, only Follow up instructs)
   const meaning = (a) => (a === null ? 'decline' : typeof a === 'string' ? 'grant' : 'instruction');
-  for (const id of ['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-extra-round', 'round-v2-park']) {
+  for (const id of ['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-extra-round', 'round-v2-park', 'round-v2-park-yes']) {
     for (const [label, act] of Object.entries(parts(id).actions)) {
       const want = /^Yes/.test(label) ? 'grant' : /^Follow up/.test(label) ? 'instruction' : 'decline';
       assert.equal(meaning(act), want, `${id}: "${label}" means ${want}`);
@@ -81,6 +81,7 @@ const PINNED = {
   'round-v2-park': '3c217adface77b46f45245433ae59a6b387789a459886a900944feb214e9747e',
   'round-v2-follow-up-yes': 'adf83759f39de6d4c51e3dfe1809386ebcdd3bd071d9d746d6970ce74616b0a0',
   'round-v2-follow-up-park': 'e49ca819ef624bafa191b00c46cbe08e109ef58687130956a713703b7c3b327d',
+  'round-v2-park-yes': 'feaaed3f0cf88ff5a1d5ad16dadd30610bb56376c83a0f98f9fb38be2e7fa4e2',
   'round-v2-chosen': '77496c8be34ed52840aa074470d1be60491a3bb87f9c51859bb071b7c3442349',
 };
 test('the variants are immutable: a pinned sha256 per id (legacy included) fails when shipped text is edited, and no two ids build the same dialog', () => {
@@ -202,6 +203,8 @@ test('#1437 Claude\'s pick over a follow-up dialog: the recommended label of eac
   const cases = [
     ['round-v2-follow-up-yes', 'Yes, one more round (Recommended)', 'grant'], ['round-v2-follow-up-yes', 'No', 'decline'], ['round-v2-follow-up-yes', 'Follow up', 'instruction'],
     ['round-v2-follow-up-park', 'No, stop and park (Recommended)', 'decline'], ['round-v2-follow-up-park', 'Yes, one more round', 'grant'], ['round-v2-follow-up-park', 'Follow up', 'instruction'],
+    // (R1-B2) yes over a blocking loop keeps the park decline: its click is a decline, its Yes click grants
+    ['round-v2-park-yes', 'Yes, one more round (Recommended)', 'grant'], ['round-v2-park-yes', 'No, stop and park', 'decline'],
   ];
   for (const [id, answer, want] of cases) {
     const w = world(t, { parts: parts(id), answer });
@@ -460,6 +463,8 @@ test('hook lines: a Follow-up instruction says it is no grant and names defer-fi
   assert.doesNotMatch(pend('round-v2-extra-round'), /defer-fixes/);
   assert.doesNotMatch(pend('round-v2-park'), /defer-fixes/);
   assert.match(pend('round-v2-park'), /No, stop and park \(Recommended\)/);
+  assert.doesNotMatch(pend('round-v2-park-yes'), /defer-fixes/);
+  assert.match(pend('round-v2-park-yes'), /"Yes, one more round \(Recommended\)".*"No, stop and park"/);
   assert.doesNotMatch(pend('round-v2-chosen'), /defer-fixes/);
   assert.match(pend('round-v2-chosen'), /"Yes, one more round \(your choice\)".*"No, stop and park"/);
   assert.equal(pend(undefined), pend('round-v2-extra-round'), 'legacy and the extra-round variant keep today\'s wording');

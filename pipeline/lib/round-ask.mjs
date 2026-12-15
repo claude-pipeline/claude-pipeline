@@ -41,7 +41,7 @@ const ADVICE_WORDS = { 'round-v2-follow-up': 'follow up', 'round-v2-extra-round'
 const PICK_VARIANTS = {
   'round-v1': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
   'round-v2-extra-round': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
-  'round-v2-park': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
+  'round-v2-park': { yes: 'round-v2-park-yes', park: 'round-v2-park' },
   'round-v2-follow-up': { yes: 'round-v2-follow-up-yes', park: 'round-v2-follow-up-park', 'follow-up': 'round-v2-follow-up' },
 };
 // -> { variant, row } | { error }. `base` = the variant the pipeline would issue (issuedRoundVariant); `why` is Claude's one line (untrusted text: ASCII, one line, never able to add a line of its own).

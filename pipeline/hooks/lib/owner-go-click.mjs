@@ -129,7 +129,7 @@ const ROUND_VARIANTS = Object.freeze({
     actions: { 'No, stop and park (Recommended)': null, 'Yes, one more round': 'extra round' },
   },
   // #1437: Claude's own pick (`round-request --recommend`) over a follow-up dialog: the pick first and "(Recommended)", the Follow up option kept (plain), every label mapping to the same answer as its plain twin above. (The other
-  // picks over the other dialogs are the variants above: yes over park / legacy is round-v2-extra-round, park over extra-round / legacy is round-v2-park.)
+  // picks over the other dialogs are the variants above: yes over legacy / extra-round is round-v2-extra-round (over park: round-v2-park-yes), park over extra-round / legacy is round-v2-park.)
   'round-v2-follow-up-yes': {
     options: [
       recommended(YES_ROUND),
@@ -145,6 +145,14 @@ const ROUND_VARIANTS = Object.freeze({
       YES_ROUND,
     ],
     actions: { 'No, stop and park (Recommended)': null, 'Follow up': { instruction: 'follow-up' }, 'Yes, one more round': 'extra round' },
+  },
+  // #1437 (R1-B2): Claude's yes over a blocking-loop (park) base: Yes first and "(Recommended)", and the park decline kept (the plain "No" of round-v2-extra-round carries a different follow-through: stop and ask again later, not park).
+  'round-v2-park-yes': {
+    options: [
+      recommended(YES_ROUND),
+      { label: 'No, stop and park', description: 'No more rounds now. Park the PR for a person to decide what stays open. Nothing is recorded.' },
+    ],
+    actions: { 'Yes, one more round (Recommended)': 'extra round', 'No, stop and park': null },
   },
   'round-v2-chosen': {
     options: [
