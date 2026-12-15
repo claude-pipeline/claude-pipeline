@@ -40,8 +40,8 @@ const CHAT = (extra = '') => `${ymlFor()}owner_approval: chat\n${extra}`;
 // #713: a click is only asked on a Claude Code build the recorder accepts (CLICK_BUILDS), read from AI_AGENT: every test here runs as one of them unless it sets another.
 const baseEnv = (s) => ({ ...process.env, AI_AGENT: 'claude-code_2-1-323_agent', PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_MACHINE_ID: 'click-ask-test', ...s.fake.env, ...s.env });
 // What GitHub says about the PR for the dry run (see merge-dry-run.test.mjs).
-const prView = (s) => ({ match: '^pr view 12 --json state,headRefOid.*baseRefOid', stdoutJson: { state: 'OPEN', headRefOid: s.head, baseRefName: 'main', isDraft: false, labels: [], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', baseRefOid: s.baseTip } });
-const script = (s, gh = {}) => [REPO, prView(s), ...ghEntries({ prHead: s.head, prFiles: s.prFiles, baseOid: s.baseTip, mergeStateStatus: 'CLEAN', ...gh })]; // (baseOid: an up-to-date PR's compare names its base commit as the tip)
+const prView = (s, body) => ({ match: '^pr view 12 --json state,headRefOid.*baseRefOid', stdoutJson: { state: 'OPEN', headRefOid: s.head, baseRefName: 'main', isDraft: false, labels: [], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', baseRefOid: s.baseTip, ...(body === undefined ? {} : { body }) } });
+const script = (s, gh = {}) => [REPO, prView(s, gh.body), ...ghEntries({ prHead: s.head, prFiles: s.prFiles, baseOid: s.baseTip, mergeStateStatus: 'CLEAN', ...gh })]; // (baseOid: an up-to-date PR's compare names its base commit as the tip)
 const mergeArgs = (...more) => ['--pr', String(PR), '--dry-run', '--owner-go', ...more];
 const mergeCtx = (s, home) => ({ cwd: s.repo.dir, env: baseEnv(s), home, managedPaths: [] });
 async function dry(s, { home, args = ['--ask'], gh } = {}) {
@@ -280,7 +280,7 @@ const manyStep = (pr, over = {}) => {
 };
 const canned = (steps) => async (pr) => {
   const step = steps[pr];
-  return { pr, wouldMerge: step?.kind === 'say-merge' && !step.blocked, blockers: step?.blocked ? [{ kind: 'live-check', detail: 'ci: red' }] : [], ownerStep: step ?? null, config: step?.config };
+  return { pr, wouldMerge: step?.kind === 'say-merge' && !step.blocked, blockers: step?.blocked ? [{ kind: 'live-check', detail: 'ci: red' }] : [], ownerStep: step ?? null, whatWasDone: step?.whatWasDone, config: step?.config };
 };
 // The repo's config and `gh repo view` come from a real scenario (root is its worktree); the dry runs themselves are the canned seam.
 async function many(prs, steps, { yml = CHAT(), home = newHome() } = {}) {
@@ -290,6 +290,28 @@ async function many(prs, steps, { yml = CHAT(), home = newHome() } = {}) {
   const r = await dryRunMany({ root: s.repo.dir, config, prs, ctx: { env: baseEnv(s), home, managedPaths: [] }, dryRunOf: canned(steps) });
   return { r, home };
 }
+
+test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST line of the question ("What was done: ..."), flattened to one ASCII line and capped; a body without it leaves the dialog as it was', async () => {
+  // failure caught: the owner clicking Merge with no sight of what the PR did (row missing), a multi-line or non-ASCII body text reaching the dialog, or a PR without the section getting a different dialog than before
+  const s = chatWorld();
+  const home = newHome();
+  const body = '## Summary\nprose\n\n## In Plain English\nGuards now see their own\nshift list — no more paper.\n\n- Supervisors approve a day off in one tap.\n\n## Tests\nnot shown';
+  const withRow = await dry(s, { home, gh: { body } });
+  assert.equal(withRow.exitCode, 0, JSON.stringify(withRow.output));
+  assert.equal(withRow.output.ask.questions[0].question, `Merge #${PR}? (${withRow.output.ask.askId})\n\nWhat was done: Guards now see their own shift list ? no more paper. - Supervisors approve a day off in one tap.\n${withRow.output.ownerStep.closing}`);
+  assert.equal(readAsk(withRow.output.ask.askId, { home }).ok, true, 'the issued ask verifies');
+  const picked = await dry(s, { home, args: ['--ask', '--recommend', 'merge', '--why', 'checked it'], gh: { body } });
+  assert.match(picked.output.ask.questions[0].question, /\n\nWhat was done: [^\n]+\nClaude recommends merge because checked it\.\nHead /, 'done row, then the recommendation row, then the closing');
+  assert.equal(readAsk(picked.output.ask.askId, { home }).ok, true);
+  const long = await dry(s, { home, gh: { body: `## In plain English\n${'word '.repeat(200)}` } });
+  const longRow = long.output.ask.questions[0].question.split('\n')[2];
+  assert.ok(longRow.length <= 'What was done: '.length + 600 && longRow.endsWith('word...'), longRow.slice(-30));
+  assert.equal(readAsk(long.output.ask.askId, { home }).ok, true);
+  for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
+    const r = await dry(s, { home, gh: { body: bare } });
+    assert.equal(r.output.ask.questions[0].question, `Merge #${PR}? (${r.output.ask.askId})\n\n${r.output.ownerStep.closing}`, JSON.stringify(bare));
+  }
+});
 
 test('merge-many: two ready PRs -> one multi-select question; each PR\'s Areas / Head lines are #N-prefixed, ONE 🔀 line; the hook reads both requests', async () => {
   const { r, home } = await many([12, 13], { 12: manyStep(12, { areas: 'Areas auth rls' }), 13: manyStep(13) });
@@ -306,6 +328,19 @@ test('merge-many: two ready PRs -> one multi-select question; each PR\'s Areas /
   assert.deepEqual(read.prs, [12, 13]);
   assert.deepEqual(read.requests.map((x) => [x.pr, x.head, x.repo, x.areas !== undefined]), [[12, `${'c'.repeat(10)}12`, 'acme/widgets', true], [13, `${'c'.repeat(10)}13`, 'acme/widgets', false]]);
   assert.deepEqual(readAsk(r.output.ask.askId, { home }).ask.prs, [12, 13]);
+});
+
+test('merge-many: each PR with a plain-English section gets a "#N What was done: ..." row, all grouped ABOVE the Areas / Head lines so the hook still reads both requests; the issued ask verifies', async () => {
+  // failure caught: a row placed between the PRs' lines cutting the block the hook reads (only the last PR bound), or the several-PR dialog never showing what each PR did
+  const { r, home } = await many([12, 13], { 12: manyStep(12, { areas: 'Areas auth rls', whatWasDone: 'Guards see their shift list.' }), 13: manyStep(13, { whatWasDone: 'Supervisors approve a day off.' }) });
+  const q = r.output.ask.questions[0].question;
+  const block = ['#12 What was done: Guards see their shift list.', '#13 What was done: Supervisors approve a day off.', '#12 Areas auth rls', `#12 ${manyStep(12).line}`, `#13 ${manyStep(13).line}`, readyLine([12, 13])].join('\n');
+  assert.ok(q.endsWith(`\n\n${block}`), q);
+  assert.deepEqual(presentedRequests(q).requests.map((x) => x.pr), [12, 13]);
+  assert.equal(readAsk(r.output.ask.askId, { home }).ok, true);
+  const one = await many([12, 13], { 12: manyStep(12), 13: manyStep(13, { whatWasDone: 'Supervisors approve a day off.' }) });
+  assert.ok(one.r.output.ask.questions[0].question.includes(`\n\n#13 What was done: Supervisors approve a day off.\n#12 ${manyStep(12).line}`));
+  assert.equal(readAsk(one.r.output.ask.askId, { home: one.home }).ok, true);
 });
 
 test('merge-many: a PR with a Rulings block, a Hold, a blocker or another ending is excluded with its reason; the rest are asked', async () => {

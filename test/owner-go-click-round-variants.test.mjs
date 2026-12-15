@@ -906,6 +906,44 @@ test('#1437 a merge ask with a recommendation row is verified: required on the p
   assert.equal(invalid(forged(t, { ...rec, actions: { 'Not yet (Recommended)': 'merge', Merge: null } }, { v: 2, variant: 'merge-v2-claude-not-yet' })).ok, false, 'approve and decline swapped');
 });
 
+const DONE = 'What was done: Guards now see their own shift list. Supervisors can approve a day off in one tap.';
+const CLOSE = mergeRequest(58, HEAD, ITEMS, REPO).replace(/^Owner items listed above\.\n/, ''); // (a real closing starts with Rulings / Areas / Hold / Head, never prose)
+const doneParts = (variant, row, done) => mergeAsk({ repo: REPO, pr: 58, closing: CLOSE, variant, ...(row === undefined ? {} : { row }), ...(done === undefined ? {} : { done }) });
+test('a "What was done" row is installed text: first line only, once, ASCII, then the recommendation row (if any), then the closing; the click still binds the same request', async (t) => {
+  // failure caught: the row (untrusted PR text) moving the closing so the hook binds nothing, or a forged row (second row, late row, a second line, non-ASCII, tampered) being read as an installed dialog
+  const closing = CLOSE;
+  assert.equal(doneParts(undefined, undefined, DONE).block, `${DONE}\n${closing}`);
+  assert.equal(doneParts('merge-v2-claude-merge', ROW_MERGE, DONE).block, `${DONE}\n${ROW_MERGE}\n${closing}`, 'done row, recommendation row, closing last');
+  assert.equal(doneParts(undefined, undefined, undefined).block, closing, 'no row = the dialog as before');
+  const ok = (variant, row, done) => invalid(forged(t, doneParts(variant, row, done), variant === undefined ? true : { v: 2, variant })).ok;
+  assert.equal(ok(undefined, undefined, DONE), true, 'legacy dialog with the row');
+  assert.equal(ok('merge-v2-recommended', undefined, DONE), true);
+  assert.equal(ok('merge-v2-recommended', ROW_MERGE, DONE), true);
+  assert.equal(ok('merge-v2-claude-not-yet', ROW_NOT_YET, DONE), true);
+  const want = (await world(t, { parts: doneParts('merge-v2-claude-merge', ROW_MERGE, undefined), answer: 'Merge (Recommended)' }).click()).recorded;
+  const got = (await world(t, { parts: doneParts('merge-v2-claude-merge', ROW_MERGE, DONE), answer: 'Merge (Recommended)' }).click()).recorded;
+  assert.deepEqual([got.prs, got.requests, got.prompt], [want.prs, want.requests, want.prompt]);
+  // refused: builder-side shapes
+  for (const bad of ['What was done: two\nlines', 'What was done: café', `What was done: ${'x'.repeat(601)}`, 'What was done: ', 'Done: x']) assert.equal(doneParts(undefined, undefined, bad), null, JSON.stringify(bad));
+  // refused: a block issued with the row elsewhere or doubled
+  const withBlock = (variant, block) => ok2(variant, { ...doneParts(variant, variant === undefined ? undefined : ROW_MERGE, undefined), block });
+  const ok2 = (variant, p) => invalid(forged(t, p, variant === undefined ? true : { v: 2, variant })).ok;
+  assert.equal(withBlock(undefined, `${closing}\n${DONE}`), false, 'a row below the closing');
+  assert.equal(withBlock('merge-v2-claude-merge', `${ROW_MERGE}\n${DONE}\n${closing}`), false, 'a row after the recommendation row (not first)');
+  assert.equal(withBlock(undefined, `${DONE}\n${DONE}\n${closing}`), false, 'two rows');
+  assert.equal(withBlock(undefined, `${DONE}\nand a second line\n${closing}`), false, 'a row spilling onto a second line');
+  assert.equal(withBlock(undefined, `What was done: café\n${closing}`), false, 'non-ASCII');
+  assert.equal(withBlock(undefined, `What was done: ${'x'.repeat(601)}\n${closing}`), false, 'over-long');
+  // refused: the issued file's row edited afterwards (the hash no longer matches)
+  const w = forged(t, doneParts('merge-v2-claude-merge', ROW_MERGE, DONE), { v: 2, variant: 'merge-v2-claude-merge' });
+  const file = join(asksDir(w.home), `${w.askId}.json`);
+  const stored = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(invalid(w).ok, true);
+  stored.dialog.question = stored.dialog.question.replace('shift list', 'pay slip');
+  writeFileSync(file, JSON.stringify(stored));
+  assert.equal(invalid(w).ok, false, 'a row edited after issue');
+});
+
 test('a legacy merge ask (v 1, no variant key, the dialog as shipped before the variants) still verifies and its Merge click approves', async (t) => {
   // failure caught: a merge ask already issued on another machine failing to verify after `pipeline update`, so the owner clicks Merge and nothing is recorded
   const literal = {
