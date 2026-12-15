@@ -314,6 +314,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git commit --file=- -- some/path <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git tag -a v1 -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -SABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R2-B1: -S with an attached key id and --gpg-sign[=key] take no separate value
+    "GIT_EDITOR='sh -s' git commit --gpg-sign=ABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -S -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B1: exact -S (sign) stays exempt
     "GIT_EDITOR='sh -s' git constructor --short <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B3: an Object.prototype name is no subcommand and must not crash the flag table
   ]) assert.equal(bash(cmd), 'allow', cmd);
@@ -376,7 +378,6 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git notes add -c HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes add --reedit-message=HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes add --reedit HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
-    "GIT_EDITOR='sh -s' git commit -SABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -mF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git notes show -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
