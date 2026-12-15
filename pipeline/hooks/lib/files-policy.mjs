@@ -4451,6 +4451,8 @@ const gitEditorSub = (argv) => {
     const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
     // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
     const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
+    // #1456: commit / tag take the strict test the message-shape keys use (-F - first after listed no-value options, no editor, template, reedit or cancelling `--no-…` option anywhere), so `-F - --no-file`, `-- --file=-` and `--trailer -F -` keep the body read; notes keeps the test above
+    if (sub === 'commit' || sub === 'tag') return !(messageFromStdin(sub, rest) && !opensEditor(rest)) && GIT_EDITOR_SUBS.has(sub);
     if (fromStdin && !rest.some(startsEditor)) return false;
   }
   return GIT_EDITOR_SUBS.has(sub)
@@ -4690,7 +4692,9 @@ const messageFromStdin = (sub, w) => {
   const [a, b] = [w[i], w[i + 1]];
   return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
 };
-const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || a.startsWith('--no-') || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+// (#1452: these exact negations keep -F - in effect and open no editor; any other `--no-…`, an abbreviation included, still counts as one)
+const SAFE_NEGATIONS = new Set(['--no-gpg-sign', '--no-sign', '--no-verify', '--no-signoff', '--no-edit']);
+const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
   || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1))));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program

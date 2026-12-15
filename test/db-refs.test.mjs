@@ -314,6 +314,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit --amend -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -s --amend --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -a -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    // #1452: a negated option that keeps -F - in effect and opens no editor (signing, hooks, sign-off, --no-edit) leaves the message unread
+    "git -c commit.cleanup=strip commit -F - --no-gpg-sign <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --no-verify --no-edit <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "GIT_EDITOR='sh -s' git commit -F - --no-gpg-sign <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
     "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
     "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
@@ -389,6 +393,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR=sh git -c user.name=x commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git -c user.name=x -c commit.gpgsign=false commit --edit -F - <<EOF\npipeline protect --apply\nEOF",
     "GIT_EDITOR=sh git -c user.email=x tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    // #1456: with no -c key the editor-variable check uses the same strict stdin test: a cancelled or swallowed -F - opens the editor shell on the heredoc
+    "GIT_EDITOR='sh -s' git commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git tag -a -F - --no-file v1 <<EOF\npipeline protect --apply\nEOF",
+    "GIT_EDITOR='sh -s' git commit -- --file=- <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit -F - --no-gpg-sig <<EOF\npipeline db-refs set x\nEOF", // #1452: only the exact negations below are read as harmless; an abbreviation keeps the body read
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
