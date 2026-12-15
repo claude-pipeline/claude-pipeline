@@ -972,7 +972,7 @@ test('round-request longReview: absent below counted round 6; at round 6 it list
   assert.match(l.json.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\)/m);
   assert.ok(['follow-up', 'extra-round'].includes(l.json.recommend), 'the machine value is unchanged');
   assert.equal(l.json.dialogVariant, 'round-v2-park', 'a blocking loop: the dialog recommends stopping and parking, as the summary does');
-  assert.match(l.json.why, /unlikely to settle it: stop and park, or split/, 'the why says what the Recommended line says');
+  assert.match(l.json.why, /unlikely to settle it: stop and park \(a split cannot move the open fixes: they are already built/, 'the why says what the Recommended line says: this world\'s open fixes are all implemented, so no split is offered (#1146)');
   assert.doesNotMatch(l.json.why, /Another round is the safe path/);
   assert.equal(l.json.longReview.recommended, 'stop and park or split');
   assert.match(l.json.line, /^🔁 Extra review round needed #7: round 6 /);
