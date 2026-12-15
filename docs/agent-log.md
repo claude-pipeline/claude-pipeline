@@ -554,3 +554,4 @@ full record.
 - 2026-12-15 · #1451 · Guard: the stdin-message editor exemption fails closed (#1435 #1432) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1336 runs (442 high)
 - 2026-12-15 · #1405 · Guard: a commit message-tidy setting no longer makes the guard scan the commit message (#1394) · risk high · rounds 6 · arbiter 6 (opus 4) · awaiting-owner-merge · Codex 7d: 1337 runs (443 high)
 - 2026-12-15 · #1448 · Guard: a brace group feeding Git with a redirect or a later command, and a quoted brace in a Git search (#1417 #1355 #809) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1338 runs (443 high)
+- 2026-12-15 · #1439 · Extra-round dialog: Claude's pick shows as (Recommended) on the button (#1437) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · merged · Codex 7d: 1338 runs (443 high)
