@@ -2414,8 +2414,18 @@ test('#805 R4: comments are read by the program\'s own syntax: a JS `#field`, a 
     [`${SD}/contprev.mjs`]: "import fs from 'node:fs';\nconst d = '/home/u/.claude/scripts/s.mjs' + \\\n/* x */ '';\nfs.writeFileSync(d, 'x');\n",
     [`${SD}/contarg.mjs`]: "/**\n * Usage: node ~/.claude/scripts/contarg.mjs --title \"Daily report\" \\\n *   --out report.md\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/usage.py`]: "# Usage: python3 ~/.claude/scripts/usage.py\nopen('report.md', 'w').write('x')\n",
+    // R9-B1: a backtick in a quote, a `//` comment or a regex, a slash after `)` and a `${ '`' }` inside a closed template are not template delimiters: the later JSDoc usage line stays a comment
+    ...Object.fromEntries(Object.entries({
+      fence1: "const fence = '`'.repeat(3);\n", fence2: "const fence = '```';\n", fence3: 'const fence = "`";\n', cmt: '// a stray ` in a comment\n',
+      re: "const re = /`'/;\n", pct: 'const pct = (1 + 2) / 2;\n', tplok: "const t = `a ${ '`' } b`;\n",
+    }).map(([k, pre]) => [`${SD}/${k}.mjs`, `${pre}/**\n * Usage: node ~/.claude/scripts/${k}.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n`])),
+    // (the folder path is template data that is then written: a `//` line inside an open template; a `/*` line inside a template whose `${ }` has nested braces that closed)
+    [`${SD}/opentpl.mjs`]: "import fs from 'node:fs';\nconst d = `\n// /home/u/.claude/scripts/s.mjs\n`;\nfs.writeFileSync(d.trim().slice(3), 'x');\n",
+    [`${SD}/nest.mjs`]: "import fs from 'node:fs';\nconst d = `${ {a: 1}.a +\n1 }\n/* /home/u/.claude/scripts/s.mjs */\n`;\nfs.writeFileSync(d.trim().slice(3), 'x');\n",
   });
-  for (const f of ['priv', 'after', 'quote', 'quote2']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
+  for (const f of ['fence1', 'fence2', 'fence3', 'cmt', 're', 'pct', 'tplok']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'allow', f);
+  for (const f of ['opentpl', 'nest']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
+  for (const f of ['priv', 'after', 'quote', 'quote2'])assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('node ~/.claude/scripts/jsdoc.mjs', files), 'allow', 'jsdoc');
   // R8-F1: a backtick code span in JSDoc prose is a comment (allowed); a `/*` line inside a template literal opened before it (odd backtick count before the opener) is template text, so the path named only there is a reference (quote2: refused)
   assert.equal(bash('node ~/.claude/scripts/tick.mjs', files), 'allow', 'jsdoc backtick code span');

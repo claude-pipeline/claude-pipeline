@@ -5378,10 +5378,127 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
   return judgeScriptText(text, sf, abs, dir, ctx, opts, true); // (the one real file at `abs`, read as it is: the only text the own-folder reading below may apply to)
 }
 
-// R4-B1 / R4-B2: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like: never `#` (a private field `#dest = '...'`),
-// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, the line before the opener not ending in a backslash (a string carried into the opener), and no template literal open at the opener (an odd count of backticks in the text before the opener line: only then can a `/*` line be template text and a `${` or a backtick in the span matter); once a line starts with `/*`
-// and no template is open, everything to the first `*/` is comment, so a backtick code span, a quote or a shell continuation in a usage line is prose: any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
+// R4-B1 / R4-B2 / R9-B1: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like and PHP: a small lexer reads the lines in order
+// and carries its state across them (code, '...', "...", a template literal with its `${` nesting, a block comment); a line is a comment line only when it STARTS in code (no template open) or inside a block comment and holds nothing but whitespace
+// and comment text (`/* x */ const d = ...` and a `//` line inside an open template are not), so a quote, a backtick or a regex before a usage comment cannot flip anything. A `/` after `)` / `}` / `++` is read both as a regex and as a division; the
+// line goes on only when the readings agree (a regex that never closes on its line cannot be the real reading). Anything the lexer does not model with certainty (a heredoc, `?>`, an unknown character, a string left open) masks NOTHING from that line to
+// the end of the file. PHP: `#` (not a `#[` attribute), `//` and block comments, no regex literals, lexing starts after the first `<?php`. A leading `#!` line is skipped.
 const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
+const JS_REGEX_KEYWORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// the end of the regex literal that opens at line[at] (a `/`), or -1 when it does not close on this line
+function regexEndOf(line, at) {
+  let cls = false;
+  for (let i = at + 1; i < line.length; i++) {
+    const c = line[i];
+    if (c === '\\') i++;
+    else if (c === '[') cls = true;
+    else if (c === ']') cls = false;
+    else if (c === '/' && !cls) {
+      i++;
+      while (i < line.length && /[A-Za-z]/.test(line[i])) i++;
+      return i;
+    }
+  }
+  return -1;
+}
+// One line from column `from` in state `st` {mode, stack, prev, cont}: mode code / sq / dq / tpl / blk / pbt (PHP backtick); stack = brace depths of the open `${` expressions; prev = what a `/` would be after the last token
+// (R regex, D division, A ambiguous). Returns { end: 'ok' | 'impossible' (a reading no program can have) | 'desync', st, code } (code: a token other than whitespace and comment text was found).
+function lexCommentLine(line, st, php, budget, from = 0) {
+  let { mode, prev } = st;
+  const stack = st.stack.slice();
+  let dot = false;
+  let cont = false;
+  let code = false;
+  const n = line.length;
+  const done = (end) => ({ end, st: { mode, stack, prev, cont }, code });
+  for (let i = from; i < n;) {
+    const c = line[i];
+    if (mode === 'blk') {
+      const e = line.indexOf('*/', i);
+      if (e < 0) break;
+      i = e + 2;
+      mode = 'code';
+      continue;
+    }
+    if (mode === 'sq' || mode === 'dq') {
+      if (c === '\\') {
+        if (i + 1 >= n) cont = true;
+        i += 2;
+      } else if (php && mode === 'dq' && ((c === '{' && line[i + 1] === '$') || (c === '$' && line[i + 1] === '{'))) return done('desync');
+      else {
+        if (c === (mode === 'sq' ? "'" : '"')) { mode = 'code'; prev = 'D'; }
+        i++;
+      }
+      continue;
+    }
+    if (mode === 'tpl' || mode === 'pbt') {
+      if (c === '\\') i += 2;
+      else if (c === '`') { mode = 'code'; prev = 'D'; i++; }
+      else if (mode === 'tpl' && c === '$' && line[i + 1] === '{') { stack.push(0); mode = 'code'; prev = 'R'; i += 2; }
+      else i++;
+      continue;
+    }
+    // code
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') { i++; continue; }
+    const two = line.slice(i, i + 2);
+    if (two === '//' || (php && c === '#' && line[i + 1] !== '[')) {
+      if (php && line.indexOf('?>', i) >= 0) return done('desync'); // (a `?>` ends the PHP block even inside a comment)
+      break;
+    }
+    if (two === '/*') { mode = 'blk'; i += 2; continue; }
+    code = true;
+    if (php && (two === '?>' || line.startsWith('<<<', i))) return done('desync');
+    if (c === '/' && !php) {
+      if (prev === 'D') { i++; prev = 'R'; continue; }
+      const re = regexEndOf(line, i);
+      if (prev === 'R') {
+        if (re < 0) return done('impossible');
+        i = re;
+        prev = 'D';
+        continue;
+      }
+      if (++budget.n > 6) return done('desync');
+      const a = re < 0 ? { end: 'impossible' } : lexCommentLine(line, { mode: 'code', stack, prev: 'D' }, php, budget, re);
+      const b = lexCommentLine(line, { mode: 'code', stack, prev: 'R' }, php, budget, i + 1);
+      if (a.end === 'desync' || b.end === 'desync') return done('desync');
+      if (a.end === 'impossible') return { ...b, code: true };
+      if (b.end === 'impossible') return { ...a, code: true };
+      const same = a.st.mode === b.st.mode && a.st.prev === b.st.prev && a.st.stack.join() === b.st.stack.join();
+      return same ? { ...a, code: true } : done('desync');
+    }
+    if (c === "'" || c === '"') { mode = c === "'" ? 'sq' : 'dq'; i++; continue; }
+    if (c === '`') { mode = php ? 'pbt' : 'tpl'; i++; continue; }
+    if (/[A-Za-z_$#]/.test(c) || c > '\x7f') {
+      let j = i + 1;
+      while (j < n && (/[\w$]/.test(line[j]) || line[j] > '\x7f')) j++;
+      prev = !dot && JS_REGEX_KEYWORDS.has(line.slice(i, j)) ? 'R' : 'D';
+      dot = false;
+      i = j;
+      continue;
+    }
+    dot = false;
+    if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(line[i + 1] ?? ''))) {
+      let j = i + 1;
+      while (j < n && /[\w.]/.test(line[j])) j++;
+      prev = 'D';
+      i = j;
+    } else if (c === '.') { dot = true; prev = 'R'; i++; }
+    else if (c === '{') { if (stack.length) stack[stack.length - 1]++; prev = 'R'; i++; }
+    else if (c === '}') {
+      if (stack.length && stack[stack.length - 1] === 0) { stack.pop(); mode = 'tpl'; } else if (stack.length) stack[stack.length - 1]--;
+      prev = 'A';
+      i++;
+    } else if (c === ')') { prev = 'A'; i++; }
+    else if (c === ']') { prev = 'D'; i++; }
+    else if ((c === '+' || c === '-') && line[i + 1] === c) { prev = 'A'; i += 2; }
+    else if (c === '\\' && !php) return done('desync');
+    else if (c === '@' && !php) return done('desync');
+    else if ('(,=:[!&|?;+-*%<>~^#\\@'.includes(c) || (php && c === '/')) { prev = 'R'; i++; }
+    else return done('desync');
+  }
+  if ((mode === 'sq' || mode === 'dq') && !cont) return done('impossible');
+  return done('ok');
+}
 function commentLinesOf(lines, interp) {
   const out = new Array(lines.length).fill(false);
   const php = interp === 'php';
@@ -5390,28 +5507,20 @@ function commentLinesOf(lines, interp) {
     return out;
   }
   if (!JS_INTERP.test(interp) && !php) return out;
-  let ticks = 0; // backticks in the lines before line i
-  for (let i = 0; i < lines.length; i++) {
-    const before = ticks;
-    ticks += (lines[i].match(/`/g) ?? []).length;
-    const t = lines[i].trim();
-    if (t.startsWith('//') || (php && t.startsWith('#') && !t.startsWith('#['))) { out[i] = true; continue; }
-    if (!t.startsWith('/*')) continue;
-    let end = -1;
-    for (let k = i; k < lines.length; k++) {
-      const tk = lines[k].trim();
-      const at = tk.indexOf('*/', k === i ? 2 : 0);
-      if (at < 0) continue;
-      if (at === tk.length - 2) end = k;
-      break; // code after the first `*/` (or the span closed early): not a comment span
-    }
-    if (end < 0) continue;
-    // (a trailing backslash only matters when it continues a string into the span: the line before the opener ends in one; a shell continuation in a usage example is prose)
-    if (i > 0 && /\\\s*$/.test(lines[i - 1])) continue;
-    if (before % 2 === 1) continue; // a template literal may be open here: the span is template text
-    for (let k = i + 1; k <= end; k++) ticks += (lines[k].match(/`/g) ?? []).length;
-    for (let k = i; k <= end; k++) out[k] = true;
-    i = end;
+  let st = { mode: 'code', stack: [], prev: 'R' };
+  let at = 0;
+  let from = 0;
+  if (php) {
+    at = lines.findIndex((l) => /<\?php/i.test(l));
+    if (at < 0) return out;
+    from = lines[at].search(/<\?php/i) + 5;
+  } else if (lines[0]?.startsWith('#!')) at = 1;
+  for (let i = at; i < lines.length; i++, from = 0) {
+    const clean = (st.mode === 'code' && st.stack.length === 0) || st.mode === 'blk';
+    const r = lexCommentLine(lines[i], st, php, { n: 0 }, from);
+    if (r.end !== 'ok') break; // (not modelled with certainty: nothing from here to the end is a comment line)
+    out[i] = clean && !r.code && i >= at && !(php && i === at);
+    st = r.st;
   }
   return out;
 }
