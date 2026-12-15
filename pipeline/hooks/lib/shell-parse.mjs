@@ -3873,9 +3873,9 @@ class Parser {
     // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
     // R6-B1: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`), so a word boundary on that text misses it; removing one never splits the letters of a keyword.
     // #1438: `coprocess-patterns` is no keyword. Every occurrence of the letters on the text with the continuations removed counts when a word character does not touch it on both sides; a place where a continuation was removed counts as a boundary
-    // (it can end a comment or a word and glue the next line's keyword to it: R1-B1, R1-F1, R2-B1), a continuation inside the six letters joins them. Without a continuation this is `\bcoproc\b` on the text.
+    // (it can end a comment or a word and glue the next line's keyword to it: R1-B1, R1-F1, R2-B1), a continuation inside the six letters joins them.
     // #1477: a dot, a hyphen or a slash also glues the letters into a longer plain shell word (`coproc.txt`, `coproc-x`, `a/coproc`: bash and zsh look those up as commands, never as the keyword), so they count as word characters
-    // here; every other character (quotes, `$`, `{`, `#`, `=` …) and every removed continuation still counts as a boundary.
+    // here; every other character (quotes, `$`, `{`, `#`, `=` …) and every removed continuation still counts as a boundary. Without a continuation this is `(?<![\w./-])coproc(?![\w./-])` on the text (no longer `\bcoproc\b`).
     const glued = /[\w./-]/;
     this.ctx.hasCoproc ??= (() => {
       const src = this.ctx.rootSrc ?? '';
