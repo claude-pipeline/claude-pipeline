@@ -927,9 +927,10 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
       continue;
     }
     if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
-    if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: the wait-cause check below may add a second, different cause)
+    const serious = severity.level !== 'low';
+    if (serious) note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: an item that WAITS for another reason adds a second, different cause below)
     if (isDeferrableAccept(item)) continue;
-    if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
+    if (serious ? item.final?.needsHuman === true && needsHumanCause(item) !== 'low-confidence' : item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
   }
   return settle();
 }
