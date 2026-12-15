@@ -418,6 +418,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - -sS0xcafe1234 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -a -F - -u0xcafe1234 v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git tag -a -F - -u0xcafe1234 v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // #1514 #1481 #1519: a literal positional (spaces allowed once dequoted) and the exact `--status` / `--no-status` (they only shape the template text) before or after -F - are no editor request, in both paths
+    "EDITOR=/usr/bin/vim git commit README.md -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git commit README.md -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=/usr/bin/vim git commit -F - --no-status <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=/usr/bin/vim git commit --status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --no-status <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit --no-status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit --status -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=/usr/bin/vim git commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "GIT_EDITOR='sh -s' git constructor --short <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B3: an Object.prototype name is no subcommand and must not crash the flag table
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
@@ -538,6 +548,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - -cS0xcafe1234 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -eF - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -a v1 -e -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // #1514: a run-time word before -F - (editor-variable path too) may be --edit; #1481: another `--no-…` word stays a possible cancellation; #1519: a spaced word that holds a `$` / glob / tilde is no literal
+    "EDITOR=sh git commit \"$M\" -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=/usr/bin/vim git commit -F - \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=sh git tag -a `echo --edit` -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "EDITOR=/usr/bin/vim git commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit '$M x' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit \"$M x\" -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit 'a b*' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit ' --edit' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // #1435: an option VALUE is no option (`--author -F -` / `-t -F -`: -F is the value, the editor still starts); notes add -c / --reedit-message start it too; #1432: words after `--` are pathspecs; an unlisted cluster is no stdin option
     "GIT_EDITOR='sh -s' git commit --author -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit -t -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
