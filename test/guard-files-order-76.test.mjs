@@ -308,6 +308,8 @@ allow('dest=report; for stage in build test; do case $stage in build) echo ok;; 
 // `previous` was missed and the second pass's copy allowed), and inside `<(…)` the pattern's `)` closed the frame early (a harmless copy refused). An `esac` after a single `|` is a pattern too.
 deny('previous=report; for stage in build test; do case $stage in build) :;; case | esac) :;; done) :;; esac; cp result "$previous"; previous=$stage; done');
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build) echo build;; case | esac)# don\'t expand keywords\n echo ok;; esac); done; dest=$stage; cp result "$dest"');
+// ... and the same with an `esac` pattern after an opening `(` (#1544 R1-F1): `( esac )` closed the case, so `( done )` ended the loop before `previous=$stage` was read.
+deny('previous=report; for stage in build test; do case $stage in build) :;; ( case ) :;; ( esac ) :;; ( done ) :;; esac; cp result "$previous"; previous=$stage; done');
 // Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
