@@ -556,6 +556,30 @@ test('vendor from a versioned install (<home>/pipeline links to pipeline-version
   }
 });
 
+// R2-B6: failure caught = vendor, run from a retained older folder after an update moved the link, stamping the newer install's clean identity on the older folder's files.
+test('vendor from a versioned install whose link has moved on does not stamp the newer install\'s identity', () => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-vendor-moved-')));
+  try {
+    const install = (name, version, sourceSha) => {
+      const dir = join(home, 'pipeline-versions', name);
+      cpSync(join(root, 'pipeline'), dir, { recursive: true });
+      const files = {};
+      for (const r of walkFiles(dir)) files[`pipeline/${r}`] = sha256File(join(dir, ...r.split('/')));
+      writeFileSync(join(dir, 'INSTALLED.json'), JSON.stringify({ version, sourceSha, complete: true, files }));
+      return dir;
+    };
+    const a = install('aaa111-20261215', '7.7.7', 'abcdef0123456789abcdef0123456789abcdef01');
+    const b = install('bbb222-20261215', '8.8.8', 'fedcba9876543210fedcba9876543210fedcba98');
+    symlinkSync(b, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+    const target = createTmpRepo();
+    vendorFrom(a, target.dir);
+    assert.match(stampOf(target.dir), /\.unverified$/);
+    assert.doesNotMatch(stampOf(target.dir), /fedcba9|8\.8\.8/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('vendor --check warns when the project stamp has no sha or carries .unverified/.modified/.incomplete; a clean stamp is quiet', async () => {
   const repo = createTmpRepo();
   await vendorInto(repo.dir);

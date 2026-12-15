@@ -574,7 +574,8 @@ function doUninstall(ctx) {
       const retired = retiredFolders(home); // asked while the link is still there: it lists nothing without it
       const ownRoot = fs.lstatSync(versionsRoot(home)).isDirectory();
       const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
-      for (const f of retired) rm(f.dir);
+      // Only a folder carrying our retirement marker is known to be ours; a version-shaped folder the owner made (a backup copy) has none and stays.
+      for (const f of retired) if (f.marked) rm(f.dir);
       if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
         if (ownRoot) {

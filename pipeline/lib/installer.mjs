@@ -910,9 +910,27 @@ export function switchLink(home, versionDir, { rename = fs.renameSync, platform 
   try { rename(tmp, link); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
 }
 
+// Is `dir` (the version folder a process runs from) the one <home>/pipeline leads to now? False once a newer install moved the link: the manifest read through the link then
+// vouches for different files than the ones this process executes. Any layout but 'ours' answers true (a real directory, or a link the identity scan already calls modified).
+export function isCurrentVersionDir(home, dir) {
+  const layout = pipelineLayout(home);
+  return layout.kind !== 'ours' || samePath(canonicalPath(dir), layout.dir);
+}
+
+// Writes the marker without ever writing THROUGH an entry already at that name (a link there would send the timestamp into some other file): whatever file or link is
+// there is removed itself (never a link's target), so a garbled marker still gets its clock, and the marker is created exclusively. A directory is refused.
+function writeRetiredMark(dir, now) {
+  const mark = path.join(dir, RETIRED_MARK);
+  let st = null;
+  try { st = fs.lstatSync(mark); } catch { /* none yet */ }
+  if (st?.isDirectory()) throw new Error(`${mark} is a directory`);
+  if (st) fs.unlinkSync(mark);
+  fs.writeFileSync(mark, `${now.toISOString()}\n`, { flag: 'wx' });
+}
+
 // The folder the previous install ran from is retired now: a marker with the time, so the cleanup knows how long ago.
 export function markRetired(dir, now = new Date()) {
-  try { fs.writeFileSync(path.join(dir, RETIRED_MARK), `${now.toISOString()}\n`); } catch { /* the cleanup then judges it by its own age */ }
+  try { writeRetiredMark(dir, now); } catch { /* the cleanup then judges it by its own age */ }
 }
 
 // Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked }]. Only a real directory with a manifest in it counts as one we made; the
@@ -962,7 +980,7 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
   for (const f of folders) {
     if (!f.marked) {
       try {
-        fs.writeFileSync(path.join(f.dir, RETIRED_MARK), `${new Date(now).toISOString()}\n`);
+        writeRetiredMark(f.dir, new Date(now));
       } catch (err) {
         result.warnings.push(`could not mark the old pipeline version ${f.dir} as retired: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);
       }

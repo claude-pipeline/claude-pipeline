@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, UsageError, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { checkoutIdentity, formatStamp, installedIdentity, parseStamp } from '../lib/identity.mjs';
 import { isAncestor } from '../lib/git.mjs';
+import { isCurrentVersionDir } from '../lib/installer.mjs';
 import { repoRoot } from '../lib/repo.mjs';
 import { claudeHomeOf } from '../lib/seams.mjs';
 
@@ -50,7 +51,9 @@ function layout() {
 // +unknown instead of passing for a clean build. Returns { base, stamp }.
 function vendorIdentity({ versionDir, pipelineDir }, items) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
-    const id = installedIdentity(claudeHomeOf(pipelineDir));
+    const home = claudeHomeOf(pipelineDir);
+    // The link may have moved to a newer install since this process started: its manifest then says nothing about the files vendor copies from here (R2-B6).
+    const id = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
     if (id) return { base: id.base, stamp: id.stamp };
     let base = 'unknown';
     try { base = readFileSync(join(pipelineDir, VERSION_FILE), 'utf8').trim() || 'unknown'; } catch { /* unknown */ }

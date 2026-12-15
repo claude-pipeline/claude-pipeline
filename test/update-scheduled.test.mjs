@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run as update, meta } from '../pipeline/commands/update.mjs';
@@ -110,6 +110,29 @@ test('every scheduled run runs the cleanup of old pipeline versions (also when c
     const rb = await b.go({ cleanupVersions: async () => { throw new Error('disk gone'); } });
     assert.deepEqual([rb.exitCode, rb.output.action], [ra.exitCode, ra.output.action]);
   }
+});
+
+// R1-B10: failure caught = a scheduled run pointed at another --claude-home deleting that home's retired folders, which the unattended installer refuses to touch.
+test('the scheduled cleanup removes retired versions only in the account\'s own claude-home', async () => {
+  const world = (home) => {
+    const root = join(home, 'pipeline-versions');
+    for (const name of ['cur', 'old']) {
+      mkdirSync(join(root, name), { recursive: true });
+      writeFileSync(join(root, name, 'INSTALLED.json'), '{}\n');
+    }
+    writeFileSync(join(root, 'old', '.retired'), `${new Date(Date.now() - 9 * 24 * HOUR).toISOString()}\n`);
+    symlinkSync(join(root, 'cur'), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+    return root;
+  };
+  const run = async (homeOf) => {
+    const t = rig();
+    const home = homeOf(t);
+    const root = world(home);
+    await update(['--scheduled', '--json', '--claude-home', home], { env: {}, hasClaudeCodeAncestor: () => false, auto: t.auto });
+    return readdirSync(root).sort();
+  };
+  assert.deepEqual(await run((t) => join(t.dir, 'elsewhere')), ['cur', 'old'], 'another home: nothing removed');
+  assert.deepEqual(await run((t) => join(t.auto.accountHome, '.claude')), ['cur'], 'the account\'s own home: the old folder goes');
 });
 
 // R1-S1: failure caught = a removal that fails on every run (permissions) leaving no trace in the scheduled log while retired folders pile up.

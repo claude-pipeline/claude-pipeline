@@ -273,6 +273,24 @@ test('pipeline version (versioned install): reports the install of the claude-ho
   assert.equal(stablePipelineRoot(join(home, 'pipeline')), join(home, 'pipeline'));
 });
 
+// R1-B12: failure caught = a retained older folder (a job started before an update) reporting the NEWER install's clean stamp for files it is not running.
+test('pipeline version (versioned install): a retained older folder does not report the stamp of the install the link now leads to', () => {
+  const home = installedPipelineHome();
+  const a = join(home, 'pipeline-versions', 'aaa111-20261215T100000Z');
+  const b = join(home, 'pipeline-versions', 'bbb222-20261215T110000Z');
+  mkdirSync(dirname(a), { recursive: true });
+  cpSync(join(home, 'pipeline'), a, { recursive: true });
+  cpSync(join(home, 'pipeline'), b, { recursive: true });
+  const newer = JSON.parse(readFileSync(join(b, 'INSTALLED.json'), 'utf8'));
+  writeFileSync(join(b, 'INSTALLED.json'), JSON.stringify({ ...newer, version: '4.0.0', sourceSha: 'f'.repeat(40) }));
+  rmSync(join(home, 'pipeline'), { recursive: true });
+  symlinkSync(b, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(versionReport(b).version, '4.0.0+fffffff', 'the folder the link leads to reports itself');
+  const r = versionReport(a);
+  assert.equal(r.sourceSha, null, 'the older folder is not vouched for by the newer manifest');
+  assert.match(r.version, /\.unverified$/);
+});
+
 test('pipeline version (installed copy): a corrupt manifest is labelled unverified, not trusted', () => {
   const home = installedPipelineHome();
   writeFileSync(join(home, ...MANIFEST_REL.split('/')), '{ nope');

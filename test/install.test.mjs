@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { cleanupVersions, switchLink } from '../pipeline/lib/installer.mjs';
+import { cleanupVersions, markRetired, switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2437,6 +2437,29 @@ test('#1525 cleanup: the scan is asked only when it can change an answer; a fold
   assert.match(r.warnings[0], /could not remove the old pipeline version .*ancient/);
 });
 
+// R1-B5 / R2-B4: failure caught = the retirement marker written THROUGH a link planted at `.retired`, truncating an unrelated file (the folder name is ours, the target is not).
+test('#1525 a link at .retired is replaced, never written through: the target keeps its contents and the folder still gets its clock', () => {
+  if (process.platform === 'win32') return; // file links need a privilege there
+  const h = versionsHome({ linked: null, garbled: null }, { mtimeAgo: { linked: 4 * DAY_MS } });
+  const victim = join(h.home, 'victim.txt');
+  writeFileSync(victim, 'precious\n');
+  symlinkSync(victim, join(h.root, 'linked', '.retired'));
+  writeFileSync(join(h.root, 'garbled', '.retired'), 'not a date\n');
+  const r = cleanupVersions(h.home, { scan: () => [] });
+  assert.deepEqual(r.warnings, []);
+  assert.equal(readFileSync(victim, 'utf8'), 'precious\n', 'the file the link led to is untouched');
+  for (const name of ['linked', 'garbled']) {
+    const mark = join(h.root, name, '.retired');
+    assert.equal(lstatSync(mark).isFile(), true, `${name}: a regular marker now`);
+    assert.ok(Number.isFinite(Date.parse(readFileSync(mark, 'utf8').trim())), `${name}: with a date`);
+  }
+  const fresh = join(h.root, 'cur');
+  rmSync(join(fresh, '.retired'), { force: true });
+  symlinkSync(victim, join(fresh, '.retired'));
+  markRetired(fresh);
+  assert.equal(readFileSync(victim, 'utf8'), 'precious\n', 'markRetired (the install path) does not write through a link either');
+});
+
 // R1-F1 / R1-B3: failure caught = the cleanup deleting the installed version (a 4-day-old folder with no marker) while <home>/pipeline is not our link, or deleting another home's
 // live version through a shared pipeline-versions/.
 test('#1525 cleanup does nothing unless <home>/pipeline is our link and pipeline-versions/ is a real directory of this home', () => {
@@ -2507,6 +2530,22 @@ test('#1525 --uninstall keeps what is in pipeline-versions/ that is not a versio
   assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), ['notes.txt'], 'both version folders are gone, the owner\'s file is not');
   assert.equal(existsSync(join(home, 'pipeline')), false);
   assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place/.test(w)));
+});
+
+// R2-B3: failure caught = an uninstall deleting a version-shaped folder the owner made in pipeline-versions/ (a backup copy with their notes in it) because it holds an INSTALLED.json.
+test('#1525 --uninstall keeps a folder in pipeline-versions/ that carries no retirement marker of ours', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const backup = join(home, 'pipeline-versions', 'my-backup');
+  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
+  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), ['my-backup'], 'the retired folder of ours is gone, the owner\'s copy is not');
+  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
 });
 
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
