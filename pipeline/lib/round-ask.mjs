@@ -3,7 +3,7 @@
 // Display only: nothing here decides anything (the decision is `triage defer-fixes`, which re-checks all of it). Pure: git, GitHub and the owner's records are
 // read by the command and handed in. Every title is untrusted text (Codex / Fable output) and goes through the ASCII one-line sanitiser, so a hostile title can
 // neither add a line nor fake the closing `Extra review round needed` line (which only the CLI writes).
-import { asciiLine, autoExtraOrdinal, countsTowardCap, isNewAccept, itemSeverity, reviewedRoundCount } from './triage.mjs';
+import { asciiLine, autoExtraOrdinal, countsTowardCap, isNewAccept, itemSeverity, ownerRulingRefusal, reviewedRoundCount } from './triage.mjs';
 
 const cents = (n) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : null);
 const usd = (n) => `$${n.toFixed(2)}`;
@@ -89,7 +89,7 @@ export function roundsFrom(state) {
   };
 }
 
-// Every item that keeps the outcome from clean, as { id, round, bucket, category, severity, title, file, implemented }. A severity or config error makes every item high
+// Every item that keeps the outcome from clean, as { id, round, bucket, category, severity, title, file, implemented, unmovable }. A severity or config error makes every item high
 // (and adds a warning): the ask is still written. `baseConfig`: the trusted base config (itemSeverity takes the union of both sensitive lists); `baseProblem` (why it
 // could not be read) shows every item as high, as defer-fixes refuses on it.
 export function openItems(state, outcome, { config, files, baseConfig, baseProblem }, warnings) {
@@ -110,7 +110,7 @@ export function openItems(state, outcome, { config, files, baseConfig, baseProbl
         warnings.push(`severity could not be judged (${asciiLine(err?.message, 120)}): every open item is shown as high`);
       }
     }
-    return { id: String(item.id), round, bucket: item.bucket ?? null, category: asciiLine(item.category, 40) || null, severity, title: asciiLine(item.title, 100), file: asciiLine(item.file, 100), implemented: item.implemented === true };
+    return { id: String(item.id), round, bucket: item.bucket ?? null, category: asciiLine(item.category, 40) || null, severity, title: asciiLine(item.title, 100), file: asciiLine(item.file, 100), implemented: item.implemented === true, unmovable: item.final?.decision === 'ACCEPT' && ownerRulingRefusal(item, item.id, round, 'FOLLOW-UP') !== null };
   }).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
@@ -190,9 +190,9 @@ export function longReviewOf(state, k) {
 // machine value (follow-up | extra-round), which stays as it was.
 export const recommendedWords = (recommend, longReview) => (longReview?.blockingLoop === true ? 'stop and park or split' : recommend === 'follow-up' ? 'follow up' : 'one more round');
 
-// True when every open item is an accepted fix already marked implemented: no CLI path moves such a fix out of the PR (owner-ruling defers only unimplemented accepts, a revert keeps the mark),
-// so a split has nothing to move and must not be offered.
-const splitMovesNothing = (open) => Array.isArray(open) && open.length > 0 && open.every((i) => i.implemented === true);
+// True when every open item is an accepted fix no CLI path moves out of the PR: one already marked implemented (owner-ruling defers only unimplemented accepts, a revert keeps the mark), or an
+// unbuilt ACCEPT the ruling path refuses to defer (an owner-ruled or test-confirmed one, #1462; `unmovable`, set by openItems). A split then has nothing to move and must not be offered.
+const splitMovesNothing = (open) => Array.isArray(open) && open.length > 0 && open.every((i) => i.implemented === true || i.unmovable === true);
 
 const longReviewLines = (longReview) => {
   if (!longReview) return [];

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { addCostEntry, costLines, costReport, costShapeProblem, emptyCost } from '../pipeline/lib/run-cost.mjs';
-import { askSummary, costFrom, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
+import { askSummary, costFrom, openItems, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
@@ -102,6 +102,25 @@ test('process review and askSummary: split is offered only while an open item is
   assert.match(b.why, /stop and park, or split the PR with a dependency-aware plan/);
   assert.match(b.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\): the last two/m);
   assert.doesNotMatch(b.summary, /cannot move/);
+});
+
+// Failure caught (#1462): an owner-ruled (or test-confirmed) ACCEPT that is not built yet is no `implemented` fix, yet `owner-ruling` refuses to move it to FOLLOW-UP, so the dialog offered a split that the split steps then failed on.
+test('process review and askSummary: split is not offered while the only unbuilt open fix is an owner-ruled ACCEPT that cannot be deferred', () => {
+  const mk = (id, final) => ({ id, round: 1, bucket: 'BLOCKING', category: 'bug', file: 'a.mjs', title: 't', implemented: false, final });
+  const ruled = mk('R1-B1', { decision: 'ACCEPT', by: 'owner', needsHuman: false, ownerQuote: 'yes, fix it', reason: 'owner ruled' });
+  const arbiter = mk('R1-B2', { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason: 'worth fixing' });
+  const outcome = (ids) => ({ newAccepted: [], unimplemented: ids, openBlocking: [], pending: [], needsHuman: [] });
+  const openOf = (items) => openItems({ rounds: [{ n: 1, items }] }, outcome(items.map((i) => i.id)), { config: {}, files: [] }, []);
+  const wire = { reviewed: 3, max: 1, reasons: ['too many'], acceptsByRound: [2, 1, 1] };
+  const base = { rounds: { reviewed: 3, max: 1, autoExtraUsed: true, ownerGranted: 0, next: 4 }, cost: null, notClean: [], nextRound: 4, wire, fixScope: null, recommend: 'extra-round' };
+  const only = processReviewSummary({ ...base, open: openOf([ruled]) }).summary;
+  assert.doesNotMatch(only, /split the PR/);
+  assert.match(only, /park the PR \(a split cannot move these fixes/);
+  const mixed = processReviewSummary({ ...base, open: openOf([ruled, arbiter]) }).summary;
+  assert.match(mixed, /split the PR/, 'an arbiter ACCEPT that is not built can still be deferred, so a split has something to move');
+  const loop = { k: 6, rounds: [], blockingLoop: true, blockingLoopRounds: [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }] };
+  const ask = askSummary({ rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop, open: openOf([ruled]) });
+  assert.match(ask.summary, /^Recommended: stop and park \(a split cannot move the open fixes/m);
 });
 
 // ---- the CLI -------------------------------------------------------------------------------------------------------
