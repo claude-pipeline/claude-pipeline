@@ -61,13 +61,17 @@ export const DEFAULTS = deepFreeze({
   // from zero", a path-filtered workflow). Only `pipeline ci-wait` reads them: a merge check is judged only when it reports (pending
   // waits, a failure fails, a draft-era skip is stale); one with no producer at all once the required set is final is not owed and
   // is listed as `notOwed`, never `missing`. They are NOT part of the protected set (requiredChecks).
+  // advisory_checks: check names the repo's own merge command deliberately ignores although they report (EagleWatch: "claude-review").
+  // Only `pipeline ci-wait` reads them, and only from the PR's BASE branch config (a PR must not exempt its own red check): a current
+  // red one does not fail the wait and is not waited on; it is listed as `advisory` on `passed`. A name that is also in required_checks
+  // or merge_checks is a config error.
   // approvers: GitHub logins whose approval labels (human-approved, test-change-approved) count. Empty = the repo owner,
   // which only exists for user-owned repos: an org-owned repo MUST list its approvers. The same logins (or the owner) are the
   // authors whose review-complete comment counts for review_check.
   // review_check: the pipeline-guards workflow also posts a "Cross-model review" status (success only when the latest
   // review-complete comment's content hash is the PR head's), and preflight, `protect` and the gate require it. Off by
   // default: turn it on in the same change that applies branch protection with it, or every merge waits for a missing check.
-  ci: { required_checks: [], merge_checks: [], e2e_label: null, draft_while_iterating: false, guard_checks: true, review_check: false, approvers: [] },
+  ci: { required_checks: [], merge_checks: [], advisory_checks: [], e2e_label: null, draft_while_iterating: false, guard_checks: true, review_check: false, approvers: [] },
   // {sha} is required: the approved head is passed to the merge so a head that moved after review can never merge.
   // behind_base (read from the BASE branch's copy only, and only by `P merge --owner-go`): 'update' (default) = a PR that lacks commits of its base
   // must be updated and re-verified; 'disjoint' = it may merge as is when main's new commits touch none of the PR's files (and none of the
@@ -217,7 +221,7 @@ const KEYS = {
   worktrees: ['mode', 'protect', 'min_idle_hours', 'min_merged_hours', 'delete', 'archive', 'memory_dirs'],
   verify: ['full', 'quick', 'report', 'screenshots', 'expected_steps', 'skippable_steps', 'stop_queue_wait_minutes', 'after_fix', 'after_fix_steps_by_path', 'after_fix_never', 'max_parallel_full', 'max_load', 'max_load_wait_minutes', 'deferrable_steps', 'ci_proof', 'ci_proof_inputs', 'ci_proof_wait_minutes'],
   ci_proof: ['workflow', 'job', 'event', 'steps'],
-  ci: ['required_checks', 'merge_checks', 'e2e_label', 'draft_while_iterating', 'guard_checks', 'review_check', 'approvers'],
+  ci: ['required_checks', 'merge_checks', 'advisory_checks', 'e2e_label', 'draft_while_iterating', 'guard_checks', 'review_check', 'approvers'],
   merge: ['command', 'wait_minutes', 'behind_base', 'behind_base_stale_paths', ...MERGE_HOLD_KEYS],
   preview: ['environment', 'smoke', 'provider'],
   production: ['url', 'provider', 'environment', 'smoke', 'deploy_timeout_minutes', 'rollback', 'watch'],
@@ -931,6 +935,14 @@ export function validateConfig(obj) {
   if (ci) {
     checkStrArray(ci.required_checks, 'ci.required_checks', errors);
     checkStrArray(ci.merge_checks, 'ci.merge_checks', errors);
+    checkStrArray(ci.advisory_checks, 'ci.advisory_checks', errors);
+    if (isStrArray(ci.advisory_checks)) {
+      // a check cannot be both required (or required by the merge command) and advisory; the implicit guard checks count as required
+      const required = new Set([...requiredChecks(ci), ...(isStrArray(ci.merge_checks) ? ci.merge_checks : [])]);
+      for (const name of ci.advisory_checks) {
+        if (required.has(name)) errors.push(`ci.advisory_checks lists ${JSON.stringify(name)}, which is also required (ci.required_checks, ci.merge_checks or a guard check): a check cannot be both required and advisory`);
+      }
+    }
     if (ci.e2e_label !== null && typeof ci.e2e_label !== 'string') errors.push('ci.e2e_label must be a string or null');
     if (typeof ci.draft_while_iterating !== 'boolean') errors.push('ci.draft_while_iterating must be a boolean');
     if (!Array.isArray(ci.approvers) || !ci.approvers.every((l) => typeof l === 'string' && /^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$/.test(l))) {

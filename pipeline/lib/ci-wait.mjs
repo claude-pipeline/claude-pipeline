@@ -47,6 +47,12 @@
 // still produce it, it is listed in `notOwed` (and left out of `checks`) instead of ending the wait `missing`, and a failed required check still ends
 // `failed` (a --wait-all `failed` carries `notOwed` too).
 // They never decide `unverified` / `no-required-checks`: those speak about the policy sources alone.
+// `readers.advisoryChecks(base)` (config ci.advisory_checks of the PR's BASE branch, never the PR's own copy; an absent or throwing reader
+// = none): names of NON-required checks the repo's own merge command deliberately ignores (EagleWatch `claude-review`). A current red or
+// cancelled one does not end the wait `failed` and is not waited on (a still-running one is not held on, not listed in `others`); a `passed`
+// verdict lists the red ones as `advisory: [{name, state, url}]` so the session can name them to the owner. Every other non-required failure
+// is judged exactly as before. A name that is required (an identity) is never advisory: the config validator refuses the overlap, and a
+// required identity is judged as a required check whatever this list says.
 // `options.e2eLabel` (config ci.e2e_label): on a PR carrying that label (`readers.labels()`, read once at the end) a `passed` result
 // also reports `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green, so
 // a green required set never hides a pending e2e suite. Report only; a CURRENT failed one never reaches it (see the next paragraph).
@@ -509,6 +515,20 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     }
   };
 
+  // ci.advisory_checks as the BASE branch has them, read once per wait (the base is known after the first PR read; a base change restarts the wait).
+  // An unreadable list is no list: the check is then judged like any non-required one (fail closed).
+  let advisoryMemo = null;
+  const advisorySet = async () => {
+    if (advisoryMemo === null) {
+      let names = [];
+      if (typeof readers.advisoryChecks === 'function') {
+        try { names = await readers.advisoryChecks(base); } catch { names = []; }
+      }
+      advisoryMemo = new Set((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string'));
+    }
+    return advisoryMemo;
+  };
+
   // The head's checks that nobody requires (not an identity) and that are still running or red, on a PR carrying the e2e label; null
   // when this does not apply (no label configured, no reader, the label absent). A failed label read throws into the poll loop, which
   // retries it like every other read: it must never look like a PR without the label. A check run is judged by its latest NON-skipped
@@ -518,7 +538,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   const otherChecks = async (obs, identities) => {
     if (!e2eLabel || !readers.labels) return null;
     if (!(await readers.labels()).includes(e2eLabel)) return null;
-    const known = new Set(identities.map((i) => i.name));
+    const known = new Set([...identities.map((i) => i.name), ...(await advisorySet())]);
     const out = [];
     const seenRuns = new Set();
     const judged = obs.checkRuns.filter((r) => !(r?.status === 'completed' && r.conclusion === 'skipped'));
@@ -594,7 +614,11 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
         }
       }
     }
-    return { failures, promoted, holding: [...holding].filter((n) => !failures.some((f) => f.name === n)) };
+    // ci.advisory_checks: a current red or cancelled one is reported, not failed on, and is not waited on either (never `holding`).
+    const advisoryNames = await advisorySet();
+    const advisory = failures.filter((f) => advisoryNames.has(f.name)).map((f) => ({ name: f.name, state: f.state, url: f.url ?? null }));
+    const blocking = failures.filter((f) => !advisoryNames.has(f.name));
+    return { failures: blocking, advisory, promoted, holding: [...holding].filter((n) => !failures.some((f) => f.name === n) && !advisoryNames.has(n)) };
   };
 
   const statusEvidenceOf = (failures) => failures.map((f) => statusBasis.get(f)).filter(Boolean).map((x) => ({ context: x.context, id: x.id ?? null, state: x.state, createdAt: x.created_at ?? null }));
@@ -805,7 +829,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (again.isDraft) return result(EXIT.FAILED, 'draft', { message: 'the PR went back to draft' });
     if ((again.base ?? null) !== base) return baseChanged(again.base);
     if (unverified) return unverifiedResult();
-    const { failures: unrequired, holding, promoted } = await unrequiredFailures(obs, identities, pr);
+    const { failures: unrequired, advisory, holding, promoted } = await unrequiredFailures(obs, identities, pr);
     if (unrequired.length > 0) {
       // a status failure, or a superseded check run failure promoted by a suite read newer than the snapshot, is confirmed by one more read first
       if (!confirmed && unrequired.some((f) => statusBasis.has(f) || promoted.has(f.name))) return decide(await reread(), true);
@@ -817,7 +841,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       return null;
     }
     const others = await otherChecks(obs, identities);
-    const owedNote = notOwed.length > 0 ? { notOwed } : {};
+    const owedNote = { ...(notOwed.length > 0 ? { notOwed } : {}), ...(advisory.length > 0 ? { advisory } : {}) };
     // --wait-others: the required checks are green but a non-required check of the run-e2e suite is still running: keep waiting for it (a current red one has already ended the wait `failed`; a finished one ends it as `passed` with `others`).
     if (waitOthers && others !== null && others.some((o) => RUNNING_OTHER.has(o.status)) && elapsed() < timeoutMs) return null;
     await markStatusRuns(states, Date.parse(await getReadyAt(pr))); // a failed timeline read throws into the poll loop and is retried (like the label read below): the pass is dated against ready, never reported without readyAt / predatesReady

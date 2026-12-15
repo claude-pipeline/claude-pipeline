@@ -6,7 +6,9 @@
 import { existsSync } from 'node:fs';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded, resolveRepo } from '../lib/cmd-common.mjs';
-import { loadConfig, requiredChecks } from '../lib/config.mjs';
+import { loadConfig, requiredChecks, validateConfig } from '../lib/config.mjs';
+import { NETWORK_TIMEOUT_MS, git, showFile } from '../lib/git.mjs';
+import { parseYaml } from '../lib/yaml.mjs';
 import { createGitHub } from '../lib/github.mjs';
 import { waitForCi } from '../lib/ci-wait.mjs';
 import { readClassicRequired } from '../lib/protection.mjs';
@@ -21,6 +23,25 @@ export const DEFAULT_TIMEOUT_SECONDS = 3600;
 export const DEFAULT_INTERVAL_SECONDS = 15;
 
 const realClock = () => ({ now: () => Date.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) });
+
+// ci.advisory_checks as the PR's BASE branch has them (origin/<base>, fetched first; a failed fetch falls back to the ref already there).
+// Never the working tree's copy: a PR must not exempt its own red check by editing its config (ci.merge_checks can come from the working
+// tree because it only ever adds a wait). Anything unreadable or invalid is no list: the check is then judged like any non-required one.
+function advisoryChecksAtBase(branch, root) {
+  if (typeof branch !== 'string' || branch === '' || branch.startsWith('-')) return [];
+  const ref = `refs/remotes/origin/${branch}`;
+  try {
+    try {
+      git(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:${ref}`], { cwd: root, timeoutMs: NETWORK_TIMEOUT_MS });
+    } catch { /* offline or no remote: the ref already there (an older base config) still cannot be the PR's own */ }
+    const text = showFile(ref, '.claude/pipeline.yml', { cwd: root });
+    if (text === null) return [];
+    const parsed = validateConfig(parseYaml(text));
+    return parsed.ok ? [...parsed.config.ci.advisory_checks] : [];
+  } catch {
+    return [];
+  }
+}
 
 export const run = guarded(async (argv, ctx) => {
   const { values } = parseCommandArgs(argv, {
@@ -54,6 +75,7 @@ export const run = guarded(async (argv, ctx) => {
     },
     mergeable: async () => gh.prView(pr, ['mergeable', 'mergeStateStatus']), // only read when a required check never appeared: a conflicting PR runs no workflow (#471)
     labels: async () => (gh.prView(pr, ['labels']).labels ?? []).map((l) => l?.name), // only read at the end of a pass, when ci.e2e_label is configured
+    advisoryChecks: async (base) => (seam.advisoryChecks ? seam.advisoryChecks(base) : advisoryChecksAtBase(base, root)),
     classic: async (base) => readClassicRequired(gh, base),
     rules: async (base) => gh.branchRules(base),
     checkRuns: async (head) => gh.checkRunsOf(head),

@@ -23,7 +23,7 @@ const at = (v, t, n) => (typeof v === 'function' ? v(t, n) : v);
 function sim(world, options = {}) {
   let t = 0;
   const calls = [];
-  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0 }; // the base each policy read asked for
+  const reads = { classic: [], rules: [], statuses: 0, checkRuns: 0, headRuns: [], markers: 0, runs: [], mergeable: 0, labels: 0, advisory: [] }; // the base each policy read asked for
   const readers = {
     pr: async () => at(world.pr ?? PR, t / 1000),
     classic: async (base) => {
@@ -71,6 +71,7 @@ function sim(world, options = {}) {
         return at(world.labels, t / 1000, reads.labels);
       },
     }),
+    ...(world.advisory === undefined ? {} : { advisoryChecks: async (base) => { reads.advisory.push(base); return at(world.advisory, t / 1000); } }),
     suiteRuns: async (id) => {
       calls.push(id);
       return at(world.suiteRuns ?? (() => () => []), t / 1000)(id);
@@ -2171,4 +2172,57 @@ test('#1186 R3-B2: a superseded failure replaced by a re-run success that landed
     suiteRuns: () => () => [{ created_at: '2026-01-01T11:00:00Z', run_started_at: '2026-01-01T12:05:00Z', run_attempt: 2, status: 'completed' }],
   }).run();
   assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+});
+
+// ---- ci.advisory_checks: a red check the repo's own merge command deliberately ignores (#1211) ----------------------------------------
+// EW's `claude-review` is red-by-design and ignored by its merge script. ci-wait ended the wait `failed` on it, with nothing to fix.
+
+test('#1211: a red non-required check listed in the base config\'s advisory_checks does not fail the wait: passed, reported in `advisory` with its url', async () => {
+  const s = sim({
+    classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', 'failure', { id: 2, html_url: 'https://github.example/runs/review', check_suite: { id: 7 } })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(r.output.advisory, [{ name: 'claude-review', state: 'fail', url: 'https://github.example/runs/review' }]);
+  assert.deepEqual(s.reads.advisory, ['main'], 'read once, for the PR\'s base branch');
+});
+
+test('#1211 (deny): a red non-required check NOT listed as advisory still ends the wait failed, even beside an advisory one; no advisory list read = none', async () => {
+  const mixed = await sim({
+    classic: present('A'), timeline: readyTimeline, advisory: ['claude-review'],
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', 'failure', { id: 2, check_suite: { id: 7 } }), cr('Embed probe', 'failure', { id: 3, check_suite: { id: 7 } })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  }).run();
+  assert.equal(mixed.output.verdict, 'failed');
+  assert.deepEqual(mixed.output.failures.map((f) => [f.name, f.source]), [['Embed probe', 'unrequired']]);
+  const noList = await sim({
+    classic: present('A'), timeline: readyTimeline,
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', 'failure', { id: 2, check_suite: { id: 7 } })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  }).run();
+  assert.equal(noList.output.verdict, 'failed');
+  const throwing = await sim({
+    classic: present('A'), timeline: readyTimeline, advisory: () => { throw new Error('unreadable base'); },
+    checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', 'failure', { id: 2, check_suite: { id: 7 } })],
+    suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
+  }).run();
+  assert.equal(throwing.output.verdict, 'failed', 'an unreadable base config fails closed');
+});
+
+test('#1211: an advisory commit status (red) is exempt too, and a required check named in the list is still judged as required', async () => {
+  const status = await sim({
+    classic: present('A'), timeline: readyTimeline, advisory: ['deploy/review'],
+    checkRuns: [cr('A', 'success', { id: 1 })],
+    statuses: [st('deploy/review', 'failure', 'x', { id: 3, created_at: '2026-01-01T12:01:00Z', target_url: 'https://github.example/s/3' })],
+  }).run();
+  assert.equal(status.output.verdict, 'passed', JSON.stringify(status.output));
+  assert.deepEqual(status.output.advisory, [{ name: 'deploy/review', state: 'fail', url: 'https://github.example/s/3' }]);
+  const required = await sim({
+    classic: present('A'), timeline: readyTimeline, advisory: ['A'],
+    checkRuns: [cr('A', 'failure', { id: 1 })],
+  }).run();
+  assert.equal(required.output.verdict, 'failed');
 });
