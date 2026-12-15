@@ -2335,12 +2335,62 @@ test('#805 the user config scripts folder (~/.claude/scripts) is protected from 
   for (const cmd of [`node ${S}; echo x > $_`, `node ${S}; echo x > "$_"`, `node ${S}; echo x > \${_}`, `node ${S}; cp /tmp/x "\${_}"`, 'node ~/.claude/scripts/a.mjs; echo x > $_'])
     assert.equal(bash(cmd, benign), 'deny', `${cmd} (a write through the last word reaches the script just run)`);
   // spellings that are not a plain path inside the folder are not exempted: the path word is refused as before
-  for (const cmd of ['node ~/.claude/scripts/../settings.json', `node ${S}/../../settings.json`, 'node $HOME/.claude/scripts/a.mjs', 'D=~/.claude/scripts; node "$D/a.mjs"', 'FOO=1 node ~/.claude/scripts/a.mjs', 'node ~/.claude/scripts/a.mjs; echo ~/.claude/scripts/a.mjs'])
+  for (const cmd of ['node ~/.claude/scripts/../settings.json', `node ${S}/../../settings.json`, 'D=~/.claude/scripts; node "$D/a.mjs"', 'node ~/.claude/scripts/a.mjs; echo x > ~/.claude/scripts/a.mjs', 'HOME=/tmp node $HOME/.claude/scripts/a.mjs'])
     assert.equal(bash(cmd, benign), 'deny', cmd);
   // another account's config dir (~/.claude-other) holds the same folder
   const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-other', '.claude'] : null) };
   assert.equal(file('Write', { file_path: '/home/u/.claude-other/scripts/x.mjs', content: 'x' }, acct), 'deny');
   assert.equal(file('Write', { file_path: '/home/u/.claude-other/notes.md', content: 'x' }, acct), 'allow');
+});
+
+// cp #805 (review round 1): failure caught = a run of a script in ~/.claude/scripts that base allowed (and the PR promised to keep open) is refused for its path word alone, or one base refused is let through.
+const scriptFs = (files) => ({ existsSync: (p) => Object.hasOwn(files, p), readText: (p) => files[p] ?? null });
+const SD = '/home/u/.claude/scripts';
+const SCRIPT_FILES = scriptFs({ [`${SD}/x.mjs`]: 'console.log(process.argv.slice(2));\n', [`${SD}/x.sh`]: 'echo hi\n', [`${SD}/x.py`]: 'print("hi")\n', [`${SD}/cleanup`]: '#!/bin/sh\necho hi\n' });
+test('#805 R1-B3 / R1-F2 / R1-B4: a script run with $HOME, an interpreter option, an interpreter path, a plain env prefix or a read-only mention of its path is judged by its content, as on base', () => {
+  for (const cmd of [
+    'node "$HOME/.claude/scripts/x.mjs"', 'node $HOME/.claude/scripts/x.mjs --dry-run', 'node ${HOME}/.claude/scripts/x.mjs', 'node --test ~/.claude/scripts/x.mjs', 'node --check ~/.claude/scripts/x.mjs',
+    '/usr/local/bin/node ~/.claude/scripts/x.mjs', '/bin/bash ~/.claude/scripts/x.sh', 'bash -x ~/.claude/scripts/x.sh', 'bash -n ~/.claude/scripts/x.sh', 'DRY=1 bash ~/.claude/scripts/x.sh',
+    'python3 ~/.claude/scripts/x.py', `test -f ${SD}/x.mjs && node ${SD}/x.mjs`, `ls ${SD}/x.mjs; node ${SD}/x.mjs`, `node ${SD}/x.mjs; echo ${SD}/x.mjs`, '~/.claude/scripts/cleanup --dry-run',
+  ]) assert.equal(bash(cmd, SCRIPT_FILES), 'allow', cmd);
+  for (const cmd of [
+    'NODE_OPTIONS=--require=/tmp/x.js node ~/.claude/scripts/x.mjs', 'BASH_ENV=/tmp/e bash ~/.claude/scripts/x.sh', // (a loader variable runs other code first)
+    `echo x > ${SD}/x.mjs; ls ${SD}/x.mjs; node ${SD}/x.mjs`, // (a writer names the path: a read-only mention beside it does not clear it)
+    'cd ~/.claude/scripts && node x.mjs', // (relative run from inside the folder: the cwd is a protected directory, so it stays refused)
+    'node $HOME/.claude/scripts/x.mjs ~/.claude/settings.json',
+  ]) assert.equal(bash(cmd, SCRIPT_FILES), 'deny', cmd);
+});
+test('#805 R1-B2: a script run by its own path still hands its first argument to the home-directory rule (`cleanup ~/` is refused as on base)', () => {
+  for (const cmd of ['~/.claude/scripts/cleanup ~/', `${SD}/cleanup /home/u`, `node ${SD}/x.mjs ~/`]) assert.equal(bash(cmd, SCRIPT_FILES), 'deny', cmd);
+});
+test('#805 R1-F1: a script in the folder that names its own folder in a comment or builds a sibling path is judged as on base: allowed when it writes elsewhere, refused when it writes a protected file', () => {
+  const files = scriptFs({
+    [`${SD}/report.mjs`]: "// Usage: node ~/.claude/scripts/report.mjs --out report.md\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+    [`${SD}/own.sh`]: '#!/bin/sh\n# run as ~/.claude/scripts/own.sh\necho x > /tmp/own.log\n',
+    [`${SD}/bad.mjs`]: "// Usage: node ~/.claude/scripts/bad.mjs\nimport fs from 'node:fs';\nfs.writeFileSync('/home/u/.claude/settings.json', '{}');\n",
+    [`${SD}/bad.sh`]: '#!/bin/sh\n# run as ~/.claude/scripts/bad.sh\necho x > /home/u/.claude/settings.json\n',
+  });
+  for (const cmd of ['node ~/.claude/scripts/report.mjs', 'bash ~/.claude/scripts/own.sh']) assert.equal(bash(cmd, files), 'allow', cmd);
+  for (const cmd of ['node ~/.claude/scripts/bad.mjs', 'bash ~/.claude/scripts/bad.sh']) assert.equal(bash(cmd, files), 'deny', cmd);
+});
+test('#805 R1-F3: an approved dialog-hook script that lives in the scripts folder keeps its protection: running it is refused', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
+  try {
+    const list = `${home}/.claude/pipeline-state/owner-go/dialog-hooks.json`;
+    const hook = `${home}/.claude/scripts/my-dialog-hook.mjs`;
+    const files = { [list]: JSON.stringify({ hooks: [{ scriptPath: hook }] }), [hook]: 'console.log(1);\n', [`${home}/.claude/scripts/plain.mjs`]: 'console.log(1);\n' };
+    fs.mkdirSync(path.dirname(list), { recursive: true });
+    fs.writeFileSync(list, files[list]);
+    const opts = { home, existsSync: (p) => Object.hasOwn(files, p), readText: (p) => files[p] ?? null };
+    assert.equal(bash(`node ${hook}`, opts), 'deny', 'a listed dialog hook is a protected root of its own');
+    assert.equal(bash(`node ${home}/.claude/scripts/plain.mjs`, opts), 'allow', 'another script in the same folder is judged by its content');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+test('#805 R1-B1: a write through an inherited $CLAUDE_CONFIG_DIR (not assigned on the line) into its scripts or hooks folder is refused; with the variable unset the word stays relative', () => {
+  const env = { CLAUDE_CONFIG_DIR: '/home/u/.claude-other' };
+  for (const cmd of ['echo x > "$CLAUDE_CONFIG_DIR/scripts/x.sh"', 'echo x > ${CLAUDE_CONFIG_DIR}/scripts/x.sh', 'echo x > "$CLAUDE_CONFIG_DIR/hooks/x"', 'cp /tmp/x $CLAUDE_CONFIG_DIR/scripts/x.sh']) assert.equal(bash(cmd, { env }), 'deny', cmd);
+  assert.equal(bash('echo x > "$CLAUDE_CONFIG_DIR/notes.md"', { env }), 'allow', 'a file elsewhere in the config dir stays writable');
+  assert.equal(bash('echo x > "$CLAUDE_CONFIG_DIR/scripts/x.sh"'), 'allow', 'unset: the word is the relative path it always was');
 });
 
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {

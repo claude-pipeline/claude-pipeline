@@ -75,6 +75,10 @@ const PROTECTED_REL = [
   '.claude/scripts',
 ];
 
+// cp #805 R1-F1: a script that sits in a scripts folder is judged by its content, and the folder's own name in its text (a usage comment, a sibling's path, its own log beside it) is no protected reference there;
+// every other protected root (settings.json ...) still counts. True when `r` is a scripts folder that holds the judged script `own`.
+const ownScriptsRoot = (own, r, platform) => typeof own === 'string' && posix.basename(r) === 'scripts' && insideStrict(own, r, platform);
+
 // The directories that hold them. Writing INTO them is fine (history, projects, CLAUDE.md, other skills), but
 // replacing, deleting, moving or running a repo command in them reaches the protected files, so for a
 // non-read-only command a word that IS one of these (exactly, not a child) counts as a protected reference.
@@ -295,7 +299,7 @@ function makeCtx(opts) {
     ...protectedRoots(homePosix),
     ...configRoots({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative }),
     ...listedDialogScripts(base, (f) => (api.existsSync(f) ? defaultReadText(f) : null)), // (the real file, not opts.readText: a test's fake reader is a script-read counter and clock; no stat where the caller fakes the file system and has no such file: on macOS a stat under /home stalls on autofs)
-  ]);
+  ]).filter((r) => !ownScriptsRoot(opts._ownScript, r, platform));
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   const roots = unique([...withWindowsAliases(lexRoots, homePosix, platform), ...lexRoots.map((r) => realResolve(r, api))]);
   const ancestors = unique([...withWindowsAliases(lexAncestors, homePosix, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
@@ -1173,7 +1177,14 @@ function substVars(text, vars, budget) {
 // Slash-normalised copy of `text` with the user name, same-line variables and every home spelling replaced.
 function expandRefs(text, ctx) {
   const t = toPosix(text).replace(USER_RE, ctx.user);
-  const e = ctx.unFirm(expandHomeRefs(substVars(t, ctx.vars, ctx.budget), ctx.homePosix));
+  let sv = substVars(t, ctx.vars, ctx.budget);
+  // cp #805 R1-B1: an INHERITED $CLAUDE_CONFIG_DIR (not assigned on the line: the line's own value was substituted above, an unknown one is left alone) is the config dir the guard's own roots use (configDirOf),
+  // so `> "$CLAUDE_CONFIG_DIR/scripts/x"` reads as the protected path it is; with the variable unset, the word stays as written
+  if (sv.includes('CLAUDE_CONFIG_DIR') && !ctx.unknownVars?.has('CLAUDE_CONFIG_DIR')) {
+    const cfg = configDirOf(ctx.env, ctx.homePosix);
+    if (cfg) sv = sv.replace(/\$\{CLAUDE_CONFIG_DIR\}|\$CLAUDE_CONFIG_DIR(?![A-Za-z0-9_])/g, () => cfg);
+  }
+  const e = ctx.unFirm(expandHomeRefs(sv, ctx.homePosix));
   // Why: on Windows `D:foo` is relative to the working directory OF THE DRIVE D, which nobody here can know (it is no `D:/foo`, and not the host's directory + `D:foo` either): the word is a path only
   // known at run time, so every check that already refuses or follows one of those applies to it (the `$` marks it for them)
   return drivePaths && DRIVE_RELATIVE.test(e) ? `$DRIVE_RELATIVE_${e.slice(2)}` : e;
@@ -5391,11 +5402,15 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     }
   }
   if (kind === 'shell') {
-    const r = evaluateBashForFiles(text, { ...opts, cwd: dir, _depth: (opts._depth ?? 0) + 1, _cdpath: opts._cdpath === true || ctx.cdpath === true, _startup: ctx.startup, ...(sf.runsAsScript && sf.freshBash ? { _bashState: undefined } : {}), ...(sf.runsAsScript ? { _selfBash: abs, _selfZero: abs, _selfAbs: isAbs(expandRefs(String(sf.file), ctx)), _selfDirLit: selfDirLiteral(expandRefs(String(sf.file), ctx), ctx.cdpath), _selfZsh: sf.kind === 'exec' ? posix.basename(SHEBANG_PROGRAM.exec(text.split('\n', 1)[0])?.[1] ?? '') === 'zsh' : sf.runShell === 'zsh' } : {}) });
+    const r = evaluateBashForFiles(text, { ...opts, cwd: dir, _ownScript: abs, _depth: (opts._depth ?? 0) + 1, _cdpath: opts._cdpath === true || ctx.cdpath === true, _startup: ctx.startup, ...(sf.runsAsScript && sf.freshBash ? { _bashState: undefined } : {}), ...(sf.runsAsScript ? { _selfBash: abs, _selfZero: abs, _selfAbs: isAbs(expandRefs(String(sf.file), ctx)), _selfDirLit: selfDirLiteral(expandRefs(String(sf.file), ctx), ctx.cdpath), _selfZsh: sf.kind === 'exec' ? posix.basename(SHEBANG_PROGRAM.exec(text.split('\n', 1)[0])?.[1] ?? '') === 'zsh' : sf.runShell === 'zsh' } : {}) });
     return r.decision === 'deny' ? deny(`the script ${sf.file} would run: ${r.reason}`) : null;
   }
   // program text in another language: the admin switch, the hook switch, or a write next to a protected path
   if (variantsOf(text).some((t) => setsAdmin(t, ctx.platform) || hasDisableAll(t))) return deny(`the program ${sf.file} sets PIPELINE_ADMIN or mentions disableAllHooks; only the owner may switch the pipeline guard off`);
+  // cp #805 R1-F1: the scripts folder that holds this program is no protected reference in its own text (a usage comment, a sibling's path, its own log beside it): its spellings are read as a plain name here, unless a `..` follows
+  // in the same word (`<folder>/../settings.json` still names that file). Every other protected root (settings.json ...) counts as always. (A shell script is judged the same way through makeCtx: `_ownScript`.)
+  const ownRoot = ctx.lexRoots.find((r) => ownScriptsRoot(abs, r, ctx.platform));
+  const ptext = ownRoot ? text.replace(new RegExp(`(?<![\\w.-])(?:${escapeRe(`${posix.basename(posix.dirname(ownRoot))}/scripts`)}|\\$\\{?CLAUDE_CONFIG_DIR\\}?/scripts)(?=/|['"\`\\s)\\]},;]|$)(?![^\\s'"\`]*\\.\\.)`, 'g'), '_own_scripts_') : text;
   const m = makeMatchers(ctx);
   // (#190 case 5: scanning a script's text brace-expands it, and above 5,000 characters braceExpand sets ctx.dynamic, which means "THE LINE's scan was skipped"
   // to the rule at the end of the evaluation. A script's size is no fact about the line: the flag is kept as it was, so a trusted CLI call next to a long
@@ -5404,7 +5419,7 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
   ctx.braceChunks = true; // (#265 g: the text is brace-expanded in pieces, so a brace-split protected path in a long program is seen)
   let hitsProtected;
   ctx.aliasLimit = false;
-  try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(text, [dir], true); } finally { ctx.braceChunks = false; }
+  try { hitsProtected = text.length <= MAX_SCRIPT_BYTES && m.rawHit(ptext, [dir], true); } finally { ctx.braceChunks = false; }
   ctx.dynamic = dynamicBefore;
   if (hitsProtected && ctx.aliasLimit === true && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} is refused for its size / scan limit: it is too long, or holds too many distinct words, to be checked word by word for a link to a repo's review folder (${PROTECTED_MSG}); split it up or keep what writes in a smaller file`);
   if (hitsProtected && writeHintIn(text, interp, sf.file)) return deny(`the program ${sf.file} refers to a protected pipeline file and writes (${PROTECTED_MSG})${programHitWhere(text, m, dir, ctx, sf.file)}`);
@@ -6206,33 +6221,56 @@ function evaluateBashForFilesFrame(command, opts) {
   // prose flags: what a commit message, PR body or test name says is not a reference (the values come out of every scan)
   const prose = new Map(cmds.map((c) => [c, proseWords(c.argv)]));
   const proseValues = [...prose.values()].flatMap((p) => p.values);
-  // cp #805: running a script that sits in a protected scripts folder (`node <script> args`, `sh <script>`, the path run directly) is judged as before the folder was protected: by the script's content and the
-  // arguments (judgeScriptFile reads it whatever this step says). Only the script operand itself is no reference here, like a prose value, so the rule "a protected path word and not read-only" does not refuse the run.
-  // Narrow: a plain absolute or ~ spelling inside the folder (no run-time part, no `..`), the interpreter or the path as the written first word, no env prefix, and the operand text appears NOWHERE else on the line
-  // (`echo x > S; node S` keeps S as a reference). Every other word of the command, a redirect included, is judged as always.
+  // cp #805: running a script that sits in a protected scripts folder is judged as before the folder was protected: by the script's content (judgeScriptFile reads it whatever this step says, as an untrusted program, see
+  // pipelineTrusted) and by the arguments. Only the script operand itself is no reference here, like a prose value, so "a protected path word and not read-only" does not refuse the run.
+  // The operand is found by the guard's own script reading (scriptFileOf: any interpreter or shell it knows, by name or by a path to it, the interpreter's own options skipped, or a program run by its path), and must be a plain
+  // absolute path inside the folder (`~`, `$HOME`, `${HOME}` read as the real home; no `..`, no other run-time part) that is not itself a listed protected script (a dialog hook the owner approved may live in the folder and
+  // keeps its protection). An env prefix of plain names (`DRY=1`) is fine; a loader or special name (NODE_OPTIONS, BASH_ENV, LD_* ...: SPECIAL_NAMES / SPECIAL_FAMILIES) is not. Every other word of the command, a redirect
+  // included, is judged as always, and the command word keeps its slot (wordsOf), so `S ~/` still hands `~/` to the home rule. The operand's text may appear elsewhere on the line only inside a read-only command
+  // (`test -f S && node S`, `ls S; node S`); named by a writer or in any other place (`echo x > S; node S`) it stays a reference.
+  // Not covered, refused as before: a run by a relative path from inside the folder (`cd ~/.claude/scripts && node x.mjs`: the working directory is then a protected one and no word shows which file runs, so every command on
+  // the line would need cwd trust); Windows and PowerShell (drive-letter and backslash spellings are read by other rules, and no test pins them here: the over-denial stays on the safe side).
   const scriptRoots = ctx.lexRoots.filter((r) => posix.basename(r) === 'scripts');
+  const HOME_SPELLING = /^(?:~|\$HOME|\$\{HOME\})(?=\/)/;
+  const PLAIN_ABS = /^(?:\/[A-Za-z0-9_.@+-]+)+$/;
+  const plainEnv = (env) => Object.entries(env ?? {}).every(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !SPECIAL_NAMES.has(k) && !SPECIAL_FAMILIES.test(k) && !/^(?:PYTHON|PERL|RUBY|PHP|DENO|BUN)/.test(k) && /^[\w@%+=:,./~-]*$/.test(String(v)));
   const scriptRunText = (c) => {
-    if (!scriptRoots.length || ctx.platform === 'win32' || ctx.shell === 'powershell' || Object.keys(c.env ?? {}).length > 0 || c.argv.length === 0) return null;
-    const head = baseOf(c.argv[0]);
-    const i = c.argv[0].includes('/') ? 0 : ['node', 'sh', 'bash', 'zsh'].includes(head) && c.argv[0] === head && c.argv.length > 1 ? 1 : -1;
-    if (i < 0 || !(c.raw ?? '').trimStart().startsWith(c.argv[0])) return null;
-    const t = c.argv[i];
-    if (!/^~?(?:\/[A-Za-z0-9_.@+-]+)+$/.test(t) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(t)) return null;
-    const e = expandRefs(t, ctx);
-    if (!isAbs(e) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(e)) return null;
-    return scriptRoots.some((r) => insideStrict(e, r, ctx.platform)) ? { t, i } : null;
+    if (!scriptRoots.length || ctx.platform === 'win32' || ctx.shell === 'powershell' || c.argv.length === 0 || !plainEnv(c.env)) return null;
+    const lit = (w) => { if (!HOME_SPELLING.test(w)) return w; const e = expandRefs(w, ctx); return e === ctx.homePosix + w.slice(w.indexOf('/')) ? e : w; }; // (only when the line leaves $HOME alone)
+    const argv = c.argv.map(lit);
+    if (['source', '.'].includes(baseOf(argv[0]))) return null;
+    const sf = scriptFileOf(argv, c.raw, raw);
+    // (`node --check S`, `node --test S` and `bash -n S` are read by scriptFileOf as running no file of the guard's to judge (parse only, the test runner): the operand is the one word after the option, as on base)
+    const parseOnly = !sf && argv.length === 3 && ((['node', 'nodejs'].includes(baseOf(argv[0])) && ['--check', '-c', '--test'].includes(argv[1])) || (['bash', 'sh', 'zsh', 'dash'].includes(baseOf(argv[0])) && argv[1] === '-n'));
+    if (!parseOnly && (!sf || sf.ambiguous || sf.unresolvable || sf.candidate || sf.joined)) return null;
+    const i = parseOnly ? 2 : sf.kind === 'exec' ? 0 : argv.indexOf(sf.file, 1);
+    if (i < 0 || (!parseOnly && argv[i] !== sf.file) ||!(c.raw ?? '').replace(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*/, '').startsWith(c.argv[0])) return null; // (written plainly: its text starts with its first word)
+    const e = argv[i];
+    if (!PLAIN_ABS.test(e) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(e) || ctx.lexRoots.some((r) => sameSpelling(e, r, ctx.platform))) return null;
+    return scriptRoots.some((r) => insideStrict(e, r, ctx.platform)) ? { t: c.argv[i], i } : null;
   };
+  const mentionOnly = (c) => (c.depth ?? 0) === 0 && c.argv.length > 0 && ENV_INERT.has(baseOf(c.argv[0])) && baseOf(c.argv[0]) !== 'printf' && Object.keys(c.env ?? {}).length === 0 && !(c.redirects ?? []).length && !(c.wrapperOuts ?? []).length;
   const scriptRuns = new Map();
   for (const c of cmds) { const r = scriptRunText(c); if (r) scriptRuns.set(r.t, [...(scriptRuns.get(r.t) ?? []), { c, i: r.i }]); }
   const scriptOperands = [];
+  const scriptSlot0 = new Set(); // (commands that run the script by its own path: the command word is masked, its slot stays)
+  const occurs = (s, t) => s.split(t).length - 1;
   for (const [t, uses] of scriptRuns) {
-    if (raw.split(t).length - 1 !== uses.length) continue; // (the text is named elsewhere too: it stays a reference)
+    // every mention of the text on the line must be accounted for: a run's own operand (once), or a word of a read-only command; anything else (a writer, a heredoc body, a nested text) keeps it a reference
+    const useCmds = new Set(uses.map((u) => u.c));
+    let accounted = 0;
+    let clean = true;
+    for (const c of cmds) {
+      const n = occurs(c.raw ?? '', t);
+      if (useCmds.has(c)) { if (n !== 1) clean = false; accounted += n; } else if (n > 0) { if (mentionOnly(c)) accounted += n; else clean = false; }
+    }
+    if (!clean || accounted !== occurs(raw, t)) continue;
     scriptOperands.push(t);
-    for (const { c, i } of uses) { const p = prose.get(c); p.values.push(t); p.drop.add(i); }
+    for (const { c, i } of uses) { const p = prose.get(c); p.values.push(t); if (i > 0) p.drop.add(i); else scriptSlot0.add(c); }
   }
   const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw; // (a script operand stays in it: the line's other rules read the whole text; only step 5's protected-reference scan masks it, see protectedInRaw)
   const rawOfCmd = (c) => maskProse(c.raw, prose.get(c).values);
-  const wordsOf = (c) => { const d = prose.get(c).drop; return d.size ? c.argv.filter((_, i) => !d.has(i)) : c.argv; };
+  const wordsOf = (c) => { const d = prose.get(c).drop; const w = scriptSlot0.has(c) ? ['-', ...c.argv.slice(1)] : c.argv; return d.size ? w.filter((_, i) => !d.has(i)) : w; };
   for (const c of cmds) {
     checkDeadline(ctx.budget); // (the one deadline of the evaluation (CPU limit and hard wall cap), checked at every command: a hook past its timeout is ALLOWED)
     const words = [c.argv.join(' '), ...Object.entries(c.env).map(([k, v]) => `${k}=${v}`)].join(' ');
