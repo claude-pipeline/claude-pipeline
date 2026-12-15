@@ -340,6 +340,71 @@ test('publish: a restored redacted copy whose PR comment is gone republishes its
   assert.equal(shown.json.source, 'local', 'in sync, not quarantined');
 });
 
+// Restores the local redacted copy (claims = the old full hash) and its baseline as they were before a republish whose write landed but whose claim adoption never ran.
+function republishCrashWorld(t) {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const published = decodeFromComment(w.fake.comments()[0].body);
+  w.edit((s) => { for (const k of Object.keys(s)) delete s[k]; Object.assign(s, structuredClone(published)); });
+  const stateFile = join(w.repo.dir, '.review', 'state.json');
+  const baselineFile = join(w.repo.dir, '.review', 'published-baseline.json');
+  const before = { state: readFileSync(stateFile, 'utf8'), baseline: JSON.stringify({ pr: 7, hash: reviewContentHash(published) }) };
+  writeFileSync(baselineFile, before.baseline);
+  const readGh = () => JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  const gh = readGh();
+  gh.comments = []; // the PR comment is deleted
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.action, 'created');
+  writeFileSync(stateFile, before.state); // the process died after the POST: no claim adopted ...
+  writeFileSync(baselineFile, before.baseline); // ... and no baseline written
+  return { w, readGh };
+}
+
+test('publish: a retry after a republish whose write landed but whose claim was not adopted recognises its own comment and does not fail stale-publication (#1469)', (t) => {
+  // Catches: the retry of a restored redacted copy throws stale-publication on the comment it itself just wrote (its hash is not the old baseline), needing `state show` by hand.
+  const { w } = republishCrashWorld(t);
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(again.json.action, 'unchanged', 'identical rounds: nothing is written again');
+  assert.equal(w.fake.comments().length, 1, 'no second triage comment');
+  const baseline = JSON.parse(readFileSync(join(w.repo.dir, '.review', 'published-baseline.json'), 'utf8'));
+  assert.equal(baseline.hash, reviewContentHash(w.state()), 'the baseline written is the adopted local copy\'s hash, not the old claim');
+  const now = decodeFromComment(w.fake.comments()[0].body);
+  assert.equal(sameAsPublished({ state: now, hash: reviewContentHash(now) }, w.state()), true, 'the local claim now matches the PR');
+  const shown = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(shown, 0, shown.stdout + shown.stderr);
+  assert.equal(shown.json.source, 'local', 'in sync, baseline written');
+});
+
+test('publish: the same retry still fails stale-publication when the PR holds DIFFERENT rounds than the restored redacted copy (#1469)', (t) => {
+  // Catches: the adoption widened to any published copy, so a retry would overwrite another checkout's rounds.
+  const { w, readGh } = republishCrashWorld(t);
+  const other = decodeFromComment(w.fake.comments()[0].body);
+  other.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT'; // another checkout ruled differently and published
+  const g = readGh();
+  g.comments[0].body = triageComment(other, { omitFindings: true });
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(g));
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.equal(again.json.error, 'stale-publication');
+  assert.equal(decodeFromComment(w.fake.comments()[0].body).rounds[0].items.find((i) => i.id === 'R1-S1').final.decision, 'REJECT', 'the other checkout\'s comment is untouched');
+});
+
+test('publish: the same retry still fails stale-publication when the PR holds the same redacted rounds under ANOTHER checkout\'s claim (#1469)', (t) => {
+  // Catches: adopting any claim on equal redacted rounds, so a copy takes another checkout's publication (changed free text, same stand-ins) as its own and advances its baseline past it.
+  const { w, readGh } = republishCrashWorld(t);
+  const other = decodeFromComment(w.fake.comments()[0].body);
+  other.fullHash = 'f'.repeat(64); // the other checkout's full review differs only in text the stand-ins hide
+  other.redactedHash = sha256(canonicalJson(other.rounds)); // a consistent claim, so the comment hashes as its fullHash
+  const g = readGh();
+  g.comments[0].body = triageComment(other, { omitFindings: true });
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(g));
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.equal(again.json.error, 'stale-publication');
+  assert.equal(decodeFromComment(w.fake.comments()[0].body).fullHash, 'f'.repeat(64), 'the other checkout\'s comment is untouched');
+});
+
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
   const round = (n, reason) => ({ n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [{ id: `R${n}-S1`, title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] });
   const published = { redacted: true, rounds: [redactRound(round(1, 'old text')), round(2, 'newer text')] };
