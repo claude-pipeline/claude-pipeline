@@ -4913,7 +4913,7 @@ const clusterOpensEditor = (a, sub) => {
 };
 const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a) && !(sub === 'commit' && COMMIT_STATUS.has(a))) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
-  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0])));
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && words.slice(1).every((x) => x.startsWith('-') || literalPositional(x)))); // R1-B1 of #1528: a run-time word anywhere (even after -F -) may be --no-file / --edit
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
