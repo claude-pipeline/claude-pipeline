@@ -744,7 +744,9 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     // #1434: skipping a comment never hides a real descriptor: one before the comment, one on a later line, one after a `#` that is no comment (inside `${…}` or arithmetic, escaped, glued to a word)
     "echo '{log}' '<p>{name}</p>' {fd}>/dev/stderr # progress\nbash ok.sh", "if true; then echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\ntrue {fd}>f; fi; bash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\necho hi {fd}>/dev/stderr\nbash ok.sh",
     "echo '{log}' '<p>{name}</p>' ${x:- # } {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' \"${x:- # }\" {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' ${x#y} {fd}>file >/dev/stderr; bash ok.sh",
-    "echo '{log}' '<p>{name}</p>' $(( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' a\\ # b {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' (( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh"]) mustRefuse(line, {}, /./);
+    "echo '{log}' '<p>{name}</p>' $(( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' a\\ # b {fd}>/dev/stderr; bash ok.sh", "echo '{log}' '<p>{name}</p>' (( 1 # 2 )) {fd}>/dev/stderr; bash ok.sh",
+    // #1440 R1-B1 / R1-F3: a no-break space is no blank, and a comment's trailing backslash does not continue it
+    'echo label #1 {fd}>/dev/stderr; bash ok.sh', 'a=(1 # c \\\n2) true {fd}>/dev/stderr; bash ok.sh']) mustRefuse(line, {}, /./);
 });
 
 // Catches (#1434): the scanner that decides whether a `{name}` before `<` / `>` is an UNQUOTED named descriptor fell back to the whole-text regex at any word-start `#`, so a progress comment after a quoted `{name}<` refused a harmless line;
@@ -756,5 +758,12 @@ test('unquotedNamedFd skips a real trailing comment to its line end and still co
   for (const t of [
     'echo {fd}>f # progress', "echo '<p>{name}</p>' # progress\necho {fd}>f", "echo '{a}' # c\n# d\n{fd}<f", 'echo ${x:- # } {fd}>f', 'echo "${x:- # }" {fd}>f', 'echo $(( 1 # 2 )) {fd}>f', 'echo $[ 1 # 2 ] {fd}>f', 'echo (( 1 # 2 )) {fd}>f',
     'echo a\\ # b {fd}>f', 'echo ${x:-"}" # c } {fd}>f', 'echo ${x#y} {fd}>f', "echo '{a}' $(echo hi) # it's {fd}>f", 'echo ${x:-a # c {fd}>f',"echo '{a}' # c' \n{fd}>f",
+    // #1440 R1-B1: only the shell's own blanks (space, tab, CR, newline) start a comment word: a no-break space, vertical tab or form feed keeps `label #1` one word
+    'echo label #1 {fd}>f', 'echo label\v#1 {fd}>f', 'echo label\f#1 {fd}>f',
+    // #1440 R1-F3: a comment ends at its ORIGINAL newline: a trailing backslash does not continue it, so the next line is read
+    'a=(1 # c \\\n2) true {fd}>f', "echo '{a}' # c \\\n{fd}>f", "echo '{a}' # c \\\r\n{fd}>f",
   ]) assert.equal(unquotedNamedFd(t), true, t);
+  // ... while a continuation inside a real comment's text that leaves no descriptor outside it stays allowed, and a continuation before the descriptor still joins it
+  for (const t of ["echo '{a}' # c \\\nmore\nbash ok.sh", "echo '{a}' >/dev/stderr # c \\\n# d"]) assert.equal(unquotedNamedFd(t), false, t);
+  assert.equal(unquotedNamedFd('echo {fd}\\\n>f'), true);
 });
