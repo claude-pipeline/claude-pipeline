@@ -612,6 +612,11 @@ test('#613 a standalone refusal still answers when its ask file became unreadabl
   const s = readState(w);
   assert.deepEqual([s.state, s.askId], ['unverified', w.askId], 'an unreadable ask with a refusal on record');
   assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
+  // R2-B1: failure caught: pruneSuperseded deleting the ask JSON while a click hook still held its copy, the hook then wrote its refusal: a refusal whose ask file is GONE read as `none`, so `triage defer-fixes` filed the deferral without the owner's follow-up
+  unlinkSync(join(asksDir(w.home), `${w.askId}.json`));
+  const orphan = readState(w);
+  assert.deepEqual([orphan.state, orphan.askId], ['unverified', w.askId], 'a refusal whose ask file is gone is not "no click"');
+  assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
 });
 
 // ---- 9 the ruling dialog's variants (cp #771) ------------------------------------------------------------------------------------------------------

@@ -1185,10 +1185,13 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     };
     let blocking = null; // the unreadable ask whose click evidence is the latest
     const rounds = []; // every readable round ask of this repository and PR, superseded ones included
-    for (const name of names) {
+    // R2-B1: a click pointer or refusal whose ask JSON is GONE (pruneSuperseded can delete the JSON while a click hook still holds the ask it read, and the hook then writes its `.settled` refusal from that copy) is an ask
+    // that cannot be read, never "no click": its id is checked below like an unreadable ask's (a click evidence inside the window makes the answer 'unverified')
+    const orphans = [...new Set(names.flatMap((name) => { const m = PENDING_RE.exec(name) ?? SETTLED_RE.exec(name); return m !== null && !names.includes(`${m[1]}.json`) ? [`${m[1]}.json`] : []; }))];
+    for (const name of [...names, ...orphans]) {
       if (!/^ask-[0-9a-f]{12}\.json$/.test(name)) continue;
       const loaded = readAsk(name.slice(0, -5), { home });
-      if (!loaded.ok && loaded.reason !== 'none') {
+      if (!loaded.ok && (loaded.reason !== 'none' || orphans.includes(name))) {
         const evidenceMs = unreadableClick(name.slice(0, -5));
         if (evidenceMs !== null && (blocking === null || evidenceMs > blocking.evidenceMs)) blocking = { id: name.slice(0, -5), evidenceMs };
       }
