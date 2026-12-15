@@ -576,3 +576,4 @@ full record.
 - 2026-12-15 · #1504 · Review publish: a retry adopts its own re-posted triage comment instead of failing stale (#1469) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1415 runs (464 high)
 - 2026-12-15 · #1487 · Guard: here-document text and a case inside $(…) no longer misread loops (#1446, #1447) · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 1416 runs (463 high)
 - 2026-12-15 · #1501 · Guard: ls -lt on Codex session logs and pipeline db-refs --help are no longer refused (#685 #649) · risk high · rounds 4 · arbiter 4 (opus 3) · merged · Codex 7d: 1418 runs (464 high)
+- 2026-12-15 · #1508 · Two follow-up fixes: orphan refusal scope, dead-end split option (#1475 #1462) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · substitute 1 · awaiting-owner-merge · Codex 7d: 1441 runs (475 high)
