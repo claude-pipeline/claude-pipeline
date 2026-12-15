@@ -4468,9 +4468,9 @@ const gitEditorSub = (argv) => {
   const sub = argv[i];
   const rest = argv.slice(i + 1);
   // R1-B2 #1435 #1432 (fail closed): commit / tag / notes add|append start no editor only with a real stdin message (`-F -`, `-F-`, `--file=-`, `--file -`) before any `--`, and every other word before it a plain positional or an exact flag-only option below;
-  // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check.
+  // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check; #1452: the exact negations --no-gpg-sign / --no-signoff (commit) and --no-sign (tag) are flag-only options too
   // #1454: `git notes` alone may lead with its own `--ref=<ref>` / `--ref <ref>` (exact spelling, the ref a plain value: non-empty, no leading `-`, no whitespace); it is stepped over before add / append, anything else there fails closed
-  const SAFE_FLAGS = { commit: ['-a', '--all', '-S', '--gpg-sign', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force'], notes: ['-f', '--force', '--allow-empty'] };
+  const SAFE_FLAGS = { commit: ['-a', '--all', '-S', '--gpg-sign', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit', '--no-gpg-sign', '--no-signoff'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force', '--no-sign'], notes: ['-f', '--force', '--allow-empty'] };
   let args = rest;
   if (sub === 'notes') {
     const plainRef = (v) => typeof v === 'string' && v !== '' && !v.startsWith('-') && !/\s/.test(v);
@@ -4575,6 +4575,28 @@ const onlyTerminalConsumers = (cmds, c) => {
 // (shape: the shell tokens `{` / `}`, so a brace inside quotes (`cat 'a}b'`) is none). Every brace event is one flat `{ … }` pair (no nesting, no `(`, no function: a missing shape or a `fn` / loop / trap command fails), the last pair closes right before git and git is the pipeline's last command (a plain stage:
 // no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
 const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
+// #1457: the process-substitution test for a word list judged after quote removal sees a quoted literal `'=('` as zsh `=(…)`; this reads the command's own still-quoted text instead. Only a word the plain test already flags can be cleared, and only when no `<(` / `>(` / `=(`
+// is left once every single- or double-quoted body is blanked. Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
+const PROC_SUB_WORD = /[<>]\(|=\(/;
+const procSubFlagged = (d) => {
+  if (!d.argv.some((w) => PROC_SUB_WORD.test(w))) return false;
+  const raw = d.raw;
+  if (typeof raw !== 'string' || !raw || raw.includes('\\') || /\$['"]/.test(raw)) return true;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const q = raw[i];
+    if (q !== "'" && q !== '"') { out += q; continue; }
+    let j = i + 1;
+    while (j < raw.length && raw[j] !== q) {
+      if (q === '"' && (raw[j] === '`' || (raw[j] === '$' && raw[j + 1] === '('))) return true;
+      j += q === '"' && raw[j] === '\\' ? 2 : 1;
+    }
+    if (j >= raw.length) return true;
+    out += q + q;
+    i = j;
+  }
+  return /[<>=]\(|['"]\(/.test(out);
+};
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
@@ -4597,7 +4619,7 @@ const groupFeedsGit = (cmds, c) => {
     // (the producers and any plain command before them; an empty argv is an assignment-only command)
     if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
     // (#1448 R1-B1: a command after git may be a stage of its own later pipeline, with no `<(` / `>(` word; one before git never is)
-    if (k > at) return d.argv.length > 0 && !(d.pipe === true && d.argv.some((w) => /[<>]\(|=\(/.test(w)));
+    if (k > at) return d.argv.length > 0 && !(d.pipe === true && procSubFlagged(d));
     return d.pipe !== true && d.argv.length > 0;
   });
 };
@@ -4722,10 +4744,25 @@ const configKeysOf = (kept) => {
   return keys.map((k) => k.split('=')[0]);
 };
 // (#1394, R1-B1 / R2-B1 / R2-F1 of #1405: a message-shape key is inert only when `words` (the subcommand and what follows) is `commit` / `tag` reading the message from stdin (`-F -`, `-F-`, `--file=-`, `--file -`: git drains stdin before any program runs; it must be the first option after commit / tag, so no value-taking option or `--` before it can turn it into a value or a path: R3-B1, R3-F1 of #1405) and no word asks for an editor: a short cluster holding e / c / C / t / p, or a long option that is a prefix of --edit / --reedit-message / --reuse-message / --template, or an interactive add (-p / --patch / --interactive) that reads stdin first, or any `--no-…` option, which can cancel the `-F -` source: R4-B1 of #1405 (every word is read, no `--` stop; over-matching a value only fails closed))
-const messageFromStdin = (w) => (w[0] === '-F' && w[1] === '-') || w[0] === '-F-' || w[0] === '--file=-' || (w[0] === '--file' && w[1] === '-');
-const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || a.startsWith('--no-') || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+// (#1411 #1412: before it, or in its short cluster, only options that take no value and open no editor may come, per subcommand: commit sign-off / all / quiet / verbose / no-verify and --amend …, tag annotate / sign / force; any other word keeps the body read)
+const STDIN_LEAD = {
+  commit: { letters: 'asqvn', long: new Set(['--amend', '--signoff', '--all', '--quiet', '--verbose', '--allow-empty', '--allow-empty-message']) },
+  tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--force']) },
+};
+const messageFromStdin = (sub, w) => {
+  if (!Object.hasOwn(STDIN_LEAD, sub ?? '')) return false;
+  const lead = STDIN_LEAD[sub];
+  const cluster = new RegExp(`^-[${lead.letters}]+$`);
+  let i = 0;
+  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]))) i += 1;
+  const [a, b] = [w[i], w[i + 1]];
+  return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
+};
+// (#1452: these exact negations keep -F - in effect and open no editor; any other `--no-…`, an abbreviation included, still counts as one)
+const SAFE_NEGATIONS = new Set(['--no-gpg-sign', '--no-sign', '--no-verify', '--no-signoff', '--no-edit']);
+const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
-  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && (words[0] === 'commit' || words[0] === 'tag') && messageFromStdin(words.slice(1)) && !opensEditor(words.slice(1))));
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1))));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([

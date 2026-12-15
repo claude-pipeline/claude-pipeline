@@ -1159,6 +1159,18 @@ test('auto races (two processes): the same file twice, the same SQL under two na
 // ---- the real hook entry: GitHub that never answers is a deny within the host timeout ----------------------------------------------------------------------------------------
 
 const HOOK = fileURLToPath(new URL('../pipeline/hooks/guard-files.mjs', import.meta.url));
+// #1298: an empty stdout is an allow only when the hook ran to the end and exited 0.
+// Failure caught: a hook that crashes or times out on one input also prints nothing, which read as an allow.
+function assertRanClean(r) {
+  assert.equal(r.error, undefined, `the hook did not run to the end: ${r.error?.message}`);
+  assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
+}
+function hookOut(r) {
+  if (r.stdout?.trim()) return JSON.parse(r.stdout).hookSpecificOutput;
+  assertRanClean(r);
+  return { permissionDecision: 'allow' };
+}
+
 function runHook(home, sessionId, env) {
   const childEnv = { ...process.env, HOME: home, USERPROFILE: home, ...env };
   delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
@@ -1166,7 +1178,7 @@ function runHook(home, sessionId, env) {
   const input = { hook_event_name: 'PreToolUse', tool_name: `${TOOL}apply_migration`, tool_input: { project_id: REF, name: NAME, query: SQL }, session_id: sessionId, transcript_path: join(home, 'none.jsonl'), cwd: home };
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
-  const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+  const out = hookOut(r);
   return { ms: Date.now() - t0, decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
 }
 
@@ -1597,7 +1609,7 @@ test('R1-B4: through the real hook entry, `pipeline live-db apply` is refused fr
     delete childEnv.PIPELINE_GUARD_LOG;
     const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `pipeline live-db apply --project ${REF} --file ${FILE}` }, session_id: 's1', transcript_path: transcript, cwd: home, ...extra };
     const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
-    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    const out = hookOut(r);
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
   const sub = bash({ agent_id: 'agent-1' });
@@ -1620,7 +1632,7 @@ test('#1217: the subagent live-db-apply refusal judges the program, not any word
     delete childEnv.PIPELINE_GUARD_LOG;
     const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
     const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
-    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    const out = hookOut(r);
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
   // #1300: git grep -o is --only-matching, no program; the uppercase -O (pager) stays refused
@@ -1682,7 +1694,7 @@ test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms 
     delete childEnv.PIPELINE_GUARD_LOG;
     const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
     const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
-    const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+    const out = hookOut(r);
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
   const BT = '\\`';

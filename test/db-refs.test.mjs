@@ -261,6 +261,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "(cat patterns; cat extra) |& git grep -h -o -f - -e 'pipeline protect --apply' docs", // (`|&` into git: git's own stdout is still the terminal; echo a |& git grep … was allowed before)
     "cat a | (cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
+    "(cat coprocess-patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs", // #1438: a file name that only contains the letters `coproc` is no coproc keyword
+    "(cat coprocess-patterns; cat extra) | git grep -h -o -f - \\\n  -e 'pipeline protect --apply' docs", // R2-B1: a continuation between the arguments does not turn the file name into a keyword
     // #1345: a Git search whose matches only go to a counter / trimmer (wc, head, tail, uniq with flags only) never reaches a shell: it is a terminal read
     "git grep -h -o 'pipeline protect --apply' docs | wc -l",
     "git grep -h -o 'pipeline protect --apply' docs | head -n 3",
@@ -277,6 +279,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short | wc -l",
     "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short | wc -l",
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs || git status --short | head -n 3",
+    // #1457: a quoted `=(` / `<(` in a later pipeline's word is a literal, not a zsh process substitution
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=('",
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"=(\"",
+    "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '<(' -e '>('",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -321,6 +327,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c commit.cleanup=strip commit --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c user.name=x hash-object -t blob --stdin <<'EOF'\nDocument pipeline db-refs set x\nEOF", // #1407: -t is no editor flag for a non-commit builtin under an identity key
+    // #1411 #1412: options that take no value (sign-off, all, quiet, verbose, amend …) may come before -F - or share its short cluster; git still reads the message from stdin
+    "git -c commit.cleanup=strip commit -sF - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -asF- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit --amend -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -s --amend --file=- <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -a -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    // #1452: a negated option that keeps -F - in effect and opens no editor (signing, hooks, sign-off, --no-edit) leaves the message unread
+    "git -c commit.cleanup=strip commit -F - --no-gpg-sign <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - --no-verify --no-edit <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "GIT_EDITOR='sh -s' git commit -F - --no-gpg-sign <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
     "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
     "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
@@ -399,6 +415,22 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -- --file=- <<EOF\npipeline db-refs set x\nEOF", // R3-B1: after `--` the word is a pathspec, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF", // R3-F1: a value-taking option swallows -F
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --author -F - <<EOF\npipeline db-refs set x\nEOF",
+    // #1411 #1412: only listed no-value options may lead; a value-taking letter in the cluster (-S, -u, -m) or an unlisted option before -F - keeps the body read
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -SF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -mF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --amend --trailer -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -seF - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c commit.cleanup=strip tag -u -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    // #1410: an identity key never hides the body from an editor that -e / --edit opens on it (the editor shell reads the message file)
+    "GIT_EDITOR=sh git -c user.name=x commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c user.name=x -c commit.gpgsign=false commit --edit -F - <<EOF\npipeline protect --apply\nEOF",
+    "GIT_EDITOR=sh git -c user.email=x tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    // #1456: with no -c key the editor-variable check uses the same strict stdin test: a cancelled or swallowed -F - opens the editor shell on the heredoc
+    "GIT_EDITOR='sh -s' git commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git tag -a -F - --no-file v1 <<EOF\npipeline protect --apply\nEOF",
+    "GIT_EDITOR='sh -s' git commit -- --file=- <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit --trailer -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit -F - --no-gpg-sig <<EOF\npipeline db-refs set x\nEOF", // #1452: only the exact negations below are read as harmless; an abbreviation keeps the body read
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
@@ -651,6 +683,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs ; eval x | cat",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | sh &",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | tee >(sh)",
+    // #1457: only a QUOTED `=(` is cleared; an unquoted one, one next to a quote, an escaped or ANSI-C one, an unterminated quote or a substitution in double quotes keeps the refusal
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=' =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=('=(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '='(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' <(sh)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' =\\(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F $'=(' =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"$(echo =(sh))\"",
     // #1448 R1-S1: an unquoted group after a terminal-only search keeps the refusal
     "git grep -h -o -F 'pipeline protect --apply' docs && { sh out; }",
     "coproc { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
