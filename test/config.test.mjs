@@ -1264,6 +1264,24 @@ test('ci.merge_checks defaults to [] (frozen), must be an array of strings, and 
   assert.deepEqual(requiredChecks({ required_checks: ['build'], guard_checks: false, merge_checks: ['Replay from zero'] }), ['build']);
 });
 
+test('ci.advisory_checks (#1211): defaults to [] (frozen), array of strings, and a name that is also required / a merge check / a guard check is a config error', () => {
+  assert.deepEqual(DEFAULTS.ci.advisory_checks, []);
+  assert.ok(Object.isFrozen(DEFAULTS.ci.advisory_checks));
+  for (const bad of ['claude-review', [1], null]) {
+    assert.ok(has(validateConfig({ ...minimal(), ci: { advisory_checks: bad } }), 'ci.advisory_checks'), JSON.stringify(bad));
+  }
+  const ok = validateConfig({ ...minimal(), ci: { required_checks: ['build'], merge_checks: ['Replay from zero'], advisory_checks: ['claude-review'] } });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.deepEqual(ok.config.ci.advisory_checks, ['claude-review']);
+  // advisory is not required: protection does not start requiring it
+  assert.equal(requiredChecks(ok.config.ci).includes('claude-review'), false);
+  for (const ci of [{ required_checks: ['build'], advisory_checks: ['build'] }, { merge_checks: ['Replay from zero'], advisory_checks: ['Replay from zero'] }, { advisory_checks: ['Test integrity'] }]) {
+    const r = validateConfig({ ...minimal(), ci });
+    assert.equal(r.ok, false, JSON.stringify(ci));
+    assert.ok(has(r, 'ci.advisory_checks'), JSON.stringify(r.errors));
+  }
+});
+
 test('review.cap_low_accepts: defaults to defer; defer|extra-round only (a typo must not silently turn the deferral on or off)', () => {
   assert.equal(validateConfig(minimal()).config.review.cap_low_accepts, 'defer');
   assert.equal(DEFAULTS.review.cap_low_accepts, 'defer');
