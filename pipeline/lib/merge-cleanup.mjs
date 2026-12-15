@@ -108,7 +108,12 @@ export function retargetStacked({ gh, pr }) {
   const restore = () => {
     const failed = [];
     for (const n of moved.splice(0)) {
-      try { gh.retargetPr(n, head); } catch { failed.push(n); }
+      try {
+        const current = gh.prView(n, ['baseRefName'])?.baseRefName;
+        if (typeof current !== 'string' || !current) throw new Error('its current base could not be read');
+        if (current !== base) continue; // a maintainer moved it since this run did: not ours to overwrite
+        gh.retargetPr(n, head);
+      } catch { failed.push(n); }
     }
     return failed;
   };
@@ -117,6 +122,8 @@ export function retargetStacked({ gh, pr }) {
       const current = gh.prView(n, ['baseRefName'])?.baseRefName;
       if (typeof current !== 'string' || !current) throw new Error('its current base could not be read');
       if (current !== head) continue; // moved by someone else since the list: not ours to overwrite
+      // The read above and this edit are back to back, with no call between. A base change landing inside that window is still overwritten: GitHub's PR edit
+      // takes no expected-current-base (no compare-and-swap), so the window can be shortened but not closed through the API.
       gh.retargetPr(n, base);
     } catch (err) {
       const before = moved.length;
@@ -129,10 +136,22 @@ export function retargetStacked({ gh, pr }) {
   return { retargeted: [...moved], restore };
 }
 
-// After the merge step: a PR that did not merge (and is not sitting in the merge queue) leaves no stacked PR moved. Best effort: the numbers that could
-// not be put back stay in `retargeted` and are named in `stackedRestoreFailed`. `restore` is the one retargetStacked returned (absent: nothing moved).
+// After the merge step: stacked PRs go back ONLY when the PR provably cannot merge later. Anything that may still merge (merged, queued, an adopted queue entry, a re-queue that is
+// due, auto-merge not confirmed off, a PR state that could not be read) leaves them on the PR's base: a merge that lands later deletes the head branch they would be on.
+// A merge command that never ran (a refusal before it) carries none of these fields and rolls back. Best effort: the numbers that could not be put back stay in
+// `retargeted` and are named in `stackedRestoreFailed`. `restore` is the one retargetStacked returned (absent: nothing moved).
+function cannotMergeLater(output) {
+  if (output.merged === true) return false;
+  if (output.queued !== undefined && output.queued !== false) return false; // queued, or unknown (null)
+  if (output.adopted || output.error === 'requeue-due') return false; // an entry at a new head / the sweep's re-queue is still going to merge it
+  if (Object.hasOwn(output, 'autoMergeDisabled')) { // the merge command ran: auto-merge confirmed off and the last read of the PR names an unmerged state
+    if (output.autoMergeDisabled !== true || output.readError || (output.prState !== 'OPEN' && output.prState !== 'CLOSED')) return false;
+  }
+  return true;
+}
+
 export function undoStackedUnlessMerged(output, restore) {
-  if (typeof restore !== 'function' || !output || output.merged === true || (output.queued !== undefined && output.queued !== false)) return;
+  if (typeof restore !== 'function' || !output || !cannotMergeLater(output)) return;
   const failed = restore();
   if (failed.length > 0) { output.retargeted = failed; output.stackedRestoreFailed = failed; } else delete output.retargeted;
 }

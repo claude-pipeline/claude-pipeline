@@ -7,28 +7,30 @@ import { randomUUID } from 'node:crypto';
 import { mergeRequest, ownerSays } from './helpers/owner-go.mjs';
 import { bump, cli, scenario, ymlFor, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { undoStackedUnlessMerged } from '../pipeline/lib/merge-cleanup.mjs';
 
 const unique = (repo) => { bump(repo); repo.write('.salt', randomUUID()); };
 const LIST = '^pr list --base agent/feature --state open';
-const stackedOn = (numbers, { listCode = 0, editCode = 0, bases = {} } = {}) => [
+const stackedOn = (numbers, { listCode = 0, editCode = 0, bases = {}, later = {} } = {}) => [
   listCode === 0
     ? { match: LIST, stdoutJson: numbers.map((number) => ({ number, baseRefName: 'agent/feature' })) }
     : { match: LIST, code: listCode, stderr: 'gh: Server Error (HTTP 502)' },
   // each stacked PR's base as GitHub says right before its edit (default: still the parent's head branch)
-  ...numbers.map((n) => ({ match: `^pr view ${n} --json baseRefName`, stdoutJson: { baseRefName: bases[n] ?? 'agent/feature' } })),
+  // (after this run's own edit the child reads back as moved to main, unless its base was somebody else's to begin with)
+  ...numbers.map((n) => { const b = bases[n] ?? 'agent/feature'; return { match: `^pr view ${n} --json baseRefName`, stdoutJsonSeq: [{ baseRefName: b }, { baseRefName: b === 'agent/feature' ? (later[n] ?? 'main') : b }] }; }),
   ...numbers.map((n) => ({ match: `^pr edit ${n} --base main$`, code: editCode, ...(editCode ? { stderr: 'gh: Validation Failed (HTTP 422)' } : {}) })),
 ];
 const FAIL = { code: 1, stderr: 'gh: Validation Failed (HTTP 422)' };
 const OPEN = { mergeView: { state: 'OPEN', mergeCommit: null } };
 
 const ROUTES = {
-  gated: (t, gh, env = {}) => {
-    const s = scenario({ gh });
+  gated: (t, gh, env = {}, yml) => {
+    const s = scenario({ gh, ...(yml ? { yml } : {}) });
     assertExit(s.gate(), 0);
     return { s, r: s.merge(env) };
   },
-  'owner-go': (t, gh, env = {}) => {
-    const s = scenario({ yml: ymlFor(), report: null, state: null, change: unique, gh });
+  'owner-go': (t, gh, env = {}, yml = ymlFor()) => {
+    const s = scenario({ yml, report: null, state: null, change: unique, gh });
     ownerSays(t, 'merge', mergeRequest(PR, s.head, 'none'));
     return { s, r: cli(['merge', '--pr', String(PR), '--owner-go'], { dir: s.repo.dir, fake: s.fake, env: { ...s.env, ...env } }) };
   },
@@ -109,5 +111,51 @@ for (const [route, go] of Object.entries(ROUTES)) {
     assertExit(r, 0);
     assert.equal(r.json.retargeted, undefined);
     assert.ok(!s.fake.lines().some((l) => l.startsWith('pr edit')));
+  });
+
+  test(`${route}: a stacked PR a maintainer moved to another base while the merge ran is not put back when the merge fails`, (t) => {
+    const { s, r } = go(t, { extra: [{ match: '^pr edit 31 --base agent/feature$' }, ...stackedOn([31], { later: { 31: 'release/other' } })], ...OPEN }, { FAKE_MERGE_EXIT: '1' });
+    assertExit(r, 1);
+    assert.equal(r.json.merged, false);
+    assert.ok(!s.fake.lines().includes('pr edit 31 --base agent/feature'), s.fake.lines().join('\n'));
+    assert.equal(r.json.stackedRestoreFailed, undefined);
+  });
+
+  test(`${route}: a failed auto-merge cancellation leaves the children on main: the parent may still merge and delete its branch`, (t) => {
+    const { s, r } = go(t, { extra: [{ match: '^pr edit 31 --base agent/feature$' }, ...stackedOn([31])], ...OPEN, disableAutoCode: 1 }, { FAKE_MERGE_EXIT: '1' });
+    assertExit(r, 1);
+    assert.equal(r.json.autoMergeDisabled, false);
+    assert.ok(!s.fake.lines().includes('pr edit 31 --base agent/feature'), s.fake.lines().join('\n'));
+    assert.deepEqual(r.json.retargeted, [31]);
+  });
+
+  test(`${route}: a PR state that could not be read after the failed merge leaves the children on main`, (t) => {
+    const { s, r } = go(t, { extra: [{ match: '^pr view 12 --json state,mergeCommit', code: 1, stderr: 'gh: Server Error (HTTP 502)' }, { match: '^pr edit 31 --base agent/feature$' }, ...stackedOn([31])] }, { FAKE_MERGE_EXIT: '1' });
+    assertExit(r, 1);
+    assert.equal(r.json.merged, false);
+    assert.ok(!s.fake.lines().includes('pr edit 31 --base agent/feature'), s.fake.lines().join('\n'));
+    assert.deepEqual(r.json.retargeted, [31]);
+  });
+
+  test(`${route}: a merge command that cannot be built (unknown placeholder) throws before any stacked PR moves`, (t) => {
+    const yml = ymlFor().replace('{pr} {sha}', '{pr} {sha} {target}');
+    const { s, r } = go(t, { extra: stackedOn([31]) }, {}, yml);
+    assert.notEqual(r.json?.merged, true);
+    assert.ok(!s.fake.lines().some((l) => l.startsWith('pr edit')), s.fake.lines().join('\n'));
+    assert.equal(s.mergeCalls().length, 0);
+  });
+}
+
+// The queue route's refusals: `queued: false` alone does not mean the PR can never merge (queue-route.mjs hands an adopted entry and a due re-queue to queue-sweep).
+for (const [name, output, rolledBack] of [
+  ['a plain queue refusal (removed, not re-queued)', { ok: false, merged: false, queue: true, queued: false, error: 'queue-removed' }, true],
+  ['an adopted queue entry at the new head', { ok: false, merged: false, queue: true, queued: false, error: 'head-moved', adopted: { head: 'abc', entryId: 'e1' } }, false],
+  ['a re-queue that is due (queue-sweep re-queues it)', { ok: false, merged: false, queue: true, queued: false, error: 'requeue-due' }, false],
+  ['an unreadable queue state', { ok: false, merged: false, queue: true, queued: null, error: 'queue-unreadable' }, false],
+]) {
+  test(`undoStackedUnlessMerged: ${name}: ${rolledBack ? 'children go back' : 'children stay on the base'}`, () => {
+    let called = 0;
+    undoStackedUnlessMerged({ ...output, retargeted: [31] }, () => { called += 1; return []; });
+    assert.equal(called, rolledBack ? 1 : 0);
   });
 }

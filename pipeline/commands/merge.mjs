@@ -371,6 +371,8 @@ export const run = guarded(async (argv, ctx) => {
       }
 
       // 3c. #711: PRs stacked on this one move to its base first, so the merge and the branch delete neither close nor strand them.
+      // The merge command is built (strict fill: it throws on an unknown placeholder) BEFORE anything moves, so a throw there leaves every stacked PR where it was.
+      const command = queue.on ? null : fill(config.merge.command, { pr: String(pr), sha: gate.head }, { strict: true });
       const stack = retargetStacked({ gh, pr });
       if (stack.problem) return refuse('pre-merge', [stack.problem]);
       retargeted.push(...stack.retargeted);
@@ -381,7 +383,6 @@ export const run = guarded(async (argv, ctx) => {
 
       // 4. Merge with the approved head (fill is strict: a missing {sha} throws instead of merging whatever head exists).
       const { waitMs, pollMs } = mergeTiming(config, ctx.env ?? process.env);
-      const command = fill(config.merge.command, { pr: String(pr), sha: gate.head }, { strict: true });
       // The project command (eaglewatch: scripts/merge-pr.mjs) spawns gh itself: give it the dir gh() would have found.
       const ran = await runShellAsync(command, { cwd: root, env: envWithGhDir(ctx.env), timeoutMs: (config.merge.wait_minutes + 5) * 60_000, onStart: track.started });
       track.ended();
@@ -412,7 +413,7 @@ export const run = guarded(async (argv, ctx) => {
       if (abandoned.merged) return merged(abandoned.mergeSha, { note: 'the PR merged while auto-merge was being disabled', autoMergeDisabled: abandoned.autoMergeDisabled });
 
       const { autoMergeDisabled } = abandoned;
-      const failure = { merged: false, autoMergeDisabled, commandExitCode: ran.code, commandOutput };
+      const failure = { merged: false, autoMergeDisabled, prState: abandoned.state ?? null, ...(abandoned.readError ? { readError: abandoned.readError } : {}), commandExitCode: ran.code, commandOutput };
       const behindHold = queuedBehindOf(config, ran);
       if (behindHold) return holdRefuse(queuedBehindRefusal(behindHold), failure);
       if (ran.code !== 0) {
@@ -593,9 +594,10 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
   }
 
   // `running.pid` (hold lift only) is the merge command's process id while it runs: a signal kills that group and disarms auto-merge before the label goes back.
+  // Built (strict fill: it throws on an unknown placeholder) before the hold is lifted or any stacked PR moves, so a throw leaves everything where it was.
+  const command = queue.on ? null : fill(config.merge.command, { pr: String(pr), sha: head }, { strict: true });
   const mergeAndWait = async (running = {}) => {
     const { waitMs, pollMs } = mergeTiming(config, ctx.env ?? process.env);
-    const command = fill(config.merge.command, { pr: String(pr), sha: head }, { strict: true });
     const ran = await runShellAsync(command, { cwd: root, env: envWithGhDir(ctx.env), timeoutMs: (config.merge.wait_minutes + 5) * 60_000, onStart: (pid) => { running.pid = pid; track.started(pid); } });
     running.pid = undefined; // (gone: its pid may be reused)
     track.ended();
@@ -616,7 +618,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
     if (outcome.state === 'merged') return merged(outcome.mergeSha, classifyMergeCommand(ran));
     const abandoned = await abandonMerge({ gh, pr, cwd: root, env: ctx.env, pollMs });
     if (abandoned.merged) return merged(abandoned.mergeSha, { note: 'the PR merged while auto-merge was being disabled', autoMergeDisabled: abandoned.autoMergeDisabled });
-    const failure = { merged: false, mode: 'owner-go', head, behind: live.behind ?? null, autoMergeDisabled: abandoned.autoMergeDisabled, commandExitCode: ran.code, commandOutput };
+    const failure = { merged: false, mode: 'owner-go', head, behind: live.behind ?? null, autoMergeDisabled: abandoned.autoMergeDisabled, prState: abandoned.state ?? null, ...(abandoned.readError ? { readError: abandoned.readError } : {}), commandExitCode: ran.code, commandOutput };
     const behindHold = queuedBehindOf(config, ran);
     if (behindHold) return holdRefuse(queuedBehindRefusal(behindHold), failure);
     // #567: set here, never after withHoldLifted (it spreads this output and adds the hold fields): a lifted or recovered hold means a fresh "merge" is needed, so no retryable.
