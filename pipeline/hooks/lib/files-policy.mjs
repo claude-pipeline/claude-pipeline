@@ -4615,15 +4615,16 @@ const onlyTerminalConsumers = (cmds, c) => {
 // no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
 const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 // #1457: the process-substitution test for a word list judged after quote removal sees a quoted literal `'=('` as zsh `=(…)`; this reads the command's own still-quoted text instead. Only a word the plain test already flags can be cleared, and only when no `<(` / `>(` / `=(`
-// is left once every single- or double-quoted body is blanked. Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
+// is left once every single- or double-quoted body is blanked (#1476: a backslash inside single quotes is literal, inside double quotes it escapes the next character). Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
 const PROC_SUB_WORD = /[<>]\(|=\(/;
 const procSubFlagged = (d) => {
   if (!d.argv.some((w) => PROC_SUB_WORD.test(w))) return false;
   const raw = d.raw;
-  if (typeof raw !== 'string' || !raw || raw.includes('\\') || /\$['"]/.test(raw)) return true;
+  if (typeof raw !== 'string' || !raw || /\$['"]/.test(raw)) return true;
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
     const q = raw[i];
+    if (q === '\\') return true; // (#1476: a backslash OUTSIDE quotes; inside single quotes it is a literal and inside double quotes the body loop below steps over `\x`)
     if (q !== "'" && q !== '"') { out += q; continue; }
     let j = i + 1;
     while (j < raw.length && raw[j] !== q) {

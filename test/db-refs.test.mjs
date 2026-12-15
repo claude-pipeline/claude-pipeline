@@ -325,6 +325,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=('",
     "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"=(\"",
     "{ cat patterns; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '<(' -e '>('",
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F 'C:\\tmp=('", // #1476: a backslash inside single quotes is a literal, not an escape (catches the blanket backslash refusal)
+    "{ cat a; cat b; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"a\\\"=(\"", // #1476: an escaped quote inside double quotes does not end the string, so the `=(` after it is still quoted (catches a scan that ends the string at the escaped quote)
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -733,6 +735,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' <(sh)",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F '=(' =\\(cmd)",
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F $'=(' =(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F 'C:\\tmp=(' =\\(cmd)", // #1476: a backslash OUTSIDE quotes still flags, next to a literal one inside single quotes
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F 'a' \\=(cmd)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"a\\\"\" =(cmd)", // #1476: an escaped quote inside double quotes does not end the string, and the unquoted =( after it is still flagged
     "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git diff | grep -F \"$(echo =(sh))\"",
     // #1448 R1-S1: an unquoted group after a terminal-only search keeps the refusal
     "git grep -h -o -F 'pipeline protect --apply' docs && { sh out; }",
