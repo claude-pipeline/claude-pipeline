@@ -1235,6 +1235,8 @@ export const asciiLine = (s, max) => {
 const issueNumber = (issue) => /\/issues\/(\d{1,9})$/.exec(typeof issue === 'string' ? issue : issue?.url ?? '')?.[1] ?? null;
 // The "why" of a row. A deferral Claude's CLI wrote says what happened in the CLI's own words (never the agent's reason, which stays in the state and the triage
 // comment): who accepted the fix, that it is out of this merge, and the issue. Anything else, and a deferral the owner re-ruled, shows the final's reason.
+// Is the why cell the final's own reason (free text), as opposed to words the CLI wrote from fields a redacted copy keeps?
+const whyIsReason = (item) => !(isOwnerDeferral(item) || isPostMaxFinal(item) || (isRoundCapDeferral(item) && isDeferralFinal(item)));
 function rowWhy(item) {
   if (isOwnerDeferral(item)) {
     const issue = issueNumber(item.followupIssue);
@@ -1276,14 +1278,15 @@ export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound put
 export const RULING_TEXT_KEY = 'rulingText';
 const HEX64 = /^[0-9a-f]{64}$/;
 const isRulingItem = (i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i));
-const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || v === STAND_IN);
+export const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || v === STAND_IN);
 // The stamp is read only for an item of a REDACTED state whose free text is actually gone: a full state (or an item that still has its text) always recomputes, so a hand-set stamp cannot spoof a row.
 const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEXT_KEY] === 'string' && HEX64.test(item[RULING_TEXT_KEY]) && textGone(item) ? item[RULING_TEXT_KEY] : null);
-function rowTextDigest(item, redacted) {
-  return stampOf(item, redacted) ?? createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`])).digest('hex');
-}
-// What redactRound writes on an item before its text is replaced: the row text digest of a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
-export const rulingTextStamp = (item) => (isRulingItem(item) ? rowTextDigest(item, true) : undefined);
+// What redaction removes from a row, and only that: the content digest, the title cell and, when the why cell is the final's own reason, that reason. A why the CLI wrote from retained fields (issue number, who
+// accepted, round, limit, fix head) is not in it: the row digest hashes it from the live item, so a copy that changes one of them changes the digest.
+const removedText = (item) => createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null])).digest('hex');
+const rowTextDigest = (item, redacted) => createHash('sha256').update(JSON.stringify([stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX)])).digest('hex');
+// What redactRound writes on an item before its text is replaced: the digest of the text redaction removes from a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
+export const rulingTextStamp = (item) => (isRulingItem(item) ? removedText(item) : undefined);
 
 // -> { rows: [line], count }. Sorted by id; a by:'cache' copy is skipped when an item with the same fingerprint is already listed (a ruling
 // that was carried into later rounds is one dismissal, not several).

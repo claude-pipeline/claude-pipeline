@@ -19,7 +19,7 @@ import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, saveS
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
-import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
+import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, redactRound, reviewLockName } from '../pipeline/lib/review-context.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
 import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
@@ -1170,6 +1170,19 @@ test('rulingsRowDigest: a full state ignores a stamp, also inside a state marked
   assert.equal(rulingsRowDigest({ ...stamped, redacted: true }), rulingsRowDigest(full), 'a stamp on an item that still has its text is not read either');
   assert.deepEqual(rulingsInventory(stamped), rulingsInventory(full));
   assert.equal(rulingsStandOnStamps({ ...stamped, redacted: true }), false, 'no stamp is stood on while the text is there');
+});
+
+test('rulingsRowDigest: the retained fields of a deferral row (issue number) stay bound to the digest of a redacted copy (#1458)', () => {
+  // Catches: a restored shortened copy showing another follow-up issue in the owner-go Rulings block while the original marker still matches.
+  const deferred = (issue) => ruled('R1-S1', { bucket: 'SUGGESTION', category: 'maintainability', title: 'a title', followupIssue: { url: `https://github.com/acme/widgets/issues/${issue}` },
+    final: decided({ decision: 'FOLLOW-UP', by: 'owner', reason: 'owner defers', ownerQuote: 'R1-S1: follow-up', ruledAt: 'later', ownerDeferral: { accepted: 'arbiter', ruledAt: 'later' }, overruled: decided({ by: 'arbiter' }) }) });
+  const full = mk([deferred(41)]);
+  const rounds = full.rounds.map((r) => redactRound(r));
+  const restored = { ...full, redacted: true, rounds };
+  assert.equal(rulingsRowDigest(restored), rulingsRowDigest(full), 'a restored copy still reproduces the full state');
+  assert.equal(rulingsStandOnStamps(restored), true);
+  const other = { ...restored, rounds: restored.rounds.map((r) => ({ ...r, items: r.items.map((i) => ({ ...i, followupIssue: { url: 'https://github.com/acme/widgets/issues/42' } })) })) };
+  assert.notEqual(rulingsRowDigest(other), rulingsRowDigest(full), 'another issue number changes the digest');
 });
 
 // ---- eligibility (E7, E9) --------------------------------------------------------------------------
