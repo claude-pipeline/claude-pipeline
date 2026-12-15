@@ -206,7 +206,7 @@ function realResolve(p, api, depth = 0, budget = null) {
   let cur = p;
   const tail = [];
   for (let i = 0; i < 256; i++) {
-    if (i > 0 && budget) checkDeadline(budget);
+    if ((i > 0 || depth > 0) && budget) checkDeadline(budget); // (R2-S1 of #1483: and at each dangling-link hop)
     // (existsSync answers false for anything it cannot stat; one that throws is a broken lookup and is not read as "missing")
     if (api.existsSync(cur)) {
       // realpath fails only where the OS refuses the access too (a symlink loop, EACCES, a too-long name): the lexical path is judged
