@@ -2706,7 +2706,7 @@ function startupValues(cmd, cmds, name, env, inherited, keepEmpty = false) {
   if (own !== undefined && (own !== '' || keepEmpty)) return [own];
   const out = new Set(inherited(name));
   for (const c of cmds) {
-    if (!c.argv.length) { if (Object.hasOwn(c.env, name)) out.add(c.env[name]); continue; }
+    if (!c.argv.length) { if (Object.hasOwn(c.env, name)) out.add(c.env[name]); for (const v of c.envEarlier?.[name] ?? []) out.add(v); continue; }
     if (!VAR_DECLS.has(base(c.argv[0]))) continue;
     for (const w of c.argv.slice(1)) {
       const m = ASSIGN_RE.exec(w);
@@ -4326,10 +4326,11 @@ class Parser {
       return emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
     }
     const repeated = new Set(); // (R1-B2: a name assigned twice by the prefixes of ONE command keeps its last value in env, but zsh reads the earlier one in the later (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): collectAssignments makes it unsure)
+    const earlier = {}; // (#1503: the values a repeated name held before its last assignment, for a line of bare assignments only)
     for (; i < words.length; i++) {
       const a = assignOf(words[i]);
       if (!a) break;
-      if (Object.prototype.hasOwnProperty.call(env, a[0])) repeated.add(a[0]);
+      if (Object.prototype.hasOwnProperty.call(env, a[0])) { repeated.add(a[0]); (earlier[a[0]] ??= []).push(env[a[0]]); }
       setEnv(env, a[0], a[1]);
     }
     for (let k = 0; k < words.length; k++) {
@@ -4338,7 +4339,17 @@ class Parser {
       const a = assignOf(words[k]);
       if (a && words[k].subs.length && (i >= words.length || k > i)) noteVarFeeds(this.ctx, a[0], words[k].subs);
     }
-    if (i >= words.length) return Object.keys(env).length ? emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose) : null;
+    if (i >= words.length) {
+      if (!Object.keys(env).length) return null;
+      // (#1503: a line of bare assignments only, `PATH=./tools:$PATH PATH=$PATH`, runs them left to right, so the later value can hold the earlier one (`$PATH` is `./tools:…` by then):
+      // the repeated name is marked as on a command's prefixes, and its earlier values are kept for startupValues, which reads every value a bare assignment gives)
+      const bare = emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
+      if (bare && repeated.size) {
+        Object.defineProperty(bare, 'envRepeated', { value: repeated, enumerable: false });
+        Object.defineProperty(bare, 'envEarlier', { value: earlier, enumerable: false });
+      }
+      return bare;
+    }
     // brace expansion: {a,b} in an unquoted word becomes several words (assignment words before the command are exempt)
     const argv = [];
     for (const w of words.slice(i)) {

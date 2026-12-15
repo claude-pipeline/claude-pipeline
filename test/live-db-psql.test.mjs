@@ -786,3 +786,23 @@ test('unquotedNamedFd skips a real trailing comment to its line end and still co
   assert.equal(unquotedNamedFd("echo '{a}' # first\\\n# note\necho {fd}>f"), true);
   assert.equal(unquotedNamedFd('echo {fd}\\\n>f'), true);
 });
+
+test('#1547: a gh lookup\'s search text and the program text of perl / ruby are data; a family name in that text, or any other gh form that names one, is still refused', () => {
+  // Failure caught: a GitHub search that only names psql, and a `perl -0pi -e 's/\*\*X/…/'` note edit (the `**` read as a glob that could match a pg_* program), were refused as live-database lines.
+  for (const line of [
+    'gh issue list -R o/r --search "psql perl in:title,body"',
+    'gh pr list --search "pg_dump in:body"',
+    "gh search issues 'psql guard' -R o/r",
+    "perl -0pi -e 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md",
+    "perl -pe 's/\\*\\*x/y/' notes.md",
+    "ruby -ne 'puts $_ if /\\*\\*x/' notes.md",
+  ]) mustAllow(line);
+  for (const line of [
+    "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
+    'gh api repos/o/r --search psql', // only the listed read-only lookups are data
+    'gh codespace ssh -- psql -h prod',
+    'PGHOST=prod gh issue list --search psql',
+    'gh issue list --search psql && psql -h prod',
+    'perl -e 1 && /opt/pg/bin/* -h prod', // a glob in a program position is still read
+  ]) mustRefuse(line);
+});

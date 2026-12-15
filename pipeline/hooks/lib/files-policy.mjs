@@ -3836,7 +3836,8 @@ const MAX_CARRIED_TOKENS = 20_000;
 // (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
 const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
-const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
+// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too)
+const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*)case\s`, 'y');
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
 // (#1520: a `case` followed by `)` or `|` has no word to test, so it opens no case: in bash and zsh it is a case PATTERN (`case )`, `( case )`, `case | other)`) and as a command a syntax error.
 // `at` is the index just after the word `case`. #1544 R1-B1/B2/F1: likewise an `esac` after a single `|` or an opening `(` closes no case: it is a pattern (`case | esac)`, `( esac )`), and

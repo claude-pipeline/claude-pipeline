@@ -717,6 +717,9 @@ const isInlineProgram = (words, i) => {
   if (n === 'node') return ['-e', '--eval', '-p', '--print'].includes(words[i - 1]) || /^--(?:eval|print)=/.test(words[i]);
   return /^python(?:\d+(?:\.\d+)?)?$/.test(n) && words[i - 1] === '-c';
 };
+// (#1547: the program text of `perl` / `ruby` `-e|-E` (or a switch cluster ending in it, `-pe`, `-lne`): its words are code, so a `*` in it is no glob that could match a family name
+// (`perl -0pi -e 's/\*\*X/Y/' notes.md`); a family name written in it is still refused, as the docs/cli.md residual says)
+const isScriptText = (words, i) => ['perl', 'ruby'].includes(commandName(words[0])) && /^-[npaslw]*[eE]$/.test(words[i - 1] ?? '');
 const NESTED_UNREAD = 'a quoted command string the guard could not read whole';
 const MAX_REPARSE_DEPTH = 2;
 
@@ -1100,6 +1103,9 @@ function dockerPsqlRefusal(c, x, p) {
 // (read-only helpers: `cd docs && rg …`, `rg … | sort | uniq`; runsProgram, which pgDataOnly applies, already refuses `sort -o` and its program options; `uniq IN OUT` writes OUT, so it is checked here)
 const PG_DATA = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'which', 'type', 'echo', 'printf', 'cat', 'head', 'tail', 'wc', 'ls', 'cd', 'pwd', 'cut', 'tr', 'sort', 'uniq']);
 const PG_DATA_GIT = new Set(['commit', 'grep', 'log', 'show', 'diff', 'status', 'blame', 'ls-files']);
+// (#1547: gh's read-only lookups print what GitHub holds; their words (a `--search` string, a search query) are text sent to GitHub, never a program here)
+const PG_DATA_GH = { issue: ['list', 'view', 'status'], pr: ['list', 'view', 'status'], search: ['issues', 'prs', 'code', 'commits', 'repos'] };
+const ghLookup = (argv) => argv[0] === 'gh' && (PG_DATA_GH[argv[1]] ?? []).includes(argv[2]);
 // uniq [INPUT [OUTPUT]]: a second operand is a file it writes (line-writes.mjs reads it the same way); -f / -s / -w and their long spellings (a unique prefix too) take a value; after `--` or the first operand every word is an operand
 const UNIQ_LONG_VAL = ['skip-fields', 'skip-chars', 'check-chars'];
 const uniqWrites = (args) => {
@@ -1145,7 +1151,8 @@ const laterPgWord = (w) => {
 const PG_CATALOG = /^pg_(?:catalog|toast\w*|temp\w*|stat_\w+|statio_\w+|class|namespace|attribute|type|proc|index|indexes|roles|user|database|tables|views|settings|extension|constraint|trigger|policies|authid|depend|description|sequence|sequences|statistic|locks|matviews|shadow|am|amop|operator|opclass|collation|language|inherits|enum|range|available_\w+|prepared_\w+|replication_\w+|publication\w*|subscription\w*|foreign_\w+|cursors|timezone_\w+|file_settings|hba_file_rules)$/i;
 const laterPgValue = (v) => { const s = String(v).replace(/^!/, '').trim(); return !PG_CATALOG.test(s) && laterPgWord(s); };
 // the value after any NAME= or --option= of a command that is not data-only (`--rsh=pg_repack`, `-oProxyCommand=pgloader`, `SHELL=pgloader`); a catalog name is no program
-const laterPgOpt = (w) => laterPgWord(w) || globPg(w, 2) || (/^[^=\s]+=/.test(String(w)) && laterPgValue(String(w).slice(String(w).indexOf('=') + 1)));
+// (glob = false: the word is program text (see isScriptText), which no shell expands: only a visible name counts there)
+const laterPgOpt = (w, glob = true) => laterPgWord(w) || (glob && globPg(w, 2)) || (/^[^=\s]+=/.test(String(w)) && laterPgValue(String(w).slice(String(w).indexOf('=') + 1)));
 const envPg = (c) => Object.values(c.env ?? {}).some(laterPgValue); // PAGER=pg_repack, GIT_SSH_COMMAND='pgloader x'
 // heads whose operands are data (git add / switch, mkdir, rm, gh …), but not find / make, which can run a word
 // (`gh codespace ssh -- pg_repack`, `gh extension exec …` run the words after them: no exemption there)
@@ -1156,7 +1163,7 @@ const pgDataOnly = (c, plain) => {
   const w = c.argv[0];
   if (w === 'uniq' && uniqWrites(c.argv.slice(1))) return false;
   if (w === 'command' && /^-[pP]*[vV]$/.test(c.argv[1] ?? '')) return true; // a lookup (`command -v psql`), the same shape files-policy reads
-  return PG_DATA.has(w) || (w === 'git' && PG_DATA_GIT.has(c.argv[1]));
+  return PG_DATA.has(w) || (w === 'git' && PG_DATA_GIT.has(c.argv[1])) || ghLookup(c.argv);
 };
 // sed runs a program with its `e` command (`1e psql -h x`, `e psql`, `\%x%e psql`) and the `e` flag of `s` (`s|a|psql -h x|e`): every word that can be the script is read (see sedScripts), never the option words (`-e` itself); over-reads: a stray ` e ` in a pattern, a file named `e`
 const SED_E_CMD = /(?:^|[^A-Za-z_])e(?:[\s;}]|$)/;
@@ -1739,7 +1746,7 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     if (envPg(c)) return true;
     const runs = runsProgram(c); // once per command, not per word
     const words = [...c.argv, ...typedWords(c)];
-    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && words.some((w) => laterPgOpt(w));
+    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && words.some((w, i) => laterPgOpt(w, !(i < c.argv.length && isScriptText(c.argv, i))));
   });
   const sdb = SDB_TEXT.test(seen);
   if (!token && !sdb) return null;
@@ -1789,7 +1796,7 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     const dataOps = !runs && dataOperands(argv);
     for (const [i, w] of words.entries()) {
       if (i < own.length && isInlineProgram(own, i)) continue;
-      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w)))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
+      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w, !(i < own.length && isScriptText(own, i)))))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
     }
   }
   return null;

@@ -476,6 +476,11 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
   for (const cmd of ['PATH=./tools:$PATH PATH=$PATH gh pr checks 1', 'PATH=$PATH gh pr view 1 && PATH=./tools:$PATH PATH=$PATH gh pr checks 1']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
+  // #1503: the same two assignments as a line of their own run left to right too (`./tools` stays first on PATH, so `gh` is ./tools/gh): the lookup was given only the last value, `$PATH`, and allowed it;
+  // it now reads the earlier one as `PATH=./tools:$PATH; PATH=$PATH; gh …` is read (refused when tools/gh exists, as a single bare `PATH=./tools:$PATH; gh …` is)
+  const withTool = fakeFs(GIT_ROOT, { 'tools/gh': '#!/bin/sh\n' }, [...DIRS, 'tools']);
+  for (const cmd of ['PATH=./tools:$PATH PATH=$PATH; gh pr checks 1', 'PATH=./tools:$PATH; PATH=$PATH; gh pr checks 1']) assert.equal(gitOf(cmd, withTool).decision, 'deny', cmd);
+  assert.equal(gitOf('PATH=/opt/homebrew/bin:$PATH; gh pr checks 1', withTool).decision, 'allow');
   // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
   for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
