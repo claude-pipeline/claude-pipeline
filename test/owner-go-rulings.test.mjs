@@ -307,6 +307,22 @@ test('review-complete: a local item with text that does not hash to the stamp th
   assert.equal(ok.ok, true, ok.detail);
 });
 
+// Catches: a copy published before stamps existed (stand-ins, no stamp) whose stand-in title was rewritten locally (redactedHash recomputed, fullHash kept) passing with a re-issued marker; the genuine full checkout passes.
+test('review-complete: a local item with text against an unstamped redacted copy passes only when the local rounds are the full state it was made from', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const legacy = restoredOf(w.st);
+  delete legacy.rounds[0].items[0].rulingText;
+  legacy.redactedHash = sha256(canonicalJson(legacy.rounds));
+  const rewritten = structuredClone(legacy);
+  rewritten.rounds[0].items[0].title = 'a rewritten title';
+  rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
+  saveState(w.repo.dir, rewritten);
+  refusal(await w.check(gh(covers(w, { state: legacy, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), /holds a different text or stamp than the PR for R1-B1/);
+  saveState(w.repo.dir, w.st);
+  const ok = await w.check(gh(covers(w, { state: legacy })));
+  assert.equal(ok.ok, true, ok.detail);
+});
+
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });
   const r = await none.check(gh([]));

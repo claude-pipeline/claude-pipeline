@@ -26,6 +26,7 @@ import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
 import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
+import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
 import { readReviewGate } from './model-floor.mjs';
@@ -1064,9 +1065,10 @@ const stripRulings = ({ rulings, substitute, ...rest }) => rest;
 const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refusal: null });
 const substituteOf = (state, gate) => ({ digest: substituteDigest(state), line: substituteItemLine(state), count: substituteInventory(state).length, refusal: substituteRefusal(state, gate) });
 // #1458: items of `local` that differ from the published item (same round and id) in what a Rulings row shows. Where the PR holds the item WITH its text, any difference in that text (a stand-in, a kept file
-// path beside a replaced title, any rewritten text) is listed; where the PR holds it without text, a different stamp is, and so is local text that does not hash to the published stamp. A restored redacted copy holds exactly the published stand-in items, so it is never listed.
+// path beside a replaced title, any rewritten text) is listed; where the PR holds it without text, a different stamp is, and so is local text that does not hash to the published stamp (no stamp: that is not the full state the copy was made from). A restored redacted copy holds exactly the published stand-in items, so it is never listed.
 const rowTextOf = (i) => JSON.stringify([i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason]);
 const shortenedAgainst = (local, published) => {
+  const sameAsFull = sha256(canonicalJson(local.rounds ?? [])) === published?.fullHash; // the local rounds are the full state the copy was made from
   const held = new Map();
   for (const r of published?.rounds ?? []) for (const i of r.items ?? []) held.set(`${r.n}:${i.id}`, i);
   return (local.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => {
@@ -1075,7 +1077,9 @@ const shortenedAgainst = (local, published) => {
     if (!textGone(h)) return rowTextOf(i) !== rowTextOf(h);
     // The PR holds the item as stand-ins: a local item without text must carry its stamp; one WITH text (the genuine full checkout) must hash to it, or its title / reason was rewritten.
     if (textGone(i)) return h[RULING_TEXT_KEY] !== i[RULING_TEXT_KEY];
-    return /^[0-9a-f]{64}$/.test(String(h[RULING_TEXT_KEY])) && rulingTextStamp(i) !== h[RULING_TEXT_KEY];
+    if (/^[0-9a-f]{64}$/.test(String(h[RULING_TEXT_KEY]))) return rulingTextStamp(i) !== h[RULING_TEXT_KEY];
+    // No stamp (a copy published before stamps existed): the text of a ruling item can only be vouched for by the full state's own hash.
+    return rulingTextStamp(i) !== undefined && !sameAsFull;
   }).map((i) => i.id));
 };
 const rulingsOf = (state) => {
