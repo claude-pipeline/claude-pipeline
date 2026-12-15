@@ -24,7 +24,7 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
@@ -1065,7 +1065,7 @@ const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refu
 const substituteOf = (state, gate) => ({ digest: substituteDigest(state), line: substituteItemLine(state), count: substituteInventory(state).length, refusal: substituteRefusal(state, gate) });
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1110,7 +1110,10 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     if (m.record.stateHash === 'none') return `the review-complete comment carries no review-state hash (written by an older pipeline), so it cannot show it covers this state: ${RUN}`;
     if (!sameAsPublished(p, local)) return `the review state on this machine differs from the one published on the PR: ${RUN} (it publishes this copy first), or restore the published one with \`pipeline state show --pr ${pr}\``;
     if (m.record.stateHash !== mine || m.record.rounds !== local.rounds.length) return `the review-complete comment was issued for another review state (${short(m.record.stateHash)} with ${m.record.rounds} round(s) there, ${short(mine)} with ${local.rounds.length} now: the state was republished or changed after it): ${RUN}`;
-    if (m.record.rulingsDigest !== rulings.digest) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
+    // #1458: a restored REDACTED copy (its rows stand on stamps) cannot rebuild the rows rulingsDigest hashes; there, and only there, a marker that carries rulingsRowDigest is compared on that. A full state
+    // never passes on it: its own rulingsDigest must match. A marker without the field (written before it) fails closed on a restored copy exactly as before.
+    const rowsMatch = rulings.onStamps && m.record.rulingsRowDigest !== undefined && m.record.rulingsRowDigest === rulings.rowDigest;
+    if (m.record.rulingsDigest !== rulings.digest && !rowsMatch) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
     // The substitute reviews (a Claude stand-in for Codex) the marker vouches for are the ones the state holds now: a substitute round or second review added at the same head changes the digest.
     if ((m.record.substituteDigest ?? 'none') !== sub.digest) return `the review-complete comment does not carry the current substitute reviews (${(m.record.substituteDigest ?? 'none') === 'none' ? 'none' : short(m.record.substituteDigest)} there, ${sub.digest === 'none' ? 'none' : short(sub.digest)} now): ${RUN}`;
     return null;

@@ -20,7 +20,7 @@ import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
 import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
-import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
+import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
 import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
 
@@ -1117,9 +1117,7 @@ test('rulingsDigest / rulingsBlock: none when empty, otherwise the digest of the
   assert.equal(rulingsBlock(empty), '');
   const s = mk([ruled('R1-B2'), ruled('R1-B1')]);
   const { rows } = rulingsInventory(s);
-  // #1458: the digest hashes one digest per row (head fields + the digest of the row's text), not the row text, so a redacted copy can carry the text part; a changed row text still changes it
-  assert.match(rulingsDigest(s), /^[0-9a-f]{64}$/);
-  assert.notEqual(rulingsDigest(change(s, 'R1-B1', { title: 'another title' })), rulingsDigest(s), 'the title is part of the row');
+  assert.equal(rulingsDigest(s), sha256(rows.join('\n')));
   assert.equal(rulingsBlock(s), [`Rulings ${rulingsDigest(s).slice(0, 12)}`, ...rows].join('\n'));
   assert.notEqual(rulingsDigest(change(s, 'R1-B1', { final: decided({ decision: 'FOLLOW-UP', by: 'arbiter' }) })), rulingsDigest(s), 'a changed decision changes the digest');
 });
@@ -1141,33 +1139,37 @@ const publishRedacted = (t, full) => {
 };
 const fullWithRulings = () => mk([ruled('R1-B1', { title: `${SECRET_TITLE} one`, final: decided({ decision: 'REJECT', by: 'arbiter', reason: 'reason one' }) }), ruled('R1-B2', { title: 'other title', detail: 'other detail' })]);
 
-test('rulingsDigest: a redacted copy restored from the PR gives the digest review-complete recorded for the full state (#1458)', (t) => {
+test('rulingsRowDigest: a redacted copy restored from the PR gives the digest review-complete recorded for the full state (#1458)', (t) => {
   const full = fullWithRulings();
   const restored = publishRedacted(t, full);
-  assert.equal(rulingsDigest(restored), rulingsDigest(full));
+  assert.equal(rulingsRowDigest(restored), rulingsRowDigest(full));
+  assert.notEqual(rulingsDigest(restored), rulingsDigest(full), 'rulingsDigest keeps its old definition: the rows of the copy are the stand-ins');
+  assert.equal(rulingsStandOnStamps(restored), true);
+  assert.equal(rulingsStandOnStamps(full), false);
   assert.equal(reviewContentHash(restored), reviewContentHash(full), 'the stamp does not change what the copy hashes as (fullHash)');
   assert.ok(!JSON.stringify(full).includes('rulingText'), 'redacting never stamps the full local state');
 });
 
-test('rulingsDigest: a redacted copy whose stamp was altered, or whose ruling changed, no longer matches (fails closed) (#1458)', (t) => {
+test('rulingsRowDigest: a redacted copy whose stamp was altered, or whose ruling changed, no longer matches (fails closed) (#1458)', (t) => {
   const full = fullWithRulings();
   const restored = publishRedacted(t, full);
   const tampered = structuredClone(restored);
   tampered.rounds[0].items[0].rulingText = H('e');
-  assert.notEqual(rulingsDigest(tampered), rulingsDigest(full), 'a changed stamp changes the digest');
+  assert.notEqual(rulingsRowDigest(tampered), rulingsRowDigest(full), 'a changed stamp changes the digest');
   const stripped = structuredClone(restored);
   delete stripped.rounds[0].items[0].rulingText;
-  assert.notEqual(rulingsDigest(stripped), rulingsDigest(full), 'a missing stamp is not read as the full row');
+  assert.notEqual(rulingsRowDigest(stripped), rulingsRowDigest(full), 'a missing stamp is not read as the full row');
   const flipped = change(restored, 'R1-B1', { final: { ...restored.rounds[0].items[0].final, decision: 'FOLLOW-UP' } });
-  assert.notEqual(rulingsDigest(flipped), rulingsDigest(full), 'the decision is still read from the copy, the stamp only stands in for the text');
+  assert.notEqual(rulingsRowDigest(flipped), rulingsRowDigest(full), 'the decision is still read from the copy, the stamp only stands in for the text');
 });
 
-test('rulingsDigest: a full state ignores a stamp, also inside a state marked redacted when the item still has its text (#1458)', () => {
+test('rulingsRowDigest: a full state ignores a stamp, also inside a state marked redacted when the item still has its text (#1458)', () => {
   const full = fullWithRulings();
   const stamped = change(full, 'R1-B1', { rulingText: H('e') });
-  assert.equal(rulingsDigest(stamped), rulingsDigest(full), 'a hand-set stamp on a full local state is not read');
-  assert.equal(rulingsDigest({ ...stamped, redacted: true }), rulingsDigest(full), 'a stamp on an item that still has its text is not read either');
+  assert.equal(rulingsRowDigest(stamped), rulingsRowDigest(full), 'a hand-set stamp on a full local state is not read');
+  assert.equal(rulingsRowDigest({ ...stamped, redacted: true }), rulingsRowDigest(full), 'a stamp on an item that still has its text is not read either');
   assert.deepEqual(rulingsInventory(stamped), rulingsInventory(full));
+  assert.equal(rulingsStandOnStamps({ ...stamped, redacted: true }), false, 'no stamp is stood on while the text is there');
 });
 
 // ---- eligibility (E7, E9) --------------------------------------------------------------------------

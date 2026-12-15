@@ -15,10 +15,10 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { arbiterItem, claudeItem, comment, markerBody, publishedComments, rulingState } from './helpers/rulings-world.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
 import { evaluateOwnerGo, localContentHash, reviewCheck, reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
-import { rulingsBlock } from '../pipeline/lib/triage.mjs';
+import { rulingsBlock, rulingsDigest, rulingsRowDigest } from '../pipeline/lib/triage.mjs';
 import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, loadState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
-import { withReviewLock } from '../pipeline/lib/review-context.mjs';
+import { canonicalJson, redactRound, sha256, withReviewLock } from '../pipeline/lib/review-context.mjs';
 import { assertPublishedHistory, pastRoundHistoryProblem, readPublished, reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
@@ -233,6 +233,31 @@ test('review-complete (owner-go site): a proven Opus round with no earlier Fable
   Object.assign(w.st.rounds[0], { fableRequired: true, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { 'claude-opus-5-5': 1 } } });
   saveState(w.repo.dir, w.st);
   refusal(await w.check(), /Opus review before any Fable whole-PR review/);
+});
+
+// #1458: a fresh checkout restores the REDACTED copy of the review (the outbound scan refused the findings' text). Its rows are stand-ins, so only the row digest review-complete records beside
+// rulingsDigest can show the marker covers it. Catches: the owner's merge refused on such a checkout although nothing changed; and, the other way, a full state passing on the new field.
+const restoredOf = (full) => {
+  const rounds = full.rounds.map((r) => redactRound(r));
+  return { ...full, redacted: true, fullHash: reviewContentHash(full), redactedHash: sha256(canonicalJson(rounds)), rounds };
+};
+const covers = (w, over = {}) => w.published({ state: over.state ?? w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...over.marker } });
+test('review-complete: a full state passes on rulingsDigest, with or without the row digest in the marker; the row digest never lets a mismatching full state pass', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const ok = await w.check(gh(covers(w, { marker: { rowDigest: 'none' } })));
+  assert.equal(ok.ok, true, ok.detail);
+  assert.equal((await w.check(gh(covers(w)))).ok, true, 'a marker that carries both');
+  refusal(await w.check(gh(covers(w, { marker: { digest: 'f'.repeat(64) } }))), /does not carry the current rulings/);
+});
+
+test('review-complete: a restored redacted copy passes on the row digest of a new marker, and is refused as before by a marker without it or with another one', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  saveState(w.repo.dir, restored);
+  const ok = await w.check(gh(covers(w, { state: restored })));
+  assert.equal(ok.ok, true, ok.detail);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { rowDigest: 'none' } }))), /does not carry the current rulings/);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { rowDigest: 'e'.repeat(64) } }))), /does not carry the current rulings/);
 });
 
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {

@@ -20,7 +20,7 @@ import { routeConfigFor } from '../lib/review-round.mjs';
 import { isSubstituteRound, loadState, lowerCapTo } from '../lib/state.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { noteReviewed } from '../lib/codex-usage.mjs';
-import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
+import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, rulingsRowDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
 import { verifyOwnerGrants } from '../lib/owner-grants.mjs';
 import { docsExemptFrom } from '../lib/docs-exempt.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../lib/review-marker.mjs';
@@ -124,8 +124,8 @@ export function reviewRecord(state, { contentHash, base, head, modelProofs, defa
     modelProofDigest: modelProofs.length > 0 ? createHash('sha256').update(JSON.stringify(modelProofs)).digest('hex') : null,
     // The review state this marker vouches for (the one just published): the owner-go check refuses a state republished after it.
     stateHash: reviewContentHash(state),
-    // Only when there are rulings, so the marker of an ordinary review is byte-identical to what it always was.
-    ...(rulings === 'none' ? {} : { rulingsDigest: rulings }),
+    // Only when there are rulings (rulingsRowDigest: the digest a restored redacted copy can reproduce, #1458), so the marker of an ordinary review is byte-identical to what it always was.
+    ...(rulings === 'none' ? {} : { rulingsDigest: rulings, rulingsRowDigest: rulingsRowDigest(state) }),
     // Only when a substitute reviewed (triage.mjs#substituteInventory): the final gate compares the digest with the live inventory.
     ...(substitute === null ? {} : { substitute, substituteDigest: substituteDigest(state) }),
   };

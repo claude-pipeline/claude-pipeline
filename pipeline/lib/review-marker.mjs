@@ -52,6 +52,8 @@ export function parseReviewRecord(body) {
   if (r.modelProofDigest !== null && !HASH.test(String(r.modelProofDigest))) return null;
   // Absent = 'none' (a marker written before rulings, or for a review with none); present must be a 64-hex digest.
   if (r.rulingsDigest !== undefined && !(typeof r.rulingsDigest === 'string' && HASH.test(r.rulingsDigest))) return null;
+  // Absent = a marker written before the field (#1458); present must be a 64-hex digest.
+  if (r.rulingsRowDigest !== undefined && !(typeof r.rulingsRowDigest === 'string' && HASH.test(r.rulingsRowDigest))) return null;
   // Absent = 'none' (a marker written before the field); present must be a 64-hex hash.
   if (r.stateHash !== undefined && !(typeof r.stateHash === 'string' && HASH.test(r.stateHash))) return null;
   // Absent = none; present: a 64-hex digest and a { rounds: [int], agents: [string], models: [string] } summary (both or neither).
@@ -68,6 +70,7 @@ export function parseReviewRecord(body) {
     contentHash: r.contentHash, base: r.base, head: r.head, rounds: r.rounds, codexModel: r.codexModel, modelProofDigest: r.modelProofDigest,
     rulingsDigest: r.rulingsDigest === undefined ? 'none' : r.rulingsDigest,
     stateHash: r.stateHash === undefined ? 'none' : r.stateHash,
+    ...(r.rulingsRowDigest === undefined ? {} : { rulingsRowDigest: r.rulingsRowDigest }),
     // (only when present, so the record of an ordinary review reads exactly as it always did; absent = 'none')
     ...(sub === undefined ? {} : { substituteDigest: r.substituteDigest, substitute: { rounds: [...sub.rounds], agents: [...sub.agents], models: [...sub.models] } }),
   };

@@ -1268,19 +1268,19 @@ export const isSameOnBase = (item) => typeof item?.final?.sameOnBase === 'string
 const isCriticalItem = (item) => item.bucket === 'BLOCKING' || SECURITY_CATEGORIES.includes(item.category);
 const byIdAsc = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-// The free text a ruling row is built from is hashed into ONE digest per row (`rowTextDigest`), and the rulings digest hashes those digests (not the row text), so the row of a REDACTED copy (#1424, reviewer text
-// replaced by stand-ins) can carry that digest instead of the text it no longer has (#1458): a restored copy then gives the digest review-complete recorded for the full state. The stamp stands in for the
-// TEXT parts only (content digest, title cell, why cell); id, decision, bucket, category and who ruled are read from the copy, so a changed ruling still changes the digest.
+// #1458: a REDACTED copy (#1424, reviewer text replaced by stand-ins) cannot rebuild the rows `rulingsDigest` hashes. So a second digest exists beside it, `rulingsRowDigest`: one digest per row (its head
+// fields and `rowTextDigest`, the digest of the text parts: content digest, title cell, why cell), hashed together. A redacted copy carries each ruling item's text digest as a stamp, so a restored copy
+// gives the same rulingsRowDigest as the full state it was made from. `rulingsDigest` itself is unchanged (markers recorded before this still match on the machine that has the full state); the final gate
+// compares the row digest only for a restored redacted copy that carries stamps. Id, decision, bucket, category and who ruled are read from the copy, so a changed ruling still changes it.
 export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was
 export const RULING_TEXT_KEY = 'rulingText';
 const HEX64 = /^[0-9a-f]{64}$/;
 const isRulingItem = (i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i));
 const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || v === STAND_IN);
 // The stamp is read only for an item of a REDACTED state whose free text is actually gone: a full state (or an item that still has its text) always recomputes, so a hand-set stamp cannot spoof a row.
+const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEXT_KEY] === 'string' && HEX64.test(item[RULING_TEXT_KEY]) && textGone(item) ? item[RULING_TEXT_KEY] : null);
 function rowTextDigest(item, redacted) {
-  const stamp = item[RULING_TEXT_KEY];
-  if (redacted === true && typeof stamp === 'string' && HEX64.test(stamp) && textGone(item)) return stamp;
-  return createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`])).digest('hex');
+  return stampOf(item, redacted) ?? createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`])).digest('hex');
 }
 // What redactRound writes on an item before its text is replaced: the row text digest of a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
 export const rulingTextStamp = (item) => (isRulingItem(item) ? rowTextDigest(item, true) : undefined);
@@ -1307,6 +1307,7 @@ function inventoryEntries(state) {
     return {
       item, id,
       row: [...head, `content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`].join(' \u00b7 '),
+      stamped: stampOf(item, state?.redacted) !== null,
       digest: createHash('sha256').update([...head, rowTextDigest(item, state?.redacted)].join(' \u00b7 ')).digest('hex'),
     };
   });
@@ -1324,11 +1325,18 @@ export const claudeRulingRows = (state) => inventoryEntries(state).filter((e) =>
 // scope waived a human: the owner's "merge" is bound to the row, so a changed ruling needs a new word.
 export const sameOnBaseRows = (state) => inventoryEntries(state).filter((e) => isSameOnBase(e.item)).map(({ id, row }) => ({ id, row }));
 
-// sha256 hex of the per-row digests (one per row: its head fields and the digest of its text, see rowTextDigest) joined by a newline; 'none' when there are no rulings.
+// sha256 hex of the rows joined by a newline; 'none' when there are no rulings.
 export function rulingsDigest(state) {
+  const { rows } = rulingsInventory(state);
+  return rows.length === 0 ? 'none' : createHash('sha256').update(rows.join('\n')).digest('hex');
+}
+// sha256 hex of the per-row digests joined by a newline (see the note above rowTextDigest); 'none' when there are no rulings.
+export function rulingsRowDigest(state) {
   const entries = inventoryEntries(state);
   return entries.length === 0 ? 'none' : createHash('sha256').update(entries.map((e) => e.digest).join('\n')).digest('hex');
 }
+// Is this a restored REDACTED copy whose rulings rows stand on stamps? Only then may the final gate compare rulingsRowDigest; a full state never does.
+export const rulingsStandOnStamps = (state) => state?.redacted === true && inventoryEntries(state).some((e) => e.stamped);
 
 // ---- the substitute inventory (plan 2026-11-11-codex-substitute-reviewer R4-1) --------------------------------------------------------------
 // Every review a Claude stand-in did instead of Codex: each substitute FIRST review (a round) and each substitute SECOND review (an item whose
