@@ -533,3 +533,26 @@ test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal t
 test('#860: echo >> log; xargs -n1 node --check < files.txt; echo >> log is allowed', () => {
   allowBoth('echo checking >> run.log; xargs -n1 node --check < files.txt; echo done >> run.log', SPEC);
 });
+
+// #746: five harmless shapes the owner had to run by hand (2026-11-17 / 11-20). They are allowed on main today; this pins them, each with a deny twin of the same shape aimed at a protected path (the
+// files guard: a write under the config folder). Failure caught: a rule that refuses a script because it holds `cd` + `perl -e 'alarm N; exec ...'`, a `-m venv`, `make -C`, or a `requirements.txt` word, instead of
+// judging what they write, would stop these everyday commands again; and a lift that let the same shape through to a protected path would be a bypass.
+test('#746: zsh script with cd + perl alarm/exec, python3.11 -m venv, make -C, requirements.txt, a plain `for v in` loop are allowed; the same shapes aimed at a protected path are refused', () => {
+  const perl = "perl -e 'alarm 30; exec @ARGV' --";
+  const prot = ['~', '.cl' + 'aude'].join('/');
+  for (const [line, spec] of [
+    ['zsh run.sh', { 'run.sh': `cd sub\n${perl} sleep 1\n` }],
+    ['python3.11 -m venv .venv', {}],
+    ['make -C sub', { 'sub/Makefile': 'all:\n\techo hi\n' }],
+    ['.venv/bin/pip install -r requirements.txt', { 'requirements.txt': 'requests==2.0\n' }],
+    ['cat requirements.txt', { 'requirements.txt': 'requests==2.0\n' }],
+    ['bash s.sh', { 's.sh': 'for v in 3.11 3.12; do echo $v; done\n' }],
+  ]) allowBoth(line, spec);
+  const refused = (line, spec = {}) => assert.equal(files(line, fakeFs(PROJ, spec, DIRS)).decision, 'deny', line);
+  refused('zsh run.sh', { 'run.sh': `cd sub\n${perl} cp f ${prot}/settings.json\n` });
+  refused(`python3.11 -m venv ${prot}/pipeline/venv`);
+  refused(`make -C ${prot}/pipeline`);
+  refused(`pip install -r requirements.txt --target ${prot}/pipeline`, { 'requirements.txt': 'requests==2.0\n' });
+  refused(`cp requirements.txt ${prot}/settings.json`, { 'requirements.txt': 'requests==2.0\n' });
+  refused('bash s.sh', { 's.sh': `for v in 3.11 3.12; do echo $v > ${prot}/settings.json; done\n` });
+});

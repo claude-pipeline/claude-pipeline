@@ -201,10 +201,12 @@ function trimSlashes(s, keep = 0) {
 // Real location of `p`: the realpath when it exists, else the realpath of the nearest existing ancestor with
 // the missing tail appended. A dangling symlink is followed by hand because existsSync() says false for it, yet
 // writing through it creates the file at its target.
-function realResolve(p, api, depth = 0) {
+// `budget` (#1033, the callers that look up a word of the line): the clock is read at each missing level, so a deep path that does not exist stops at the deadline (fails closed: GuardLimit).
+function realResolve(p, api, depth = 0, budget = null) {
   let cur = p;
   const tail = [];
   for (let i = 0; i < 256; i++) {
+    if ((i > 0 || depth > 0) && budget) checkDeadline(budget); // (R2-S1 of #1483: and at each dangling-link hop)
     // (existsSync answers false for anything it cannot stat; one that throws is a broken lookup and is not read as "missing")
     if (api.existsSync(cur)) {
       // realpath fails only where the OS refuses the access too (a symlink loop, EACCES, a too-long name): the lexical path is judged
@@ -216,7 +218,7 @@ function realResolve(p, api, depth = 0) {
       if (typeof link === 'string' && link) {
         const l = toPosix(link).replace(DEVICE_PREFIX, '');
         const target = isAbs(l) ? l : pathsFor().join(pathsFor().dirname(cur), l);
-        return realResolve(pathsFor().join(target, ...tail.slice().reverse()), api, depth + 1);
+        return realResolve(pathsFor().join(target, ...tail.slice().reverse()), api, depth + 1, budget);
       }
     }
     let parent = pathsFor().dirname(cur);
@@ -436,7 +438,8 @@ function makeCtx(opts) {
     // (R2-B2) the plugin folders outside a .claude*/plugins folder, from the real installed_plugins.json of each account config dir (read once, when a path is first judged)
     surfaceDirs: (() => {
       let memo = null;
-      return () => (memo ??= surfaceDirsOf([`${base}/.claude`, ...accountConfigDirs({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative })], (f) => (api.existsSync(f) ? defaultReadText(f) : null)));
+      // (R4-S1 of #1483: a caller with a budget reads the clock before the one-time registry lookup; once memoised there is no lookup and no reading)
+      return (budget = null) => { if (memo === null && budget) checkDeadline(budget); return (memo ??= surfaceDirsOf([`${base}/.claude`, ...accountConfigDirs({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative })], (f) => (api.existsSync(f) ? defaultReadText(f) : null))); };
     })(),
     hitReviewGlob,
     user: opts.user ?? posix.basename(homePosix),
@@ -823,15 +826,16 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       total += words.length;
       if (total > MAX_SURFACE_WORDS) return 'the command line has too many words to check for writes to a file that can declare hooks';
       for (const w of words) {
-        if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command)
+        if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command; #1033: any other writer reads it per located path, below, not per word: a per-word read made a long loop spend its clock on readings)
         const e = frame.expand(w);
         if (e === null) {
-          if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs() })) unpinned.push(w);
+          if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs(ctx.budget) })) unpinned.push(w);
           continue;
         }
         for (const q of frame.locate(e, idx).filter((x) => isAbs(x))) {
           const lex = pathsFor().normalize(q);
-          for (const x of new Set([lex, realResolve(lex, ctx.api)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx });
+          checkDeadline(ctx.budget); // (#1033: the lookup below is per located path)
+          for (const x of new Set([lex, realResolve(lex, ctx.api, 0, ctx.budget)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx });
         }
       }
     }
@@ -1776,14 +1780,15 @@ function makeMatchers(ctx) {
           // R5-F5 (#288): a `..` after a symlink is the physical parent of the link's target (`/tmp/link/../.claude/x`), which the lexical join above has already dropped: the physical reading is judged too
           const fulls = [full];
           if (/(?:^|\/)\.\.(?:\/|$)/.test(e)) {
+            checkDeadline(ctx.budget); // (#1033: the clock is read before each lookup of a word)
             const ph = physicalDots(isAbs(e) ? e : `${trimSlashes(d)}/${e}`, ctx.api);
-            if (ph !== null && ph !== full) fulls.push(ph, realResolve(ph, ctx.api));
+            if (ph !== null && ph !== full) fulls.push(ph, realResolve(ph, ctx.api, 0, ctx.budget));
           }
           if (!/[*?[]/.test(e)) {
             // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
             // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every glob-free reading
             let rl = realMemoPath.get(full);
-            if (rl === undefined) { rl = realResolve(full, ctx.api); realMemoPath.set(full, rl); }
+            if (rl === undefined) { checkDeadline(ctx.budget); rl = realResolve(full, ctx.api, 0, ctx.budget); realMemoPath.set(full, rl); } // (#1033: the clock is read before each lookup of a word)
             if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
           }
           for (const fl of fulls) {
@@ -4273,6 +4278,7 @@ const STDIN_RUNNERS = new Set(['node', 'nodejs', 'deno', 'bun', 'sh', 'bash', 'z
 function checkoutRootOf(dir, ctx) {
   let d = dir;
   for (let i = 0; i < 64; i++) {
+    checkDeadline(ctx.budget); // (#1033: one lookup per level, for every directory the line has been in)
     if (ctx.api.existsSync(pathsFor().join(d, 'pipeline/hooks/guard-files.mjs'))) return d;
     const p = pathsFor().dirname(d);
     if (p === d) return null;
@@ -5286,7 +5292,7 @@ function barePathLookup(c, cmds, dirs, ctx, opts, scanRaw) {
             if (e.byName) v = pathRunRefusal({ rec: { file, lookup: e.name } }, [''], ctx, opts);
             else if (e.final) {
               const outer = ctx.execCmd;
-              ctx.execCmd = { c, cmds };
+              ctx.execCmd = { c, cmds, env: ctx.env, inherited: (n) => opts._startup?.[n] ?? [] }; // (#1085: the same startup context as a program run by its path, so a BASH_ENV of the hook's environment is read)
               try { v = judgeScriptFile({ kind: 'exec', file, candidate: true }, dirs, ctx, opts, scanRaw); } finally { ctx.execCmd = outer; }
             }
             if (v) return v;
@@ -6014,6 +6020,7 @@ export const evaluateBashForFiles = (command, opts = {}) => {
 // guard log classifies on it, so a folder name holding "plugin" or "force" cannot recode the denial.
 function withCwdHint(verdict, opts) {
   if (verdict?.decision !== 'deny') return verdict;
+  if (/the check took too long|the parser gave up/.test(verdict.reason ?? '')) return verdict; // (#1033: a refusal for the deadline, or for a parser that gave up (its expiry reads that way), gets no wording hint: building the hint's context looks up ~300 files after the clock was gone)
   try {
     const ctx = makeCtx(opts);
     const inside = ctx.hit(ctx.cwd);
@@ -6951,7 +6958,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R5-F5: a `..` after a symlink is the PHYSICAL parent of the link's target, which the lexical reading above has already dropped: the word is also read the way the kernel resolves it
   // R6-F4: and a word that reaches home through a symlink with no `..` at all (`/tmp/link/` where the link is home) is read the way the kernel resolves it too: every absolute, glob-free word, memoised
   const realMemo = new Map();
-  const realOf = (p) => { let r = realMemo.get(p); if (r === undefined) { r = realResolve(p, ctx.api); realMemo.set(p, r); } return r; };
+  const realOf = (p) => { let r = realMemo.get(p); if (r === undefined) { checkDeadline(ctx.budget); r = realResolve(p, ctx.api, 0, ctx.budget); realMemo.set(p, r); } return r; };
   const hitPath = (p) => {
     if (hitChain(p)) return true;
     if (!/(?:^|\/)\.\.(?:\/|$)/.test(p)) return isAbs(p) && !/[*?[]/.test(p) && hitChain(realOf(p));
