@@ -591,7 +591,8 @@ function doUninstall(ctx) {
       const ownRoot = fs.lstatSync(versionsRoot(home)).isDirectory();
       const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
       // Only a folder carrying our retirement marker is known to be ours; a version-shaped folder the owner made (a backup copy) has none and stays.
-      for (const f of retired) if (f.marked) rm(f.dir);
+      // ... and one whose contents are not exactly what its own manifest lists (a restored backup with notes added) stays too (R5-B2).
+      for (const f of retired) if (f.marked && f.intact) rm(f.dir);
       if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
         if (ownRoot) {

@@ -932,7 +932,18 @@ export function markRetired(dir, now = new Date()) {
   try { writeRetiredMark(dir, now); } catch { /* the cleanup then judges it by its own age */ }
 }
 
-// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked }]. Only a real directory whose INSTALLED.json records its own folder name counts as
+// Is the folder exactly what its own INSTALLED.json lists: no file besides the manifest and our marker that it does not list, no listed file changed or missing? A restored backup
+// carries the right `folder` name too, so only its contents tell it from the folder we made; one with the owner's notes in it is never ours to remove (R5-B2).
+function matchesOwnManifest(dir, manifest) {
+  const listed = new Map();
+  for (const [rel, sha] of Object.entries(manifest.files ?? {})) if (rel.startsWith('pipeline/')) listed.set(rel.slice('pipeline/'.length), sha);
+  let whole = true;
+  const onDisk = walkFiles(dir, { onError: () => { whole = false; } }).filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
+  if (!whole || onDisk.some((r) => !listed.has(r))) return false;
+  try { return [...listed].every(([r, sha]) => sha256File(path.join(dir, ...r.split('/'))) === sha); } catch { return false; }
+}
+
+// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked, intact }]. Only a real directory whose INSTALLED.json records its own folder name counts as
 // one we made (a copy of a folder, an owner's backup, records another name); the current target and anything else (a stray file, a link, a folder without that) is never listed. A folder with no marker is listed with its own age
 // (marked: false; cleanupVersions starts its clock). Nothing at all unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
 // link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
@@ -952,13 +963,14 @@ export function retiredFolders(home) {
       const st = fs.lstatSync(dir);
       if (!st.isDirectory()) continue;
       // A copy of a version folder carries its manifest too, so the manifest must name the folder it sits in: only the installer writes `folder` (R4-B1).
-      if (JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, '')).folder !== name) continue;
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
+      if (manifest.folder !== name) continue;
       if (samePath(canonicalPath(dir), current)) continue;
       let retiredAt = NaN;
       try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }
       const marked = Number.isFinite(retiredAt);
       if (!marked) retiredAt = st.mtimeMs;
-      out.push({ dir, name, retiredAt, marked });
+      out.push({ dir, name, retiredAt, marked, intact: matchesOwnManifest(dir, manifest) });
     } catch { /* not ours, or unreadable: left alone */ }
   }
   return out;
@@ -979,6 +991,11 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
     return quiet;
   };
   for (const f of folders) {
+    if (!f.intact) {
+      result.kept.push(f.name);
+      result.warnings.push(`kept the old pipeline version ${f.dir}: it holds files that its own manifest does not list, or a listed file changed`);
+      continue;
+    }
     if (!f.marked) {
       try {
         writeRetiredMark(f.dir, new Date(now));
