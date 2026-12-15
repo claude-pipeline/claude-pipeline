@@ -28,6 +28,7 @@ import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } 
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { askFields, clickGate } from '../lib/click-ask.mjs';
 import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, RULING_WARNINGS, clickNotes, followUpClickState, readAsk, roundAsk, rulingAsk, rulingPickRow, rulingVariantFor, rulingWhyRow } from '../hooks/lib/owner-go-click.mjs';
+import { readRepoMoves } from '../hooks/lib/repo-moves.mjs';
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
   applyClaudeRuling, applyJudge, BUCKETS, CONFIDENCES, capDeferItemsInState, capLowDeferral, capLowItems, capLowPolicy, applyOwnerRuling, applyTestResult, asciiLine, claudeRulingRefusal, DECISIONS, deferEligibility, deferItemsInState, finalizeWithoutArbiter, isOwnerRuled,
@@ -1378,7 +1379,8 @@ async function deferFixes(rest, ctx) {
     const o = { cwd: root };
     // The owner's typed "extra round" always wins over a deferral, at whatever head it was typed for (the head moved when the fixes were reverted).
     // STRICT lookups (hooks/lib/owner-go.mjs#ownerGrantLookups): a record that cannot be read refuses, it never reads as "no grant".
-    const strict = ownerGrantLookups({ repo: slug, pr, home: ctx.home });
+    const movesRead = readRepoMoves({ home: ctx.home }); // read ONCE: the grant lookups and the click lookup below use this same read, so a rename recorded in between cannot split them; a read error makes the grant lookups refuse and the click lookup read again (fail closed)
+    const strict = ownerGrantLookups({ repo: slug, pr, home: ctx.home, movesRead });
     const grants = asGrants(strict.grants);
     const grantGap = strict.grantGap;
     const diff = reviewedDiff(root, config, state);
@@ -1396,7 +1398,7 @@ async function deferFixes(rest, ctx) {
     }
     // What became of the owner's click on a Follow up button (round-v2-follow-up). Read AFTER the strict lookups above (deferEligibility called them, which settled any pending click) and BEFORE any
     // refusal below is returned, so every answer from here on carries it: a Follow up click grants nothing, so nothing else would stop a deferral whose click was refused or could not be read.
-    const click = followUpClickState({ repo: slug, pr, home: ctx.home });
+    const click = followUpClickState({ repo: slug, pr, home: ctx.home, ...(movesRead.error ? {} : { moves: movesRead.moves }) });
     const followUpClick = { state: click.state, note: click.note, ...(values['typed-follow-up'] === true ? { override: 'typed' } : {}) };
     const refuseWith = (reason, extra = {}) => refuse(reason, { ...extra, followUpClick });
     if (eligibleError !== null) return refuseWith(`severity could not be judged (${asciiLine(eligibleError?.message, 160)}): fix the pipeline.yml lists, or ask the owner for an extra round`);

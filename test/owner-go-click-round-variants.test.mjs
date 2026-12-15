@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { repoMovesPath } from '../pipeline/hooks/lib/repo-moves.mjs';
 import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -655,6 +656,29 @@ test('#613 a standalone refusal still answers when its ask file became unreadabl
   unlinkSync(join(asksDir(w.home), `${w.askId}.json`));
   const orphan = readState(w);
   assert.deepEqual([orphan.state, orphan.askId], ['unverified', w.askId], 'a refusal whose ask file is gone is not "no click"');
+  // #1475: failure caught: the orphan refusal named neither repo nor PR, so it made EVERY PR's deferral in the account `unverified`; now it blocks only the PR (and repo) the ask was for, and an old-format refusal (no repo / prs) still blocks every PR
+  assert.equal(readState(w, { pr: 59 }).state, 'none', 'another PR of the same repo is not held by it');
+  assert.equal(readState(w, { repo: 'acme/other' }).state, 'none', 'the same PR number of another repo is not held by it');
+  const record = JSON.parse(readFileSync(refusal, 'utf8'));
+  assert.deepEqual([record.repo, record.prs], [REPO, [58]], 'the refusal names the ask\'s repo and PRs');
+  const { repo: _r, prs: _p, ...oldFormat } = record;
+  writeFileSync(refusal, `${JSON.stringify(oldFormat)}\n`);
+  assert.deepEqual([readState(w, { pr: 59 }).state, readState(w).state], ['unverified', 'unverified'], 'an old-format refusal cannot say whose it is: it blocks as before');
+  writeFileSync(refusal, `${JSON.stringify({ ...record, prs: 'x' })}\n`);
+  assert.equal(readState(w, { pr: 59 }).state, 'unverified', 'a malformed repo / prs field is not trusted to exclude');
+  for (const bad of [{ repo: '' }, { issuedAt: 'not a date' }, { prs: [0] }]) {
+    writeFileSync(refusal, `${JSON.stringify({ ...record, ...bad })}\n`);
+    assert.equal(readState(w, { pr: 59 }).state, 'unverified', `a malformed ${Object.keys(bad)[0]} is not trusted to exclude`);
+  }
+  writeFileSync(refusal, original);
+  // R1-B4: an unreadable move history is not an empty one: a refusal is not passed by on the strength of a list that could not be read
+  writeFileSync(refusal, original);
+  const movesFile = repoMovesPath(w.home);
+  mkdirSync(movesFile, { recursive: true }); // a folder where the file belongs: readRepoMoves reports an error
+  assert.equal(readState(w, { pr: 59 }).state, 'unverified', 'a move-history read error keeps the orphan refusal counting');
+  fs.rmSync(movesFile, { recursive: true });
+  assert.equal(readState(w, { pr: 59 }).state, 'none', 'and with the history readable again it is passed by');
+  writeFileSync(refusal, original);
   assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
 });
 
