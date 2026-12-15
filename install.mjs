@@ -569,7 +569,14 @@ function doUninstall(ctx) {
   const sameAsListed = (rel, sha) => { try { return I.sha256File(I.fromRel(home, rel)) === sha; } catch { return false; } };
   // A skills/ or agents/ folder that is itself a link into another home is no better: a file whose parent is not really inside this home is never read or removed (R3-B1).
   const realHome = layout.kind === 'foreign' ? canonicalPath(home) : null;
-  const outsideHome = (rel) => { try { return !insideStrict(fs.realpathSync.native(path.dirname(I.fromRel(home, rel))), realHome); } catch { return true; } };
+  // The native path components decide (a literal backslash in a POSIX name is part of the name, not a separator: R5-B1); insideStrict adds the inode / case check (R4-B3).
+  const outsideHome = (rel) => {
+    try {
+      const parent = fs.realpathSync.native(path.dirname(I.fromRel(home, rel)));
+      const down = path.relative(realHome, parent);
+      return down === '..' || down.startsWith(`..${path.sep}`) || path.isAbsolute(down) || !insideStrict(parent, realHome);
+    } catch { return true; }
+  };
   const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
   for (const [rel, sha] of Object.entries(manifest?.files ?? {})) {
     if (throughForeignLink(rel) || (layout.kind === 'foreign' && (outsideHome(rel) || !sameAsListed(rel, sha)))) continue;

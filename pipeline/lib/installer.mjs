@@ -910,11 +910,10 @@ export function switchLink(home, versionDir, { rename = fs.renameSync, platform 
   try { rename(tmp, link); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
 }
 
-// Is `dir` (the version folder a process runs from) the one <home>/pipeline leads to now? False once a newer install moved the link: the manifest read through the link then
-// vouches for different files than the ones this process executes. Any layout but 'ours' answers true (a real directory, or a link the identity scan already calls modified).
+// Is `dir` (the folder a process runs from) the one <home>/pipeline is now? False once a newer install moved the link, or once a real directory (a legacy-layout restore) replaced it:
+// the manifest read through <home>/pipeline then vouches for different files than the ones this process executes. Every layout compares the real locations (R5-B4).
 export function isCurrentVersionDir(home, dir) {
-  const layout = pipelineLayout(home);
-  return layout.kind !== 'ours' || samePath(canonicalPath(dir), layout.dir);
+  return samePath(canonicalPath(dir), canonicalPath(pipelineLink(home)));
 }
 
 // Writes the marker without ever writing THROUGH an entry already at that name (a link there would send the timestamp into some other file): whatever file or link is

@@ -291,6 +291,18 @@ test('pipeline version (versioned install): a retained older folder does not rep
   assert.match(r.version, /\.unverified$/);
 });
 
+// R5-B4: failure caught = a retained version folder, run after a clean install of another build was restored as a real <home>/pipeline directory, reporting that build's clean stamp (isCurrentVersionDir said yes for every layout but a link of ours).
+test('pipeline version (versioned install): a retained folder does not report the stamp of a real <home>/pipeline directory restored over the link', () => {
+  const home = installedPipelineHome();
+  const a = join(home, 'pipeline-versions', 'aaa111-20261215T100000Z');
+  mkdirSync(dirname(a), { recursive: true });
+  cpSync(join(home, 'pipeline'), a, { recursive: true });
+  assert.equal(versionReport(join(home, 'pipeline')).version, '3.2.1+0123456', 'the real directory reports itself');
+  const r = versionReport(a);
+  assert.equal(r.sourceSha, null, 'the retained folder is not vouched for by the other build\'s manifest');
+  assert.match(r.version, /\.unverified$/);
+});
+
 test('pipeline version (installed copy): a corrupt manifest is labelled unverified, not trusted', () => {
   const home = installedPipelineHome();
   writeFileSync(join(home, ...MANIFEST_REL.split('/')), '{ nope');

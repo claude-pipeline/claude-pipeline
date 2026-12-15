@@ -2518,6 +2518,22 @@ test('#1525 --uninstall of a home whose skills/ and agents/ link into another ho
   assert.deepEqual(driftOf(original), { status: 0, items: [] }, 'the original installation is whole');
 });
 
+// R5-B1: failure caught = on POSIX a skills/ link into a sibling folder named `<home>\archive` (a literal backslash) read as "inside the home" once the backslash was turned into a separator, so the uninstall deleted that folder's skill files.
+test('#1525 --uninstall does not treat a sibling folder named `<home>\\archive` as inside the home', { skip: process.platform === 'win32' }, () => {
+  const original = newHome();
+  assert.equal(install(original, ['--json']).status, 0);
+  const copy = newHome();
+  mkdirSync(copy, { recursive: true });
+  const archive = `${copy}\\archive`;
+  cpSync(join(original, 'skills'), archive, { recursive: true });
+  symlinkSync(realpathSync(join(original, 'pipeline')), join(copy, 'pipeline'), linkKind);
+  symlinkSync(archive, join(copy, 'skills'), linkKind);
+  const u = install(copy, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(JSON.parse(u.stdout).files.removed, [], 'nothing was removed through the link');
+  assert.equal(readFileSync(join(archive, 'review', 'SKILL.md'), 'utf8'), readFileSync(join(FIXTURE, 'skills', 'review', 'SKILL.md'), 'utf8'), 'the archive folder\'s skill file is still there');
+});
+
 test('#1525 --uninstall keeps what is in pipeline-versions/ that is not a version folder of ours, and the folder with it', () => {
   const home = newHome();
   assert.equal(install(home, ['--json']).status, 0);
