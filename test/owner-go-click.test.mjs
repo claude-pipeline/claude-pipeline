@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, readApprovals, verifyOwnerGrant,
+  OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, presentedRequests, readApprovals, verifyOwnerGrant,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import {
   ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
@@ -119,6 +119,30 @@ test('merge-many: ticked labels become one approval per PR; a partial or foreign
   const odd = world(t, { parts: manyParts(), answer: 'Merge #58, merge everything', fixture: 'multiselect-click' });
   assert.deepEqual(await odd.click(), { refused: 'answer-not-a-label' });
   assert.equal(odd.records().length, 0);
+});
+
+test('merge-many: a "#N What was done" row per PR is installed text (one group above the Areas / Head lines, one per PR, in the 🔀 order, one ASCII line); the hook still reads both requests, and a forged row refuses the ask', (t) => {
+  // failure caught: a row between two PRs' lines cutting the block the hook reads (one PR's "merge" bound to nothing), or a row (untrusted PR text) with a second line, non-ASCII, doubled, misplaced or for a PR that is not asked
+  const lines = (pr) => [`#${pr} head ${HEAD.slice(0, 12)} · items ${ITEMS} · repo ${REPO}`];
+  const done = (pr) => `What was done: PR ${pr} lets guards see their own shift list.`;
+  const ready = '🔀 Ready to merge #58, #59 — say "merge"';
+  const build = (over = (e) => e) => mergeManyAsk({ repo: REPO, entries: over([58, 59].map((pr) => ({ pr, lines: lines(pr), done: done(pr) }))), ready });
+  const good = build();
+  assert.equal(good.block, [`#58 ${done(58)}`, `#59 ${done(59)}`, ...lines(58), ...lines(59), ready].join('\n'));
+  assert.deepEqual(presentedRequests(good.block).requests.map((x) => x.pr), [58, 59], 'the hook binds both PRs');
+  const ok = (block) => { const w = world(t, { parts: { ...good, block }, forge: true }); return readAsk(w.askId, { home: w.home }).ok; };
+  assert.equal(ok(good.block), true);
+  assert.equal(ok([...lines(58), ...lines(59), ready].join('\n')), true, 'no row stays as before');
+  assert.equal(ok([`#59 ${done(59)}`, ...lines(58), ...lines(59), ready].join('\n')), true, 'one PR with a row');
+  const bad = (rows) => ok([...rows, ...lines(58), ...lines(59), ready].join('\n'));
+  assert.equal(bad([`#58 ${done(58)}`, '#58 and a second line']), false, 'a row with a second line');
+  assert.equal(bad([`#58 What was done: café`]), false, 'non-ASCII');
+  assert.equal(bad([`#58 What was done: ${'x'.repeat(601)}`]), false, 'over-long');
+  assert.equal(bad([`#58 ${done(58)}`, `#58 ${done(58)}`]), false, 'two rows for one PR');
+  assert.equal(bad([`#59 ${done(59)}`, `#58 ${done(58)}`]), false, 'out of the 🔀 order');
+  assert.equal(bad([`#60 ${done(60)}`]), false, 'a PR that is not asked');
+  assert.equal(ok([...lines(58), `#58 ${done(58)}`, ...lines(59), ready].join('\n')), false, 'a row between the entries');
+  assert.equal(mergeManyAsk({ repo: REPO, entries: [{ pr: 58, lines: lines(58), done: 'What was done: a\nb' }, { pr: 59, lines: lines(59) }], ready }), null, 'the builder refuses a two-line row too');
 });
 
 test('every build in CLICK_BUILDS: a genuine click and a multiselect click are recorded (the build allowlist admits the recorded builds)', async (t) => {
