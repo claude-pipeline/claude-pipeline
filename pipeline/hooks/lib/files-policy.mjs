@@ -4889,6 +4889,11 @@ const STDIN_LEAD = {
   commit: { letters: 'asqvn', long: new Set(['--amend', '--signoff', '--all', '--quiet', '--verbose', '--allow-empty', '--allow-empty-message']) },
   tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--force']) },
 };
+// R5-B1 R5-F1 of #1528: every flag-only option of commit / tag (exact spelling; `git commit -h`, `git tag -h`): none takes a separate value or opens an editor, so one right before a `--` cannot swallow it; used only by runtimeWordFree
+const FLAG_ONLY = {
+  commit: { letters: 'asqvnioz', long: new Set(['--all', '--signoff', '--no-signoff', '--quiet', '--verbose', '--no-verify', '--verify', '--allow-empty', '--allow-empty-message', '--amend', '--no-edit', '--reset-author', '--include', '--only', '--dry-run', '--short', '--branch', '--ahead-behind', '--porcelain', '--long', '--null', '--status', '--no-status', '--no-gpg-sign', '--gpg-sign', '--untracked-files', '--pathspec-file-nul']) },
+  tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--no-sign', '--force']) },
+};
 const messageFromStdin = (sub, w) => {
   if (!Object.hasOwn(STDIN_LEAD, sub ?? '')) return false;
   const lead = STDIN_LEAD[sub];
@@ -4920,9 +4925,9 @@ const runtimeWordFree = (words) => {
   if (!head.every((x) => x.startsWith('-') || literalPositional(x))) return false;
   if (dd < 0) return true;
   const p = rest[dd - 1];
-  const lead = STDIN_LEAD[words[0]];
-  return p === '-' || (p !== undefined && (literalPositional(p) || SAFE_NEGATIONS.has(p) || (words[0] === 'commit' && COMMIT_STATUS.has(p)) || lead.long.has(p)
-    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${lead.letters}]*F-$`).test(p) || new RegExp(`^-[${lead.letters}]*${words[0] === 'commit' ? '(?:[Su].*)?' : '(?:u.+)?'}$`).test(p))); // R3-B1 / R4-B1: an attached value (`--name=value`, `-F-`) or a short cluster of flag-only letters, optionally ending in the attached-value letter with its value (commit -S<key> / -u[<mode>], tag -u<key>) cannot take the `--`
+  const flags = FLAG_ONLY[words[0]];
+  return p === '-' || (p !== undefined && (literalPositional(p) || flags.long.has(p)
+    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${flags.letters}]*F-$`).test(p) || new RegExp(`^-[${flags.letters}]*${words[0] === 'commit' ? '(?:[Su].*)?' : '(?:u.+)?'}$`).test(p))); // R3-B1 / R4-B1: an attached value (`--name=value`, `-F-`) or a short cluster of flag-only letters, optionally ending in the attached-value letter with its value (commit -S<key> / -u[<mode>], tag -u<key>) cannot take the `--`
 };
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
   || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && runtimeWordFree(words)));
