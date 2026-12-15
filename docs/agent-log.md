@@ -565,3 +565,4 @@ full record.
 - 2026-12-15 · #1461 · Review advice: no 'split the PR' option once every open fix is already built (#1146) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1378 runs (455 high)
 - 2026-12-15 · #1441 · Round publish: a review finding the outbound scan refuses no longer blocks the round (#1424) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · merged — prod smoke pending · Codex 7d: 1392 runs (459 high)
 - 2026-12-15 · #1473 · Guard: sign-off / amend / no-sign spellings of a stdin commit message are no longer refused; editor check closes --no-file (#1410 #1411 #1412 #1452 #1456) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1415 runs (466 high)
+- 2026-12-15 · #1474 · Guard: a quoted =( in a later search and a word containing coproc are no longer refused (#1457 #1438) · risk high · rounds 3 · arbiter 3 (opus 2) · merged · Codex 7d: 1416 runs (466 high)
