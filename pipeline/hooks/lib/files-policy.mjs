@@ -4373,7 +4373,7 @@ const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b
 
 // #649 (guard false refusal): the CLI prints usage and exits WITHOUT running the command when the words after the command name, before any `--`, include an exact `--help` or `-h` (pipeline/bin/pipeline.mjs). That
 // is no write, but only on a strictly plain line, so that the word the CLI sees is the word read here: no quote, expansion, brace, redirect, pipe, `;`, `=`, glob or comment, and no `&` but one leading `cd DIR && `;
-// one command (`node PIPELINE.mjs` or the bare binary), `db-refs` right after it, ONE `db-refs` on the line, and the flag before any `--`. Every other line is judged as before.
+// one command (`node PIPELINE.mjs` or the bare binary), `db-refs` right after it, ONE `db-refs` word in that command's own words (a leading `cd db-refs` operand is not counted), and the flag before any `--`. Every other line is judged as before.
 const DB_REFS_HELP_BAIL = /[$`\\'"{}()<>|;=#*?[\]]/;
 function isDbRefsHelpOnly(cmds, raw) {
   if (DB_REFS_HELP_BAIL.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
