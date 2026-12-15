@@ -2399,12 +2399,13 @@ test('#805 R3-B1: a script in the folder whose destination is a variable assigne
   assert.equal(bash('node ~/.claude/scripts/usage.mjs', files), 'allow');
 });
 // cp #805 R4-B1 / R4-B2: failures caught = (B1) a JS private field `#dest = '<folder>/s.mjs'` read as a `#` comment, so the destination of a later write is masked; (B2) a JSDoc usage line ` * Usage: node <folder>/report.mjs` no longer masked, refusing a script that writes elsewhere.
-test('#805 R4: comments are read by the program\'s own syntax: a JS `#field` or a block span with code / a quote is a reference (refused); a JSDoc block or a `#` usage line in python / ruby stays allowed', () => {
+test('#805 R4: comments are read by the program\'s own syntax: a JS `#field`, a block span with code / a quote or one inside an open template literal is a reference (refused); a JSDoc block or a `#` usage line in python / ruby stays allowed', () => {
   const files = scriptFs({
     [`${SD}/priv.mjs`]: "import fs from 'node:fs';\nclass W {\n  #dest = '/home/u/.claude/scripts/s.mjs';\n  go() { fs.writeFileSync(this.#dest, 'x'); }\n}\nnew W().go();\n",
     [`${SD}/after.mjs`]: "import fs from 'node:fs';\n/*\n * note\n */ const d = '/home/u/.claude/scripts/s.mjs';\nfs.writeFileSync(d, 'x');\n",
     [`${SD}/quote.mjs`]: "import fs from 'node:fs';\n/*\n * const d = '/home/u/.claude/scripts/s.mjs';\n */\nfs.writeFileSync('/tmp/a', 'x');\nfs.writeFileSync('/home/u/.claude/scripts/s.mjs', 'x');\n",
-    [`${SD}/quote2.mjs`]: "import fs from 'node:fs';\n/* start\nconst d = `/home/u/.claude/scripts/s.mjs`;\n*/\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/quote2.mjs`]: "import fs from 'node:fs';\nconst d = `\n/* /home/u/.claude/scripts/s.mjs */\n`;\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/tick.mjs`]: "/**\n * Usage: `node ~/.claude/scripts/tick.mjs --out report.md`\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/apos.mjs`]: "/**\n * Writes today's report.\n * Usage: node ~/.claude/scripts/apos.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/r.php`]: "<?php\n// Usage: php ~/.claude/scripts/r.php\nfopen('report.md', 'w');\n",
     [`${SD}/attr.php`]: "<?php\n#[Attr('/home/u/.claude/scripts/s.php')]\nfopen('/home/u/.claude/scripts/s.php', 'w');\n",
@@ -2416,6 +2417,8 @@ test('#805 R4: comments are read by the program\'s own syntax: a JS `#field` or 
   });
   for (const f of ['priv', 'after', 'quote', 'quote2']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('node ~/.claude/scripts/jsdoc.mjs', files), 'allow', 'jsdoc');
+  // R8-F1: a backtick code span in JSDoc prose is a comment (allowed); a `/*` line inside a template literal opened before it (odd backtick count before the opener) is template text, so the path named only there is a reference (quote2: refused)
+  assert.equal(bash('node ~/.claude/scripts/tick.mjs', files), 'allow', 'jsdoc backtick code span');
   assert.equal(bash('python3 ~/.claude/scripts/usage.py', files), 'allow', 'python usage');
   // R6-B1 / R7-B1: a shell continuation ` \` ending a JSDoc usage line is prose (allowed), quoted arguments or not; a backslash that continues a string into the span (the line before `/*`) still unmasks it
   assert.equal(bash('node ~/.claude/scripts/cont.mjs', files), 'allow', 'jsdoc usage with a shell continuation');

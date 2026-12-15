@@ -5379,8 +5379,8 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
 }
 
 // R4-B1 / R4-B2: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like: never `#` (a private field `#dest = '...'`),
-// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no backtick or `${` in it, and the line before the opener not ending in a backslash (a string carried into the opener); once a line starts with `/*`,
-// everything to the first `*/` is comment, so a quote or a shell continuation ending a usage line is prose: any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
+// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, the line before the opener not ending in a backslash (a string carried into the opener), and no template literal open at the opener (an odd count of backticks in the text before the opener line: only then can a `/*` line be template text and a `${` or a backtick in the span matter); once a line starts with `/*`
+// and no template is open, everything to the first `*/` is comment, so a backtick code span, a quote or a shell continuation in a usage line is prose: any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
 const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
 function commentLinesOf(lines, interp) {
   const out = new Array(lines.length).fill(false);
@@ -5390,7 +5390,10 @@ function commentLinesOf(lines, interp) {
     return out;
   }
   if (!JS_INTERP.test(interp) && !php) return out;
+  let ticks = 0; // backticks in the lines before line i
   for (let i = 0; i < lines.length; i++) {
+    const before = ticks;
+    ticks += (lines[i].match(/`/g) ?? []).length;
     const t = lines[i].trim();
     if (t.startsWith('//') || (php && t.startsWith('#') && !t.startsWith('#['))) { out[i] = true; continue; }
     if (!t.startsWith('/*')) continue;
@@ -5405,7 +5408,8 @@ function commentLinesOf(lines, interp) {
     if (end < 0) continue;
     // (a trailing backslash only matters when it continues a string into the span: the line before the opener ends in one; a shell continuation in a usage example is prose)
     if (i > 0 && /\\\s*$/.test(lines[i - 1])) continue;
-    if (lines.slice(i, end + 1).some((l) => /`|\$\{/.test(l))) continue;
+    if (before % 2 === 1) continue; // a template literal may be open here: the span is template text
+    for (let k = i + 1; k <= end; k++) ticks += (lines[k].match(/`/g) ?? []).length;
     for (let k = i; k <= end; k++) out[k] = true;
     i = end;
   }
