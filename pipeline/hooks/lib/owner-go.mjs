@@ -599,7 +599,9 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
       // skip (ruling reader): a turn whose prompt the owner did not type; mute (every other reader): an invisible turn, a boundary whose text is never added (#191 A2); slot: everything else
       // #905: a hidden plain boundary stays a slot (it ends the slot before it, as on the base) but a blank one: nothing printed under it is a request
       const blank = plainBoundary(e) && hidden(i);
-      const kind = plainBoundary(e) ? 'slot' : skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
+      // #552: the harness notes of a slash command the owner ran (`/model`, `/clear`: the isMeta caveat and the command line) are no turn of their own: they open no reply slot, so the request printed before them is still
+      // the one the owner answers. They are a skipped turn for every reader: text printed under one still voids the slot before it (a newer thing on screen), and an invisible one (chained to a headless turn) stays muted.
+      const kind = plainBoundary(e) ? 'slot' : isSlashCommandNote(e) && !hidden(i) ? 'skip' : skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
       const t = { pos: i, e, kind, blank, content: [], lastPos: i, textPos: -1, shownPos: -1 };
       turns.push(t);
       turnAt.set(i, t);
@@ -760,6 +762,21 @@ function onlyShellBlocks(text) {
   }
   return true;
 }
+// #552: a prompt entry that is only the blocks Claude Code writes for a slash command (`<local-command-caveat>`, `<command-name>` / `-message` / `-args`, `<local-command-stdout>` / `-stderr`), with no provenance
+// field (entrySource 'unknown', nothing unplaced): what `/model` and `/clear` leave in the transcript between the agent's reply and the owner's next prompt. Never the `!` blocks (bash-*).
+const SLASH_BLOCK_OPEN = /^<(local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
+const isSlashCommandNote = (e) => {
+  if (!isPromptEntry(e) || entrySource(e) !== 'unknown' || unplacedTurnProvenance(e)) return false;
+  let rest = promptTextOf(e).trim();
+  if (rest === '') return false;
+  while (rest !== '') {
+    const m = SLASH_BLOCK_OPEN.exec(rest);
+    const end = m ? rest.indexOf(`</${m[1]}>`, m[0].length) : -1;
+    if (end < 0) return false;
+    rest = rest.slice(end + m[1].length + 3).trimStart();
+  }
+  return true;
+};
 const textEnvelope = (prompt) => {
   const t = String(prompt ?? '').trim();
   return ENVELOPE_START.test(t) || onlyShellBlocks(t);
