@@ -2578,7 +2578,7 @@ function arithView(raw) {
 // still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
 const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
-const PLAIN_DIR = /^[\w./~-]+$/;
+const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
 const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '')
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
   || (c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2]))))); // (a plain `cd DIR` evaluates nothing)

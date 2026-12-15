@@ -2291,9 +2291,14 @@ test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted 
     `find ${S} -name '*.jsonl' | head -3; ls -lt`,
     `find ${S} -name "*.jsonl" | ls -lt | head -3`,
     `ls -lt "/home/u/.codex/sessions/2026/11/20/"`,
+    // #1517: a quoted folder with a space is still one plain directory word (the parser hands cd the de-quoted operand)
+    `cd -- "/tmp/review notes" && ls -lt ${S}/`,
+    `cd '/tmp/review notes' && ls -lt ${S}/`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `cd -- ${S} extra && ls -lt`,
+    // #1517: the space is fine only inside one word: an extra word after the quoted folder, or an unquoted space (two or more operands), keeps the operator alternative
+    `cd -- "/tmp/review notes" extra && ls -lt ${S}/`, `cd -- /tmp/review notes && ls -lt ${S}/`, `cd /tmp/review notes && ls -lt ${S}/`,
     // a quoted command name is still the test / printf command (the parser de-quotes argv[0])
     `'printf' %d 1 -lt; ls ${S}/`, `pr''intf %d 1 -lt; ls ${S}/`, `"test" 1 -lt 2; ls ${S}/`,
     // a find that runs or writes (-exec, -delete ...) is no plain lister; xargs hands a non-lister (sh, printf, test) the same operator word
