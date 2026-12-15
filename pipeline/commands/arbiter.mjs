@@ -74,6 +74,7 @@ export const meta = {
     '  a transcript that ENDS in a temporary API error of the model provider (a <synthetic> line, isApiErrorMessage true, error server_error / rate_limit / overloaded or a 429 / 5xx status, and no other',
     '    wrong model or error line) => exit 1 {ok:false, error: transient-api-error, advice, retry: {backoffSeconds: [120, 300, 600], maxTries}}: nothing is ruled, parked or counted, only round.arbiter.failure is saved;',
     '    wait, run `arbiter needed --round R` and the arbiter again (a real wrong model, or a synthetic line without such a marker, stays the model-proof refusal above)',
+    '    a temporary API error of that kind in the MIDDLE of the run (the arbiter then answered on a real Fable) is left out of the proof; every other line must still prove, and the last assistant line must be a real proven one',
     '  any Fable on any line of the transcript must be at least this machine\'s floor (whatever --expect-model says): older => exit 1, error stale-model,',
     '    restartRequired: true, floor: {newest, seen}, advice (restart this terminal, or update Claude Code); the items wait with cause stale-model. A proven pass',
     '    with a newer Fable raises the floor (only a transcript under the account\'s own projects folder, no --projects-dir; exit 1 model-floor-busy / model-floor-unwritable otherwise unproven)',
@@ -889,7 +890,7 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   // The arbiter is invoked without a per-call model, so ANY override in the meta is an error. That holds even when
   // PIPELINE_ARBITER_MODEL_OVERRIDE is set: that switch only lets the proof-6 test start an agent on a bad model, and
   // the proof must fail for it (the ruling goes to a human), never be relaxed to accept it.
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent, ignoreTransientApiErrors: true });
 
   // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
   // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
