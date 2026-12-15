@@ -48,7 +48,7 @@ export function realGitWiring() {
   // #845: would `git checkout NAME` (no such local branch, not a path) create NAME from a remote-tracking branch? Git's guess: NAME on exactly one remote (or on checkout.defaultRemote), checkout.guess not false.
   // checkout.guess is read as git reads it (the effective typed boolean: last setting wins, empty is false, missing is on); a remote whose fetch refspec is not the default one maps branches elsewhere (git's guess goes through it), so it answers false.
   // A lookup that is cut off throws (a GuardLimit); any other failure answers false: the branch stays unknown.
-  const remoteGuess = (dir, name, { gitDir, leftMs } = {}) => {
+  const remoteGuess = (dir, name, { gitDir, leftMs, fetched } = {}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes('..') || /[./]$/.test(name) || name.endsWith('.lock')) return false;
     const git = (args) => {
       const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(LOOKUP_TIMEOUT_MS, leftMs) });
@@ -70,13 +70,34 @@ export function realGitWiring() {
       const m = /^remote\.(.+)\.fetch\s+(.*)$/.exec(l.trim());
       if (m) specs.set(m[1], [...(specs.get(m[1]) ?? []), m[2].trim()]);
     }
-    if (!remotes.every((r) => (specs.get(r) ?? []).length === 1 && specs.get(r)[0] === `+refs/heads/*:refs/remotes/${r}/*`)) return false;
+    if (remotes.length === 0 || !remotes.every((r) => (specs.get(r) ?? []).length === 1 && specs.get(r)[0] === `+refs/heads/*:refs/remotes/${r}/*`)) return false;
+    if (fetched === true) {
+      // R1-B11: a `git fetch` just before may bring the remote branch in, so no remote ref is needed yet. git is on NAME after a successful `checkout NAME` unless NAME matched a path (then it restores it and stays), and a failed guess fails
+      // the checkout (the && stops the push): so it is enough that there is no local branch NAME and NAME is no path in the index (a directory prefix counts: ls-files takes a pathspec).
+      const local = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`]);
+      if (local.code !== 0 || local.stdout.trim() !== '') return false;
+      return git(['ls-files', '--error-unmatch', '--', name]).code === 1;
+    }
     const refs = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`, ...remotes.map((r) => `refs/remotes/${r}/${name}`)]);
     if (refs.code !== 0) return false;
     const got = new Set(refs.stdout.split(/\r?\n/).map((s) => s.trim()));
     if (got.has(`refs/heads/${name}`)) return false;
     const on = remotes.filter((r) => got.has(`refs/remotes/${r}/${name}`));
     return on.length === 1 || (defaultRemote !== '' && on.includes(defaultRemote));
+  };
+
+  // #845 R1-B6: a branch the line makes or guesses has no local ref yet, so `<branch>@{push}` cannot say where a bare push goes: true only when nothing could send it elsewhere
+  // (no remote.<r>.push at all, push.default unset / simple / current / upstream: a branch made or guessed from origin/NAME tracks NAME; one made from origin/main is judged by the policy's trackMain). Any failed read is false.
+  const pushConfigPlain = (dir, { gitDir, leftMs } = {}) => {
+    const git = (args) => {
+      const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(PUSH_LOOKUP_TIMEOUT_MS, leftMs) });
+      if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
+      return r;
+    };
+    if (git(['config', '--get-regexp', '^remote\\..*\\.push$']).code !== 1) return false; // (0: one is set; anything else: unreadable)
+    const pd = git(['config', '--get', 'push.default']);
+    if (pd.code === 1) return true;
+    return pd.code === 0 && ['simple', 'current', 'upstream', 'tracking'].includes(pd.stdout.trim().toLowerCase());
   };
 
   // throws when the lookup fails, so the policy denies instead of guessing
@@ -87,7 +108,7 @@ export function realGitWiring() {
     return r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   };
 
-  return { currentBranch, pushDestination, remoteGuess, issueLabels };
+  return { currentBranch, pushDestination, remoteGuess, pushConfigPlain, issueLabels };
 }
 
 // #58: what the git policy asks before a direct merge (`gh pr merge`, the repo's merge command, auto-merge through the API).

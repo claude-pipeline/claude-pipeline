@@ -352,17 +352,17 @@ function forgetBranches(ctx) {
   ctx.branchesUnknown = true;
   for (const e of ctx.branches.values()) e.name = null;
 }
-function setBranch(ctx, dir, name, trackMain = false) {
+function setBranch(ctx, dir, name, trackMain = false, fresh = false) {
   if (dir === null) { forgetBranches(ctx); return; } // (a switch in a directory the walk cannot name may be the repository a tracked name belongs to: those names are forgotten too)
   if (name !== null && DYNAMIC.test(name)) name = null; // still holds `$B` / `$(…)` after expansion: unknown, not a name
-  ctx.branches.set(dir, { name: name === null ? null : stripHeads(name), trackMain });
+  ctx.branches.set(dir, { name: name === null ? null : stripHeads(name), trackMain, ...(fresh ? { fresh: true } : {}) }); // (fresh: a branch the line made or guessed, #845: no local branch exists at hook time, so git's own push lookup cannot answer for it)
   (ctx.budget.branchLog ??= []).push(dir); // (every write, for judgeScopedIn: a text that switched and switched back has still changed the branch)
 }
 
 function effectiveBranch(dir, gitDir, ctx) {
   if (dir !== null && ctx.branches.has(dir)) {
     const o = ctx.branches.get(dir);
-    return { branch: o.name, overridden: true, trackMain: o.trackMain };
+    return { branch: o.name, overridden: true, trackMain: o.trackMain, fresh: o.fresh === true };
   }
   if (ctx.branchesUnknown === true) return { branch: null, overridden: true, trackMain: false }; // (#505)
   return { branch: branchOf(dir, gitDir, ctx), overridden: false, trackMain: false };
@@ -375,6 +375,13 @@ function pushDestOf(dir, gitDir, ctx, branch) {
   checkDeadline(ctx.budget);
   try { d = memoLookup(ctx, ['push', dir, gitDir ?? null, branch ?? null], () => ctx.pushDestination(dir, branch === undefined ? { gitDir, leftMs: leftOf(ctx) } : { gitDir, branch, leftMs: leftOf(ctx) })); } catch { return null; }
   return typeof d === 'string' && d.trim() ? d.trim() : null;
+}
+
+// true only when the push configuration is the plain one (no remote.<r>.push, push.default unset / simple / current / upstream); false when it is not, or cannot be read (#845 R1-B6)
+function pushConfigPlainOf(dir, gitDir, ctx) {
+  if (dir === null) return false;
+  checkDeadline(ctx.budget);
+  try { return memoLookup(ctx, ['pushcfg', dir, gitDir ?? null], () => ctx.pushConfigPlain(dir, { gitDir, leftMs: leftOf(ctx) })) === true; } catch { return false; }
 }
 
 // origin/main, upstream/master, refs/heads/main, refs/remotes/origin/master, main
@@ -571,7 +578,11 @@ function pushReading(args, dir, gitDir, ctx, configs) {
     if (ctx.cfgDirty || ctx.envCfgDirty || configs.some((c) => RISKY_CONFIG(c.key, c.value))) {
       return deny('this line changes upstream/push configuration (git config, branch -u, -c push.default/remote.*.push), so where a bare `git push` goes cannot be verified. Push explicitly: git push -u origin HEAD:agent/<slug>.');
     }
-    const { branch: b, overridden, trackMain } = effectiveBranch(dir, gitDir, ctx);
+    const { branch: b, overridden, trackMain, fresh } = effectiveBranch(dir, gitDir, ctx);
+    // (R1-B6: a made or guessed branch does not exist yet, so `<branch>@{push}` below cannot answer; a configured remote.<r>.push or a push.default that does not push to the same name would send it anywhere, main included)
+    if (overridden && fresh && b !== null && !pushConfigPlainOf(dir, gitDir, ctx)) {
+      return deny('this branch was made or guessed earlier on the line, and the repository sets remote.<remote>.push or a push.default that may send it to another name (main included), so where a bare `git push` goes cannot be verified. Push explicitly: git push -u origin HEAD:agent/<slug>.');
+    }
     if (overridden && trackMain) {
       return deny('the branch created earlier on this line tracks origin/main, so a bare `git push` could update main. Push explicitly: git push -u origin HEAD:agent/<slug>.');
     }
@@ -634,6 +645,22 @@ function parseGitGlobal(argv, dir, env, ctx) {
 const SAFE_BRANCH = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n) && !n.includes('..') && !n.includes('//') && !/[./]$/.test(n) && !n.endsWith('.lock');
 // (a start that is main / master or a remote's: `origin/main`, `refs/remotes/origin/main`, `remotes/origin/main`; the branch made from it tracks it)
 const startIsMain = (start) => { const s = String(start).replace(/^(?:refs\/)?remotes\//, ''); return s.includes('/') && !s.startsWith('refs/') && isProtectedRef(s); }; // (a bare local `main` is no remote-tracking start: it makes no tracking)
+// (R1-B1 / R1-B11: where the git command being judged stands in its text, and a record's own place: a made branch or a fetch answers a later checkout only when the commands from it to the checkout are one `&&` chain at one level, so no `;` or `||` lets it
+// have failed. strict: the checkout is the very next command)
+const cmdsId = (ctx, cmds) => { const m = (ctx.cmdIds ??= new WeakMap()); if (!m.has(cmds)) m.set(cmds, (ctx.cmdIdN = (ctx.cmdIdN ?? 0) + 1)); return m.get(cmds); };
+const hereAt = (ctx) => (ctx.gitAt ? { cid: cmdsId(ctx, ctx.gitAt.cmds), i: ctx.gitAt.i } : {});
+const andJoined = (ctx, rec, strict = false) => {
+  const at = ctx.gitAt;
+  if (!rec || rec.i === undefined || !at || rec.cid !== cmdsId(ctx, at.cmds) || !(at.i > rec.i) || (strict && at.i !== rec.i + 1)) return false;
+  const first = at.cmds[rec.i];
+  const plain = (x) => x && !x.pipe && !x.bg && !x.maybeBg;
+  if (!plain(first)) return false;
+  for (let k = rec.i + 1; k <= at.i; k++) {
+    const x = at.cmds[k];
+    if (!plain(x) || x.sep !== '&&' || (x.up ?? []).length !== (first.up ?? []).length || !(x.up ?? []).every((e, j) => first.up[j] === e)) return false;
+  }
+  return true;
+};
 const madeKey = (d, n) => `${d}\0made\0${n}`; // (a branch made earlier on the line: an entry of ctx.branches, so every rule that forgets a doubtful change forgets it too)
 function trackSwitch(sub, args, d, ctx, g) {
   const isSwitch = sub === 'switch';
@@ -664,12 +691,14 @@ function trackSwitch(sub, args, d, ctx, g) {
     // (R1-B2 / R1-F1: both shortcuts only for flags that still switch, none or -q / -f: `-p` / `--patch` reads the word as a path and switches nothing, `--track` / `--pathspec-from-file` and the rest are git's own business. R1-B4: not with another repository selected, a branch made there is no branch here)
     const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
     const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
-    if (made && made.name === x) { setBranch(ctx, d, x, made.trackMain); return; }
+    if (made && made.name === x && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
     if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
+      // (R1-B11: a `git fetch` right before, joined by &&, may be what brings the remote branch in: the lookup then needs no remote ref yet, only that NAME is no path in the index)
+      const fetched = ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
       let guessed = false;
-      try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx) })) === true; } catch { guessed = false; }
-      if (guessed) { setBranch(ctx, d, x); return; }
+      try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
+      if (guessed) { setBranch(ctx, d, x, false, true); return; }
     }
     ctx.checkoutDoubt = true;
     setBranch(ctx, d, null);
@@ -688,8 +717,7 @@ function trackBranch(args, d, gitDir, ctx, gitDirUnknown = false) {
   if (flags.length === 0 && d !== null && !gitDir && !gitDirUnknown && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
     const name = expandVars(positionals[0], ctx);
     if (SAFE_BRANCH(name)) {
-      ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && startIsMain(expandVars(positionals[1], ctx)) });
-      ctx.switches = (ctx.switches ?? 0) + 1; // (R1-B1: counted like a switch, so a `;` or `||` after it forgets the record: the creation may have failed (a missing start), and only && or a plain `|| exit` proves it ran)
+      ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && startIsMain(expandVars(positionals[1], ctx)), ...hereAt(ctx) }); // (its place, see andJoined: the creation may have failed (a missing start), so only an && chain to the checkout trusts it)
     }
   }
   if (flags.some((f) => (f.short ? 'mM'.includes(f.name) : f.name === 'move'))) {
@@ -742,6 +770,12 @@ function trackGit(sub, args, g, ctx) {
   const { d } = g;
   if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx, g); } // (#754: counted, so the walk can tell a command that switched a branch)
   else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx, g.gitDirUnknown);
+  else if (sub === 'fetch') {
+    // (R1-B11: a plain `git fetch [-q] [-p] [REMOTE | --all]` that a checkout right after it may rely on; any other shape of fetch leaves no mark)
+    const { flags, positionals } = parseOpts(args, {});
+    const plainFetch = d !== null && !g.gitDir && !g.gitDirUnknown && positionals.length <= 1 && flags.every((f) => (f.short ? 'qp'.includes(f.name) : ['quiet', 'prune', 'all'].includes(f.name)));
+    ctx.fetchMark = plainFetch ? { d, ...hereAt(ctx) } : null;
+  }
   else if (sub === 'config') return trackConfig(args, ctx);
   else if (sub === 'remote' && args.some((w) => ['add', 'set-url', 'rename', 'remove', 'rm'].includes(w))) ctx.ghRepoDirty = true; // (aliases expanded: see directMergeVerdict)
   else if (sub === 'rebase') {
@@ -2995,6 +3029,11 @@ const LOOP_NEUTRAL = new Set(['cd', 'true', 'false', ':', 'sleep', 'sort', 'uniq
 const RUNS_TEXT = new Set([...SHELLS, 'eval', 'source', '.', 'xargs']);
 // #677: a read-only gh subcommand takes the value as a later argument only (gh cannot alias or extend over a built-in command, so a literal pair names the built-in)
 const GH_READ_ONLY = new Set(['pr view', 'pr list', 'pr checks', 'pr diff', 'pr status', 'issue view', 'issue list', 'issue status', 'run view', 'run list']);
+// (R1-B12: `[ -n "$k" ]`, `[ -z $k ]`, `test -n "$k"`: exactly that, one string-emptiness operator and the name alone: the value is only looked at, never compared as a number or used as a pattern)
+const emptinessTest = (argv, k) => {
+  const body = argv[0] === '[' ? (argv[argv.length - 1] === ']' ? argv.slice(1, -1) : null) : argv[0] === 'test' ? argv.slice(1) : null;
+  return body !== null && body.length === 2 && (body[0] === '-n' || body[0] === '-z') && (body[1] === `$${k}` || body[1] === `\${${k}}`);
+};
 function readLandsAsData(cmds, k, at = -1) {
   if (SPECIAL_NAMES.test(k)) return false;
   const readLoops = at >= 0 ? cmds[at]?.loops ?? [] : [];
@@ -3007,6 +3046,7 @@ function readLandsAsData(cmds, k, at = -1) {
     if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
     if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
     if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && emptinessTest(c.argv, k)) continue;
     // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
     if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
     return false;
@@ -4269,7 +4309,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       const unsure = unsureVarUsed([...argv.slice(1), ...Object.values(c.env)], ctx);
       if (unsure !== null && ctx.zshNames?.has(unsure)) verdict = deny(zshModifiedReason(unsure));
       else if (unsure !== null) verdict = deny(`$${unsure} was assigned more than once on this line, so its value (and what this ${name} command does with it) cannot be verified. Assign it once, or write the value out.`);
-      else if (name === 'git') verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? '');
+      else if (name === 'git') { ctx.gitAt = { cmds, i }; verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? ''); }
       else {
         // (the parser's words of THIS command and which of them hold no expansion: apiReviewMarkerVerdict's GraphQL quoting test)
         ctx.ghWords = { argv, lit: c.litWords ?? null };
@@ -4507,6 +4547,7 @@ function evaluateGitOnce(command, {
   home = os.homedir(),
   currentBranch = () => null,
   pushDestination = () => null,
+  pushConfigPlain = () => false, // #845 R1-B6: (dir, { gitDir, leftMs }) -> is the push configuration the plain one (no remote.<r>.push, push.default unset / simple / current / upstream)? false = no (fail closed)
   remoteGuess = () => false, // #845: (dir, name, { gitDir, leftMs }) -> would git's checkout guess make a local branch NAME from a remote one? false = no (fail closed)
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
   readText = defaultReadText,
@@ -4529,7 +4570,7 @@ function evaluateGitOnce(command, {
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, remoteGuess, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
+    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, remoteGuess, pushConfigPlain, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };

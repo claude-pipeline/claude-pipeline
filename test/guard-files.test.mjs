@@ -2310,6 +2310,8 @@ test('#805 the config scripts folder (~/.claude/scripts) is protected from every
   for (const cmd of [
     `echo x > ${F}`, 'echo x > ~/.claude/scripts/memory-health.mjs', `rm ${F}`, 'rm -rf ~/.claude/scripts', `mv /tmp/x.mjs ${F}`, `cp /tmp/forged.mjs ${F}`,
     'cp -R /tmp/forged/. ~/.claude/scripts', 'mv ~/.claude/scripts /tmp/x && mkdir ~/.claude/scripts',
+    // (R1-B10, owner ruling: running a script from the folder is refused too, as it always was for memory-health: only the owner runs those)
+    'node ~/.claude/scripts/memory-health.mjs', 'sh ~/.claude/scripts/x.sh',
   ]) assert.equal(bash(cmd), 'deny', cmd);
   for (const cmd of ['cat ~/.claude/scripts/memory-health.mjs', `ls ${F}`, 'echo x > ~/.claude/scripts-notes/x', 'echo x > ~/claude-notes/x']) assert.equal(bash(cmd), 'allow', cmd);
   assert.equal(file('Write', { file_path: '/home/u/.claude/scripts-notes/x', content: 'x' }), 'allow', 'a prefix lookalike');

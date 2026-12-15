@@ -43,6 +43,7 @@ function evaluate(command, o = {}) {
       return o.labels ?? [];
     },
     ...(o.remoteGuess && { remoteGuess: o.remoteGuess }), // (#845)
+    ...(o.pushConfigPlain && { pushConfigPlain: o.pushConfigPlain }), // (#845 R1-B6)
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
     ...(o.env && { env: o.env }),
@@ -2443,6 +2444,74 @@ test('#845: realGitWiring remoteGuess follows git: one remote, defaultRemote, lo
     g(work, 'config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main');
     assert.equal(guess('solo'), false, 'a narrowed fetch refspec');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// R1-B6 / R1-B11: failure caught = (B6) a guessed or made branch with a configured remote.origin.push of main let a bare `git push origin` through, git then pushed main; (B11) the issue's own line
+// `fetch && checkout agent/x && push origin HEAD` stayed refused when the fetch is what brings agent/x in.
+test('R1-B6 / R1-B11: a fetch joined by && lets the guess stand without the remote ref; a bare push of a guessed branch needs a plain push configuration', () => {
+  const plain = { branch: 'main', labels: [], pushConfigPlain: () => true };
+  const fetchedOnly = { ...plain, remoteGuess: (dir, name, o) => o.fetched === true };
+  for (const c of ['git fetch origin && git checkout agent/x && git push origin HEAD', 'git fetch -q origin && git checkout agent/x && git push -u origin HEAD', 'git fetch origin && git checkout agent/x && git push']) assert.equal(evaluate(c, fetchedOnly).decision, 'allow', c);
+  for (const c of [
+    'git fetch origin; git checkout agent/x && git push origin HEAD', // a `;` between the fetch and the checkout
+    'git fetch origin || true && git checkout agent/x && git push origin HEAD',
+    'git fetch origin && git status && git checkout agent/x && git push origin HEAD', // not the very next command
+    'git checkout agent/x && git push origin HEAD', // no fetch on the line
+    'git fetch --dry-run origin && git checkout agent/x && git push origin HEAD',
+    'git fetch origin refs/heads/*:refs/x/* && git checkout agent/x && git push origin HEAD',
+    'git fetch origin && git checkout -p agent/x && git push origin HEAD',
+    'git fetch origin && git checkout main && git push origin HEAD', // a protected name
+    'git fetch origin && git checkout agent/x; git push origin HEAD',
+  ]) assert.equal(evaluate(c, fetchedOnly).decision, 'deny', c);
+  // B6: a bare push of a guessed or made branch is judged by the push configuration
+  const guess = { branch: 'main', labels: [], remoteGuess: () => true };
+  for (const c of ['git checkout agent/x && git push origin', 'git checkout agent/x && git push', 'git branch agent/x && git checkout agent/x && git push origin']) {
+    assert.equal(evaluate(c, { ...guess, pushConfigPlain: () => true }).decision, 'allow', c);
+    assert.equal(evaluate(c, { ...guess, pushConfigPlain: () => false }).decision, 'deny', c);
+    assert.equal(evaluate(c, guess).decision, 'deny', `${c} (no lookup: fail closed)`);
+    assert.equal(evaluate(c, { ...guess, pushConfigPlain: () => { throw new Error('x'); } }).decision, 'deny', `${c} (lookup failed)`);
+  }
+});
+
+// R1-B6 / R1-B11 on a real repository. Failure caught: a `git fetch` line refused although agent/x exists on the remote; a tracked file of the branch's name read as that branch; remote.origin.push=HEAD:refs/heads/main
+// (git then pushes main for a bare push) let through.
+test('R1-B6 / R1-B11: real repository: agent/x never fetched, a tracked path of the same name, a configured remote push', async () => {
+  const { realGitWiring } = await import('../pipeline/hooks/lib/git-wiring.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'guard-fetched-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { env, stdio: 'pipe' }).toString();
+  try {
+    const work = join(root, 'work');
+    execFileSync('git', ['init', '-q', '-b', 'main', work], { env });
+    writeFileSync(join(work, 'doc'), 'x');
+    g(work, 'add', 'doc');
+    g(work, 'commit', '-q', '-m', 'x');
+    execFileSync('git', ['init', '-q', '--bare', join(root, 'origin')], { env });
+    g(work, 'remote', 'add', 'origin', join(root, 'origin'));
+    for (const b of ['agent/x', 'doc']) { g(work, 'push', '-q', 'origin', `HEAD:refs/heads/${b}`); g(work, 'update-ref', '-d', `refs/remotes/origin/${b}`); } // (on the remote, never fetched here)
+    const w = realGitWiring();
+    const run = (c) => evaluateGitCommand(c, { cwd: work, home: '/home/u', env, ...w, issueLabels: () => [], readText: () => null });
+    assert.equal(run('git fetch origin && git checkout agent/x && git push origin HEAD').decision, 'allow', 'the issue line');
+    assert.equal(run('git checkout agent/x && git push origin HEAD').decision, 'deny', 'no fetch: the remote ref is not there yet');
+    assert.equal(run('git fetch origin; git checkout agent/x && git push origin HEAD').decision, 'deny', 'a ; join');
+    assert.equal(run('git fetch origin && git checkout doc && git push origin HEAD').decision, 'deny', 'doc is a tracked path: the checkout restores it and stays on main');
+    assert.equal(run('git fetch origin && git checkout agent/x && git push origin').decision, 'allow', 'a plain push configuration');
+    g(work, 'config', 'remote.origin.push', 'HEAD:refs/heads/main');
+    assert.equal(run('git fetch origin && git checkout agent/x && git push origin').decision, 'deny', 'remote.origin.push names main');
+    assert.equal(run('git fetch origin && git checkout agent/x && git push origin HEAD').decision, 'allow', 'an explicit HEAD refspec is judged as before');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// R1-B12: failure caught = `while read -r pr; do [ -n "$pr" ] || continue; gh pr view "$pr"; done < prs.txt` was refused ("assigned more than once"): the most common way to skip blank lines read the loop name.
+test('R1-B12: a string emptiness test (-n / -z) of the loop name keeps the read as data; a numeric or pattern comparison still reads it', () => {
+  for (const t of ['[ -n "$pr" ]', '[ -z "$pr" ]', 'test -n "$pr"', 'test -z $pr', '[ -n ${pr} ]']) {
+    const c = `while read -r pr; do ${t} || continue; gh pr view "$pr"; done < prs.txt`;
+    assert.equal(evaluate(c, { labels: [] }).decision, 'allow', c);
+  }
+  for (const t of ['[ "$pr" -eq 1 ]', '[[ $pr -eq 1 ]]', '[ -n "$pr" -a x ]', '[ "$pr" = main ]', '[[ -n $pr ]]', '[ -n "${pr}x" ]']) {
+    const c = `while read -r pr; do ${t} || continue; gh pr view "$pr"; done < prs.txt`;
+    assert.equal(evaluate(c, { labels: [] }).decision, 'deny', c);
+  }
 });
 
 // R1-F1: git reads `checkout -p agent/x` as a path, prints "No changes." and exits 0 on main. Failure caught: the remote-guess shortcut recorded the directory as on agent/x, so the push of HEAD (main) was allowed.
