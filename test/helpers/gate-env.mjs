@@ -174,6 +174,8 @@ export function ghEntries(o) {
     { match: '^issue list --label pipeline-pause', stdoutJson: o.pause ?? [] },
     { match: '^issue list --label pipeline-rollback', stdoutJson: o.rollback ?? [] },
     { match: '^issue list', stdoutJson: [] },
+    // The open PRs stacked on this one (#711: retargeted before the merge command): none unless a test's `extra` says otherwise.
+    { match: '^pr list --base ', stdoutJson: [] },
   ];
 }
 

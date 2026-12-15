@@ -219,7 +219,18 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     prView: (n, fields, { repo } = {}) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(','), ...(repo ? ['--repo', repo] : [])]),
     // The numbers of the OPEN PRs whose head branch is `branch` (state set-aside: the branch's own PR is not the one being put aside); `{ repo }` as for prView.
     openPrsForBranch: (branch, { repo } = {}) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20', ...(repo ? ['--repo', repo] : [])]) ?? []).map((p) => p.number),
-    prLabels: (n) => (getJson(['pr', 'view', prNumber(n), '--json', 'labels']).labels ?? []).map((l) => l.name),
+    // The numbers of the OPEN PRs whose BASE is `branch` (PRs stacked on it; #711). A reply that is not a list throws, never reads as "none".
+    openPrsOnBase(branch) {
+      const args = ['pr', 'list', '--base', branch, '--state', 'open', '--json', 'number,baseRefName', '--limit', '100'];
+      const list = getJson(args);
+      if (!Array.isArray(list) || !list.every((p) => Number.isInteger(p?.number) && p.baseRefName === branch)) {
+        throw new GhError({ code: 0, stderr: 'pr list --base reply was not a list of PRs on that base', args });
+      }
+      return list.map((p) => p.number);
+    },
+    // Points PR n at another base branch (a branch name only, never free text: not scanned).
+    retargetPr(n, base) { ok(['pr', 'edit', prNumber(n), '--base', base]); },
+    prLabels: (n) =>(getJson(['pr', 'view', prNumber(n), '--json', 'labels']).labels ?? []).map((l) => l.name),
 
     // The pipeline's own transitions. The global hook stops agents doing some of these directly; that is intended.
     // Label add / remove / delete, update-branch, enqueue, dequeue and convert-to-draft carry only ids, a sha or the name of a label that already

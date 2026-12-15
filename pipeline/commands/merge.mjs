@@ -29,6 +29,7 @@ import {
   waitBlockers, waitForMerge,
 } from '../lib/finalgate.mjs';
 import { classifyMergeCommand, cleanStatusRetry, commandTail, waitFailureNote } from '../lib/merge-cleanup.mjs';
+import { retargetStacked } from '../lib/stacked-prs.mjs';
 import { hashBranch } from '../lib/risk.mjs';
 
 // The default branch the gate resolved for its run (finalgate.mjs#evaluateGate's trustedBranch), recorded in the gate file; absent (an older gate file) -> undefined, so the hash helper works it out.
@@ -343,6 +344,7 @@ export const run = guarded(async (argv, ctx) => {
       step: 'merge', outcome: null, head: gate.head,
       inFlight: inFlightSince(recorder, 'merge', queue.on ? route.maxMinutes + 15 : 2 * config.merge.wait_minutes + 15),
     }, { initialStep: 'merge' });
+    const retargeted = []; // #711: the stacked PRs moved to this PR's base (step 3c), reported on any outcome
     const attempt = async () => {
       // 3a. The live gate ran slow probes after it read the PR: look at GitHub once more, right before the merge command.
       const late = await preMergeProblems({ gh, pr, head: gate.head, ...(queue.on ? { queueMode: true } : {}) });
@@ -367,6 +369,11 @@ export const run = guarded(async (argv, ctx) => {
         }
         if (recorder.update({ proofs }) === null) return refuseProof('run record', recorder.warnings.at(-1));
       }
+
+      // 3c. #711: PRs stacked on this one move to its base first, so the merge and the branch delete neither close nor strand them.
+      const stack = retargetStacked({ gh, pr });
+      if (stack.problem) return refuse('pre-merge', [stack.problem]);
+      retargeted.push(...stack.retargeted);
 
       // 4q. Queue mode: enqueue the approved head (or run the repo's own enqueueing command), watch the entry, re-queue once.
       if (queue.on) return route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
@@ -430,6 +437,7 @@ export const run = guarded(async (argv, ctx) => {
         ? { step: 'merge', mergeSha: out.mergeSha ?? null, inFlight: null }
         : { step: 'gate', inFlight: null });
     }
+    if (retargeted.length > 0 && result?.output) result.output.retargeted = retargeted;
     warnings.push(...recorder.warnings);
     if (warnings.length > 0) result.output.warnings = warnings;
     return result;
@@ -644,23 +652,35 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
     return late.length > 0 ? refuse('pre-merge', late, { head }) : null;
   };
   // Queue mode: the enqueue replaces the merge command; the lift / restore wrapper below is unchanged (the hold builder's seam: lib/queue-route.mjs onBeforeAttempt / onTerminal).
-  const queueStep = async () => (await settleGuards()) ?? route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
-  const directStep = async (running) => (await settleGuards()) ?? mergeAndWait(running);
+  // #711: right before the merge command / enqueue (after the guards settled), PRs stacked on this one move to its base; a failure refuses with nothing merged.
+  const retargeted = new Set();
+  const stackStep = () => {
+    const stack = retargetStacked({ gh, pr });
+    if (stack.problem) return refuse('pre-merge', [stack.problem], { head });
+    for (const n of stack.retargeted) retargeted.add(n);
+    return null;
+  };
+  const withStacked = (result) => {
+    if (retargeted.size > 0 && result?.output) result.output.retargeted = [...retargeted];
+    return result;
+  };
+  const queueStep = async () => (await settleGuards()) ?? stackStep() ?? route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
+  const directStep = async (running) => (await settleGuards()) ?? stackStep() ?? mergeAndWait(running);
   const mergeStep = queue.on ? queueStep : directStep;
   if (hold === null) {
-    const result = await mergeStep();
+    const result = withStacked(await mergeStep());
     if (recHold !== null && result.output?.merged === true) result.output.holdLifted = recHold.id;
     return result;
   }
   // The hold is lifted on the owner's word just before the merge command and put back whenever nothing merges (lib/hold.mjs withHoldLifted).
-  return withHoldLifted({
+  return withStacked(await withHoldLifted({
     gh, pr, hold, head, items: live.ownerItems, repo, env: ctx.env ?? process.env, refuse,
     check,
     merge: mergeStep,
     kill: killTree,
     disableAuto: () => disableAutoMerge({ pr, cwd: root, env: ctx.env }),
     queue: queue.on ? queueLiftHooks({ gh, root, pr }) : null,
-  });
+  }));
 }
 
 // Before a re-queue on the --owner-go route: the live scan again, the owner's approval for what it found, and the blockers (lib/queue-route.mjs, shared with the sweep).
