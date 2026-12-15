@@ -3298,7 +3298,8 @@ function unsureVarReachingCommand(cmds, ctx) {
   const sensitive = (c) => {
     const head = c.argv[0];
     if (DIR_CHANGERS.includes(head)) return false;
-    return !UNSURE_OK.has(baseName(head)) || head.includes('/') || DYNAMIC.test(head) || unsureVarUsed([head], ctx) !== null;
+    return !UNSURE_OK.has(baseName(head)) || head.includes('/') || DYNAMIC.test(head) || unsureVarUsed([head], ctx) !== null
+      || (baseName(head) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w))); // (#1522: GNU sort runs --compress-program PROG, or any unambiguous prefix of it (`--co`, `--com`), on its temporary data: that is not a text tool)
   };
   const words = (c) => [...c.argv, ...Object.values(c.env), ...(c.redirects ?? []).filter((r) => !OUTPUT_ONLY_OPS.has(r.op)).map((r) => r.target ?? '')];
   // pipelines: runs of commands joined by | (command-substitution bodies are commands of their own in this list)

@@ -2214,6 +2214,10 @@ test('a line that passes an unsure variable to something that runs code or picks
     'F=a; F=b; echo "$F" | xargs git push origin',
     'F=a; F=b; echo "$F" |& sh',
     'F=a; F=b; printf "%s" "$F" | grep . | python3',
+    // #1522: GNU sort runs the program named by --compress-program (or any unambiguous prefix, `--co…`) on its temporary data
+    'F=a; F=b; sort --compress-program=$F x',
+    'F=a; F=b; sort --com $F x',
+    'F=a; F=b; sort -S 1k --co="$F" x',
   ];
   for (const c of denyCmds) assert.equal(evaluate(c, withFiles(files, { branch: 'agent/x', labels: [] })).decision, 'deny', c);
   const allowCmds = [
@@ -2246,6 +2250,7 @@ test('a line that passes an unsure variable to something that runs code or picks
     // round 4: a pipeline of text tools, a here-string into one, and the usual CI polling loops
     'F=a; F=b; echo "$F" | grep x | wc -l',
     'F=a; F=b; cat <<< "$F"',
+    'F=a; F=b; sort -u $F', // (#1522: plain sort options still only read the value)
     'x=1; x=2; echo $x |& cat',
     'F=a; F=b; printf "%s" "$F" > out.txt',
     'n=0; while [ $n -lt 3 ]; do n=$((n+1)); sleep 1; done; echo $n',
