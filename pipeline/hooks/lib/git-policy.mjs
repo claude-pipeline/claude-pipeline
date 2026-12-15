@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { SHELLS, pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -352,17 +352,17 @@ function forgetBranches(ctx) {
   ctx.branchesUnknown = true;
   for (const e of ctx.branches.values()) e.name = null;
 }
-function setBranch(ctx, dir, name, trackMain = false) {
+function setBranch(ctx, dir, name, trackMain = false, fresh = false) {
   if (dir === null) { forgetBranches(ctx); return; } // (a switch in a directory the walk cannot name may be the repository a tracked name belongs to: those names are forgotten too)
   if (name !== null && DYNAMIC.test(name)) name = null; // still holds `$B` / `$(…)` after expansion: unknown, not a name
-  ctx.branches.set(dir, { name: name === null ? null : stripHeads(name), trackMain });
+  ctx.branches.set(dir, { name: name === null ? null : stripHeads(name), trackMain, ...(fresh ? { fresh: true } : {}) }); // (fresh: a branch the line made or guessed, #845: no local branch exists at hook time, so git's own push lookup cannot answer for it)
   (ctx.budget.branchLog ??= []).push(dir); // (every write, for judgeScopedIn: a text that switched and switched back has still changed the branch)
 }
 
 function effectiveBranch(dir, gitDir, ctx) {
   if (dir !== null && ctx.branches.has(dir)) {
     const o = ctx.branches.get(dir);
-    return { branch: o.name, overridden: true, trackMain: o.trackMain };
+    return { branch: o.name, overridden: true, trackMain: o.trackMain, fresh: o.fresh === true };
   }
   if (ctx.branchesUnknown === true) return { branch: null, overridden: true, trackMain: false }; // (#505)
   return { branch: branchOf(dir, gitDir, ctx), overridden: false, trackMain: false };
@@ -375,6 +375,13 @@ function pushDestOf(dir, gitDir, ctx, branch) {
   checkDeadline(ctx.budget);
   try { d = memoLookup(ctx, ['push', dir, gitDir ?? null, branch ?? null], () => ctx.pushDestination(dir, branch === undefined ? { gitDir, leftMs: leftOf(ctx) } : { gitDir, branch, leftMs: leftOf(ctx) })); } catch { return null; }
   return typeof d === 'string' && d.trim() ? d.trim() : null;
+}
+
+// true only when the push configuration is the plain one (no remote.<r>.push, push.default unset / simple / current / upstream); false when it is not, or cannot be read (#845 R1-B6)
+function pushConfigPlainOf(dir, gitDir, ctx) {
+  if (dir === null) return false;
+  checkDeadline(ctx.budget);
+  try { return memoLookup(ctx, ['pushcfg', dir, gitDir ?? null], () => ctx.pushConfigPlain(dir, { gitDir, leftMs: leftOf(ctx) })) === true; } catch { return false; }
 }
 
 // origin/main, upstream/master, refs/heads/main, refs/remotes/origin/master, main
@@ -571,7 +578,11 @@ function pushReading(args, dir, gitDir, ctx, configs) {
     if (ctx.cfgDirty || ctx.envCfgDirty || configs.some((c) => RISKY_CONFIG(c.key, c.value))) {
       return deny('this line changes upstream/push configuration (git config, branch -u, -c push.default/remote.*.push), so where a bare `git push` goes cannot be verified. Push explicitly: git push -u origin HEAD:agent/<slug>.');
     }
-    const { branch: b, overridden, trackMain } = effectiveBranch(dir, gitDir, ctx);
+    const { branch: b, overridden, trackMain, fresh } = effectiveBranch(dir, gitDir, ctx);
+    // (R1-B6: a made or guessed branch does not exist yet, so `<branch>@{push}` below cannot answer; a configured remote.<r>.push or a push.default that does not push to the same name would send it anywhere, main included)
+    if (overridden && fresh && b !== null && !pushConfigPlainOf(dir, gitDir, ctx)) {
+      return deny('this branch was made or guessed earlier on the line, and the repository sets remote.<remote>.push or a push.default that may send it to another name (main included), so where a bare `git push` goes cannot be verified. Push explicitly: git push -u origin HEAD:agent/<slug>.');
+    }
     if (overridden && trackMain) {
       return deny('the branch created earlier on this line tracks origin/main, so a bare `git push` could update main. Push explicitly: git push -u origin HEAD:agent/<slug>.');
     }
@@ -630,7 +641,28 @@ function parseGitGlobal(argv, dir, env, ctx) {
 }
 
 // checkout / switch: which branch is the directory on afterwards?
-function trackSwitch(sub, args, d, ctx) {
+// #845: a branch name safe to look up and to compare (git's own rules, narrowed: no glob, no `..`, no trailing `/`, `.` or `.lock`)
+const SAFE_BRANCH = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n) && !n.includes('..') && !n.includes('//') && !/[./]$/.test(n) && !n.endsWith('.lock');
+// (a start that is main / master or a remote's: `origin/main`, `refs/remotes/origin/main`, `remotes/origin/main`; the branch made from it tracks it)
+const startIsMain = (start) => { const s = String(start).replace(/^(?:refs\/)?remotes\//, ''); return s.includes('/') && !s.startsWith('refs/') && isProtectedRef(s); }; // (a bare local `main` is no remote-tracking start: it makes no tracking)
+// (R1-B1 / R1-B11: where the git command being judged stands in its text, and a record's own place: a made branch or a fetch answers a later checkout only when the commands from it to the checkout are one `&&` chain at one level, so no `;` or `||` lets it
+// have failed. strict: the checkout is the very next command)
+const cmdsId = (ctx, cmds) => { const m = (ctx.cmdIds ??= new WeakMap()); if (!m.has(cmds)) m.set(cmds, (ctx.cmdIdN = (ctx.cmdIdN ?? 0) + 1)); return m.get(cmds); };
+const hereAt = (ctx) => (ctx.gitAt ? { cid: cmdsId(ctx, ctx.gitAt.cmds), i: ctx.gitAt.i } : {});
+const andJoined = (ctx, rec, strict = false) => {
+  const at = ctx.gitAt;
+  if (!rec || rec.i === undefined || !at || rec.cid !== cmdsId(ctx, at.cmds) || !(at.i > rec.i) || (strict && at.i !== rec.i + 1)) return false;
+  const first = at.cmds[rec.i];
+  const plain = (x) => x && !x.pipe && !x.bg && !x.maybeBg;
+  if (!plain(first)) return false;
+  for (let k = rec.i + 1; k <= at.i; k++) {
+    const x = at.cmds[k];
+    if (!plain(x) || x.sep !== '&&' || (x.up ?? []).length !== (first.up ?? []).length || !(x.up ?? []).every((e, j) => first.up[j] === e)) return false;
+  }
+  return true;
+};
+const madeKey = (d, n) => `${d}\0made\0${n}`; // (a branch made earlier on the line: an entry of ctx.branches, so every rule that forgets a doubtful change forgets it too)
+function trackSwitch(sub, args, d, ctx, g) {
   const isSwitch = sub === 'switch';
   const createShort = isSwitch ? 'cC' : 'bB';
   const { flags, positionals } = parseOpts(args, {
@@ -641,7 +673,7 @@ function trackSwitch(sub, args, d, ctx) {
   if (create) {
     const start = positionals[0];
     const noTrack = flags.some((f) => !f.short && f.name === 'no-track');
-    setBranch(ctx, d, expandVars(create.value, ctx), !noTrack && start !== undefined && /^[^/]+\/(main|master)$/i.test(start));
+    setBranch(ctx, d, expandVars(create.value, ctx), !noTrack && start !== undefined && startIsMain(expandVars(start, ctx)));
     return;
   }
   if (flags.some((f) => (f.short ? f.name === 'd' : f.name === 'detach'))) { setBranch(ctx, d, null); return; }
@@ -654,6 +686,37 @@ function trackSwitch(sub, args, d, ctx) {
     // (a path spelling cannot be a ref name: `.`, `..`, `./x`, `../x`, a trailing `/`, a leading `/` (absolute) or `~/` (the shell makes it absolute); --ours / --theirs never switch: a path restore, the branch stays)
     if (/^\.{1,2}(\/|$)/.test(x) || x.endsWith('/') || x.startsWith('/') || x.startsWith('~/') || flags.some((f) => !f.short && (f.name === 'ours' || f.name === 'theirs'))) return;
     // (#789: a one-operand checkout restores a file or switches, and only git knows which: the branch is unknown, with a hint for the push denial)
+    // #845: git's own reading of `checkout NAME`: a branch made earlier on this line is a local branch (a ref wins over a file of that name); else the guess: no local branch, exactly one remote
+    // (or checkout.defaultRemote) holds it, nothing of that name in the worktree (git's check_filename), no --no-guess and no checkout.* setting changed here. A guess is created from <remote>/NAME and tracks NAME.
+    // (R1-B2 / R1-F1: both shortcuts only for flags that still switch, none or -q / -f: `-p` / `--patch` reads the word as a path and switches nothing, `--track` / `--pathspec-from-file` and the rest are git's own business. R1-B4: not with another repository selected, a branch made there is no branch here)
+    const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
+    const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
+    // (R3-B1: records are keyed by the literal directory, so `git -C src switch main` is logged under `src` while the same worktree is checked here: once ANY switch is logged (or the log is unsure), neither shortcut answers. R3-B2: the fetched lookup reads the hook-time index, so neither lookup runs unless the clamp below proves what comes before the checkout)
+    const switchedAny = ctx.branchesUnknown === true || (ctx.budget.branchLog ?? []).length > 0;
+    if (made && made.name === x && !switchedAny && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
+    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !switchedAny && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
+      && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
+      // (R4-B1: one clamp for both lookups. They read the hook-time index, worktree and remote refs, so they run only when that state is provably still what the checkout sees: the checkout is at the line's own top level (no `$( )`, `sh -c`,
+      // function, group or loop) and EVERY command before it on the line is a plain `cd DIR`, a read-only `git status`, or one strict `git fetch` (no -p / --prune, no refspec; only read-only status commands between it and the checkout), all joined by &&.
+      // The fetch then makes the fetched lookup (the remote ref need not exist yet, R1-B11); without it the ordinary one. Anything else before (a restore, a stash, an index write, a pruning fetch, a `;`) leaves the branch unknown.)
+      const at = ctx.gitAt;
+      const top = (x) => x && !x.pipe && !x.bg && !x.maybeBg && !x.spawn && (x.up ?? []).length === 0 && (x.depth ?? 0) === 0 && (x.loops ?? []).length === 0;
+      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['--short', '--branch', '--porcelain'].includes(w) || /^-[sb]+$/.test(w));
+      // (R5-B2: the fetch may be followed by read-only `git status` commands only, still && joined: they change neither the index contents nor a ref)
+      const fi = at && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark) ? ctx.fetchMark.i : -1;
+      let provable = at?.level === 0 && top(at.cmds[at.i]);
+      for (let k = 0; provable && k < at.i; k++) {
+        const x = at.cmds[k];
+        const a = x.argv ?? [];
+        const ok = k === fi ? a[0] === 'git' : readOnlyStatus(a) || (k < fi || fi < 0) && a[0] === 'cd' && a.length === 2;
+        provable = ok && top(x) && x.chdir === undefined && (k === 0 || x.sep === '&&');
+      }
+      const fetched = provable && fi >= 0;
+      provable &&= at.i === 0 || at.cmds[at.i].sep === '&&';
+      let guessed = false;
+      if (provable) try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
+      if (guessed) { setBranch(ctx, d, x, false, true); return; }
+    }
     ctx.checkoutDoubt = true;
     setBranch(ctx, d, null);
     return;
@@ -663,9 +726,19 @@ function trackSwitch(sub, args, d, ctx) {
 
 const checkoutHint = (ctx) => (ctx.checkoutDoubt === true ? ' A one-word `git checkout NAME` may restore a file instead of switching: use `git switch NAME` (or `git checkout -b NAME`), or name the branch in the push.' : '');
 
-function trackBranch(args, d, gitDir, ctx) {
+function trackBranch(args, d, gitDir, ctx, gitDirUnknown = false) {
   const { flags, positionals } = parseOpts(args, { longValue: ['set-upstream-to', 'contains', 'merged', 'no-merged', 'sort', 'format'], shortValue: 'u' });
   if (flags.some((f) => (f.short ? f.name === 'u' : ['set-upstream-to', 'unset-upstream', 'set-upstream'].includes(f.name)))) ctx.cfgDirty = true;
+  // (R1-B3: any `git branch` with a flag (rename, delete, copy ...) may change or remove a branch made earlier on the line: those records are forgotten, for this directory or, when it is unknown, for all)
+  // (R2-S1: the read-only forms -- a list, a filter, --show-current -- change no branch: the records stay)
+  const readOnly = flags.length > 0 && flags.every((f) => (f.short ? 'alrv'.includes(f.name) : ['list', 'all', 'remotes', 'verbose', 'show-current', 'contains', 'merged', 'no-merged', 'points-at'].includes(f.name)));
+  if (flags.length > 0 && !readOnly) for (const [k, e] of ctx.branches) if (k.includes('\0made\0') && (d === null || k.startsWith(`${d}\0made\0`))) e.name = null;
+  if (flags.length === 0 && d !== null && !gitDir && !gitDirUnknown && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
+    const name = expandVars(positionals[0], ctx);
+    if (SAFE_BRANCH(name)) {
+      ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && startIsMain(expandVars(positionals[1], ctx)), ...hereAt(ctx) }); // (its place, see andJoined: the creation may have failed (a missing start), so only an && chain to the checkout trusts it)
+    }
+  }
   if (flags.some((f) => (f.short ? 'mM'.includes(f.name) : f.name === 'move'))) {
     if (positionals.length === 1) setBranch(ctx, d, expandVars(positionals[0], ctx));
     else if (positionals.length >= 2) {
@@ -704,6 +777,7 @@ function trackConfig(args, ctx) {
   const ownHooksDir = !writeFlag && positionals.length === 2 && !flags.some((f) => (f.short ? f.name === 'f' : ['global', 'system', 'worktree', 'file', 'blob'].includes(f.name)))
     && /^[\w.][\w.-]*(?:\/[\w.][\w.-]*)*$/.test(positionals[1]) && !positionals[1].split('/').some((seg) => /^\.+$/.test(seg));
   if (writes && !(HOOKS_KEY(spelled) && ownHooksDir) && (HOOKS_KEY(spelled) || (spelled === 'core' && flags.some((f) => ['remove-section', 'rename-section'].includes(f.name))))) return deny(HOOKS_CONFIG_REASON);
+  if (writes && (key.startsWith('checkout.') || DYNAMIC.test(key))) ctx.guessOff = true; // (#845: a checkout setting written on this line may switch the remote-branch guess off)
   if (key.startsWith('alias.') && positionals.length >= 2) { ctx.gitAliases[key.slice('alias.'.length)] = positionals[1]; logAlias(ctx, `git:${key.slice('alias.'.length)}`); }
   if (writes && RISKY_CONFIG(key, String(positionals[1] ?? ''))) ctx.cfgDirty = true;
   // (see directMergeVerdict; security review of de62b36: url.<base>.insteadOf rewrites a remote's URL, include / includeIf pull in other config)
@@ -713,8 +787,14 @@ function trackConfig(args, ctx) {
 
 function trackGit(sub, args, g, ctx) {
   const { d } = g;
-  if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx); } // (#754: counted, so the walk can tell a command that switched a branch)
-  else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx);
+  if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx, g); } // (#754: counted, so the walk can tell a command that switched a branch)
+  else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx, g.gitDirUnknown);
+  else if (sub === 'fetch') {
+    // (R1-B11: a plain `git fetch [-q] [REMOTE | --all]`, never pruning (R4-B1) that a checkout right after it may rely on; any other shape of fetch leaves no mark)
+    const { flags, positionals } = parseOpts(args, {});
+    const plainFetch = d !== null && !g.gitDir && !g.gitDirUnknown && positionals.length <= 1 && g.configs.length === 0 && g.configEnvKeys.length === 0 && flags.every((f) => (f.short ? f.name === 'q' : ['quiet', 'all'].includes(f.name)));
+    ctx.fetchMark = plainFetch ? { d, ...hereAt(ctx) } : null;
+  }
   else if (sub === 'config') return trackConfig(args, ctx);
   else if (sub === 'remote' && args.some((w) => ['add', 'set-url', 'rename', 'remove', 'rm'].includes(w))) ctx.ghRepoDirty = true; // (aliases expanded: see directMergeVerdict)
   else if (sub === 'rebase') {
@@ -2889,7 +2969,7 @@ function collectAssignments(cmds, ctx, topLevelLocal = false, level = 0, text = 
       const plainRead = baseName(c.argv[0]) === 'read' && (c.loops?.length ?? 0) > 0 && c.argv.slice(1).every((a) => /^(?:-r|[A-Za-z_][A-Za-z0-9_]*)$/.test(a));
       for (const a of c.argv.slice(1)) {
         const m = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(a);
-        if (m) bump(m[1], plainRead && readLandsAsData(cmds, m[1]) ? 1 : 2);
+        if (m) bump(m[1], plainRead && readLandsAsData(cmds, m[1], i) ? 1 : 2);
       }
     }
     for (const k of implicitBindsOf(c)) implicit.add(k); // (`read` sets REPLY, `getopts` OPTARG, `[[ =~ ]]` MATCH, `k[0]=`, `$_` …: see implicitBindsOf)
@@ -2961,14 +3041,35 @@ const DATA_READERS = new Set(['ps', 'kill', 'pgrep', 'cat', 'echo', 'printf', 'g
 // argument (not the command word, not an env value: `g=$f` copies it, `X=$f cmd` hands it to cmd) of a DATA_READERS command. Any other reader, a redirect target, or a name the shell, git or gh read for themselves stays unknown (unsure).
 // R2: and only when nothing ELSE on the line could run what a reader prints: every command of the line is a bare-named (no `/`) DATA_READERS command or a `read`, and no redirect is a process substitution
 // (`echo "$c" | sh`, `cat "$f" | xargs rm`, `echo "$c" > >(sh)`, `./ps -p $f`). The keywords (while / do / done) are no commands of the list; a loop's own redirect (`done < list`) is a command without words.
-function readLandsAsData(cmds, k) {
+// #682: only a command that could RECEIVE or RUN what a reader prints keeps the count at two. Commands that take no code from stdin or from a file the loop wrote stand beside the readers
+// (LOOP_NEUTRAL: they may not read the name either), and so does any other program on a stage BEFORE the loop (it runs before the value exists: `ps aux | grep next | awk '{print $2}' | while read p`),
+// unless it is a shell, eval, source, `.` or xargs, which are refused anywhere on the line. `at` is the index of the `read`.
+const LOOP_NEUTRAL = new Set(['cd', 'true', 'false', ':', 'sleep', 'sort', 'uniq', 'test', '[', '[[', 'break', 'continue', 'exit', 'return']);
+const RUNS_TEXT = new Set([...SHELLS, 'eval', 'source', '.', 'xargs']);
+// #677: a read-only gh subcommand takes the value as a later argument only (gh cannot alias or extend over a built-in command, so a literal pair names the built-in)
+const GH_READ_ONLY = new Set(['pr view', 'pr list', 'pr checks', 'pr diff', 'pr status', 'issue view', 'issue list', 'issue status', 'run view', 'run list']);
+// (R1-B12: `[ -n "$k" ]`, `test -z "${k}"`: exactly that, one string-emptiness operator and the name alone: the value is only looked at, never compared as a number or used as a pattern)
+// (R2-F1: and double-quoted. Unquoted, the value splits into words: `[ -n $k ]` fed `-v a[$(cmd)]` becomes `[ -n -v a[$(cmd)] ]`-style input that runs cmd. `quoted` = the command's quotedWords: words quoted at every use)
+const emptinessTest = (argv, k, quoted) => {
+  const body = argv[0] === '[' ? (argv[argv.length - 1] === ']' ? argv.slice(1, -1) : null) : argv[0] === 'test' ? argv.slice(1) : null;
+  return body !== null && body.length === 2 && (body[0] === '-n' || body[0] === '-z') && (body[1] === `$${k}` || body[1] === `\${${k}}`) && quoted?.has(body[1]) === true;
+};
+function readLandsAsData(cmds, k, at = -1) {
   if (SPECIAL_NAMES.test(k)) return false;
-  for (const c of cmds) {
+  const readLoops = at >= 0 ? cmds[at]?.loops ?? [] : [];
+  for (const [j, c] of cmds.entries()) {
     if (Object.values(c.env ?? {}).some((w) => wordReads(w, k)) || (c.redirects ?? []).some((r) => wordReads(r.target ?? '', k) || /^[<>]\(/.test(r.target ?? ''))) return false;
     if (!c.argv.length) continue;
     const head = c.argv[0];
     if (head === 'read') { if (c.argv.slice(1).some((w) => wordReads(w, k))) return false; continue; }
-    if (head.includes('/') || !DATA_READERS.has(head) || (head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) return false;
+    if (RUNS_TEXT.has(baseName(head))) return false;
+    if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
+    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && emptinessTest(c.argv, k, c.quotedWords)) continue;
+    // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
+    if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
+    return false;
   }
   return true;
 }
@@ -4228,7 +4329,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       const unsure = unsureVarUsed([...argv.slice(1), ...Object.values(c.env)], ctx);
       if (unsure !== null && ctx.zshNames?.has(unsure)) verdict = deny(zshModifiedReason(unsure));
       else if (unsure !== null) verdict = deny(`$${unsure} was assigned more than once on this line, so its value (and what this ${name} command does with it) cannot be verified. Assign it once, or write the value out.`);
-      else if (name === 'git') verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? '');
+      else if (name === 'git') { ctx.gitAt = { cmds, i, level }; verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? ''); }
       else {
         // (the parser's words of THIS command and which of them hold no expansion: apiReviewMarkerVerdict's GraphQL quoting test)
         ctx.ghWords = { argv, lit: c.litWords ?? null };
@@ -4466,6 +4567,8 @@ function evaluateGitOnce(command, {
   home = os.homedir(),
   currentBranch = () => null,
   pushDestination = () => null,
+  pushConfigPlain = () => false, // #845 R1-B6: (dir, { gitDir, leftMs }) -> is the push configuration the plain one (no remote.<r>.push / .mirror, no includeIf onbranch:, push.default unset / simple / current)? false = no (fail closed)
+  remoteGuess = () => false, // #845: (dir, name, { gitDir, leftMs }) -> would git's checkout guess make a local branch NAME from a remote one? false = no (fail closed)
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
   readText = defaultReadText,
   platform = process.platform, // (#1112: win32 reads a CRLF script run directly by its path as LF; tests inject it)
@@ -4487,7 +4590,7 @@ function evaluateGitOnce(command, {
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
+    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, remoteGuess, pushConfigPlain, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };

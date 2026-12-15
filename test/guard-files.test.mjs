@@ -47,6 +47,7 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.claude/pipeline-state/codex',
     '/home/u/.codex/sessions',
     '/home/u/.claude/pipeline-local', // (#648)
+    '/home/u/.claude/scripts', // (#805)
   ]);
   assert.equal(protectedRoots('C:\\Users\\u\\')[0], 'C:/Users/u/.claude/skills/ship');
 });
@@ -2331,6 +2332,32 @@ test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protect
   const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-eaglewatch', '.claude'] : null) };
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/pipeline-local/outbound-scan.json', content: '{}' }, acct), 'deny');
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/notes.md', content: 'x' }, acct), 'allow');
+});
+
+// #805: failure caught = the memory-health LaunchAgent runs memory-health.mjs from the config scripts folder with the owner's rights, so an agent edit to that script runs unguarded at the next scheduled time.
+test('#805 the config scripts folder (~/.claude/scripts) is protected from every write, move and delete, in every account config dir; reading it and lookalike folders stay open', () => {
+  const F = '/home/u/.claude/scripts/memory-health.mjs';
+  for (const p of [F, '~/.claude/scripts/memory-health.mjs']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }), 'deny', p);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }), 'deny', p);
+  }
+  for (const cmd of [
+    `echo x > ${F}`, 'echo x > ~/.claude/scripts/memory-health.mjs', `rm ${F}`, 'rm -rf ~/.claude/scripts', `mv /tmp/x.mjs ${F}`, `cp /tmp/forged.mjs ${F}`,
+    'cp -R /tmp/forged/. ~/.claude/scripts', 'mv ~/.claude/scripts /tmp/x && mkdir ~/.claude/scripts',
+    // (R1-B10, owner ruling: running a script from the folder is refused too, as it always was for memory-health: only the owner runs those)
+    'node ~/.claude/scripts/memory-health.mjs', 'sh ~/.claude/scripts/x.sh',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  for (const cmd of ['cat ~/.claude/scripts/memory-health.mjs', `ls ${F}`, 'echo x > ~/.claude/scripts-notes/x', 'echo x > ~/claude-notes/x']) assert.equal(bash(cmd), 'allow', cmd);
+  assert.equal(file('Write', { file_path: '/home/u/.claude/scripts-notes/x', content: 'x' }), 'allow', 'a prefix lookalike');
+  assert.equal(file('Write', { file_path: '/home/u/claude-notes/x', content: 'x' }), 'allow');
+  // another account's config dir (~/.claude-work) holds the same folder, and so does $CLAUDE_CONFIG_DIR
+  const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-work', '.claude'] : null) };
+  assert.equal(file('Write', { file_path: '/home/u/.claude-work/scripts/memory-health.mjs', content: 'x' }, acct), 'deny');
+  assert.equal(bash('echo x > ~/.claude-work/scripts/memory-health.mjs', acct), 'deny');
+  assert.equal(file('Write', { file_path: '/home/u/.claude-work/scripts-notes/x', content: 'x' }, acct), 'allow');
+  const envDir = { env: { CLAUDE_CONFIG_DIR: '/opt/cfg' } };
+  assert.equal(file('Write', { file_path: '/opt/cfg/scripts/memory-health.mjs', content: 'x' }, envDir), 'deny');
+  assert.equal(file('Write', { file_path: '/opt/cfg/notes.md', content: 'x' }, envDir), 'allow');
 });
 
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {

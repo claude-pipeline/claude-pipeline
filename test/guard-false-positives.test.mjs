@@ -516,6 +516,28 @@ test('11: `while read p` in a pipe stage binds p once, like `while read pid a b`
   for (const cmd of ['read f; echo hi | sh -c $f', 'f=a; ls | while read f; do ps -p $f; done; bash $f', 'ls | while read -p x f; do ps -p $f; done']) assert.equal(gitOf(cmd).decision, 'deny', cmd);
 });
 
+// #682 / #677: failure caught = everyday loop lines refused as "$p is unsure" because ANY non-reader command on the line (cd, true, awk before the loop, sleep, sort, a read-only gh) kept the loop read at count two.
+test('#682: a loop read stays data beside commands that cannot receive or run what a reader prints; a later stage, a substitution or a shell still keeps it unknown', () => {
+  for (const cmd of [
+    'cd /work/repo && pgrep -f next | while read p; do ps -p $p; done',
+    'lsof -ti :4000 | while read p; do kill $p 2>/dev/null || true; done',
+    "ps aux | grep next | awk '{print $2}' | while read p; do kill $p; done",
+    'pgrep -f next | sort -u | while read p; do ps -p $p; done',
+    'pgrep -f next | while read p; do kill $p; sleep 1; done',
+    // #677: a literal read-only gh pair takes the value as a later argument only
+    'while read -r pr; do gh pr view "$pr" --json title; done < prs.txt',
+    'while read -r n; do gh issue view "$n" --json state; gh run list --limit 3; done < ids.txt',
+  ]) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  // deny twins: a stage after a reader, a substitution, a shell / xargs / eval, a program by path, and a gh command that picks its own command from the value
+  for (const body of ['echo "$f" | sh', 'echo $(sh -c "$f")', './ps -p $f', 'ps -p $f | awk "{system(1)}"', 'gh api "$f"', 'gh "$f" view', 'gh alias set x "$f"', 'gh pr checkout "$f"', 'gh pr view $f | sh']) {
+    const cmd = `while read f; do ${body}; done < list`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  for (const cmd of ['while read f; do ps -p $f; done < list | sh', 'while read f; do ps -p $f; done < list | sort | sh', 'while read f; do ps -p $f; done < list | sort | xargs rm', 'ls | while read -p x f; do ps -p $f; done', 'echo x | sh; pgrep a | while read f; do ps -p $f; done']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+});
+
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {
   const opts = fakeFs(GIT_ROOT, { '/lit/x.md': 'plain\n' }, DIRS);
   for (const cmd of ['gh issue create -R o/r --title "cost +\\$0.29" --body-file /lit/x.md', 'gh issue comment 1 -R o/r --body "saw \\`sh x.sh\\` refused"']) {
