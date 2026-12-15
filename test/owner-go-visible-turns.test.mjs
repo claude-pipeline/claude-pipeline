@@ -716,6 +716,27 @@ test('R6-F1: the /clear preamble (SessionStart attachment root, isMeta caveat no
   }
 });
 
+// ---- #552: a `/model` (or any slash command) between the ask and the owner's answer ------------------------------------------------------------------------------------------
+// Real shape (as /clear above): an isMeta `<local-command-caveat>` user line and a `<command-name>/model</command-name>` user line, both WITHOUT promptSource / origin / turnOrigin, chained to the
+// ask's assistant entry, then a `local_command` system line. Failure caught: the owner switches the model after the agent printed the request and then types the grant ("extra round"); the two
+// slash-command notes each opened a reply slot of their own, so the answer was paired with an empty slot and nothing was recorded (owner-go #552, session d16ad577).
+test('#552: a /model switch (caveat note, command note, local_command line) between the ask and the owner\'s answer does not hide the ask, in every reader', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const owner = prompt('ship it');
+    const ask = { ...of(owner, said(KINDS[kind].ask)), uuid: `u-ask-${kind}` };
+    const caveat = { type: 'user', uuid: `u-model-caveat-${kind}`, parentUuid: ask.uuid, isSidechain: false, promptId: `pid-model-${kind}`, isMeta: true, message: { role: 'user', content: '<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>' }, entrypoint: 'cli', userType: 'external' };
+    const command = { type: 'user', uuid: `u-model-command-${kind}`, parentUuid: caveat.uuid, isSidechain: false, promptId: `pid-model-${kind}`, message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>' }, entrypoint: 'cli', userType: 'external' };
+    const local = { type: 'system', subtype: 'local_command', uuid: `u-model-local-${kind}`, parentUuid: command.uuid, content: '<local-command-stdout>Set model to opus</local-command-stdout>', entrypoint: 'cli', userType: 'external' };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, prompt(KINDS[kind].answer)]), true, `${kind}: the ask still binds after a /model switch`);
+    // a slash command that PRINTS something the owner reads (assistant text under it) is a newer thing on screen: the older ask stays stale
+    const reply = { ...of(command, said('Here is a different question?')), uuid: `u-model-reply-${kind}` };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, reply, prompt(KINDS[kind].answer)]), false, `${kind}: text printed after the command voids the ask`);
+    // R1-B1: a request printed UNDER the command's turn is the one on screen and binds (a slash note with entries under it is an ordinary turn again, as before #552); failure caught: it was voided and could never bind
+    const newer = { ...of(command, said(KINDS[kind].ask)), uuid: `u-model-newer-${kind}` };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, newer, prompt(KINDS[kind].answer)]), true, `${kind}: a request printed under the slash command binds`);
+  }
+});
+
 // ---- #246: a system turn (task notice, peer, plugin) inherits invisibility from the chain it is written under ----------------------------------
 // visibleSynthetic says what the entry is; whether the owner SAW it depends on the turn it chains to: a notice under a typed owner turn is on screen, a notice a headless (sdk) process wrote
 // under its own prompt is not, and an ancestry that does not resolve (outside the window, a duplicate uuid, a cycle) fails closed. A compaction boundary and a --resume link are transparent.

@@ -562,34 +562,39 @@ test('triage ruling-request --ask --recommend: an accepted recommendation puts t
 
   const r = await triage(s, home, ...args, '--recommend', 'accept', '--why', 'real-problem');
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['accept', 'real-problem', 'ruling-v2-accept', false]);
+  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['accept', 'real-problem', 'ruling-v3-accept', false]);
   const q = r.output.ask.questions[0];
   assert.deepEqual(q.options.map((o) => o.label), ['Accept all (Recommended)', 'Follow-up all', 'Reject all', 'Not now']);
   const row = 'Claude recommends Accept all (when asked): Claude checked the code: the finding looks real in this PR, so fixing it now is the safe choice.';
   assert.equal(q.question, `Your ruling on #${PR}? (${r.output.ask.askId})\n\nR1-B1 · BLOCKING · security · Missing check · src/app.js:1 · waits: low-confidence\nR1-S3 · BLOCKING · security · Another multiline finding · src/app.js:1 · waits: low-confidence\n${row}\n${r.output.line}`);
   assert.deepEqual(presentedRuling(q.question), { pr: PR, repo: 'acme/widgets', ids: ['R1-B1', 'R1-S3'], content: /content ([0-9a-f]{12})/.exec(r.output.line)[1] }, 'the row binds nothing: the closing line still does');
   const raw = JSON.parse(readFileSync(join(asksDir(home), `${r.output.ask.askId}.json`), 'utf8'));
-  assert.deepEqual([raw.v, raw.variant, raw.actions['Accept all (Recommended)']], [2, 'ruling-v2-accept', 'R1-B1: accept, R1-S3: accept']);
+  assert.deepEqual([raw.v, raw.variant, raw.actions['Accept all (Recommended)']], [2, 'ruling-v3-accept', 'R1-B1: accept, R1-S3: accept']);
   assert.equal(readAsk(r.output.ask.askId, { home }).ok, true, 'the installed verifier reads what the command issued');
 
   // without --ask the fields are still there and nothing is written
   const home2 = newHome();
   const bare = await triage(s, home2, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--recommend', 'accept', '--why', 'unclear-safe');
-  assert.deepEqual([bare.output.recommend, bare.output.why, bare.output.dialogVariant, 'ask' in bare.output], ['accept', 'unclear-safe', 'ruling-v2-accept', false]);
+  assert.deepEqual([bare.output.recommend, bare.output.why, bare.output.dialogVariant, 'ask' in bare.output], ['accept', 'unclear-safe', 'ruling-v3-accept', false]);
   assert.deepEqual(asks(home2), []);
 
-  // a REFUSED recommendation (follow-up on a low-confidence BLOCKING security item): exit 0, the legacy dialog, the reason
-  const refused = await triage(s, newHome(), ...args, '--recommend', 'follow-up', '--why', 'minor-later');
+  // an OPINION refusal (cp #1453: minor-later on a low-confidence BLOCKING security item is not low severity): exit 0, Claude's pick is still first, labelled "(Claude's pick)", with the fixed warning; no recommendRefused
+  const warnHome = newHome();
+  const refused = await triage(s, warnHome, ...args, '--recommend', 'follow-up', '--why', 'minor-later');
   assert.equal(refused.exitCode, 0, JSON.stringify(refused.output));
-  assert.deepEqual([refused.output.recommend, refused.output.why, refused.output.dialogVariant], [null, null, 'ruling-v1']);
-  assert.match(refused.output.recommendRefused, /not low severity/);
-  assert.deepEqual(refused.output.ask.questions[0].options.map((o) => o.label), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
-  assert.equal(refused.output.ask.questions[0].question.includes('Claude recommends'), false);
+  assert.deepEqual([refused.output.recommend, refused.output.why, refused.output.dialogVariant, refused.output.recommendWarned, 'recommendRefused' in refused.output], ['follow-up', 'minor-later', 'ruling-v3-follow-up-warned', 'not-low-severity', false]);
+  assert.match(refused.output.recommendWarnedReason, /not low severity/);
+  assert.deepEqual(refused.output.ask.questions[0].options.map((o) => o.label), ["Follow-up all (Claude's pick)", 'Accept all', 'Reject all', 'Not now']);
+  assert.equal(refused.output.ask.questions[0].question.includes('Claude recommends'), false, 'a warned pick is not worded as a recommendation');
+  assert.equal(refused.output.ask.questions[0].options[0].description.startsWith('Claude rates these as minor'), true, 'the fixed reason opens the picked option');
+  assert.match(refused.output.ask.questions[0].options[0].description, /Warning: the pipeline's severity check does not rate every item low/);
+  assert.match(refused.output.ask.questions[0].question, /\nClaude's pick is Follow-up all \(when asked\): Claude rates these[^\n]*\nWarning: [^\n]*\n⚖️ Owner ruling needed/);
+  assert.equal(readAsk(refused.output.ask.askId, { home: warnHome }).ok, true, 'the installed verifier reads the warned dialog the command issued');
   // a follow-up IS shown for low-severity items waiting on low confidence (the severity inputs are the real reviewed diff and trusted base config)
   const low = triageWorld(CHAT(), { bucket: 'SUGGESTION', category: 'docs', final: LOW_CONFIDENCE });
   const fu = await triage(low, newHome(), ...args, '--recommend', 'follow-up', '--why', 'minor-later');
   assert.equal(fu.exitCode, 0, JSON.stringify(fu.output));
-  assert.deepEqual([fu.output.recommend, fu.output.dialogVariant, 'recommendRefused' in fu.output], ['follow-up', 'ruling-v2-follow-up', false], JSON.stringify(fu.output.recommendRefused));
+  assert.deepEqual([fu.output.recommend, fu.output.dialogVariant, 'recommendRefused' in fu.output], ['follow-up', 'ruling-v3-follow-up', false], JSON.stringify(fu.output.recommendRefused));
   assert.deepEqual(fu.output.ask.questions[0].options.map((o) => o.label), ['Follow-up all (Recommended)', 'Accept all', 'Reject all', 'Not now']);
   assert.match(fu.output.ask.questions[0].question, /\nClaude recommends Follow-up all \(when asked\): Claude rates these as minor[^\n]*\n⚖️ Owner ruling needed/);
   // ... and an item the owner-ruling command would refuse (no final: it needs no human decision) is not offered at all (cp #708): no line, no dialog
@@ -632,49 +637,49 @@ const DEFERRABLE = { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reaso
 const askRec = (s, ...more) => triage(s, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', ...more);
 const labelsOf = (r) => r.output.ask?.questions[0].options.map((o) => o.label);
 
-test('triage ruling-request --ask --recommend reject: a BLOCKING waiting item gets ruling-v2-reject, Reject all (Recommended) first, the row before the closing line and the typed action', async () => {
+test('triage ruling-request --ask --recommend reject: a BLOCKING waiting item gets ruling-v3-reject, Reject all (Recommended) first, the row before the closing line and the typed action', async () => {
   // failure caught (#944): no way to issue a recommended Reject (Claude edited a neutral dialog by hand and the owner's click was refused), or a row the verifier would not read
   for (const final of [WAITING_ACCEPT, { ...WAITING_ACCEPT, cause: 'security-dismissal', reason: 'would dismiss a blocking security/data item' }]) {
     const s = triageWorld(CHAT(), { final });
     const home = newHome();
     const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'reject', '--why', 'not-a-bug');
     assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-    assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'not-a-bug', 'ruling-v2-reject', false], JSON.stringify(r.output.recommendRefused));
+    assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'not-a-bug', 'ruling-v3-reject', false], JSON.stringify(r.output.recommendRefused));
     assert.deepEqual(labelsOf(r), ['Reject all (Recommended)', 'Accept all', 'Follow-up all', 'Not now']);
     const row = 'Claude recommends Reject all (when asked): Claude checked the code for each item: what it describes does not happen, so there is nothing to fix.';
     assert.match(r.output.ask.questions[0].question, new RegExp(`\\n${row.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n⚖️ Owner ruling needed`));
     const raw = readAsk(r.output.ask.askId, { home });
     assert.equal(raw.ok, true, 'the installed verifier reads what the command issued');
-    assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v2-reject', 'R1-B1: reject']);
+    assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v3-reject', 'R1-B1: reject']);
   }
 });
 
-test('triage ruling-request --ask --recommend reject --why owner-decided: a waiting item gets ruling-v2-reject with the owner-decided row, and the installed verifier reads it', async () => {
+test('triage ruling-request --ask --recommend reject --why owner-decided: a waiting item gets ruling-v3-reject with the owner-decided row, and the installed verifier reads it', async () => {
   // failure caught (cp #1172): a researched "the owner chose this behaviour" had no truthful reject code, so the dialog went out neutral (no recommendation) or with a false not-a-bug / already-handled claim
   const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
   const home = newHome();
   const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'reject', '--why', 'owner-decided');
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'owner-decided', 'ruling-v2-reject', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual([r.output.recommend, r.output.why, r.output.dialogVariant, 'recommendRefused' in r.output], ['reject', 'owner-decided', 'ruling-v3-reject', false], JSON.stringify(r.output.recommendRefused));
   assert.deepEqual(labelsOf(r), ['Reject all (Recommended)', 'Accept all', 'Follow-up all', 'Not now']);
   assert.match(r.output.ask.questions[0].question, /\nClaude recommends Reject all \(when asked\): Claude checked each item: what it describes is behaviour the owner chose on purpose[^\n]*so there is nothing to fix\.\n⚖️ Owner ruling needed/);
   const raw = readAsk(r.output.ask.askId, { home });
   assert.equal(raw.ok, true, 'the installed verifier reads what the command issued');
-  assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v2-reject', 'R1-B1: reject']);
+  assert.deepEqual([raw.ask.variant, raw.ask.actions['Reject all (Recommended)']], ['ruling-v3-reject', 'R1-B1: reject']);
 });
 
-test('triage ruling-request --ask --recommend follow-up --why fix-separately: a BLOCKING waiting item gets ruling-v2-follow-up-any; minor-later on it is still refused and the refusal names fix-separately', async () => {
+test('triage ruling-request --ask --recommend follow-up --why fix-separately: a BLOCKING waiting item gets ruling-v3-follow-up-any; minor-later on it is still refused and the refusal names fix-separately', async () => {
   // failure caught (#944): the only follow-up row was minor-later, refused for a BLOCKING item, so the controller had no recommended dialog for a follow-up it had researched
   const s = triageWorld(CHAT(), { final: WAITING_ACCEPT });
   const r = await askRec(s, '--recommend', 'follow-up', '--why', 'fix-separately');
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendRefused' in r.output], ['follow-up', 'ruling-v2-follow-up-any', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendRefused' in r.output], ['follow-up', 'ruling-v3-follow-up-any', false], JSON.stringify(r.output.recommendRefused));
   assert.deepEqual(labelsOf(r), ['Follow-up all (Recommended)', 'Accept all', 'Reject all', 'Not now']);
   assert.match(r.output.ask.questions[0].question, /\nClaude recommends Follow-up all \(when asked\): Claude rates each item worth fixing, but not in this PR[^\n]*Claude's rating, not the pipeline's severity check\.\n⚖️/);
   const minor = await askRec(s, '--recommend', 'follow-up', '--why', 'minor-later');
-  assert.deepEqual([minor.output.recommend, minor.output.dialogVariant], [null, 'ruling-v1']);
-  assert.match(minor.output.recommendRefused, /not low severity.*--why fix-separately/);
-  assert.equal(labelsOf(minor)[0], 'Not now');
+  assert.deepEqual([minor.output.recommend, minor.output.dialogVariant, 'recommendRefused' in minor.output], ['follow-up', 'ruling-v3-follow-up-warned', false], 'cp #1453: shown with its warning, not dropped');
+  assert.match(minor.output.recommendWarnedReason, /not low severity.*--why fix-separately/);
+  assert.equal(labelsOf(minor)[0], "Follow-up all (Claude's pick)");
 });
 
 test('triage ruling-request --recommend: Reject of an open deferrable ACCEPT is refused (rule 1) with the neutral dialog; the usage errors name a code of the wrong decision', async () => {
@@ -695,39 +700,79 @@ test('triage ruling-request --recommend: Reject of an open deferrable ACCEPT is 
 
 test('triage ruling-request --recommend reject|fix-separately: refused for an implemented item, a settled Claude ACCEPT, a round-cap deferral, a second review that says ACCEPT, a malfunction wait; reject allowed (fix-separately refused) for a contradicted scope; the allowed twins; a serious open deferrable ACCEPT refused fix-separately', async () => {
   // failure caught: Claude's own rating shown as a recommendation for something it must not dismiss (a built fix, a settled ACCEPT, a contrary second review, a malfunction a re-run would clear, a scope the pipeline's evidence contradicts), or refused for what it may
-  const waiting = (cause, reason = 'arbiter low confidence') => ({ decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause, reason });
+  // (the boolean every current writer stores on a low-confidence / security-dismissal final: without it the scope is `unknown`, a second cause next to a second review's ACCEPT, R1-F1)
+  const waiting = (cause, reason = 'arbiter low confidence') => ({ decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause, reason, ...(['low-confidence', 'security-dismissal'].includes(cause) ? { scopeContradicted: false } : {}) });
   const CONTRADICTED = 'same-on-base scope contradicted by the PR diff (added, renamed or binary file, a line the PR adds, or a finding with no line)';
   const refusedCases = [
     ['an implemented waiting item', { final: waiting('low-confidence'), implemented: true }, /already implemented/, true],
-    ['a settled Claude ACCEPT (not waiting)', { final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false } } }, /not waiting for a human decision/, true],
+    ['a settled Claude ACCEPT (not waiting)', { final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false } } }, /not waiting for a human decision/, true, 'not-waiting'],
     ['a round-cap deferral', { final: { decision: 'FOLLOW-UP', by: 'claude', needsHuman: false, reason: 'deferred', claude: { ruledAt: 'a', cause: 'round-cap', critical: false } }, roundCapDeferral: { fixHead: 'a', reviewedHead: 'b', at: 'c' } }, /deferred past the round limit/, true],
-    ['a second review that says ACCEPT', { final: waiting('low-confidence'), secondReview: { decision: 'ACCEPT', confidence: 'high' } }, /second review says ACCEPT/, true],
+    ['a second review that says ACCEPT', { final: waiting('low-confidence'), secondReview: { decision: 'ACCEPT', confidence: 'high' } }, /second review says ACCEPT/, true, 'second-review-accept'],
     ['a malfunction wait', { final: waiting('model-proof', 'model-proof failed: ruling not provably from Fable') }, /model-proof malfunction/, true],
-    ['a contradicted same-on-base scope (fix-separately only)', { final: { ...waiting('security-dismissal', CONTRADICTED), scopeContradicted: true } }, /contradicted its "same on base" scope/, false],
+    ['a contradicted same-on-base scope (fix-separately only)', { final: { ...waiting('security-dismissal', CONTRADICTED), scopeContradicted: true } }, /contradicted its "same on base" scope/, false, 'scope-contradicted'],
   ];
-  for (const [what, over, re, bothCodes] of refusedCases) {
+  // cp #1453: a case with a cause is an OPINION refusal (the pick is shown with its fixed warning); one without is unrecordable (the neutral dialog, no pick)
+  for (const [what, over, re, bothCodes, cause] of refusedCases) {
     const s = triageWorld(CHAT(), over);
     for (const [recommend, why] of [['reject', 'not-a-bug'], ['follow-up', 'fix-separately']]) {
       const r = await askRec(s, '--recommend', recommend, '--why', why);
       assert.equal(r.exitCode, 0, JSON.stringify(r.output));
       if (recommend === 'reject' && !bothCodes) {
-        assert.equal(r.output.dialogVariant, 'ruling-v2-reject', `${what}: reject has no scope rule`);
+        assert.equal(r.output.dialogVariant, 'ruling-v3-reject', `${what}: reject has no scope rule`);
         continue;
       }
-      assert.deepEqual([r.output.recommend, r.output.dialogVariant], [null, 'ruling-v1'], `${what} / ${why}`);
+      if (cause !== undefined) {
+        assert.deepEqual([r.output.recommend, r.output.dialogVariant, r.output.recommendWarned, 'recommendRefused' in r.output], [recommend, recommend === 'reject' ? 'ruling-v3-reject-warned' : 'ruling-v3-follow-up-any-warned', cause, false], `${what} / ${why}`);
+        assert.match(r.output.recommendWarnedReason, re, `${what} / ${why}`);
+        assert.match(r.output.ask.questions[0].options[0].label, /^(Reject|Follow-up) all \(Claude's pick\)$/, `${what} / ${why}`);
+        continue;
+      }
+      assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendWarned' in r.output], [null, 'ruling-v1', false], `${what} / ${why}`);
       assert.match(r.output.recommendRefused, re, `${what} / ${why}`);
     }
   }
-  // allowed twins: an open LOW-severity deferrable ACCEPT may get fix-separately AND minor-later; a BLOCKING one gets neither (#956: the neutral dialog, the owner can still click Follow-up all); never reject
+  // R1-B3: minor-later is judged on a LOW-severity item, so the unrecordable causes (a malfunction wait, a round-cap deferral) must win over the severity check: failure caught: "Follow-up all (Claude's pick)" with an
+  // other-wait-reason warning for an item a re-run (malfunction) or only the owner's typed ruling (round cap) handles, where the base gave the neutral dialog
+  const lowDocs = { bucket: 'SUGGESTION', category: 'docs' };
+  const minorCases = [
+    ['a low-severity malfunction wait', { ...lowDocs, final: waiting('model-proof', 'model-proof failed: ruling not provably from Fable') }, /R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/],
+    ['a low-severity round-cap deferral', { ...lowDocs, final: refusedCases[2][1].final, roundCapDeferral: refusedCases[2][1].roundCapDeferral }, /deferred past the round limit/],
+  ];
+  for (const [what, over, re] of minorCases) {
+    const r = await askRec(triageWorld(CHAT(), over), '--recommend', 'follow-up', '--why', 'minor-later');
+    assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+    assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendWarned' in r.output], [null, 'ruling-v1', false], what);
+    assert.match(r.output.recommendRefused, re, what);
+  }
+  // R1-F1: two DIFFERENT opinion causes in one batch (the dialog's one warning row names one): failure caught: a warning of the second review while the PR diff also contradicts the scope, which the owner is never shown
+  const mixed2 = triageWorld(CHAT(), { final: { ...waiting('security-dismissal', CONTRADICTED), scopeContradicted: true }, secondReview: { decision: 'ACCEPT', confidence: 'high' } });
+  const two = (await askRec(mixed2, '--recommend', 'follow-up', '--why', 'fix-separately')).output;
+  assert.deepEqual([two.recommend, two.dialogVariant, 'recommendWarned' in two], [null, 'ruling-v1', false], 'one item, two causes: no pick');
+  assert.match(two.recommendRefused, /second review says ACCEPT.*contradicted its "same on base" scope/);
+  // R2-B2: a severity note must not hide the cause checks after it. failure caught: a BLOCKING item waiting on a security dismissal (not low severity AND another wait reason), or an open BLOCKING accepted fix the second review also
+  // says ACCEPT for, got ONE warning (the severity one); a click recheck after the cause changed (low confidence -> security dismissal) then waived it. Two causes: no pick, the reason lists both.
+  const sevPlusWait = (await askRec(triageWorld(CHAT(), { final: waiting('security-dismissal') }), '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([sevPlusWait.recommend, sevPlusWait.dialogVariant, 'recommendWarned' in sevPlusWait], [null, 'ruling-v1', false], 'minor-later: severity + another wait reason: no pick');
+  assert.match(sevPlusWait.recommendRefused, /not low severity.*waits for a human for a reason other than low confidence/);
+  // R3-B3: the same for a serious item that is NOT waiting at all (a protected Claude ACCEPT the owner-ruling check admits). failure caught: ONE severity-warned pick for a final that is no longer waiting for a human, so a click recheck
+  // after the low-confidence wait became a Claude ACCEPT still passed; two causes: no pick. (The forced second-review ACCEPT stays exempt: pinned below.)
+  const sevPlusClaudeAccept = (await askRec(triageWorld(CHAT(), { final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false } } }), '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([sevPlusClaudeAccept.recommend, sevPlusClaudeAccept.dialogVariant, 'recommendWarned' in sevPlusClaudeAccept], [null, 'ruling-v1', false], 'minor-later: severity + a non-waiting Claude ACCEPT: no pick');
+  assert.match(sevPlusClaudeAccept.recommendRefused, /not low severity.*is not waiting for a human \(its final is ACCEPT\)/);
+  const sevPlusSecond = (await askRec(triageWorld(CHAT(), { final: DEFERRABLE, secondReview: { decision: 'ACCEPT', confidence: 'high' } }), '--recommend', 'follow-up', '--why', 'fix-separately')).output;
+  assert.deepEqual([sevPlusSecond.recommend, sevPlusSecond.dialogVariant, 'recommendWarned' in sevPlusSecond], [null, 'ruling-v1', false], 'fix-separately: severity + second-review ACCEPT: no pick');
+  assert.match(sevPlusSecond.recommendRefused, /not low severity.*second review says ACCEPT/);
+  // allowed twins: an open LOW-severity deferrable ACCEPT may get fix-separately AND minor-later; a BLOCKING one gets neither recommended (#956; cp #1453: its pick is shown WITH the not-low-severity warning); never reject
   // failure caught (#956): Claude putting "Follow-up all (Recommended)" first on a serious (BLOCKING / security) accepted fix, so one click moves it out of the PR
   const low = triageWorld(CHAT(), { bucket: 'SUGGESTION', category: 'docs', final: DEFERRABLE });
-  for (const why of ['fix-separately', 'minor-later']) assert.equal((await askRec(low, '--recommend', 'follow-up', '--why', why)).output.dialogVariant, why === 'minor-later' ? 'ruling-v2-follow-up' : 'ruling-v2-follow-up-any', why);
+  for (const why of ['fix-separately', 'minor-later']) assert.equal((await askRec(low, '--recommend', 'follow-up', '--why', why)).output.dialogVariant, why === 'minor-later' ? 'ruling-v3-follow-up' : 'ruling-v3-follow-up-any', why);
   const blocking = triageWorld(CHAT(), { final: DEFERRABLE });
   const refusedAny = (await askRec(blocking, '--recommend', 'follow-up', '--why', 'fix-separately')).output;
-  assert.deepEqual([refusedAny.recommend, refusedAny.dialogVariant], [null, 'ruling-v1']);
-  assert.match(refusedAny.recommendRefused, /not low severity/);
+  assert.deepEqual([refusedAny.recommend, refusedAny.dialogVariant, refusedAny.recommendWarned, 'recommendRefused' in refusedAny], ['follow-up', 'ruling-v3-follow-up-any-warned', 'not-low-severity', false], 'cp #1453: the serious accepted fix still shows Claude\'s pick, with the warning');
+  assert.match(refusedAny.recommendWarnedReason, /not low severity/);
+  assert.match(refusedAny.ask.questions[0].options[0].description, /Warning: the pipeline's severity check does not rate every item low/);
   // failure caught (#956 review): the minor-later refusal telling the controller to retry with fix-separately, which is refused for the same accepted fix
-  const minorBlocking = (await askRec(blocking, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused;
+  const minorBlocking = (await askRec(blocking, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendWarnedReason;
   assert.doesNotMatch(minorBlocking, /recommend follow-up with --why fix-separately/);
   assert.match(minorBlocking, /no --recommend/);
   // failure caught (#956 review R2): a low-severity open accepted fix next to a BLOCKING item waiting on low confidence: fix-separately IS shown for the batch, so the minor-later refusal must still name it
@@ -737,13 +782,13 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   Object.assign(mixedState.rounds[0].items[1], { bucket: 'BLOCKING', category: 'security', file: 'src/other.js', final: WAITING_ACCEPT });
   writeFileSync(mixedFile, JSON.stringify(mixedState));
   const mixedAsk = (why) => triage(mixed, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1,R1-S3', '--ask', '--recommend', 'follow-up', '--why', why);
-  assert.equal((await mixedAsk('fix-separately')).output.dialogVariant, 'ruling-v2-follow-up-any');
-  assert.match((await mixedAsk('minor-later')).output.recommendRefused, /not low severity.*recommend follow-up with --why fix-separately/);
-  assert.match((await askRec(blocking, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused, /not low severity/);
+  assert.equal((await mixedAsk('fix-separately')).output.dialogVariant, 'ruling-v3-follow-up-any');
+  assert.match((await mixedAsk('minor-later')).output.recommendWarnedReason, /not low severity.*recommend follow-up with --why fix-separately/);
+  assert.match((await askRec(blocking, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendWarnedReason, /not low severity/);
   // failure caught (#956 review R3): a model-proof malfunction wait told "run the neutral dialog" instead of "re-run the judge/arbiter" (the owner would be asked about an item a re-run clears)
   const malfunction = triageWorld(CHAT(), { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'model-proof', reason: 'model-proof failed: ruling not provably from Fable' } });
   const malfunctionRefused = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused;
-  assert.match(malfunctionRefused, /not low severity.*R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
+  assert.match(malfunctionRefused, /R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
   assert.doesNotMatch(malfunctionRefused, /no --recommend/);
   // failure caught (#1006): the refusal saying "no bulk ruling is asked for them" while the same response issues the neutral dialog for the id (the owner may still rule a needs-human malfunction item)
   const malfunctionAsk = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output;
@@ -776,7 +821,7 @@ test('triage ruling-request --ask --recommend: an item a second review forced to
   const home = newHome();
   const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'follow-up', '--why', 'fix-separately');
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
-  assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendRefused' in r.output], ['follow-up', 'ruling-v2-follow-up-any', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendRefused' in r.output], ['follow-up', 'ruling-v3-follow-up-any', false], JSON.stringify(r.output.recommendRefused));
   assert.deepEqual(labelsOf(r), ['Follow-up all (Recommended)', 'Accept all', 'Reject all', 'Not now']);
   const q = r.output.ask.questions[0].question;
   assert.match(q, /\nSecond review said ACCEPT for R1-B1; Claude's recommendation below differs, so both are shown for you to choose\.\nClaude recommends Follow-up all \(when asked\): [^\n]*\n⚖️ Owner ruling needed/);
@@ -785,23 +830,27 @@ test('triage ruling-request --ask --recommend: an item a second review forced to
   assert.equal(raw.ask.actions['Follow-up all (Recommended)'], 'R1-B1: follow-up', 'the recommended click records a FOLLOW-UP ruling');
   assert.equal(ownerRulingRefusal({ id: 'R1-B1', ...forcedAccept(LOW_CONF) }, 'R1-B1', 1, 'FOLLOW-UP'), null, 'owner-ruling can record that click');
   const reject = await askRec(s, '--recommend', 'reject', '--why', 'not-a-bug');
-  assert.deepEqual([reject.output.dialogVariant, 'recommendRefused' in reject.output], ['ruling-v2-reject', false], JSON.stringify(reject.output.recommendRefused));
+  assert.deepEqual([reject.output.dialogVariant, 'recommendRefused' in reject.output], ['ruling-v3-reject', false], JSON.stringify(reject.output.recommendRefused));
   assert.match(reject.output.ask.questions[0].question, /\nSecond review said ACCEPT for R1-B1;[^\n]*\nClaude recommends Reject all/);
   // the row is only for a differing recommendation: ACCEPT agrees with the second review, so no row
   const accept = await askRec(s, '--recommend', 'accept', '--why', 'real-problem');
   assert.doesNotMatch(accept.output.ask.questions[0].question, /Second review said ACCEPT/);
   // a cached copy of a forced ACCEPT (reuseRuled keeps the final but not the item's secondReview) is recognised from its final
   const cached = await askRec(triageWorld(CHAT(), forcedAccept(LOW_CONF, { secondReview: undefined })), '--recommend', 'reject', '--why', 'not-a-bug');
-  assert.deepEqual([cached.output.dialogVariant, 'recommendRefused' in cached.output], ['ruling-v2-reject', false], JSON.stringify(cached.output.recommendRefused));
+  assert.deepEqual([cached.output.dialogVariant, 'recommendRefused' in cached.output], ['ruling-v3-reject', false], JSON.stringify(cached.output.recommendRefused));
   assert.match(cached.output.ask.questions[0].question, /\nSecond review said ACCEPT for R1-B1;/);
 });
 
 test('triage ruling-request --recommend: a forced second-review ACCEPT is refused for minor-later, when implemented, and for fix-separately when the overruled final\'s scope is contradicted or unreadable', async () => {
   // failure caught (cp #1413): the exception widening into a recommendation that hides a built fix, a PR-contradicted "same on base" scope, or a scope nobody can read
-  const refused = async (over, recommend, why, re) => {
+  const refused = async (over, recommend, why, re, warned = true) => {
     const r = await askRec(triageWorld(CHAT(), over), '--recommend', recommend, '--why', why);
-    assert.deepEqual([r.output.recommend, r.output.dialogVariant], [null, 'ruling-v1'], JSON.stringify(over));
-    assert.match(r.output.recommendRefused, re);
+    // cp #1453: an opinion refusal (severity, scope, a contradictory second review) shows the pick WITH its warning; the unrecordable ones (implemented, malfunction) stay neutral
+    const kind = r.output.recommendWarned === undefined ? 'refused' : 'warned';
+    assert.equal(kind, warned ? 'warned' : 'refused', JSON.stringify(over));
+    if (warned) assert.deepEqual([r.output.recommend, r.output.dialogVariant.endsWith('-warned')], [recommend, true], JSON.stringify(over));
+    else assert.deepEqual([r.output.recommend, r.output.dialogVariant], [null, 'ruling-v1'], JSON.stringify(over));
+    assert.match(r.output.recommendWarnedReason ?? r.output.recommendRefused, re);
   };
   await refused(forcedAccept(LOW_CONF), 'follow-up', 'minor-later', /not low severity/);
   // an implemented forced item is not even askable (no ruling can be recorded for it): the exit 1 `unaskable` refusal, never a dialog
@@ -825,7 +874,7 @@ test('triage ruling-request --recommend: a forced second-review ACCEPT is refuse
   // R3-B1: a null verdict is not a recorded ACCEPT: refused, never a TypeError
   await refused(forcedAccept(LOW_CONF, { secondReview: null }), 'reject', 'not-a-bug', /not waiting for a human decision/);
   await refused(forcedAccept({ decision: 'ACCEPT', by: 'claude', needsHuman: false, claude: { ruledAt: 'a', cause: 'low-confidence' } }), 'follow-up', 'fix-separately', /not readable/);
-  await refused(forcedAccept(LOW_CONF, { final: { ...forcedAccept(LOW_CONF).final, claude: { ruledAt: 'a', cause: 'model-proof', critical: false, overruled: LOW_CONF } } }), 'reject', 'not-a-bug', /model-proof malfunction/);
+  await refused(forcedAccept(LOW_CONF, { final: { ...forcedAccept(LOW_CONF).final, claude: { ruledAt: 'a', cause: 'model-proof', critical: false, overruled: LOW_CONF } } }), 'reject', 'not-a-bug', /model-proof malfunction/, false);
   // a second review that says ACCEPT while the final is NOT its forced ACCEPT stays refused
   await refused({ secondReview: { decision: 'ACCEPT', confidence: 'high' }, final: LOW_CONF }, 'reject', 'not-a-bug', /second review says ACCEPT/);
 });
@@ -838,11 +887,34 @@ test('triage ruling-request --recommend: an unreadable reviewed diff refuses min
   state.rounds[0].toHead = 'f'.repeat(40);
   writeFileSync(file, JSON.stringify(state));
   const minor = await askRec(s, '--recommend', 'follow-up', '--why', 'minor-later');
-  assert.match(minor.output.recommendRefused, /reviewed diff could not be read/);
-  for (const [recommend, why, variant] of [['reject', 'already-handled', 'ruling-v2-reject'], ['follow-up', 'fix-separately', 'ruling-v2-follow-up-any']]) {
+  assert.deepEqual([minor.output.recommendWarned, 'recommendRefused' in minor.output, minor.output.dialogVariant], ['severity-unknown', false, 'ruling-v3-follow-up-warned'], 'cp #1453: an unreadable diff is an opinion refusal: the pick is shown with its warning');
+  assert.match(minor.output.recommendWarnedReason, /reviewed diff could not be read/);
+  // R2-B2: failure caught: an unreadable diff ending the item's checks, so one that ALSO waits on a security dismissal got the single severity-unknown warning (a click recheck after the cause changed would waive it)
+  const stateB = JSON.parse(readFileSync(file, 'utf8'));
+  Object.assign(stateB.rounds[0].items[0], { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'security-dismissal', reason: 'arbiter security dismissal', scopeContradicted: false } });
+  writeFileSync(file, JSON.stringify(stateB));
+  const unknownPlus = (await askRec(s, '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([unknownPlus.recommend, unknownPlus.dialogVariant, 'recommendWarned' in unknownPlus], [null, 'ruling-v1', false], 'severity unknown + another wait reason: no pick');
+  assert.match(unknownPlus.recommendRefused, /reviewed diff could not be read.*waits for a human for a reason other than low confidence/);
+  Object.assign(stateB.rounds[0].items[0], { final: WAITING_ACCEPT });
+  writeFileSync(file, JSON.stringify(stateB));
+  for (const [recommend, why, variant] of [['reject', 'already-handled', 'ruling-v3-reject'], ['follow-up', 'fix-separately', 'ruling-v3-follow-up-any']]) {
     const r = await askRec(s, '--recommend', recommend, '--why', why);
     assert.deepEqual([r.output.dialogVariant, 'recommendRefused' in r.output], [variant, false], JSON.stringify(r.output.recommendRefused));
   }
+});
+
+test('triage ruling-request --recommend fix-separately: an unreadable diff on top of another warn cause is two causes: no pick (R1-F1), not the single severity-unknown warning', async () => {
+  // failure caught: the diff-less pre-pass found a second-review-ACCEPT cause (plus the severity one it cannot judge), the unreadable diff then returned ONE severity-unknown warn and the owner saw a warned pick naming a single cause for a batch with several
+  const s = triageWorld(CHAT(), { final: WAITING_ACCEPT, secondReview: { decision: 'ACCEPT', confidence: 'high' } });
+  const file = join(s.repo.dir, '.review', 'state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.rounds[0].toHead = 'f'.repeat(40);
+  state.rounds[0].items[1] = { ...state.rounds[0].items[1], secondReview: undefined, bucket: 'SUGGESTION', category: 'docs', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false } }; // (an open deferrable ACCEPT: its severity needs the diff)
+  writeFileSync(file, JSON.stringify(state));
+  const r = await triage(s, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1,R1-S3', '--ask', '--recommend', 'follow-up', '--why', 'fix-separately');
+  assert.deepEqual([r.output.dialogVariant, r.output.recommend, 'recommendWarned' in r.output], ['ruling-v1', null, false], JSON.stringify(r.output));
+  assert.match(r.output.recommendRefused, /second review says ACCEPT[^]*reviewed diff could not be read/);
 });
 
 test('triage ruling-request --ask: every item row shows category, why it waits and any second review; a stored reason is never shown (a test-security wait carries test output), and the dialog still verifies', async () => {
@@ -876,7 +948,7 @@ test('triage ruling-request --ask --recommend reject: shown only when the PR hea
   for (const [what, prHead, shown] of [['the PR head is HEAD', (h) => h.head, true], ['the PR head is an ancestor (local commits the PR does not contain)', (h) => h.parent, false], ['the PR head is a commit this checkout does not have', () => 'f'.repeat(40), false]]) {
     const r = await askRec(world(prHead), '--recommend', 'reject', '--why', 'already-handled');
     assert.equal(r.exitCode, 0, `${what}: ${JSON.stringify(r.output)}`);
-    assert.equal(r.output.dialogVariant, shown ? 'ruling-v2-reject' : 'ruling-v1', what);
+    assert.equal(r.output.dialogVariant, shown ? 'ruling-v3-reject' : 'ruling-v1', what);
     if (!shown) {
       assert.equal(r.output.recommend, null);
       assert.match(r.output.recommendRefused, /PR head on GitHub/, what);

@@ -154,6 +154,30 @@ test('the click binds only the exact block: another query, name or project is no
   assert.equal(w.claim().status, 'claimed');
 });
 
+test('#597 a newer live-db ask for ANOTHER change does not supersede the unanswered one; a re-present of the SAME change does', async (t) => {
+  // failure caught: two live-db asks for different migrations of one PR (or two data fixes) marked the first superseded, so the owner's click on its dialog was refused and the go had to be typed
+  const w = await world(t);
+  const name2 = '20261117000001_add_col_two';
+  const file2 = `supabase/migrations/${name2}.sql`;
+  const sql2 = 'alter table t add column d int;\n';
+  w.repo.write(file2, sql2);
+  const head2 = w.repo.commit('second');
+  const block2 = buildBlock({ op: 'migration', ref: REF, label: LABEL, name: name2, file: file2, head: head2, repo: 'acme/widgets', dir: w.repo.dir, sql: sql2, summary: 'adds d' }).join('\n');
+  const parts2 = liveDbAsk({ repo: 'acme/widgets', pr: 7, block: block2, op: 'migration', arg: name2, label: LABEL, ref: REF });
+  const second = issueAsk({ ...parts2, home: w.home, now: () => w.answeredAt - 5000 });
+  assert.ok(second.askId, JSON.stringify(second));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'another migration of the same PR leaves the first ask answerable');
+  // R1-B4: the SAME migration presented for ANOTHER live project is another change (the go binds the project ref): failure caught: the first project's dialog refused as superseded, because the typed go carries no ref
+  const blockOther = buildBlock({ op: 'migration', ref: OTHER, label: 'Other live', name: NAME, file: FILE, head: w.head, repo: 'acme/widgets', dir: w.repo.dir, sql: DEFAULT_SQL, summary: 'adds c' }).join('\n');
+  const otherProject = issueAsk({ ...liveDbAsk({ repo: 'acme/widgets', pr: 7, block: blockOther, op: 'migration', arg: NAME, label: 'Other live', ref: OTHER }), home: w.home, now: () => w.answeredAt - 4500 });
+  assert.ok(otherProject.askId, JSON.stringify(otherProject));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'the same migration for another project leaves the first ask answerable');
+  const again = issueAsk({ ...w.parts, home: w.home, now: () => w.answeredAt - 4000 });
+  assert.ok(again.askId, JSON.stringify(again));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), true, 'the same change presented again replaces the earlier ask');
+  assert.equal(existsSync(join(asksDir(w.home), `${second.askId}.superseded`)), false, 'and still not the other change');
+});
+
 test('a data fix is a click too: title with the sha, no PR, claimed once', async (t) => {
   const w = await world(t, { op: 'data', flush: true });
   assert.equal(w.dialog.question.split('\n\n')[0], `Run data SQL ${w.arg} on ${LABEL} (${REF})? (${w.askId})`);

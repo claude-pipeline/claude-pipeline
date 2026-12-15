@@ -27,11 +27,11 @@ import { readReviewGate } from '../lib/model-floor.mjs';
 import { gatherRoundStatus, predictNextRound, reviewedDiff, trustedBaseConfig } from '../lib/round-status.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
 import { askFields, clickGate } from '../lib/click-ask.mjs';
-import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, clickNotes, followUpClickState, readAsk, roundAsk, rulingAsk, rulingVariantFor, rulingWhyRow } from '../hooks/lib/owner-go-click.mjs';
+import { RULING_HEAD_BOUND_VARIANTS, RULING_VARIANT_LEGACY, RULING_WARNINGS, clickNotes, followUpClickState, readAsk, roundAsk, rulingAsk, rulingPickRow, rulingVariantFor, rulingWhyRow } from '../hooks/lib/owner-go-click.mjs';
 import { grantIdOf, ownerGrantLookups, ownerGrantedRounds, ownerRulingGap, ownerRulingRecords, rulingConfigDirHint } from '../hooks/lib/owner-go.mjs';
 import {
   applyClaudeRuling, applyJudge, BUCKETS, CONFIDENCES, capDeferItemsInState, capLowDeferral, capLowItems, capLowPolicy, applyOwnerRuling, applyTestResult, asciiLine, claudeRulingRefusal, DECISIONS, deferEligibility, deferItemsInState, finalizeWithoutArbiter, isOwnerRuled,
-  countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, isSecondReviewForcedAccept, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationRefusal, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
+  countsTowardCap, isDeferrableAccept, isOwnerDeferral, isProtectedFinal, isSecondReviewForcedAccept, MALFUNCTION_CAUSES, markLightLane, needsHumanCause, ownerRulingRefusal, RERUN, RULING_WHY, rulingRecommendationVerdict, reviewedRoundCount, roundAdmission, roundOutcome, roundTripWire, rulingContentDigest, secondReviewAgentFor, secondReviewRefusal, settleSecondReview, validateSecondReview, validateTriage,
 } from '../lib/triage.mjs';
 import {
   currentContentHash, ensureRoundDir, findItem, findRound, readFileOrFail, refreshBaseRef, refreshTrustedDefault, requireState, reviewBaseRef, roundDir, setAsideRemedy, sha256, withRouteLock, withStateLock, writeFileAtomic, writeJson,
@@ -61,7 +61,7 @@ export const meta = {
     'pipeline triage ruling-request --pr N --ids ID[,ID…] [--ask] [--recommend accept|follow-up|reject --why CODE] [--repo DIR]',
     '  -> {ok, line}: the LAST line of the reply that asks the owner to rule, `⚖️ Owner ruling needed #N: ID, ID · content <digest12> · repo owner/name`; the digest covers the text of exactly those items in the current review state (exit 1 for an unknown id, a --pr that is not the review state\'s, or a repository off github.com; exit 1 {ok:false, reason, unaskable:[{id, why}], askable:[ids]} when no owner ruling can be recorded for some asked id (settled or implemented): ask again with only `askable`, or ask nothing when it is empty)',
     '  -> --ask (click-to-approve #261, owner_approval: chat): also {ask: {askId, questions}}: a choice question (Not now | Accept all | Follow-up all | Reject all; with an accepted --recommend the recommended one is first and labelled "(Recommended)", see below) whose text is the item summaries and then exactly that line, written as an ask file (one-time use, expires after 24 h, superseded by a newer ask for the same PR); the review skill passes it to AskUserQuestion verbatim and the owner-go hook records a human click as the same ruling a typed `ID: accept|follow-up|reject` per asked id records; otherwise ask: null and askSkipped (owner_approval is not chat | owner_go.click is off | Claude Code build unknown or not allowlisted for clicks | dialog hooks not approved: the owner runs `pipeline owner-go approve-dialog-hooks` once | the ask could not be issued)',
-    '  -> --recommend accept|follow-up|reject --why CODE (only together; cp #771, #944): the controller\'s recommendation for ALL the asked ids, as researched. CODE is one of accept: real-problem | unclear-safe; follow-up: minor-later | fix-separately; reject: not-a-bug | already-handled | no-user-impact | owner-decided, the last for behaviour a dated owner decision or an earlier ruling chose on purpose (a code of another decision is a usage error; the code\'s text is fixed, never free prose). The CLI decides only whether it may be SHOWN (triage.mjs#rulingRecommendationRefusal): every id must be one `owner-ruling` could record for that decision; minor-later (the row says the pipeline rates it low) only when every item is low severity (itemSeverity, as round-request / defer-fixes judge it) and waits for a human on low confidence or is an open deferrable ACCEPT; fix-separately and reject (Claude\'s own rating, no severity claim, BLOCKING included) only for items waiting for a human (fix-separately also an open deferrable ACCEPT the owner raised the deferral of, but only when it is low severity, as for minor-later; a serious accepted fix gets the neutral dialog and the owner can still click Follow-up all), never an implemented one, a malfunction wait, an item whose second review says ACCEPT (unless its final is that second review\'s forced ACCEPT: then fix-separately and reject are shown, no severity check and the same-on-base scope check run on the final the second review overruled, with one extra row naming the second review\'s ACCEPT before the Claude recommends row, so both are visible), a round-cap deferral, or (fix-separately) one whose same-on-base scope the PR diff contradicted. Accepted: the dialog is ruling-v2-accept / ruling-v2-follow-up (minor-later) / ruling-v2-follow-up-any (fix-separately) / ruling-v2-reject (v 2 ask), the recommended option first as `Accept all (Recommended)` / `Follow-up all (Recommended)` / `Reject all (Recommended)`, and the question gains one row `Claude recommends <Accept|Follow-up|Reject> all (when asked): <the fixed text of CODE>` just before the closing line; each item row shows its category, why it waits and any second review. Probe first without --ask (recommendRefused reports a refusal and issues nothing), issue once with --ask, and pass ask.questions to AskUserQuestion unchanged: an edited dialog is refused and the owner has to type. When the items need different rulings, ask one id per dialog in sequence. Refused (or no --recommend): exit 0 with the legacy ruling-v1 dialog, recommend null and recommendRefused (the reason); an id no decision can be recorded for is the exit 1 `unaskable` refusal above, never a dialog: say in the reply that no bulk ruling can be recommended and per-item typed answers may be needed. Output adds {recommend, why, dialogVariant, recommendRefused?} with and without --ask. A recommendation records nothing: only the owner\'s click or typed answer does',
+    '  -> --recommend accept|follow-up|reject --why CODE (only together; cp #771, #944): the controller\'s recommendation for ALL the asked ids, as researched. CODE is one of accept: real-problem | unclear-safe; follow-up: minor-later | fix-separately; reject: not-a-bug | already-handled | no-user-impact | owner-decided, the last for behaviour a dated owner decision or an earlier ruling chose on purpose (a code of another decision is a usage error; the code\'s text is fixed, never free prose). The CLI decides only whether it may be SHOWN (triage.mjs#rulingRecommendationRefusal): every id must be one `owner-ruling` could record for that decision; minor-later (the row says the pipeline rates it low) only when every item is low severity (itemSeverity, as round-request / defer-fixes judge it) and waits for a human on low confidence or is an open deferrable ACCEPT; fix-separately and reject (Claude\'s own rating, no severity claim, BLOCKING included) only for items waiting for a human (fix-separately also an open deferrable ACCEPT the owner raised the deferral of, but only when it is low severity, as for minor-later; a serious accepted fix still gets Claude\'s pick, with the not-low-severity warning), never an implemented one, a malfunction wait, an item whose second review says ACCEPT (unless its final is that second review\'s forced ACCEPT: then fix-separately and reject are shown, no severity check and the same-on-base scope check run on the final the second review overruled, with one extra row naming the second review\'s ACCEPT before the Claude recommends row, so both are visible), a round-cap deferral, or (fix-separately) one whose same-on-base scope the PR diff contradicted. Accepted: the dialog is ruling-v3-accept / ruling-v3-follow-up (minor-later) / ruling-v3-follow-up-any (fix-separately) / ruling-v3-reject (v 2 ask; the ruling-v2-* ones stay verifiable for asks already issued), the recommended option first as `Accept all (Recommended)` / `Follow-up all (Recommended)` / `Reject all (Recommended)` with the fixed text of CODE opening ITS description (cp #1453), and the question gains one row `Claude recommends <Accept|Follow-up|Reject> all (when asked): <the fixed text of CODE>` just before the closing line; each item row shows its category, why it waits and any second review. Probe first without --ask (recommendRefused reports a refusal and issues nothing), issue once with --ask, and pass ask.questions to AskUserQuestion unchanged: an edited dialog is refused and the owner has to type. When the items need different rulings, ask one id per dialog in sequence. Refused for an OPINION (cp #1453: the second review says ACCEPT, not low severity or severity unknown, not waiting for a human, scope contradicted or unknown, a waiting reason other than low confidence): the pick is still shown, first as `Follow-up all (Claude\'s pick)` / `Reject all (Claude\'s pick)` (ruling-v3-follow-up-warned / ruling-v3-follow-up-any-warned / ruling-v3-reject-warned), its description the fixed text of CODE plus the fixed warning of the cause (installed table, e.g. `Warning: the second review said ACCEPT.`), the question carrying the pick row and the same warning row; a click records what the plain label records; output adds recommendWarned (the cause) and recommendWarnedReason (the full reason, for you; say it in the reply) and no recommendRefused. Refused as UNRECORDABLE (a settled or implemented item, a malfunction wait, a round-cap deferral, or two different opinion causes in one batch: the one warning row cannot name both) or no --recommend: exit 0 with the legacy ruling-v1 dialog, recommend null and recommendRefused (the reason) when refused; an id no decision can be recorded for is the exit 1 `unaskable` refusal above, never a dialog: say in the reply that no bulk ruling can be recommended and per-item typed answers may be needed. Output adds {recommend, why, dialogVariant, recommendRefused?, recommendWarned?, recommendWarnedReason?} with and without --ask. A recommendation records nothing: only the owner\'s click or typed answer does',
     'pipeline triage round-request --pr N [--ask [--recommend yes|park|follow-up --why TEXT]] [--past] [--after-process-review] [--repo DIR]',
     '  -> the TRIP-WIRE (a prompt, not a gate; ON by default, review.trip_wire_extra_rounds / review.trip_wire_not_falling, the smaller of the working-tree and fork-point values): when the PR has reviewed max_rounds + extra counted rounds, or at least not_falling past-limit rounds',
     '     accepted (more than 0 and) at least as many new items as the round before, the ask does not print a line: exit 1 {ok:false, error:"trip-wire", tripWire: {tripped, reviewed, max, acceptsByRound, reasons}, processReview: {headline, summary}[, longReview][, nextRound], warnings}. With --ask the refusal ALSO issues the normal round dialog when a click can be asked: it then carries line, dialogVariant (the normal variants, never round-v2-chosen) and ask, so the owner answers with ONE click; when no ask is issued (click off, label mode, hook or build refused) it is the refusal above plus ask: null and askSkipped. Park the PR with the headline',
@@ -391,6 +391,13 @@ const CLAIMS = Object.freeze({
   'ruling-v2-follow-up': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'minor-later' },
   'ruling-v2-follow-up-any': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'fix-separately' },
   'ruling-v2-reject': { decision: 'REJECT', recommend: 'reject', code: 'not-a-bug' },
+  // cp #1453: the v3 twins. A warned dialog (the safety rule refused its pick on an opinion, and the dialog said so) made no claim the recheck could find stale: only the head check below still applies to it.
+  'ruling-v3-follow-up': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'minor-later' },
+  'ruling-v3-follow-up-any': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'fix-separately' },
+  'ruling-v3-reject': { decision: 'REJECT', recommend: 'reject', code: 'not-a-bug' },
+  'ruling-v3-follow-up-warned': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'minor-later', warned: true },
+  'ruling-v3-follow-up-any-warned': { decision: 'FOLLOW-UP', recommend: 'follow-up', code: 'fix-separately', warned: true },
+  'ruling-v3-reject-warned': { decision: 'REJECT', recommend: 'reject', code: 'not-a-bug', warned: true },
 });
 async function ownerRuling(rest, ctx) {
   const { values } = parseCommandArgs(rest, {
@@ -481,7 +488,20 @@ async function ownerRuling(rest, ctx) {
         const disclosed = issuedAt?.ok === true ? String(issuedAt.ask.dialog?.question ?? '').split('\n').filter((l) => l.startsWith(SECOND_REVIEW_ROW)).flatMap((l) => l.slice(SECOND_REVIEW_ROW.length).split(';')[0].split(', ')) : null;
         const undisclosed = disclosed === null ? [] : waiting.filter((i) => isSecondReviewForcedAccept(i) && !disclosed.includes(i.id)).map((i) => i.id);
         if (moved === null && undisclosed.length > 0) moved = `a second review has since forced ACCEPT for ${undisclosed.join(', ')} and the dialog did not say so`;
-        return { variant: r.ask.variant, waiting, stale: moved ?? recommendationRefusal({ root, config, state, items: waiting, recommend: claim.recommend, code: claim.code }) };
+        // R1-B2: a warned dialog (the pick shown WITH one fixed warning) is rechecked too, and waives only a `warn` of the cause its warning row named: an unrecordable state that came later (implemented, a malfunction, a round-cap
+        // deferral, a settled sibling) or another opinion cause is something the owner was not shown. The row is read from the ask file; a record with no ask file at all (a typed fixture) names none, so any `warn` is waived then.
+        let disclosedCause = null;
+        if (moved === null && claim.warned === true) {
+          const asked = readAsk(r.ask.askId, { home: ctx.home });
+          if (asked.ok === true) {
+            const row = String(asked.ask.dialog?.question ?? '').split('\n').find((l) => Object.values(RULING_WARNINGS).includes(l));
+            disclosedCause = Object.keys(RULING_WARNINGS).find((c) => RULING_WARNINGS[c] === row) ?? null;
+            if (disclosedCause === null) moved = 'the ask does not carry the warning the owner was shown, so it cannot be told what was disclosed';
+          } else if (asked.reason !== 'none' || r.via === 'ask') moved = 'the ask file could not be read, so what the warning told the owner cannot be told apart from the code now';
+        }
+        const recheck = moved !== null ? null : recommendationVerdict({ root, config, state, items: waiting, recommend: claim.recommend, code: claim.code });
+        const waived = claim.warned === true && recheck?.kind === 'warn' && (disclosedCause === null || recheck.cause === disclosedCause);
+        return { variant: r.ask.variant, waiting, stale: moved ?? (waived ? null : recheck?.reason ?? null) };
       });
       if (checks.every((c) => c.stale !== null)) {
         const { variant, waiting, stale } = checks[0];
@@ -489,8 +509,8 @@ async function ownerRuling(rest, ctx) {
         // R2-F1: only the items an owner ruling could still record are offered again (the id being ruled always); the full list stays in the explanation above
         const askable = waiting.filter((i) => i.id === id || ownerRulingRefusal(i, i.id, n, decision) === null).map((i) => i.id);
         const again = `ask again on the neutral dialog: \`pipeline triage ruling-request --pr ${prNum} --ids ${askable.join(',')} --ask\` with no --recommend`;
-        if (variant === 'ruling-v2-follow-up') return refuse(`the owner answered on the dialog that recommended Follow-up all, which said the pipeline rates ${names} low severity, but that no longer holds (${stale}), so the answer approves nothing; ${again}`);
-        return refuse(`the owner answered on the dialog that recommended ${variant === 'ruling-v2-reject' ? 'Reject all' : 'Follow-up all'} for ${names}, which rested on Claude's check of those items, but that no longer holds (${stale}), so the answer approves nothing; ${again}`);
+        if (CLAIMS[variant].code === 'minor-later') return refuse(`the owner answered on the dialog that recommended Follow-up all, which said the pipeline rates ${names} low severity, but that no longer holds (${stale}), so the answer approves nothing; ${again}`);
+        return refuse(`the owner answered on the dialog that recommended ${CLAIMS[variant].decision === 'REJECT' ? 'Reject all' : 'Follow-up all'} for ${names}, which rested on Claude's check of those items, but that no longer holds (${stale}), so the answer approves nothing; ${again}`);
       }
     }
     seedBaseline({ ctx, root, pr: prNum, state }); // the `comment --kind triage` that publishes this ruling needs the baseline too
@@ -1004,16 +1024,23 @@ const deferNote = (item, { id = true } = {}) => `${id ? `${item.id}: ` : ''}ACCE
 // Why the controller's recommendation may not be shown, or null (cp #771, #944). `code` is the RULING_WHY code. Only minor-later judges severity, so only it reads the reviewed diff and the trusted base config
 // (a PR must not shrink its own sensitive-path list; a diff or config that cannot be read refuses it): an unreadable diff never refuses an accept or a reject. fix-separately judges severity (#956) only
 // for an open deferrable ACCEPT (it must be low), so only then does it read the diff too; items waiting for a human are not judged.
-function recommendationRefusal({ root, config, state, items, recommend, code }) {
+// cp #1453: -> { kind: 'warn' | 'unrecordable', cause, reason } or null (lib/triage.mjs#rulingRecommendationVerdict). An unreadable diff or config is an opinion refusal (cause severity-unknown): the pick is shown with its warning.
+function recommendationVerdict({ root, config, state, items, recommend, code }) {
   const decision = recommend === 'accept' ? 'ACCEPT' : recommend === 'reject' ? 'REJECT' : 'FOLLOW-UP';
   const judgesSeverity = decision === 'FOLLOW-UP' && (code === 'minor-later' || (code === 'fix-separately' && Array.isArray(items) && items.some(isDeferrableAccept)));
-  if (!judgesSeverity) return rulingRecommendationRefusal(items, decision, {}, code);
+  if (!judgesSeverity) return rulingRecommendationVerdict(items, decision, {}, code);
+  // a batch holding an item no click could rule is judged without the diff first (it needs none): no pick for it, whatever the diff says
+  const settled = rulingRecommendationVerdict(items, decision, {}, code);
+  if (settled?.kind === 'unrecordable' && settled.cause !== 'multiple-causes') return settled; // (multiple-causes: the unread diff may be what adds one of the causes, so it is judged again below)
+  // R1-F1: the one warning row names ONE cause. An unreadable diff or config is judged by the same scan (ctx.unreadable): it adds severity-unknown to the causes the batch already has, so two or more distinct
+  // causes still give no pick, and only a batch with no other cause gets the single severity-unknown warning.
   const diff = reviewedDiff(root, config, state);
-  if (diff.files === null) return `the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity`;
+  if (diff.files === null) return rulingRecommendationVerdict(items, decision, { unreadable: `the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity` }, code);
   const trusted = trustedBaseConfig(root, config);
-  if (trusted.problem) return `severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})`;
-  return rulingRecommendationRefusal(items, decision, { state, config, files: diff.files, baseConfig: trusted.config }, code);
+  if (trusted.problem) return rulingRecommendationVerdict(items, decision, { unreadable: `severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})` }, code);
+  return rulingRecommendationVerdict(items, decision, { state, config, files: diff.files, baseConfig: trusted.config }, code);
 }
+const recommendationRefusal = (args) => recommendationVerdict(args)?.reason ?? null;
 
 // The line that ends the reply asking the owner to rule: the CLI writes it, so the agent cannot state a digest of its own choosing.
 async function rulingRequest(rest, ctx) {
@@ -1055,20 +1082,30 @@ async function rulingRequest(rest, ctx) {
     const line = `⚖️ Owner ruling needed #${pr}: ${items.map((i) => i.id).join(', ')} · content ${rulingContentDigest(items)} · repo ${slug}`;
     // F1: an item that is an ACCEPT (not fixed) is said so, in the CLI's own words, so the owner knows "follow-up" defers an accepted fix (the closing line keeps its fixed shape: the owner-go hook parses it).
     const notes = items.filter((i) => isDeferrableAccept(i) || isOwnerDeferral(i)).map((i) => deferNote(i));
-    // May the recommendation be shown? Refused => the neutral legacy dialog and the reason, never a retry (exit 0).
-    const refusedRaw = values.recommend === undefined ? null : recommendationRefusal({ root, config, state, items, recommend: values.recommend, code: values.why });
+    // May the recommendation be shown? cp #1453: an unrecordable refusal => the neutral legacy dialog and the reason, never a retry (exit 0); an opinion refusal (the second review says ACCEPT, not low severity ...)
+    // still shows Claude's pick, labelled "(Claude's pick)" with the fixed warning of its cause (the warned v3 dialog).
+    const verdict = values.recommend === undefined ? null : recommendationVerdict({ root, config, state, items, recommend: values.recommend, code: values.why });
+    const refusedRaw = verdict?.reason ?? null;
     // minor-later claims "the pipeline rates it low": when that is what refused it, name the code that makes no such claim, but only when fix-separately would itself be shown for the whole batch (#956: a serious open accepted fix, a contrary second review or a contradicted scope refuse it too, so the neutral dialog is the way; an item waiting on a malfunction is re-run, not asked, so it is judged from the batch itself (the probe stops at the first refused item and may not reach it) and the advice is the re-run, never the neutral dialog).
-    const severityRefused = refusedRaw !== null && values.why === 'minor-later' && / is not low severity \(/.test(refusedRaw);
-    const malfunctions = severityRefused ? items.filter((i) => i.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(i))) : [];
+    // R2-F1: only a warned (single-cause) verdict: a multiple-causes refusal also contains the severity text but gives the neutral dialog, which shows no warning
+    const severityRefused = refusedRaw !== null && verdict?.kind === 'warn' && values.why === 'minor-later' && / is not low severity \(/.test(refusedRaw);
+    // R1-B3: a minor-later batch holding a malfunction wait is refused as unrecordable BEFORE severity is judged: it gets the same re-run advice, without the severity text
+    const malfunctionFirst = values.why === 'minor-later' && verdict?.cause === 'malfunction';
+    const malfunctions = severityRefused || malfunctionFirst ? items.filter((i) => i.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(i))) : [];
     const fixSeparately = severityRefused && malfunctions.length === 0 ? recommendationRefusal({ root, config, state, items, recommend: values.recommend, code: 'fix-separately' }) : null;
-    const refused = !severityRefused ? refusedRaw : malfunctions.length > 0
-      ? `${refusedRaw}; ${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no recommendation is made for them; the advice is the re-run (the neutral question, when it is asked, still lets the owner rule): ${RERUN}`
+    const refused = !severityRefused && !malfunctionFirst ? refusedRaw : malfunctions.length > 0
+      ? `${malfunctionFirst ? '' : `${refusedRaw}; `}${malfunctions.map((i) => `${i.id} (${needsHumanCause(i)})`).join(', ')} wait${malfunctions.length === 1 ? 's' : ''} because of a malfunction, so no recommendation is made for them; the advice is the re-run (the neutral question, when it is asked, still lets the owner rule): ${RERUN}`
       : fixSeparately === null
         ? `${refusedRaw}; if Claude's own research rates it worth fixing but not in this PR, recommend follow-up with --why fix-separately`
-        : `${refusedRaw}; fix-separately is refused too (${fixSeparately}): run ruling-request with no --recommend (the owner can still click Follow-up all)`;
-    const shown = values.recommend !== undefined && refused === null;
-    const dialogVariant = shown ? rulingVariantFor(values.recommend, values.why) ?? RULING_VARIANT_LEGACY : RULING_VARIANT_LEGACY;
-    const recommendFields = { recommend: shown ? values.recommend : null, why: shown ? values.why : null, dialogVariant, ...(refused === null ? {} : { recommendRefused: refused }) };
+        : `${refusedRaw}; fix-separately is refused too (${fixSeparately}); the dialog shows your pick with that warning, so say it in the reply, and issue it only for a pick you hold (the neutral dialog is a call with no --recommend)`;
+    // a malfunction wait found only now (behind a severity refusal) is an unrecordable one too: no pick
+    const warned = verdict?.kind === 'warn' && malfunctions.length === 0;
+    const shown = values.recommend !== undefined && (refused === null || warned);
+    const dialogVariant = shown ? rulingVariantFor(values.recommend, values.why, { warned }) ?? RULING_VARIANT_LEGACY : RULING_VARIANT_LEGACY;
+    const recommendFields = {
+      recommend: shown ? values.recommend : null, why: shown ? values.why : null, dialogVariant,
+      ...(warned ? { recommendWarned: verdict.cause, recommendWarnedReason: refused } : refused === null ? {} : { recommendRefused: refused }),
+    };
     if (values.ask !== true) return { exitCode: EXIT.OK, output: { ok: true, line, ...(notes.length > 0 ? { notes } : {}), ...recommendFields } };
     // R3-B2: the click gate first: with clicks off (or an unlisted build) no dialog is issued, so no head is needed and a failing PR lookup must not turn the typed line into an error.
     const gate = clickGate({ config, root, ctx });
@@ -1093,12 +1130,13 @@ async function rulingRequest(rest, ctx) {
     const recommended = shown && headRefusal === null;
     const variantNow = recommended ? dialogVariant : RULING_VARIANT_LEGACY;
     const fieldsNow = headRefusal === null ? recommendFields : { recommend: null, why: null, dialogVariant: RULING_VARIANT_LEGACY, recommendRefused: headRefusal };
+    const warningRow = warned ? RULING_WARNINGS[verdict.cause] : null;
     // The question: one summary row per item, then exactly the printed line (presentedRuling reads the LAST line, so the rows bind nothing and the owner sees what is asked).
     // cp #1413: a second review's forced ACCEPT is overruled by a differing recommendation, so the dialog says both (fixed text and ids only; the row must not start with the recommendation row's prefix, the installed check counts those).
     const forcedIds = recommended && values.recommend !== 'accept' ? items.filter(isSecondReviewForcedAccept).map((i) => i.id) : [];
     const forcedRow = forcedIds.length > 0 ? [`${SECOND_REVIEW_ROW}${forcedIds.join(', ')}; Claude's recommendation below differs, so both are shown for you to choose.`] : [];
-    const block = [...items.map(summaryRow), ...forcedRow, ...(recommended ? [rulingWhyRow(values.recommend, values.why)] : []), line].join('\n');
-    const built = rulingAsk({ repo: slug, pr, ids: items.map((i) => i.id), line: block, variant: variantNow });
+    const block = [...items.map(summaryRow), ...forcedRow, ...(recommended ? (warned ? [rulingPickRow(values.recommend, values.why), warningRow] : [rulingWhyRow(values.recommend, values.why)]) : []), line].join('\n');
+    const built = rulingAsk({ repo: slug, pr, ids: items.map((i) => i.id), line: block, variant: variantNow, ...(recommended ? { code: values.why, ...(warned ? { warning: verdict.cause } : {}) } : {}) });
     const parts = built !== null && heads !== null ? { ...built, ...heads } : built;
     return { exitCode: EXIT.OK, output: { ok: true, line, ...(notes.length > 0 ? { notes } : {}), ...fieldsNow, ...askFields({ gate, parts, ctx }) } };
   }, pr));

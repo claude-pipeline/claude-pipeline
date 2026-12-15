@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { claimGrantMarkers, grantIdOf, ownerGrantLookups, ownerGrantedRounds, verifyOwnerGrant } from '../pipeline/hooks/lib/owner-go.mjs';
-import { CAPTURE_SKEW_MS, HUMAN_DECISION, MERGE_VARIANT_IDS, ROUND_VARIANT_IDS, RULING_VARIANT_IDS, RULING_WHY, asksDir, clickNotes, clickProvenance, dialogSha256, followUpClickState, issueAsk, mergeAsk, mergeManyAsk, readAsk, roundAsk, rulingAsk, rulingWhyRow, settlePendingClicks } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { CAPTURE_SKEW_MS, HUMAN_DECISION, MERGE_VARIANT_IDS, ROUND_VARIANT_IDS, RULING_VARIANT_IDS, RULING_WARNINGS, RULING_WHY, asksDir, clickNotes, clickProvenance, dialogSha256, followUpClickState, issueAsk, mergeAsk, mergeManyAsk, readAsk, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, settlePendingClicks } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
 import { HEAD, ITEMS, REPO, world } from './helpers/click-world.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
@@ -650,6 +651,34 @@ test('#613 a standalone refusal still answers when its ask file became unreadabl
   const s = readState(w);
   assert.deepEqual([s.state, s.askId], ['unverified', w.askId], 'an unreadable ask with a refusal on record');
   assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
+  // R2-B1: failure caught: pruneSuperseded deleting the ask JSON while a click hook still held its copy, the hook then wrote its refusal: a refusal whose ask file is GONE read as `none`, so `triage defer-fixes` filed the deferral without the owner's follow-up
+  unlinkSync(join(asksDir(w.home), `${w.askId}.json`));
+  const orphan = readState(w);
+  assert.deepEqual([orphan.state, orphan.askId], ['unverified', w.askId], 'a refusal whose ask file is gone is not "no click"');
+  assert.equal(readState(w, { now: () => w.answeredAt + 24 * 3600 * 1000 + CAPTURE_SKEW_MS + 60000 }).state, 'none', 'outside the window it no longer matters');
+});
+
+test('R3-B1 a refusal the listing showed with its ask JSON is still click evidence when the pruner unlinks the JSON before the ask is read', async (t) => {
+  // failure caught: pruneSuperseded unlinks the ask JSON after followUpClickState listed the folder (JSON + the click hook's refusal) but before readAsk: the id is not in the orphan set (the listing held its JSON),
+  // readAsk says `none`, the refusal the listing already showed is skipped and `triage defer-fixes` files the deferral without the owner's follow-up
+  const w = followWorld(t, { mutate: tooFast });
+  assert.deepEqual(await w.click(), { refused: 'too-fast' });
+  assert.equal(readState(w).state, 'refused', 'the baseline: the ask is readable and the refusal is on record');
+  const real = fs.readdirSync;
+  fs.readdirSync = (...args) => {
+    const names = real(...args);
+    if (String(args[0]) === asksDir(w.home)) unlinkSync(join(asksDir(w.home), `${w.askId}.json`)); // the pruner wins the race right after the listing
+    return names;
+  };
+  syncBuiltinESMExports();
+  let raced;
+  try {
+    raced = readState(w);
+  } finally {
+    fs.readdirSync = real;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual([raced.state, raced.askId], ['unverified', w.askId], 'a refusal on record for an ask that vanished mid-read is not "no click"');
 });
 
 // ---- 9 the ruling dialog's variants (cp #771) ------------------------------------------------------------------------------------------------------
@@ -680,14 +709,40 @@ const RULING_ROW = {
   'ruling-v2-accept': rulingWhyRow('accept', 'real-problem'), 'ruling-v2-follow-up': rulingWhyRow('follow-up', 'minor-later'),
   'ruling-v2-follow-up-any': rulingWhyRow('follow-up', 'fix-separately'), 'ruling-v2-reject': rulingWhyRow('reject', 'not-a-bug'),
 };
-const rulingLine = (variant) => (variant === 'ruling-v1' ? RULING_LINE : rulingRequestWithRow(RULING_ROW[variant], 58, RULING_IDS, REPO, 'c0ffee000000'));
-const rulingPartsOf = (variant) => rulingParts(variant === 'ruling-v1' ? undefined : variant, rulingLine(variant));
+// cp #1453: the v3 ids, with the code (and for a warned dialog the cause) the pins below are built from; the question carries the pick row + the warning row of a warned dialog
+const RULING_V3 = {
+  'ruling-v3-accept': { decision: 'accept', code: 'real-problem' }, 'ruling-v3-follow-up': { decision: 'follow-up', code: 'minor-later' },
+  'ruling-v3-follow-up-any': { decision: 'follow-up', code: 'fix-separately' }, 'ruling-v3-reject': { decision: 'reject', code: 'not-a-bug' },
+  'ruling-v3-follow-up-warned': { decision: 'follow-up', code: 'minor-later', cause: 'not-low-severity' },
+  'ruling-v3-follow-up-any-warned': { decision: 'follow-up', code: 'fix-separately', cause: 'second-review-accept' },
+  'ruling-v3-reject-warned': { decision: 'reject', code: 'not-a-bug', cause: 'scope-contradicted' },
+};
+const rulingLine = (variant) => {
+  if (variant === 'ruling-v1') return RULING_LINE;
+  const v3 = RULING_V3[variant];
+  if (v3 === undefined) return rulingRequestWithRow(RULING_ROW[variant], 58, RULING_IDS, REPO, 'c0ffee000000');
+  const [first, last] = RULING_LINE.split('\n');
+  return [first, ...(v3.cause === undefined ? [rulingWhyRow(v3.decision, v3.code)] : [rulingPickRow(v3.decision, v3.code), RULING_WARNINGS[v3.cause]]), last].join('\n');
+};
+const rulingPartsOf = (variant) => rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: rulingLine(variant), variant: variant === 'ruling-v1' ? undefined : variant, code: RULING_V3[variant]?.code, warning: RULING_V3[variant]?.cause });
 const RULING_PINNED = {
   'ruling-v1': 'b4e2d35737d8c4a2742751ffae7b555db8b4a73877dc7ec29c6b43f39c39d116',
   'ruling-v2-accept': 'a3aaf7a1585f55fe1b439881a04e25ca56029c3ed28b31272c37bc3afc6dd162',
   'ruling-v2-follow-up': 'bf87969a573aaad2d15613144f195a725144a0a875f124dfaab884f2763c3f76',
   'ruling-v2-follow-up-any': 'bf87969a573aaad2d15613144f195a725144a0a875f124dfaab884f2763c3f76', // (same buttons and answers as ruling-v2-follow-up ON PURPOSE: only the row, and so the claim a click carries, differs)
   'ruling-v2-reject': '7f3847a6ed2e881c64c1689baaa39b378f880ff985171a3df2a11c1e0ec83a26',
+  // cp #1453 (the reason, and for a warned pick the warning, on the picked button): added with the id, never edited after
+  'ruling-v3-accept': 'f1f4c147be269223c99c7bc4c7a8ad2d5fb7c5487f4bb6419bbed72429feaa2e', 'ruling-v3-follow-up': '406b48227c2dd8264b8566d8e1368ff1d3ccf7881aba860300cc8c84f4020e5f',
+  'ruling-v3-follow-up-any': '464292dee4d339e585381538ba386a8df20d7aa4631f25883ea3f8c7b4816a05', 'ruling-v3-reject': 'fd06495c529d59f4d153c22cbd1bda316091eec6db1e29fcf6f1ca5168335783',
+  'ruling-v3-follow-up-warned': '4e66e5162cec84d904989599a19f479d29c658281667f1d0408414e06ba99471', 'ruling-v3-follow-up-any-warned': 'be5dde9ef321374f49497c82d769928ee041f4b26ff6eb2f24fa14eddeb3d57c',
+  'ruling-v3-reject-warned': '1d312de4479f5dbfef5d17e1b0f50c97e07def6e61739e27a70d7ebfc84313eb',
+};
+// sha256 of each fixed warning text (a new cause adds a line, an old text is never edited)
+const RULING_WARNINGS_PINNED = {
+  'second-review-accept': 'fe20de20dd76af6d662e3e3d18aa950205ba4575ce8b5626e3121e9d4ddf8ee6', 'not-low-severity': '782f0a5cf401365602f93f65158f3e648aa2d5c6d2628721eb4dcb3250faf893',
+  'severity-unknown': 'd0128f9c6a9844960b0b9bd0426b1fa92b573165c0a1126da3d2e392f5eaba87', 'not-waiting': '5eaf87e30b2c3182aacce061d8c3bdefc030e2e65d7657438be26e081a6360a2',
+  'other-wait-reason': '3d1f1e16989bc3cff14ec31a0e39650c924f6e1e5b66a8790a00435091e76b0e', 'scope-contradicted': 'b640d03ae709cfa593b996ef0279794b52c786f7d152b22fac3c9a4bb248b2a9',
+  'scope-unknown': '3a0b3c4974d2394a77cc2634322d3c850333649dafaa2570be05e4d1f4a0b0fe',
 };
 // sha256 of each recommendation text, per decision and code (cp #944 replaced the whole-table pin: a new code adds a line here, an old text is never edited).
 const RULING_WHY_PINNED = {
@@ -700,7 +755,8 @@ const RULING_WHY_BEFORE_944 = '0f9554f4100d61cdc9c24b6fb7ed8067eafa986847d7c2939
 
 test('the ruling variants are immutable and shaped as the plan says: a pinned sha256 per id, the recommended option first, Not now last and declining in every v2', () => {
   // failure caught: a reworded label / description / answer under a ruling id that asks already carry, a recommended label that is not first, or a recommended label that maps to another decision than its plain label
-  assert.deepEqual(RULING_VARIANT_IDS, ['ruling-v1', 'ruling-v2-accept', 'ruling-v2-follow-up', 'ruling-v2-follow-up-any', 'ruling-v2-reject']);
+  assert.deepEqual(RULING_VARIANT_IDS, ['ruling-v1', 'ruling-v2-accept', 'ruling-v2-follow-up', 'ruling-v2-follow-up-any', 'ruling-v2-reject', ...Object.keys(RULING_V3)]);
+  assert.deepEqual(Object.fromEntries(Object.entries(RULING_WARNINGS).map(([c, t]) => [c, sha(t)])), RULING_WARNINGS_PINNED, 'the shipped warning texts are never edited: a different text is a new cause');
   const got = Object.fromEntries(RULING_VARIANT_IDS.map((id) => { const p = rulingPartsOf(id); return [id, sha(JSON.stringify({ header: p.header, options: p.options, actions: p.actions }))]; }));
   assert.deepEqual(got, RULING_PINNED);
   const textHashes = Object.fromEntries(Object.entries(RULING_WHY).map(([d, codes]) => [d, Object.fromEntries(Object.entries(codes).map(([c, t]) => [c, sha(t)]))]));
@@ -711,7 +767,7 @@ test('the ruling variants are immutable and shaped as the plan says: a pinned sh
   const legacy = rulingPartsOf('ruling-v1');
   assert.equal(Object.hasOwn(legacy, 'variant'), false);
   assert.deepEqual(legacy.options.map((o) => o.label), ['Not now', 'Accept all', 'Follow-up all', 'Reject all']);
-  for (const id of RULING_VARIANT_IDS.filter((x) => x !== 'ruling-v1')) {
+  for (const id of RULING_VARIANT_IDS.filter((x) => x.startsWith('ruling-v2-'))) {
     const p = rulingPartsOf(id);
     assert.equal(p.variant, id);
     assert.equal(p.options.filter((o) => o.label.endsWith('(Recommended)')).length, 1);

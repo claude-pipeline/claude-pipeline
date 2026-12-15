@@ -23,7 +23,7 @@
 // Residuals: (unchanged from the typed path, owner-go.mjs) keystrokes injected into the owner's terminal look human; and a hand-written script FILE that imports this library is not refused (the test runs are such files), so it can
 // write a pointer with a made-up capture-time hook result. That skips only the dialog-hook check: everything else is re-derived from the protected transcript when the click is settled.
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { isTranscriptFile } from '../../lib/paths.mjs';
 import {
@@ -216,6 +216,17 @@ const RULING_VARIANTS = Object.freeze({
   'ruling-v2-follow-up': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'] },
   'ruling-v2-follow-up-any': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'] },
   'ruling-v2-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'] },
+  // cp #1453 (owner 2026-12-15): the v3 dialogs put the fixed RULING_WHY text of the pick ON the picked option (its description opens with it); the question's recommendation row stays. `why: true` = the recommended
+  // dialog (the same buttons, labels and answers as its v2 twin, and the same row); `warned: true` = the pipeline's safety rule refused the recommendation for a reason that is an opinion, not an unrecordable
+  // click: the pick still goes first, labelled "(Claude's pick)", its description carries the reason AND the fixed warning (RULING_WARNINGS) of the refusal cause, and the question carries the pick row and
+  // the same warning as rows. There is no warned Accept (ACCEPT is never refused on an opinion). A click records exactly what its plain label records.
+  'ruling-v3-accept': { order: ['accept', 'followUp', 'reject', 'notNow'], recommended: 'accept', decision: 'accept', codes: ['real-problem', 'unclear-safe'], why: true },
+  'ruling-v3-follow-up': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'], why: true },
+  'ruling-v3-follow-up-any': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'], why: true },
+  'ruling-v3-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'], why: true },
+  'ruling-v3-follow-up-warned': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'], warned: true },
+  'ruling-v3-follow-up-any-warned': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'], warned: true },
+  'ruling-v3-reject-warned': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'], warned: true },
 });
 export const RULING_VARIANT_IDS = Object.freeze(Object.keys(RULING_VARIANTS));
 export const RULING_VARIANT_LEGACY = 'ruling-v1';
@@ -238,30 +249,56 @@ export const RULING_WHY = Object.freeze({
   }),
 });
 // The dialogs whose recommendation rests on Claude's reading of the CODE (a recommended Reject or fix-separately): their ask file also records the heads it was issued at (`head`: the checkout's, `prHead`: the PR's on GitHub), so a click is not applied once either moved.
-export const RULING_HEAD_BOUND_VARIANTS = Object.freeze(['ruling-v2-follow-up-any', 'ruling-v2-reject']);
+export const RULING_HEAD_BOUND_VARIANTS = Object.freeze(['ruling-v2-follow-up-any', 'ruling-v2-reject', 'ruling-v3-follow-up-any', 'ruling-v3-reject', 'ruling-v3-follow-up-any-warned', 'ruling-v3-reject-warned']);
+// The fixed warning of each refusal cause that still lets the dialog show Claude's pick (cp #1453). Worded by installed code, keyed by the cause code lib/triage.mjs#rulingRecommendationVerdict gives; never free prose.
+// A cause not in this table (an unrecordable one: a settled or implemented item, a malfunction wait, a round-cap deferral) gets no pick at all.
+export const RULING_WARNINGS = Object.freeze({
+  'second-review-accept': 'Warning: the second review said ACCEPT.',
+  'not-low-severity': "Warning: the pipeline's severity check does not rate every item low, so the reason above may not hold.",
+  'severity-unknown': 'Warning: the pipeline could not judge how serious the items are.',
+  'not-waiting': 'Warning: not every item is waiting for a human decision.',
+  'other-wait-reason': 'Warning: an item waits for a human for a reason other than low confidence.',
+  'scope-contradicted': 'Warning: the PR diff contradicted the "same on base" scope of an item, so it may be this PR\'s change.',
+  'scope-unknown': 'Warning: whether the PR diff contradicted the "same on base" scope of an item is unknown.',
+});
 const headOk = (a) => (!Object.hasOwn(a, 'head') && !Object.hasOwn(a, 'prHead')) || (a.kind === 'ruling' && RULING_HEAD_BOUND_VARIANTS.includes(a.variant) && ['head', 'prHead'].every((k) => !Object.hasOwn(a, k) || /^[0-9a-f]{40}$/.test(String(a[k]))) && (!Object.hasOwn(a, 'headClean') || a.headClean === true));
 const RULING_DECISION_WORD = Object.freeze({ accept: 'Accept', 'follow-up': 'Follow-up', reject: 'Reject' });
 const RECOMMENDS = 'Claude recommends ';
+const PICKS = "Claude's pick is ";
+const WARNING_ROW = 'Warning: ';
 // The recommendation row of the dialog's question (one line, before the binding last line; it binds nothing). Null for a decision / code that is not in the table.
 export function rulingWhyRow(decision, code) {
   const text = Object.hasOwn(RULING_WHY, decision) && Object.hasOwn(RULING_WHY[decision], code) ? RULING_WHY[decision][code] : null;
   return text === null ? null : `${RECOMMENDS}${RULING_DECISION_WORD[decision]} all (when asked): ${text}`;
 }
+// The pick row of a warned dialog (one line before its warning row and the binding last line; it binds nothing). Null for a decision / code that is not in the table.
+export function rulingPickRow(decision, code) {
+  const text = Object.hasOwn(RULING_WHY, decision) && Object.hasOwn(RULING_WHY[decision], code) ? RULING_WHY[decision][code] : null;
+  return text === null ? null : `${PICKS}${RULING_DECISION_WORD[decision]} all (when asked): ${text}`;
+}
 const rulingVariantDecision = (variant) => RULING_VARIANTS[variant].decision;
-// The v2 dialog that carries the recommendation row (decision, code), or null for a pair not in the table: the CLI's only way to pick a variant.
-export function rulingVariantFor(decision, code) {
+// The dialog that carries the recommendation (decision, code), or null for a pair not in the table: the CLI's only way to pick a variant. It issues the v3 dialogs (`warned`: the pick the safety rule
+// refused on an opinion); the v2 ones stay verifiable for asks already issued. A decision that is not Accept has no warned dialog for Accept.
+export function rulingVariantFor(decision, code, { warned = false } = {}) {
   if (typeof decision !== 'string' || typeof code !== 'string') return null;
-  return Object.keys(RULING_VARIANTS).find((id) => RULING_VARIANTS[id].decision === decision && RULING_VARIANTS[id].codes.includes(code)) ?? null;
+  return Object.keys(RULING_VARIANTS).find((id) => id.startsWith('ruling-v3-') && (RULING_VARIANTS[id].warned === true) === (warned === true) && RULING_VARIANTS[id].decision === decision && RULING_VARIANTS[id].codes.includes(code)) ?? null;
 }
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
-export function rulingAsk({ repo, pr, ids, line, variant = RULING_VARIANT_LEGACY }) {
+// The v3 dialogs take the `code` (RULING_WHY) whose text opens the picked option's description, and a warned one also the `warning` cause (RULING_WARNINGS); a missing or foreign one builds nothing.
+export function rulingAsk({ repo, pr, ids, line, variant = RULING_VARIANT_LEGACY, code, warning }) {
   if (typeof variant !== 'string' || !Object.hasOwn(RULING_VARIANTS, variant)) return null;
   const v = RULING_VARIANTS[variant];
-  const label = (key) => (v.recommended === key ? `${RULING_OPTIONS[key].label} (Recommended)` : RULING_OPTIONS[key].label);
+  let lead = '';
+  if (v.why === true || v.warned === true) {
+    if (typeof code !== 'string' || !v.codes.includes(code)) return null;
+    if (v.warned === true && (typeof warning !== 'string' || !Object.hasOwn(RULING_WARNINGS, warning))) return null;
+    lead = `${RULING_WHY[v.decision][code]} ${v.warned === true ? `${RULING_WARNINGS[warning]} ` : ''}`;
+  }
+  const label = (key) => (v.recommended !== key ? RULING_OPTIONS[key].label : `${RULING_OPTIONS[key].label} (${v.warned === true ? "Claude's pick" : 'Recommended'})`);
   const all = (word) => ids.map((id) => `${id}: ${word}`).join(', ');
   return {
     kind: 'ruling', repo, prs: [pr], header: 'Ruling', title: `Your ruling on #${pr}?`, block: line,
-    options: v.order.map((key) => ({ label: label(key), description: RULING_OPTIONS[key].description(ids) })),
+    options: v.order.map((key) => ({ label: label(key), description: `${v.recommended === key ? lead : ''}${RULING_OPTIONS[key].description(ids)}` })),
     actions: Object.fromEntries(v.order.map((key) => [label(key), RULING_OPTIONS[key].word === null ? null : all(RULING_OPTIONS[key].word)])),
     ...(variant === RULING_VARIANT_LEGACY ? {} : { variant }),
   };
@@ -336,8 +373,18 @@ function installedParts(ask, home) {
     const lines = block.split('\n');
     const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
     const decision = rulingVariantDecision(variant);
-    if (decision === null ? rows.length !== 0 : rows.length !== 1 || lines.at(-2) !== rows[0] || !RULING_VARIANTS[variant].codes.some((code) => rulingWhyRow(decision, code) === rows[0])) return null;
-    return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant });
+    const v = RULING_VARIANTS[variant];
+    // A warned dialog (v3) has no recommendation row: its question carries the pick row, then the fixed warning row, then the binding last line; the cause is the table entry the warning row equals.
+    if (v.warned === true) {
+      const picks = lines.filter((l) => l.startsWith(PICKS));
+      const warnings = lines.filter((l) => l.startsWith(WARNING_ROW));
+      const code = v.codes.find((c) => rulingPickRow(decision, c) === picks[0]);
+      const cause = Object.keys(RULING_WARNINGS).find((c) => RULING_WARNINGS[c] === warnings[0]);
+      if (rows.length !== 0 || picks.length !== 1 || warnings.length !== 1 || lines.at(-3) !== picks[0] || lines.at(-2) !== warnings[0] || code === undefined || cause === undefined) return null;
+      return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant, code, warning: cause });
+    }
+    if (decision === null ? rows.length !== 0 : rows.length !== 1 || lines.at(-2) !== rows[0] || !v.codes.some((code) => rulingWhyRow(decision, code) === rows[0])) return null;
+    return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant, code: decision === null ? undefined : v.codes.find((c) => rulingWhyRow(decision, c) === rows[0]) });
   }
   if (ask.kind === 'live-db') {
     const mig = /^Apply migration ([A-Za-z0-9_.-]{1,120}) \(#(\d{1,6})\) to (.+) \(([a-z0-9]{20})\)\?$/.exec(title);
@@ -489,15 +536,44 @@ export function issueAsk({ kind, repo, prs, header, title, block, options, actio
 
 const isInstruction = (a) => isObj(a) && Object.keys(a).length === 1 && a.instruction === 'follow-up';
 
-// An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it).
+// The typed go(s) an ask binds (the string answers of its action map: `go migration <name>` / `go data <sha12>` for a live-db ask).
+const boundGo = (a) => sortedJson(Object.values(a.actions).filter((v) => typeof v === 'string').sort());
+// The dialog's title line without the ask id (`issueAsk` writes it as `<title> (<askId>)`).
+const askTitle = (a) => String(a.dialog.question).split('\n\n')[0].replace(/ \(ask-[0-9a-f]{12}\)$/, '');
+// #275: a superseded ask nobody ever answered is pruned once it is older than this (twice the age a click is accepted at, never under a day), together with its marker. Only an ask whose files are
+// exactly `<id>.json` + `<id>.superseded` goes: a spent marker, a pending / settled click pointer (clickProvenance, clickNotes and followUpClickState read them with the ask) keep the whole set.
+const pruneAfterMs = () => 2 * Math.max(MAX_AGE_MS, 24 * 60 * 60 * 1000); // (a function: MAX_AGE_MS is an owner-go.mjs binding, which may not be read while this module loads)
+// R1-B5: the click writers (noteRefusal, captureClick, settlePendingClicks) read the ask JSON first and then create their pointer with an exclusive create, never taking a lock, so a pointer can appear
+// after supersedeOlder's directory snapshot. An ask's JSON must therefore never be gone while a pointer of it exists (followUpClickState skips a pointer whose ask cannot be read). Order: (1) re-list the
+// folder NOW and keep the set when anything but `<id>.json` + `<id>.superseded` is there; (2) unlink the JSON first, leaving `.superseded` in place so the ask is still never answerable; (3) re-list: a
+// pointer that was created between (1) and (2) puts the JSON back (the parsed ask re-serialises as written) and keeps the set, else the marker goes too. A reader inside the few microseconds of that
+// restore still sees a missing ask, an expired click on an ask over two days old.
+function pruneSuperseded(id, ask, home) {
+  const only = () => readdirSync(asksDir(home)).every((f) => !f.startsWith(`${id}.`) || f === `${id}.json` || f === `${id}.superseded`) && !marked(id, 'spent', home);
+  try {
+    if (!only()) return;
+    unlinkSync(askFile(id, 'json', home));
+    if (!only()) { writeExclusive(askFile(id, 'json', home), ask, home); return; }
+    unlinkSync(askFile(id, 'superseded', home));
+  } catch { /* a later ask prunes it */ }
+}
+// An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it). (#597) A live-db ask is one change: two asks for DIFFERENT
+// changes (another migration of the same PR, another data fix, the same go for another project) do not replace each other; only a re-present of the same typed go does.
 function supersedeOlder(ask, home) {
-  let names = [];
-  try { names = readdirSync(asksDir(home)).filter((n) => /^ask-[0-9a-f]{12}\.json$/.test(n)); } catch { return; }
+  let all = [];
+  try { all = readdirSync(asksDir(home)); } catch { return; }
+  const names = all.filter((n) => /^ask-[0-9a-f]{12}\.json$/.test(n));
   for (const n of names) {
     const id = n.slice(0, -5);
     if (id === ask.askId) continue;
     const old = readAsk(id, { home });
-    if (!old.ok || old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
+    if (!old.ok) continue;
+    if (all.includes(`${id}.superseded`) && Date.parse(ask.issuedAt) - Date.parse(old.ask.issuedAt) > pruneAfterMs() && all.every((f) => !f.startsWith(`${id}.`) || f === `${id}.json` || f === `${id}.superseded`) && !marked(id, 'spent', home)) {
+      pruneSuperseded(id, old.ask, home);
+      continue;
+    }
+    if (old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
+    if (ask.kind === 'live-db' && (boundGo(old.ask) !== boundGo(ask) || askTitle(old.ask) !== askTitle(ask))) continue; // (R1-B4: the title names the project the go is for: the same SQL for another live project is another change)
     if (Date.parse(old.ask.issuedAt) > Date.parse(ask.issuedAt) || marked(id, 'spent', home) || marked(id, 'superseded', home)) continue;
     writeExclusive(askFile(id, 'superseded', home), { v: 1, askId: id, supersededBy: ask.askId }, home);
   }
@@ -1167,10 +1243,14 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     };
     let blocking = null; // the unreadable ask whose click evidence is the latest
     const rounds = []; // every readable round ask of this repository and PR, superseded ones included
-    for (const name of names) {
+    // R2-B1: a click pointer or refusal whose ask JSON is GONE (pruneSuperseded can delete the JSON while a click hook still holds the ask it read, and the hook then writes its `.settled` refusal from that copy) is an ask
+    // that cannot be read, never "no click": its id is checked below like an unreadable ask's (a click evidence inside the window makes the answer 'unverified')
+    const orphans = [...new Set(names.flatMap((name) => { const m = PENDING_RE.exec(name) ?? SETTLED_RE.exec(name); return m !== null && !names.includes(`${m[1]}.json`) ? [`${m[1]}.json`] : []; }))];
+    for (const name of [...names, ...orphans]) {
       if (!/^ask-[0-9a-f]{12}\.json$/.test(name)) continue;
       const loaded = readAsk(name.slice(0, -5), { home });
-      if (!loaded.ok && loaded.reason !== 'none') {
+      // R3-B1: the JSON can vanish AFTER the listing too (the pruner unlinks it between the listing and this read), so any click pointer or refusal the listing holds for the id counts, its JSON listed or not
+      if (!loaded.ok && (loaded.reason !== 'none' || names.some((n) => (PENDING_RE.exec(n) ?? SETTLED_RE.exec(n))?.[1] === name.slice(0, -5)))) {
         const evidenceMs = unreadableClick(name.slice(0, -5));
         if (evidenceMs !== null && (blocking === null || evidenceMs > blocking.evidenceMs)) blocking = { id: name.slice(0, -5), evidenceMs };
       }
