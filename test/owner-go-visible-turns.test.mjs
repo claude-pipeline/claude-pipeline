@@ -731,6 +731,9 @@ test('#552: a /model switch (caveat note, command note, local_command line) betw
     // a slash command that PRINTS something the owner reads (assistant text under it) is a newer thing on screen: the older ask stays stale
     const reply = { ...of(command, said('Here is a different question?')), uuid: `u-model-reply-${kind}` };
     assert.equal(run(kind, [owner, ask, caveat, command, local, reply, prompt(KINDS[kind].answer)]), false, `${kind}: text printed after the command voids the ask`);
+    // R1-B1: a request printed UNDER the command's turn is the one on screen and binds (a slash note with entries under it is an ordinary turn again, as before #552); failure caught: it was voided and could never bind
+    const newer = { ...of(command, said(KINDS[kind].ask)), uuid: `u-model-newer-${kind}` };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, newer, prompt(KINDS[kind].answer)]), true, `${kind}: a request printed under the slash command binds`);
   }
 });
 

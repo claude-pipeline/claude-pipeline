@@ -599,10 +599,12 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
       // skip (ruling reader): a turn whose prompt the owner did not type; mute (every other reader): an invisible turn, a boundary whose text is never added (#191 A2); slot: everything else
       // #905: a hidden plain boundary stays a slot (it ends the slot before it, as on the base) but a blank one: nothing printed under it is a request
       const blank = plainBoundary(e) && hidden(i);
-      // #552: the harness notes of a slash command the owner ran (`/model`, `/clear`: the isMeta caveat and the command line) are no turn of their own: they open no reply slot, so the request printed before them is still
-      // the one the owner answers. They are a skipped turn for every reader: text printed under one still voids the slot before it (a newer thing on screen), and an invisible one (chained to a headless turn) stays muted.
-      const kind = plainBoundary(e) ? 'slot' : isSlashCommandNote(e) && !hidden(i) ? 'skip' : skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
-      const t = { pos: i, e, kind, blank, content: [], lastPos: i, textPos: -1, shownPos: -1 };
+      // #552: the harness notes of a slash command the owner ran (`/model`, `/clear`: the isMeta caveat and the command line) are no turn of their own while EMPTY: they open no reply slot, so the request printed before
+      // them is still the one the owner answers. One with entries under it (text, a request) is an ordinary turn again (settled once the entries are attributed, below), as on the base: a newer request shown under it wins.
+      const baseKind = plainBoundary(e) ? 'slot' : skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
+      const slash = !plainBoundary(e) && isSlashCommandNote(e) && !hidden(i);
+      const kind = slash ? 'skip' : baseKind;
+      const t = { pos: i, e, kind, baseKind, slash, blank, content: [], lastPos: i, textPos: -1, shownPos: -1 };
       turns.push(t);
       turnAt.set(i, t);
     } else if ((e?.type === 'user' || e?.type === 'assistant') && Array.isArray(content)) {
@@ -618,6 +620,7 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
       }
     }
   });
+  for (const t of turns) if (t.slash && t.content.length > 0) t.kind = t.baseKind; // (#552: a slash note with entries under it is a normal turn)
   // The reply slots: what the owner's "merge" / "extra round" / ruling can answer, in prompt order. A skipped turn (ruling reader) is promoted into one (#189) or voids the slot before it (R1-F3..R5-B2, below).
   const slots = [];
   const mutes = []; // positions of the invisible prompts (merge / round readers)
