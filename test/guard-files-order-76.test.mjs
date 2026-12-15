@@ -287,3 +287,7 @@ allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage 
 // missed and the harmless `cp result "$dest"` after the loop was refused (the base allowed it). A `case` counts only in command position.
 allow('dest=report; for stage in build test; do x=$(diff <(grep case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do echo <(grep case a)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1440 R3-B1): the raw newline of a `\<newline>` continuation was read as a command boundary, so `grep \<nl>  case a` raised an open case and the loop's `done` was missed (harmless copy refused); a continued `esac`
+// ARGUMENT must not close a real case early either (the R1-F1 shape: the inner loop keeps its level, so the carried name is still seen).
+allow('dest=report; for stage in build test; do x=$(diff <(grep \\\n  case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo \\\n esac;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
