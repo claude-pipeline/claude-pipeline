@@ -691,13 +691,15 @@ function trackSwitch(sub, args, d, ctx, g) {
     // (R1-B2 / R1-F1: both shortcuts only for flags that still switch, none or -q / -f: `-p` / `--patch` reads the word as a path and switches nothing, `--track` / `--pathspec-from-file` and the rest are git's own business. R1-B4: not with another repository selected, a branch made there is no branch here)
     const plain = flags.every((f) => (f.short ? 'qf'.includes(f.name) : ['quiet', 'force'].includes(f.name))) && !g?.gitDir && !g?.gitDirUnknown;
     const made = d === null || !plain ? undefined : ctx.branches.get(madeKey(d, x));
-    if (made && made.name === x && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
-    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && ctx.branchesUnknown !== true && !(ctx.budget.branchLog ?? []).includes(d) && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
+    // (R3-B1: records are keyed by the literal directory, so `git -C src switch main` is logged under `src` while the same worktree is checked here: once ANY switch is logged (or the log is unsure), neither shortcut answers. R3-B2: the fetched lookup reads the hook-time index, so it is trusted only when the commands before the checkout are the `git fetch` and, before it, plain `cd DIR`s)
+    const switchedAny = ctx.branchesUnknown === true || (ctx.budget.branchLog ?? []).length > 0;
+    if (made && made.name === x && !switchedAny && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
+    if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !switchedAny && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
       // (R1-B11: a `git fetch` right before, joined by &&, may be what brings the remote branch in: the lookup then needs no remote ref yet, only that NAME is no path in the index)
-      // (R2-B1: not once the line has already switched branches here: the index the lookup reads is then the old branch's)
-      const switchedHere = ctx.branchesUnknown === true || (ctx.budget.branchLog ?? []).includes(d);
-      const fetched = !switchedHere && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
+      // (R2-B1: not once the line has already switched branches: the index the lookup reads is then the old branch's, see switchedAny)
+      const onlyFetchBefore = ctx.gitAt?.cmds.slice(0, ctx.fetchMark?.i ?? 0).every((c) => c.argv?.[0] === 'cd' && c.argv.length === 2) === true;
+      const fetched = onlyFetchBefore && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
       let guessed = false;
       try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
       if (guessed) { setBranch(ctx, d, x, false, true); return; }

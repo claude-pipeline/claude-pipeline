@@ -2371,6 +2371,7 @@ test('#789: a one-operand git checkout leaves the branch unknown; git switch and
 // lines of the issue (`fetch && checkout agent/x && merge origin/main && push origin HEAD`, `branch agent/x && checkout agent/x && push -u origin HEAD`) were refused as "cannot determine the current branch".
 test('#845: a checkout of a made or remote-only branch becomes that branch; main, two remotes, --no-guess and a file of that name stay unknown', () => {
   const guess = { branch: 'main', labels: [], remoteGuess: (dir, name) => name !== 'two' };
+  const fetchOnly = { branch: 'main', labels: [], remoteGuess: (dir, name, o) => o?.fetched === true }; // (the remote ref does not exist yet: only a lookup made right after the fetch says yes)
   for (const c of ['git fetch origin && git checkout agent/x && git merge origin/main && git push origin HEAD', 'git fetch origin && git checkout agent/x && git push -u origin HEAD']) assert.equal(evaluate(c, guess).decision, 'allow', c);
   for (const c of ['git branch agent/x && git checkout agent/x && git push -u origin HEAD', 'git branch agent/x origin/agent/x && git checkout agent/x && git push origin HEAD']) assert.equal(evaluate(c, { branch: 'main', labels: [] }).decision, 'allow', c);
   // deny twins: the guessed or made name is the protected branch; the name is on two remotes (the lookup says no); --no-guess; a file of that name; a made branch that may not exist (`;`); a start on origin/main tracks it
@@ -2406,8 +2407,16 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     ['git checkout -b topic refs/remotes/origin/main && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
     // R1-B9: checkout.guess handed in through --config-env
     ['git --config-env=checkout.guess=GUESS checkout agent/x && git push origin HEAD', guess],
+    // R3-B1: a switch from another spelling of the same worktree (`-C src`) is logged under another directory, so neither shortcut may answer the later one-word checkout
+    ['git -C src switch main && git fetch origin && git checkout doc && git push origin HEAD', fetchOnly],
+    ['git -C src switch main && git branch doc && git checkout doc && git push origin HEAD', { branch: 'main', labels: [] }],
+    // R3-B2: an earlier index-writing command that logs no switch: the fetched lookup would read the hook-time index
+    ['git checkout feature -- doc && git fetch origin && git checkout doc && git push origin HEAD', fetchOnly],
+    ['git restore --source feature doc && git fetch origin && git checkout doc && git push origin HEAD', fetchOnly],
+    ['echo x > doc && git add doc && git fetch origin && git checkout doc && git push origin HEAD', fetchOnly],
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
   assert.equal(evaluate('git fetch origin && git checkout -q agent/x && git push -u origin HEAD', guess).decision, 'allow', 'a quiet checkout still switches');
+  assert.equal(evaluate('cd /work/repo && git fetch origin && git checkout agent/x && git push origin HEAD', guess).decision, 'allow', 'a plain cd before the fetch is no index write');
   assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
   // R2-S1: a read-only `git branch` (a list, a filter, --show-current) changes no branch, so the made-branch record stays; -m / -D (deny twins above) still forget it
   for (const f of ['--list topic', '-l topic', '-a', '-r', '--contains HEAD', '--merged', '--no-merged', '-v', '-vv', '--show-current', '--points-at HEAD']) {
