@@ -770,23 +770,28 @@ export function whatWasDoneOf(body) {
   // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in, after list markers, or on a list item's continuation line) and closes at the same character, at least as long; inside a list item (content indent k) a less indented line ends the item and the fence
   let fence = null;
   const colsOf = (t) => [...t].reduce((c, ch) => (ch === '\t' ? c + 4 - (c % 4) : c + 1), 0); // columns, a tab advancing to the next multiple of 4
-  const leadOf = (l, k) => { let cols = 0; let cut = 0; for (let i = 0; i < l.length && (l[i] === ' ' || l[i] === '\t'); i++) { if (cols < k) cut = i + 1; cols = l[i] === '\t' ? cols + 4 - (cols % 4) : cols + 1; } return { cols, cut }; }; // leading indentation in columns, and where k columns of it end
-  let item = 0; // content column of the latest list item outside a fence: a fence opened on its continuation lines sits in it too
+  const leadOf = (l, k) => { let cols = 0; let cut = 0; let pad = 0; for (let i = 0; i < l.length && (l[i] === ' ' || l[i] === '\t'); i++) { const next = l[i] === '\t' ? cols + 4 - (cols % 4) : cols + 1; if (cols < k) { cut = i + 1; pad = Math.max(0, next - k); } cols = next; } return { cols, cut, pad }; }; // leading indentation in columns, where k columns of it end, and the columns a tab carries past k
+  const items = []; // content columns of the open list items, outermost first: a fence on a continuation line sits in the deepest one it reaches
+  let para = false; // the last line was paragraph text, which a less indented line continues lazily
   const level = lines.map((l) => {
-    const lead = leadOf(l, fence ? fence.k : item);
-    if (fence && l.trim() !== '' && lead.cols < fence.k) fence = null;
+    const lead0 = leadOf(l, 0);
+    if (fence && l.trim() !== '' && lead0.cols < fence.k) fence = null;
     if (fence) {
       const c = /^[ \t]*(`+|~+)[ \t]*$/.exec(l);
-      if (lead.cols - fence.k <= 3 && c && c[1][0] === fence.ch && c[1].length >= fence.len) fence = null;
+      if (lead0.cols - fence.k <= 3 && c && c[1][0] === fence.ch && c[1].length >= fence.len) fence = null;
       return 0;
     }
-    const base = lead.cols >= item ? item : 0;
-    const rest = base > 0 ? l.slice(lead.cut) : l;
+    const base = items.filter((c) => c <= lead0.cols).pop() ?? 0;
+    const lead = base > 0 ? leadOf(l, base) : lead0;
+    const rest = base > 0 ? ' '.repeat(lead.pad) + l.slice(lead.cut) : l;
     const f = /^( {0,3})((?:(?:[-*+]|\d{1,9}[.)])[ \t]{1,4})+)?(`{3,}|~{3,})/.exec(rest);
-    if (f) item = f[2] ? base + colsOf(f[1] + f[2]) : base; // a fence line keeps or opens its item
-    else if (l.trim() !== '') { const m = /^( {0,3})((?:[-*+]|\d{1,9}[.)])[ \t]{1,4})+/.exec(rest); item = m ? base + colsOf(m[0]) : base; }
-    if (f && !(f[3][0] === '`' && rest.slice(f[0].length).includes('`'))) { fence = { ch: f[3][0], len: f[3].length, k: f[2] ? base + colsOf(f[1] + f[2]) : base }; return 0; } // a backtick fence's info string holds no backtick: "```x```" is inline code
+    const m = f?.[2] ? f : /^( {0,3})((?:(?:[-*+]|\d{1,9}[.)])[ \t]{1,4})+)/.exec(rest);
     const h = /^ {0,3}(#{1,6})([ \t]|$)/.exec(l);
+    const open = f && !(f[3][0] === '`' && rest.slice(f[0].length).includes('`')); // a backtick fence's info string holds no backtick: "```x```" is inline code
+    if (l.trim() !== '' && !(para && !m && !h && !open)) while (items.length > 0 && items[items.length - 1] > lead0.cols) items.pop();
+    if (m) items.push(base + colsOf(m[1] + m[2]));
+    para = l.trim() !== '' && !h && !open;
+    if (open) { fence = { ch: f[3][0], len: f[3].length, k: m ? base + colsOf(f[1] + f[2]) : base }; return 0; }
     return h ? h[1].length : 0;
   });
   const start = lines.findIndex((l, i) => level[i] > 0 && /^ {0,3}#{1,6}[ \t]+in plain english[ \t#]*$/i.test(l));

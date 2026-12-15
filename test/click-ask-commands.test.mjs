@@ -334,6 +334,15 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   // failure caught (#1527 review 2): a tab that crosses the list indent being cut whole, so a code line "\t  ~~~" (four columns past the content) closes the fence and the example heading shows
   const tabcloser = await dry(s, { home, gh: { body: '- ~~~md\n\t  ~~~\n  ## In plain English\n  Example only.\n  ~~~\n\n## In plain English\nActual.' } });
   assert.match(tabcloser.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
+  // failure caught (#1527 review 3): returning from a nested list item to its parent losing the parent's indent, so the parent's fence closer is refused and the fence swallows the real heading
+  const nested = await dry(s, { home, gh: { body: '- Parent\n  - Child\n\n  ~~~md\n  sample\n    ~~~\n\n## In plain English\nActual.' } });
+  assert.match(nested.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
+  // failure caught (#1527 review 3): a tab that crosses the item indent leaving four columns of code, still read as a fence opener, so the example heading after it is shown
+  const tabopen = await dry(s, { home, gh: { body: '- Example\n\n\t  ~~~md\n\n  ~~~\n  ## In plain English\n  Example only.\n  ~~~\n\n## In plain English\nActual.' } });
+  assert.match(tabopen.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
+  // failure caught (#1527 review 3): a lazy paragraph line resetting the list indent, so a fence in the item outlives the item and the example heading is shown
+  const lazy = await dry(s, { home, gh: { body: '- Item\nlazy\n  ```\n## Summary\nx\n```\n## In plain English\nExample only.\n```\n\n## In plain English\nActual.' } });
+  assert.match(lazy.output.ask.questions[0].question, /\n\nWhat was done: Actual\.\n/);
   const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
   assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
