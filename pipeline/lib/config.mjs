@@ -62,7 +62,7 @@ export const DEFAULTS = deepFreeze({
   // waits, a failure fails, a draft-era skip is stale); one with no producer at all once the required set is final is not owed and
   // is listed as `notOwed`, never `missing`. They are NOT part of the protected set (requiredChecks).
   // advisory_checks: check names the repo's own merge command deliberately ignores although they report (EagleWatch: "claude-review").
-  // Only `pipeline ci-wait` reads them, and only from the PR's BASE branch config (a PR must not exempt its own red check): a current
+  // Only `pipeline ci-wait` reads them, and only from the DEFAULT branch config, read through GitHub (a PR must not exempt its own red check): a current
   // red one does not fail the wait and is not waited on; it is listed as `advisory` on `passed`. A name that is also in required_checks
   // or merge_checks is a config error.
   // approvers: GitHub logins whose approval labels (human-approved, test-change-approved) count. Empty = the repo owner,

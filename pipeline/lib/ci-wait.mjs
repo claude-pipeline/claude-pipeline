@@ -47,8 +47,8 @@
 // still produce it, it is listed in `notOwed` (and left out of `checks`) instead of ending the wait `missing`, and a failed required check still ends
 // `failed` (a --wait-all `failed` carries `notOwed` too).
 // They never decide `unverified` / `no-required-checks`: those speak about the policy sources alone.
-// `readers.advisoryChecks(base)` (config ci.advisory_checks of the PR's BASE branch, never the PR's own copy; an absent or throwing reader
-// = none): names of NON-required checks the repo's own merge command deliberately ignores (EagleWatch `claude-review`). A current red or
+// `readers.advisoryChecks(base)` (config ci.advisory_checks of the repository's DEFAULT branch, never the PR's own copy or an unmerged base; an absent
+// reader = none; a throwing one is retried by the poll loop; read only when a non-required check is red or running): names of NON-required checks the repo's own merge command deliberately ignores (EagleWatch `claude-review`). A current red or
 // cancelled one does not end the wait `failed` and is not waited on (a still-running one is not held on, not listed in `others`); a `passed`
 // verdict lists the red ones as `advisory: [{name, state, url}]` so the session can name them to the owner. Every other non-required failure
 // is judged exactly as before. A name that is required (an identity) is never advisory: the config validator refuses the overlap, and a
@@ -515,15 +515,13 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     }
   };
 
-  // ci.advisory_checks as the BASE branch has them, read once per wait (the base is known after the first PR read; a base change restarts the wait).
-  // An unreadable list is no list: the check is then judged like any non-required one (fail closed).
+  // ci.advisory_checks as the repository's default branch has them (readers.advisoryChecks(base)), read once per wait and only when a candidate
+  // needs it. A read that could not look throws into the poll loop (retried, `github` after repeated failures) and is never memoized: it must not look
+  // like an empty list, which would fail the wait on a check that has nothing to fix. An absent reader means no list.
   let advisoryMemo = null;
   const advisorySet = async () => {
     if (advisoryMemo === null) {
-      let names = [];
-      if (typeof readers.advisoryChecks === 'function') {
-        try { names = await readers.advisoryChecks(base); } catch { names = []; }
-      }
+      const names = typeof readers.advisoryChecks === 'function' ? await readers.advisoryChecks(base) : [];
       advisoryMemo = new Set((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string'));
     }
     return advisoryMemo;
@@ -538,7 +536,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
   const otherChecks = async (obs, identities) => {
     if (!e2eLabel || !readers.labels) return null;
     if (!(await readers.labels()).includes(e2eLabel)) return null;
-    const known = new Set([...identities.map((i) => i.name), ...(await advisorySet())]);
+    const known = new Set(identities.map((i) => i.name));
     const out = [];
     const seenRuns = new Set();
     const judged = obs.checkRuns.filter((r) => !(r?.status === 'completed' && r.conclusion === 'skipped'));
@@ -557,7 +555,9 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       const status = latestStatus(obs.statuses, context);
       if (status.state !== 'success') out.push({ name: context, status: status.state, url: status.target_url ?? null });
     }
-    return out;
+    if (out.length === 0) return out;
+    const advisoryNames = await advisorySet(); // advisory checks are reported as `advisory`, not listed here and not waited on
+    return out.filter((o) => !advisoryNames.has(o.name));
   };
 
   // The head's non-required checks whose latest result is a CURRENT failure, judged by evaluate() like a required one: state 'fail'
@@ -615,6 +615,7 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
       }
     }
     // ci.advisory_checks: a current red or cancelled one is reported, not failed on, and is not waited on either (never `holding`).
+    if (failures.length === 0 && holding.size === 0) return { failures, advisory: [], promoted, holding: [] }; // nothing red: the list cannot matter
     const advisoryNames = await advisorySet();
     const advisory = failures.filter((f) => advisoryNames.has(f.name)).map((f) => ({ name: f.name, state: f.state, url: f.url ?? null }));
     const blocking = failures.filter((f) => !advisoryNames.has(f.name));

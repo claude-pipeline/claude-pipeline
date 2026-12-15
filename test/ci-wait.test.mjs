@@ -2204,12 +2204,27 @@ test('#1211 (deny): a red non-required check NOT listed as advisory still ends t
     suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
   }).run();
   assert.equal(noList.output.verdict, 'failed');
-  const throwing = await sim({
-    classic: present('A'), timeline: readyTimeline, advisory: () => { throw new Error('unreadable base'); },
+});
+
+test('#1211 (R1-F2/B2): an advisory-list read that could not look is retried, never memoized as "no list": it ends `github` (never passed, never a failed on a check with nothing to fix); a blip then success passes', async () => {
+  const world = (advisory) => ({
+    classic: present('A'), timeline: readyTimeline, advisory,
     checkRuns: [cr('A', 'success', { id: 1 }), cr('claude-review', 'failure', { id: 2, check_suite: { id: 7 } })],
     suiteRuns: () => () => [{ created_at: '2026-01-01T12:00:30Z' }],
-  }).run();
-  assert.equal(throwing.output.verdict, 'failed', 'an unreadable base config fails closed');
+  });
+  const dead = await sim(world(() => { throw new Error('HTTP 502'); })).run();
+  assert.equal(dead.output.verdict, 'github', JSON.stringify(dead.output));
+  let n = 0;
+  const blip = await sim(world(() => { n += 1; if (n === 1) throw new Error('HTTP 502'); return ['claude-review']; })).run();
+  assert.equal(blip.output.verdict, 'passed', JSON.stringify(blip.output));
+  assert.deepEqual(blip.output.advisory.map((a) => a.name), ['claude-review']);
+});
+
+test('#1211 (R1-S1): the advisory list is not read at all when no non-required check is red or running (an ordinary green wait pays no extra read)', async () => {
+  const s = sim({ classic: present('A'), timeline: readyTimeline, advisory: () => { throw new Error('must not be read'); }, checkRuns: [cr('A', 'success', { id: 1 })] });
+  const r = await s.run();
+  assert.equal(r.output.verdict, 'passed', JSON.stringify(r.output));
+  assert.deepEqual(s.reads.advisory, []);
 });
 
 test('#1211: an advisory commit status (red) is exempt too, and a required check named in the list is still judged as required', async () => {
