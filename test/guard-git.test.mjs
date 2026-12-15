@@ -2380,7 +2380,7 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     ['git branch main && git checkout main && git push origin HEAD', { branch: 'agent/x', labels: [] }],
     ['git checkout two && git push origin HEAD', guess],
     ['git checkout --no-guess agent/x && git push origin HEAD', guess],
-    ['git checkout agent/x && git push origin HEAD', { ...guess, pathExists: (p) => p.endsWith('/agent/x') }],
+    ['git checkout agent/x && git push origin HEAD', { ...guess, pathExists: (p) => p.replace(/\\/g, '/').endsWith('/agent/x') }],
     ['git -c checkout.guess=false checkout agent/x && git push origin HEAD', guess],
     ['git config checkout.guess false && git checkout agent/x && git push origin HEAD', guess],
     ['git branch agent/x; git checkout agent/x; git push origin HEAD', { branch: 'main', labels: [] }],
@@ -2430,7 +2430,7 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     // R5-B1 / R5-B2: a status flag cluster with any other letter, and anything but a read-only status between the fetch and the checkout
     ['git status -sbu && git fetch origin && git checkout doc && git push origin HEAD', guess],
     ['git fetch origin && git stash && git checkout doc && git push origin HEAD', fetchOnly],
-    ['git status && git fetch origin && git checkout doc && git restore doc && git push origin HEAD', { ...fetchOnly, pathExists: (p) => p.endsWith('/doc') }],
+    ['git status && git fetch origin && git checkout doc && git restore doc && git push origin HEAD', { ...fetchOnly, pathExists: (p) => p.replace(/\\/g, '/').endsWith('/doc') }],
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
   assert.equal(evaluate('git fetch origin && git checkout -q agent/x && git push -u origin HEAD', guess).decision, 'allow', 'a quiet checkout still switches');
   assert.equal(evaluate('cd /work/repo && git fetch origin && git checkout agent/x && git push origin HEAD', fetchOnly).decision, 'allow', 'a plain cd before the fetch is no index write (the fetched lookup answers)');
