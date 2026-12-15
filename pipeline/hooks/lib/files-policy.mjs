@@ -4542,8 +4542,8 @@ const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
-  // (#1417: a later command is fine when it only follows git on `&&` / `;` / `||` (git is the pipeline's last stage); a later `|`, `&` or group is not)
-  if (at < 1 || !cmds.slice(at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '')) || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  // (#1417: a later command is fine when it only follows git on `&&` / `;` / `||` (git is the pipeline's last stage); a later `&` or group is not. #1448 R1-B1: after that join a command may be a `|` stage of a LATER pipeline, which cannot read git's output; the command right after git is never a `|` stage)
+  if (at < 1 || cmds[at + 1]?.sep === '|' || !cmds.slice(at + 1).every((d) => ['', ';', '&&', '||', '|'].includes(d.sep ?? '')) || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
   for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
   // (#1417: the group's own `2>/dev/null` comes out as an empty-argv record of the group right before git; that one stderr discard is the only group redirect let through)
   const gr = cmds[at - 1];
@@ -4560,6 +4560,8 @@ const groupFeedsGit = (cmds, c) => {
     if (d === c) return k === at && !d.ctl?.cond;
     // (the producers and any plain command before them; an empty argv is an assignment-only command)
     if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
+    // (#1448 R1-B1: a command after git may be a stage of its own later pipeline, with no `<(` / `>(` word; one before git never is)
+    if (k > at) return d.argv.length > 0 && !(d.pipe === true && d.argv.some((w) => /[<>]\(|=\(/.test(w)));
     return d.pipe !== true && d.argv.length > 0;
   });
 };

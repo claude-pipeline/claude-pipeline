@@ -193,6 +193,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // #1355: a ` { ` inside a QUOTED word is text, not a group (the raw-text brace check refused the setup-step line)
     "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt",
     'mkdir -p reports && git log -F --grep="fix { pipeline protect --apply }" --output=reports/history.txt',
+    // #1448 R1-S1: the quoted brace reaches the terminal check (no --output, a later command on the line)
+    "git grep -h -o -F 'fix { pipeline protect --apply }' docs && git status --short",
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -271,6 +273,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
+    // #1448 R1-B1: a command after `&&` / `;` / `||` that starts its OWN pipeline cannot read git's output (the `&&` ended git's pipeline)
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short | wc -l",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short | wc -l",
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs || git status --short | head -n 3",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -572,6 +578,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat a; } 2>f | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
     "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && { sh out; }",
+    // #1448 R1-B1: a later pipeline stays closed to anything that can run or group its input
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat out | sh",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && { sh; } | cat",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | (sh)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs ; eval x | cat",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | sh &",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | tee >(sh)",
+    // #1448 R1-S1: an unquoted group after a terminal-only search keeps the refusal
+    "git grep -h -o -F 'pipeline protect --apply' docs && { sh out; }",
     "coproc { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "coproc git grep -h -o -f - -e 'pipeline protect --apply' docs; { cat; }",
     "{ cat a; } | coproc git grep -h -o -f - -e 'pipeline protect --apply' docs",
