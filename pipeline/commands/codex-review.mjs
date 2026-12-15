@@ -113,6 +113,9 @@ export const meta = {
 
 export { CODEX_TIMEOUT_MS };
 
+// The retry cap of the post-answer pre-read in run() (#334); a test pins that it still covers an 8-minute Retry-After.
+export const POST_ANSWER_RETRY_MS = 10 * 60 * 1000;
+
 // The plan as the command prints it (an unbounded line count, binary, is null).
 const planOutput = (p) => ({
   route: p.route, evidence: p.evidence, effort: p.effort, why: p.why, round: p.round, base: p.base, reviewBase: p.reviewBase, reviewBaseKind: p.reviewBaseKind, wholePrOwed: p.wholePr, protected: p.protected, small: p.small,
@@ -328,7 +331,7 @@ export const run = guarded(async (argv, ctx) => {
   // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes (gh-retry's 8-attempt limit). codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
   if (!baseOnly && !resolutionOnly) {
     try {
-      const gh = createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: 10 * 60 * 1000 } });
+      const gh = createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } });
       gh.retrying(() => readPublished(gh, pr));
     } catch { /* the locked read in recordRound decides */ }
   }
