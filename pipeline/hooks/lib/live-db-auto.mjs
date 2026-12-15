@@ -271,7 +271,7 @@ export function claimNext({ home, via, session, now, facts, seen, leftMs, io = {
 
 const GRAPHQL = `query($o:String!,$n:String!,$p:String!){ repository(owner:$o,name:$n){ nameWithOwner defaultBranchRef { name target { ... on Commit {
   oid file(path:$p){ object { ... on Blob { text isBinary isTruncated } } }
-  history(path:$p, first:2){ nodes { oid committedDate associatedPullRequests(first:5){ nodes { number merged baseRefName
+  history(path:$p, first:2){ nodes { oid committedDate associatedPullRequests(first:5){ nodes { number merged mergedAt baseRefName
     baseRepository { nameWithOwner } mergeCommit { oid }
     files(first:100){ pageInfo { hasNextPage endCursor } nodes { path changeType } } } } } } } } } } }`;
 const GRAPHQL_PAGE = `query($o:String!,$n:String!,$num:Int!,$after:String){ repository(owner:$o,name:$n){ pullRequest(number:$num){ files(first:100, after:$after){ pageInfo { hasNextPage endCursor }
@@ -470,7 +470,6 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   const t = now();
   if (committed > t + FUTURE_SKEW_MS) return notEligible('the commit that added the file is dated in the future');
   if (t - committed > AUTO_MAX_AGE_MS) return notEligible('the file was merged more than 7 days ago: it takes the owner\'s go');
-  if (!(committed >= Date.parse(entry.autoSince))) return notEligible('the file was merged before auto-apply was switched on for this project: it takes the owner\'s go');
   const prs = commit.associatedPullRequests?.nodes;
   let pr = null;
   for (const p of Array.isArray(prs) ? prs : []) {
@@ -480,6 +479,10 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
     if (change === 'ADDED') { pr = p; break; }
   }
   if (pr === null) return notEligible(`no merged pull request of ${entry.repo} into ${branch.name} added ${file} (a direct push, a rename, a merge commit?)`);
+  // the merge time (GitHub's own zoned time), not the commit date: a merge-queue commit is built when the PR is queued, so it can predate the switch-on of a PR merged after it
+  const mergedAt = typeof pr.mergedAt === 'string' && ISO_RE.test(pr.mergedAt) ? Date.parse(pr.mergedAt) : NaN;
+  if (!Number.isFinite(mergedAt)) return notEligible('the pull request has no readable merge time');
+  if (!(mergedAt >= Date.parse(entry.autoSince))) return notEligible('the file was merged before auto-apply was switched on for this project: it takes the owner\'s go');
   // the deploy proof is the LAST GitHub read before the claim: a rollback GitHub shows while the file pages above were read is seen
   let proven = {};
   if (marked) {

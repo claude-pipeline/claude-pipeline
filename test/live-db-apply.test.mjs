@@ -415,7 +415,7 @@ test('supabase not found: exit 3, nothing claimed, a later apply with a binary s
 
 const NOW = Date.parse('2026-11-17T12:00:00Z');
 const COMMIT = 'a'.repeat(40);
-const ghAnswer = (text) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40), file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: new Date(NOW - 3_600_000).toISOString(), associatedPullRequests: { nodes: [{ number: 42, merged: true, baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ path: FILE, changeType: 'ADDED' }] } }] } }] } } } } } });
+const ghAnswer = (text) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40), file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: new Date(NOW - 3_600_000).toISOString(), associatedPullRequests: { nodes: [{ number: 42, merged: true, mergedAt: new Date(NOW - 3_600_000).toISOString(), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ path: FILE, changeType: 'ADDED' }] } }] } }] } } } } } });
 
 test('auto path: auto-apply on and a merged-PR stub runs the committed file with no go (via auto); a second run is refused and supabase is not run again', async (t) => {
   // Failure caught: the post-merge apply still needing a retyped query (no way to run a long file), or an auto apply that can run twice.

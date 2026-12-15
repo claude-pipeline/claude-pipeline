@@ -725,7 +725,7 @@ const HEAD_SHA = 'b'.repeat(40);
 const NAME2 = '20261117000001_add_col2';
 const isoAt = (ms) => new Date(ms).toISOString();
 const fileList = (nodes, next = null) => ({ pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes });
-const prNode = (over = {}) => ({ number: 42, merged: true, baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: fileList([{ path: FILE, changeType: 'ADDED' }]), ...over });
+const prNode = (over = {}) => ({ number: 42, merged: true, mergedAt: isoAt(NOW - 3_600_000), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: fileList([{ path: FILE, changeType: 'ADDED' }]), ...over });
 // GitHub's answer for an eligible file: on main, identical text, one history node (PR 42's merge commit, an hour old), the PR ADDED the file
 const ghBase = ({ name = NAME, text = SQL, head = HEAD_SHA } = {}) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: head, file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: isoAt(NOW - 3_600_000), associatedPullRequests: { nodes: [prNode({ files: fileList([{ path: `supabase/migrations/${name}.sql`, changeType: 'ADDED' }]) })] } }] } } } } } });
 const tip = (a) => a.data.repository.defaultBranchRef.target;
@@ -1049,6 +1049,30 @@ test('auto: out of time after the claim wrote both generations says the attempt 
   assert.match(r.reason, /attempt is used/);
   assert.match(r.reason, /check the live state read-only/);
   assert.doesNotMatch(r.reason, /try the call again/);
+});
+
+test('auto: the switch-on time is compared with the PR\'s merge time, not the date of the commit that added the file', async (t) => {
+  // Failure caught: a merge-queue PR (its squash commit built at enqueue time, before the switch-on) merged after the switch-on refused as "merged before", or a PR merged before it slipping through on a later commit date.
+  const since = isoAt(NOW - 3_600_000 + 60_000);
+  const queued = await autoScene(t, { since });
+  queued.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 60_000); });
+  assert.equal(apply(queued).decision, 'allow', 'commit dated before the switch-on, merged after it');
+  assert.match(queryOf(queued.calls[0]), /associatedPullRequests\(first:5\)\{ nodes \{[^}]*\bmergedAt\b/, 'the file query asks for mergedAt');
+  const both = await autoScene(t, { since });
+  both.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 3_600_000 + 30_000); });
+  assert.equal(apply(both).decision, 'deny');
+  assert.match(apply(both).reason, /before auto-apply was switched on/);
+  const redated = await autoScene(t, { since: isoAt(NOW - 7_200_000) });
+  redated.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 10_800_000); });
+  assert.equal(apply(redated).decision, 'deny', 'commit dated after the switch-on, PR merged before it');
+  assert.match(apply(redated).reason, /before auto-apply was switched on/);
+  for (const bad of [undefined, null, 'yesterday', '2026-11-17T11:00:00']) {
+    const s = await autoScene(t);
+    s.tweak((a) => { if (bad === undefined) delete firstPr(a).mergedAt; else firstPr(a).mergedAt = bad; });
+    assert.equal(apply(s).decision, 'deny', `mergedAt ${String(bad)} fails closed`);
+    assert.match(apply(s).reason, /merge time/);
+  }
+  assert.deepEqual([...hist(both), ...hist(redated)], []);
 });
 
 test('auto: a file merged before the switch-on time, or a PR from another repository, needs the go', async (t) => {
