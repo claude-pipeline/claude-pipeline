@@ -954,6 +954,60 @@ test('arbiter apply: a <synthetic> (API error) transcript is exit 1 and every ar
   assert.ok(r.json.errors.some((e) => /API error/.test(e)));
 });
 
+// A transcript as Claude Code writes it when the provider's API fails mid-run: the prompt, then a line Claude Code made itself (model <synthetic>).
+function apiErrorTranscript(digest, over = {}, { before = [] } = {}) {
+  const lines = [
+    { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: promptFor(digest) }, uuid: 'u-1', timestamp: '2026-10-01T09:00:00.000Z' },
+    ...before,
+    {
+      type: 'assistant', isSidechain: true, agentId: 'a1', uuid: 'a-9', timestamp: '2026-10-01T09:00:09.000Z', error: 'server_error', isApiErrorMessage: true, apiError: 'stream_idle_timeout',
+      message: { model: '<synthetic>', id: 'msg_err', role: 'assistant', stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'API Error: The response stopped arriving. The response above may be incomplete.' }] },
+      ...over,
+    },
+  ];
+  return `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`;
+}
+
+// Failure caught: a temporary server_error of the model provider read as "unexpected model <synthetic>" and, after two of them, parked the PR needs-human for the owner (#1425).
+test('arbiter apply: a transcript ending in a temporary API error is transient-api-error: nothing ruled or parked, and a retry proves', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const before = w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter }));
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.ok, false);
+  assert.equal(r.json.error, 'transient-api-error');
+  assert.deepEqual(r.json.retry.backoffSeconds, [120, 300, 600]);
+  assert.deepEqual(w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter })), before, 'no item is ruled, parked or marked unverified');
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'transient-api-error');
+  assert.equal(existsSync(w.roundFile(1, 'model-proof.json')), false, 'no failed-proof record is written');
+  // The retry: a plain `needed`, a new arbiter call, apply again.
+  const again = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  assert.equal(again.needed, true);
+  const ok = arbiterRun(w, { agentId: 'a2', jsonl: transcript({ prompt: promptFor(again.digest), text: fenced(SORT_RULINGS) }) });
+  assertExit(ok, 0, ok.stderr + JSON.stringify(ok.json));
+  assert.equal(w.state().rounds[0].arbiter.proofOk, true);
+});
+
+// Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.
+test('arbiter apply: only a temporary API error is transient-api-error; a wrong model or any other synthetic line keeps the model-proof refusal', (t) => {
+  const cases = [
+    ['a real wrong model before the error', (d) => apiErrorTranscript(d, {}, { before: [{ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: 'claude-opus-5-1', id: 'msg_0', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } }] }), /unexpected model claude-opus-5-1/],
+    ['a synthetic line with no API-error marker', (d) => apiErrorTranscript(d, { error: undefined, isApiErrorMessage: undefined, apiError: undefined }), /unexpected model <synthetic>/],
+    ['a synthetic line flagged false', (d) => apiErrorTranscript(d, { isApiErrorMessage: false }), /unexpected model <synthetic>/],
+    ['an authentication error', (d) => apiErrorTranscript(d, { error: 'authentication_failed', apiError: undefined }), /unexpected model <synthetic>/],
+    ['a server_error with a 4xx status', (d) => apiErrorTranscript(d, { apiErrorStatus: 403 }), /unexpected model <synthetic>/],
+    ['a transient error that is not the last line', (d) => `${apiErrorTranscript(d)}${JSON.stringify({ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: 'claude-fable-5-2', id: 'msg_1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'not json' }] } })}\n`, /unexpected model <synthetic>/],
+  ];
+  for (const [name, build, pattern] of cases) {
+    const w = readyForArbiter(t);
+    const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+    const r = arbiterRun(w, { jsonl: build(needed.digest) });
+    assert.notEqual(r.json?.error, 'transient-api-error', name);
+    assertAllNeedHuman(w, r, pattern);
+  }
+});
+
 test('arbiter apply: a non-Fable model, or the wrong effort, is exit 1 needsHuman', (t) => {
   const w = readyForArbiter(t);
   w.cli(['arbiter', 'needed', '--round', '1']);
