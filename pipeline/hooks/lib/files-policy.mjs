@@ -4912,7 +4912,7 @@ const clusterOpensEditor = (a, sub) => {
   return false;
 };
 const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a) && !(sub === 'commit' && COMMIT_STATUS.has(a))) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
-// R1-B1 / R2-B1 of #1528: a non-dash word that is not a literal positional (even after -F -) may be --no-file / --edit at run time; the words after a `--` are pathspecs and are not read, but only when the word just before it is `-` (the -F - pair), a literal positional or an exact flag-only option (any other option may take the `--` as its value)
+// R1-B1 / R2-B1 of #1528: a non-dash word that is not a literal positional (even after -F -) may be --no-file / --edit at run time; the words after a `--` are pathspecs and are not read, but only when the word just before it is `-` (the -F - pair), a literal positional an exact flag-only option or an option with an attached value (any other option may take the `--` as its value)
 const runtimeWordFree = (words) => {
   const rest = words.slice(1);
   const dd = rest.indexOf('--');
@@ -4921,7 +4921,8 @@ const runtimeWordFree = (words) => {
   if (dd < 0) return true;
   const p = rest[dd - 1];
   const lead = STDIN_LEAD[words[0]];
-  return p === '-' || (p !== undefined && (literalPositional(p) || SAFE_NEGATIONS.has(p) || (words[0] === 'commit' && COMMIT_STATUS.has(p)) || lead.long.has(p) || new RegExp(`^-[${lead.letters}]+$`).test(p)));
+  return p === '-' || (p !== undefined && (literalPositional(p) || SAFE_NEGATIONS.has(p) || (words[0] === 'commit' && COMMIT_STATUS.has(p)) || lead.long.has(p) || new RegExp(`^-[${lead.letters}]+$`).test(p)
+    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${lead.letters}]*F-$`).test(p) || (words[0] === 'commit' ? /^-S./ : /^-u./).test(p))); // R3-B1: an attached value (`--name=value`, `-F-`, `-S<key>` / `-u<key>`) cannot take the `--`
 };
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
   || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && runtimeWordFree(words)));
