@@ -931,7 +931,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
     if (isDeferrableAccept(item)) continue;
     // R3-B3: the wait state is judged whatever the severity (a serious item that is not waiting at all, e.g. a protected Claude ACCEPT, is a second cause too); only a forced second-review ACCEPT is exempt when serious (its dialog row names the ACCEPT)
     const lowConfidenceWait = item.final?.needsHuman === true && needsHumanCause(item) === 'low-confidence';
-    if (serious ? !lowConfidenceWait && !isSecondReviewForcedAccept(item) : !lowConfidenceWait) note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
+    if (serious ? !lowConfidenceWait && !isSecondReviewForcedAccept(item) : !lowConfidenceWait) note('other-wait-reason', item.final?.needsHuman === true ? `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide` : `${item.id} is not waiting for a human (its final is ${asciiLine(item.final?.decision, 20)}), which a recommendation to follow up must not hide`);
   }
   return settle();
 }
