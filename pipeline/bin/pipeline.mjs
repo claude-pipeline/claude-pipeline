@@ -3,7 +3,7 @@
 // ../commands/<name>.mjs and export `meta` ({summary, usage}) and `run(argv, ctx)`.
 // Loading by file name lets commands be added without touching this dispatcher.
 import { readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { emit, errorResult, EXIT } from '../lib/cli.mjs';
 import { holdReviewLease, isLeasedCommand, readInstalledStamp, releaseHeldLease, settleReviewLease } from '../lib/review-lease-wiring.mjs';
@@ -100,7 +100,12 @@ function isMain() {
     const versions = versionsFolderOf(entry);
     return versions !== null && versions === versionsFolderOf(mine);
   } catch {
-    return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+    if (!process.argv[1]) return false;
+    if (import.meta.url === pathToFileURL(process.argv[1]).href) return true;
+    // The Windows junction gap (the old link removed, the new not made yet): argv[1] is the stable <home>/pipeline/bin/pipeline.mjs, import.meta.url the version folder this file
+    // runs from, which sits in the versions folder beside that link.
+    const versions = versionsFolderOf(fileURLToPath(import.meta.url));
+    return versions !== null && resolve(process.argv[1]) === join(dirname(versions), 'pipeline', 'bin', 'pipeline.mjs');
   }
 }
 
