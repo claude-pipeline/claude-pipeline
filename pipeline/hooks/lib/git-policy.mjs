@@ -633,7 +633,7 @@ function parseGitGlobal(argv, dir, env, ctx) {
 // #845: a branch name safe to look up and to compare (git's own rules, narrowed: no glob, no `..`, no trailing `/`, `.` or `.lock`)
 const SAFE_BRANCH = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n) && !n.includes('..') && !n.includes('//') && !/[./]$/.test(n) && !n.endsWith('.lock');
 // (a start that is main / master or a remote's: `origin/main`, `refs/remotes/origin/main`, `remotes/origin/main`; the branch made from it tracks it)
-const startIsMain = (start) => isProtectedRef(String(start).replace(/^remotes\//, ''));
+const startIsMain = (start) => { const s = String(start).replace(/^(?:refs\/)?remotes\//, ''); return s.includes('/') && !s.startsWith('refs/') && isProtectedRef(s); }; // (a bare local `main` is no remote-tracking start: it makes no tracking)
 const madeKey = (d, n) => `${d}\0made\0${n}`; // (a branch made earlier on the line: an entry of ctx.branches, so every rule that forgets a doubtful change forgets it too)
 function trackSwitch(sub, args, d, ctx, g) {
   const isSwitch = sub === 'switch';
