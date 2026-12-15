@@ -56,6 +56,13 @@ for (const [route, go] of Object.entries(ROUTES)) {
     assert.equal(s.mergeCalls().length, 0);
   });
 
+  test(`${route}: a full page of stacked PRs (more than 100) refuses before the merge command, never merges past a missing one`, (t) => {
+    const { s, r } = go(t, { extra: stackedOn(Array.from({ length: 101 }, (_, i) => 100 + i)) });
+    assertExit(r, 1);
+    assert.match(JSON.stringify(r.json), /stacked/);
+    assert.equal(s.mergeCalls().length, 0);
+  });
+
   test(`${route}: nothing stacked: no edit, no retargeted field`, (t) => {
     const { s, r } = go(t, {});
     assertExit(r, 0);

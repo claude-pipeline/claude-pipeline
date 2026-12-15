@@ -109,7 +109,7 @@ export function retargetStacked({ gh, pr }) {
       gh.retargetPr(n, base);
     } catch (err) {
       const done = retargeted.length > 0 ? ` (already moved to ${base}: ${retargeted.map((x) => `#${x}`).join(', ')})` : '';
-      return { problem: `could not point stacked PR #${n} at ${base} before merging (${shortError(err)})${done}: nothing was merged; retarget it by hand or run this merge again` };
+      return { problem: `could not point stacked PR #${n} at ${base} before merging (${shortError(err)})${done}: nothing was merged; retarget it by hand, close it, or run this merge again` };
     }
     retargeted.push(n);
   }

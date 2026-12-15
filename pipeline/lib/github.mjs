@@ -221,10 +221,11 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     openPrsForBranch: (branch, { repo } = {}) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20', ...(repo ? ['--repo', repo] : [])]) ?? []).map((p) => p.number),
     // The numbers of the OPEN PRs whose BASE is `branch` (PRs stacked on it; #711). A reply that is not a list throws, never reads as "none".
     openPrsOnBase(branch) {
-      const args = ['pr', 'list', '--base', branch, '--state', 'open', '--json', 'number,baseRefName', '--limit', '100'];
+      const args = ['pr', 'list', '--base', branch, '--state', 'open', '--json', 'number,baseRefName', '--limit', '101'];
       const list = getJson(args);
-      if (!Array.isArray(list) || !list.every((p) => Number.isInteger(p?.number) && p.baseRefName === branch)) {
-        throw new GhError({ code: 0, stderr: 'pr list --base reply was not a list of PRs on that base', args });
+      // Asked for one more than the 100 it can handle: a full page means a PR may be missing, so refuse rather than merge past it.
+      if (!Array.isArray(list) || list.length > 100 || !list.every((p) => Number.isInteger(p?.number) && p.baseRefName === branch)) {
+        throw new GhError({ code: 0, stderr: 'pr list --base reply was not a complete list of PRs on that base (more than 100?)', args });
       }
       return list.map((p) => p.number);
     },
