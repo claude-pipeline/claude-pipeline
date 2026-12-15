@@ -2480,6 +2480,21 @@ test('#1525 --uninstall of a copied home leaves the original installation alone'
   assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline\/ in place/.test(w)));
 });
 
+// R3-B1: failure caught = an uninstall of a home whose skills/ and agents/ are links into another home deleting that home's skill and agent files (they match the manifest read through the link).
+test('#1525 --uninstall of a home whose skills/ and agents/ link into another home leaves that home\'s skills and agents alone', () => {
+  const original = newHome();
+  assert.equal(install(original, ['--json']).status, 0);
+  const other = newHome();
+  mkdirSync(other, { recursive: true });
+  symlinkSync(realpathSync(join(original, 'pipeline')), join(other, 'pipeline'), linkKind);
+  symlinkSync(join(original, 'skills'), join(other, 'skills'), linkKind);
+  symlinkSync(join(original, 'agents'), join(other, 'agents'), linkKind);
+  const u = install(other, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(JSON.parse(u.stdout).files.removed, [], 'nothing was removed through the links');
+  assert.deepEqual(driftOf(original), { status: 0, items: [] }, 'the original installation is whole');
+});
+
 test('#1525 --uninstall keeps what is in pipeline-versions/ that is not a version folder of ours, and the folder with it', () => {
   const home = newHome();
   assert.equal(install(home, ['--json']).status, 0);
@@ -2608,6 +2623,23 @@ test('#1525 the CLI still runs its command when <home>/pipeline is briefly missi
   const gap = join(home, 'gap.mjs');
   writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
   const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// R3-B3: failure caught = the same silent exit 0 when the home is reached through an alias (a symlinked account folder): argv[1] names the alias, the running file's real path does not.
+test('#1525 the CLI still runs its command in the junction gap when its home is reached through an alias', { skip: process.platform === 'win32' }, () => {
+  const home = scratch('cp-main-alias');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const alias = join(scratch('cp-alias'), 'account');
+  symlinkSync(home, alias, linkKind);
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: join(alias, 'pipeline', 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });

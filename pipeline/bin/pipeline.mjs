@@ -105,7 +105,14 @@ function isMain() {
     // The Windows junction gap (the old link removed, the new not made yet): argv[1] is the stable <home>/pipeline/bin/pipeline.mjs, import.meta.url the version folder this file
     // runs from, which sits in the versions folder beside that link.
     const versions = versionsFolderOf(fileURLToPath(import.meta.url));
-    return versions !== null && resolve(process.argv[1]) === join(dirname(versions), 'pipeline', 'bin', 'pipeline.mjs');
+    if (versions === null) return false;
+    // The home part of argv[1] (above pipeline/bin/) still exists in the gap: realpath it, so a home reached through an alias (a symlinked account folder) matches the real one.
+    const entry = resolve(process.argv[1]);
+    const home = dirname(dirname(dirname(entry)));
+    if (entry !== join(home, 'pipeline', 'bin', 'pipeline.mjs')) return false;
+    let realHome = home;
+    try { realHome = realpathSync(home); } catch { /* keep the path as given */ }
+    return realHome === dirname(versions);
   }
 }
 

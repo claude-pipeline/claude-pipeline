@@ -558,9 +558,12 @@ function doUninstall(ctx) {
   // as an "empty directory" (on Windows rmdir removes a junction even when its target is not empty).
   const throughForeignLink = (rel) => layout.kind === 'foreign' && (rel === 'pipeline' || rel.startsWith('pipeline/'));
   const sameAsListed = (rel, sha) => { try { return I.sha256File(I.fromRel(home, rel)) === sha; } catch { return false; } };
+  // A skills/ or agents/ folder that is itself a link into another home is no better: a file whose parent is not really inside this home is never read or removed (R3-B1).
+  const realHome = layout.kind === 'foreign' ? canonicalPath(home) : null;
+  const outsideHome = (rel) => { try { return !isInside(fs.realpathSync.native(path.dirname(I.fromRel(home, rel))), realHome); } catch { return true; } };
   const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
   for (const [rel, sha] of Object.entries(manifest?.files ?? {})) {
-    if (throughForeignLink(rel) || (layout.kind === 'foreign' && !sameAsListed(rel, sha))) continue;
+    if (throughForeignLink(rel) || (layout.kind === 'foreign' && (outsideHome(rel) || !sameAsListed(rel, sha)))) continue;
     if (removeInstalledFile(home, rel, keep)) removed.push(rel);
   }
   if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
