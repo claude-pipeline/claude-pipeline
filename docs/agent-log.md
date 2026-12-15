@@ -562,3 +562,4 @@ full record.
 - 2026-12-15 · #1448 · Guard: a brace group feeding Git with a redirect or a later command, and a quoted brace in a Git search (#1417 #1355 #809) · risk high · rounds 2 · arbiter 2 (opus 1) · merged · Codex 7d: 1372 runs (454 high)
 - 2026-12-15 · #1440 · Guard: a # after a process substitution and a trailing comment after a quoted brace message are no longer refused (#1433 #1434) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1374 runs (454 high)
 - 2026-12-15 · #1466 · Auto-apply: 'merged before switch-on' uses the PR's merge time, not the commit date (#948) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1374 runs (454 high)
+- 2026-12-15 · #1461 · Review advice: no 'split the PR' option once every open fix is already built (#1146) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1378 runs (455 high)
