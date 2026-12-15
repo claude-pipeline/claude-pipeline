@@ -351,6 +351,17 @@ test('#1499 data SQL holding an interior character a model cannot re-type is ref
   assert.equal(canonicalDataSql(ascii).sql, ascii);
 });
 
+test('#1500 #1516 data SQL or a short migration holding a soft hyphen, direction mark, invisible operator, U+180E or variation selector is refused / summarised like NBSP', () => {
+  // failure caught: a data fix with a pasted soft hyphen gets a go dialog that can never be recorded (the model drops the character while re-typing it)
+  for (const [ch, hex, dec] of [['\u00ad', '00AD', 173], ['\u200e', '200E', 8206], ['\u2061', '2061', 8289], ['\u180e', '180E', 6158], ['\ufe0f', 'FE0F', 65039]]) {
+    const r = canonicalDataSql(`select 1;\nupdate t set a = replace(a, '${ch}', ' ') where id = 1;`);
+    assert.equal(r.sql, undefined, `U+${hex}`);
+    assert.match(r.problem, new RegExp(`line 2 .*U\\+${hex}, a character that cannot be re-typed.*invisible format character.*chr\\(${dec}\\)`), `U+${hex}: ${r.problem}`);
+    assert.equal(migrationLayout(`select regexp_replace(a, '[${ch}]', ' ') from t;\n`), 'summary', `layout U+${hex}`);
+  }
+  assert.equal(canonicalDataSql("\ufeffselect 'ünï ✓';").sql, "select 'ünï ✓';", 'one leading BOM is still stripped');
+});
+
 test('a summary that could hide or reorder text on screen is refused: DEL, C1 controls, bidi controls', () => {
   for (const s of ['a\u007fb', 'a\u0085b', 'a\u009b3A\u009bJ', 'a\u202eb', 'a\u2066b', 'a\u2069b', 'a\u001b[2Kb', 'a\nb']) assert.ok(summaryProblem(s), JSON.stringify(s));
   for (const s of ['adds column c', 'ünï ✓ fix']) assert.equal(summaryProblem(s), null, s);
