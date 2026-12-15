@@ -1358,7 +1358,7 @@ test('rulingRecommendationRefusal: the recommendation is refused for what the cl
     ['a non-blocking data-loss low-confidence item', recItem('R1-S4', { category: 'data-loss' }), /not low severity/],
     ['a BLOCKING low-confidence item', recItem('R1-B1', { bucket: 'BLOCKING', category: 'docs' }), /BLOCKING/],
     ['a security-dismissal item', recItem('R1-S5', { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'security-dismissal', reason: 'would dismiss a blocking security/data item' } }), /other than low confidence/],
-    ['a non-security model-proof item', recItem('R1-S6', { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'model-proof', reason: 'model-proof failed' } }), /other than low confidence/],
+    ['a non-security model-proof item', recItem('R1-S6', { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'model-proof', reason: 'model-proof failed' } }), /model-proof malfunction/], // (R1-B3: a malfunction wait is unrecordable, checked before severity)
     ['an unknown-cause item', recItem('R1-S7', { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'something else' } }), /other than low confidence/],
     ['a deferrable bug ACCEPT SUGGESTION', settledAccept('R1-S8', { category: 'bug' }), /not low severity/],
     ['a deferrable maintainability ACCEPT on a sensitive path', settledAccept('R1-S9', { file: 'src/payroll/pay.js' }), /sensitive path/],
@@ -1721,6 +1721,39 @@ test('#1453 a click on a WARNED pick is recorded although the safety rule still 
   const denied = typedFor(t, recommended, ['R1-B1'], 'R1-B1: reject', 'ruling-v3-reject')('R1-B1', 'REJECT');
   assertExit(denied, 1, denied.stdout);
   assert.match(denied.json.reason, /recommended Reject all.*no longer holds.*second review says ACCEPT/);
+});
+
+test('R1-B2 a click on a WARNED pick is refused when the state moved to something the warning did not name: the item became implemented, or another opinion cause now applies', async (t) => {
+  // failure caught: the warned recheck skipping the verdict altogether, so a REJECT is recorded against a built fix (or on a cause the owner never saw) because the dialog once showed some other warning
+  const contrary = (w) => w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').secondReview = { decision: 'ACCEPT', confidence: 'high' }; });
+  // the owner clicked "Reject all (Claude's pick)" for a contrary second review; then the item was marked implemented (still needsHuman): unrecordable now
+  const drifted = e2eWorld(t);
+  contrary(drifted);
+  const c = await clickedRuling(t, drifted, { ids: ['R1-B1'], recommend: 'reject', why: 'not-a-bug', label: "Reject all (Claude's pick)" });
+  assert.equal(c.asked.output.dialogVariant, 'ruling-v3-reject-warned');
+  assert.equal(c.clicked.recorded?.prompt, 'R1-B1: reject', JSON.stringify(c.clicked));
+  drifted.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-B1').implemented = true; });
+  const before = drifted.stateText();
+  const denied = await c.ownerRuling('R1-B1', 'REJECT', 'R1-B1: reject');
+  assert.equal(denied.exitCode, 1, JSON.stringify(denied.output));
+  assert.match(denied.output.reason, /no longer holds.*R1-B1 is already implemented/);
+  assert.equal(drifted.stateText(), before, 'the state is untouched');
+  // the dialog warned about the second review; now the second review is gone but the PR diff contradicts the scope: a different cause than the one shown
+  const other = e2eWorld(t);
+  contrary(other);
+  const o = await clickedRuling(t, other, { ids: ['R1-B1'], recommend: 'follow-up', why: 'fix-separately', label: "Follow-up all (Claude's pick)" });
+  assert.equal(o.asked.output.recommendWarned, 'second-review-accept');
+  other.edit((s) => { const it = s.rounds[0].items.find((i) => i.id === 'R1-B1'); delete it.secondReview; it.final.scopeContradicted = true; });
+  const otherDenied = await o.ownerRuling('R1-B1', 'FOLLOW-UP', 'R1-B1: follow-up');
+  assert.equal(otherDenied.exitCode, 1, JSON.stringify(otherDenied.output));
+  assert.match(otherDenied.output.reason, /no longer holds.*contradicted its "same on base" scope/);
+  // the same cause still on screen: recorded
+  const same = e2eWorld(t);
+  contrary(same);
+  const s = await clickedRuling(t, same, { ids: ['R1-B1'], recommend: 'reject', why: 'not-a-bug', label: "Reject all (Claude's pick)" });
+  const ok = await s.ownerRuling('R1-B1', 'REJECT', 'R1-B1: reject');
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(same.item('R1-B1').final.decision, 'REJECT');
 });
 
 test('#944 drift: a two-id ruling-v2-reject click is refused when the sibling became a settled ACCEPT, and the one-id-at-a-time path still records the second id', async (t) => {

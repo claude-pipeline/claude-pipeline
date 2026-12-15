@@ -622,7 +622,8 @@ test('triage ruling-request --recommend: Reject of an open deferrable ACCEPT is 
 
 test('triage ruling-request --recommend reject|fix-separately: refused for an implemented item, a settled Claude ACCEPT, a round-cap deferral, a second review that says ACCEPT, a malfunction wait; reject allowed (fix-separately refused) for a contradicted scope; the allowed twins; a serious open deferrable ACCEPT refused fix-separately', async () => {
   // failure caught: Claude's own rating shown as a recommendation for something it must not dismiss (a built fix, a settled ACCEPT, a contrary second review, a malfunction a re-run would clear, a scope the pipeline's evidence contradicts), or refused for what it may
-  const waiting = (cause, reason = 'arbiter low confidence') => ({ decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause, reason });
+  // (the boolean every current writer stores on a low-confidence / security-dismissal final: without it the scope is `unknown`, a second cause next to a second review's ACCEPT, R1-F1)
+  const waiting = (cause, reason = 'arbiter low confidence') => ({ decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause, reason, ...(['low-confidence', 'security-dismissal'].includes(cause) ? { scopeContradicted: false } : {}) });
   const CONTRADICTED = 'same-on-base scope contradicted by the PR diff (added, renamed or binary file, a line the PR adds, or a finding with no line)';
   const refusedCases = [
     ['an implemented waiting item', { final: waiting('low-confidence'), implemented: true }, /already implemented/, true],
@@ -652,7 +653,25 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
       assert.match(r.output.recommendRefused, re, `${what} / ${why}`);
     }
   }
-  // allowed twins: an open LOW-severity deferrable ACCEPT may get fix-separately AND minor-later; a BLOCKING one gets neither (#956: the neutral dialog, the owner can still click Follow-up all); never reject
+  // R1-B3: minor-later is judged on a LOW-severity item, so the unrecordable causes (a malfunction wait, a round-cap deferral) must win over the severity check: failure caught: "Follow-up all (Claude's pick)" with an
+  // other-wait-reason warning for an item a re-run (malfunction) or only the owner's typed ruling (round cap) handles, where the base gave the neutral dialog
+  const lowDocs = { bucket: 'SUGGESTION', category: 'docs' };
+  const minorCases = [
+    ['a low-severity malfunction wait', { ...lowDocs, final: waiting('model-proof', 'model-proof failed: ruling not provably from Fable') }, /R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/],
+    ['a low-severity round-cap deferral', { ...lowDocs, final: refusedCases[2][1].final, roundCapDeferral: refusedCases[2][1].roundCapDeferral }, /deferred past the round limit/],
+  ];
+  for (const [what, over, re] of minorCases) {
+    const r = await askRec(triageWorld(CHAT(), over), '--recommend', 'follow-up', '--why', 'minor-later');
+    assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+    assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendWarned' in r.output], [null, 'ruling-v1', false], what);
+    assert.match(r.output.recommendRefused, re, what);
+  }
+  // R1-F1: two DIFFERENT opinion causes in one batch (the dialog's one warning row names one): failure caught: a warning of the second review while the PR diff also contradicts the scope, which the owner is never shown
+  const mixed2 = triageWorld(CHAT(), { final: { ...waiting('security-dismissal', CONTRADICTED), scopeContradicted: true }, secondReview: { decision: 'ACCEPT', confidence: 'high' } });
+  const two = (await askRec(mixed2, '--recommend', 'follow-up', '--why', 'fix-separately')).output;
+  assert.deepEqual([two.recommend, two.dialogVariant, 'recommendWarned' in two], [null, 'ruling-v1', false], 'one item, two causes: no pick');
+  assert.match(two.recommendRefused, /second review says ACCEPT.*contradicted its "same on base" scope/);
+  // allowed twins: an open LOW-severity deferrable ACCEPT may get fix-separately AND minor-later; a BLOCKING one gets neither recommended (#956; cp #1453: its pick is shown WITH the not-low-severity warning); never reject
   // failure caught (#956): Claude putting "Follow-up all (Recommended)" first on a serious (BLOCKING / security) accepted fix, so one click moves it out of the PR
   const low = triageWorld(CHAT(), { bucket: 'SUGGESTION', category: 'docs', final: DEFERRABLE });
   for (const why of ['fix-separately', 'minor-later']) assert.equal((await askRec(low, '--recommend', 'follow-up', '--why', why)).output.dialogVariant, why === 'minor-later' ? 'ruling-v3-follow-up' : 'ruling-v3-follow-up-any', why);
@@ -678,7 +697,7 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   // failure caught (#956 review R3): a model-proof malfunction wait told "run the neutral dialog" instead of "re-run the judge/arbiter" (the owner would be asked about an item a re-run clears)
   const malfunction = triageWorld(CHAT(), { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'model-proof', reason: 'model-proof failed: ruling not provably from Fable' } });
   const malfunctionRefused = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused;
-  assert.match(malfunctionRefused, /not low severity.*R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
+  assert.match(malfunctionRefused, /R1-B1 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
   assert.doesNotMatch(malfunctionRefused, /no --recommend/);
   // failure caught (#1006): the refusal saying "no bulk ruling is asked for them" while the same response issues the neutral dialog for the id (the owner may still rule a needs-human malfunction item)
   const malfunctionAsk = (await askRec(malfunction, '--recommend', 'follow-up', '--why', 'minor-later')).output;
