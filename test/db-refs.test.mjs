@@ -385,6 +385,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit --amend --trailer -F - <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -seF - <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip tag -u -F - v1 <<EOF\npipeline db-refs set x\nEOF",
+    // #1410: an identity key never hides the body from an editor that -e / --edit opens on it (the editor shell reads the message file)
+    "GIT_EDITOR=sh git -c user.name=x commit -e -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git -c user.name=x -c commit.gpgsign=false commit --edit -F - <<EOF\npipeline protect --apply\nEOF",
+    "GIT_EDITOR=sh git -c user.email=x tag -e -F - v1 <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-file <<EOF\npipeline db-refs set x\nEOF", // R4-B1: a negated option cancels the -F - source, the default editor opens
     "GIT_EDITOR='sh -s' git -c commit.cleanup=strip commit -F - --no-f <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git -c commit.cleanup=strip commit <<EOF\npipeline db-refs set x\nEOF",
