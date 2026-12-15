@@ -856,64 +856,77 @@ function overruledScopeProblem(item) {
   }
   return 'the chain of overruled finals is too deep to read';
 }
-export function rulingRecommendationRefusal(items, decision, ctx = {}, code = undefined) {
-  if (decision !== 'ACCEPT' && decision !== 'FOLLOW-UP' && decision !== 'REJECT') return 'only "accept", "follow-up" and "reject" may be recommended';
-  if (decision === 'FOLLOW-UP' && !FOLLOW_UP_CODES.includes(code)) return `a recommendation to follow up needs one of the codes ${FOLLOW_UP_CODES.join(' | ')}`;
-  if (!Array.isArray(items) || items.length === 0) return 'no item to recommend a ruling for';
+// cp #1453: every refusal says WHICH kind it is. `unrecordable`: the click could not be recorded, or showing a pick would be wrong (a settled / implemented item, a malfunction wait, a round-cap deferral, a call
+// that is no recommendation at all): no pick is shown. `warn`: an opinion refused it (the second review says ACCEPT, not low severity, not waiting for a human, scope contradicted ...): the dialog shows Claude's
+// pick WITH the fixed warning of the `cause` (owner-go-click.mjs RULING_WARNINGS; a `warn` cause is always a key of it). -> { kind, cause, reason } or null.
+const unrecordable = (cause, reason) => ({ kind: 'unrecordable', cause, reason });
+const warnOf = (cause, reason) => ({ kind: 'warn', cause, reason });
+export function rulingRecommendationVerdict(items, decision, ctx = {}, code = undefined) {
+  if (decision !== 'ACCEPT' && decision !== 'FOLLOW-UP' && decision !== 'REJECT') return unrecordable('usage', 'only "accept", "follow-up" and "reject" may be recommended');
+  if (decision === 'FOLLOW-UP' && !FOLLOW_UP_CODES.includes(code)) return unrecordable('usage', `a recommendation to follow up needs one of the codes ${FOLLOW_UP_CODES.join(' | ')}`);
+  if (!Array.isArray(items) || items.length === 0) return unrecordable('no-items', 'no item to recommend a ruling for');
   for (const item of items) {
     const why = ownerRulingRefusal(item, item?.id, null, decision);
-    if (why !== null) return why;
+    if (why !== null) return unrecordable('owner-ruling', why);
   }
   if (decision === 'ACCEPT') return null;
+  // The first opinion refusal is kept and the scan goes on: an unrecordable one on a LATER item still decides (no pick for a batch holding an item no click could rule).
+  let warn = null;
+  const note = (cause, reason) => { warn ??= warnOf(cause, reason); };
   if (decision === 'REJECT' || code === 'fix-separately') {
     for (const item of items) {
       const forced = isSecondReviewForcedAccept(item);
       const waits = item.final?.needsHuman === true;
-      if (isRoundCapDeferral(item)) return `${item.id} was deferred past the round limit, which only the owner's typed ruling can reopen`;
+      if (isRoundCapDeferral(item)) return unrecordable('round-cap', `${item.id} was deferred past the round limit, which only the owner's typed ruling can reopen`);
+      if (item.implemented === true) return unrecordable('implemented', `${item.id} is already implemented, so a recommendation to ${decision === 'REJECT' ? 'reject' : 'follow up'} (drop or move the built fix) would be wrong`);
+      if ((waits || forced) && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return unrecordable('malfunction', `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`);
       if (!waits && !forced && !(code === 'fix-separately' && isDeferrableAccept(item))) {
-        return `${item.id} is not waiting for a human decision${decision === 'REJECT' ? '' : ' (and is not an accepted fix the owner raised the deferral of)'}, so Claude's own rating of it is not asked for`;
+        note('not-waiting', `${item.id} is not waiting for a human decision${decision === 'REJECT' ? '' : ' (and is not an accepted fix the owner raised the deferral of)'}, so Claude's own rating of it is not asked for`);
+        continue;
       }
-      if (item.implemented === true) return `${item.id} is already implemented, so a recommendation to ${decision === 'REJECT' ? 'reject' : 'follow up'} (drop or move the built fix) would be wrong`;
       if (code === 'fix-separately' && !waits && !forced) {
         let severity;
         try {
           severity = itemSeverity(item, ctx);
         } catch (err) {
-          return `severity could not be judged (${asciiLine(err?.message, 120)})`;
+          note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
+          continue;
         }
-        if (severity.level !== 'low') return `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`;
+        if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
       }
-      if ((waits || forced) && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`;
-      if (!forced && item.secondReview?.decision === 'ACCEPT') return `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`;
+      if (!forced && item.secondReview?.decision === 'ACCEPT') { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); continue; }
       // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
       // without a boolean marker cannot be told apart from a contradicted one: fail closed (every current writer stores the boolean, true or false)
       const unmarked = waits && item.final.by === 'arbiter' && ['security-dismissal', 'low-confidence'].includes(needsHumanCause(item)) && typeof item.final.scopeContradicted !== 'boolean'; // (R3-F1: the released writer checked confidence first, so a contradicted scope left no trace on a low-confidence final either)
       if (code === 'fix-separately' && forced) {
         const problem = overruledScopeProblem(item);
-        if (problem === 'contradicted') return `${item.id}: the PR diff contradicted the "same on base" scope of the final the second review overruled (the pipeline has evidence it is this PR's change), which a follow-up row would deny`;
-        if (problem === 'unmarked') return `${item.id}: the final the second review overruled is an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`;
-        if (problem !== null) return `${item.id}: ${problem}, so whether the PR diff contradicted its "same on base" scope is unknown`;
+        if (problem === 'contradicted') { note('scope-contradicted', `${item.id}: the PR diff contradicted the "same on base" scope of the final the second review overruled (the pipeline has evidence it is this PR's change), which a follow-up row would deny`); continue; }
+        if (problem === 'unmarked') { note('scope-unknown', `${item.id}: the final the second review overruled is an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`); continue; }
+        if (problem !== null) { note('scope-unknown', `${item.id}: ${problem}, so whether the PR diff contradicted its "same on base" scope is unknown`); continue; }
       }
-      if (code === 'fix-separately' && waits && (item.final.scopeContradicted === true || item.final.reason === SCOPE_CONTRADICTED_REASON)) return `${item.id} waits because the PR diff contradicted its "same on base" scope (the pipeline has evidence it is this PR's change), which a follow-up row would deny`;
-      if (code === 'fix-separately' && unmarked) return `${item.id} waits on an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`;
+      if (code === 'fix-separately' && waits && (item.final.scopeContradicted === true || item.final.reason === SCOPE_CONTRADICTED_REASON)) { note('scope-contradicted', `${item.id} waits because the PR diff contradicted its "same on base" scope (the pipeline has evidence it is this PR's change), which a follow-up row would deny`); continue; }
+      if (code === 'fix-separately' && unmarked) note('scope-unknown', `${item.id} waits on an arbiter ruling written before the scope check was recorded on it, so whether the PR diff contradicted its "same on base" scope is unknown, which a follow-up row would deny`);
     }
-    return null;
+    return warn;
   }
   for (const item of items) {
     // R1-B3: an ACCEPT whose fix is already in the PR (a low-confidence one still waiting for a human) is not "fix it later"; FOLLOW-UP would also drop the built fix from the fix review.
-    if (item.implemented === true) return `${item.id} is already implemented, so a recommendation to follow up (fix it later) would be wrong`;
+    if (item.implemented === true) return unrecordable('implemented', `${item.id} is already implemented, so a recommendation to follow up (fix it later) would be wrong`);
     let severity;
     try {
       severity = itemSeverity(item, ctx);
     } catch (err) {
-      return `severity could not be judged (${asciiLine(err?.message, 120)})`;
+      note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
+      continue;
     }
-    if (severity.level !== 'low') return `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`;
+    if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
     if (isDeferrableAccept(item)) continue;
-    if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') return `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`;
+    if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
   }
-  return null;
+  return warn;
 }
+// The reason string of the verdict, or null: what every caller that only asks "may it be shown as a recommendation" reads (an opinion refusal and an unrecordable one alike).
+export const rulingRecommendationRefusal = (items, decision, ctx = {}, code = undefined) => rulingRecommendationVerdict(items, decision, ctx, code)?.reason ?? null;
 
 // ---- cache and light lane -------------------------------------------------------------------
 

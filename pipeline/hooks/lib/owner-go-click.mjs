@@ -168,6 +168,17 @@ const RULING_VARIANTS = Object.freeze({
   'ruling-v2-follow-up': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'] },
   'ruling-v2-follow-up-any': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'] },
   'ruling-v2-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'] },
+  // cp #1453 (owner 2026-12-15): the v3 dialogs put the fixed RULING_WHY text of the pick ON the picked option (its description opens with it); the question's recommendation row stays. `why: true` = the recommended
+  // dialog (the same buttons, labels and answers as its v2 twin, and the same row); `warned: true` = the pipeline's safety rule refused the recommendation for a reason that is an opinion, not an unrecordable
+  // click: the pick still goes first, labelled "(Claude's pick)", its description carries the reason AND the fixed warning (RULING_WARNINGS) of the refusal cause, and the question carries the pick row and
+  // the same warning as rows. There is no warned Accept (ACCEPT is never refused on an opinion). A click records exactly what its plain label records.
+  'ruling-v3-accept': { order: ['accept', 'followUp', 'reject', 'notNow'], recommended: 'accept', decision: 'accept', codes: ['real-problem', 'unclear-safe'], why: true },
+  'ruling-v3-follow-up': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'], why: true },
+  'ruling-v3-follow-up-any': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'], why: true },
+  'ruling-v3-reject': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'], why: true },
+  'ruling-v3-follow-up-warned': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['minor-later'], warned: true },
+  'ruling-v3-follow-up-any-warned': { order: ['followUp', 'accept', 'reject', 'notNow'], recommended: 'followUp', decision: 'follow-up', codes: ['fix-separately'], warned: true },
+  'ruling-v3-reject-warned': { order: ['reject', 'accept', 'followUp', 'notNow'], recommended: 'reject', decision: 'reject', codes: ['not-a-bug', 'already-handled', 'no-user-impact', 'owner-decided'], warned: true },
 });
 export const RULING_VARIANT_IDS = Object.freeze(Object.keys(RULING_VARIANTS));
 export const RULING_VARIANT_LEGACY = 'ruling-v1';
@@ -190,30 +201,56 @@ export const RULING_WHY = Object.freeze({
   }),
 });
 // The dialogs whose recommendation rests on Claude's reading of the CODE (a recommended Reject or fix-separately): their ask file also records the heads it was issued at (`head`: the checkout's, `prHead`: the PR's on GitHub), so a click is not applied once either moved.
-export const RULING_HEAD_BOUND_VARIANTS = Object.freeze(['ruling-v2-follow-up-any', 'ruling-v2-reject']);
+export const RULING_HEAD_BOUND_VARIANTS = Object.freeze(['ruling-v2-follow-up-any', 'ruling-v2-reject', 'ruling-v3-follow-up-any', 'ruling-v3-reject', 'ruling-v3-follow-up-any-warned', 'ruling-v3-reject-warned']);
+// The fixed warning of each refusal cause that still lets the dialog show Claude's pick (cp #1453). Worded by installed code, keyed by the cause code lib/triage.mjs#rulingRecommendationVerdict gives; never free prose.
+// A cause not in this table (an unrecordable one: a settled or implemented item, a malfunction wait, a round-cap deferral) gets no pick at all.
+export const RULING_WARNINGS = Object.freeze({
+  'second-review-accept': 'Warning: the second review said ACCEPT.',
+  'not-low-severity': "Warning: the pipeline's severity check does not rate every item low, so the reason above may not hold.",
+  'severity-unknown': 'Warning: the pipeline could not judge how serious the items are.',
+  'not-waiting': 'Warning: not every item is waiting for a human decision.',
+  'other-wait-reason': 'Warning: an item waits for a human for a reason other than low confidence.',
+  'scope-contradicted': 'Warning: the PR diff contradicted the "same on base" scope of an item, so it may be this PR\'s change.',
+  'scope-unknown': 'Warning: whether the PR diff contradicted the "same on base" scope of an item is unknown.',
+});
 const headOk = (a) => (!Object.hasOwn(a, 'head') && !Object.hasOwn(a, 'prHead')) || (a.kind === 'ruling' && RULING_HEAD_BOUND_VARIANTS.includes(a.variant) && ['head', 'prHead'].every((k) => !Object.hasOwn(a, k) || /^[0-9a-f]{40}$/.test(String(a[k]))) && (!Object.hasOwn(a, 'headClean') || a.headClean === true));
 const RULING_DECISION_WORD = Object.freeze({ accept: 'Accept', 'follow-up': 'Follow-up', reject: 'Reject' });
 const RECOMMENDS = 'Claude recommends ';
+const PICKS = "Claude's pick is ";
+const WARNING_ROW = 'Warning: ';
 // The recommendation row of the dialog's question (one line, before the binding last line; it binds nothing). Null for a decision / code that is not in the table.
 export function rulingWhyRow(decision, code) {
   const text = Object.hasOwn(RULING_WHY, decision) && Object.hasOwn(RULING_WHY[decision], code) ? RULING_WHY[decision][code] : null;
   return text === null ? null : `${RECOMMENDS}${RULING_DECISION_WORD[decision]} all (when asked): ${text}`;
 }
+// The pick row of a warned dialog (one line before its warning row and the binding last line; it binds nothing). Null for a decision / code that is not in the table.
+export function rulingPickRow(decision, code) {
+  const text = Object.hasOwn(RULING_WHY, decision) && Object.hasOwn(RULING_WHY[decision], code) ? RULING_WHY[decision][code] : null;
+  return text === null ? null : `${PICKS}${RULING_DECISION_WORD[decision]} all (when asked): ${text}`;
+}
 const rulingVariantDecision = (variant) => RULING_VARIANTS[variant].decision;
-// The v2 dialog that carries the recommendation row (decision, code), or null for a pair not in the table: the CLI's only way to pick a variant.
-export function rulingVariantFor(decision, code) {
+// The dialog that carries the recommendation (decision, code), or null for a pair not in the table: the CLI's only way to pick a variant. It issues the v3 dialogs (`warned`: the pick the safety rule
+// refused on an opinion); the v2 ones stay verifiable for asks already issued. A decision that is not Accept has no warned dialog for Accept.
+export function rulingVariantFor(decision, code, { warned = false } = {}) {
   if (typeof decision !== 'string' || typeof code !== 'string') return null;
-  return Object.keys(RULING_VARIANTS).find((id) => RULING_VARIANTS[id].decision === decision && RULING_VARIANTS[id].codes.includes(code)) ?? null;
+  return Object.keys(RULING_VARIANTS).find((id) => id.startsWith('ruling-v3-') && (RULING_VARIANTS[id].warned === true) === (warned === true) && RULING_VARIANTS[id].decision === decision && RULING_VARIANTS[id].codes.includes(code)) ?? null;
 }
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
-export function rulingAsk({ repo, pr, ids, line, variant = RULING_VARIANT_LEGACY }) {
+// The v3 dialogs take the `code` (RULING_WHY) whose text opens the picked option's description, and a warned one also the `warning` cause (RULING_WARNINGS); a missing or foreign one builds nothing.
+export function rulingAsk({ repo, pr, ids, line, variant = RULING_VARIANT_LEGACY, code, warning }) {
   if (typeof variant !== 'string' || !Object.hasOwn(RULING_VARIANTS, variant)) return null;
   const v = RULING_VARIANTS[variant];
-  const label = (key) => (v.recommended === key ? `${RULING_OPTIONS[key].label} (Recommended)` : RULING_OPTIONS[key].label);
+  let lead = '';
+  if (v.why === true || v.warned === true) {
+    if (typeof code !== 'string' || !v.codes.includes(code)) return null;
+    if (v.warned === true && (typeof warning !== 'string' || !Object.hasOwn(RULING_WARNINGS, warning))) return null;
+    lead = `${RULING_WHY[v.decision][code]} ${v.warned === true ? `${RULING_WARNINGS[warning]} ` : ''}`;
+  }
+  const label = (key) => (v.recommended !== key ? RULING_OPTIONS[key].label : `${RULING_OPTIONS[key].label} (${v.warned === true ? "Claude's pick" : 'Recommended'})`);
   const all = (word) => ids.map((id) => `${id}: ${word}`).join(', ');
   return {
     kind: 'ruling', repo, prs: [pr], header: 'Ruling', title: `Your ruling on #${pr}?`, block: line,
-    options: v.order.map((key) => ({ label: label(key), description: RULING_OPTIONS[key].description(ids) })),
+    options: v.order.map((key) => ({ label: label(key), description: `${v.recommended === key ? lead : ''}${RULING_OPTIONS[key].description(ids)}` })),
     actions: Object.fromEntries(v.order.map((key) => [label(key), RULING_OPTIONS[key].word === null ? null : all(RULING_OPTIONS[key].word)])),
     ...(variant === RULING_VARIANT_LEGACY ? {} : { variant }),
   };
@@ -278,8 +315,18 @@ function installedParts(ask, home) {
     const lines = block.split('\n');
     const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
     const decision = rulingVariantDecision(variant);
-    if (decision === null ? rows.length !== 0 : rows.length !== 1 || lines.at(-2) !== rows[0] || !RULING_VARIANTS[variant].codes.some((code) => rulingWhyRow(decision, code) === rows[0])) return null;
-    return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant });
+    const v = RULING_VARIANTS[variant];
+    // A warned dialog (v3) has no recommendation row: its question carries the pick row, then the fixed warning row, then the binding last line; the cause is the table entry the warning row equals.
+    if (v.warned === true) {
+      const picks = lines.filter((l) => l.startsWith(PICKS));
+      const warnings = lines.filter((l) => l.startsWith(WARNING_ROW));
+      const code = v.codes.find((c) => rulingPickRow(decision, c) === picks[0]);
+      const cause = Object.keys(RULING_WARNINGS).find((c) => RULING_WARNINGS[c] === warnings[0]);
+      if (rows.length !== 0 || picks.length !== 1 || warnings.length !== 1 || lines.at(-3) !== picks[0] || lines.at(-2) !== warnings[0] || code === undefined || cause === undefined) return null;
+      return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant, code, warning: cause });
+    }
+    if (decision === null ? rows.length !== 0 : rows.length !== 1 || lines.at(-2) !== rows[0] || !v.codes.some((code) => rulingWhyRow(decision, code) === rows[0])) return null;
+    return rulingAsk({ repo: ask.repo, pr, ids: asked.ids, line: block, variant, code: decision === null ? undefined : v.codes.find((c) => rulingWhyRow(decision, c) === rows[0]) });
   }
   if (ask.kind === 'live-db') {
     const mig = /^Apply migration ([A-Za-z0-9_.-]{1,120}) \(#(\d{1,6})\) to (.+) \(([a-z0-9]{20})\)\?$/.exec(title);
