@@ -194,21 +194,22 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
     lines.push(`Fix scope since the last review: ${verdict}.${typeof baseNote === 'string' ? ` Note: ${asciiLine(baseNote, 500)}.` : ''}`);
   }
   lines.push(...longReviewLines(longReview));
-  const words = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
+  const recWords = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
+  const words = recWords === 'stop and park or split' && splitMovesNothing(open) ? 'stop and park' : recWords; // display only: no split is on offer, so none is recommended (longReview.recommended keeps the value)
   lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), ${splitMovesNothing(open) ? 'park the PR (a split cannot move these fixes: they are already built and stay with the code they fix), ' : 'split the PR (a new PR can take only a part whose accepted fixes are not built yet), '}or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
   return { headline, summary: lines.join('\n') };
 }
 
 // The plain-English block the agent pastes above the closing line, and the one-sentence why. `follow` = deferEligibility's answer; `longReview` = longReviewOf's answer (counted round 6 or
 // later: the last rounds' findings and the blocking-loop flag are added, and a blocking loop changes the recommendation to stop and park or split). The recommendation line opens with
-// exactly one of `Recommended: follow up`, `Recommended: one more round`, `Recommended: stop and park or split`.
+// exactly one of `Recommended: follow up`, `Recommended: one more round`, `Recommended: stop and park or split` (shown as `Recommended: stop and park` when every open fix is already built: a split has nothing to move).
 export function askSummary({ rounds, cost, open, notClean, follow, discard, longReview = null }) {
   const lines = statusLines({ rounds, cost, open, notClean });
   lines.push(...longReviewLines(longReview));
   const words = recommendedWords(follow.eligible ? 'follow-up' : 'extra-round', longReview);
   const noSplit = splitMovesNothing(open);
   if (words === 'stop and park or split') {
-    lines.push(`Recommended: stop and park or split (a dependency-aware split plan, never a carve-out of files)${noSplit ? '; here a split cannot move the open fixes, they are already built and stay with the code they fix, so park' : ''}: the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.`);
+    lines.push(`Recommended: ${noSplit ? 'stop and park (a split cannot move the open fixes: they are already built and stay with the code they fix)' : 'stop and park or split (a dependency-aware split plan, never a carve-out of files)'}: the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.`);
   } else if (follow.eligible) {
     lines.push(`Recommended: follow up. File them as follow-up issues and merge what was reviewed (say "follow up"), or type "extra round". Following up takes out ${plural(discard.count, 'commit')} made since the last review (listed under discard): the fixes and anything else in them.`);
   } else {

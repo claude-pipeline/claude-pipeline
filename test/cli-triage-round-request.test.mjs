@@ -969,7 +969,7 @@ test('round-request longReview: absent below counted round 6; at round 6 it list
   assert.equal(l.json.longReview.blockingLoop, true);
   assert.deepEqual(l.json.longReview.blockingLoopRounds, [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }]);
   assert.match(l.json.summary, /^Blocking loop: yes, each of the last two counted rounds accepted a new BLOCKING item \(round 4: R4-B1; round 5: R5-B1\)\.$/m);
-  assert.match(l.json.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\)/m);
+  assert.match(l.json.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built and stay with the code they fix\): the last two/m); // this world's open fixes are all implemented (#1146)
   assert.ok(['follow-up', 'extra-round'].includes(l.json.recommend), 'the machine value is unchanged');
   assert.equal(l.json.dialogVariant, 'round-v2-park', 'a blocking loop: the dialog recommends stopping and parking, as the summary does');
   assert.match(l.json.why, /unlikely to settle it: stop and park \(a split cannot move the open fixes: they are already built/, 'the why says what the Recommended line says: this world\'s open fixes are all implemented, so no split is offered (#1146)');
@@ -986,7 +986,7 @@ test('round-request longReview: the trip-wire\'s process review shows the same l
   assertExit(r, 1, r.stderr + r.stdout);
   assert.match(r.json.processReview.summary, /^Long review \(this would be counted round 6\)/m);
   assert.match(r.json.processReview.summary, /^Blocking loop: yes/m);
-  assert.match(r.json.processReview.summary, /^Recommended: stop and park or split\. Options: /m);
+  assert.match(r.json.processReview.summary, /^Recommended: stop and park\. Options: .*park the PR \(a split cannot move these fixes/m); // every open fix is built: park, no split (#1146)
   assert.equal(r.json.longReview.blockingLoop, true);
   assert.equal(r.json.longReview.recommended, 'stop and park or split', 'the trip-wire refusal carries the word the normal answer carries');
 });

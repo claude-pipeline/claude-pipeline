@@ -95,12 +95,13 @@ test('process review and askSummary: split is offered only while an open item is
   const ask = { rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop };
   const a = askSummary({ ...ask, open: [item('R1-B1', true)] });
   assert.equal(a.recommended, 'stop and park or split', 'the machine value is unchanged');
-  assert.match(a.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\); here a split cannot move the open fixes/m);
+  assert.match(a.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built/m);
   assert.match(a.why, /stop and park \(a split cannot move the open fixes/);
   assert.doesNotMatch(a.why, /or split the PR/);
   const b = askSummary({ ...ask, open: [item('R1-B1', false)] });
   assert.match(b.why, /stop and park, or split the PR with a dependency-aware plan/);
-  assert.doesNotMatch(b.summary, /here a split cannot move/);
+  assert.match(b.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\): the last two/m);
+  assert.doesNotMatch(b.summary, /cannot move/);
 });
 
 // ---- the CLI -------------------------------------------------------------------------------------------------------
