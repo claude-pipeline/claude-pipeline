@@ -594,3 +594,4 @@ full record.
 - 2026-12-15 · #1533 · Review restore: a restored shortened review copy still matches its completed review (#1458) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 1507 runs (500 high)
 - 2026-12-15 · #1521 · Guard: protect the config scripts folder; checkout-then-push and everyday loop reads no longer refused (#805 #845 #682) · risk high · rounds 7 · arbiter 7 (opus 6) · substitute 1 · awaiting-owner-merge · Codex 7d: 1509 runs (501 high)
 - 2026-12-15 · #1511 · Guard: protect the user config scripts folder that scheduled jobs run (#805) · risk high · rounds 8 · arbiter 8 (opus 7) · needs-human · Codex 7d: 1507 runs (500 high)
+- 2026-12-15 · #1529 · live-db: more invisible characters refused; a look-alike after-deploy marker counts as marked (#1500 #1516 #1502) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · blocked · Codex 7d: 1506 runs (498 high)
