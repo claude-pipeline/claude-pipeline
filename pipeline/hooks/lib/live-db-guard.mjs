@@ -719,7 +719,19 @@ const isInlineProgram = (words, i) => {
 };
 // (#1547: the program text of `perl` / `ruby` `-e|-E` (or a switch cluster ending in it, `-pe`, `-lne`): its words are code, so a `*` in it is no glob that could match a family name
 // (`perl -0pi -e 's/\*\*X/Y/' notes.md`); a family name written in it is still refused, as the docs/cli.md residual says)
-const isScriptText = (words, i) => ['perl', 'ruby'].includes(commandName(words[0])) && /^-[npaslw]*[eE]$/.test(words[i - 1] ?? '');
+// (R1-B1: only an `-e` the interpreter still reads as a switch: after `--` or the first operand (`perl -e … -- -e 'psq?'`) every word is an argument, and a switch that takes a separate
+// value is not known here, so it ends the scan too (the word stays checked); R1-F1: `-0` with its octal digits (`-0pe`, `-0777pe`) is part of the cluster; `-E` is perl's only (ruby's takes an encoding))
+const isScriptText = (words, i) => {
+  const n = commandName(words[0] ?? '');
+  if (n !== 'perl' && n !== 'ruby') return false;
+  const cluster = n === 'perl' ? /^-(?:0[0-7]*|[npaslw])*[eE]$/ : /^-(?:0[0-7]*|[npaslw])*e$/;
+  for (let j = 1; j < i; j += 1) {
+    const w = words[j];
+    if (cluster.test(w)) { if (j + 1 === i) return true; j += 1; continue; }
+    if (w === '--' || w === '-' || !w.startsWith('-')) return false;
+  }
+  return false;
+};
 const NESTED_UNREAD = 'a quoted command string the guard could not read whole';
 const MAX_REPARSE_DEPTH = 2;
 
@@ -1105,7 +1117,7 @@ const PG_DATA = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'which', '
 const PG_DATA_GIT = new Set(['commit', 'grep', 'log', 'show', 'diff', 'status', 'blame', 'ls-files']);
 // (#1547: gh's read-only lookups print what GitHub holds; their words (a `--search` string, a search query) are text sent to GitHub, never a program here)
 const PG_DATA_GH = { issue: ['list', 'view', 'status'], pr: ['list', 'view', 'status'], search: ['issues', 'prs', 'code', 'commits', 'repos'] };
-const ghLookup = (argv) => argv[0] === 'gh' && (PG_DATA_GH[argv[1]] ?? []).includes(argv[2]);
+const ghLookup = (argv) => argv[0] === 'gh' && Object.hasOwn(PG_DATA_GH, argv[1]) && PG_DATA_GH[argv[1]].includes(argv[2]); // (R1-B4: own keys only, `gh toString …`)
 // uniq [INPUT [OUTPUT]]: a second operand is a file it writes (line-writes.mjs reads it the same way); -f / -s / -w and their long spellings (a unique prefix too) take a value; after `--` or the first operand every word is an operand
 const UNIQ_LONG_VAL = ['skip-fields', 'skip-chars', 'check-chars'];
 const uniqWrites = (args) => {
@@ -1745,8 +1757,12 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     if (pgWord(namedProgram(c.argv[0])) || pgWord(namedProgram(typedWords(c)[0] ?? '')) || pgWord(c.argv[0]) || pgWord(typedWords(c)[0] ?? '') || globPg(c.argv[0], 0) || globPg(typedWords(c)[0] ?? '', 0)) return true;
     if (envPg(c)) return true;
     const runs = runsProgram(c); // once per command, not per word
-    const words = [...c.argv, ...typedWords(c)];
-    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && words.some((w, i) => laterPgOpt(w, !(i < c.argv.length && isScriptText(c.argv, i))));
+    // (R1-B5: the typed words carry the same program text: aligned, they are the argv after `cut` prefix words (`PGAPPNAME=docs perl -pe …`); not aligned, they are read on their own)
+    const typed = typedWords(c);
+    const cut = typed.length - c.argv.length;
+    const aligned = cut >= 0 && c.argv.every((w, k) => typed[cut + k] === w);
+    const typedScript = (k) => (aligned ? k >= cut && isScriptText(c.argv, k - cut) : isScriptText(typed, k));
+    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && (c.argv.some((w, i) => laterPgOpt(w, !isScriptText(c.argv, i))) || typed.some((w, k) => laterPgOpt(w, !typedScript(k))));
   });
   const sdb = SDB_TEXT.test(seen);
   if (!token && !sdb) return null;
@@ -1796,7 +1812,7 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     const dataOps = !runs && dataOperands(argv);
     for (const [i, w] of words.entries()) {
       if (i < own.length && isInlineProgram(own, i)) continue;
-      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w, !(i < own.length && isScriptText(own, i)))))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
+      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w, !(i < own.length ? isScriptText(own, i) : !aligned && isScriptText(typed, i - own.length)))))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
     }
   }
   return null;

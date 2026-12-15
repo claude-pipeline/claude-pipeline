@@ -794,8 +794,12 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     'gh pr list --search "pg_dump in:body"',
     "gh search issues 'psql guard' -R o/r",
     "perl -0pi -e 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md",
-    "perl -pe 's/\\*\\*x/y/' notes.md",
-    "ruby -ne 'puts $_ if /\\*\\*x/' notes.md",
+    "perl -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md", // (R1-S1: program texts the old glob check refused)
+    "ruby -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "perl -0pe 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md", // (R1-F1: `-0` and its octal digits in the cluster)
+    "perl -i -0777pe 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md",
+    "PGAPPNAME=docs perl -0pi -e 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md", // (R1-B5: the typed words, which hold the prefix, carry the same program text)
+    'gh toString --help', // (R1-B4: a subcommand named like an Object.prototype key is no lookup, and no crash)
   ]) mustAllow(line);
   for (const line of [
     "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
@@ -804,5 +808,8 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     'PGHOST=prod gh issue list --search psql',
     'gh issue list --search psql && psql -h prod',
     'perl -e 1 && /opt/pg/bin/* -h prod', // a glob in a program position is still read
+    "perl -e 'print join(q{ }, @ARGV)' -- -e 'psq?'", // (R1-B1: after `--` or the first operand an `-e` is an argument, so the word after it is no program text)
+    "perl -e 'print 1' notes.md -e 'psq?'",
+    "ruby -E 'psq?' x.rb", // (ruby's `-E` takes an encoding, not program text)
   ]) mustRefuse(line);
 });

@@ -4326,7 +4326,7 @@ class Parser {
       return emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
     }
     const repeated = new Set(); // (R1-B2: a name assigned twice by the prefixes of ONE command keeps its last value in env, but zsh reads the earlier one in the later (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): collectAssignments makes it unsure)
-    const earlier = {}; // (#1503: the values a repeated name held before its last assignment, for a line of bare assignments only)
+    const earlier = Object.create(null); // (R1-B3: no prototype, `constructor=a constructor=b`; #1503: the values a repeated name held before its last assignment, for a line of bare assignments only)
     for (; i < words.length; i++) {
       const a = assignOf(words[i]);
       if (!a) break;

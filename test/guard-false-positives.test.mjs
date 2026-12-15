@@ -481,6 +481,8 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
   const withTool = fakeFs(GIT_ROOT, { 'tools/gh': '#!/bin/sh\n' }, [...DIRS, 'tools']);
   for (const cmd of ['PATH=./tools:$PATH PATH=$PATH; gh pr checks 1', 'PATH=./tools:$PATH; PATH=$PATH; gh pr checks 1']) assert.equal(gitOf(cmd, withTool).decision, 'deny', cmd);
   assert.equal(gitOf('PATH=/opt/homebrew/bin:$PATH; gh pr checks 1', withTool).decision, 'allow');
+  // R1-B3 (failure caught: the earlier values were kept on a plain object, so a repeated name that is an Object.prototype key threw and the line was "too complex to verify")
+  for (const cmd of ['constructor=a constructor=b; echo ok', 'toString=a toString=b', '__proto__=a __proto__=b; echo ok']) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
   for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
