@@ -278,3 +278,8 @@ allow('dest=report; for stage in build test; do echo >(cat)#123; echo "$dest"; d
 deny('dest=report; for stage in build test; do echo <(echo ok)#123; cp result "$dest"; dest=$stage; done');
 deny('dest=report; for stage in build test; do echo >(cat) #123\necho "$dest"; dest=$stage; done; cp result "$dest"');
 deny('for stage in build test; do echo <(echo ok) # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1440 R1-F1 / R1-B3): the frame pushed for `<(` / `>(` was popped by a case pattern's `)`, so the inner loop of `<(for …; do case …) …;; esac; done)` lost its level (its `done` closed the OUTER loop, a carried name was missed and the protected
+// script was allowed), and a `#` after that pattern `)` was no comment (the apostrophe in `don't` hid the real `done`: a harmless copy refused).
+deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do cat >(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build)# don\'t rebuild\necho ok;; esac); done; dest=$stage; cp result "$dest"');
