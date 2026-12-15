@@ -2,7 +2,7 @@
 // admission lock, before it swaps the pipeline's own files. Since #1525 that is only the install that moves an old-layout `<home>/pipeline` directory to
 // `pipeline-versions/` (a running process would otherwise load later modules from the new copy); once <home>/pipeline is our link into pipeline-versions/, each
 // process keeps its own version's folder and the installer does not scan. The installer and the scheduled run also ask it, when retired version folders exist,
-// whether anything runs before removing one (lib/pipeline-versions.mjs cleanupVersions).
+// whether anything runs before removing one (lib/installer.mjs cleanupVersions).
 // One question: is any review work in flight on this machine? Every signal that says
 // yes is returned as an entry { kind, repo?, pr?, worktree?, sessionId?, detail }; an empty list means nothing is live.
 //   lease          a review lease whose work is IN FLIGHT, or an unreadable one (counts as live)  (lib/review-lease.mjs, judged with `inFlightOnly`: owner decisions

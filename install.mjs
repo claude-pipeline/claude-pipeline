@@ -6,7 +6,7 @@
 // It is idempotent, refuses to overwrite files it did not install, and refuses to run inside a Claude Code
 // session (an agent must not be able to reinstall or remove its own guards) unless PIPELINE_ADMIN=1. "Inside" means
 // CLAUDECODE=1 in the environment OR a Claude Code ancestor process (the variable can be stripped, the parent cannot).
-// Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/pipeline-versions.mjs), so a
+// Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/installer.mjs), so a
 // process still running from the previous install keeps its own files. Old version folders are removed when nothing runs (1 hour) or after 3 days.
 // All decisions live in pipeline/lib/installer.mjs; this file does the disk work, the report and the exit code.
 // PIPELINE_INSTALL_NO_PROBES=1 skips the claude/codex/gh version probes (tests and CI).
@@ -31,7 +31,7 @@ import { hasClaudeCodeAncestor } from './pipeline/lib/claude-ancestry.mjs';
 import { tryAcquire, release } from './pipeline/lib/locks.mjs';
 import { fileProvenance, installedIdentity } from './pipeline/lib/identity.mjs';
 import { ScanDeadline, scanLiveWork } from './pipeline/lib/live-work-scan.mjs';
-import { cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/pipeline-versions.mjs';
+import { cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
 import { LEASE_DIR_ENV, acquireAdmission, releaseAdmission, sweepDeadLeases } from './pipeline/lib/review-lease.mjs';
 import { stacksUninstall } from './pipeline/lib/stacks/uninstall.mjs';
 import { stacksSeam } from './pipeline/lib/stacks/paths.mjs';
@@ -188,7 +188,7 @@ function swapIn(home, unit, staging, { keepOld, ts, warnings }) {
   return backup;
 }
 
-// The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, lib/pipeline-versions.mjs): a process already running keeps
+// The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, pipeline/lib/installer.mjs): a process already running keeps
 // loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
 // and that one swap is the only one with a gap. A link of ours is replaced in one step and its folder is marked retired for the cleanup.
 function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
@@ -329,7 +329,7 @@ function testSwapGate(env) {
 
 // ---- install -----------------------------------------------------------------------------------------------
 
-// Never throws. The live-work scan gets its own short deadline and is asked only when it can change an answer (pipeline-versions.mjs); a scan that fails or
+// Never throws. The live-work scan gets its own short deadline and is asked only when it can change an answer (installer.mjs cleanupVersions); a scan that fails or
 // overruns leaves only the 3-day rule.
 const CLEANUP_SCAN_MS = 30_000;
 function removeOldVersions(home, env) {

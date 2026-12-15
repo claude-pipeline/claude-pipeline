@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
-import { cleanupVersions } from '../pipeline/lib/pipeline-versions.mjs';
+import { cleanupVersions } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,

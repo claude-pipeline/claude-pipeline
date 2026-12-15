@@ -169,7 +169,7 @@ async function verifyInstalled({ home, main, env }) {
 // The scheduled run's cleanup of retired pipeline-versions/ folders (#1525): the live-work scan is asked only when it can change an answer, and a scan that fails or
 // overruns leaves only the 3-day rule.
 async function removeOldVersions({ home, env }) {
-  const { cleanupVersions } = await import('../lib/pipeline-versions.mjs');
+  const { cleanupVersions } = await import('../lib/installer.mjs');
   const { scanLiveWork } = await import('../lib/live-work-scan.mjs');
   return cleanupVersions(home, { scan: () => scanLiveWork({ env, deadlineAt: Date.now() + 30_000 }) });
 }

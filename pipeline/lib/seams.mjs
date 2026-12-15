@@ -28,7 +28,7 @@ export const SEAM_VARS = [
 ];
 export const isInstalledCopy = (dir = pipelineRoot()) => existsSync(path.join(dir, 'INSTALLED.json'));
 
-// The versioned install layout (#1525, lib/pipeline-versions.mjs): the code runs from <home>/pipeline-versions/<id>/ (Node resolves the <home>/pipeline link), and every
+// The versioned install layout (#1525, lib/installer.mjs): the code runs from <home>/pipeline-versions/<id>/ (Node resolves the <home>/pipeline link), and every
 // version folder carries its own INSTALLED.json, so isInstalledCopy stays true there and the seams stay off. The claude-home and the stable <home>/pipeline spelling of a
 // root, for what must outlive one version (a LaunchAgent's program path, the install's manifest).
 export const VERSIONS_DIR = 'pipeline-versions';
