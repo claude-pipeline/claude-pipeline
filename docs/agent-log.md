@@ -592,3 +592,4 @@ full record.
 - 2026-12-15 · #1544 · Guard: a case choice that is the word `case` no longer opens a nested case (#1520) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1502 runs (494 high)
 - 2026-12-15 · #1511 · Guard: protect the user config scripts folder that scheduled jobs run (#805) · risk high · rounds 7 · arbiter 7 (opus 6) · blocked · Codex 7d: 1505 runs (498 high)
 - 2026-12-15 · #1533 · Review restore: a restored shortened review copy still matches its completed review (#1458) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 1507 runs (500 high)
+- 2026-12-15 · #1521 · Guard: protect the config scripts folder; checkout-then-push and everyday loop reads no longer refused (#805 #845 #682) · risk high · rounds 7 · arbiter 7 (opus 6) · substitute 1 · awaiting-owner-merge · Codex 7d: 1509 runs (501 high)
