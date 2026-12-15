@@ -4,10 +4,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 
 export const PLANTED = 'PLANTED-PERSONAL-DATUM';
+// A value whose JSON text escapes it (a quote and a newline): the scanner below finds it only in the decoded value.
+export const PLANTED_ESCAPED = 'PLANTED-QUOTED"DATUM\nSECOND-LINE';
 
 const BODIES = {
   // exits 1 when the text holds PLANTED, saying so on stdout (the hit) and stderr; else 0
   scan: `if (stdin.includes('${PLANTED}')) { process.stdout.write('HIT ${PLANTED}'); process.stderr.write('found ${PLANTED} in the text\\n'); process.exit(1); }`,
+  // exits 1 when the text holds PLANTED_ESCAPED verbatim (a literal pattern: JSON escaping of the same value does not match)
+  literal: `if (stdin.includes(${JSON.stringify('PLANTED-QUOTED"DATUM\nSECOND-LINE')})) process.exit(1);`,
   clean: '',
   crash: "process.kill(process.pid, 'SIGKILL');",
   fail2: 'process.exit(2);',
