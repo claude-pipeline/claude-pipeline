@@ -543,3 +543,4 @@ full record.
 - 2026-12-14 · #1419 · Guard: a plain unquoted heredoc body file and a quoted stderr log name on a loop cd are no longer refused (#1335 #1385) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1430 runs (458 high)
 - 2026-12-14 · #1423 · Guard: a shell set as the Git editor, an unreadable overwritten file and a quoted name in a Git search (#1408 #1334 #1384) · risk high · rounds 1 · arbiter 1 · needs-human · Codex 7d: 1413 runs (453 high)
 - 2026-12-14 · #1415 · Ruling dialog: Claude's pick shows as (Recommended) even after a second review's ACCEPT (#1413) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1410 runs (452 high)
+- 2026-12-15 · #1416 · Guard: a bracketed producer or a second finished pipeline before a Git search is no longer refused (#1366 #1404) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 4) · blocked · Codex 7d: 1269 runs (416 high)
