@@ -291,3 +291,6 @@ allow('dest=report; for stage in build test; do echo <(grep case a)#123; echo "$
 // ARGUMENT must not close a real case early either (the R1-F1 shape: the inner loop keeps its level, so the carried name is still seen).
 allow('dest=report; for stage in build test; do x=$(diff <(grep \\\n  case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
 deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo \\\n esac;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1440 R4-B1): a `\` at the end of a COMMENT is plain text, but the newline after it was refused as a command boundary (the R3-B1 rule), so the real `esac` (and equally a `case`) on the next line was missed, the `<(…)` never closed and the
+// loop's `done` was read at the wrong level (harmless copy refused). The newline that ends a comment is a boundary; a `\<newline>` outside a comment still is none (the rows above).
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
