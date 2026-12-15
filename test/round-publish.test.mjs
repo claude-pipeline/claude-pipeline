@@ -316,6 +316,30 @@ test('publish: a full publish of a hand-edited redacted claim embeds no hash cla
   assert.equal(sameAsPublished({ state: decoded, hash: reviewContentHash(decoded) }, w.state()), false, 'the finalgate equality does not pass for the claim');
 });
 
+test('publish: a restored redacted copy whose PR comment is gone republishes its unchanged rounds and is then the published state (the final gate equality passes) (#1424)', (t) => {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const published = decodeFromComment(w.fake.comments()[0].body);
+  w.edit((s) => { // a fresh checkout: the redacted copy restored from the PR
+    for (const k of Object.keys(s)) delete s[k];
+    Object.assign(s, structuredClone(published));
+  });
+  const gh = JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, 'utf8'));
+  gh.comments = []; // the PR comment is deleted
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(gh));
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.action, 'created');
+  const now = decodeFromComment(w.fake.comments()[0].body);
+  assert.equal(sameAsPublished({ state: now, hash: reviewContentHash(now) }, w.state()), true, 'the local copy hashes as what was written');
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(again.json.action, 'unchanged', 'a retry is not a second write');
+  const shown = w.cli(['state', 'show', '--pr', '7']);
+  assertExit(shown, 0, shown.stdout + shown.stderr);
+  assert.equal(shown.json.source, 'local', 'in sync, not quarantined');
+});
+
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
   const round = (n, reason) => ({ n, toHead: String(n).repeat(40), contentHashAtToHead: String(n).repeat(64), items: [{ id: `R${n}-S1`, title: 't', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason } }] });
   const published = { redacted: true, rounds: [redactRound(round(1, 'old text')), round(2, 'newer text')] };

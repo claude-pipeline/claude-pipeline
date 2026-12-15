@@ -18,7 +18,7 @@ import { EXIT, OutboundScanBlocked } from './cli.mjs';
 import { Fail } from './cmd-common.mjs';
 import { fieldsOfJson } from './github.mjs';
 import { MARKERS, triageComment } from './render.mjs';
-import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
+import { SUPPORTED_STATE_VERSION, decodeFromComment, loadState, newerFormatInComment, saveState } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
 import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
@@ -204,9 +204,24 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
     else if (published.targetId == null && typeof gh.createComment === 'function') r = { ...gh.createComment(pr, body), action: 'created' };
     else r = gh.upsertComment(pr, MARKERS.triage, body);
     result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
+    if (published.state === null || roundsHash(published.state) === roundsHash(chosen.state)) adoptWrittenClaim(root, state, chosen.state);
   }
   writeBaseline(root, pr, baseline);
   return result;
+}
+
+// A local REDACTED copy (restored from the PR) whose rounds were just written under another hash claim (the full path writes none, the stand-in path computes its own) must hash as what the PR now holds, or the
+// final-gate equality can never pass and every retry writes the same comment again. So its claim is made the written one, on disk and in the caller's object (the marker's `stateHash` is read from it).
+// Only a copy that is already `redacted` (a full state has no claim to reconcile), and only when the PR held nothing or the very rounds written (a comment that was deleted, or one written without a claim): a PR that
+// held OTHER rounds under the claimed hash is the hand-set claim of changed rounds, which stays as it is and never equals the PR (the written copy carries none of it).
+function adoptWrittenClaim(root, state, written) {
+  if (state?.redacted !== true) return;
+  const keys = ['fullHash', 'redactedHash'];
+  if (keys.every((k) => state[k] === written[k])) return;
+  const apply = (target) => { for (const k of keys) { if (written[k] === undefined) delete target[k]; else target[k] = written[k]; } };
+  const local = loadState(root, { cleanup: false });
+  if (local?.redacted === true && roundsHash(local) === roundsHash(written)) { apply(local); saveState(root, local); }
+  apply(state);
 }
 
 // The history-loss and stale-publication checks of publishTriage (they throw Fail).
