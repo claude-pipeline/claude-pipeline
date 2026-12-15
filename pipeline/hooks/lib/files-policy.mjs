@@ -4448,8 +4448,8 @@ const gitEditorSub = (argv) => {
   const rest = argv.slice(i + 1);
   // R1-B2 #1435 #1432 (fail closed): commit / tag / notes add|append start no editor only with a real stdin message (`-F -`, `-F-`, `--file=-`, `--file -`) before any `--`, and every other word before it a plain positional or an exact flag-only option below;
   // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check
-  const SAFE_FLAGS = { commit: ['-a', '--all', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force'], notes: ['-f', '--force', '--allow-empty'] };
-  if (SAFE_FLAGS[sub] && (sub !== 'notes' || rest[0] === 'add' || rest[0] === 'append')) {
+  const SAFE_FLAGS = { commit: ['-a', '--all', '-S', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force'], notes: ['-f', '--force', '--allow-empty'] };
+  if (Object.hasOwn(SAFE_FLAGS, sub) && (sub !== 'notes' || rest[0] === 'add' || rest[0] === 'append')) {
     const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
     let fromStdin = false;
     let safe = true;
