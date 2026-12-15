@@ -2324,6 +2324,8 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
     `npm ls; ls ${S}/2026/11/20 -lt`,
     `git log | ls ${S} -lt`,
     `echo 'a b' | ls ${S} -lt`,
+    // R2-B1: a lister named by its absolute path in a system bin folder is the same lister
+    `/bin/ls ${S} -lt`, `/usr/bin/ls ${S} -lt`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `git x; test 1 -lt; ls ${S}`, `git x; test 1 -lt\nls ${S}`, `git x; [ 1 -lt ]; ls ${S}`, `git x; [ 1 -lt\nls ${S}`, `git x; [[ 1 -lt ]]; ls ${S}`,
@@ -2332,6 +2334,8 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
     // R1-B1 / R1-F1: zsh also evaluates the operand of exit, return, break, continue, logout, bye, print -f, repeat and a trap string
     `ls ${S}; exit -lt`, `ls ${S}; return -lt`, `ls ${S}; break -lt`, `ls ${S}; continue -lt`, `ls ${S}; logout -lt`, `ls ${S}; bye -lt`,
     `git status; print -f %d 1 -lt; ls ${S}`, `repeat -lt; do ls ${S}; done`, `trap 'printf %d 1 -lt;' EXIT; ls ${S}`,
+    // R2-B1: only a system bin folder counts as the bare name; a relative or other folder stays no lister, and an absolute test is still no lister
+    `./ls ${S}; exit -lt`, `./ls ${S} -lt`, `/tmp/x/ls ${S} -lt`, `/bin/sub/ls ${S} -lt`, `/usr/bin/test 1 -lt 2; /bin/ls ${S}`,
     // the whitespace form was refused before and stays so on any non-lister line
     `git status; ls -lt ${S}`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
