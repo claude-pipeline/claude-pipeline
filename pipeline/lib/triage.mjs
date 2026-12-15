@@ -895,6 +895,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
           note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
           continue;
         }
+        if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
         if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
       }
       if (!forced && item.secondReview?.decision === 'ACCEPT') { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); } // (no `continue`: R1-F1, the scope checks below may add a second, different cause for the same item)
@@ -925,6 +926,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
       note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
       continue;
     }
+    if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
     if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
     if (isDeferrableAccept(item)) continue;
     if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
@@ -1538,6 +1540,7 @@ const holdWhy = (i) => (!isObject(i.final)
   ? 'it still awaits a ruling'
   : i.final.needsHuman === true ? 'it waits for a human' : 'the judge dismissed it, but a settle test is still possible: run `triage settle` to decide it');
 // -> { level: 'low' | 'high', reasons: [why it is high] }. `files` = the PR's reviewed diff (git.mjs#diffFiles entries); null/undefined = unknown, so high.
+const DIFF_UNKNOWN = 'the reviewed diff is not known';
 export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
   const high = (reason) => ({ level: 'high', reasons: [reason] });
   if (!isObject(item)) return high('not a review item');
@@ -1548,7 +1551,7 @@ export function itemSeverity(item, { state, config, files, baseConfig } = {}) {
   if (item.implementedVia === 'base-merge') return high('its fix was a merge of the default branch');
   const bad = locationProblem(item.file);
   if (bad) return high(bad);
-  if (!Array.isArray(files)) return high('the reviewed diff is not known');
+  if (!Array.isArray(files)) return high(DIFF_UNKNOWN);
   const hits = files.filter((f) => entryPaths(f).includes(item.file));
   if (hits.length === 0) return high(`${asciiLine(item.file, 60)} is not a file of the reviewed diff`);
   if (hits.length > 1) return high(`${asciiLine(item.file, 60)} is ambiguous in the reviewed diff`);

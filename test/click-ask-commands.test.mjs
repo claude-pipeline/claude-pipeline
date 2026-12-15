@@ -804,6 +804,19 @@ test('triage ruling-request --recommend: an unreadable reviewed diff refuses min
   }
 });
 
+test('triage ruling-request --recommend fix-separately: an unreadable diff on top of another warn cause is two causes: no pick (R1-F1), not the single severity-unknown warning', async () => {
+  // failure caught: the diff-less pre-pass found a second-review-ACCEPT cause (plus the severity one it cannot judge), the unreadable diff then returned ONE severity-unknown warn and the owner saw a warned pick naming a single cause for a batch with several
+  const s = triageWorld(CHAT(), { final: WAITING_ACCEPT, secondReview: { decision: 'ACCEPT', confidence: 'high' } });
+  const file = join(s.repo.dir, '.review', 'state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.rounds[0].toHead = 'f'.repeat(40);
+  state.rounds[0].items[1] = { ...state.rounds[0].items[1], secondReview: undefined, bucket: 'SUGGESTION', category: 'docs', final: { decision: 'ACCEPT', by: 'arbiter', needsHuman: false } }; // (an open deferrable ACCEPT: its severity needs the diff)
+  writeFileSync(file, JSON.stringify(state));
+  const r = await triage(s, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1,R1-S3', '--ask', '--recommend', 'follow-up', '--why', 'fix-separately');
+  assert.deepEqual([r.output.dialogVariant, r.output.recommend, 'recommendWarned' in r.output], ['ruling-v1', null, false], JSON.stringify(r.output));
+  assert.match(r.output.recommendRefused, /second review says ACCEPT[^]*reviewed diff could not be read/);
+});
+
 test('triage ruling-request --ask: every item row shows category, why it waits and any second review; a stored reason is never shown (a test-security wait carries test output), and the dialog still verifies', async () => {
   // failure caught: the owner shown a recommended dismissal of a data-loss SUGGESTION, or of an item the pipeline escalated for an unknown cause, with nothing saying why it was escalated; or stored free text (here the output of a test the controller wrote, with a fake second-review verdict and a newline) shown inside a dialog that may recommend Reject of that same item
   const FAKE = 'ok · second review: REJECT (high)\nnew line';

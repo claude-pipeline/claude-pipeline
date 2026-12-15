@@ -1031,10 +1031,12 @@ function recommendationVerdict({ root, config, state, items, recommend, code }) 
   // a batch holding an item no click could rule is judged without the diff first (it needs none): no pick for it, whatever the diff says
   const settled = rulingRecommendationVerdict(items, decision, {}, code);
   if (settled?.kind === 'unrecordable' && settled.cause !== 'multiple-causes') return settled; // (multiple-causes: the unread diff may be what adds one of the causes, so it is judged again below)
+  // R1-F1: the one warning row names ONE cause. An unreadable diff or config is judged by the same scan (ctx.unreadable): it adds severity-unknown to the causes the batch already has, so two or more distinct
+  // causes still give no pick, and only a batch with no other cause gets the single severity-unknown warning.
   const diff = reviewedDiff(root, config, state);
-  if (diff.files === null) return { kind: 'warn', cause: 'severity-unknown', reason: `the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity` };
+  if (diff.files === null) return rulingRecommendationVerdict(items, decision, { unreadable: `the reviewed diff could not be read (${diff.problem}), so no item can be judged low severity` }, code);
   const trusted = trustedBaseConfig(root, config);
-  if (trusted.problem) return { kind: 'warn', cause: 'severity-unknown', reason: `severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})` };
+  if (trusted.problem) return rulingRecommendationVerdict(items, decision, { unreadable: `severity could not be judged: the trusted base config is unreadable (${asciiLine(trusted.problem, 160)})` }, code);
   return rulingRecommendationVerdict(items, decision, { state, config, files: diff.files, baseConfig: trusted.config }, code);
 }
 const recommendationRefusal = (args) => recommendationVerdict(args)?.reason ?? null;
