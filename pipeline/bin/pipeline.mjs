@@ -3,7 +3,7 @@
 // ../commands/<name>.mjs and export `meta` ({summary, usage}) and `run(argv, ctx)`.
 // Loading by file name lets commands be added without touching this dispatcher.
 import { readdirSync, realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { emit, errorResult, EXIT } from '../lib/cli.mjs';
 import { holdReviewLease, isLeasedCommand, readInstalledStamp, releaseHeldLease, settleReviewLease } from '../lib/review-lease-wiring.mjs';
@@ -83,10 +83,22 @@ export async function main(argv = process.argv.slice(2), ctx = {}) {
   }
 }
 
-// Node realpaths import.meta.url but not argv[1], so compare real paths (a symlinked account config folder, macOS /tmp).
+// <versions>/<id>/bin/pipeline.mjs -> <versions> (the versioned install layout, #1525); null for any other file.
+const versionsFolderOf = (file) => {
+  const idDir = dirname(dirname(file));
+  return basename(file) === 'pipeline.mjs' && basename(dirname(file)) === 'bin' && basename(dirname(idDir)) === 'pipeline-versions' ? dirname(idDir) : null;
+};
+
+// Node realpaths import.meta.url but not argv[1], so compare real paths (a symlinked account config folder, macOS /tmp). argv[1] is resolved again HERE: if an update moved the
+// <home>/pipeline link after this process started, it names the NEXT version's copy of this very file while import.meta.url names the one running, which is still this command.
 function isMain() {
   try {
-    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    if (!process.argv[1]) return false;
+    const entry = realpathSync(process.argv[1]);
+    const mine = realpathSync(fileURLToPath(import.meta.url));
+    if (entry === mine) return true;
+    const versions = versionsFolderOf(entry);
+    return versions !== null && versions === versionsFolderOf(mine);
   } catch {
     return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
   }

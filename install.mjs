@@ -31,7 +31,7 @@ import { hasClaudeCodeAncestor } from './pipeline/lib/claude-ancestry.mjs';
 import { tryAcquire, release } from './pipeline/lib/locks.mjs';
 import { fileProvenance, installedIdentity } from './pipeline/lib/identity.mjs';
 import { ScanDeadline, scanLiveWork } from './pipeline/lib/live-work-scan.mjs';
-import { cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
+import { RETIRED_MARK, cleanupVersions, markRetired, pipelineLayout, retiredFolders, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
 import { LEASE_DIR_ENV, acquireAdmission, releaseAdmission, sweepDeadLeases } from './pipeline/lib/review-lease.mjs';
 import { stacksUninstall } from './pipeline/lib/stacks/uninstall.mjs';
 import { stacksSeam } from './pipeline/lib/stacks/paths.mjs';
@@ -198,6 +198,7 @@ function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha 
   const versionDir = uniquePath(path.join(versionsRoot(home), `${(sourceSha ?? 'local').slice(0, 12)}-${ts}`));
   I.renameWithRetry(staging, versionDir);
   let backup = null;
+  let published = false; // the link points at versionDir: while it does, the new folder must not be removed
   try {
     if (layout.kind === 'ours' || layout.kind === 'missing') {
       // The old version folder stays where it is (a process may still run from it), so the owner's edits in it are COPIED to backups/.
@@ -207,6 +208,7 @@ function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha 
         fs.cpSync(layout.dir, backup, { recursive: true });
       }
       switchLink(home, versionDir, { rename: I.renameWithRetry });
+      published = true;
     } else {
       const old = stagingName(home, unit, 'old', ts);
       rm(old);
@@ -217,25 +219,37 @@ function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha 
         try { I.renameWithRetry(old, target); } catch { /* the original error is the one that matters */ }
         throw err;
       }
-      if (keepOld) {
-        fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
-        backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
-        I.renameWithRetry(old, backup);
-      } else {
-        try { rm(old); } catch (err) { warnings.push(`could not remove ${old}: ${err.message}`); }
+      published = true;
+      try {
+        if (keepOld) {
+          fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
+          backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
+          I.renameWithRetry(old, backup);
+        } else {
+          try { rm(old); } catch (err) { warnings.push(`could not remove ${old}: ${err.message}`); }
+        }
+      } catch (err) {
+        // The backup failed after the switch: put the old directory back where it was (the link first), so the failed install leaves nothing changed.
+        try {
+          try { fs.unlinkSync(target); } catch { fs.rmdirSync(target); }
+          I.renameWithRetry(old, target);
+          published = false;
+        } catch { /* the original error is the one that matters; the link still leads to the new folder, which stays */ }
+        throw err;
       }
     }
   } catch (err) {
-    rm(versionDir);
+    if (!published) rm(versionDir);
     throw err;
   }
+  rm(path.join(versionDir, RETIRED_MARK)); // a cleanup that met this folder before the switch may have marked it; the current folder carries none
   if (layout.kind === 'ours') markRetired(layout.dir);
   return backup;
 }
 
-// Removes empty directories from `start` upwards, never the home itself or its skills/ and agents/ dirs.
-function pruneEmptyDirs(start, home) {
-  const stops = new Set([home, path.join(home, 'skills'), path.join(home, 'agents')]);
+// Removes empty directories from `start` upwards, never the home itself, its skills/ and agents/ dirs or the `keep` paths (the pipeline link: on Windows rmdir removes a junction).
+function pruneEmptyDirs(start, home, keep = []) {
+  const stops = new Set([home, path.join(home, 'skills'), path.join(home, 'agents'), ...keep]);
   let dir = start;
   while (!stops.has(dir) && isInside(dir, home)) {
     try { fs.rmdirSync(dir); } catch { return; }
@@ -243,11 +257,11 @@ function pruneEmptyDirs(start, home) {
   }
 }
 
-function removeInstalledFile(home, rel) {
+function removeInstalledFile(home, rel, keep = []) {
   const file = I.fromRel(home, rel);
   if (!I.lexists(file)) return false;
   fs.rmSync(file, { force: true });
-  pruneEmptyDirs(path.dirname(file), home);
+  pruneEmptyDirs(path.dirname(file), home, keep);
   return true;
 }
 
@@ -529,22 +543,30 @@ function doUninstall(ctx) {
 
   const removed = [];
   const layout = pipelineLayout(home);
-  for (const rel of Object.keys(manifest?.files ?? {})) if (removeInstalledFile(home, rel)) removed.push(rel);
-  if (manifest) removeInstalledFile(home, I.MANIFEST_REL);
-  // The versioned layout (#1525): our link and every version folder go. What the owner added to the current version stays, as it does in a real directory: then that folder
-  // and the link stay (reported below) and only the old folders go.
+  // A link that is not ours leads somewhere else (a copy of a home keeps a link into the ORIGINAL home): nothing is read or removed through it. Our own link is never pruned
+  // as an "empty directory" (on Windows rmdir removes a junction even when its target is not empty).
+  const throughForeignLink = (rel) => layout.kind === 'foreign' && (rel === 'pipeline' || rel.startsWith('pipeline/'));
+  const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
+  for (const rel of Object.keys(manifest?.files ?? {})) if (!throughForeignLink(rel) && removeInstalledFile(home, rel, keep)) removed.push(rel);
+  if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
+  // The versioned layout (#1525): our link and every version folder we made go; anything else in pipeline-versions/ stays (and so does the folder). What the owner added to
+  // the current version stays, as it does in a real directory: then that folder and the link stay (reported below) and only the old folders go.
   if (layout.kind === 'ours') {
-    const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
     try {
-      if (holdsOwnFiles) {
-        for (const f of retiredFolders(home)) rm(f.dir);
-      } else {
+      const retired = retiredFolders(home); // asked while the link is still there: it lists nothing without it
+      const ownRoot = fs.lstatSync(versionsRoot(home)).isDirectory();
+      const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
+      for (const f of retired) rm(f.dir);
+      if (!holdsOwnFiles) {
         try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
-        rm(versionsRoot(home));
+        if (ownRoot) {
+          try { fs.rmdirSync(layout.dir); } catch { /* not empty after all: reported below */ }
+          try { fs.rmdirSync(versionsRoot(home)); } catch { /* holds something that is not ours: reported below */ }
+        }
       }
     } catch (err) { warnings.push(`could not remove the old pipeline versions in ${versionsRoot(home)}: ${err.message}`); }
   }
-  for (const left of ['pipeline', ...I.SKILLS.map((s) => `skills/${s}`)]) {
+  for (const left of ['pipeline', ...(layout.kind === 'ours' ? ['pipeline-versions'] : []), ...I.SKILLS.map((s) => `skills/${s}`)]) {
     if (I.lexists(I.fromRel(home, left))) warnings.push(`left ${left}/ in place: it holds files that claude-pipeline did not install`);
   }
   return {

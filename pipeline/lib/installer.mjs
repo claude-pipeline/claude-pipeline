@@ -885,18 +885,26 @@ export function pipelineLayout(home) {
 
 // Creates <home>/pipeline-versions/<name>'s link in place of <home>/pipeline: the switch. POSIX: a temp link beside it renamed over it (atomic: a reader sees the old
 // or the new one, never neither). Windows: a directory junction (no privilege needed), which cannot be renamed over, so the old link is removed first (the same short
-// gap the old swap had). The caller moves a real directory (or a foreign link) out of the way before; `rename` is the installer's retrying rename.
-export function switchLink(home, versionDir, { rename = fs.renameSync, platform = process.platform } = {}) {
+// gap the old swap had; when the new junction cannot be made the old one is put back, so the stable path never stays empty). The caller moves a real directory (or a
+// foreign link) out of the way before; `rename` is the installer's retrying rename, `symlink` a test seam.
+export function switchLink(home, versionDir, { rename = fs.renameSync, platform = process.platform, symlink = fs.symlinkSync } = {}) {
   const link = pipelineLink(home);
   const target = path.resolve(versionDir);
   if (platform === 'win32') {
+    let previous = null;
+    try { previous = fs.readlinkSync(link); } catch { /* nothing there, or not a link */ }
     try { fs.unlinkSync(link); } catch (err) { if (err?.code !== 'ENOENT') { try { fs.rmdirSync(link); } catch { /* the symlink below reports it */ } } }
-    fs.symlinkSync(target, link, 'junction');
+    try {
+      symlink(target, link, 'junction');
+    } catch (err) {
+      if (previous) { try { symlink(previous, link, 'junction'); } catch { /* the original error is the one that matters */ } }
+      throw err;
+    }
     return;
   }
   const tmp = path.join(home, `.pipeline-link-${process.pid}`);
   fs.rmSync(tmp, { force: true });
-  fs.symlinkSync(target, tmp, 'dir');
+  symlink(target, tmp, 'dir');
   try { rename(tmp, link); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
 }
 
@@ -906,13 +914,17 @@ export function markRetired(dir, now = new Date()) {
 }
 
 // Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked }]. Only a real directory with a manifest in it counts as one we made; the
-// current target and anything else (a stray file, a link, a folder without INSTALLED.json) is never listed. A folder with no marker is judged by its own age.
+// current target and anything else (a stray file, a link, a folder without INSTALLED.json) is never listed. A folder with no marker is listed with its own age
+// (marked: false; cleanupVersions starts its clock). Nothing at all unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
+// link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
 export function retiredFolders(home) {
   const root = versionsRoot(home);
+  const layout = pipelineLayout(home);
+  if (layout.kind !== 'ours') return [];
+  try { if (!fs.lstatSync(root).isDirectory()) return []; } catch { return []; }
   let names;
   try { names = fs.readdirSync(root); } catch { return []; }
-  const layout = pipelineLayout(home);
-  const current = layout.kind === 'ours' ? layout.dir : null;
+  const current = layout.dir;
   const out = [];
   for (const name of names) {
     if (!FOLDER_NAME.test(name)) continue;
@@ -920,7 +932,7 @@ export function retiredFolders(home) {
     try {
       const st = fs.lstatSync(dir);
       if (!st.isDirectory() || !fs.statSync(path.join(dir, 'INSTALLED.json')).isFile()) continue;
-      if (current && samePath(canonicalPath(dir), current)) continue;
+      if (samePath(canonicalPath(dir), current)) continue;
       let retiredAt = NaN;
       try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }
       const marked = Number.isFinite(retiredAt);
@@ -932,8 +944,8 @@ export function retiredFolders(home) {
 }
 
 // Removes old version folders. `scan()` answers "is anything running?": it returns the live-work entries (any entry, a scan-error included, means yes) or throws (a deadline,
-// anything: no answer). Retired >= 1 hour ago goes when the scan finds nothing; retired > 3 days ago goes whatever the scan says; a folder with no marker only by its own age
-// (it may be one an install is still putting in). The scan is asked only when it can change an answer. A removal that fails is a warning. -> { removed, kept, warnings }.
+// anything: no answer). Retired >= 1 hour ago goes when the scan finds nothing; retired > 3 days ago goes whatever the scan says; a folder with no marker (its retirement was
+// never recorded, so its own age says nothing about how long ago it stopped being current) gets its marker now and is judged from the next run on. The scan is asked only when it can change an answer. A removal that fails is a warning. -> { removed, kept, warnings }.
 export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } = {}) {
   const result = { removed: [], kept: [], warnings: [] };
   const folders = retiredFolders(home);
@@ -946,8 +958,17 @@ export function cleanupVersions(home, { scan, now = Date.now(), remove = (d) => 
     return quiet;
   };
   for (const f of folders) {
+    if (!f.marked) {
+      try {
+        fs.writeFileSync(path.join(f.dir, RETIRED_MARK), `${new Date(now).toISOString()}\n`);
+      } catch (err) {
+        result.warnings.push(`could not mark the old pipeline version ${f.dir} as retired: ${String(err?.message ?? err).split('\n')[0].slice(0, 200)}`);
+      }
+      result.kept.push(f.name);
+      continue;
+    }
     const old = age(f) > RETIRED_MAX_MS;
-    const gone = old || (f.marked && age(f) >= RETIRED_QUIET_MS && isQuiet());
+    const gone = old || (age(f) >= RETIRED_QUIET_MS && isQuiet());
     if (!gone) { result.kept.push(f.name); continue; }
     try {
       remove(f.dir);
