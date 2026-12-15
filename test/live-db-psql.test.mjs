@@ -207,8 +207,10 @@ test('docker psql file form: descriptor duplicates onto stdout/stderr pass next 
   dockerConfig(null);
   sql(GOOD_FILE);
   const D = 'docker exec -i supabase_db_x psql -X -f -';
-  for (const line of [`${D} < t.sql 2>&1`, `${D} 2>&1 < t.sql`, `${D} < t.sql >&2`, `${D} < t.sql 1>&2`]) mustAllow(line);
-  for (const line of [`${D} < t.sql 2>&1 > out.txt`, `${D} < t.sql &> x`, `${D} < t.sql 2> t.sql`, `${D} < t.sql 0>&1`, `${D} < t.sql 2>&3`, `${D} 2>&1`, `${D} < t.sql >& $'\\x261'`]) mustRefuse(line);
+  // (a tab separator spelled `$'\t'` is ANSI-C quoting on the line, yet the `2>&1` next to it is still a real duplicate)
+  for (const line of [`${D} < t.sql 2>&1`, `${D} 2>&1 < t.sql`, `${D} < t.sql >&2`, `${D} < t.sql 1>&2`, `docker exec -i supabase_db_x psql -X -A -F $'\\t' -f - < t.sql 2>&1`]) mustAllow(line);
+  // (a quoted `&1` after `>&` is a file name, even when a single-quoted `-c '&1'` on the line switches the bare-ampersand scan off)
+  for (const line of [`${D} < t.sql 2>&1 > out.txt`, `${D} < t.sql &> x`, `${D} < t.sql 2> t.sql`, `${D} < t.sql 0>&1`, `${D} < t.sql 2>&3`, `${D} 2>&1`, `${D} < t.sql >& $'\\x261'`, `docker exec -i supabase_db_x psql -X -c '&1' -f - < t.sql >& '&1'`]) mustRefuse(line);
 });
 
 // Catches: a docker psql that is pointed anywhere but the local container's own server, or that changes what runs in the container.

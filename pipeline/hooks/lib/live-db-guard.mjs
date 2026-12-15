@@ -1077,8 +1077,8 @@ function dockerPsqlRefusal(c, x, p) {
     return null;
   }
   if (!interactive) return 'psql reads stdin, so `docker exec` needs `-i` (without it nothing is forwarded)';
-  // (#810: a descriptor duplicate onto stdout / stderr (`2>&1`, `>&2`) cannot change what psql reads; every other redirect, one that writes a file included, stays refused; with ANSI-C quoting on the line `>& $'\x261'` parses like `>&1` but names a file `&1`, so no duplicate is exempt there)
-  const isDup = (r) => x.cmds.ansiC !== true && r.op === '>&' && (r.fd === null || r.fd === undefined || r.fd === 1 || r.fd === 2) && /^&[12]$/.test(r.target ?? '');
+  // (#810: a descriptor duplicate onto stdout / stderr (`2>&1`, `>&2`) cannot change what psql reads; every other redirect, one that writes a file included, stays refused; the parser marks `dup` only on an unquoted literal number, so `>& '&1'` or `>& $'\x261'`, which name a file `&1`, are no duplicate)
+  const isDup = (r) => r.dup === true && r.op === '>&' && (r.fd === null || r.fd === undefined || r.fd === 1 || r.fd === 2) && /^&[12]$/.test(r.target ?? '');
   const inputs = redirects.filter((r) => !isDup(r));
   const only = inputs[0];
   if (inputs.length !== 1 || only.op !== '<' || (only.fd !== null && only.fd !== undefined && only.fd !== 0) || typeof only.target !== 'string') return 'the line must hold exactly one redirect, a plain `<` from a literal file';

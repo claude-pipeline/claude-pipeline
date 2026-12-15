@@ -3414,7 +3414,8 @@ class Parser {
       if (mode === 'file') {
         // >&2 / 2>&1 duplicate a descriptor: the target is recorded as &2 / &1 so it is not mistaken for a file name
         const dup = (rop === '>&' || rop === '<&') && /^(?:[0-9]+|-)$/.test(text);
-        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd });
+        // (`dup` on the record: the word was an unquoted literal number; a quoted / ANSI-C / escaped word that decodes to `&1` names a file, and its target reads the same)
+        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd, ...(dup && q < 0 ? { dup: true } : {}) });
         if (rop === '&>' || rop === '&>>') seg.ampDone = true; // (#529: the words after the target of a `&>` are read differently by the shells, see below)
         if (subs.length && text.startsWith('>(')) seg.outSubs.push(subs); // `cat f > >(bash)`: the substitution's commands read what this command writes
         // Why: `exec 3< f.sh; bash <&3`: a descriptor opened from a file earlier on the line (or a `{fd}<` named one) is read by the shell that gets it as stdin
