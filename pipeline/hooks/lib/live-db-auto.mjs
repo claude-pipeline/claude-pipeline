@@ -33,9 +33,9 @@ const REGISTRY_LOCK_WAIT_MS = 1000; // the longest the final registry check wait
 const REGISTRY_LOCK_POLL_MS = 25;
 export const STEM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere in the query: detection only, the bytes stay exact
-// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, zero-width characters gone), so a marker that looks right is never skipped
+// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped
 const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
-const ZERO_WIDTH_RE = /[\u200B-\u200D\u2060\uFEFF]/g;
+const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
 const markedAfterDeploy = (query) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_RE.test(query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' '));
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;

@@ -775,15 +775,19 @@ test('auto off (flag absent) and execute_sql with the switch on: the go is neede
   assert.deepEqual(hist(on), []);
 });
 
-test('auto: an after-deploy marker written with a Unicode space or a zero-width character between its words is still a marker (#1495)', async (t) => {
+test('auto: an after-deploy marker written with a Unicode space or an invisible format character (zero-width, direction mark, variation selector) between its words is still a marker (#1495)', async (t) => {
   // Failure caught: a marker that looks right to a reviewer but holds NBSP or a zero-width character is not seen as a marker, and the file applies before its code is deployed (the blob id matches, so nothing else stops it).
   const nbsp = String.fromCodePoint(0xa0);
   const ideographic = String.fromCodePoint(0x3000);
   const zeroWidth = String.fromCodePoint(0x200b);
+  const leftToRight = String.fromCodePoint(0x200e);
+  const variationSelector = String.fromCodePoint(0xfe0f);
   const queries = [
     `-- pipeline:${nbsp}apply-after-deploy\n${SQL}`,
     `-- pipeline:${ideographic}apply-after-deploy\n${SQL}`,
     `-- pipeline: apply-${zeroWidth}after-deploy\n${SQL}`,
+    `-- pipeline:${leftToRight}apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply-after-${variationSelector}deploy\n${SQL}`,
   ];
   for (const query of queries) {
     const s = await autoScene(t);
