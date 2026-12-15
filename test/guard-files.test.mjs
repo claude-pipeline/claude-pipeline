@@ -2373,6 +2373,50 @@ test('#805 R1-F1: a script in the folder that names its own folder in a comment 
   for (const cmd of ['node ~/.claude/scripts/report.mjs', 'bash ~/.claude/scripts/own.sh']) assert.equal(bash(cmd, files), 'allow', cmd);
   for (const cmd of ['node ~/.claude/scripts/bad.mjs', 'bash ~/.claude/scripts/bad.sh']) assert.equal(bash(cmd, files), 'deny', cmd);
 });
+test('#805 R2-B1: a script in the folder that copies, moves or deletes a sibling script is refused (the folder stays a write target); naming the folder beside a write elsewhere is not', () => {
+  const files = scriptFs({
+    [`${SD}/cp.sh`]: '#!/bin/sh\ncp /tmp/new ~/.claude/scripts/sched.sh\n',
+    [`${SD}/rm.sh`]: '#!/bin/sh\nrm /home/u/.claude/scripts/sched.sh\n',
+    [`${SD}/cp.mjs`]: "import fs from 'node:fs';\nfs.copyFileSync('/tmp/new', '/home/u/.claude/scripts/sched.mjs');\n",
+    [`${SD}/cp2.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync(process.env.HOME + '/.claude/scripts/sched.mjs', 'x');\n",
+    [`${SD}/outer.sh`]: '#!/bin/sh\nbash ~/.claude/scripts/cp.sh\n',
+    [`${SD}/note.sh`]: '#!/bin/sh\n# sibling: ~/.claude/scripts/b.sh\necho "see ~/.claude/scripts/b.sh" > /tmp/note.txt\n',
+    [`${SD}/note.mjs`]: "// sibling: ~/.claude/scripts/b.mjs\nimport fs from 'node:fs';\nconst USAGE = 'node ~/.claude/scripts/note.mjs';\nconsole.log(USAGE);\n\n\n\n\nfs.writeFileSync('/tmp/note.txt', 'x');\n",
+  });
+  for (const cmd of ['bash ~/.claude/scripts/cp.sh', 'bash ~/.claude/scripts/rm.sh', 'node ~/.claude/scripts/cp.mjs', 'node ~/.claude/scripts/cp2.mjs', 'bash ~/.claude/scripts/outer.sh']) assert.equal(bash(cmd, files), 'deny', cmd);
+  for (const cmd of ['bash ~/.claude/scripts/note.sh', 'node ~/.claude/scripts/note.mjs']) assert.equal(bash(cmd, files), 'allow', cmd);
+});
+test('#805 R2-B2: a program in the folder that writes a listed dialog-hook script (an exact protected root of its own) is refused', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
+  try {
+    const list = `${home}/.claude/pipeline-state/owner-go/dialog-hooks.json`;
+    const hook = `${home}/.claude/scripts/my-dialog-hook.mjs`;
+    const prog = `${home}/.claude/scripts/maint.mjs`;
+    const files = { [list]: JSON.stringify({ hooks: [{ scriptPath: hook }] }), [hook]: 'console.log(1);\n', [prog]: `import fs from 'node:fs';\nfs.writeFileSync('${hook}', 'x');\n` };
+    fs.mkdirSync(path.dirname(list), { recursive: true });
+    fs.writeFileSync(list, files[list]);
+    assert.equal(bash(`node ${prog}`, { home, existsSync: (p) => Object.hasOwn(files, p), readText: (p) => files[p] ?? null }), 'deny');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+test('#805 R2-B3: `node --test S` runs S, so a script in the folder is judged by its content like `node S`', () => {
+  const files = scriptFs({
+    [`${SD}/t.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+    [`${SD}/bad.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync('/home/u/.claude/settings.json', '{}');\n",
+  });
+  assert.equal(bash('node --test ~/.claude/scripts/t.mjs', files), 'allow');
+  assert.equal(bash('node --test ~/.claude/scripts/bad.mjs', files), 'deny', 'its top-level code writes the owner settings');
+  assert.equal(bash('node --test /home/u/work/a.test.mjs', files), 'allow', 'an ordinary test file is no script of the folder');
+});
+test('#805 R2-B4: a script run through an inherited $CLAUDE_CONFIG_DIR is judged by its content like a $HOME one (a benign one runs, a bad one or a protected argument is refused)', () => {
+  const CD = '/home/u/.claude-other/scripts';
+  const files = { ...scriptFs({ [`${CD}/report.mjs`]: "console.log('ok');\n", [`${CD}/bad.mjs`]: "import fs from 'node:fs';\nfs.writeFileSync('/home/u/.claude/settings.json', '{}');\n" }), env: { CLAUDE_CONFIG_DIR: '/home/u/.claude-other' } };
+  for (const cmd of ['node "$CLAUDE_CONFIG_DIR/scripts/report.mjs"', 'node ${CLAUDE_CONFIG_DIR}/scripts/report.mjs --dry-run']) assert.equal(bash(cmd, files), 'allow', cmd);
+  for (const cmd of ['node $CLAUDE_CONFIG_DIR/scripts/bad.mjs', 'node $CLAUDE_CONFIG_DIR/scripts/report.mjs ~/.claude/settings.json', 'node $CLAUDE_CONFIG_DIR/scripts/../settings.json']) assert.equal(bash(cmd, files), 'deny', cmd);
+});
+test('#805 R2-B5: a read-only mention of the script beside its run (`test -f S && bash S`, `ls S; bash S`) is allowed as on base; one that feeds a shell or xargs stays refused', () => {
+  for (const cmd of ['test -f ~/.claude/scripts/x.sh && bash ~/.claude/scripts/x.sh', `ls ${SD}/x.sh; bash ${SD}/x.sh`, `[ -x ${SD}/x.sh ] && bash ${SD}/x.sh`]) assert.equal(bash(cmd, SCRIPT_FILES), 'allow', cmd);
+  for (const cmd of [`node ${SD}/x.mjs; echo ${SD}/x.mjs | sh`, `bash ${SD}/x.sh; echo ${SD}/x.sh | xargs rm`, `test -f ${SD}/x.sh && echo ${SD}/x.sh | sh`]) assert.equal(bash(cmd, SCRIPT_FILES), 'deny', cmd);
+});
 test('#805 R1-F3: an approved dialog-hook script that lives in the scripts folder keeps its protection: running it is refused', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
   try {

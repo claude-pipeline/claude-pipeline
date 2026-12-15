@@ -79,6 +79,16 @@ const PROTECTED_REL = [
 // every other protected root (settings.json ...) still counts. True when `r` is a scripts folder that holds the judged script `own`.
 const ownScriptsRoot = (own, r, platform) => typeof own === 'string' && posix.basename(r) === 'scripts' && insideStrict(own, r, platform);
 
+// cp #805 R2-B3: `node --test S` RUNS S (its top-level code), but scriptFileOf reads `--test` as an inline flag (pinned for ordinary test files: `node --test test/a.test.mjs` is no script run to judge). For a file in a protected scripts folder
+// alone it is read as `node S`: the record scriptFileOf gives for that run, or null.
+function nodeTestInScripts(argv, raw, line, ctx) {
+  if (argv.length < 3 || !['node', 'nodejs'].includes(posix.basename(String(argv[0]))) || argv[1] !== '--test') return null;
+  const sf = scriptFileOf([argv[0], ...argv.slice(2)], raw, line);
+  if (!sf || sf.kind !== 'interp' || sf.ambiguous || sf.unresolvable || typeof sf.file !== 'string') return null;
+  const e = expandRefs(sf.file, ctx);
+  return ctx.lexRoots.some((r) => posix.basename(r) === 'scripts' && insideStrict(e, r, ctx.platform)) ? sf : null;
+}
+
 // The directories that hold them. Writing INTO them is fine (history, projects, CLAUDE.md, other skills), but
 // replacing, deleting, moving or running a repo command in them reaches the protected files, so for a
 // non-read-only command a word that IS one of these (exactly, not a child) counts as a protected reference.
@@ -299,7 +309,7 @@ function makeCtx(opts) {
     ...protectedRoots(homePosix),
     ...configRoots({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative }),
     ...listedDialogScripts(base, (f) => (api.existsSync(f) ? defaultReadText(f) : null)), // (the real file, not opts.readText: a test's fake reader is a script-read counter and clock; no stat where the caller fakes the file system and has no such file: on macOS a stat under /home stalls on autofs)
-  ]).filter((r) => !ownScriptsRoot(opts._ownScript, r, platform));
+  ]);
   const lexAncestors = ANCESTOR_REL.map((r) => `${base}/${r}`);
   const roots = unique([...withWindowsAliases(lexRoots, homePosix, platform), ...lexRoots.map((r) => realResolve(r, api))]);
   const ancestors = unique([...withWindowsAliases(lexAncestors, homePosix, platform), ...lexAncestors.map((r) => realResolve(r, api))]);
@@ -5365,11 +5375,11 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
     }
     return null;
   }
-  return judgeScriptText(text, sf, abs, dir, ctx, opts);
+  return judgeScriptText(text, sf, abs, dir, ctx, opts, true); // (the one real file at `abs`, read as it is: the only text the own-folder reading below may apply to)
 }
 
 // The text of a script file (as read, or as the line writes it), judged by what kind of file it is.
-function judgeScriptText(text, sf, abs, dir, ctx, opts) {
+function judgeScriptText(text, sf, abs, dir, ctx, opts, own = false) {
   countScript(ctx.budget); // every script read and judged counts, named or candidate: the work multiplies with each level
   if (sf.kind === 'scan') {
     // text a command rewrites on its way to a shell (sed, awk, base64 ...) is computed at run time: a file that names a protected file or switch is refused
@@ -5402,15 +5412,29 @@ function judgeScriptText(text, sf, abs, dir, ctx, opts) {
     }
   }
   if (kind === 'shell') {
-    const r = evaluateBashForFiles(text, { ...opts, cwd: dir, _ownScript: abs, _depth: (opts._depth ?? 0) + 1, _cdpath: opts._cdpath === true || ctx.cdpath === true, _startup: ctx.startup, ...(sf.runsAsScript && sf.freshBash ? { _bashState: undefined } : {}), ...(sf.runsAsScript ? { _selfBash: abs, _selfZero: abs, _selfAbs: isAbs(expandRefs(String(sf.file), ctx)), _selfDirLit: selfDirLiteral(expandRefs(String(sf.file), ctx), ctx.cdpath), _selfZsh: sf.kind === 'exec' ? posix.basename(SHEBANG_PROGRAM.exec(text.split('\n', 1)[0])?.[1] ?? '') === 'zsh' : sf.runShell === 'zsh' } : {}) });
+    const r = evaluateBashForFiles(text, { ...opts, cwd: dir, _depth: (opts._depth ?? 0) + 1, _cdpath: opts._cdpath === true || ctx.cdpath === true, _startup: ctx.startup, ...(sf.runsAsScript && sf.freshBash ? { _bashState: undefined } : {}), ...(sf.runsAsScript ? { _selfBash: abs, _selfZero: abs, _selfAbs: isAbs(expandRefs(String(sf.file), ctx)), _selfDirLit: selfDirLiteral(expandRefs(String(sf.file), ctx), ctx.cdpath), _selfZsh: sf.kind === 'exec' ? posix.basename(SHEBANG_PROGRAM.exec(text.split('\n', 1)[0])?.[1] ?? '') === 'zsh' : sf.runShell === 'zsh' } : {}) });
     return r.decision === 'deny' ? deny(`the script ${sf.file} would run: ${r.reason}`) : null;
   }
   // program text in another language: the admin switch, the hook switch, or a write next to a protected path
   if (variantsOf(text).some((t) => setsAdmin(t, ctx.platform) || hasDisableAll(t))) return deny(`the program ${sf.file} sets PIPELINE_ADMIN or mentions disableAllHooks; only the owner may switch the pipeline guard off`);
-  // cp #805 R1-F1: the scripts folder that holds this program is no protected reference in its own text (a usage comment, a sibling's path, its own log beside it): its spellings are read as a plain name here, unless a `..` follows
-  // in the same word (`<folder>/../settings.json` still names that file). Every other protected root (settings.json ...) counts as always. (A shell script is judged the same way through makeCtx: `_ownScript`.)
-  const ownRoot = ctx.lexRoots.find((r) => ownScriptsRoot(abs, r, ctx.platform));
-  const ptext = ownRoot ? text.replace(new RegExp(`(?<![\\w.-])(?:${escapeRe(`${posix.basename(posix.dirname(ownRoot))}/scripts`)}|\\$\\{?CLAUDE_CONFIG_DIR\\}?/scripts)(?=/|['"\`\\s)\\]},;]|$)(?![^\\s'"\`]*\\.\\.)`, 'g'), '_own_scripts_') : text;
+  // cp #805 R1-F1 / R2-B1: for the ONE real script file `abs` (own: never a joined or line-written text), the scripts folder that holds it is a plain name where the text only MENTIONS it (a usage comment or string, its own path),
+  // unless a `..` follows in the same word (`<folder>/../settings.json` still names that file). It stays a protected path on a line that writes, or within three lines after one (a call split over lines), and a listed dialog hook
+  // inside the folder is never read as a name. Every other protected root (settings.json ...) counts as always. (A shell script needs none of this: its words are judged by the shell rules, where the folder stays a write target.)
+  const ownRoot = own === true ? ctx.lexRoots.find((r) => ownScriptsRoot(abs, r, ctx.platform)) : undefined;
+  let ptext = text;
+  if (ownRoot) {
+    const nameRe = new RegExp(`(?<![\\w.-])(?:${escapeRe(`${posix.basename(posix.dirname(ownRoot))}/scripts`)}|\\$\\{?CLAUDE_CONFIG_DIR\\}?/scripts)(?=/|['"\`\\s)\\]},;]|$)(?![^\\s'"\`]*\\.\\.)`, 'g');
+    const listedHooks = ctx.lexRoots.filter((r) => r !== ownRoot && insideStrict(r, ownRoot, ctx.platform)).map((r) => r.slice(ownRoot.length));
+    const lines = text.split('\n');
+    ptext = lines.map((line, i) => {
+      if (!line.includes('scripts')) return line;
+      if (!/^\s*(?:\/\/|#|\/?\*)/.test(line) && writeHintIn(lines.slice(Math.max(0, i - 3), i + 1).join('\n'), interp, sf.file)) return line;
+      return line.replace(nameRe, (m, ...a) => {
+        const tail = line.slice(a[a.length - 2] + m.length);
+        return listedHooks.some((h) => tail.startsWith(h) && /^(?:['"`\s)\]},;]|$)/.test(tail.slice(h.length))) ? m : '_own_scripts_';
+      });
+    }).join('\n');
+  }
   const m = makeMatchers(ctx);
   // (#190 case 5: scanning a script's text brace-expands it, and above 5,000 characters braceExpand sets ctx.dynamic, which means "THE LINE's scan was skipped"
   // to the rule at the end of the evaluation. A script's size is no fact about the line: the flag is kept as it was, so a trusted CLI call next to a long
@@ -6231,17 +6255,17 @@ function evaluateBashForFilesFrame(command, opts) {
   // Not covered, refused as before: a run by a relative path from inside the folder (`cd ~/.claude/scripts && node x.mjs`: the working directory is then a protected one and no word shows which file runs, so every command on
   // the line would need cwd trust); Windows and PowerShell (drive-letter and backslash spellings are read by other rules, and no test pins them here: the over-denial stays on the safe side).
   const scriptRoots = ctx.lexRoots.filter((r) => posix.basename(r) === 'scripts');
-  const HOME_SPELLING = /^(?:~|\$HOME|\$\{HOME\})(?=\/)/;
+  const HOME_SPELLING = /^(?:~|\$HOME|\$\{HOME\}|\$CLAUDE_CONFIG_DIR|\$\{CLAUDE_CONFIG_DIR\})(?=\/)/;
   const PLAIN_ABS = /^(?:\/[A-Za-z0-9_.@+-]+)+$/;
   const plainEnv = (env) => Object.entries(env ?? {}).every(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !SPECIAL_NAMES.has(k) && !SPECIAL_FAMILIES.test(k) && !/^(?:PYTHON|PERL|RUBY|PHP|DENO|BUN)/.test(k) && /^[\w@%+=:,./~-]*$/.test(String(v)));
   const scriptRunText = (c) => {
     if (!scriptRoots.length || ctx.platform === 'win32' || ctx.shell === 'powershell' || c.argv.length === 0 || !plainEnv(c.env)) return null;
-    const lit = (w) => { if (!HOME_SPELLING.test(w)) return w; const e = expandRefs(w, ctx); return e === ctx.homePosix + w.slice(w.indexOf('/')) ? e : w; }; // (only when the line leaves $HOME alone)
+    const lit = (w) => { if (!HOME_SPELLING.test(w)) return w; const e = expandRefs(w, ctx); const root = w.includes('CLAUDE_CONFIG_DIR') ? configDirOf(ctx.env, ctx.homePosix) : ctx.homePosix; return root && e === root + w.slice(w.indexOf('/')) ? e : w; }; // (only when the line leaves $HOME, or an inherited $CLAUDE_CONFIG_DIR, alone)
     const argv = c.argv.map(lit);
     if (['source', '.'].includes(baseOf(argv[0]))) return null;
-    const sf = scriptFileOf(argv, c.raw, raw);
-    // (`node --check S`, `node --test S` and `bash -n S` are read by scriptFileOf as running no file of the guard's to judge (parse only, the test runner): the operand is the one word after the option, as on base)
-    const parseOnly = !sf && argv.length === 3 && ((['node', 'nodejs'].includes(baseOf(argv[0])) && ['--check', '-c', '--test'].includes(argv[1])) || (['bash', 'sh', 'zsh', 'dash'].includes(baseOf(argv[0])) && argv[1] === '-n'));
+    const sf = scriptFileOf(argv, c.raw, raw) ?? nodeTestInScripts(argv, c.raw, raw, ctx);
+    // (`node --check S` and `bash -n S` are read by scriptFileOf as running no file of the guard's to judge (parse only, the test runner): the operand is the one word after the option, as on base)
+    const parseOnly = !sf && argv.length === 3 && ((['node', 'nodejs'].includes(baseOf(argv[0])) && ['--check', '-c'].includes(argv[1])) || (['bash', 'sh', 'zsh', 'dash'].includes(baseOf(argv[0])) && argv[1] === '-n'));
     if (!parseOnly && (!sf || sf.ambiguous || sf.unresolvable || sf.candidate || sf.joined)) return null;
     const i = parseOnly ? 2 : sf.kind === 'exec' ? 0 : argv.indexOf(sf.file, 1);
     if (i < 0 || (!parseOnly && argv[i] !== sf.file) ||!(c.raw ?? '').replace(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*/, '').startsWith(c.argv[0])) return null; // (written plainly: its text starts with its first word)
@@ -6266,6 +6290,14 @@ function evaluateBashForFilesFrame(command, opts) {
     }
     if (!clean || accounted !== occurs(raw, t)) continue;
     scriptOperands.push(t);
+    // cp #805 R2-B5: a read-only mention of the operand (`test -f S && bash S`, `ls S; bash S`) is masked like the run's own, or it would stay a protected reference that makes the shell rule below refuse `bash S`.
+    // A mention in a pipeline (`echo S | sh`, `echo S | xargs rm`: it feeds, or is fed by, the next command) stays a reference.
+    for (const c of cmds) {
+      if (useCmds.has(c) || !(c.raw ?? '').includes(t) || c.sep === '|' || cmds[cmds.indexOf(c) + 1]?.sep === '|') continue;
+      const p = prose.get(c);
+      p.values.push(t);
+      c.argv.forEach((w, j) => { if (j > 0 && w === t) p.drop.add(j); });
+    }
     for (const { c, i } of uses) { const p = prose.get(c); p.values.push(t); if (i > 0) p.drop.add(i); else scriptSlot0.add(c); }
   }
   const scanRaw = proseValues.length ? maskProse(raw, proseValues) : raw; // (a script operand stays in it: the line's other rules read the whole text; only step 5's protected-reference scan masks it, see protectedInRaw)
@@ -6530,7 +6562,7 @@ function evaluateBashForFilesFrame(command, opts) {
       markBound(c);
       for (const k of held) { if (ctx.unknownVars.has(k)) spanAdded.delete(k); else ctx.unknownVars.add(k); }
       if (splicesOptions(c.argv)) { const v = judgeSplices(c, sdirsNow(), ctx, withLineVars(opts, c)); if (v) return v; }
-      const sf0 = scriptFileOf(c.argv, c.raw, raw);
+      const sf0 = scriptFileOf(c.argv, c.raw, raw) ?? nodeTestInScripts(c.argv, c.raw, raw, ctx);
       // Why: superpowers' task-brief runs `"${BASH:-bash}" "$(cd "$(dirname "$0")" && pwd)/sdd-workspace"`, and is run as `S=…/scripts; bash $S/task-brief`. The operand right
       // after the shell, built from the judged script's own directory or only from names the line set, is no option in either reading (its value, or the word as written when
       // quotes kept it literal), so the shell is no login shell reading ~/.bash_profile: the startup files are those of `bash FILE`. The own-directory path is also judged as a
