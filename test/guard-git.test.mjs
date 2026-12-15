@@ -42,6 +42,7 @@ function evaluate(command, o = {}) {
       if (o.labelsByNum) return o.labelsByNum[n] ?? [];
       return o.labels ?? [];
     },
+    ...(o.remoteGuess && { remoteGuess: o.remoteGuess }), // (#845)
     readText: o.readText ?? (() => null),
     pathExists: o.pathExists ?? (() => false),
     ...(o.env && { env: o.env }),
@@ -2363,6 +2364,54 @@ test('#789: a one-operand git checkout leaves the branch unknown; git switch and
   for (const c of ['git checkout /work/repo/README.md && git push origin HEAD', 'git checkout ~/notes.txt && git push origin HEAD']) {
     assert.equal(evaluate(c, { branch: 'agent/topic', labels: [] }).decision, 'allow', c);
   }
+});
+
+// #845: git's own reading of a one-word `git checkout NAME`: a branch made earlier on the line, or the guess that makes a local branch from the one remote that holds it. Failure caught: both
+// lines of the issue (`fetch && checkout agent/x && merge origin/main && push origin HEAD`, `branch agent/x && checkout agent/x && push -u origin HEAD`) were refused as "cannot determine the current branch".
+test('#845: a checkout of a made or remote-only branch becomes that branch; main, two remotes, --no-guess and a file of that name stay unknown', () => {
+  const guess = { branch: 'main', labels: [], remoteGuess: (dir, name) => name !== 'two' };
+  for (const c of ['git fetch origin && git checkout agent/x && git merge origin/main && git push origin HEAD', 'git fetch origin && git checkout agent/x && git push -u origin HEAD']) assert.equal(evaluate(c, guess).decision, 'allow', c);
+  for (const c of ['git branch agent/x && git checkout agent/x && git push -u origin HEAD', 'git branch agent/x origin/agent/x && git checkout agent/x && git push origin HEAD']) assert.equal(evaluate(c, { branch: 'main', labels: [] }).decision, 'allow', c);
+  // deny twins: the guessed or made name is the protected branch; the name is on two remotes (the lookup says no); --no-guess; a file of that name; a made branch that may not exist (`;`); a start on origin/main tracks it
+  for (const [c, o] of [
+    ['git checkout main && git push origin HEAD', { ...guess, branch: 'agent/x' }],
+    ['git branch main && git checkout main && git push origin HEAD', { branch: 'agent/x', labels: [] }],
+    ['git checkout two && git push origin HEAD', guess],
+    ['git checkout --no-guess agent/x && git push origin HEAD', guess],
+    ['git checkout agent/x && git push origin HEAD', { ...guess, pathExists: (p) => p.endsWith('/agent/x') }],
+    ['git -c checkout.guess=false checkout agent/x && git push origin HEAD', guess],
+    ['git config checkout.guess false && git checkout agent/x && git push origin HEAD', guess],
+    ['git branch agent/x; git checkout agent/x; git push origin HEAD', { branch: 'main', labels: [] }],
+    ['git branch agent/x origin/main && git checkout agent/x && git push', { branch: 'main', labels: [], pushDest: 'origin/main' }],
+    ['git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }],
+  ]) assert.equal(evaluate(c, o).decision, 'deny', c);
+  assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
+});
+
+// #845: the real lookup, on real repositories. Failure caught: a guess accepted for a branch that is local, on two remotes, or behind checkout.guess=false would read as that branch when git does something else.
+test('#845: realGitWiring remoteGuess follows git: one remote, defaultRemote, local branch, checkout.guess', async () => {
+  const { realGitWiring } = await import('../pipeline/hooks/lib/git-wiring.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'guard-guess-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { env, stdio: 'pipe' });
+  try {
+    const work = join(root, 'work');
+    execFileSync('git', ['init', '-q', work], { env });
+    g(work, 'commit', '-q', '--allow-empty', '-m', 'x');
+    for (const r of ['origin', 'other']) { execFileSync('git', ['init', '-q', '--bare', join(root, r)], { env }); g(work, 'remote', 'add', r, join(root, r)); }
+    for (const [r, b] of [['origin', 'solo'], ['origin', 'both'], ['other', 'both']]) g(work, 'push', '-q', r, `HEAD:refs/heads/${b}`);
+    g(work, 'fetch', '-q', '--all');
+    g(work, 'branch', 'localonly', 'origin/solo');
+    const guess = (n) => realGitWiring().remoteGuess(work, n, {});
+    assert.equal(guess('solo'), true, 'on exactly one remote');
+    assert.equal(guess('both'), false, 'on two remotes, no defaultRemote');
+    assert.equal(guess('nowhere'), false);
+    assert.equal(guess('localonly'), false, 'a local branch: no guess');
+    g(work, 'config', 'checkout.defaultRemote', 'other');
+    assert.equal(guess('both'), true, 'defaultRemote holds it');
+    g(work, 'config', 'checkout.guess', 'false');
+    assert.equal(guess('solo'), false, 'checkout.guess=false');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 // #529: dash / Debian sh / ash read `A && B &>f` as `A && B &` (a background job) and then `>f`; bash / zsh / ksh read a redirect. What a command of such a span changed (the directory, a branch, a variable) is

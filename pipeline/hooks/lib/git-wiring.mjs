@@ -45,6 +45,32 @@ export function realGitWiring() {
     return r.code === 0 && dest ? dest : null;
   };
 
+  // #845: would `git checkout NAME` (no such local branch, not a path) create NAME from a remote-tracking branch? Git's guess: NAME on exactly one remote (or on checkout.defaultRemote), checkout.guess not false.
+  // A lookup that is cut off throws (a GuardLimit); any other failure answers false: the branch stays unknown.
+  const remoteGuess = (dir, name, { gitDir, leftMs } = {}) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes('..') || /[./]$/.test(name) || name.endsWith('.lock')) return false;
+    const git = (args) => {
+      const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(LOOKUP_TIMEOUT_MS, leftMs) });
+      if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
+      return r;
+    };
+    let defaultRemote = '';
+    for (const l of git(['config', '--get-regexp', '^checkout\\.(guess|defaultremote)$']).stdout.split(/\r?\n/)) {
+      const [k, ...v] = l.trim().split(/\s+/);
+      if (k === 'checkout.guess' && /^(false|no|off|0)$/i.test(v.join(' '))) return false;
+      if (k === 'checkout.defaultremote') defaultRemote = v.join(' ');
+    }
+    const list = git(['remote']);
+    if (list.code !== 0) return false;
+    const remotes = list.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 50);
+    const refs = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`, ...remotes.map((r) => `refs/remotes/${r}/${name}`)]);
+    if (refs.code !== 0) return false;
+    const got = new Set(refs.stdout.split(/\r?\n/).map((s) => s.trim()));
+    if (got.has(`refs/heads/${name}`)) return false;
+    const on = remotes.filter((r) => got.has(`refs/remotes/${r}/${name}`));
+    return on.length === 1 || (defaultRemote !== '' && on.includes(defaultRemote));
+  };
+
   // throws when the lookup fails, so the policy denies instead of guessing
   const issueLabels = (n, repoArgs = [], cwd, { leftMs } = {}) => {
     const r = gh(['issue', 'view', String(n), ...repoArgs, '--json', 'labels', '-q', '.labels[].name'], { cwd, timeoutMs: boundedTimeout(LOOKUP_TIMEOUT_MS, leftMs) });
@@ -53,7 +79,7 @@ export function realGitWiring() {
     return r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   };
 
-  return { currentBranch, pushDestination, issueLabels };
+  return { currentBranch, pushDestination, remoteGuess, issueLabels };
 }
 
 // #58: what the git policy asks before a direct merge (`gh pr merge`, the repo's merge command, auto-merge through the API).

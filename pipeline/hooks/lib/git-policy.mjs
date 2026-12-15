@@ -630,7 +630,10 @@ function parseGitGlobal(argv, dir, env, ctx) {
 }
 
 // checkout / switch: which branch is the directory on afterwards?
-function trackSwitch(sub, args, d, ctx) {
+// #845: a branch name safe to look up and to compare (git's own rules, narrowed: no glob, no `..`, no trailing `/`, `.` or `.lock`)
+const SAFE_BRANCH = (n) => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(n) && !n.includes('..') && !n.includes('//') && !/[./]$/.test(n) && !n.endsWith('.lock');
+const madeKey = (d, n) => `${d}\0made\0${n}`; // (a branch made earlier on the line: an entry of ctx.branches, so every rule that forgets a doubtful change forgets it too)
+function trackSwitch(sub, args, d, ctx, g) {
   const isSwitch = sub === 'switch';
   const createShort = isSwitch ? 'cC' : 'bB';
   const { flags, positionals } = parseOpts(args, {
@@ -654,6 +657,16 @@ function trackSwitch(sub, args, d, ctx) {
     // (a path spelling cannot be a ref name: `.`, `..`, `./x`, `../x`, a trailing `/`, a leading `/` (absolute) or `~/` (the shell makes it absolute); --ours / --theirs never switch: a path restore, the branch stays)
     if (/^\.{1,2}(\/|$)/.test(x) || x.endsWith('/') || x.startsWith('/') || x.startsWith('~/') || flags.some((f) => !f.short && (f.name === 'ours' || f.name === 'theirs'))) return;
     // (#789: a one-operand checkout restores a file or switches, and only git knows which: the branch is unknown, with a hint for the push denial)
+    // #845: git's own reading of `checkout NAME`: a branch made earlier on this line is a local branch (a ref wins over a file of that name); else the guess: no local branch, exactly one remote
+    // (or checkout.defaultRemote) holds it, nothing of that name in the worktree (git's check_filename), no --no-guess and no checkout.* setting changed here. A guess is created from <remote>/NAME and tracks NAME.
+    const made = d === null ? undefined : ctx.branches.get(madeKey(d, x));
+    if (made && made.name === x) { setBranch(ctx, d, x, made.trackMain); return; }
+    if (d !== null && SAFE_BRANCH(x) && ctx.guessOff !== true && !ctx.cfgDirty && !ctx.envCfgDirty && !flags.some((f) => !f.short && f.name === 'no-guess') && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.'))
+      && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
+      let guessed = false;
+      try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx) })) === true; } catch { guessed = false; }
+      if (guessed) { setBranch(ctx, d, x); return; }
+    }
     ctx.checkoutDoubt = true;
     setBranch(ctx, d, null);
     return;
@@ -666,6 +679,10 @@ const checkoutHint = (ctx) => (ctx.checkoutDoubt === true ? ' A one-word `git ch
 function trackBranch(args, d, gitDir, ctx) {
   const { flags, positionals } = parseOpts(args, { longValue: ['set-upstream-to', 'contains', 'merged', 'no-merged', 'sort', 'format'], shortValue: 'u' });
   if (flags.some((f) => (f.short ? f.name === 'u' : ['set-upstream-to', 'unset-upstream', 'set-upstream'].includes(f.name)))) ctx.cfgDirty = true;
+  if (flags.length === 0 && d !== null && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
+    const name = expandVars(positionals[0], ctx);
+    if (SAFE_BRANCH(name)) ctx.branches.set(madeKey(d, name), { name, trackMain: positionals[1] !== undefined && /^[^/]+\/(main|master)$/i.test(expandVars(positionals[1], ctx)) });
+  }
   if (flags.some((f) => (f.short ? 'mM'.includes(f.name) : f.name === 'move'))) {
     if (positionals.length === 1) setBranch(ctx, d, expandVars(positionals[0], ctx));
     else if (positionals.length >= 2) {
@@ -704,6 +721,7 @@ function trackConfig(args, ctx) {
   const ownHooksDir = !writeFlag && positionals.length === 2 && !flags.some((f) => (f.short ? f.name === 'f' : ['global', 'system', 'worktree', 'file', 'blob'].includes(f.name)))
     && /^[\w.][\w.-]*(?:\/[\w.][\w.-]*)*$/.test(positionals[1]) && !positionals[1].split('/').some((seg) => /^\.+$/.test(seg));
   if (writes && !(HOOKS_KEY(spelled) && ownHooksDir) && (HOOKS_KEY(spelled) || (spelled === 'core' && flags.some((f) => ['remove-section', 'rename-section'].includes(f.name))))) return deny(HOOKS_CONFIG_REASON);
+  if (writes && (key.startsWith('checkout.') || DYNAMIC.test(key))) ctx.guessOff = true; // (#845: a checkout setting written on this line may switch the remote-branch guess off)
   if (key.startsWith('alias.') && positionals.length >= 2) { ctx.gitAliases[key.slice('alias.'.length)] = positionals[1]; logAlias(ctx, `git:${key.slice('alias.'.length)}`); }
   if (writes && RISKY_CONFIG(key, String(positionals[1] ?? ''))) ctx.cfgDirty = true;
   // (see directMergeVerdict; security review of de62b36: url.<base>.insteadOf rewrites a remote's URL, include / includeIf pull in other config)
@@ -713,7 +731,7 @@ function trackConfig(args, ctx) {
 
 function trackGit(sub, args, g, ctx) {
   const { d } = g;
-  if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx); } // (#754: counted, so the walk can tell a command that switched a branch)
+  if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx, g); } // (#754: counted, so the walk can tell a command that switched a branch)
   else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx);
   else if (sub === 'config') return trackConfig(args, ctx);
   else if (sub === 'remote' && args.some((w) => ['add', 'set-url', 'rename', 'remove', 'rm'].includes(w))) ctx.ghRepoDirty = true; // (aliases expanded: see directMergeVerdict)
@@ -4466,6 +4484,7 @@ function evaluateGitOnce(command, {
   home = os.homedir(),
   currentBranch = () => null,
   pushDestination = () => null,
+  remoteGuess = () => false, // #845: (dir, name, { gitDir, leftMs }) -> would git's checkout guess make a local branch NAME from a remote one? false = no (fail closed)
   issueLabels = () => { throw new Error('no issue label lookup is available'); },
   readText = defaultReadText,
   platform = process.platform, // (#1112: win32 reads a CRLF script run directly by its path as LF; tests inject it)
@@ -4487,7 +4506,7 @@ function evaluateGitOnce(command, {
   if (text.length > MAX_LINE_CHARS) return judgeLongText(text);
   const base = cwd || process.cwd();
   const ctx = {
-    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
+    cwd: base, home, shell, typedLine: typedLine === true, platform, nodePrefix, currentBranch, pushDestination, remoteGuess, issueLabels, ownerGo, readText, pathExists, lexists, readDir, readHead, realpath, env, budget: bashState?.carry ? { ...bashState.carry, startupOk: new Set(), startupFx: undefined } : newEvalBudget(now, cpu, wall0), fullText: text, lineText: text,
     vars: Object.create(null), unsureVars: new Set(), tainted: new Set(), aliasUnsure: new Set(), gitAliases: Object.create(null), ghAliases: Object.create(null),
     branches: new Map(), branchesUnknown: false, cfgDirty: false, envCfgDirty: false, writeFrames: [], bashState,
   };
