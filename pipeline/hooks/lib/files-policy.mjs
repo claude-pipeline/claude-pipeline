@@ -849,7 +849,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       const disk = ctx.readText(P);
       // a source that is not on disk and that nothing on the line writes cannot be copied: that write fails and changes nothing (the same reading as for a script that is missing)
       const present = { ...w, files: w.files.filter((x) => ctx.readText(x) !== null || ctx.api.existsSync(x) || writtenTo(ctx.frames, x, { exists: (y) => ctx.api.existsSync(y), readText: ctx.readText, ignoreUnmodelled: true }) !== null) };
-      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q));
+      const cands = writtenCandidates(present, disk, (q) => ctx.readText(q), ctx.api.existsSync(P));
       if (cands === null) return `the command writes ${P}, a file that can declare hooks, with content only known when it runs, so it cannot be compared with the file`;
       for (const after of cands) {
         const why = hooksDifference(kind, typeof disk === 'string' ? disk : '', after, P, variantsOf(after).some((x) => /hooks/i.test(x)));
@@ -4347,6 +4347,7 @@ function findDbRefsWrite(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, DB_REFS_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, DB_REFS_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4435,6 +4436,38 @@ const envRunsHit = (c, re) => {
   const n = baseOf(c.argv[0] ?? '');
   return (n === 'git' || n === 'gh') && Object.entries(c.env ?? {}).some(([k, v]) => PROGRAM_ENV.test(k) && re.test(toPosix(String(v))));
 };
+// #1408: a git subcommand that can start the editor (commit, tag, merge, notes, cherry-pick, revert; rebase -i; config --edit; branch --edit-description) hands it the heredoc as stdin: with GIT_EDITOR / EDITOR / VISUAL / GIT_SEQUENCE_EDITOR set to anything but a
+// bare editor on this line (an env prefix on the command, or an earlier assignment / export / declare), `GIT_EDITOR='sh -s' git commit <<EOF`, the heredoc (or here-string) body is a script: it is matched like the alias shell's. The allow-list is small; a value built at run time, a path, a shell: unknown.
+const EDITOR_ENV = /^(?:GIT_EDITOR|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL)$/;
+const PLAIN_EDITOR = /^(?:vi|vim|nvim|nano|emacs|true|code --wait|code -w)$/;
+const GIT_EDITOR_SUBS = new Set(['commit', 'tag', 'merge', 'notes', 'cherry-pick', 'revert']);
+const gitEditorSub = (argv) => {
+  let i = 1;
+  while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
+  const sub = argv[i];
+  const rest = argv.slice(i + 1);
+  // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
+  if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
+    const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
+    // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
+    const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
+    if (fromStdin && !rest.some(startsEditor)) return false;
+  }
+  return GIT_EDITOR_SUBS.has(sub)
+    || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
+    || (sub === 'config' && rest.some((a) => /^(?:-[A-Za-z]*e|--ed)/.test(a)))
+    || (sub === 'branch' && rest.some((a) => /^--ed/.test(a)));
+};
+const unknownEditor = (cmds) => cmds.some((d) => [
+  ...Object.entries(d.env ?? {}),
+  ...(d.argv ?? []).map((w) => /^([A-Za-z_]+)=([\s\S]*)$/.exec(w)).filter(Boolean).map((m) => [m[1], m[2]]),
+].some(([k, v]) => EDITOR_ENV.test(k) && !PLAIN_EDITOR.test(String(v))));
+const editorHeredocHit = (cmds, c, raw, re) => {
+  if (baseOf(c.argv[0] ?? '') !== 'git' || !gitEditorSub(c.argv) || !unknownEditor(cmds)) return false;
+  const fed = (c.redirects ?? []).filter((r) => r.op === '<<' || r.op === '<<-' || r.op === '<<<');
+  if (!fed.length) return false;
+  return re.test(toPosix([...heredocBodies(cmds, raw), ...fed.map((r) => r.target ?? '')].join(' ')));
+};
 // a bare shell / interpreter on the line reads what the others print (`echo pipeline db-refs set | sh`): the names-only skip does not apply (the feeder check of the installer rule above)
 // #1301 #1372: except a runner whose only argument is one print-and-exit word from an explicit per-runner allow-list (`python3 --version && rg -e pipeline -e live-db -e apply`): it prints and quits without reading stdin. `--version` for bash, zsh, node, nodejs, deno, bun, python,
 // python3, ruby, perl, php; `--help` for the same minus perl; `-V` for python / python3; `-v` for node / nodejs / perl. Every other runner (sh, dash, ksh, csh, tcsh, fish, pwsh, powershell, source, ., eval, cmd) and every other word stays a feeder: `python3 -v` is verbose and reads stdin,
@@ -4500,9 +4533,31 @@ const onlyTerminalConsumers = (cmds, c) => {
       && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean);
   });
 };
+// #1384: git is the last stage of ONE pipeline whose earlier stage is a brace group of plain producers (`{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e …`): the group only feeds git's stdin, and git's own stdout stays on the terminal. Read only from the parser's records
+// (shape: the shell tokens `{` / `}`, so a brace inside quotes (`cat 'a}b'`) is none). Every brace event is one flat `{ … }` pair (no nesting, no `(`, no function: a missing shape or a `fn` / loop / trap command fails), the last pair closes right before git and git is the pipeline's last command (a plain stage:
+// no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
+const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
+const groupFeedsGit = (cmds, c) => {
+  const at = cmds.indexOf(c);
+  const sh = cmds.shape;
+  if (at < 1 || at !== cmds.length - 1 || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
+  if (sh[sh.length - 1].at !== at) return false;
+  const inGroup = (k) => { for (let e = 0; e < sh.length; e += 2) if (k >= sh[e].at && k < sh[e + 1].at) return true; return false; };
+  return cmds.every((d, k) => {
+    if (d.bg === true || d.maybeBg === true || d.wrapped === true || d.spawn === true || d.sep === '&' || d.wrapperOuts?.length || (d.depth ?? 0) !== 0 || (d.grp?.length ?? 0) !== 0) return false;
+    // (a producer's only enclosing record is its flat brace group; no other command is inside any substitution, subshell or group)
+    if (inGroup(k) ? !(d.up?.length === 1 && d.up[0].kind === 'brace') : (d.up?.length ?? 0) !== 0) return false;
+    if (SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || d.ctl?.loop || d.ctl?.fn || d.ctl?.trap) return false;
+    if (d === c) return k === at && !d.ctl?.cond;
+    // (the producers and any plain command before them; an empty argv is an assignment-only command)
+    if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
+    return d.pipe !== true && d.argv.length > 0;
+  });
+};
 // the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
-const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-  && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || groupFeedsGit(cmds, c) || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
+  && (!/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
@@ -4679,6 +4734,7 @@ function findLiveDbApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, LIVE_DB_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, LIVE_DB_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -4696,6 +4752,7 @@ function findProtectApply(cmds, raw) {
   const feeds = feedsShell(cmds);
   for (const c of cmds) {
     if (envRunsHit(c, PROTECT_APPLY_RAW)) return true;
+    if (editorHeredocHit(cmds, c, raw, PROTECT_APPLY_RAW)) return true;
     const read = outputRead(cmds, c, raw);
     if (!feeds && !read && namesOnlyLine(c.argv)) continue;
     const i = c.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));
@@ -5019,7 +5076,7 @@ function judgeJoinedScripts(sf, dirs, ctx, opts, scanRaw = '') {
         const own = writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: true });
         const wr = own ?? writtenTo(ctx.frames, abs, { exists: (x) => ctx.api.existsSync(x), readText: ctx.readText, ignoreUnmodelled: sf.startup === true || ctx.ignoreUnmodelled });
         if (wr) {
-          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q)) : null;
+          cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q), exists) : null;
           // (a part the line itself rewrites with a text the guard cannot build: the stream cannot be rebuilt; Codex recheck of a5c0e5a)
           if (own && cands === null && sf.kind !== 'scan') return deny(`${abs} is rewritten earlier on the line with a text that cannot be worked out, and it is fed to one program together with other files, so what runs cannot be verified`);
           if (cands === null) {

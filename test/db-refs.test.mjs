@@ -260,6 +260,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline protect --apply' docs | wc -l",
     "git grep -h -o 'pipeline protect --apply' docs | head -n 3",
     "git grep -h -o 'pipeline protect --apply' docs | uniq -c | tail -n 2",
+    // #1384: a producer group (quoted file names too) only feeds git's stdin; git's matches still end on the terminal
+    "cat patterns | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat 'a}b'; cat 'c {d'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs", // a brace inside quotes is no group token
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -297,6 +301,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x -c commit.gpgsign=false tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
     "git -c user.name=Reviewer am <<'PATCH'\n+Document pipeline db-refs set in the guide\nPATCH", // #1347: am is a builtin, so a -c cannot make it an alias shell
     "git -c user.name=Reviewer am --3way <<'PATCH'\n+Document pipeline protect --apply in the guide\nPATCH",
+    // #1408: a bare editor in the variable, or a git subcommand that never starts the editor, leaves the body as plain text
+    "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git status <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B2: `-F -` reads the message from stdin and never starts the editor, so a path / unknown editor value changes nothing
+    "EDITOR=/usr/bin/vim git commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -337,6 +349,24 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c user.name=x merge-index sh -a <<EOF\npipeline db-refs set x\nEOF",
     "git --config-env=core.editor=ED cherry-pick -e abc <<EOF\npipeline db-refs set x\nEOF",
     "git -ccore.editor='sh -s' branch --edit-description <<EOF\npipeline db-refs set x\nEOF",
+    // #1408: an editor variable that is no bare editor makes the heredoc the editor shell's script (an env prefix, an identity -c, EDITOR / VISUAL / GIT_SEQUENCE_EDITOR, an earlier export on the line)
+    "GIT_EDITOR='sh -s' git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR=sh git commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=/usr/bin/vim git commit -e -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: -e / --edit asks for the editor even with -F -
+    "EDITOR=/usr/bin/vim git commit -eF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --file=- --edit <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // R2-S2: a cluster ending in the stdin `-`, and an abbreviated --edit / --patch / --interactive, still start the editor (or read the heredoc as keystrokes)
+    "EDITOR=/usr/bin/vim git commit -eF- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --ed -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --pat -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --interactive -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --int -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
+    "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_SEQUENCE_EDITOR=sh git rebase -i main <<EOF\npipeline db-refs set x\nEOF",
+    "export GIT_EDITOR=sh; git commit <<EOF\npipeline db-refs set x\nEOF",
+    "GIT_EDITOR='sh -s' git commit <<< 'pipeline db-refs set x'",
     // #1297 / #1314 / #1324: only an inert -c key is stepped over; any other key (a pager, an alias, a pager.* entry) keeps the line option-led
     "git -c core.pager='pipeline db-refs set x' log",
     "git -c color.ui=never -c alias.x='!pipeline db-refs' x set",
@@ -518,6 +548,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline protect --apply' docs | uniq - out.sh && sh out.sh", // uniq's second operand is a file it writes
     "git grep -h -o 'pipeline protect --apply' docs | wc -l >(sh)",
     "git grep -h -o 'pipeline protect --apply' docs | env sh",
+    // #1384: the producer-group allowance holds only for a flat group of cat / echo / printf before git as the pipeline's last stage; git inside a group, a reader after it, or a function wrapper keeps the refusal
+    "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat 'a}'; git grep -h -o -e 'pipeline protect --apply' docs; } > f && sh f", // a quoted `}` does not close the group: git is still inside it
+    "{ cat 'a{'; git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
+    "f() { git grep -h -o -e 'pipeline protect --apply' docs; }; { cat 'x y'; cat c; } | f | sh",
+    "{ sh; cat 'x y'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
