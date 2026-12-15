@@ -112,6 +112,8 @@ export function retargetStacked({ gh, pr }) {
         const current = gh.prView(n, ['baseRefName'])?.baseRefName;
         if (typeof current !== 'string' || !current) throw new Error('its current base could not be read');
         if (current !== base) continue; // a maintainer moved it since this run did: not ours to overwrite
+        // The read above and this edit are back to back, with no call between. A base change landing inside that window is still overwritten: GitHub's PR edit
+        // takes no expected-current-base (no compare-and-swap), so the window can be shortened but not closed through the API.
         gh.retargetPr(n, head);
       } catch { failed.push(n); }
     }
@@ -143,7 +145,8 @@ export function retargetStacked({ gh, pr }) {
 function cannotMergeLater(output) {
   if (output.merged === true) return false;
   if (output.queued !== undefined && output.queued !== false) return false; // queued, or unknown (null)
-  if (output.adopted || output.error === 'requeue-due') return false; // an entry at a new head / the sweep's re-queue is still going to merge it
+  if (output.adopted || output.error === 'requeue-due') return false;
+  if (output.holdRestoreFailed === true) return false; // the merge result's own fields (auto-merge state, PR state) are not carried through that refusal: assume it may still merge // an entry at a new head / the sweep's re-queue is still going to merge it
   if (Object.hasOwn(output, 'autoMergeDisabled')) { // the merge command ran: auto-merge confirmed off and the last read of the PR names an unmerged state
     if (output.autoMergeDisabled !== true || output.readError || (output.prState !== 'OPEN' && output.prState !== 'CLOSED')) return false;
   }

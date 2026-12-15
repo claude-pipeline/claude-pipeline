@@ -261,6 +261,10 @@ export function createQueueRoute({
     if (adopt !== null && readQueueRecord(root, pr)?.adopted) {
       return refusal(kind, [`PR #${pr}'s head moved off the approved ${head.slice(0, 12)} and the PR is in the merge queue at ${adopt.head.slice(0, 12)}, which nobody approved: it is not dequeued or merged on the old approval, and \`queue-sweep\` keeps tracking that entry`], { queued: false, adopted: adopt, ...holdFields });
     }
+    // A live entry at the new head whose record could not be taken over (the hold could not be put back, so the record stays open): the entry is still going to merge, so `queued` is unknown (null), never false.
+    if (adopt !== null) {
+      return refusal(kind, [`PR #${pr}'s head moved off the approved ${head.slice(0, 12)} and the PR is in the merge queue at ${adopt.head.slice(0, 12)}, which nobody approved: it is not dequeued or merged on the old approval, and the record stays open until the hold is put back (run \`queue-sweep\` again)`], { queued: null, ...holdFields });
+    }
     return refusal(kind, [kind === 'closed' ? `PR #${pr} was closed without merging` : `PR #${pr}'s head moved off the approved ${head.slice(0, 12)}: nothing was queued or merged for it`], { queued: false, ...holdFields });
   };
 

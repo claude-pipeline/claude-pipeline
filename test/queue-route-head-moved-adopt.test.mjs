@@ -114,3 +114,14 @@ test('a head move whose adoption read THROWS leaves the record live and the hold
   assert.equal(rec.head, H, 'the record is untouched');
   assert.deepEqual(gh.labels, [], 'the hold was not put back');
 });
+
+test('a head move with a live entry at the new head whose hold cannot be put back reports queued: null (not false), so stacked PRs are not rolled back onto a branch the entry will delete', async () => {
+  const root = liveRecord();
+  const gh = stub([queuedAtJ(), queuedAtJ()]);
+  gh.addLabels = () => { throw new Error('HTTP 502'); };
+  const res = await routeFor(root, gh).enqueueAndWatch({ watchOnly: true });
+  assert.equal(res.output.error, 'head-moved');
+  assert.equal(res.output.queued, null);
+  assert.equal(res.output.holdRestoreFailed, true);
+  assert.equal(readQueueRecord(root, PR).terminal, null, 'the record stays open for the next settle');
+});

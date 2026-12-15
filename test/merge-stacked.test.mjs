@@ -151,6 +151,8 @@ for (const [name, output, rolledBack] of [
   ['a plain queue refusal (removed, not re-queued)', { ok: false, merged: false, queue: true, queued: false, error: 'queue-removed' }, true],
   ['an adopted queue entry at the new head', { ok: false, merged: false, queue: true, queued: false, error: 'head-moved', adopted: { head: 'abc', entryId: 'e1' } }, false],
   ['a re-queue that is due (queue-sweep re-queues it)', { ok: false, merged: false, queue: true, queued: false, error: 'requeue-due' }, false],
+  ['a live entry at the new head whose record could not be taken over (queued unknown)', { ok: false, merged: false, queue: true, queued: null, error: 'head-moved', holdRestoreFailed: true }, false],
+  ['a failed hold restore after the merge command (its auto-merge and PR-state fields are not carried)', { ok: false, merged: false, error: 'hold-restore', holdRestored: false, holdRestoreFailed: true }, false],
   ['an unreadable queue state', { ok: false, merged: false, queue: true, queued: null, error: 'queue-unreadable' }, false],
 ]) {
   test(`undoStackedUnlessMerged: ${name}: ${rolledBack ? 'children go back' : 'children stay on the base'}`, () => {

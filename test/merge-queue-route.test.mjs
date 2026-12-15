@@ -854,3 +854,20 @@ test('gated: the precheck put needs-human back, then the live gate read fails: t
   assert.match(r.json.holdRestoredNote, /owner must say "merge" again/);
   assert.equal(s.record().terminal, 'head-moved', 'the old record was discharged by the precheck');
 });
+
+// R3-B1: the queue route's own strict command fill threw AFTER a stacked PR had moved, and nothing put it back.
+for (const route of ['gated', 'owner-go']) {
+  test(`${route}: queue on, a custom merge command with an unknown placeholder throws before any stacked PR moves`, (t) => {
+    const stacked = [
+      { match: '^pr list --base agent/feature --state open', stdoutJson: [{ number: 31, baseRefName: 'agent/feature' }] },
+      { match: '^pr view 31 --json baseRefName', stdoutJson: { baseRefName: 'agent/feature' } },
+      { match: '^pr edit 31 --base main$' },
+    ];
+    const s = world({ route, command: 'node scripts/fake-enqueue.mjs {pr} {sha} {target}', gh: { queueAware: QUEUE_AWARE_SHA, extra: stacked }, after: [[Q(), M()]] });
+    if (route === 'owner-go') approve(t, s);
+    const r = s.run();
+    assert.notEqual(r.json?.merged, true);
+    never(s, /^pr edit 31/, 'no stacked PR moved');
+    assert.equal(s.mergeCalls().length, 0);
+  });
+}

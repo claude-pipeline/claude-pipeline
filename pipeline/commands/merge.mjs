@@ -372,7 +372,7 @@ export const run = guarded(async (argv, ctx) => {
 
       // 3c. #711: PRs stacked on this one move to its base first, so the merge and the branch delete neither close nor strand them.
       // The merge command is built (strict fill: it throws on an unknown placeholder) BEFORE anything moves, so a throw there leaves every stacked PR where it was.
-      const command = queue.on ? null : fill(config.merge.command, { pr: String(pr), sha: gate.head }, { strict: true });
+      const command = fill(config.merge.command, { pr: String(pr), sha: gate.head }, { strict: true }); // (queue mode: the queue route's own strict fill would throw after the move, so it is checked here too)
       const stack = retargetStacked({ gh, pr });
       if (stack.problem) return refuse('pre-merge', [stack.problem]);
       retargeted.push(...stack.retargeted);
@@ -595,7 +595,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
 
   // `running.pid` (hold lift only) is the merge command's process id while it runs: a signal kills that group and disarms auto-merge before the label goes back.
   // Built (strict fill: it throws on an unknown placeholder) before the hold is lifted or any stacked PR moves, so a throw leaves everything where it was.
-  const command = queue.on ? null : fill(config.merge.command, { pr: String(pr), sha: head }, { strict: true });
+  const command = fill(config.merge.command, { pr: String(pr), sha: head }, { strict: true }); // (queue mode too: the queue route's own strict fill would throw after a stacked PR moved)
   const mergeAndWait = async (running = {}) => {
     const { waitMs, pollMs } = mergeTiming(config, ctx.env ?? process.env);
     const ran = await runShellAsync(command, { cwd: root, env: envWithGhDir(ctx.env), timeoutMs: (config.merge.wait_minutes + 5) * 60_000, onStart: (pid) => { running.pid = pid; track.started(pid); } });
