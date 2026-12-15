@@ -212,6 +212,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -o 'pipeline protect --apply' docs && python3 - <<'EOF'\nprint(1)\nEOF",
     "git grep -o 'pipeline db-refs set x' docs; sh <<'EOF'\ntrue\nEOF",
     "git grep -o 'pipeline protect --apply' docs && sh -n < ci/check.sh", // #1338: git prints to the terminal, so a later reader has nothing of it to read
+    "git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | wc -l", // #1360: a pipe later on the line, after &&, does not read git's output (catches outputRead counting any later pipe as reading git)
     'git -c color.ui=never grep -e pipeline -- docs/db-refs.md && sh -n < ci/check.sh', // R1-B1 (round 1): git prints to the terminal, the later reader has nothing of it
     'sh -n < ci/check.sh && git -c color.ui=never grep -e pipeline -- docs/db-refs.md > matches.txt', // R2-B1 (round 2): a runner BEFORE git reads nothing git wrote, even when git is redirected to a file
     // #1369: an earlier pipeline that a top-level `&&` / `;` / `||` has ended is finished before git starts, however many pipes it had (the pipe before `cat` is no overlap with git)

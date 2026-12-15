@@ -1270,7 +1270,7 @@ const hasDeferred = (cmds) => cmds.some((c) => FUNCTION_DEF.test(c.raw ?? '') ||
 
 // Can the command at `idx` run before the command at `at`, or while it runs? Anything earlier on the line counts (even a conditional
 // one); a later one counts when they share a pipeline, when `at` is a background job, or when a loop may repeat them.
-function visible(frame, at, idx, late = false) {
+export function visible(frame, at, idx, late = false) {
   if (idx === at) return false;
   if (idx < at || frame.deferred || late) return true;
   const { cmds, from } = frame;
