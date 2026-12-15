@@ -88,6 +88,15 @@ test('rulingsDigest: a malformed value makes the whole record null (never read a
   }
 });
 
+test('rulingsRowDigest: read only beside rulingsDigest; alone it makes the record null (a shape the writer never emits must not pass the final gate on a stamped copy)', () => {
+  const d = 'e'.repeat(64);
+  const row = 'f'.repeat(64);
+  assert.equal(parseReviewRecord(reviewCompleteBody({ ...RECORD, rulingsRowDigest: row })), null);
+  assert.equal(parseReviewRecord(reviewCompleteBody({ ...RECORD, rulingsDigest: d, rulingsRowDigest: 'f'.repeat(63) })), null);
+  assert.equal(parseReviewRecord(reviewCompleteBody({ ...RECORD, rulingsDigest: d, rulingsRowDigest: row })).rulingsRowDigest, row);
+  assert.equal(parseReviewRecord(reviewCompleteBody({ ...RECORD, rulingsDigest: d })).rulingsRowDigest, undefined, 'a marker with only rulingsDigest still parses');
+});
+
 test('an ordinary marker body is byte-identical to what it was before rulings existed', () => {
   // The exact body review-complete posted for a review with no rulings (snapshot taken before the field existed).
   const expected = [
