@@ -5379,18 +5379,20 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
 }
 
 // R4-B1 / R4-B2: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like: never `#` (a private field `#dest = '...'`),
-// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no quote, backtick or `${` in it: any other case masks nothing.
-const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl|php)$/;
+// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no backtick, `${` or line-ending backslash in it
+// (a plain quote is ordinary prose, `today's`): any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
+const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
 function commentLinesOf(lines, interp) {
   const out = new Array(lines.length).fill(false);
+  const php = interp === 'php';
   if (HASH_COMMENT_INTERP.test(interp)) {
     lines.forEach((l, i) => { out[i] = /^\s*#/.test(l); });
     return out;
   }
-  if (!JS_INTERP.test(interp)) return out;
+  if (!JS_INTERP.test(interp) && !php) return out;
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
-    if (t.startsWith('//')) { out[i] = true; continue; }
+    if (t.startsWith('//') || (php && t.startsWith('#') && !t.startsWith('#['))) { out[i] = true; continue; }
     if (!t.startsWith('/*')) continue;
     let end = -1;
     for (let k = i; k < lines.length; k++) {
@@ -5401,7 +5403,7 @@ function commentLinesOf(lines, interp) {
       break; // code after the first `*/` (or the span closed early): not a comment span
     }
     if (end < 0) continue;
-    if (lines.slice(i, end + 1).some((l) => /['"`]|\$\{/.test(l))) continue;
+    if (lines.slice(i, end + 1).some((l) => /`|\$\{|\\\s*$/.test(l))) continue;
     for (let k = i; k <= end; k++) out[k] = true;
     i = end;
   }

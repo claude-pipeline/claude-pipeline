@@ -2404,13 +2404,20 @@ test('#805 R4: comments are read by the program\'s own syntax: a JS `#field` or 
     [`${SD}/priv.mjs`]: "import fs from 'node:fs';\nclass W {\n  #dest = '/home/u/.claude/scripts/s.mjs';\n  go() { fs.writeFileSync(this.#dest, 'x'); }\n}\nnew W().go();\n",
     [`${SD}/after.mjs`]: "import fs from 'node:fs';\n/*\n * note\n */ const d = '/home/u/.claude/scripts/s.mjs';\nfs.writeFileSync(d, 'x');\n",
     [`${SD}/quote.mjs`]: "import fs from 'node:fs';\n/*\n * const d = '/home/u/.claude/scripts/s.mjs';\n */\nfs.writeFileSync('/tmp/a', 'x');\nfs.writeFileSync('/home/u/.claude/scripts/s.mjs', 'x');\n",
-    [`${SD}/quote2.mjs`]: "import fs from 'node:fs';\n/* start\nconst d = '/home/u/.claude/scripts/s.mjs';\n*/\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/quote2.mjs`]: "import fs from 'node:fs';\n/* start\nconst d = `/home/u/.claude/scripts/s.mjs`;\n*/\nfs.writeFileSync(d, 'x');\n",
+    [`${SD}/apos.mjs`]: "/**\n * Writes today's report.\n * Usage: node ~/.claude/scripts/apos.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+    [`${SD}/r.php`]: "<?php\n// Usage: php ~/.claude/scripts/r.php\nfopen('report.md', 'w');\n",
+    [`${SD}/attr.php`]: "<?php\n#[Attr('/home/u/.claude/scripts/s.php')]\nfopen('/home/u/.claude/scripts/s.php', 'w');\n",
     [`${SD}/jsdoc.mjs`]: "/**\n * Usage: node ~/.claude/scripts/jsdoc.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/usage.py`]: "# Usage: python3 ~/.claude/scripts/usage.py\nopen('report.md', 'w').write('x')\n",
   });
   for (const f of ['priv', 'after', 'quote', 'quote2']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('node ~/.claude/scripts/jsdoc.mjs', files), 'allow', 'jsdoc');
   assert.equal(bash('python3 ~/.claude/scripts/usage.py', files), 'allow', 'python usage');
+  // R5-B1: a plain apostrophe in block-comment prose does not unmask its usage line; R5-B2: PHP `//` comments mask, a `#[` attribute does not
+  assert.equal(bash('node ~/.claude/scripts/apos.mjs', files), 'allow', 'apostrophe in JSDoc');
+  assert.equal(bash('php ~/.claude/scripts/r.php', files), 'allow', 'php // usage');
+  assert.equal(bash('php ~/.claude/scripts/attr.php', files), 'deny', 'php #[ attribute is code');
 });
 test('#805 R2-B2: a program in the folder that writes a listed dialog-hook script (an exact protected root of its own) is refused', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-dialog-'));
