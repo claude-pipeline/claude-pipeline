@@ -304,6 +304,10 @@ allow('dest=report; for stage in build test; do x=$(diff <(case $stage in ( case
 allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;; case | other) echo kw;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
 // ... and the loop's own reader: a `case )` pattern at the loop's level left a case counted open, so the loop's `done |` was read as a pattern label, the scan ran past the loop and `dest=$stage` counted as carried.
 allow('dest=report; for stage in build test; do case $stage in build) echo ok;; case ) echo kw;; esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1544 R1-B1/B2): in `case | esac)` the `case` was skipped as a pattern but the `esac` after the `|` still closed the case, so a `done)` pattern after it ended the loop early (the carried
+// `previous` was missed and the second pass's copy allowed), and inside `<(…)` the pattern's `)` closed the frame early (a harmless copy refused). An `esac` after a single `|` is a pattern too.
+deny('previous=report; for stage in build test; do case $stage in build) :;; case | esac) :;; done) :;; esac; cp result "$previous"; previous=$stage; done');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build) echo build;; case | esac)# don\'t expand keywords\n echo ok;; esac); done; dest=$stage; cp result "$dest"');
 // Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
