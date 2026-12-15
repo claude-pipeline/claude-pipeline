@@ -190,6 +190,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "mkdir -p reports && git log --grep='pipeline protect --apply' --output=reports/history.txt",
     "cd /work/dir && git log --grep='pipeline protect --apply' --output=history.txt",
     "mkdir -p reports; git log --grep='pipeline db-refs set' > reports/history.txt",
+    // #1355: a ` { ` inside a QUOTED word is text, not a group (the raw-text brace check refused the setup-step line)
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt",
+    'mkdir -p reports && git log -F --grep="fix { pipeline protect --apply }" --output=reports/history.txt',
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -586,6 +589,17 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "mkdir -p \"$(sh x)\" && git log --grep='pipeline protect --apply' --output=h.txt",
     "cd /repo && GIT_EDITOR=sh git commit -o f.txt -e -m 'pipeline protect --apply'", // R1-B1: `commit -o` is --only, not an output file: git hands the message to the editor
     "for d in a b; do mkdir -p $d && git log --grep='pipeline protect --apply' --output=$d/h.txt; done",
+    // #1355: only a QUOTED brace is ignored; a real group (git inside it, a reader after it, a setup step in one), or text the parser cannot read exactly ($'…', $"…", a substitution inside the quotes, `eval`), keeps the refusal
+    "mkdir -p reports && { git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt; }",
+    "mkdir -p reports && { git log -F --grep='pipeline protect --apply' --output=reports/history.txt; }",
+    "{ mkdir -p reports; } && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt",
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt; { sh reports/history.txt; }",
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt && sh reports/history.txt",
+    "mkdir -p reports && git log -F --grep=$'fix { pipeline protect --apply }' --output=reports/history.txt",
+    'mkdir -p reports && git log -F --grep=$"fix { pipeline protect --apply }" --output=reports/history.txt',
+    'mkdir -p reports && git log -F --grep="fix $( { sh; } ) pipeline protect --apply" --output=reports/history.txt',
+    'mkdir -p reports && git log -F --grep="fix { $(echo x) pipeline protect --apply }" --output=reports/history.txt',
+    "eval '{ sh h.txt; }'; mkdir -p r && git log --grep='fix { pipeline protect --apply }' --output=r/history.txt",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

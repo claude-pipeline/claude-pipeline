@@ -4483,6 +4483,8 @@ const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) 
 //     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
 //     setup steps end before git writes, see gitOutputAfterSetup). Anything else keeps the quoted-word check.
 const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
+// #1355: the raw ` { ` test (a brace group is invisible in the per-command records) is waived when the parse is exact and flat (flatSeq: only simple commands, so no group at all) with no `$'…'` / `$"…"` reading, no substitution or nested script and nothing cut short: the brace then sits inside a quoted word.
+const braceText = (cmds, raw) => /(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !(cmds.flatSeq === true && cmds.ansiC !== true && cmds.dqTrans !== true && cmds.dynamic !== true && cmds.truncated !== true && !cmds.some((d) => (d.depth ?? 0) > 0));
 // #1346: git is the last command at top level, every other command is a plain top-level `cd` / `pushd` / `mkdir` (no env, no group, loop, trap, function body, substitution or background), and the separators are only `&&`, `;`, `||`, newline.
 // Nothing on such a line can read the file git writes: the setup steps are done before git starts, and none of them registers a later reader (an EXIT trap, a `zshexit` / `TRAPEXIT` function, a background job all show up as a non-listed head or as a command with trap / fn / grp / bg set).
 // (NON_RUNNERS stays out: `rg --pre`, `man -P`, `bat --pager`, `less` start programs, `export` / `hash` change what later runs)
@@ -4491,7 +4493,7 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   if (!(GIT_READ_ONLY.has(gitSub(c.argv)) || gitSub(c.argv) === 'grep')) return false; // (R1-B1: only a read: `commit -o` is --only and hands its message to the editor)
   const top = (d) => d.depth === 0 && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean) && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && !(d.wrapperOuts?.length);
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
-    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
+    && !braceText(cmds, raw);
 };
 const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
@@ -4563,7 +4565,7 @@ const groupFeedsGit = (cmds, c) => {
 };
 // the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
 const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || groupFeedsGit(cmds, c) || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-  && (!/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  && (!braceText(cmds, raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
