@@ -21,6 +21,7 @@ import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
 import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, reviewLockName } from '../pipeline/lib/review-context.mjs';
 import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory } from '../pipeline/lib/triage.mjs';
+import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1119,6 +1120,52 @@ test('rulingsDigest / rulingsBlock: none when empty, otherwise the digest of the
   assert.equal(rulingsDigest(s), sha256(rows.join('\n')));
   assert.equal(rulingsBlock(s), [`Rulings ${rulingsDigest(s).slice(0, 12)}`, ...rows].join('\n'));
   assert.notEqual(rulingsDigest(change(s, 'R1-B1', { final: decided({ decision: 'FOLLOW-UP', by: 'arbiter' }) })), rulingsDigest(s), 'a changed decision changes the digest');
+});
+
+// #1458: review-complete records the rulingsDigest of the FULL state; a fresh checkout restores the REDACTED copy (reviewer text replaced by stand-ins). Catches: the final gate refusing the existing
+// review-complete marker on that checkout ("does not carry the current rulings") although content, decisions and rounds are unchanged.
+const SECRET_TITLE = 'PLANTED-TITLE';
+const refusingGh = () => Object.assign(memGh(), {
+  scanOutbound(build) { if (build().some((c) => c.text.includes(SECRET_TITLE))) throw new OutboundScanBlocked('refused', { exited: 1, kinds: 'body, state' }); },
+});
+const publishRedacted = (t, full) => {
+  const gh = refusingGh();
+  const r = publishTriage({ gh, root: tmpRoot(t), pr: 7, state: full });
+  assert.equal(r.findingsOmitted, true, 'the scan refused the full comment');
+  const restored = published(gh.comments[0].body);
+  assert.equal(restored.redacted, true);
+  assert.ok(!JSON.stringify(restored).includes(SECRET_TITLE), 'no finding text in the redacted copy');
+  return restored;
+};
+const fullWithRulings = () => mk([ruled('R1-B1', { title: `${SECRET_TITLE} one`, final: decided({ decision: 'REJECT', by: 'arbiter', reason: 'reason one' }) }), ruled('R1-B2', { title: 'other title', detail: 'other detail' })]);
+
+test('rulingsDigest: a redacted copy restored from the PR gives the digest review-complete recorded for the full state (#1458)', (t) => {
+  const full = fullWithRulings();
+  const restored = publishRedacted(t, full);
+  assert.equal(rulingsDigest(restored), rulingsDigest(full));
+  assert.equal(reviewContentHash(restored), reviewContentHash(full), 'the stamp does not change what the copy hashes as (fullHash)');
+  assert.ok(!JSON.stringify(full).includes('rulingText'), 'redacting never stamps the full local state');
+});
+
+test('rulingsDigest: a redacted copy whose stamp was altered, or whose ruling changed, no longer matches (fails closed) (#1458)', (t) => {
+  const full = fullWithRulings();
+  const restored = publishRedacted(t, full);
+  const tampered = structuredClone(restored);
+  tampered.rounds[0].items[0].rulingText = H('e');
+  assert.notEqual(rulingsDigest(tampered), rulingsDigest(full), 'a changed stamp changes the digest');
+  const stripped = structuredClone(restored);
+  delete stripped.rounds[0].items[0].rulingText;
+  assert.notEqual(rulingsDigest(stripped), rulingsDigest(full), 'a missing stamp is not read as the full row');
+  const flipped = change(restored, 'R1-B1', { final: { ...restored.rounds[0].items[0].final, decision: 'FOLLOW-UP' } });
+  assert.notEqual(rulingsDigest(flipped), rulingsDigest(full), 'the decision is still read from the copy, the stamp only stands in for the text');
+});
+
+test('rulingsDigest: a full state ignores a stamp, also inside a state marked redacted when the item still has its text (#1458)', () => {
+  const full = fullWithRulings();
+  const stamped = change(full, 'R1-B1', { rulingText: H('e') });
+  assert.equal(rulingsDigest(stamped), rulingsDigest(full), 'a hand-set stamp on a full local state is not read');
+  assert.equal(rulingsDigest({ ...stamped, redacted: true }), rulingsDigest(full), 'a stamp on an item that still has its text is not read either');
+  assert.deepEqual(rulingsInventory(stamped), rulingsInventory(full));
 });
 
 // ---- eligibility (E7, E9) --------------------------------------------------------------------------
