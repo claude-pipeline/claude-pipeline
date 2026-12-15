@@ -438,7 +438,8 @@ function makeCtx(opts) {
     // (R2-B2) the plugin folders outside a .claude*/plugins folder, from the real installed_plugins.json of each account config dir (read once, when a path is first judged)
     surfaceDirs: (() => {
       let memo = null;
-      return () => (memo ??= surfaceDirsOf([`${base}/.claude`, ...accountConfigDirs({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative })], (f) => (api.existsSync(f) ? defaultReadText(f) : null)));
+      // (R4-S1 of #1483: a caller with a budget reads the clock before the one-time registry lookup; once memoised there is no lookup and no reading)
+      return (budget = null) => { if (memo === null && budget) checkDeadline(budget); return (memo ??= surfaceDirsOf([`${base}/.claude`, ...accountConfigDirs({ base, cfgDir: configDirOf(opts.env ?? process.env, homePosix), readDir: opts.readDir ?? defaultReadDir, home: homeNative })], (f) => (api.existsSync(f) ? defaultReadText(f) : null))); };
     })(),
     hitReviewGlob,
     user: opts.user ?? posix.basename(homePosix),
@@ -828,7 +829,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
         if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command; #1033: any other writer reads it per located path, below, not per word: a per-word read made a long loop spend its clock on readings)
         const e = frame.expand(w);
         if (e === null) {
-          if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs() })) unpinned.push(w);
+          if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs(ctx.budget) })) unpinned.push(w);
           continue;
         }
         for (const q of frame.locate(e, idx).filter((x) => isAbs(x))) {
