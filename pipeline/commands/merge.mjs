@@ -762,17 +762,22 @@ function mergePickFrom(values, many) {
   return { pick: values.recommend, reason };
 }
 
-// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings), comments dropped, white space collapsed,
+// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks, also after list markers, and 4-space-indented code are never headings), comments dropped, white space collapsed,
 // common typographic punctuation mapped to ASCII, printable ASCII only, at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
 export const MERGE_DONE_MAX = 600;
 export function whatWasDoneOf(body) {
   const lines = String(body ?? '').replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/);
-  // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in) and closes at the same character, at least as long
+  // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in, or after list markers) and closes at the same character, at least as long; inside a list item (content indent k) a less indented line ends the item and the fence
   let fence = null;
   const level = lines.map((l) => {
-    const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
-    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`+|~+)[ \t]*$/.test(l)) fence = null; return 0; }
-    if (f && !(f[1][0] === '`' && l.slice(l.indexOf(f[1]) + f[1].length).includes('`'))) { fence = f[1]; return 0; } // a backtick fence's info string holds no backtick: "```x```" is inline code
+    if (fence && l.trim() !== '' && l.length - l.trimStart().length < fence.k) fence = null;
+    if (fence) {
+      const c = /^ {0,3}(`+|~+)[ \t]*$/.exec(l.slice(fence.k));
+      if (c && c[1][0] === fence.ch && c[1].length >= fence.len) fence = null;
+      return 0;
+    }
+    const f = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]{1,4})*)(`{3,}|~{3,})/.exec(l);
+    if (f && !(f[2][0] === '`' && l.slice(f[0].length).includes('`'))) { fence = { ch: f[2][0], len: f[2].length, k: f[1].length }; return 0; } // a backtick fence's info string holds no backtick: "```x```" is inline code
     const h = /^ {0,3}(#{1,6})([ \t]|$)/.exec(l);
     return h ? h[1].length : 0;
   });
