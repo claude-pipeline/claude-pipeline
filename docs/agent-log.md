@@ -549,3 +549,4 @@ full record.
 - 2026-12-15 · #1436 · Guard: a later diagnostic heredoc no longer blocks an earlier PR comment; allow row for a pipe after a git read (#1421 #1360) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1298 runs (424 high)
 - 2026-12-15 · #1416 · Guard: a bracketed producer or a second finished pipeline before a Git search is no longer refused (#1366 #1404) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 6) · awaiting-owner-merge · Codex 7d: 1301 runs (427 high)
 - 2026-12-15 · #1416 · Guard: a bracketed producer or a second finished pipeline before a Git search is no longer refused (#1366 #1404) · risk high · rounds 8 · arbiter 8 (fix-verify 4, opus 6) · merged · Codex 7d: 1307 runs (428 high)
+- 2026-12-15 · #1439 · Extra-round dialog: Claude's pick shows as (Recommended) on the button (#1437) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1320 runs (435 high)
