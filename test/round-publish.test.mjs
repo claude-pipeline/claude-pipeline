@@ -326,10 +326,11 @@ test('compare: the stand-in view applies only to published rounds that are thems
 test('redaction: a legacy malfunction reason (no cause yet) keeps its cause, also on an overruled final (#1424)', () => {
   const final = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'invalid judge output' };
   assert.equal(needsHumanCause({ final }), 'invalid-judge');
-  const copy = redactItem({ id: 'R1-S1', final: { ...final, claude: { overruled: { ...final } } } });
+  const copy = redactItem({ id: 'R1-S1', final });
   assert.equal(copy.final.reason, '(left out)');
   assert.equal(needsHumanCause(copy), 'invalid-judge');
-  assert.equal(copy.final.claude.overruled.cause, 'invalid-judge');
+  const ruled = redactItem({ id: 'R1-S2', final: { decision: 'ACCEPT', by: 'claude', needsHuman: false, reason: 'ok', claude: { overruled: { ...final } } } });
+  assert.equal(ruled.final.claude.overruled.cause, 'invalid-judge', 'the overruled final keeps it too');
 });
 
 test('publish: a rerun after a stand-in follow-up issue reuses it by its marker and files no second one (#1424)', (t) => {
