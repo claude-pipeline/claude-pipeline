@@ -2280,6 +2280,35 @@ test('#685 ls -lt on a protected session folder is allowed when only read-only l
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
+// cp #1505 / #1506: failure caught = #1501's widened operator lookahead (`-lt` before `;` `&` `|` `)` or the line end) refused `cd -- ~/.codex/sessions && ls -lt` (the cd has three argv words, so the lister-only line test failed) and
+// `find ~/.codex/sessions -name '*.jsonl' | …; ls -lt` (a quote and `find` failed it). The lister-only line test now takes `cd -- DIR`, quotes (commands are judged from the de-quoted argv, `$` and backtick stay refused) and a `find` with no -exec/-delete/-fprint word.
+// (`find … | xargs ls -lt` on a protected path stays refused by the separate xargs fan-out gate, as before #1501: not the arithmetic gate's call.)
+test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted path is allowed; a quoted or extra-word test command, an unsafe find and any non-lister stage stay refused', () => {
+  const S = '~/.codex/sessions';
+  for (const cmd of [
+    `cd -- ${S} && ls -lt`,
+    `cd -- ${S}/2026/11/20 && ls -lt | head -5`,
+    `find ${S} -name '*.jsonl' | head -3; ls -lt`,
+    `find ${S} -name "*.jsonl" | ls -lt | head -3`,
+    `ls -lt "/home/u/.codex/sessions/2026/11/20/"`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `cd -- ${S} extra && ls -lt`,
+    // a quoted command name is still the test / printf command (the parser de-quotes argv[0])
+    `'printf' %d 1 -lt; ls ${S}/`, `pr''intf %d 1 -lt; ls ${S}/`, `"test" 1 -lt 2; ls ${S}/`,
+    // a find that runs or writes (-exec, -delete ...) is no plain lister; xargs hands a non-lister (sh, printf, test) the same operator word
+    `find ${S} -exec ls -lt {} +`, `find ${S} -exec test 1 -lt 2 \\;`, `find ${S} -name '*.jsonl' -delete; ls -lt`,
+    `find ${S} -name '*.jsonl' | xargs ls -lt`, `find ${S} -name '*.jsonl' | xargs sh -c 'ls -lt'`, `find ${S} | xargs printf %d -lt`, `find ${S} | xargs test 1 -lt 2`,
+    // an expansion in the line or a non-lister later on the line keeps the operator alternative
+    `ls -lt "$HOME/.codex/sessions"; printf %d 1 -lt`,
+    `echo 'a' ; printf %d 1 -lt; ls ${S}/`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  // only `ls` names the protected path and the find has no brace or backslash, so the arithmetic gate (the unsafe-find leg of its lister-only check) is the one that refuses
+  const r = evaluateBashForFiles(`find /tmp/notes -fls /dev/null; ls -lt ${S}/`, { ...LINUX, cwd: '/repo' });
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /arithmetic context/);
+});
+
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
   const F = '/home/u/.claude/pipeline-local/outbound-scan.json';

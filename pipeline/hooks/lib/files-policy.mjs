@@ -2571,12 +2571,17 @@ function arithView(raw) {
   });
 }
 // #685 (guard false refusal): `ls -lt ~/.codex/sessions/…` was refused because ls's option cluster `-lt` reads as the numeric test operator. ONLY that one alternative of ARITH_CONTEXT is skipped (ARITH_CONTEXT_NO_TEST is the
-// same pattern without it: `((`, `$[`, let, integer declarations and a lone `_` still apply), and only on a line where no command can perform a test: the line holds no `$`, backtick, backslash, quote, bracket, parenthesis, brace,
+// same pattern without it: `((`, `$[`, let, integer declarations and a lone `_` still apply), and only on a line where no command can perform a test: the line holds no `$`, backtick, backslash, bracket, parenthesis, brace,
 // `#`, `=` or here-document (so no expansion, no alias or function definition, no `[[ ]]`), and the parse is complete with EVERY command a plain read-only word (READ_ONLY without `test`, `[` and `printf`: zsh printf
-// evaluates a %d argument as arithmetic). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
+// evaluates a %d argument as arithmetic), a plain `cd DIR` / `cd -- DIR`, or a `find` with no -exec/-delete/-fprint word (FIND_UNSAFE). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
+// #1505 / #1506: the allowlist was widened for `cd -- DIR && ls -lt` and `find DIR -name '*.jsonl' | …; ls -lt` (a `| xargs …` stage on a protected path is still refused by the separate fan-out gate below). Quotes are fine: every command is judged from the parser's de-quoted argv (`'printf'`, `pr''intf` and `"test"` are still printf / test, so
+// still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
 const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
-const listersOnly = (cmds, raw) => !/[$`\\'"[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '') || (c.argv.length === 2 && c.argv[0] === 'cd' && /^[\w./~-]+$/.test(c.argv[1]))); // (a plain `cd DIR` evaluates nothing)
+const PLAIN_DIR = /^[\w./~-]+$/;
+const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '')
+  || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
+  || (c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2]))))); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
@@ -4712,15 +4717,16 @@ const onlyTerminalConsumers = (cmds, c) => {
 // no group, no later command), every command inside a group is a bare cat / echo / printf (no assignment, no redirect, no `<(` / `>(` word), and no command on the line is backgrounded, wrapped, a side channel (exec, fifo, coproc, eval …) or carries a process substitution.
 const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 // #1457: the process-substitution test for a word list judged after quote removal sees a quoted literal `'=('` as zsh `=(…)`; this reads the command's own still-quoted text instead. Only a word the plain test already flags can be cleared, and only when no `<(` / `>(` / `=(`
-// is left once every single- or double-quoted body is blanked. Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
+// is left once every single- or double-quoted body is blanked (#1476: a backslash inside single quotes is literal, inside double quotes it escapes the next character). Anything the scan cannot follow stays flagged: a backslash outside quotes, `$'…'` / `$"…"`, an unterminated quote, a `$(` or backtick inside double quotes, a quote right before a `(`.
 const PROC_SUB_WORD = /[<>]\(|=\(/;
 const procSubFlagged = (d) => {
   if (!d.argv.some((w) => PROC_SUB_WORD.test(w))) return false;
   const raw = d.raw;
-  if (typeof raw !== 'string' || !raw || raw.includes('\\') || /\$['"]/.test(raw)) return true;
+  if (typeof raw !== 'string' || !raw || /\$['"]/.test(raw)) return true;
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
     const q = raw[i];
+    if (q === '\\') return true; // (#1476: a backslash OUTSIDE quotes; inside single quotes it is a literal and inside double quotes the body loop below steps over `\x`)
     if (q !== "'" && q !== '"') { out += q; continue; }
     let j = i + 1;
     while (j < raw.length && raw[j] !== q) {
