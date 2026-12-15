@@ -388,6 +388,17 @@ test('codex-review: a counted round needs the local history to match the publish
   assert.equal(w.state().rounds.length, 3);
 });
 
+test('codex-review: a rate limit on the history read after Codex answered is waited out, not a lost paid answer (exit 3, no codex.json)', (t) => {
+  // The read of the PR's triage comment before Codex runs (admission) answers; the first read after Codex answered is rate limited, the next answers.
+  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' }, { stdoutJson: [] }] };
+  const w = world(t, { gh: [...GH, comments] });
+  const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '200' } });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(w.state().rounds.length, 1, 'the round is recorded');
+  assert.ok(existsSync(w.roundFile(1, 'codex.json')), 'the paid answer is kept');
+  assert.match(r.stderr, /rate limit; retrying in/);
+});
+
 test('codex-review: a fresh worktree (no local state) cannot start round 1 over a published history', (t) => {
   const donor = worldIgnoringReview(t);
   assertExit(donor.codex(1, findingsOf()), 0);
