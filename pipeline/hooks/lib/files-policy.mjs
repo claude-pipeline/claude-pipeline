@@ -2182,6 +2182,8 @@ function cdUnknownShape(argv, ctx, cmd) {
 // R12: a word is provably literal when nothing in it is settled at run time. R13: a POSITIVE shape (letters, digits and `_ . , : / = @ % + -`), not a list of bad characters: zsh's `^ # ~ < > !`
 // (extendedglob, redirections, history) and whatever else a shell may read as more than the characters themselves make a word non-literal
 const literalWord = (w) => /^[A-Za-z0-9_.,:\/=@%+-]+$/.test(w);
+// #1514 #1519: a plain positional before a stdin message (a tag name, a pathspec): a literal word that does not start with a dash, spaces allowed once dequoted (`Release Notes.md`); never a `$`, backtick, glob or `~` word, which may expand to --edit
+const literalPositional = (w) => /^[A-Za-z0-9_.,:\/=@%+][A-Za-z0-9_.,:\/=@%+ -]*$/.test(w);
 // R14-F3: a command word may also be `~/` + the literal shape (a path under HOME; never `~x` / `~+` / `~-`), and a literal-shape word with spaces that holds a `/` (a dequoted path such as `/Applications/Some App.app/.../tool`): neither can be a builtin or a modifier
 const spacedPath = (w) => w.includes('/') && /^[A-Za-z0-9_.,:\/=@%+ -]+$/.test(w);
 const literalCommand = (w) => w === '[' || literalWord(w) || spacedPath(w) || (w.startsWith('~/') && (literalWord(w.slice(2)) || spacedPath(w.slice(2)))); // (the test builtin `[` is a name, not a glob)
@@ -4626,6 +4628,8 @@ const gitEditorSub = (argv) => {
       if (a === '-F-' || a === '--file=-' || clusterF?.[1] === '-') fromStdin = true;
       else if ((a === '-F' || a === '--file' || clusterF) && opts[k + 1] === '-') { fromStdin = true; k++; }
       else if ((sub === 'commit' || sub === 'tag') && /^--cleanup=[a-z]+$/.test(a)) continue;
+      else if (!a.startsWith('-')) { if (!literalPositional(a)) safe = false; }
+      else if (sub === 'commit' && COMMIT_STATUS.has(a)) continue;
       else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a) && !(sub === 'commit' && /^(?:-S.|--gpg-sign=)/.test(a)) && !(sub === 'tag' && /^-u./.test(a))) safe = false;
     }
     if (fromStdin && safe) return false;
@@ -4891,17 +4895,24 @@ const STDIN_LEAD = {
   commit: { letters: 'asqvn', long: new Set(['--amend', '--signoff', '--all', '--quiet', '--verbose', '--allow-empty', '--allow-empty-message']) },
   tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--force']) },
 };
+// R5-B1 R5-F1 of #1528: every flag-only option of commit / tag (exact spelling; `git commit -h`, `git tag -h`): none takes a separate value or opens an editor, so one right before a `--` cannot swallow it; used only by runtimeWordFree
+const FLAG_ONLY = {
+  commit: { letters: 'asqvnioz', long: new Set(['--all', '--signoff', '--no-signoff', '--quiet', '--verbose', '--no-verify', '--verify', '--allow-empty', '--allow-empty-message', '--amend', '--no-edit', '--reset-author', '--include', '--only', '--dry-run', '--short', '--branch', '--ahead-behind', '--porcelain', '--long', '--null', '--status', '--no-status', '--no-gpg-sign', '--gpg-sign', '--untracked-files', '--pathspec-file-nul']) },
+  tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--no-sign', '--force', '--create-reflog']) },
+};
 const messageFromStdin = (sub, w) => {
   if (!Object.hasOwn(STDIN_LEAD, sub ?? '')) return false;
   const lead = STDIN_LEAD[sub];
   const cluster = new RegExp(`^-[${lead.letters}]+$`);
   let i = 0;
   // #1480: the exact negations of SAFE_NEGATIONS, `--cleanup=<mode>` (attached value only) and a plain LITERAL positional (a tag name, a pathspec: no dash, it consumes nothing; R1-B1 of #1510: never a `$`, backtick, glob or `~` word, which may expand to --edit) may also come before -F -
-  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (/^[^-]/.test(w[i]) && literalWord(w[i])))) i += 1;
+  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (sub === 'commit' && COMMIT_STATUS.has(w[i])) || literalPositional(w[i]))) i += 1;
   const [a, b] = [w[i], w[i + 1]];
   return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
 };
 // (#1452: these exact negations keep -F - in effect and open no editor; any other `--no-…`, an abbreviation included, still counts as one)
+// #1481: `--status` / `--no-status` (commit only) shape the template text; they start no editor and keep -F - in effect
+const COMMIT_STATUS = new Set(['--status', '--no-status']);
 const SAFE_NEGATIONS = new Set(['--no-gpg-sign', '--no-sign', '--no-verify', '--no-signoff', '--no-edit']);
 // #1482: the letters of a short cluster after the one that takes the rest of the word as its value (`-S<keyid>` for commit, `-u<keyid>` for tag) are that value, not options: the `c` of `-S0xcafe` is no -c
 const clusterOpensEditor = (a, sub) => {
@@ -4911,9 +4922,21 @@ const clusterOpensEditor = (a, sub) => {
   }
   return false;
 };
-const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a) && !(sub === 'commit' && COMMIT_STATUS.has(a))) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+// R1-B1 / R2-B1 of #1528: a non-dash word that is not a literal positional (even after -F -) may be --no-file / --edit at run time; the words after a `--` are pathspecs and are not read, but only when the word just before it is `-` (the -F - pair), a literal positional an exact flag-only option or an option with an attached value (any other option may take the `--` as its value)
+const runtimeWordFree = (words) => {
+  const rest = words.slice(1);
+  const dd = rest.indexOf('--');
+  const head = dd < 0 ? rest : rest.slice(0, dd);
+  if (!head.every((x) => x.startsWith('-') || literalPositional(x))) return false;
+  if (dd < 0) return true;
+  const p = rest[dd - 1];
+  const flags = FLAG_ONLY[words[0]];
+  return p === '-' || (p !== undefined && (literalPositional(p) || flags.long.has(p) || SAFE_NEGATIONS.has(p) // R6-B1: the base's exact negations (--no-edit, --no-verify, ...) take no value either
+    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${flags.letters}]*F-$`).test(p) || new RegExp(`^-[${flags.letters}]*${words[0] === 'commit' ? '(?:[Su].*)?' : '(?:u.+)?'}$`).test(p))); // R3-B1 / R4-B1: an attached value (`--name=value`, `-F-`) or a short cluster of flag-only letters, optionally ending in the attached-value letter with its value (commit -S<key> / -u[<mode>], tag -u<key>) cannot take the `--`
+};
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
-  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0])));
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && runtimeWordFree(words)));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
