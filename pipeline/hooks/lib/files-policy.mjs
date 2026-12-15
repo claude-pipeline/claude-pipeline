@@ -3836,6 +3836,10 @@ const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
+// (#1520: a `case` followed by `)` or `|` has no word to test, so it opens no case: in bash and zsh it is a case PATTERN (`case )`, `( case )`, `case | other)`) and as a command a syntax error.
+// `at` is the index just after the word `case`)
+const CASE_AS_PATTERN = /(?:\s|\\\r?\n)*[|)]/y;
+const caseIsPattern = (s, at) => { CASE_AS_PATTERN.lastIndex = at; return CASE_AS_PATTERN.test(s); };
 // (#1487 R3-B1/F1: `literal`, when given, is a Uint8Array the length of the text: 1 at each character whose innermost frame is a here-document body, quoted or not, i.e. printed text; text in a `$(` / backtick there has its own frame and stays 0.
 // #1487 pre-R4: only a body whose delimiter line was found is marked: an unterminated one (a misread shift, `a[1<<2]=x`, `let x=1<<2`) runs to the end of the text and must not drop a real loop after it: more names carried, never fewer)
 function quoteLevels(text, literal) {
@@ -3856,7 +3860,7 @@ function quoteLevels(text, literal) {
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
   const caseStep = (i, ch, open) => {
     const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^(?:[ \t]|\\\r?\n)*$/.test(text.slice(commentNl + 1, i));
-    if (ch === 'c') { PROC_CASE.lastIndex = i; return PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5))) ? 1 : 0; }
+    if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
     return 0;
   };
@@ -4022,7 +4026,7 @@ function carriedLoopNames(text) {
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
       if (t[3]) { if (own) depth++; }
-      else if (t[5]) { if (own) cases++; }
+      else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
         if (!own) continue;
