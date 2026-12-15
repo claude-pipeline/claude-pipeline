@@ -828,7 +828,7 @@ test('arbiter needed on a dispute round whose recorded toHead this clone lacks: 
   const r = w.cli(['arbiter', 'needed', '--round', '1']);
   assertExit(r, 2, r.stderr + r.stdout);
   assert.equal(r.json.error, 'head-unavailable');
-  assert.equal(r.json.retry, 'arbiter needed --round 1');
+  assert.equal(r.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}'`);
   assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
   assert.equal(w.stateText(), before);
 
@@ -836,12 +836,12 @@ test('arbiter needed on a dispute round whose recorded toHead this clone lacks: 
   const rf = w.cli(['arbiter', 'needed', '--round', '1', '--force']);
   assertExit(rf, 2, rf.stderr + rf.stdout);
   assert.equal(rf.json.error, 'head-unavailable');
-  assert.equal(rf.json.retry, 'arbiter needed --round 1 --force');
+  assert.equal(rf.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}' --force`);
   assert.ok(rf.json.message.includes('--force'), rf.json.message);
-  // --pr and --repo travel with the retry: without them it runs against the cwd and loses the wrong-PR guard.
-  const rp = w.cli(['arbiter', 'needed', '--round', '1', '--pr', '7', '--repo', w.repo.dir, '--force']);
+  // --pr travels with the retry and --repo is the resolved absolute root, even for a relative --repo: a retry from another directory would otherwise run against that cwd and lose the wrong-PR guard.
+  const rp = w.cli(['arbiter', 'needed', '--round', '1', '--pr', '7', '--repo', '.', '--force']);
   assertExit(rp, 2, rp.stderr + rp.stdout);
-  assert.equal(rp.json.retry, `arbiter needed --round 1 --pr 7 --repo '${w.repo.dir}' --force`);
+  assert.equal(rp.json.retry, `arbiter needed --round 1 --pr 7 --repo='${w.repo.dir}' --force`);
   assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
   assert.equal(w.stateText(), before, 'the forced refusal writes nothing');
 
