@@ -556,3 +556,4 @@ full record.
 - 2026-12-15 · #1448 · Guard: a brace group feeding Git with a redirect or a later command, and a quoted brace in a Git search (#1417 #1355 #809) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1338 runs (443 high)
 - 2026-12-15 · #1439 · Extra-round dialog: Claude's pick shows as (Recommended) on the button (#1437) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 1) · merged · Codex 7d: 1338 runs (443 high)
 - 2026-12-15 · #1442 · Review: a passing API error on the arbiter is retried, never parked for the owner (#1425) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1369 runs (453 high)
+- 2026-12-15 · #1465 · supabase-local: reset-and-test --tests runs only the named test folders (#127) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1371 runs (454 high)
