@@ -3871,35 +3871,10 @@ class Parser {
     // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
     // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
     // R6-B1: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`), so a word boundary on that text misses it; removing one never splits the letters of a keyword.
-    // #1438: the word boundary is back (`coprocess-patterns` is no keyword), on a text where a continuation that ends a comment is kept as the newline the shell ends the comment with. A `#` starts a comment only at the start of a word outside quotes;
-    // a text the scan cannot follow (`$'…'`, `$"…"`, a `$(` or backtick, a heredoc or here-string) keeps the letters-anywhere reading.
+    // #1438: the word boundary is back (`coprocess-patterns` is no keyword) only for a text with no backslash-newline at all; any continuation keeps the letters-anywhere reading on the text with the continuations removed (R1-B1, R1-F1: a comment scan cannot be trusted there).
     this.ctx.hasCoproc ??= (() => {
       const src = this.ctx.rootSrc ?? '';
-      if (!/coproc/.test(src.replace(/\\\r?\n/g, ''))) return false;
-      if (/\$['"(]|`|<</.test(src)) return true;
-      let out = '';
-      let quote = '';
-      let comment = false;
-      for (let i = 0; i < src.length; i += 1) {
-        const ch = src[i];
-        const cont = ch === '\\' ? /^\\\r?\n/.exec(src.slice(i, i + 3)) : null;
-        if (comment) {
-          if (cont) { out += '\n'; i += cont[0].length - 1; comment = false; } else { out += ch; comment = ch !== '\n'; }
-        } else if (cont) {
-          i += cont[0].length - 1;
-        } else if (ch === '\\' && quote !== "'") {
-          out += src.slice(i, i + 2);
-          i += 1;
-        } else if (quote) {
-          out += ch;
-          if (ch === quote) quote = '';
-        } else {
-          out += ch;
-          if (ch === "'" || ch === '"') quote = ch;
-          else if (ch === '#' && (i === 0 || /[\s;&|]/.test(src[i - 1]))) comment = true;
-        }
-      }
-      return quote !== '' || /\bcoproc\b/.test(out);
+      return /\\\r?\n/.test(src) ? /coproc/.test(src.replace(/\\\r?\n/g, '')) : /\bcoproc\b/.test(src);
     })();
     if (this.ctx.hasCoproc) return;
     const c = this.ctx.out[last.span[0]];
