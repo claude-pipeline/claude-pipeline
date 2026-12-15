@@ -204,7 +204,7 @@ export function canonicalDataSql(text) {
   if (odd) {
     const cp = odd[0].codePointAt(0);
     const hex = cp.toString(16).toUpperCase().padStart(4, '0');
-    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): write it with an escape such as E'\\u${hex.toLowerCase()}' or chr(${cp}), or make it a migration` };
+    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): if it is meant as a space, use an ordinary space (Postgres does not treat it as white space); if it is data, write it with an escape such as E'\\u${hex.toLowerCase()}' or chr(${cp}); or make it a migration` };
   }
   if (lines.length > DATA_MAX_LINES || sql.length > DATA_MAX_CHARS) return { problem: `a data fix is at most ${DATA_MAX_LINES} lines and ${DATA_MAX_CHARS} characters: make it a migration` };
   return { sql };
