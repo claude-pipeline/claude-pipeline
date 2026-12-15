@@ -1286,7 +1286,7 @@ const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEX
 const removedText = (item) => createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null])).digest('hex');
 const rowTextDigest = (item, redacted) => createHash('sha256').update(JSON.stringify([stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX)])).digest('hex');
 // What redactRound writes on an item before its text is replaced: the digest of the text redaction removes from a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
-export const rulingTextStamp = (item) => (isRulingItem(item) ? removedText(item) : undefined);
+export const rulingTextStamp = (item) => (isRulingItem(item) ? (stampOf(item, true) ?? removedText(item)) : undefined);
 
 // -> { rows: [line], count }. Sorted by id; a by:'cache' copy is skipped when an item with the same fingerprint is already listed (a ruling
 // that was carried into later rounds is one dismissal, not several).
