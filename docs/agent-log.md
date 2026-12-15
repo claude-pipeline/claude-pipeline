@@ -584,3 +584,4 @@ full record.
 - 2026-12-15 · #1524 · Merge dialog: show what the PR did (What was done row) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1483 runs (492 high)
 - 2026-12-15 · #1526 · CI wait: a repo can list advisory checks whose red result does not fail the wait (#1211) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1486 runs (493 high)
 - 2026-12-15 · #1531 · Guard: a coproc.txt file name before a Git search, and a quoted folder with a space before ls -lt, are no longer refused (#1477 #1517) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1489 runs (494 high)
+- 2026-12-15 · #1530 · arbiter needed: a head-unavailable refusal names the retry, keeping --force (#1496) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1492 runs (495 high)
