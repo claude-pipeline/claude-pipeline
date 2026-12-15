@@ -296,6 +296,23 @@ deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo \\\n
 allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
 // Failure caught (#1470): a line holding only a `\` (a continuation bash removes) between that comment and the `esac` hid the `esac` from the scan, so the `<(…)` never closed, the loop's `done` was read at the wrong level and the harmless copy was refused.
 allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n\\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1520): a case PATTERN that is the word `case` (`case )`, `(case)`, `case|`) was counted as a nested case (after a continued blank line, a newline or a `;;`), so the single `esac` left the `$(` / `<(` open,
+// the loop's real `done` was missed and the harmless copy was refused. A `case` followed by `)` or `|` has no word to test, so it is never a real case: it is a pattern.
+allow('dest=report; for stage in build test; do x=$(case $stage in # keywords \\\n\\\n case ) echo ok;; *) echo other;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;;\n case ) echo kw;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in ( case ) echo kw;; esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;; case | other) echo kw;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... and the loop's own reader: a `case )` pattern at the loop's level left a case counted open, so the loop's `done |` was read as a pattern label, the scan ran past the loop and `dest=$stage` counted as carried.
+allow('dest=report; for stage in build test; do case $stage in build) echo ok;; case ) echo kw;; esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1544 R1-B1/B2): in `case | esac)` the `case` was skipped as a pattern but the `esac` after the `|` still closed the case, so a `done)` pattern after it ended the loop early (the carried
+// `previous` was missed and the second pass's copy allowed), and inside `<(…)` the pattern's `)` closed the frame early (a harmless copy refused). An `esac` after a single `|` is a pattern too.
+deny('previous=report; for stage in build test; do case $stage in build) :;; case | esac) :;; done) :;; esac; cp result "$previous"; previous=$stage; done');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build) echo build;; case | esac)# don\'t expand keywords\n echo ok;; esac); done; dest=$stage; cp result "$dest"');
+// ... and the same with an `esac` pattern after an opening `(` (#1544 R1-F1): `( esac )` closed the case, so `( done )` ended the loop before `previous=$stage` was read.
+deny('previous=report; for stage in build test; do case $stage in build) :;; ( case ) :;; ( esac ) :;; ( done ) :;; esac; cp result "$previous"; previous=$stage; done');
+// ... while zsh's `;|` arm end before `esac` still closes the case (#1544 R2-B1): with only `||` kept, the `$(` stayed open / `done |` read as a pattern and the harmless copy after the loop was refused.
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;| esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do case $stage in build) echo ok;| esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
