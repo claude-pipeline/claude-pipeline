@@ -905,6 +905,19 @@ const BYPASS_DENY = [
   ['gh api -X DELETE repos/o/r/contents/f -f message=x -f sha=abc'],
   ['gh api repos/o/r/contents/f -X PUT --input b.json', { readText: () => '{"message":"x","content":"eA=="}' }],
   ['gh api repos/o/r/contents/f -X PUT --input b.json', { readText: () => '{"message":"x","branch":"main"}' }],
+  // (#1353: an unreadable -F field beside --input is a query-string param; the body must still be readable and name a non-main branch)
+  ['gh api -X PUT repos/o/r/contents/x --input payload.json -F ref=@-', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"main"}' : null) }],
+  ['gh api -X PUT repos/o/r/contents/x --input - -F ref=@-'],
+  ['gh api -X PUT repos/o/r/contents/x --input missing.json -F ref=@-', { readText: () => null }],
+  ['gh api -X PUT repos/o/r/contents/x -f message=x -F ref=@-'],
+  // (R1-B1: a payload an earlier command on the line rewrites with a text the guard cannot work out is not the stale text on disk)
+  ['jq . update.json > payload.json; gh api -X PUT repos/o/r/contents/x --input payload.json', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"feature"}' : null) }],
+  ['jq . update.json > payload.json; gh api -X PUT repos/o/r/contents/x --input payload.json -F ref=@-', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"feature"}' : null) }],
+  // (R1-B2: with no --input, a branch field read from stdin or an unreadable file is the branch: unknown, not an empty string)
+  ['gh api -X PUT repos/o/r/contents/x -F branch=@- -f message=m -f content=Y29udGVudA=='],
+  ['gh api -X PUT repos/o/r/contents/x -F branch=@nobranch.txt -f message=m -f content=Y29udGVudA==', { readText: () => null }],
+  // (R2-S1: `@-` is stdin for gh, never a disk file named `-`)
+  ['gh api -X PUT repos/o/r/contents/x -F branch=@- -f message=m -f content=Y29udGVudA==', { readText: (p) => (/(^|\/)-$/.test(p) ? 'feature' : null) }],
   ['gh api repos/o/r/branches/main/rename -X POST -f new_name=old'],
 ];
 
@@ -982,6 +995,10 @@ const BYPASS_ALLOW = [
   ['gh api repos/o/r/issues/12/labels/needs%2Dhuman'],
   ['gh api -X PUT repos/o/r/contents/f -f message=x -f content=eA== -f branch=agent/x'],
   ['gh api repos/o/r/contents/README.md'],
+  // (#1353: --input moves -F fields to the query string, so an unreadable one cannot change the branch in the readable body)
+  ['gh api -X PUT repos/o/r/contents/x --input payload.json -F ref=@-', { readText: (p) => (/payload\.json$/.test(p) ? '{"message":"x","content":"eA==","branch":"feature"}' : null) }],
+  ['gh api -X PUT repos/o/r/contents/x -f branch=feature -f message=m -f content=Y29udGVudA=='],
+  ["echo '{\"message\":\"x\",\"content\":\"eA==\",\"branch\":\"feature\"}' > payload.json; gh api -X PUT repos/o/r/contents/x --input payload.json"],
   ['git push origin refs/tags/v1.0'],
   ['git push --tags origin'],
   ['git status; Write-Host done'],
