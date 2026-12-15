@@ -578,3 +578,4 @@ full record.
 - 2026-12-15 · #1501 · Guard: ls -lt on Codex session logs and pipeline db-refs --help are no longer refused (#685 #649) · risk high · rounds 4 · arbiter 4 (opus 3) · merged · Codex 7d: 1418 runs (464 high)
 - 2026-12-15 · #1508 · Two follow-up fixes: orphan refusal scope, dead-end split option (#1475 #1462) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · substitute 1 · awaiting-owner-merge · Codex 7d: 1441 runs (475 high)
 - 2026-12-15 · #1512 · Live DB: a data fix with an invisible character is refused with its cause (#1499) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
+- 2026-12-15 · #1510 · Guard: safe stdin commit/tag messages (-sF -, --no-… / --cleanup= / tag name before -F -, signing key letters) go through (#1485 #1480 #1482) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
