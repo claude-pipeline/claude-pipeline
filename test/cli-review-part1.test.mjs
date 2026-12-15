@@ -1039,6 +1039,20 @@ test('arbiter apply: a temporary API error after a turn on a Fable below the flo
   assert.equal(r.json.error, 'stale-model');
   assert.equal(r.json.restartRequired, true);
   assert.equal(r.json.retry, undefined);
+  // The saved items wait with the round's own cause, not model-proof (the trailing outage is no reason to hide the restart).
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'stale-model');
+  for (const id of ['R1-S1', 'R1-S2']) assert.equal(w.item(id).final.cause, 'stale-model', id);
+});
+
+// Failure caught: `--agent-id` skips the round's stored tag, so another round's transcript ending in an outage was recorded as transient-api-error on the selected round.
+test('arbiter apply: another round\'s transcript ending in a temporary API error is refused by the prompt check, never recorded as an outage on this round', (t) => {
+  const { w } = twoFableRounds(t);
+  const digest1 = w.state().rounds[0].arbiter.inputDigest;
+  const projects = installTranscript(w, { agentId: 'a9', jsonl: apiErrorTranscript(digest1), meta: { agentType: 'arbiter', description: 'x' } });
+  const r = w.cli(['arbiter', 'apply', '--round', '2', '--agent-id', 'a9', '--projects-dir', projects]);
+  assert.notEqual(r.json?.error, 'transient-api-error');
+  assert.ok(r.json.errors.some((e) => /does not carry ROUND: 2/.test(e)), JSON.stringify(r.json));
+  assert.notEqual(w.state().rounds[1].arbiter.failure?.cause, 'transient-api-error');
 });
 
 // Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.

@@ -892,22 +892,25 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   // the proof must fail for it (the ruling goes to a human), never be relaxed to accept it.
   const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent, ignoreTransientApiErrors: true });
 
-  // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
-  // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
-  // Unless a real turn already ran on a Fable below the floor (judged read-only here): that is no outage to wait out, the normal path below answers stale-model with restartRequired.
-  const belowFloor = proof.transientApiError ? judgeFloor({ models: proof.models, claudeCodeVersions: proof.claudeCodeVersions ?? [], env }) : null;
-  if (proof.transientApiError && !(belowFloor.applies === true && belowFloor.ok === false)) {
-    const detail = [proof.transientApiError.error, proof.transientApiError.apiErrorStatus].filter((x) => x !== null).join(' ');
-    failApply('transient-api-error', `the arbiter transcript ends in a temporary API error (${detail || 'api error'}) on line ${proof.transientApiError.line}: nothing was ruled`,
-      `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,
-      { transcript: found.jsonlPath, retry: { backoffSeconds: TRANSIENT_BACKOFF_SECONDS, maxTries: TRANSIENT_BACKOFF_SECONDS.length } });
-  }
-
   const errors = [...proof.errors];
   const asksRound = new RegExp(`^ROUND: ${n}[ \\t]*$`, 'm');
   const asksDigest = new RegExp(`^INPUT-DIGEST: ${stored.inputDigest}[ \\t]*$`, 'm');
   if (!asksRound.test(proof.firstUserText)) errors.push(`the arbiter's prompt does not carry ROUND: ${n}`);
   if (!asksDigest.test(proof.firstUserText)) errors.push("the arbiter's prompt does not carry the stored INPUT-DIGEST");
+
+  // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
+  // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
+  // Only this round's own transcript counts (its prompt carries the round and the stored digest): another round's is refused below, never recorded as an outage here.
+  // And not when a real turn already ran on a Fable below the floor (judged read-only): that is no outage to wait out, the normal path answers stale-model with restartRequired.
+  const promptOk = asksRound.test(proof.firstUserText) && asksDigest.test(proof.firstUserText);
+  const belowFloor = proof.transientApiError && promptOk ? judgeFloor({ models: proof.models, claudeCodeVersions: proof.claudeCodeVersions ?? [], env }) : null;
+  const outageBelowFloor = belowFloor?.applies === true && belowFloor.ok === false;
+  if (proof.transientApiError && promptOk && !outageBelowFloor) {
+    const detail = [proof.transientApiError.error, proof.transientApiError.apiErrorStatus].filter((x) => x !== null).join(' ');
+    failApply('transient-api-error', `the arbiter transcript ends in a temporary API error (${detail || 'api error'}) on line ${proof.transientApiError.line}: nothing was ruled`,
+      `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,
+      { transcript: found.jsonlPath, retry: { backoffSeconds: TRANSIENT_BACKOFF_SECONDS, maxTries: TRANSIENT_BACKOFF_SECONDS.length } });
+  }
   errors.push(...checkInputFile(path.join(roundDir(root, n), 'arbiter-input.md'), n, stored.inputDigest, stored, isFableRound(round)));
   // The mode comes from the ROUND, not from the stored input: a Fable round whose input was written in dispute mode (an
   // older install, a restored or edited state) must never be proven by a plain {rulings} answer that reviewed nothing.
@@ -954,8 +957,8 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
     const applied = proofOk
       ? rulings
       : { rulings: stored.items.map((id) => ({ id, ruling: null, confidence: 'low', reasoning: 'unverified' })) };
-    // The floor alone failed a proof that was otherwise good: the items wait with the cause stale-model (restart, then rule again), not model-proof.
-    const floorOnly = baseOk && judged.applies === true && judged.restartRequired === true && judged.unparseable.length === 0 && judged.unreadable !== true;
+    // The floor alone failed a proof that was otherwise good (or the only other fault is the outage that ended a below-floor run): the items wait with the cause stale-model (restart, then rule again), not model-proof.
+    const floorOnly = (baseOk || outageBelowFloor) && judged.applies === true && judged.restartRequired === true && judged.unparseable.length === 0 && judged.unreadable !== true;
     const ruled = applyRulings(round.items, applied, { proofOk, transcript: found.jsonlPath, models: tmModels, diffFiles: tmFiles, regression, ...(floorOnly ? { proofCause: 'stale-model' } : {}) });
     // Fable's own findings count only when proven; an unproven answer adds nothing (the round stays Fable-pending).
     // A finding an earlier round already settled (same fingerprint, bucket and category) takes that ruling from the cache,
