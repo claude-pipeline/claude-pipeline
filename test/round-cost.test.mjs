@@ -115,12 +115,13 @@ test('process review and askSummary: split is not offered while the only unbuilt
   const base = { rounds: { reviewed: 3, max: 1, autoExtraUsed: true, ownerGranted: 0, next: 4 }, cost: null, notClean: [], nextRound: 4, wire, fixScope: null, recommend: 'extra-round' };
   const only = processReviewSummary({ ...base, open: openOf([ruled]) }).summary;
   assert.doesNotMatch(only, /split the PR/);
-  assert.match(only, /park the PR \(a split cannot move these fixes/);
+  assert.match(only, /park the PR \(a split cannot move these fixes: they are already built or settled by a ruling that keeps them in this PR\)/);
   const mixed = processReviewSummary({ ...base, open: openOf([ruled, arbiter]) }).summary;
   assert.match(mixed, /split the PR/, 'an arbiter ACCEPT that is not built can still be deferred, so a split has something to move');
   const loop = { k: 6, rounds: [], blockingLoop: true, blockingLoopRounds: [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }] };
   const ask = askSummary({ rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop, open: openOf([ruled]) });
-  assert.match(ask.summary, /^Recommended: stop and park \(a split cannot move the open fixes/m);
+  assert.match(ask.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built or settled by a ruling that keeps them in this PR\)/m);
+  assert.match(ask.why, /stop and park \(a split cannot move the open fixes: they are already built or settled by a ruling that keeps them in this PR\)\./, 'the why says what the Recommended line says');
 });
 
 // ---- the CLI -------------------------------------------------------------------------------------------------------

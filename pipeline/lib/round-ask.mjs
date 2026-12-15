@@ -192,6 +192,7 @@ export const recommendedWords = (recommend, longReview) => (longReview?.blocking
 
 // True when every open item is an accepted fix no CLI path moves out of the PR: one already marked implemented (owner-ruling defers only unimplemented accepts, a revert keeps the mark), or an
 // unbuilt ACCEPT the ruling path refuses to defer (an owner-ruled or test-confirmed one, #1462; `unmovable`, set by openItems). A split then has nothing to move and must not be offered.
+const someUnbuiltSettled = (open) => Array.isArray(open) && open.some((i) => i.implemented !== true && i.unmovable === true); // the wording then says "settled by a ruling" too: not every fix is built
 const splitMovesNothing = (open) => Array.isArray(open) && open.length > 0 && open.every((i) => i.implemented === true || i.unmovable === true);
 
 const longReviewLines = (longReview) => {
@@ -224,7 +225,7 @@ export function processReviewSummary({ rounds, cost, open, notClean, wire, fixSc
   lines.push(...longReviewLines(longReview));
   const recWords = recommend === undefined && !longReview?.blockingLoop ? null : recommendedWords(recommend, longReview);
   const words = recWords === 'stop and park or split' && splitMovesNothing(open) ? 'stop and park' : recWords; // display only: no split is on offer, so none is recommended (longReview.recommended keeps the value)
-  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), ${splitMovesNothing(open) ? 'park the PR (a split cannot move these fixes: they are already built and stay with the code they fix), ' : 'split the PR (a new PR can take only a part whose accepted fixes are not built yet), '}or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
+  lines.push(`${words === null ? '' : `Recommended: ${words}. `}Options: file the open items as follow-up issues (triage defer-fixes when it is eligible), ${splitMovesNothing(open) ? `park the PR (a split cannot move these fixes: ${someUnbuiltSettled(open) ? 'they are already built or settled by a ruling that keeps them in this PR' : 'they are already built and stay with the code they fix'}), ` : 'split the PR (a new PR can take only a part whose accepted fixes are not built yet), '}or run one more round (${askIssued ? 'the Yes click, or the extra-round words; typed fallback: round-request --after-process-review' : 'round-request --after-process-review'}).`);
   return { headline, summary: lines.join('\n') };
 }
 
@@ -237,7 +238,7 @@ export function askSummary({ rounds, cost, open, notClean, follow, discard, long
   const words = recommendedWords(follow.eligible ? 'follow-up' : 'extra-round', longReview);
   const noSplit = splitMovesNothing(open);
   if (words === 'stop and park or split') {
-    lines.push(`Recommended: ${noSplit ? 'stop and park (a split cannot move the open fixes: they are already built and stay with the code they fix)' : 'stop and park or split (a dependency-aware split plan, never a carve-out of files)'}: the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.`);
+    lines.push(`Recommended: ${noSplit ? `stop and park (a split cannot move the open fixes: ${someUnbuiltSettled(open) ? 'they are already built or settled by a ruling that keeps them in this PR' : 'they are already built and stay with the code they fix'})` : 'stop and park or split (a dependency-aware split plan, never a carve-out of files)'}: the last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it. The owner can still type "extra round" for one more round.`);
   } else if (follow.eligible) {
     lines.push(`Recommended: follow up. File them as follow-up issues and merge what was reviewed (say "follow up"), or type "extra round". Following up takes out ${plural(discard.count, 'commit')} made since the last review (listed under discard): the fixes and anything else in them.`);
   } else {
@@ -245,7 +246,7 @@ export function askSummary({ rounds, cost, open, notClean, follow, discard, long
   }
   // A blocking loop says the same thing here as in the Recommended line above: the one-sentence why must not argue for the round the summary advises against.
   const why = words === 'stop and park or split'
-    ? `The last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it: ${noSplit ? 'stop and park (a split cannot move the open fixes: they are already built and stay with the code they fix).' : 'stop and park, or split the PR with a dependency-aware plan.'}`
+    ? `The last two counted rounds each accepted a new BLOCKING item, so another round is unlikely to settle it: ${noSplit ? `stop and park (a split cannot move the open fixes: ${someUnbuiltSettled(open) ? 'they are already built or settled by a ruling that keeps them in this PR' : 'they are already built and stay with the code they fix'}).` : 'stop and park, or split the PR with a dependency-aware plan.'}`
     : follow.eligible
     ? 'Every open item is low severity and each fix can be taken out and filed as a follow-up, so nothing unreviewed would ship.'
     : sentence(`Another round is the safe path: ${follow.refusals[0] ?? 'the open items cannot be deferred'}`);
