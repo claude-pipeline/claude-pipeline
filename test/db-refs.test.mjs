@@ -190,6 +190,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "mkdir -p reports && git log --grep='pipeline protect --apply' --output=reports/history.txt",
     "cd /work/dir && git log --grep='pipeline protect --apply' --output=history.txt",
     "mkdir -p reports; git log --grep='pipeline db-refs set' > reports/history.txt",
+    // #1355: a ` { ` inside a QUOTED word is text, not a group (the raw-text brace check refused the setup-step line)
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt",
+    'mkdir -p reports && git log -F --grep="fix { pipeline protect --apply }" --output=reports/history.txt',
+    // #1448 R1-S1: the quoted brace reaches the terminal check (no --output, a later command on the line)
+    "git grep -h -o -F 'fix { pipeline protect --apply }' docs && git status --short",
     // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming db-refs) are no quoted command
     'git -C /home/u/claude-pipeline add test/db-refs.test.mjs',
     'git -C /home/u/claude-pipeline worktree add .worktrees/db-refs-fix -b db-refs-fix origin/main',
@@ -264,6 +269,14 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "cat patterns | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat 'a}b'; cat 'c {d'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs", // a brace inside quotes is no group token
+    // #1417: a brace group that closes before git is the same producer stage as a subshell
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
+    // #1448 R1-B1: a command after `&&` / `;` / `||` that starts its OWN pipeline cannot read git's output (the `&&` ended git's pipeline)
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short | wc -l",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs; git status --short | wc -l",
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs || git status --short | head -n 3",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -326,6 +339,15 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "EDITOR=/usr/bin/vim git commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "EDITOR=/usr/bin/vim git tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
+    // #1435 #1432: the stdin exemption holds only for a real `-F -` among known flag-only options (exact spellings) before any `--`
+    "GIT_EDITOR='sh -s' git commit -a -F- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --file=- -- some/path <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git tag -a v1 -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add -F - HEAD <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -SABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R2-B1: -S with an attached key id and --gpg-sign[=key] take no separate value
+    "GIT_EDITOR='sh -s' git commit --gpg-sign=ABCD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -S -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B1: exact -S (sign) stays exempt
+    "GIT_EDITOR='sh -s' git constructor --short <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B3: an Object.prototype name is no subcommand and must not crash the flag table
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -421,6 +443,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR='sh -s' git commit --pat -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --interactive -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git commit --int -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // #1435: an option VALUE is no option (`--author -F -` / `-t -F -`: -F is the value, the editor still starts); notes add -c / --reedit-message start it too; #1432: words after `--` are pathspecs; an unlisted cluster is no stdin option
+    "GIT_EDITOR='sh -s' git commit --author -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -t -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --date -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -- --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add -c HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add --reedit-message=HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes add --reedit HEAD -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit -mF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git notes show -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
     "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
     "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
@@ -615,6 +647,31 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat 'a{'; git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
     "f() { git grep -h -o -e 'pipeline protect --apply' docs; }; { cat 'x y'; cat c; } | f | sh",
     "{ sh; cat 'x y'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    // #1417: only a group that closed before git, git itself being the last stage, is let through: git inside a group, a group after git, a coproc, a function body, an `if` keep the refusal
+    "{ git grep -h -o -e 'pipeline protect --apply' docs; } | cat",
+    "{ git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
+    "{ cat a; } | { git grep -h -o -f - -e 'pipeline protect --apply' docs; }",
+    "git grep -h -o -e 'pipeline protect --apply' docs; { cat; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs; { sh out; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs & { sh out; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs > f && sh f",
+    "{ cat a; } 2>f | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && { sh out; }",
+    // #1448 R1-B1: a later pipeline stays closed to anything that can run or group its input
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat out | sh",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && { sh; } | cat",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | (sh)",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs ; eval x | cat",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | sh &",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs && cat x | tee >(sh)",
+    // #1448 R1-S1: an unquoted group after a terminal-only search keeps the refusal
+    "git grep -h -o -F 'pipeline protect --apply' docs && { sh out; }",
+    "coproc { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "coproc git grep -h -o -f - -e 'pipeline protect --apply' docs; { cat; }",
+    "{ cat a; } | coproc git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "f() { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "if true; then { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs; fi",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
@@ -627,6 +684,17 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "mkdir -p \"$(sh x)\" && git log --grep='pipeline protect --apply' --output=h.txt",
     "cd /repo && GIT_EDITOR=sh git commit -o f.txt -e -m 'pipeline protect --apply'", // R1-B1: `commit -o` is --only, not an output file: git hands the message to the editor
     "for d in a b; do mkdir -p $d && git log --grep='pipeline protect --apply' --output=$d/h.txt; done",
+    // #1355: only a QUOTED brace is ignored; a real group (git inside it, a reader after it, a setup step in one), or text the parser cannot read exactly ($'…', $"…", a substitution inside the quotes, `eval`), keeps the refusal
+    "mkdir -p reports && { git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt; }",
+    "mkdir -p reports && { git log -F --grep='pipeline protect --apply' --output=reports/history.txt; }",
+    "{ mkdir -p reports; } && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt",
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt; { sh reports/history.txt; }",
+    "mkdir -p reports && git log -F --grep='fix { pipeline protect --apply }' --output=reports/history.txt && sh reports/history.txt",
+    "mkdir -p reports && git log -F --grep=$'fix { pipeline protect --apply }' --output=reports/history.txt",
+    'mkdir -p reports && git log -F --grep=$"fix { pipeline protect --apply }" --output=reports/history.txt',
+    'mkdir -p reports && git log -F --grep="fix $( { sh; } ) pipeline protect --apply" --output=reports/history.txt',
+    'mkdir -p reports && git log -F --grep="fix { $(echo x) pipeline protect --apply }" --output=reports/history.txt',
+    "eval '{ sh h.txt; }'; mkdir -p r && git log --grep='fix { pipeline protect --apply }' --output=r/history.txt",
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

@@ -1,7 +1,7 @@
 // Turns the review's FOLLOW-UP decisions into GitHub issues (label `agent-suggestion`) so a good idea that is out of
 // scope for this PR is not lost. Each issue is recorded in the state as soon as it exists, so a failure half-way (or a
 // re-run) never files the same suggestion twice.
-import { EXIT, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
+import { EXIT, OutboundScanBlocked, UsageError, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { defuseMarkdown } from '../lib/codex.mjs';
 import { guarded, resolveRepo } from '../lib/cmd-common.mjs';
 import { createGitHub, guardGh } from '../lib/github.mjs';
@@ -20,6 +20,7 @@ export const meta = {
     '  Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours',
     '  (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)',
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
+    '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
   ].join('\n'),
 };
@@ -91,6 +92,21 @@ export function issueBody(item, pr) {
   return `${followupMarker(pr, item)}\n${defuseMarkdown(lines.join('\n'))}`;
 }
 
+// The same issue without the quoted finding text (#1424): the marker (a re-run and the reuse scan find the issue by it) and the PR link stay.
+export function standInIssue(item, pr, round) {
+  const id = oneLine(item.id);
+  return {
+    title: clip(`${TITLE_PREFIX}PR #${pr} follow-up ${id}`, TITLE_MAX),
+    body: `${followupMarker(pr, item)}\n${defuseMarkdown([
+      `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here (the PR's triage comment shows stand-ins too). Read it from the review state of the machine that ran the review: \`pipeline state show --round ${round}\` (item ${id}).`,
+      '',
+      `From PR #${pr}, item ${id}.`,
+      '',
+      'Promote this by relabelling `agent-suggestion` to `agent-build`.',
+    ].join('\n'))}`,
+  };
+}
+
 export const run = guarded(async (argv, ctx) => {
   const [sub, ...rest] = argv;
   if (sub !== 'create') throw new UsageError('usage: pipeline followups create --round R [--repo DIR]');
@@ -124,6 +140,7 @@ export const run = guarded(async (argv, ctx) => {
       const created = [];
       const reused = [];
       const duplicates = [];
+      const warnings = [];
       // Issues of ours already carrying a marker for this PR: a previous run (or the other machine) may have filed one
       // whose URL never reached the state. Read once, and only when something is left to file; a rate-limit retry (below) reads it
       // again, because the POST that was rate limited may have been stored.
@@ -150,15 +167,22 @@ export const run = guarded(async (argv, ctx) => {
         // One idempotent unit, re-run whole on a GitHub rate limit: look up first, file only if nothing is there. Every retry drops
         // the cached lookup, so an issue that landed before the limit answer is found and reused, never filed twice.
         let issue = null;
+        let omitted = false;
         const found = gh.retrying((attempt) => {
           if (attempt > 1) known = null;
+          omitted = false;
           const have = findFiled(item);
           if (have.length === 0) {
-            issue = gh.issueCreate({
-              title: clip(`${TITLE_PREFIX}${oneLine(item.title)}`, TITLE_MAX),
-              body: issueBody(item, state.pr),
-              labels: [FOLLOWUP_LABEL],
-            });
+            const fields = { title: clip(`${TITLE_PREFIX}${oneLine(item.title)}`, TITLE_MAX), body: issueBody(item, state.pr) };
+            try {
+              issue = gh.issueCreate({ ...fields, labels: [FOLLOWUP_LABEL] });
+            } catch (err) {
+              // The scan runs before the POST, so a refused issue was never filed: retry it once with the stand-in text. Another refusal (the scanner could not run, the config) or a refusal of the stand-in itself fails as before.
+              const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
+              if (!kinds.includes('title') && !kinds.includes('body')) throw err;
+              omitted = true;
+              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n), labels: [FOLLOWUP_LABEL] });
+            }
           }
           return have;
         });
@@ -174,9 +198,10 @@ export const run = guarded(async (argv, ctx) => {
         state = updateItems(state, n, [{ ...item, followupIssue: issue.url }]);
         saveState(root, state); // record before the next call: a later failure must not lose this one
         if (item.fingerprint) filed.set(item.fingerprint, issue.url);
-        created.push({ id: item.id, number: issue.number, url: issue.url });
+        created.push({ id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) });
+        if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
       }
-      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held } };
+      return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(warnings.length > 0 ? { warnings } : {}) } };
     });
   });
 });

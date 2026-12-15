@@ -26,6 +26,7 @@ export const meta = {
     '  --kind blocked renders the verify report\'s failure; with --reason TEXT it renders a "the review stopped: TEXT" comment instead (no report needed), e.g. the advice of a stop that waits for a terminal restart.',
     '  --kind needs-human adds, when a review state with at least one round exists for this PR, a short status block under the paragraph: rounds, booked cost (with the last round\'s share),',
     '  open items with their severity and why the review is not clean (the extra-round ask\'s text without its recommendation). Display only: a part that cannot be read becomes a "not available" line; the comment is always written.',
+    '  --kind triage also adds {findingsOmitted:true, warnings:[...]} when the repository\'s outbound scan refused the rendered comment or the review state its marker embeds: both are then published without the reviewers\' free text (titles, files, reasoning; ids, rounds, decisions, confidences and owner grants stay; the embedded state is marked redacted with the hash of the full state), and still refused after that (outbound-scan-blocked) fails as before',
     '  --kind triage also adds {redraftAdvice:true, warnings:[...]}: run `pipeline redraft --pr N` before the first fix push, when the repo has ci.draft_while_iterating, the state holds',
     '  an ACCEPT item not yet implemented (a fix is coming) and the PR is READY. Advice only, never a failure: no such item, a draft PR or a PR that cannot be read gets none.',
   ].join('\n'),
@@ -169,7 +170,10 @@ export const run = guarded(async (argv, ctx) => {
     return guardGh(() => withReviewLock(root, pr, ctx, () => {
       const state = requireState(root, kind);
       const r = publishTriage({ gh, root, pr, state });
-      return { exitCode: EXIT.OK, output: { ok: true, kind, pr, action: r.action, url: r.url, id: r.id, ...redraftAdvice({ config: cfg.ok ? cfg.config : null, state, gh, pr }) } };
+      const advice = redraftAdvice({ config: cfg.ok ? cfg.config : null, state, gh, pr });
+      // The outbound scan refused the quoted review-finding text: the comment was published without it (#1424).
+      const warnings = [...(advice.warnings ?? []), ...(r.findingsOmitted ? ['the outbound scan refused the review-finding text of the triage comment or of the review state it embeds: the comment was published redacted (finding titles, files and reasoning replaced by a stand-in, in the rows and in the embedded state); the ids, decisions and hashes are unchanged, and the full text stays in the local review state (`pipeline state show`)'] : [])];
+      return { exitCode: EXIT.OK, output: { ok: true, kind, pr, action: r.action, url: r.url, id: r.id, ...advice, ...(r.findingsOmitted ? { findingsOmitted: true } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
     }));
   }
   return guardGh(() => {
