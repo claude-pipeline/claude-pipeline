@@ -3814,13 +3814,20 @@ function substitutionSpan(text, at) {
 const MAX_CARRIED_LOOPS = 64;
 const MAX_CARRIED_TOKENS = 20_000;
 // The quoting level of each character: the start index of the innermost '…', "…", `…` or $(…) around it, -1 outside all of them (one pass; a `\` outside '…' escapes the next character).
+// (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
+const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
+const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
+const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
+const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
 function quoteLevels(text) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth]
   let escaped = -1; // the last character a `\` escaped
-  let closed = -1; // the last `)` that closed a `$(`
+  let closed = -1; // the last `)` that closed a `$(` or a `<(` / `>(`
+  const ps = []; // the open process substitutions (#1433)
   let joined = -2; // the last character of the last `\<newline>` (or `\<CR><LF>`) seen, and where its run of them began
   let joinFrom = -2;
+  let commentNl = -2; // the newline that ended the last comment: a command boundary even after a `\` in the comment (#1440 R4-B1)
   for (let i = 0; i < text.length; i++) {
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
@@ -3846,6 +3853,9 @@ function quoteLevels(text) {
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
+    // (#1433: an unquoted `<(…)` / `>(…)` opens no quoting level (its loops and `done`s count as the base counted them), but its closing `)` sets `closed`, so a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`.
+    // #1440 R1-F1: inside it a `)` closes it only at paren depth 0 and outside a `case … esac` (a case pattern's `)` is no closer); `ps` holds [paren depth, open cases, stack depth it was opened at])
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); i++; continue; }
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
     // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
     const before = joined === i - 1 ? joinFrom - 1 : i - 1; // the character that precedes this one once every `\<newline>` is removed (-1: none)
@@ -3854,8 +3864,19 @@ function quoteLevels(text) {
       const tick = kind === '`' ? text.indexOf('`', i) : -1;
       const stop = Math.min(end < 0 ? text.length : end, tick < 0 ? text.length : tick);
       for (let j = i; j < stop; j++) level[j] = i;
+      if (stop === end) commentNl = end;
       i = stop - 1;
       continue;
+    }
+    const proc = ps.at(-1);
+    if (proc && proc[2] === stack.length) {
+      if (ch === '(') { proc[0]++; continue; }
+      if (ch === ')') { if (proc[0] > 0) proc[0]--; else if (!proc[1]) { ps.pop(); closed = i; } continue; }
+      // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case)
+      // (#1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation)
+      const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^[ \t]*$/.test(text.slice(commentNl + 1, i));
+      if (ch === 'c') { PROC_CASE.lastIndex = i; if (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) proc[1]++; }
+      else if (ch === 'e' && proc[1]) { PROC_ESAC.lastIndex = i; if (PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5)))) proc[1]--; }
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && ch === '(') top[2]++;
@@ -4446,12 +4467,20 @@ const gitEditorSub = (argv) => {
   while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
   const sub = argv[i];
   const rest = argv.slice(i + 1);
-  // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
-  if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
-    const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
-    // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
-    const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
-    if (fromStdin && !rest.some(startsEditor)) return false;
+  // R1-B2 #1435 #1432 (fail closed): commit / tag / notes add|append start no editor only with a real stdin message (`-F -`, `-F-`, `--file=-`, `--file -`) before any `--`, and every other word before it a plain positional or an exact flag-only option below;
+  // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check
+  const SAFE_FLAGS = { commit: ['-a', '--all', '-S', '--gpg-sign', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force'], notes: ['-f', '--force', '--allow-empty'] };
+  if (Object.hasOwn(SAFE_FLAGS, sub) && (sub !== 'notes' || rest[0] === 'add' || rest[0] === 'append')) {
+    const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+    let fromStdin = false;
+    let safe = true;
+    for (let k = 0; k < opts.length && safe; k++) {
+      const a = opts[k];
+      if (a === '-F-' || a === '--file=-') fromStdin = true;
+      else if ((a === '-F' || a === '--file') && opts[k + 1] === '-') { fromStdin = true; k++; }
+      else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a) && !(sub === 'commit' && /^(?:-S.|--gpg-sign=)/.test(a))) safe = false;
+    }
+    if (fromStdin && safe) return false;
   }
   return GIT_EDITOR_SUBS.has(sub)
     || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
@@ -4483,6 +4512,8 @@ const bareRunner = (c) => c.argv.length && STDIN_RUNNERS.has(baseOf(c.argv[0])) 
 //     later commands (`&& cat x | sh -n`, `&& sh -n < file`) never see that output. (B) alone: it is the only command on the line (#1309: `git log --grep=… --output=history.txt`), or the last one after nothing but `cd` / `pushd` / `mkdir` setup steps (#1346: `mkdir -p reports && git log … --output=reports/history.txt`;
 //     setup steps end before git writes, see gitOutputAfterSetup). Anything else keeps the quoted-word check.
 const GIT_OUTPUT_SETUP = new Set(['cd', 'pushd', 'mkdir']);
+// #1355: the raw ` { ` test (a brace group is invisible in the per-command records) is waived when the parse is exact and flat (flatSeq: only simple commands, so no group at all) with no `$'…'` / `$"…"` reading, no substitution or nested script and nothing cut short: the brace then sits inside a quoted word.
+const braceText = (cmds, raw) => /(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) && !(cmds.flatSeq === true && cmds.ansiC !== true && cmds.dqTrans !== true && cmds.dynamic !== true && cmds.truncated !== true && !cmds.some((d) => (d.depth ?? 0) > 0));
 // #1346: git is the last command at top level, every other command is a plain top-level `cd` / `pushd` / `mkdir` (no env, no group, loop, trap, function body, substitution or background), and the separators are only `&&`, `;`, `||`, newline.
 // Nothing on such a line can read the file git writes: the setup steps are done before git starts, and none of them registers a later reader (an EXIT trap, a `zshexit` / `TRAPEXIT` function, a background job all show up as a non-listed head or as a command with trap / fn / grp / bg set).
 // (NON_RUNNERS stays out: `rg --pre`, `man -P`, `bat --pager`, `less` start programs, `export` / `hash` change what later runs)
@@ -4491,7 +4522,7 @@ const gitOutputAfterSetup = (cmds, c, raw) => {
   if (!(GIT_READ_ONLY.has(gitSub(c.argv)) || gitSub(c.argv) === 'grep')) return false; // (R1-B1: only a read: `commit -o` is --only and hands its message to the editor)
   const top = (d) => d.depth === 0 && (d.grp?.length ?? 0) === 0 && !Object.values(d.ctl ?? {}).some(Boolean) && d.wrapped !== true && d.spawn !== true && d.bg !== true && d.maybeBg !== true && !(d.wrapperOuts?.length);
   return cmds.every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '') && top(d) && (d === c || (GIT_OUTPUT_SETUP.has(d.argv[0]) && Object.keys(d.env ?? {}).length === 0)))
-    && !/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw);
+    && !braceText(cmds, raw);
 };
 const OUTPUT_DISCARD_OPS = new Set(['>', '>|', '>>', '&>', '&>>']);
 // #1350: true when every wrapper the parser stripped in front of this command is `timeout` or `nice` (no other wrapper anywhere in the chain, no assignment carried by one, no wrapper output file). The chain is re-read from the typed words, one wrapper at a time
@@ -4540,24 +4571,32 @@ const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
-  if (at < 1 || at !== cmds.length - 1 || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  // (#1417: a later command is fine when it only follows git on `&&` / `;` / `||` (git is the pipeline's last stage); a later `&` or group is not. #1448 R1-B1: after that join a command may be a `|` stage of a LATER pipeline, which cannot read git's output; the command right after git is never a `|` stage)
+  if (at < 1 || cmds[at + 1]?.sep === '|' || !cmds.slice(at + 1).every((d) => ['', ';', '&&', '||', '|'].includes(d.sep ?? '')) || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
   for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
-  if (sh[sh.length - 1].at !== at) return false;
+  // (#1417: the group's own `2>/dev/null` comes out as an empty-argv record of the group right before git; that one stderr discard is the only group redirect let through)
+  const gr = cmds[at - 1];
+  const groupDiscard = gr !== undefined && sh[sh.length - 1].at === at - 1 && gr.argv.length === 0 && gr.up?.length === 1 && gr.up[0].kind === 'brace' && gr.pipe === true && Object.keys(gr.env ?? {}).length === 0
+    && gr.redirects?.length === 1 && gr.redirects[0].op === '>' && String(gr.redirects[0].fd) === '2' && gr.redirects[0].target === '/dev/null';
+  if (sh[sh.length - 1].at !== at && !groupDiscard) return false;
   const inGroup = (k) => { for (let e = 0; e < sh.length; e += 2) if (k >= sh[e].at && k < sh[e + 1].at) return true; return false; };
   return cmds.every((d, k) => {
     if (d.bg === true || d.maybeBg === true || d.wrapped === true || d.spawn === true || d.sep === '&' || d.wrapperOuts?.length || (d.depth ?? 0) !== 0 || (d.grp?.length ?? 0) !== 0) return false;
     // (a producer's only enclosing record is its flat brace group; no other command is inside any substitution, subshell or group)
+    if (groupDiscard && d === gr) return true;
     if (inGroup(k) ? !(d.up?.length === 1 && d.up[0].kind === 'brace') : (d.up?.length ?? 0) !== 0) return false;
     if (SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || d.ctl?.loop || d.ctl?.fn || d.ctl?.trap) return false;
     if (d === c) return k === at && !d.ctl?.cond;
     // (the producers and any plain command before them; an empty argv is an assignment-only command)
     if (inGroup(k)) return PRODUCER_HEADS.has(d.argv[0] ?? '') && d.pipe === true && Object.keys(d.env ?? {}).length === 0 && (d.redirects ?? []).length === 0 && !d.argv.some((w) => /[<>]\(|=\(/.test(w));
+    // (#1448 R1-B1: a command after git may be a stage of its own later pipeline, with no `<(` / `>(` word; one before git never is)
+    if (k > at) return d.argv.length > 0 && !(d.pipe === true && d.argv.some((w) => /[<>]\(|=\(/.test(w)));
     return d.pipe !== true && d.argv.length > 0;
   });
 };
 // the shared 'terminal' test: git's stdout (`stdoutFile` false: no redirect or --output) is not piped (`safePipe`: or only piped to onlyTerminalConsumers), backgrounded, wrapped (but a #1350 foreground wrapper), grouped or moved by an `exec` redirect, so nothing later on the line can read it
 const gitStaysOnTerminal = (cmds, c, raw, stdoutFile, safePipe = false) => !stdoutFile && cmds[cmds.indexOf(c) + 1]?.sep !== '&' && (safePipe || groupFeedsGit(cmds, c) || (cmds[cmds.indexOf(c) + 1]?.sep !== '|' && !pipesOut(c))) && ((c.wrapped !== true && c.spawn !== true) || foregroundWrapped(c)) && c.bg !== true && c.maybeBg !== true && !(c.wrapperOuts?.length) && (c.depth ?? 0) === 0 && (c.grp?.length ?? 0) === 0 && !Object.values(c.ctl ?? {}).some(Boolean)
-  && (!/(?:^|[\s;&|(])\{(?:\s|$)/.test(raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
+  && (!braceText(cmds, raw) || groupFeedsGit(cmds, c)) && !cmds.some((d) => baseOf(d.argv[0] ?? '') === 'exec' && (d.redirects ?? []).length > 0);
 const outputRead = (cmds, c, raw) => {
   if (baseOf(c.argv[0] ?? '') !== 'git') return false;
   // (R1-B3: a vetted `git bisect run <inner>` reads `-o` / `--output` against the inner git argv, not the outer `bisect`; the redirect, pipe and terminal checks below stay on the outer command)
@@ -4658,9 +4697,11 @@ const gitRunsWord = (argv, feeds) => {
 // (#1281: a `bisect run` whose inner command is names-only never gets here: namesOnlyLine skips it before the match, see bisectRunInner)
 // (#1337: git ignores an alias that shadows a builtin, so after inert `-c` pairs only a builtin from this list is read as itself; any other name may be an alias and keeps the whole-line match)
 const GIT_BUILTIN_PLAIN = new Set([...GIT_READ_ONLY, 'grep', 'commit', 'tag', 'notes', 'stash', 'merge', 'apply']);
-// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, plus GIT_INERT_CONFIG): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
+// R1-B1: a `-c` / `--config-env` key that can never name a program (identity, signing on / off, plus GIT_INERT_CONFIG; #1394: the message-shape keys below count only for `commit` / `tag -F -` with no edit / template / reedit option: R1-B1, R2-B1, R2-F1 of #1405): any other key (core.editor, sequence.editor, diff.external, core.pager, gpg.program, core.fsmonitor, alias.*, a key built at run time) can make
 // even a builtin start a program that inherits the heredoc as stdin (`-c core.editor='sh -s' config --edit`, `revert`, `diff.external`), so the body is read
 const GIT_PLAIN_CONFIG = /^(?:(?:user|author|committer)\.[A-Za-z0-9.-]+|(?:commit|tag)\.gpgsign)$/i;
+// #1394: keys that only shape the message text; inert only while no editor can open on the heredoc (see configsAreInert)
+const GIT_MESSAGE_SHAPE_CONFIG = /^(?:commit\.(?:cleanup|verbose|status)|core\.comment(?:char|string))$/i;
 // the keys of the leading `-c` / `--config-env` words kept by wordRuns (spaced, attached `--config-env=`, glued `-c…`)
 const configKeysOf = (kept) => {
   const keys = [];
@@ -4673,7 +4714,11 @@ const configKeysOf = (kept) => {
   }
   return keys.map((k) => k.split('=')[0]);
 };
-const configsAreInert = (kept) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k));
+// (#1394, R1-B1 / R2-B1 / R2-F1 of #1405: a message-shape key is inert only when `words` (the subcommand and what follows) is `commit` / `tag` reading the message from stdin (`-F -`, `-F-`, `--file=-`, `--file -`: git drains stdin before any program runs; it must be the first option after commit / tag, so no value-taking option or `--` before it can turn it into a value or a path: R3-B1, R3-F1 of #1405) and no word asks for an editor: a short cluster holding e / c / C / t / p, or a long option that is a prefix of --edit / --reedit-message / --reuse-message / --template, or an interactive add (-p / --patch / --interactive) that reads stdin first, or any `--no-…` option, which can cancel the `-F -` source: R4-B1 of #1405 (every word is read, no `--` stop; over-matching a value only fails closed))
+const messageFromStdin = (w) => (w[0] === '-F' && w[1] === '-') || w[0] === '-F-' || w[0] === '--file=-' || (w[0] === '--file' && w[1] === '-');
+const opensEditor = (w) => w.some((a) => /^-[A-Za-z0-9]*[ecCtp]/.test(a) || a.startsWith('--no-') || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && (words[0] === 'commit' || words[0] === 'tag') && messageFromStdin(words.slice(1)) && !opensEditor(words.slice(1))));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
@@ -4718,8 +4763,8 @@ const wordRuns = (c, re, read, bodies = [], feeds = false) => {
     }
     // (R5-F1, R6-B1, #1324: a here-string target is text the alias shell may read, as in wholeLineTexts, and so is a `<` target that is no plain literal name (a process substitution `<(…)` / zsh `=(…)`, `$…`, a backtick; a literal parenthesis inside a quoted file name is no text); a plain `<` input file name and an output redirect target are only file names)
     const fed = (c.redirects ?? []).filter((r) => r.op === '<<<' || (r.op === '<' && /^[<=]\(|[$`]/.test(r.target ?? ''))).map((r) => r.target ?? '');
-    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it)
-    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept)) ? bodies : [];
+    // (#1336: and so is the body of the command's own `<<` / `<<-` heredoc, when a `-c` / `--config-env` (spaced, attached `--config-env=k=V` or glued `-ck=v`: #1343 #1364) can have made the subcommand an alias shell; an option-led `--git-dir=. commit -F - <<EOF` message is no shell input, and neither is a builtin's: `-c user.name=x commit -F - <<EOF`, an alias cannot shadow it; #1394: a message-shape key (commit.cleanup …) keeps that only for `commit` / `tag -F -` with no edit / template / reedit option: R1-B1, R2-B1, R2-F1 of #1405)
+    const doc = (c.redirects ?? []).some((r) => r.op === '<<' || r.op === '<<-') && kept.some((a) => a === '-c' || a === '--config-env' || a.startsWith('--config-env=') || /^-c./.test(a)) && !(GIT_BUILTIN_DOC_EXEMPT.has(c.argv[i]) && !gitRunsProgram(c.argv) && configsAreInert(kept, c.argv.slice(i))) ? bodies : [];
     if (re.test(toPosix([...kept, ...c.argv.slice(i), ...fed, ...doc].join(' ')))) return true;
   }
   return gitRunsWord(c.argv, read) && c.argv.some((w) => {

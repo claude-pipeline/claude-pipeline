@@ -1375,23 +1375,46 @@ const NAMED_FD_WORD = /^\{[A-Za-z_]\w*(?:\[.*\])?\}$/s;
 // (#1380: a named descriptor is an UNQUOTED `{name}` directly followed by `<`, `>` or `&>`: an argv `{word}` counts only when the command's raw text (line continuations removed) also shows the shape, so a quoted `'{log}'` argument keeps the exemption while quoted or glued `{x}<` text (markup, awk) never loses it; no raw text: the argv check alone)
 const NAMED_FD_RAW = /(?<!\$)\{[A-Za-z_]\w*(?:\}[^\S\n]*(?:[<>]|&>)|\[)/;
 // (#1418: the raw shape counts only at a `{` outside '…' and "…" (the argv word and the raw shape were two different quoted words in `echo '{log}' '<p>{name}</p>'`). A `{` after a quoted piece or with quoted
-// subscript text (`{a['0']}>f`) is still unquoted. Unsure (a quote that never closes, `$'…'`, a comment, a substitution inside "…"): the old whole-text test, so the shape counts)
+// subscript text (`{a['0']}>f`) is still unquoted. Unsure (a quote that never closes, `$'…'`, a substitution): the old whole-text test, so the shape counts.
+// #1434: an unquoted `#` at a word start that the shell lexer also reads as a comment (shell-parse.mjs: none inside `${…}` or arithmetic; none after an escaped blank, `a\ #b` is one word) is skipped to the end of its line
+// and the next line is read on: a real `{fd}>` before it or on a later line still counts. A `#` the scanner cannot judge (inside `${…}`, after `((` / `$[`, after an escaped blank) keeps the old whole-text test)
 const NAMED_FD_AT = new RegExp(NAMED_FD_RAW.source, 'y');
-const unquotedNamedFd = (text) => {
+export const unquotedNamedFd = (raw) => { // (exported for its own test rows)
+  // (line continuations are removed, as the shell does; `cuts` keeps where each was, because a comment ends at its ORIGINAL newline: a trailing `\` does not continue it. #1440 R1-F3)
+  const cuts = [];
+  let removed = 0;
+  const text = String(raw).replace(/\\\r?\n/g, (m, at) => { cuts.push(at - removed); removed += m.length; return ''; });
   let q = '';
+  let arith = false; // a `((` or `$[` was seen outside quotes: arithmetic has no comments, and the scanner does not follow where it ends
+  let escaped = -2; // the last character a `\` escaped
+  const braces = []; // the quote state around each open `${`: its `}` closes only in that same state
+  let lineStart = -1; // where the physical line after a comment's cut begins: a word start although the text before it is the comment's last character (#1440 R2-B2)
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (q === "'") { if (ch === "'") q = ''; continue; }
-    if (ch === '\\' && text[i + 1] !== '{') { i += 1; continue; }
+    if (ch === '\\' && text[i + 1] !== '{') { escaped = i + 1; i += 1; continue; }
     if (ch === '`' || (ch === '$' && (text[i + 1] === '(' || (q === '' && (text[i + 1] === "'" || text[i + 1] === '"'))))) return NAMED_FD_RAW.test(text);
+    if (ch === '$' && text[i + 1] === '{') { braces.push(q); i += 1; continue; }
+    if (ch === '}' && braces.length && braces.at(-1) === q) { braces.pop(); continue; }
     if (q === '"') { if (ch === '"') q = ''; continue; }
     if (ch === "'" || ch === '"') { q = ch; continue; }
-    if (ch === '#' && (i === 0 || /\s/.test(text[i - 1]))) return NAMED_FD_RAW.test(text);
+    if (ch === '$' && text[i + 1] === '[') { arith = true; continue; }
+    if (ch === '(' && text[i + 1] === '(') { arith = true; continue; }
+    if (ch === '#' && (i === 0 || i === lineStart || /[ \t\r\n]/.test(text[i - 1]))) { // (#1440 R1-B1: the lexer's own blanks, not JS `\s`: a no-break space, \v or \f keeps `label #1` one word)
+      if (arith || braces.length || escaped === i - 1) return NAMED_FD_RAW.test(text);
+      const end = text.indexOf('\n', i);
+      const cut = cuts.find((c) => c > i && (end < 0 || c <= end));
+      const stop = cut ?? end;
+      if (stop < 0) break;
+      if (cut !== undefined) lineStart = cut;
+      i = stop - 1;
+      continue;
+    }
     if (ch === '{') { NAMED_FD_AT.lastIndex = i; if (NAMED_FD_AT.test(text)) return true; }
   }
-  return q !== '' && NAMED_FD_RAW.test(text);
+  return (q !== '' || braces.length > 0) && NAMED_FD_RAW.test(text);
 };
-const namesDescriptor = (c) => (c.argv ?? []).some((w) => NAMED_FD_WORD.test(w)) && (!c.raw || unquotedNamedFd(String(c.raw).replace(/\\\r?\n/g, '')));
+const namesDescriptor = (c) => (c.argv ?? []).some((w) => NAMED_FD_WORD.test(w)) && (!c.raw || unquotedNamedFd(String(c.raw)));
 const OWN_OUTPUT_TARGETS = new Set(['/dev/stdout', '/dev/stderr', '/dev/fd/1', '/dev/fd/2']);
 const ownOutputRedirect = (r, c, fns) => ['>', '>>', '>|', '&>', '&>>'].includes(r.op) && (destFd(r) === 1 || destFd(r) === 2) && OWN_OUTPUT_TARGETS.has(String(r.target ?? ''))
   && skipAssignments(c.argv ?? []).length > 0 && !namesDescriptor(c) && !execCommand(c) && !launchesShell(c) && !passesDescriptors(c, fns);

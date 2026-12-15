@@ -21,7 +21,7 @@ import { BRIEFS, BRIEF_FIX_VERIFY, BRIEF_FULL, OPUS_PREFIX, acceptedEfforts, cou
 import { applyPostMaxDefault } from '../lib/triage.mjs';
 import { assessRisk, regressionOnlyFor, reviewLane, riskHits, sensitiveSidePaths, threatModelsFor, trustedBase } from '../lib/risk.mjs';
 import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
-import { floorBypass, floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
+import { floorBypass, floorOutput, judgeAndPublish, judgeFloor } from '../lib/floor-proof.mjs';
 import { MIN_OPUS, checkOpusModels, readFloor, readReviewGate } from '../lib/model-floor.mjs';
 import { seamFlag } from '../lib/proc.mjs';
 import { STATE_VERSION_OUT_OF_MODEL, STATE_VERSION_SAME_ON_BASE, saveState, stateNeedsOutOfModelVersion, stateNeedsSameOnBaseVersion, updateItems, withStateVersion } from '../lib/state.mjs';
@@ -71,6 +71,10 @@ export const meta = {
     '  the proof is pinned to claude-fable- and to the round\'s STORED brief: agent `arbiter` at effort high (full; a round stored without a brief is full), agent `arbiter-fix` at effort medium or higher (fix-verify);',
     '    --expect-model / --expect-effort are honoured only with PIPELINE_TEST_MODE=1 in a repo checkout (an installed copy ignores it)',
     '  -> {ok, round, tag, transcript, errors, items[, findings]}; exit 0 proven + applied, 1 unproven (every arbitrated item needsHuman), 2 no transcript',
+    '  a transcript that ENDS in a temporary API error of the model provider (a <synthetic> line, isApiErrorMessage true, error server_error / rate_limit / overloaded or a 429 / 5xx status, and no other',
+    '    wrong model or error line) => exit 1 {ok:false, error: transient-api-error, advice, retry: {backoffSeconds: [120, 300, 600], maxTries}}: nothing is ruled, parked or counted, only round.arbiter.failure is saved;',
+    '    wait, run `arbiter needed --round R` and the arbiter again (a real wrong model, or a synthetic line without such a marker, stays the model-proof refusal above)',
+    '    a temporary API error of that kind in the MIDDLE of the run (the arbiter then answered on a real Fable) is left out of the proof; every other line must still prove, and the last assistant line must be a real proven one',
     '  any Fable on any line of the transcript must be at least this machine\'s floor (whatever --expect-model says): older => exit 1, error stale-model,',
     '    restartRequired: true, floor: {newest, seen}, advice (restart this terminal, or update Claude Code); the items wait with cause stale-model. A proven pass',
     '    with a newer Fable raises the floor (only a transcript under the account\'s own projects folder, no --projects-dir; exit 1 model-floor-busy / model-floor-unwritable otherwise unproven)',
@@ -176,6 +180,8 @@ function needed(rest, ctx) {
   return withStateLock(root, ctx, () => neededLocked(values, n, root, ctx));
 }
 
+// The waits (seconds) between arbiter retries after a transient-api-error: ~2, 5 and 10 minutes.
+const TRANSIENT_BACKOFF_SECONDS = [120, 300, 600];
 // What the round records when its arbiter step stops (round.arbiter.failure): kept beside the other arbiter data so it travels in the triage comment.
 // A zero-item Fable round has no item to carry the cause, so this is the only place it is visible.
 const failureOf = (cause, advice) => ({ cause, advice: advice ?? null, at: new Date().toISOString() });
@@ -884,13 +890,31 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   // The arbiter is invoked without a per-call model, so ANY override in the meta is an error. That holds even when
   // PIPELINE_ARBITER_MODEL_OVERRIDE is set: that switch only lets the proof-6 test start an agent on a bad model, and
   // the proof must fail for it (the ruling goes to a human), never be relaxed to accept it.
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent, ignoreTransientApiErrors: true });
 
   const errors = [...proof.errors];
   const asksRound = new RegExp(`^ROUND: ${n}[ \\t]*$`, 'm');
   const asksDigest = new RegExp(`^INPUT-DIGEST: ${stored.inputDigest}[ \\t]*$`, 'm');
   if (!asksRound.test(proof.firstUserText)) errors.push(`the arbiter's prompt does not carry ROUND: ${n}`);
   if (!asksDigest.test(proof.firstUserText)) errors.push("the arbiter's prompt does not carry the stored INPUT-DIGEST");
+
+  // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
+  // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
+  // Only this round's own transcript counts (its prompt carries the round and the stored digest): another round's is refused below, never recorded as an outage here.
+  // And not when a real turn already ran on a Fable below the floor (judged read-only): that is no outage to wait out, the normal path answers stale-model with restartRequired.
+  const promptOk = asksRound.test(proof.firstUserText) && asksDigest.test(proof.firstUserText);
+  const belowFloor = proof.transientApiError && promptOk ? judgeFloor({ models: proof.models, claudeCodeVersions: proof.claudeCodeVersions ?? [], env }) : null;
+  const outageBelowFloor = belowFloor?.applies === true && belowFloor.ok === false;
+  if (proof.transientApiError && promptOk && !outageBelowFloor) {
+    const detail = [proof.transientApiError.error, proof.transientApiError.apiErrorStatus].filter((x) => x !== null).join(' ');
+    failApply('transient-api-error', `the arbiter transcript ends in a temporary API error (${detail || 'api error'}) on line ${proof.transientApiError.line}: nothing was ruled`,
+      `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,
+      { transcript: found.jsonlPath, retry: { backoffSeconds: TRANSIENT_BACKOFF_SECONDS, maxTries: TRANSIENT_BACKOFF_SECONDS.length } });
+  }
+  // Another round's outage transcript can say nothing about this round: refuse it before anything is published, so this round's items and proof files stay as they were.
+  if (proof.transientApiError && !promptOk) {
+    throw new Fail(EXIT.FAILED, { ok: false, error: 'transcript-mismatch', message: `the transcript is not this round's (round ${n}): nothing was ruled or saved`, errors, transcript: found.jsonlPath });
+  }
   errors.push(...checkInputFile(path.join(roundDir(root, n), 'arbiter-input.md'), n, stored.inputDigest, stored, isFableRound(round)));
   // The mode comes from the ROUND, not from the stored input: a Fable round whose input was written in dispute mode (an
   // older install, a restored or edited state) must never be proven by a plain {rulings} answer that reviewed nothing.
@@ -937,8 +961,8 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
     const applied = proofOk
       ? rulings
       : { rulings: stored.items.map((id) => ({ id, ruling: null, confidence: 'low', reasoning: 'unverified' })) };
-    // The floor alone failed a proof that was otherwise good: the items wait with the cause stale-model (restart, then rule again), not model-proof.
-    const floorOnly = baseOk && judged.applies === true && judged.restartRequired === true && judged.unparseable.length === 0 && judged.unreadable !== true;
+    // The floor alone failed a proof that was otherwise good (or the only other fault is the outage that ended a below-floor run): the items wait with the cause stale-model (restart, then rule again), not model-proof.
+    const floorOnly = (baseOk || outageBelowFloor) && judged.applies === true && judged.restartRequired === true && judged.unparseable.length === 0 && judged.unreadable !== true;
     const ruled = applyRulings(round.items, applied, { proofOk, transcript: found.jsonlPath, models: tmModels, diffFiles: tmFiles, regression, ...(floorOnly ? { proofCause: 'stale-model' } : {}) });
     // Fable's own findings count only when proven; an unproven answer adds nothing (the round stays Fable-pending).
     // A finding an earlier round already settled (same fingerprint, bucket and category) takes that ruling from the cache,

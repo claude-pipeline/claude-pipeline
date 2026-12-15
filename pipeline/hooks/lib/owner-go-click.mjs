@@ -84,22 +84,42 @@ export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === 
 const MERGE_WHY = 'Recommended: the merge dry run found nothing blocking this head (the PR is open, the CI checks the pipeline requires are satisfied, it has no blocking label, and no pipeline pause or rollback issue is open).';
 const mergeNotYet = () => ({ label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' }); // (a fresh object per call: nothing a caller does to the parts may reach the other dialog)
 const mergeApprove = (pr) => `Approve exactly what is shown above for #${pr}, the same as typing "merge".`;
+// #1437 Claude's own pick on the merge dialog (`merge --dry-run --owner-go --ask --recommend merge|not-yet --why ...`): `pick` is the word the one recommendation row (`Claude recommends <pick> because <why>.`, directly above the binding closing
+// block) must name, `row` whether the dialog carries it ('none' = never: the legacy dialog and the pipeline's own; 'optional': merge-v2-recommended may add it when the pick is Merge; 'required'). The pick variants carry no fixed why: the
+// row is the only reason shown, because the pipeline made no recommendation there (or Claude's differs). A click on "Merge (Recommended)" maps to the answer "Merge" maps to; "Not yet (Recommended)" records nothing.
 const MERGE_VARIANTS = Object.freeze({
-  'merge-v1': { options: (pr) => [mergeNotYet(), { label: 'Merge', description: mergeApprove(pr) }], actions: { 'Not yet': null, Merge: 'merge' } },
+  'merge-v1': { options: (pr) => [mergeNotYet(), { label: 'Merge', description: mergeApprove(pr) }], actions: { 'Not yet': null, Merge: 'merge' }, pick: null, row: 'none' },
   'merge-v2-recommended': {
     options: (pr) => [{ label: 'Merge (Recommended)', description: `${MERGE_WHY} ${mergeApprove(pr)}` }, mergeNotYet()],
-    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null },
+    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null }, pick: 'merge', row: 'optional',
+  },
+  'merge-v2-claude-merge': {
+    options: (pr) => [{ label: 'Merge (Recommended)', description: mergeApprove(pr) }, mergeNotYet()],
+    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null }, pick: 'merge', row: 'required',
+  },
+  'merge-v2-claude-not-yet': {
+    options: (pr) => [{ label: 'Not yet (Recommended)', description: mergeNotYet().description }, { label: 'Merge', description: mergeApprove(pr) }],
+    actions: { 'Not yet (Recommended)': null, Merge: 'merge' }, pick: 'not yet', row: 'required',
   },
 });
+// The dialog Claude's pick issues, by the dialog the pipeline would have issued (`base`): merge over merge-v2-recommended keeps that dialog (only the row is added).
+export const MERGE_PICKS = Object.freeze(['merge', 'not-yet']);
+export const MERGE_PICK_VARIANTS = Object.freeze({
+  'merge-v1': Object.freeze({ merge: 'merge-v2-claude-merge', 'not-yet': 'merge-v2-claude-not-yet' }),
+  'merge-v2-recommended': Object.freeze({ merge: 'merge-v2-recommended', 'not-yet': 'merge-v2-claude-not-yet' }),
+});
+export const MERGE_PICK_WORDS = Object.freeze({ merge: 'merge', 'not-yet': 'not yet' });
 export const MERGE_VARIANT_IDS = Object.freeze(Object.keys(MERGE_VARIANTS));
 export const MERGE_VARIANT_LEGACY = 'merge-v1';
 const MERGE_V2_IDS = Object.freeze(MERGE_VARIANT_IDS.filter((id) => id !== MERGE_VARIANT_LEGACY));
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
-export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY }) {
+// `row` (#1437): Claude's one recommendation row, put above the closing block; the closing itself stays exactly as given and last.
+export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY, row }) {
   if (typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
   const v = MERGE_VARIANTS[variant];
+  if (row !== undefined && (v.pick === null || typeof row !== 'string')) return null;
   return {
-    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: closing,
+    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: row === undefined ? closing : `${row}\n${closing}`,
     options: v.options(pr), actions: structuredClone(v.actions),
     ...(variant === MERGE_VARIANT_LEGACY ? {} : { variant }),
   };
@@ -128,6 +148,32 @@ const ROUND_VARIANTS = Object.freeze({
     ],
     actions: { 'No, stop and park (Recommended)': null, 'Yes, one more round': 'extra round' },
   },
+  // #1437: Claude's own pick (`round-request --recommend`) over a follow-up dialog: the pick first and "(Recommended)", the Follow up option kept (plain), every label mapping to the same answer as its plain twin above. (The other
+  // picks over the other dialogs are the variants above: yes over legacy / extra-round is round-v2-extra-round (over park: round-v2-park-yes), park over extra-round / legacy is round-v2-park.)
+  'round-v2-follow-up-yes': {
+    options: [
+      recommended(YES_ROUND),
+      { label: 'Follow up', description: 'Take the unreviewed fixes out and file them as follow-up issues. No review round is granted and nothing is merged.' },
+      NO_ROUND,
+    ],
+    actions: { 'Yes, one more round (Recommended)': 'extra round', 'Follow up': { instruction: 'follow-up' }, No: null },
+  },
+  'round-v2-follow-up-park': {
+    options: [
+      { label: 'No, stop and park (Recommended)', description: 'No more rounds now. Park the PR for a person to decide what stays open. Nothing is recorded.' },
+      { label: 'Follow up', description: 'Take the unreviewed fixes out and file them as follow-up issues. No review round is granted and nothing is merged.' },
+      YES_ROUND,
+    ],
+    actions: { 'No, stop and park (Recommended)': null, 'Follow up': { instruction: 'follow-up' }, 'Yes, one more round': 'extra round' },
+  },
+  // #1437 (R1-B2): Claude's yes over a blocking-loop (park) base: Yes first and "(Recommended)", and the park decline kept (the plain "No" of round-v2-extra-round carries a different follow-through: stop and ask again later, not park).
+  'round-v2-park-yes': {
+    options: [
+      recommended(YES_ROUND),
+      { label: 'No, stop and park', description: 'No more rounds now. Park the PR for a person to decide what stays open. Nothing is recorded.' },
+    ],
+    actions: { 'Yes, one more round (Recommended)': 'extra round', 'No, stop and park': null },
+  },
   'round-v2-chosen': {
     options: [
       { label: 'Yes, one more round (your choice)', description: 'You chose one more round at the process review. Grant exactly the one extra counted round shown above, the same as typing "extra round".' },
@@ -138,6 +184,8 @@ const ROUND_VARIANTS = Object.freeze({
 });
 export const ROUND_VARIANT_IDS = Object.freeze(Object.keys(ROUND_VARIANTS));
 export const ROUND_VARIANT_LEGACY = 'round-v1';
+// The round dialogs with a Follow up option (a click on it is an instruction, never a grant): their refusals are noted and `defer-fixes` reads their clicks.
+export const ROUND_FOLLOW_UP_VARIANTS = Object.freeze(['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park']);
 // The ids an ask file may name (never the legacy one: a legacy ask is `v: 1` with no `variant` key, its one canonical encoding).
 const ROUND_V2_IDS = Object.freeze(ROUND_VARIANT_IDS.filter((id) => id !== ROUND_VARIANT_LEGACY));
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
@@ -302,7 +350,17 @@ function installedParts(ask, home) {
   const title = head.slice(0, -suffix.length);
   const block = q.slice(cut + 2);
   const one = (re) => { const m = re.exec(title); return m ? Number(m[1]) : null; };
-  if (ask.kind === 'merge') { const pr = one(/^Merge #(\d{1,6})\?$/); return pr === null ? null : mergeAsk({ repo: ask.repo, pr, closing: block, variant: ask.variant ?? MERGE_VARIANT_LEGACY }); }
+  if (ask.kind === 'merge') {
+    const pr = one(/^Merge #(\d{1,6})\?$/);
+    const variant = ask.variant ?? MERGE_VARIANT_LEGACY;
+    if (pr === null || typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
+    // Claude's recommendation row (#1437) is installed text too: at most one, the FIRST line of the block, naming the variant's own pick; the rest of the block is the closing, unchanged. The legacy dialog never carries one, the pick dialogs always.
+    const lines = block.split('\n');
+    const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
+    const v = MERGE_VARIANTS[variant];
+    if (rows.length > 1 || (rows.length === 1 && (v.pick === null || lines[0] !== rows[0] || !new RegExp(`^${RECOMMENDS}${v.pick} because [\\x20-\\x7e]+\\.$`).test(rows[0]))) || (rows.length === 0 && v.row === 'required')) return null;
+    return mergeAsk({ repo: ask.repo, pr, closing: rows.length === 1 ? lines.slice(1).join('\n') : block, variant, ...(rows.length === 1 ? { row: rows[0] } : {}) });
+  }
   if (ask.kind === 'round') { const pr = one(/^One more review round for #(\d{1,6})\?$/); return pr === null ? null : roundAsk({ repo: ask.repo, pr, line: block, variant: ask.variant ?? ROUND_VARIANT_LEGACY }); }
   if (ask.kind === 'ruling') {
     const pr = one(/^Your ruling on #(\d{1,6})\?$/);
@@ -701,7 +759,7 @@ export async function recordClick(input, { home = accountHome(), now = Date.now,
 // taken from a settled file without a pointer). A click on a spent ask is not noted (its spent marker is what decides). A failed write leaves the refusal as it was: the hook still returns it to the session.
 function noteRefusal({ out, ask, askId, session, toolUseId, home, now }) {
   try {
-    if (typeof out?.refused === 'string' && out.refused !== 'spent' && ask.variant === 'round-v2-follow-up') {
+    if (typeof out?.refused === 'string' && out.refused !== 'spent' && ROUND_FOLLOW_UP_VARIANTS.includes(ask.variant)) {
       const clickId = clickIdOf(session, toolUseId, askId);
       writeExclusive(clickFile(askId, clickId, 'settled', home), { v: 1, askId, clickId, outcome: 'refused', reason: out.refused, settledAt: new Date(now()).toISOString() }, home);
     }
@@ -1253,7 +1311,7 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     };
     let verifiedMs = -Infinity; // when the newest ask's click was verified (instructed, recorded or declined)
     const result = (() => {
-      if (newest === null || newest.variant !== 'round-v2-follow-up') return say('none', newest?.askId ?? null);
+      if (newest === null || !ROUND_FOLLOW_UP_VARIANTS.includes(newest.variant)) return say('none', newest?.askId ?? null);
       const found = inspect(newest.askId);
       if (found.verified) verifiedMs = found.ms;
       return say(found.state, newest.askId, found.reason);
@@ -1263,7 +1321,7 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     if (['none', 'instructed', 'recorded', 'declined'].includes(result.state)) {
       let carried = null;
       for (const ask of rounds) {
-        if (ask.askId === newest?.askId || ask.variant !== 'round-v2-follow-up') continue;
+        if (ask.askId === newest?.askId || !ROUND_FOLLOW_UP_VARIANTS.includes(ask.variant)) continue;
         const found = inspect(ask.askId);
         if ((found.state === 'refused' || found.state === 'unverified') && (carried === null || found.ms > carried.found.ms)) carried = { ask, found };
       }

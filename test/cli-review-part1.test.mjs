@@ -954,6 +954,131 @@ test('arbiter apply: a <synthetic> (API error) transcript is exit 1 and every ar
   assert.ok(r.json.errors.some((e) => /API error/.test(e)));
 });
 
+// A transcript as Claude Code writes it when the provider's API fails mid-run: the prompt, then a line Claude Code made itself (model <synthetic>).
+function apiErrorTranscript(digest, over = {}, { before = [] } = {}) {
+  const lines = [
+    { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: promptFor(digest) }, uuid: 'u-1', timestamp: '2026-10-01T09:00:00.000Z' },
+    ...before,
+    {
+      type: 'assistant', isSidechain: true, agentId: 'a1', uuid: 'a-9', timestamp: '2026-10-01T09:00:09.000Z', error: 'server_error', isApiErrorMessage: true, apiError: 'stream_idle_timeout',
+      message: { model: '<synthetic>', id: 'msg_err', role: 'assistant', stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'API Error: The response stopped arriving. The response above may be incomplete.' }] },
+      ...over,
+    },
+  ];
+  return `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`;
+}
+
+// Failure caught: a temporary server_error of the model provider read as "unexpected model <synthetic>" and, after two of them, parked the PR needs-human for the owner (#1425).
+test('arbiter apply: a transcript ending in a temporary API error is transient-api-error: nothing ruled or parked, and a retry proves', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const before = w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter }));
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.ok, false);
+  assert.equal(r.json.error, 'transient-api-error');
+  assert.deepEqual(r.json.retry.backoffSeconds, [120, 300, 600]);
+  assert.deepEqual(w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter })), before, 'no item is ruled, parked or marked unverified');
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'transient-api-error');
+  assert.equal(existsSync(w.roundFile(1, 'model-proof.json')), false, 'no failed-proof record is written');
+  // The retry: a plain `needed`, a new arbiter call, apply again.
+  const again = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  assert.equal(again.needed, true);
+  const ok = arbiterRun(w, { agentId: 'a2', jsonl: transcript({ prompt: promptFor(again.digest), text: fenced(SORT_RULINGS) }) });
+  assertExit(ok, 0, ok.stderr + JSON.stringify(ok.json));
+  assert.equal(w.state().rounds[0].arbiter.proofOk, true);
+});
+
+// A mid-run transient API error followed by the arbiter's own answer: the transcript the pipeline used to refuse as "unexpected model <synthetic>" (and park for) although the arbiter did answer.
+function midRunErrorTranscript(digest, over = {}, { wrongModel = false } = {}) {
+  const api = JSON.parse(apiErrorTranscript(digest, over).split('\n')[1]);
+  const answer = (id, model, text) => ({ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', uuid: `a-${id}`, message: { model, id, role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+  const lines = [
+    { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: promptFor(digest) }, uuid: 'u-1', timestamp: '2026-10-01T09:00:00.000Z' },
+    api,
+    ...(wrongModel ? [{ ...answer('msg_w', 'claude-opus-5-1', 'working'), message: { model: 'claude-opus-5-1', id: 'msg_w', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } }] : []),
+    answer('msg_ok', 'claude-fable-5-2', fenced(SORT_RULINGS)),
+  ];
+  return `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`;
+}
+
+// Failure caught: the arbiter went on after a temporary API error and answered, yet the pass was refused and the PR parked needs-human (#1425).
+test('arbiter apply: a temporary API error mid-run, then a real Fable answer, proves', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const r = arbiterRun(w, { jsonl: midRunErrorTranscript(needed.digest) });
+  assertExit(r, 0, r.stderr + JSON.stringify(r.json));
+  assert.equal(w.state().rounds[0].arbiter.proofOk, true);
+  assert.deepEqual(r.json.errors, []);
+});
+
+// Failure caught: the mid-run allowance widening into "any synthetic line is fine" (a wrong model, or an error that is not temporary, passing as proven).
+test('arbiter apply: a mid-run API error that is not temporary, or a wrong model beside a temporary one, is still refused', (t) => {
+  const cases = [
+    ['an authentication error mid-run', { error: 'authentication_failed', apiError: undefined }, {}, /unexpected model <synthetic>/],
+    ['a 403 status mid-run', { apiErrorStatus: 403 }, {}, /unexpected model <synthetic>/],
+    ['a synthetic line with no marker mid-run', { error: undefined, isApiErrorMessage: undefined, apiError: undefined }, {}, /unexpected model <synthetic>/],
+    ['a temporary error plus a wrong model', {}, { wrongModel: true }, /unexpected model claude-opus-5-1/],
+  ];
+  for (const [name, over, opts, pattern] of cases) {
+    const w = readyForArbiter(t);
+    const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+    const r = arbiterRun(w, { jsonl: midRunErrorTranscript(needed.digest, over, opts) });
+    assert.notEqual(r.json?.error, 'transient-api-error', name);
+    assertAllNeedHuman(w, r, pattern);
+  }
+});
+
+// Failure caught: a trailing outage on a transcript whose real turns ran on a Fable below the floor answered transient-api-error, so the review retried in the same stale terminal three times instead of being told to restart.
+test('arbiter apply: a temporary API error after a turn on a Fable below the floor is stale-model (restartRequired), not transient-api-error', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const old = { type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: OLD_FABLE, id: 'msg_old', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } };
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest, {}, { before: [old] }) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.error, 'stale-model');
+  assert.equal(r.json.restartRequired, true);
+  assert.equal(r.json.retry, undefined);
+  // The saved items wait with the round's own cause, not model-proof (the trailing outage is no reason to hide the restart).
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'stale-model');
+  for (const id of ['R1-S1', 'R1-S2']) assert.equal(w.item(id).final.cause, 'stale-model', id);
+});
+
+// Failure caught: `--agent-id` skips the round's stored tag, so another round's transcript ending in an outage was recorded as transient-api-error on the selected round.
+test('arbiter apply: another round\'s transcript ending in a temporary API error is refused by the prompt check, never recorded as an outage on this round', (t) => {
+  const { w } = twoFableRounds(t);
+  const digest1 = w.state().rounds[0].arbiter.inputDigest;
+  const projects = installTranscript(w, { agentId: 'a9', jsonl: apiErrorTranscript(digest1), meta: { agentType: 'arbiter', description: 'x' } });
+  const itemsBefore = JSON.stringify(w.state().rounds[1].items);
+  const proofFiles = ['rulings.json', 'model-proof.json'];
+  const filesBefore = proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null));
+  const r = w.cli(['arbiter', 'apply', '--round', '2', '--agent-id', 'a9', '--projects-dir', projects]);
+  assert.notEqual(r.json?.error, 'transient-api-error');
+  assert.ok(r.json.errors.some((e) => /does not carry ROUND: 2/.test(e)), JSON.stringify(r.json));
+  assert.notEqual(w.state().rounds[1].arbiter.failure?.cause, 'transient-api-error');
+  // Failure caught: the other round's transcript was still published, rewriting this round's items and proof files with a transcript that says nothing about it.
+  assert.equal(JSON.stringify(w.state().rounds[1].items), itemsBefore);
+  assert.deepEqual(proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null)), filesBefore);
+});
+
+// Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.
+test('arbiter apply: only a temporary API error is transient-api-error; a wrong model or any other synthetic line keeps the model-proof refusal', (t) => {
+  const cases = [
+    ['a real wrong model before the error', (d) => apiErrorTranscript(d, {}, { before: [{ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: 'claude-opus-5-1', id: 'msg_0', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } }] }), /unexpected model claude-opus-5-1/],
+    ['a synthetic line with no API-error marker', (d) => apiErrorTranscript(d, { error: undefined, isApiErrorMessage: undefined, apiError: undefined }), /unexpected model <synthetic>/],
+    ['a synthetic line flagged false', (d) => apiErrorTranscript(d, { isApiErrorMessage: false }), /unexpected model <synthetic>/],
+    ['an authentication error', (d) => apiErrorTranscript(d, { error: 'authentication_failed', apiError: undefined }), /unexpected model <synthetic>/],
+    ['a server_error with a 4xx status', (d) => apiErrorTranscript(d, { apiErrorStatus: 403 }), /unexpected model <synthetic>/],
+  ];
+  for (const [name, build, pattern] of cases) {
+    const w = readyForArbiter(t);
+    const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+    const r = arbiterRun(w, { jsonl: build(needed.digest) });
+    assert.notEqual(r.json?.error, 'transient-api-error', name);
+    assertAllNeedHuman(w, r, pattern);
+  }
+});
+
 test('arbiter apply: a non-Fable model, or the wrong effort, is exit 1 needsHuman', (t) => {
   const w = readyForArbiter(t);
   w.cli(['arbiter', 'needed', '--round', '1']);

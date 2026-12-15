@@ -15,6 +15,7 @@ import { presentedRequests, presentedRoundRequest, presentedRuling, readyLine } 
 import { asksDir, issueAsk, readAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { run as mergeRun, dryRunMany, withAsk } from '../pipeline/commands/merge.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
+import { UsageError } from '../pipeline/lib/cli.mjs';
 
 const homes = [];
 process.on('exit', () => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
@@ -205,6 +206,61 @@ test('withAsk: a request carrying Rulings or a substitute review gets the neutra
   assert.deepEqual(labels({}), ['Merge (Recommended)', 'Not yet'], 'a plain clean request is still recommended');
 });
 
+const RULED_CLOSING = `Rulings ${'b'.repeat(12)}\nR1-B1 · BLOCKING · dismissed by the arbiter\nHead ${'a'.repeat(12)} · items none · repo acme/widgets\n${readyLine([5])}`;
+
+test('#1437 withAsk with a pick: it goes first as (Recommended) on every request, ONE row sits above the closing, the closing stays byte-identical and last, and merge over the pipeline\'s own recommendation changes nothing but the row', async () => {
+  // failure caught: the merge dialog on a request with Rulings or a substitute review carrying no recommendation at all (the owner clicks the pipeline's neutral default), or a row that changes what the hook binds
+  const home = newHome();
+  const args = { root: tmpdir(), config: OK_CONFIG, pr: 5, slug: 'acme/widgets', ctx: { home, env: { AI_AGENT: 'claude-code_2-1-323_agent' }, managedPaths: [] } };
+  const ask = (over, pick, wouldMerge = true) => withAsk({ exitCode: 0, output: { ownerStep: stepOf(over), blockers: [], wouldMerge } }, { ...args, ...(pick ? { pick: { pick, reason: 'checked it' } } : {}) }).output;
+  const ruled = { rulings: 'Rulings', rulingCount: 1, closing: RULED_CLOSING };
+  const labels = (o) => o.ask.questions[0].options.map((x) => x.label);
+  const row = (word) => `Claude recommends ${word} because checked it.`;
+  const merged = ask(ruled, 'merge');
+  assert.deepEqual([labels(merged), merged.dialogVariant], [['Merge (Recommended)', 'Not yet'], 'merge-v2-claude-merge']);
+  assert.equal(merged.ask.questions[0].question, `Merge #5? (${merged.ask.askId})\n\n${row('merge')}\n${RULED_CLOSING}`, 'the row, then the closing byte for byte, last');
+  assert.deepEqual(presentedRequests(merged.ask.questions[0].question), presentedRequests(RULED_CLOSING), 'the hook binds the same request, Rulings block included');
+  assert.equal(presentedRequests(RULED_CLOSING).requests.length, 1);
+  const notYet = ask(ruled, 'not-yet');
+  assert.deepEqual([labels(notYet), notYet.dialogVariant], [['Not yet (Recommended)', 'Merge'], 'merge-v2-claude-not-yet']);
+  assert.equal(notYet.ask.questions[0].question, `Merge #5? (${notYet.ask.askId})\n\n${row('not yet')}\n${RULED_CLOSING}`);
+  // a clean request already recommends Merge: the pick merge keeps that dialog, the row is the only difference; not yet moves Not yet first
+  const plain = ask({}, undefined);
+  const same = ask({}, 'merge');
+  assert.equal(same.dialogVariant, 'merge-v2-recommended');
+  assert.deepEqual(same.ask.questions[0].options, plain.ask.questions[0].options);
+  assert.equal(same.ask.questions[0].question.replace(same.ask.askId, 'X').replace(`${row('merge')}\n`, ''), plain.ask.questions[0].question.replace(plain.ask.askId, 'X'));
+  assert.deepEqual(labels(ask({}, 'not-yet')), ['Not yet (Recommended)', 'Merge']);
+  assert.deepEqual(labels(ask({ hold: 'Hold LE_1 by jamila at 2026-11-05T09:00:00Z' }, 'merge')), ['Merge (Recommended)', 'Not yet'], 'a held request: still only picks from the options the dialog offers');
+  // no pick: byte for byte what it was
+  const none = ask(ruled, undefined);
+  assert.deepEqual([labels(none), none.dialogVariant, Object.hasOwn(none, 'claudeRecommend')], [['Not yet', 'Merge'], undefined, false]);
+  // the stored asks verify against the installed builders
+  for (const o of [merged, notYet, same]) assert.equal(readAsk(o.ask.askId, { home }).ok, true);
+});
+
+test('merge --ask --recommend merge|not-yet --why: wired through the CLI (row above the closing, claudeRecommend / claudeWhy / dialogVariant in the output); usage errors (exit 2) for one flag alone, no --ask, an unknown value, a blank, long or dots-only why, and --prs', async () => {
+  // failure caught: a half-valid call that still issues a dialog without Claude's pick (the owner clicks a button the reply did not recommend), or one that crashes instead of a usage error
+  const s = chatWorld();
+  const home = newHome();
+  const r = await dry(s, { home, args: ['--ask', '--recommend', 'not-yet', '--why', 'one ruling still needs the owner...'] });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  const q = r.output.ask.questions[0];
+  assert.equal(q.question, `Merge #${PR}? (${r.output.ask.askId})\n\nClaude recommends not yet because one ruling still needs the owner.\n${r.output.ownerStep.closing}`);
+  assert.deepEqual(q.options.map((o) => o.label), ['Not yet (Recommended)', 'Merge']);
+  assert.deepEqual([r.output.claudeRecommend, r.output.claudeWhy, r.output.dialogVariant], ['not-yet', 'one ruling still needs the owner', 'merge-v2-claude-not-yet']);
+  assert.equal(readAsk(r.output.ask.askId, { home }).ok, true);
+  const run = (...args) => cli(['merge', ...args], { dir: s.repo.dir, fake: s.fake, env: s.env });
+  const base = ['--pr', '12', '--dry-run', '--owner-go'];
+  const bad = [[...base, '--ask', '--recommend', 'merge'], [...base, '--ask', '--why', 'x'], [...base, '--recommend', 'merge', '--why', 'x'], [...base, '--ask', '--recommend', 'maybe', '--why', 'x'],
+    [...base, '--ask', '--recommend', 'merge', '--why', '   '], [...base, '--ask', '--recommend', 'merge', '--why', 'x'.repeat(301)], [...base, '--ask', '--recommend', 'merge', '--why', '...'],
+    ['--prs', '12,13', '--dry-run', '--owner-go', '--ask', '--recommend', 'merge', '--why', 'x']];
+  for (const args of bad) {
+    const e = run(...args);
+    assert.equal(e.code, 2, `${args.join(' ')}: ${e.stdout}${e.stderr}`);
+  }
+});
+
 test('merge: --ask and --prs are usage errors without --dry-run --owner-go, and --prs excludes --pr and needs 2-4 distinct PRs', () => {
   const s = chatWorld();
   const run = (...args) => cli(['merge', ...args], { dir: s.repo.dir, fake: s.fake, env: s.env });
@@ -334,6 +390,28 @@ test('triage round-request --ask: the question is the title and exactly the prin
   assert.deepEqual(q.options.map((o) => o.label), ['Yes, one more round (Recommended)', 'No'], 'the recommended choice the summary names is the first option');
   assert.equal(presentedRoundRequest(q.question).pr, PR);
   assert.equal(readAsk(r.output.ask.askId, { home }).ask.kind, 'round');
+});
+
+test('triage round-request --ask --recommend over an extra-round dialog: park puts "No, stop and park (Recommended)" first with the pipeline\'s advice beside it, yes agrees with the pipeline, follow-up (no such option here) is a usage error that issues nothing', async () => {
+  // failure caught (#1437): Claude\'s pick to stop and park shown only in the reply text while the button still says "Yes (Recommended)"; or a pick for an option the dialog does not have being issued as some other dialog
+  const s = triageWorld();
+  const home = newHome();
+  const run = (...more) => triage(s, home, 'round-request', '--pr', String(PR), '--ask', ...more);
+  const park = await run('--recommend', 'park', '--why', 'the same flaw came back twice');
+  assert.equal(park.exitCode, 0, JSON.stringify(park.output));
+  assert.equal(park.output.dialogVariant, 'round-v2-park');
+  assert.equal(park.output.recommend, 'extra-round', 'the pipeline\'s own recommendation field is unchanged');
+  const q = park.output.ask.questions[0];
+  assert.deepEqual(q.options.map((o) => o.label), ['No, stop and park (Recommended)', 'Yes, one more round']);
+  assert.equal(q.question, `One more review round for #${PR}? (${park.output.ask.askId})\n\nPipeline advises: one more round; Claude recommends stop and park because the same flaw came back twice.\n${park.output.line}`);
+  assert.equal(presentedRoundRequest(q.question).pr, PR, 'the typed line still ends the question');
+  assert.deepEqual(readAsk(park.output.ask.askId, { home }).ask.actions, { 'No, stop and park (Recommended)': null, 'Yes, one more round': 'extra round' }, 'the park label declines and the plain Yes label still grants');
+  const yes = await run('--recommend', 'yes', '--why', 'a one-line fix');
+  assert.equal(yes.output.dialogVariant, 'round-v2-extra-round');
+  assert.equal(yes.output.ask.questions[0].question, `One more review round for #${PR}? (${yes.output.ask.askId})\n\nClaude recommends one more round because a one-line fix.\n${yes.output.line}`, 'agreeing with the pipeline: no "Pipeline advises"');
+  const before = asks(home).length;
+  await assert.rejects(() => run('--recommend', 'follow-up', '--why', 'cosmetic'), (err) => err instanceof UsageError && /not offered by this dialog/.test(err.message));
+  assert.equal(asks(home).length, before, 'nothing was issued');
 });
 
 test('triage round-request --ask --after-process-review after a real trip: the dialog is round-v2-chosen (Yes first, no recommendation), the lever still narrows to legacy, and the flag without a trip changes nothing', async () => {

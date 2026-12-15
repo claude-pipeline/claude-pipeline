@@ -44,8 +44,10 @@ const STRAY_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // here, and a normal round at the cap reads there as an unadmitted past-cap round.
 // Version 15: an item carries `implementedVia: 'base-merge'` (#1155: marked fixed by a clean merge of the default branch, to be confirmed by the next round): a pipeline of version 14 filters confirmations on 'other-files' only, so it reads the item as implemented with nothing to confirm and
 // could complete the review after any ordinary round without ever asking about the merge fix.
+// Version 16: the state is REDACTED (`redacted: true`, #1424: the triage comment's embedded state with the reviewers' free text replaced by a stand-in, hashing as the full state through `fullHash`): a pipeline of version 15 reads the stand-ins as the findings' text, hashes the redacted rounds directly
+// and would quarantine a full local copy on `state show`.
 // A writer picks the HIGHEST version any feature of the state needs (requiredStateVersion).
-export const SUPPORTED_STATE_VERSION = 15;
+export const SUPPORTED_STATE_VERSION = 16;
 export const STATE_VERSION_CLAUDE = 2;
 export const STATE_VERSION_DEFERRAL = 3;
 export const STATE_VERSION_SUBSTITUTE = 4;
@@ -60,6 +62,9 @@ export const STATE_VERSION_OPUS_REVIEWER = 13;
 // Does any round store an Opus arbiter pass (arbiter.reviewer 'opus', pending, proven or restored)? Then the writer lifts the state to STATE_VERSION_OPUS_REVIEWER (and only then: a Fable-only state stays readable by old CLIs).
 export const stateNeedsOpusVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => r?.arbiter?.reviewer === 'opus');
 export const STATE_VERSION_BASE_MERGE = 15;
+export const STATE_VERSION_REDACTED = 16;
+// Is the state a redacted copy (redacted: true)? Then the writer lifts the state to STATE_VERSION_REDACTED (and only then).
+export const stateNeedsRedactedVersion = (state) => state?.redacted === true;
 // Does any item of the state carry implementedVia 'base-merge'? Then the writer lifts the state to STATE_VERSION_BASE_MERGE (and only then).
 export const stateNeedsBaseMergeVersion = (state) => (Array.isArray(state?.rounds) ? state.rounds : []).some((r) => (Array.isArray(r?.items) ? r.items : []).some((i) => i?.implementedVia === 'base-merge'));
 export const STATE_VERSION_CATCH_UP = 14;
@@ -94,9 +99,10 @@ export const isSubstituteRound = (round) => round?.firstReviewer === 'substitute
 // Who gave a second review: 'codex' (no `by`, the first kind), or the pinned Claude substitute that did (R5-5). Anything else that starts with `substitute` reads as plain `substitute`.
 export const secondReviewerOf = (sr) => (typeof sr?.by !== 'string' || !sr.by.startsWith('substitute') ? 'codex' : sr.by === 'substitute-opus' || sr.by === 'substitute-fable' ? sr.by : 'substitute');
 const isSubstituteSecondReview = (item) => typeof item?.secondReview?.by === 'string' && item.secondReview.by.startsWith('substitute');
-// The lowest version that may hold this state, the HIGHEST any feature in it needs: 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
+// The lowest version that may hold this state, the HIGHEST any feature in it needs: 16 when the state is a redacted copy (stateNeedsRedactedVersion), 15 when an item is marked fixed by a base merge (stateNeedsBaseMergeVersion), 14 when a round is a catch-up round (stateNeedsCatchUpVersion), 13 when an arbiter round is an Opus one (stateNeedsOpusVersion), 12 when the cap was lowered after the state was created (stateNeedsCapLoweredVersion), 11 when a round's review base is 'conflict' (stateNeedsConflictVersion), 10 when a final carries the cap-low rule (stateNeedsCapLowVersion), 9 when a final carries the same-on-base mark, 8 when a round's owner grant carries the click-dialog variant (stateNeedsClickDialogVersion), 7 when a final carries the owner-deferral mark, 6 when a final carries the post-max marker, 5 when a final carries the out-of-model marker (stateNeedsOutOfModelVersion), else
 // 4 when it holds a substitute round / second review or a governor / budget decision, else 1.
 export function requiredStateVersion(state) {
+  if (stateNeedsRedactedVersion(state)) return STATE_VERSION_REDACTED;
   if (stateNeedsBaseMergeVersion(state)) return STATE_VERSION_BASE_MERGE;
   if (stateNeedsCatchUpVersion(state)) return STATE_VERSION_CATCH_UP;
   if (stateNeedsOpusVersion(state)) return STATE_VERSION_OPUS_REVIEWER;
