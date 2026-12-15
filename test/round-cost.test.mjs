@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { addCostEntry, costLines, costReport, costShapeProblem, emptyCost } from '../pipeline/lib/run-cost.mjs';
-import { askSummary, costFrom } from '../pipeline/lib/round-ask.mjs';
+import { askSummary, costFrom, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
@@ -77,6 +77,30 @@ test('askSummary: names the last round\'s cost when known, keeps the per-round a
   const avg = askSummary({ ...base, cost: { bookedUsd: 20, reviewUsd: 12, fableUsd: 4, perRoundUsd: 6, lastRound: null, lastRoundUsd: null } }).summary;
   assert.match(avg, /Booked agent cost so far: \$20\.00, review \$12\.00 \(about \$6\.00 per round\)\./);
   assert.doesNotMatch(avg, /the last round/);
+});
+
+// Failure caught (#1146): the dialog offered "split the PR" when every open accepted fix was already built, a path no command can take (built fixes stay with their code).
+test('process review and askSummary: split is offered only while an open item is not built yet', () => {
+  const item = (id, implemented) => ({ id, round: 1, bucket: 'BLOCKING', category: 'x', severity: 'high', title: 't', file: 'a.mjs', implemented });
+  const wire = { reviewed: 3, max: 1, reasons: ['too many'], acceptsByRound: [2, 1, 1] };
+  const base = { rounds: { reviewed: 3, max: 1, autoExtraUsed: true, ownerGranted: 0, next: 4 }, cost: null, notClean: [], nextRound: 4, wire, fixScope: null, recommend: 'extra-round' };
+  const built = processReviewSummary({ ...base, open: [item('R1-B1', true), item('R2-B1', true)] }).summary;
+  assert.doesNotMatch(built, /split the PR/);
+  assert.match(built, /park the PR \(a split cannot move these fixes: they are already built/);
+  const mixed = processReviewSummary({ ...base, open: [item('R1-B1', true), item('R2-B1', false)] }).summary;
+  assert.match(mixed, /split the PR \(a new PR can take only a part whose accepted fixes are not built yet\)/);
+  assert.doesNotMatch(mixed, /park the PR/);
+
+  const loop = { k: 6, rounds: [], blockingLoop: true, blockingLoopRounds: [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }] };
+  const ask = { rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop };
+  const a = askSummary({ ...ask, open: [item('R1-B1', true)] });
+  assert.equal(a.recommended, 'stop and park or split', 'the machine value is unchanged');
+  assert.match(a.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\); here a split cannot move the open fixes/m);
+  assert.match(a.why, /stop and park \(a split cannot move the open fixes/);
+  assert.doesNotMatch(a.why, /or split the PR/);
+  const b = askSummary({ ...ask, open: [item('R1-B1', false)] });
+  assert.match(b.why, /stop and park, or split the PR with a dependency-aware plan/);
+  assert.doesNotMatch(b.summary, /here a split cannot move/);
 });
 
 // ---- the CLI -------------------------------------------------------------------------------------------------------
