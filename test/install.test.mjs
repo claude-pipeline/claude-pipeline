@@ -2560,3 +2560,54 @@ test('#1525 a root inside pipeline-versions/ is an installed copy even after its
   assert.equal(seamValue('PIPELINE_GH', { PIPELINE_GH: '/tmp/fake-gh' }, { root: gone, warn() {} }), undefined);
   assert.equal(isInstalledCopy(scratch('cp-checkout')), false, 'a checkout is still not one');
 });
+
+// R2-B1 / R2-B2 / R2-F1: a home B whose pipeline-versions/ is a link into home A's, with B's pipeline link pointing at A's live version.
+function sharedRootHomes() {
+  const a = newHome();
+  assert.equal(install(a, ['--json']).status, 0);
+  const b = newHome();
+  mkdirSync(b, { recursive: true });
+  symlinkSync(join(a, 'pipeline-versions'), join(b, 'pipeline-versions'), linkKind);
+  symlinkSync(realpathSync(join(a, 'pipeline')), join(b, 'pipeline'), linkKind);
+  return { a, b };
+}
+
+// Failure caught: uninstalling B deleting A's live pipeline files and manifest through the shared versions root (R2-B1), or a skill B owns that A's manifest happens to list (R2-B2).
+test('#1525 --uninstall of a home whose pipeline-versions/ leads into another home leaves that home whole and keeps a skill file it does not match', () => {
+  const { a, b } = sharedRootHomes();
+  const listed = Object.keys(JSON.parse(readFileSync(join(a, 'pipeline', 'INSTALLED.json'), 'utf8')).files).find((rel) => rel.startsWith('skills/'));
+  mkdirSync(dirname(join(b, listed)), { recursive: true });
+  writeFileSync(join(b, listed), '# my own skill, same path\n');
+  const u = install(b, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(driftOf(a), { status: 0, items: [] }, 'home A is whole');
+  assert.equal(existsSync(join(a, 'pipeline', 'INSTALLED.json')), true);
+  assert.equal(readFileSync(join(b, listed), 'utf8'), '# my own skill, same path\n', 'a file that is not what the manifest lists is not removed');
+});
+
+// Failure caught: an install into B planting its new version inside A's pipeline-versions/ and marking A's live folder retired, which A's cleanup then reads as a version to delete (a dangling link in B).
+test('#1525 an install into a home whose pipeline-versions/ is a link refuses and writes nothing through it', () => {
+  const { a, b } = sharedRootHomes();
+  const before = readdirSync(join(a, 'pipeline-versions')).sort();
+  const r = install(b, ['--json']);
+  assert.notEqual(r.status, 0, 'the install refuses');
+  assert.match(r.stderr + r.stdout, /pipeline-versions is not a real directory/);
+  assert.deepEqual(readdirSync(join(a, 'pipeline-versions')).sort(), before, 'no folder was added to the other home');
+  assert.equal(existsSync(join(a, 'pipeline', '.retired')), false, 'A\'s live folder was not marked retired');
+  assert.deepEqual(driftOf(a), { status: 0, items: [] });
+});
+
+// Failure caught: the CLI exiting 0 with no output when the entry's realpath fails (the Windows junction gap) because the fallback compared the stable path with the version folder's.
+test('#1525 the CLI still runs its command when <home>/pipeline is briefly missing while it starts', () => {
+  const home = scratch('cp-main-gap');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
