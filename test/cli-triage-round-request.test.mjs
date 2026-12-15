@@ -345,7 +345,7 @@ test('round-request --ask --recommend yes over a blocking loop: Yes goes first a
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.dialogVariant, 'round-v2-park-yes');
   assert.deepEqual(labelsOf(r.output), ['Yes, one more round (Recommended)', 'No, stop and park']);
-  assert.match(r.output.ask.questions[0].question, /Pipeline advises: stop and park or split \(a blocking loop\); Claude recommends one more round because the last fix closes the loop\.\n/);
+  assert.match(r.output.ask.questions[0].question, /Pipeline advises: stop and park \(a blocking loop\); Claude recommends one more round because the last fix closes the loop\.\n/); // this world's open fixes are all implemented: no split is advised (#1146)
   const stored = readAsk(r.output.ask.askId, { home });
   assert.equal(stored.ok, true);
   assert.deepEqual(stored.ask.actions, { 'Yes, one more round (Recommended)': 'extra round', 'No, stop and park': null });

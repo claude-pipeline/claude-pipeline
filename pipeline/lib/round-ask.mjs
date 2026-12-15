@@ -45,7 +45,7 @@ const PICK_VARIANTS = {
   'round-v2-follow-up': { yes: 'round-v2-follow-up-yes', park: 'round-v2-follow-up-park', 'follow-up': 'round-v2-follow-up' },
 };
 // -> { variant, row } | { error }. `base` = the variant the pipeline would issue (issuedRoundVariant); `why` is Claude's one line (untrusted text: ASCII, one line, never able to add a line of its own).
-export function roundPickDialog({ pick, why, base, env }) {
+export function roundPickDialog({ pick, why, base, env, open }) {
   if (!ROUND_PICKS.includes(pick)) return { error: `--recommend must be ${ROUND_PICKS.join('|')}` };
   const reason = asciiLine(why, ROUND_WHY_MAX);
   if (reason === '') return { error: '--why must not be empty: say why' };
@@ -53,7 +53,8 @@ export function roundPickDialog({ pick, why, base, env }) {
   if (base === 'round-v2-chosen') return { error: 'the owner already chose one more round at the process review (--after-process-review), so no recommendation is shown on that dialog' };
   const variant = PICK_VARIANTS[base]?.[pick];
   if (variant === undefined) return { error: `--recommend ${pick} is not offered by this dialog (${base}): ${Object.keys(PICK_VARIANTS[base] ?? {}).join(' | ') || 'none'}` };
-  const advice = BASE_ADVICE[base] === pick || ADVICE_WORDS[base] === undefined ? '' : `Pipeline advises: ${ADVICE_WORDS[base]}; `;
+  const words = base === 'round-v2-park' && splitMovesNothing(open) ? 'stop and park (a blocking loop)' : ADVICE_WORDS[base]; // every open fix is built: the summary offers no split, so the question must not advise one (#1146)
+  const advice = BASE_ADVICE[base] === pick || words === undefined ? '' : `Pipeline advises: ${words}; `;
   return { variant, row: `${advice}Claude recommends ${PICK_WORDS[pick]} because ${reason.replace(/[.\s]+$/, '')}.` };
 }
 
