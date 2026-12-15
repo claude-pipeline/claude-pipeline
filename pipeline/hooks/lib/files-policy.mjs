@@ -823,7 +823,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       total += words.length;
       if (total > MAX_SURFACE_WORDS) return 'the command line has too many words to check for writes to a file that can declare hooks';
       for (const w of words) {
-        if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command)
+        checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command; #1033: and each word of any writer)
         const e = frame.expand(w);
         if (e === null) {
           if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs() })) unpinned.push(w);
@@ -831,6 +831,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
         }
         for (const q of frame.locate(e, idx).filter((x) => isAbs(x))) {
           const lex = pathsFor().normalize(q);
+          checkDeadline(ctx.budget); // (#1033: the lookup below is per located path)
           for (const x of new Set([lex, realResolve(lex, ctx.api)])) if (surfaceKind(x) !== null) found.set(x, { word: q, idx });
         }
       }
@@ -1776,6 +1777,7 @@ function makeMatchers(ctx) {
           // R5-F5 (#288): a `..` after a symlink is the physical parent of the link's target (`/tmp/link/../.claude/x`), which the lexical join above has already dropped: the physical reading is judged too
           const fulls = [full];
           if (/(?:^|\/)\.\.(?:\/|$)/.test(e)) {
+            checkDeadline(ctx.budget); // (#1033: the clock is read before each lookup of a word)
             const ph = physicalDots(isAbs(e) ? e : `${trimSlashes(d)}/${e}`, ctx.api);
             if (ph !== null && ph !== full) fulls.push(ph, realResolve(ph, ctx.api));
           }
@@ -1783,7 +1785,7 @@ function makeMatchers(ctx) {
             // R6-F4 / R7-B2: a word that reaches a protected place through a symlink (`/tmp/link/settings.json`, the link being the home directory; `cp x s` from /tmp with s a link to a protected file) is read the way the
             // kernel resolves it too: `full` is already absolute whether the word was written absolute or joined to a directory, so this holds for every glob-free reading
             let rl = realMemoPath.get(full);
-            if (rl === undefined) { rl = realResolve(full, ctx.api); realMemoPath.set(full, rl); }
+            if (rl === undefined) { checkDeadline(ctx.budget); rl = realResolve(full, ctx.api); realMemoPath.set(full, rl); } // (#1033: the clock is read before each lookup of a word)
             if (rl !== full && !fulls.includes(rl)) fulls.push(rl);
           }
           for (const fl of fulls) {
@@ -4252,6 +4254,7 @@ const STDIN_RUNNERS = new Set(['node', 'nodejs', 'deno', 'bun', 'sh', 'bash', 'z
 function checkoutRootOf(dir, ctx) {
   let d = dir;
   for (let i = 0; i < 64; i++) {
+    checkDeadline(ctx.budget); // (#1033: one lookup per level, for every directory the line has been in)
     if (ctx.api.existsSync(pathsFor().join(d, 'pipeline/hooks/guard-files.mjs'))) return d;
     const p = pathsFor().dirname(d);
     if (p === d) return null;
@@ -5949,6 +5952,7 @@ export const evaluateBashForFiles = (command, opts = {}) => {
 // guard log classifies on it, so a folder name holding "plugin" or "force" cannot recode the denial.
 function withCwdHint(verdict, opts) {
   if (verdict?.decision !== 'deny') return verdict;
+  if (/the check took too long/.test(verdict.reason ?? '')) return verdict; // (#1033: a refusal for the deadline gets no wording hint: building the hint's context looks up ~300 files after the clock was gone)
   try {
     const ctx = makeCtx(opts);
     const inside = ctx.hit(ctx.cwd);
@@ -6886,7 +6890,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R5-F5: a `..` after a symlink is the PHYSICAL parent of the link's target, which the lexical reading above has already dropped: the word is also read the way the kernel resolves it
   // R6-F4: and a word that reaches home through a symlink with no `..` at all (`/tmp/link/` where the link is home) is read the way the kernel resolves it too: every absolute, glob-free word, memoised
   const realMemo = new Map();
-  const realOf = (p) => { let r = realMemo.get(p); if (r === undefined) { r = realResolve(p, ctx.api); realMemo.set(p, r); } return r; };
+  const realOf = (p) => { let r = realMemo.get(p); if (r === undefined) { checkDeadline(ctx.budget); r = realResolve(p, ctx.api); realMemo.set(p, r); } return r; };
   const hitPath = (p) => {
     if (hitChain(p)) return true;
     if (!/(?:^|\/)\.\.(?:\/|$)/.test(p)) return isAbs(p) && !/[*?[]/.test(p) && hitChain(realOf(p));
