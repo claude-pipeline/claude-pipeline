@@ -4433,7 +4433,9 @@ const gitEditorSub = (argv) => {
   // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
   if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
     const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
-    if (fromStdin && !rest.some((a) => /^(?:-[A-Za-z]*[ep][A-Za-z]*|--edit|--patch)$/.test(a))) return false;
+    // R2-S2: fail closed on what git also accepts: a cluster with `e` / `p` before or around a stdin `-` (`-eF-`), and any abbreviation of --edit / --patch / --interactive (an ambiguous one only makes git fail)
+    const startsEditor = (a) => /^-[A-Za-z]*[ep][A-Za-z]*-?$/.test(a) || (/^--[a-z]+$/.test(a) && ['edit', 'patch', 'interactive'].some((w) => w.startsWith(a.slice(2)) && (a.length > 3 || w === 'edit')));
+    if (fromStdin && !rest.some(startsEditor)) return false;
   }
   return GIT_EDITOR_SUBS.has(sub)
     || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))

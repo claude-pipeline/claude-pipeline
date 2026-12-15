@@ -338,6 +338,12 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "EDITOR=/usr/bin/vim git commit -e -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: -e / --edit asks for the editor even with -F -
     "EDITOR=/usr/bin/vim git commit -eF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "EDITOR=/usr/bin/vim git commit --file=- --edit <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    // R2-S2: a cluster ending in the stdin `-`, and an abbreviated --edit / --patch / --interactive, still start the editor (or read the heredoc as keystrokes)
+    "EDITOR=/usr/bin/vim git commit -eF- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --ed -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --pat -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --interactive -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --int -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
     "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
     "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",
