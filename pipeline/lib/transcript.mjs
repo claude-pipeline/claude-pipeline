@@ -269,6 +269,19 @@ function checkHandback({ closingEntry, closing, group, parsed, errors }) {
   return ok ? input.message : null;
 }
 
+// A temporary API failure as Claude Code logs it: an assistant line Claude Code wrote itself (model `<synthetic>`) with
+// isApiErrorMessage true and an error the provider recovers from (`server_error` incl. connection_failed / stream_idle_timeout,
+// `rate_limit`, `overloaded`) or, with no error string, a 429 / 5xx apiErrorStatus. Anything else (authentication_failed,
+// invalid_request, model_not_found, a 4xx status, an unknown shape) is NOT transient: it stays a model-proof failure.
+const TRANSIENT_API_ERRORS = ['server_error', 'rate_limit', 'overloaded'];
+const transientStatus = (s) => Number.isInteger(s) && (s === 429 || (s >= 500 && s <= 599));
+function isTransientApiErrorLine(line) {
+  if (!isPlainObject(line.message) || line.message.model !== '<synthetic>' || line.isApiErrorMessage !== true) return false;
+  if (has(line, 'apiErrorStatus') && !transientStatus(line.apiErrorStatus)) return false;
+  if (has(line, 'error')) return typeof line.error === 'string' && TRANSIENT_API_ERRORS.includes(line.error);
+  return transientStatus(line.apiErrorStatus);
+}
+
 export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel = null, expectAgentType = null }) {
   const errors = [];
   const models = new Map();
@@ -445,9 +458,25 @@ export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffor
     }
   }
 
+  // The transcript ENDS in a temporary API failure: its last assistant line is one, and every line that departs from the
+  // expected model or carries any API-error marker is one too (a real wrong model anywhere, or any other error, means no).
+  let transientApiError = null;
+  if (prefixOk && asst.length > 0 && isTransientApiErrorLine(asst[asst.length - 1].line)) {
+    const marked = (l) => (has(l, 'isApiErrorMessage') && l.isApiErrorMessage !== false) || has(l, 'error') || has(l, 'apiErrorStatus');
+    const others = asst.filter((a) => {
+      const model = isPlainObject(a.line.message) ? a.line.message.model : undefined;
+      return (!(typeof model === 'string' && model.startsWith(expectModelPrefix)) || marked(a.line)) && !isTransientApiErrorLine(a.line);
+    });
+    if (others.length === 0) {
+      const l = asst[asst.length - 1];
+      transientApiError = { line: l.n, error: has(l.line, 'error') ? l.line.error : null, apiErrorStatus: has(l.line, 'apiErrorStatus') ? l.line.apiErrorStatus : null };
+    }
+  }
+
   return {
     ok: errors.length === 0,
     errors,
+    transientApiError,
     assistantLines: asst.length,
     models: Object.fromEntries(models),
     efforts: Object.fromEntries(efforts),

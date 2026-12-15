@@ -71,6 +71,9 @@ export const meta = {
     '  the proof is pinned to claude-fable- and to the round\'s STORED brief: agent `arbiter` at effort high (full; a round stored without a brief is full), agent `arbiter-fix` at effort medium or higher (fix-verify);',
     '    --expect-model / --expect-effort are honoured only with PIPELINE_TEST_MODE=1 in a repo checkout (an installed copy ignores it)',
     '  -> {ok, round, tag, transcript, errors, items[, findings]}; exit 0 proven + applied, 1 unproven (every arbitrated item needsHuman), 2 no transcript',
+    '  a transcript that ENDS in a temporary API error of the model provider (a <synthetic> line, isApiErrorMessage true, error server_error / rate_limit / overloaded or a 429 / 5xx status, and no other',
+    '    wrong model or error line) => exit 1 {ok:false, error: transient-api-error, advice, retry: {backoffSeconds: [120, 300, 600], maxTries}}: nothing is ruled, parked or counted, only round.arbiter.failure is saved;',
+    '    wait, run `arbiter needed --round R` and the arbiter again (a real wrong model, or a synthetic line without such a marker, stays the model-proof refusal above)',
     '  any Fable on any line of the transcript must be at least this machine\'s floor (whatever --expect-model says): older => exit 1, error stale-model,',
     '    restartRequired: true, floor: {newest, seen}, advice (restart this terminal, or update Claude Code); the items wait with cause stale-model. A proven pass',
     '    with a newer Fable raises the floor (only a transcript under the account\'s own projects folder, no --projects-dir; exit 1 model-floor-busy / model-floor-unwritable otherwise unproven)',
@@ -176,6 +179,8 @@ function needed(rest, ctx) {
   return withStateLock(root, ctx, () => neededLocked(values, n, root, ctx));
 }
 
+// The waits (seconds) between arbiter retries after a transient-api-error: ~2, 5 and 10 minutes.
+const TRANSIENT_BACKOFF_SECONDS = [120, 300, 600];
 // What the round records when its arbiter step stops (round.arbiter.failure): kept beside the other arbiter data so it travels in the triage comment.
 // A zero-item Fable round has no item to carry the cause, so this is the only place it is visible.
 const failureOf = (cause, advice) => ({ cause, advice: advice ?? null, at: new Date().toISOString() });
@@ -885,6 +890,15 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
   // PIPELINE_ARBITER_MODEL_OVERRIDE is set: that switch only lets the proof-6 test start an agent on a bad model, and
   // the proof must fail for it (the ruling goes to a human), never be relaxed to accept it.
   const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel: null, expectAgentType: expectation.agent });
+
+  // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
+  // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
+  if (proof.transientApiError) {
+    const detail = [proof.transientApiError.error, proof.transientApiError.apiErrorStatus].filter((x) => x !== null).join(' ');
+    failApply('transient-api-error', `the arbiter transcript ends in a temporary API error (${detail || 'api error'}) on line ${proof.transientApiError.line}: nothing was ruled`,
+      `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,
+      { transcript: found.jsonlPath, retry: { backoffSeconds: TRANSIENT_BACKOFF_SECONDS, maxTries: TRANSIENT_BACKOFF_SECONDS.length } });
+  }
 
   const errors = [...proof.errors];
   const asksRound = new RegExp(`^ROUND: ${n}[ \\t]*$`, 'm');
