@@ -3846,6 +3846,8 @@ function quoteLevels(text) {
     if (ch === '$' && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     if (ch === '`') { stack.push(['`', i, 0]); continue; }
     if (kind === '"') continue;
+    // (#1433: an unquoted `<(…)` / `>(…)` is tracked like a `$(`, so the `)` that closes it sets `closed` and a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`)
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { stack.push(['$(', i, 0]); level[i + 1] = i; i++; continue; }
     // (#1386 R2-B2: an unquoted `#` at a word start comments to the newline: an apostrophe there opens no quote, and the comment gets its own level, so a `done` in it closes nothing.
     // R3-B1: not after an escaped blank (`issue\\ #1` is one word); R4-B1: after a `)` only when it closed no `$(` (`build)# x` comments, `$(date)#x` is one word); R3-F1: inside backticks the comment also ends at the closing backtick)
     const before = joined === i - 1 ? joinFrom - 1 : i - 1; // the character that precedes this one once every `\<newline>` is removed (-1: none)

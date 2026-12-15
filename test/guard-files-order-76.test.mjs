@@ -269,3 +269,12 @@ allow('dest=report; for stage in build test; do echo "wait: while true; do until
 // ... while the same message with the copy INSIDE the loop (a real carry: `dest` holds the previous pass's word) or after a real nested loop is still refused.
 deny('dest=report; for stage in build test; do echo "waiting for $stage to be done in $dest"; dest=$stage; done; cp result "$dest"');
 deny('dest=report; for stage in build test; do echo waiting for $dest; for x in a; do echo y; done; dest=$stage; done; cp result "$dest"');
+// Failure caught (#1433): the `)` that closed a process substitution `<(…)` / `>(…)` was read as a word boundary, so a `#` glued after it (bash makes it part of the word, `/dev/fd/63#123`) started a comment, the real `done`
+// was skipped, `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base allowed the joined spelling; the unjoined one was misread the same way on the base).
+allow('dest=report; for stage in build test; do echo <(echo ok)\\\n#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo <(echo ok)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo >(cat)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... while a name really carried across passes in a loop that has a process substitution is still refused, and a `#` after a blank still starts a comment that hides a `done` (the second pass's script is judged).
+deny('dest=report; for stage in build test; do echo <(echo ok)#123; cp result "$dest"; dest=$stage; done');
+deny('dest=report; for stage in build test; do echo >(cat) #123\necho "$dest"; dest=$stage; done; cp result "$dest"');
+deny('for stage in build test; do echo <(echo ok) # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
