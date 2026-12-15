@@ -1770,7 +1770,7 @@ test('a shell script that exists but cannot be read is denied; one that does not
 
 // #1334: an existing body file the guard cannot read (over the 1,000,000-byte limit) may still hold its old text when a same-line overwrite fails; the candidates must be unknown, not '' (a harmless empty file)
 test('a request / body file that exists unreadable and is overwritten on the line is denied when posted next; a missing one is not (#1334)', () => {
-  const big = { readText: () => null, pathExists: (p) => /\/(?:r\.json|b\.md)$/.test(p) };
+  const big = { readText: () => null, pathExists: (p) => /[\\/](?:r\.json|b\.md)$/.test(p) }; // either separator: a Windows path ends `\r.json`
   const none = { readText: () => null, pathExists: () => false };
   for (const cmd of [
     `printf '{"title":"x"}' > r.json; gh api -X POST repos/o/r/issues/12/labels --input r.json`,
