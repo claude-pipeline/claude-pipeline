@@ -3867,8 +3867,11 @@ class Parser {
   plLast(pl) {
     if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
     const last = pl.segs[pl.segs.length - 1];
-    if (/\bcoproc\b/.test(this.ctx.rootSrc ?? '')) return; // (R1-F2 / R4-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups), so: any `coproc` in the line's text, quoted or not, gives no pipeLast; #1420 #1422)
     if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
+    // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
+    // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above)
+    this.ctx.hasCoproc ??= /\bcoproc\b/.test((this.ctx.rootSrc ?? '').replace(/\\\r?\n/g, ''));
+    if (this.ctx.hasCoproc) return;
     const c = this.ctx.out[last.span[0]];
     if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });
   }
