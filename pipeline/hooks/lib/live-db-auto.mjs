@@ -37,16 +37,21 @@ export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere
 const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
 const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
 // #1502: the query as a reviewer reads it, one character at a time, without guessing which ASCII character a look-alike copies: a non-ASCII letter or number (Cyrillic, Greek, full-width, math, Roman numeral, accented) becomes LW,
-// which stands for any marker letter; a non-ASCII punctuation mark or symbol (any dash, minus or colon look-alike) becomes PW, which stands for the marker's '-' and ':'; a lone combining mark is dropped; the rest stays.
+// which stands for any marker letter; a character whose compatibility form is ASCII letters only (circled, parenthesized or squared letters, ligatures such as U+33CC 'in') becomes one LW per letter; the modifier colons U+02D0 and U+02D1 (letters that look like ':') become PW;
+// a non-ASCII punctuation mark or symbol (any dash, minus or colon look-alike) becomes PW, which stands for the marker's '-' and ':'; a lone combining mark is dropped; the rest stays.
 // A box-drawing ruler (all symbols) fails at the first letter and a CJK or Thai run (all letters) fails at the colon, so neither reads as a marker. Reading a look-alike as marked is the safe direction (marked = not applied before the deploy).
 // Detection only: the bytes applied stay exact.
 const LW = '\u0001';
 const PW = '\u0002';
+const COLON_LETTERS = new Set(['\u02d0', '\u02d1']); // Lm letters that look like ':' (U+A789 is a symbol: PW already)
+const asciiLetters = (c) => c.normalize('NFKD').replace(/[\p{M}()]/gu, '');
 const skeletonOf = (query) => {
   let out = '';
   for (const c of query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' ')) {
     if (c.charCodeAt(0) < 0x80) out += c === LW || c === PW ? ' ' : c;
     else if (/^\p{M}$/u.test(c)) continue;
+    else if (COLON_LETTERS.has(c)) out += PW;
+    else if (/^[A-Za-z]+$/.test(asciiLetters(c))) out += LW.repeat(asciiLetters(c).length);
     else out += /^[\p{L}\p{N}]$/u.test(c) ? LW : /^[\p{P}\p{S}]$/u.test(c) ? PW : c;
   }
   return out;
