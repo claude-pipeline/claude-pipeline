@@ -14,7 +14,7 @@
 // catches the loser.
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { EXIT } from './cli.mjs';
+import { EXIT, OutboundScanBlocked } from './cli.mjs';
 import { Fail } from './cmd-common.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
@@ -116,10 +116,12 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * Throws Fail(EXIT.FAILED, {ok:false, error:'stale-publication', reason}) when the PR holds a different state than this copy last published
  * (or, with no usable baseline for this PR, one this copy does not extend: a state from an older CLI is still allowed to move forward). Throws GhError
  * when GitHub fails (the caller decides: exit 3, or "local result stands").
+ * `omitOnRefusal` (`comment --kind triage`): when the repository's outbound scan refuses the rendered comment (its body), the comment is rendered without the reviewers' free text instead (#1424, the same shape as #1396's
+ * summary): the embedded state is the same, so the compare-and-swap is unaffected; a refusal that remains, or any other scan failure (config unreadable, scanner missing), still throws OutboundScanBlocked from the write. -> {..., findingsOmitted: true} then.
  * `replaceGrants`: round numbers whose PUBLISHED owner grant may be replaced by this copy's (`state past-round-grant` re-approving a grant whose owner record is
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
-export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
+export function publishTriage({ gh, root, pr, state, replaceGrants = [], omitOnRefusal = false }) {
   // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
   // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
@@ -140,16 +142,26 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   };
   const published = typeof gh.retrying === 'function' ? gh.retrying(check) : check();
   let result;
+  let findingsOmitted = false;
   if (published.state !== null && published.hash === mine) {
     result = { action: 'unchanged' };
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
-    const body = triageComment(state);
+    let body = triageComment(state);
+    if (omitOnRefusal && typeof gh.scanOutbound === 'function') {
+      try {
+        gh.scanOutbound(() => [{ kind: 'body', text: body }]);
+      } catch (err) {
+        if (!(err instanceof OutboundScanBlocked) || typeof err.extra?.exited !== 'number' || !err.extra.kinds?.split(', ').includes('body')) throw err;
+        body = triageComment(state, { omitFindings: true });
+        findingsOmitted = true;
+      }
+    }
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
     else if (published.targetId == null && typeof gh.createComment === 'function') r = { ...gh.createComment(pr, body), action: 'created' };
     else r = gh.upsertComment(pr, MARKERS.triage, body);
-    result = { action: r.action, url: r.url, id: r.id };
+    result = { action: r.action, url: r.url, id: r.id, ...(findingsOmitted ? { findingsOmitted: true } : {}) };
   }
   writeBaseline(root, pr, mine);
   return result;

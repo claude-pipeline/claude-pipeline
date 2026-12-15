@@ -38,24 +38,27 @@ const TRIAGE_HEADER = '| Round | ID | Bucket | Finding | Decision | By | Conf. |
 
 // An owner ruling shows the owner's own words (the cell is longer than the usual 120 so the quote is not cut off).
 const OWNER_REASON_MAX = 360;
-const ownerReason = (final) => (typeof final?.ownerQuote === 'string' && final.ownerQuote !== ''
-  ? `owner (chat): ${final.ownerQuote}${final.reason ? ` — ${final.reason}` : ''}`
+const ownerReason = (final, omitFindings) => (typeof final?.ownerQuote === 'string' && final.ownerQuote !== ''
+  ? `owner (chat): ${final.ownerQuote}${final.reason && !omitFindings ? ` — ${final.reason}` : ''}`
   : null);
+
+// What stands in for the reviewers' free text (finding titles and files, reasoning) when `omitFindings` is set (#1424): the ids, bucket, decision and confidence stay.
+const OMITTED = '(left out)';
 
 // A Claude-ruled item names who decided: claude alone, or claude+codex when a second review (Codex) is stored in the item.
 const claudeRuled = (item) => item?.final?.by === 'claude';
 const claudeBy = (item) => (item.secondReview !== undefined ? `claude+${secondReviewerOf(item.secondReview)}` : 'claude');
 
 const isPlainOwnerDeferral = (final) => final !== null && typeof final?.ownerDeferral === 'object' && final.ownerDeferral !== null && !Array.isArray(final.ownerDeferral);
-function triageRow(n, item) {
+function triageRow(n, item, omitFindings) {
   const { final, judge, arbiter } = item;
   let decision = 'pending';
   if (final) decision = `${final.decision ?? 'unknown'}${final.needsHuman ? ' (needs human)' : ''}${isPlainOwnerDeferral(final) ? ` (owner deferral of ${line(final.ownerDeferral.accepted, 20)} ACCEPT)` : ''}`;
   else if (judge) decision = `${judge.decision} (pending)`;
   const by = claudeRuled(item) ? claudeBy(item) : final?.by ?? '—';
   const conf = arbiter?.confidence ?? judge?.confidence ?? '—';
-  const reason = ownerReason(final) ?? final?.reason ?? judge?.reason ?? '';
-  const finding = item.title || item.file || '';
+  const reason = ownerReason(final, omitFindings) ?? (omitFindings ? OMITTED : final?.reason ?? judge?.reason ?? '');
+  const finding = omitFindings ? OMITTED : item.title || item.file || '';
   return `| ${cell(n)} | ${cell(item.id)} | ${cell(item.bucket)} | ${cell(finding, 80)} | ${cell(decision)} | ${cell(by)} | ${cell(conf)} | ${cell(reason, final?.ownerQuote ? OWNER_REASON_MAX : 120)} |`;
 }
 
@@ -66,13 +69,14 @@ const grantedRounds = (state) => (state.rounds ?? [])
 const grantLabel = (g) => `round ${line(g.k ?? g.n)}`;
 
 // One list item per Claude-ruled item: id, decision, the Codex verdict (when one exists) and Claude's reason.
-function claudeRulingLines(rounds) {
+function claudeRulingLines(rounds, omitFindings) {
   return rounds.flatMap((r) => (r.items ?? []).filter(claudeRuled).map((item) => {
     const sr = item.secondReview;
     const codex = sr ? `${secondReviewerOf(sr) === 'codex' ? 'Codex' : `Substitute (${secondReviewerOf(sr)})`} ${line(sr.decision)}, ${line(sr.confidence)}` : 'no Codex check';
     // A fix taken out at the round limit (triage defer-fixes) says so: it is a FOLLOW-UP whose fix is NOT in this merge.
-    if (item.roundCapDeferral) return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (deferred past the round limit; its fix was taken out, NOT in this merge) - ${line(item.final.reason, 300)}`;
-    return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (${claudeBy(item)}; ${codex}) - ${line(item.final.reason, 300)}`;
+    const why = omitFindings ? OMITTED : line(item.final.reason, 300);
+    if (item.roundCapDeferral) return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (deferred past the round limit; its fix was taken out, NOT in this merge) - ${why}`;
+    return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (${claudeBy(item)}; ${codex}) - ${why}`;
   }));
 }
 
@@ -119,13 +123,17 @@ function modelRefusalLines(rounds) {
   return [...models].map((m) => `- Codex refused the configured model${m ? ` ${m}` : ''} (model_not_found), so a substitute gave the second review: fix review.codex_model on the default branch, then bring that fix into this branch`);
 }
 
-export function triageComment(state) {
+const TRIAGE_LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this comment quotes (finding titles, files and reasoning). The ids, decisions and the full review state are unchanged; read the text with `pipeline state show`._';
+
+// `omitFindings`: the comment without the reviewers' and arbiter's free text (finding titles, files, reasoning, arbiter failure causes), for a repository whose outbound scan refused it (#1424).
+// The owner's own words (rulings, grants) and the embedded state marker are unchanged, so the compare-and-swap on the state (lib/review-publish.mjs) sees the same state.
+export function triageComment(state, { omitFindings = false } = {}) {
   const rounds = state.rounds ?? [];
-  const rows = rounds.flatMap((r) => (r.items ?? []).map((item) => triageRow(r.n, item)));
+  const rows = rounds.flatMap((r) => (r.items ?? []).map((item) => triageRow(r.n, item, omitFindings)));
   const out = [MARKERS.triage, '', '### Pipeline review triage', '', TRIAGE_HEADER, '|---|---|---|---|---|---|---|---|', ...rows];
   if (rounds.length === 0) out.push('', '_No review rounds recorded yet._');
   else if (rows.length === 0) out.push('', '_Codex raised no findings._');
-  const claudeLines = claudeRulingLines(rounds);
+  const claudeLines = claudeRulingLines(rounds, omitFindings);
   if (claudeLines.length > 0) out.push('', '#### Claude rulings', '', ...claudeLines);
   const standIns = substituteLines(rounds);
   if (standIns.length > 0) out.push('', '#### Substitute reviews', '', ...standIns);
@@ -141,10 +149,11 @@ export function triageComment(state) {
   // A Fable pass that stopped on the floor or a stale terminal (arbiter.mjs): visible even when the round has no item to carry the cause.
   for (const r of rounds) {
     const f = r?.arbiter?.failure;
-    if (isObject(f) && f.cause && r.arbiter.proofOk !== true) out.push('', `Round ${line(r.n)} arbiter stopped: ${line(f.cause)}${f.advice ? ` — ${line(f.advice)}` : ''}`);
+    if (isObject(f) && f.cause && r.arbiter.proofOk !== true) out.push('', `Round ${line(r.n)} arbiter stopped: ${omitFindings ? OMITTED : `${line(f.cause)}${f.advice ? ` — ${line(f.advice)}` : ''}`}`);
   }
   // The one current-lane line (no state of its own): a medium PR whose second reviewer is the judge is medium for size only.
   if (state.reviewer === 'judge' && state.risk === 'medium') out.push('', 'Second reviewer: Sonnet judge (medium for size only; review.size_only_medium_reviewer)');
+  if (omitFindings) out.push('', TRIAGE_LEFT_OUT);
   out.push('', encodeForComment(state));
   return out.join('\n');
 }

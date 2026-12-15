@@ -2,13 +2,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
+import { decodeFromComment } from '../pipeline/lib/state.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bin = join(here, '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -128,6 +130,70 @@ test('publish: needsHuman is returned after publishing, as today (held follow-up
   assert.equal(w.fake.comments().length, 1, 'published before the controller reads needsHuman');
   assert.ok(JSON.stringify(r.json.outcome.needsHuman ?? []).includes('R1-S2'));
   assert.equal(issuePosts(w), 0);
+});
+
+// ---- #1424: a refused finding text must not stop the round from being published ----------------------------------------------------------
+
+// Round 1 whose two findings carry a title the repository's outbound scan refuses (reviewer text the author cannot reword); the repository is listed for the scan.
+function scannedWorld(t, { cleanTitles = false } = {}) {
+  const w = roundWorld(t, { max: 3 });
+  const tag = cleanTitles ? '' : ` ${PLANTED}`;
+  assertExit(w.codex(1, findingsOf([], [low({ title: `Fix me${tag}` }), low({ title: `Later${tag}`, line: 9 })])), 0);
+  assertExit(w.judge(1, { 'R1-S1': ['ACCEPT'], 'R1-S2': ['FOLLOW-UP'] }), 0);
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S2').final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
+  return w;
+}
+const issueBodies = (w) => w.fake.calls().filter((c) => /^api -X POST repos\/.*\/issues /.test(c.argv.join(' '))).map((c) => JSON.parse(c.stdin));
+
+test('publish: a refused finding title in the triage comment and the follow-up issue publishes with stand-ins, state intact (#1424)', (t) => {
+  const w = scannedWorld(t);
+  const r = pub(w);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.findingsOmitted, true);
+  assert.match(r.json.warnings.join('\n'), /outbound scan refused the review-finding text of the triage comment/);
+  assert.match(r.json.warnings.join('\n'), /outbound scan refused the text of the follow-up issue R1-S2/);
+  assert.equal(w.fake.comments().length, 1);
+  const [comment] = w.fake.comments();
+  assert.ok(!comment.body.includes(PLANTED), 'no finding text in the comment');
+  assert.match(comment.body, /\| R1-S1 \|/, 'the ids stay');
+  assert.deepEqual(decodeFromComment(comment.body).rounds, w.state().rounds, 'the embedded state is complete');
+  const issues = issueBodies(w);
+  assert.equal(issues.length, 1, 'filed once: the refused first try was never posted');
+  assert.equal(issues[0].title, '[agent-suggestion] PR #7 follow-up R1-S2');
+  assert.match(issues[0].body, /^<!-- claude-pipeline:followup pr=7 fp=\S+ -->\n/);
+  assert.ok(!issues[0].body.includes(PLANTED));
+  assert.deepEqual(r.json.followups, [{ id: 'R1-S2', issue: w.issueUrl(31) }]);
+});
+
+test('publish: a refusal the stand-in does not cure, or a scan that cannot run, still fails outbound-scan-blocked and posts nothing (#1424)', (t) => {
+  const granted = scannedWorld(t, { cleanTitles: true });
+  granted.edit((s) => { s.rounds[0].ownerGrant = { k: 2, quote: `go ahead ${PLANTED}` }; });
+  const one = pub(granted);
+  assertExit(one, 1, one.stdout);
+  assert.deepEqual([one.json.step, one.json.error, one.json.result.findingsOmitted], ['comment', 'outbound-scan-blocked', undefined], 'the owner\'s own words are not left out');
+  assert.equal(granted.fake.comments().length, 0);
+  const broken = scannedWorld(t);
+  writeScanConfig(broken.fake.scanHome, '{ not json');
+  const two = pub(broken);
+  assertExit(two, 1, two.stdout);
+  assert.deepEqual([two.json.step, two.json.error, two.json.result.findingsOmitted], ['comment', 'outbound-scan-blocked', undefined]);
+  assert.equal(broken.fake.comments().length, 0);
+});
+
+test('publish: a rerun after a stand-in follow-up issue reuses it by its marker and files no second one (#1424)', (t) => {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const [filed] = issueBodies(w);
+  w.edit((s) => { delete s.rounds[0].items.find((i) => i.id === 'R1-S2').followupIssue; }); // the URL never reached the state
+  w.fake.setScript([
+    ...JSON.parse(readFileSync(w.fake.env.PIPELINE_FAKE_GH_SCRIPT, 'utf8')).filter((e) => !e.match.includes('creator=me')),
+    { match: `^api repos/${w.slug}/issues\\?creator=me&state=all&per_page=100 --paginate`, stdoutJson: [{ number: 31, html_url: w.issueUrl(31), state: 'open', body: filed.body, user: { login: 'me' } }] },
+  ]);
+  const again = pub(w);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(issueBodies(w).length, 1, 'no second issue');
+  assert.equal(w.item('R1-S2').followupIssue, w.issueUrl(31));
 });
 
 // ---- §4: the two side-by-side pairs serialise ------------------------------------------------------------------------------------------
