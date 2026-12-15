@@ -340,6 +340,18 @@ test('SQL the block could not show in full is refused: an indented closing fence
   }
 });
 
+test('#1499 data SQL holding an interior character a model cannot re-type is refused with a reason that names it; plain SQL still passes', () => {
+  // failure caught: present returned a block the model re-typed with a plain space, so the owner was asked for a go that verifyBlock could never match
+  for (const ch of [' ', ' ', ' ', '　', '​', '‍', '⁠', '﻿']) {
+    const r = canonicalDataSql(`update t set a = replace(a, '${ch}', ' ') where id = 1;`);
+    assert.equal(r.sql, undefined, JSON.stringify(ch));
+    assert.match(r.problem, /cannot be re-typed/, JSON.stringify(ch));
+    assert.match(r.problem, /chr\(160\)/);
+  }
+  const ascii = "update t set a = replace(a, chr(160), ' ') where id = 1;";
+  assert.equal(canonicalDataSql(ascii).sql, ascii);
+});
+
 test('a summary that could hide or reorder text on screen is refused: DEL, C1 controls, bidi controls', () => {
   for (const s of ['a\u007fb', 'a\u0085b', 'a\u009b3A\u009bJ', 'a\u202eb', 'a\u2066b', 'a\u2069b', 'a\u001b[2Kb', 'a\nb']) assert.ok(summaryProblem(s), JSON.stringify(s));
   for (const s of ['adds column c', 'ünï ✓ fix']) assert.equal(summaryProblem(s), null, s);

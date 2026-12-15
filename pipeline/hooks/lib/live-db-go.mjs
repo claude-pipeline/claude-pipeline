@@ -188,7 +188,7 @@ const UNTYPABLE_CHARS = /(?! )[\p{Zs}\p{Zl}\p{Zp}]|[\u200B-\u200D\u2060\uFEFF]/u
 // Decided by the file alone.
 export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES || UNTYPABLE_CHARS.test(sql) ? 'summary' : 'full');
 
-// Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped. Returns { sql } or { problem }.
+// Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped (#1499: an interior character a model cannot re-type is refused, as the migration block does by hiding it). Returns { sql } or { problem }.
 export function canonicalDataSql(text) {
   if (typeof text !== 'string') return { problem: 'the SQL is not text' };
   if (text.includes('�')) return { problem: 'the SQL is not valid UTF-8' };
@@ -200,6 +200,7 @@ export function canonicalDataSql(text) {
   if (lines.some((l) => /^\s*```/.test(l))) return { problem: 'a line of the SQL starts with three backticks (indented or not)' };
   if (HIDING_CHARS.test(sql)) return { problem: 'the SQL holds a control or bidirectional-text character (it could hide lines on screen)' };
   if (lines.some((l) => /\s$/.test(l))) return { problem: 'a line of the SQL ends with whitespace (it could not be copied byte for byte): remove it' };
+  if (UNTYPABLE_CHARS.test(sql)) return { problem: 'the SQL holds a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): write it with an escape such as E\'\\u00a0\' or chr(160), or make it a migration' };
   if (lines.length > DATA_MAX_LINES || sql.length > DATA_MAX_CHARS) return { problem: `a data fix is at most ${DATA_MAX_LINES} lines and ${DATA_MAX_CHARS} characters: make it a migration` };
   return { sql };
 }
