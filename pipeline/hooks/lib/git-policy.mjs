@@ -15,7 +15,7 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
+import { SHELLS, pathRunRecord, lineBindsPath, lineSetDirs, UNDECIDABLE_HEREDOC, CARRIAGE_RETURN, crlfDirectRunText, plainExit, plainLeave, exitFollows, shapeAt, sourcePathSearch, commandName, simpleCommands, psLineEnds, splitArgs, scriptFileOf, scriptFeedsOf, sqlShellEscapes, startupFilesOf, pathValuesOf, isEqualsWord, shebangShell, declAttrs, applyTransform, splicesOptions, spliceText, implicitBindsOf, ZSH_NAME_BINDERS, SHELL_SET_NAMES, REFUSED_WRAPPER_OUTS, withoutLiteralText, INDIRECT_EXPANSION, indirectExpansionOnLine, arithAssignedNames, envUnset, refusalAdvice } from './shell-parse.mjs';
 export { withoutLiteralText, INDIRECT_EXPANSION, SETS_BY_NAME };
 export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes before any script-file reading: the #904 tests walk them)
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
@@ -2907,7 +2907,7 @@ function collectAssignments(cmds, ctx, topLevelLocal = false, level = 0, text = 
       const plainRead = baseName(c.argv[0]) === 'read' && (c.loops?.length ?? 0) > 0 && c.argv.slice(1).every((a) => /^(?:-r|[A-Za-z_][A-Za-z0-9_]*)$/.test(a));
       for (const a of c.argv.slice(1)) {
         const m = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(a);
-        if (m) bump(m[1], plainRead && readLandsAsData(cmds, m[1]) ? 1 : 2);
+        if (m) bump(m[1], plainRead && readLandsAsData(cmds, m[1], i) ? 1 : 2);
       }
     }
     for (const k of implicitBindsOf(c)) implicit.add(k); // (`read` sets REPLY, `getopts` OPTARG, `[[ =~ ]]` MATCH, `k[0]=`, `$_` …: see implicitBindsOf)
@@ -2979,14 +2979,28 @@ const DATA_READERS = new Set(['ps', 'kill', 'pgrep', 'cat', 'echo', 'printf', 'g
 // argument (not the command word, not an env value: `g=$f` copies it, `X=$f cmd` hands it to cmd) of a DATA_READERS command. Any other reader, a redirect target, or a name the shell, git or gh read for themselves stays unknown (unsure).
 // R2: and only when nothing ELSE on the line could run what a reader prints: every command of the line is a bare-named (no `/`) DATA_READERS command or a `read`, and no redirect is a process substitution
 // (`echo "$c" | sh`, `cat "$f" | xargs rm`, `echo "$c" > >(sh)`, `./ps -p $f`). The keywords (while / do / done) are no commands of the list; a loop's own redirect (`done < list`) is a command without words.
-function readLandsAsData(cmds, k) {
+// #682: only a command that could RECEIVE or RUN what a reader prints keeps the count at two. Commands that take no code from stdin or from a file the loop wrote stand beside the readers
+// (LOOP_NEUTRAL: they may not read the name either), and so does any other program on a stage BEFORE the loop (it runs before the value exists: `ps aux | grep next | awk '{print $2}' | while read p`),
+// unless it is a shell, eval, source, `.` or xargs, which are refused anywhere on the line. `at` is the index of the `read`.
+const LOOP_NEUTRAL = new Set(['cd', 'true', 'false', ':', 'sleep', 'sort', 'uniq', 'test', '[', '[[', 'break', 'continue', 'exit', 'return']);
+const RUNS_TEXT = new Set([...SHELLS, 'eval', 'source', '.', 'xargs']);
+// #677: a read-only gh subcommand takes the value as a later argument only (gh cannot alias or extend over a built-in command, so a literal pair names the built-in)
+const GH_READ_ONLY = new Set(['pr view', 'pr list', 'pr checks', 'pr diff', 'pr status', 'issue view', 'issue list', 'issue status', 'run view', 'run list']);
+function readLandsAsData(cmds, k, at = -1) {
   if (SPECIAL_NAMES.test(k)) return false;
-  for (const c of cmds) {
+  const readLoops = at >= 0 ? cmds[at]?.loops ?? [] : [];
+  for (const [j, c] of cmds.entries()) {
     if (Object.values(c.env ?? {}).some((w) => wordReads(w, k)) || (c.redirects ?? []).some((r) => wordReads(r.target ?? '', k) || /^[<>]\(/.test(r.target ?? ''))) return false;
     if (!c.argv.length) continue;
     const head = c.argv[0];
     if (head === 'read') { if (c.argv.slice(1).some((w) => wordReads(w, k))) return false; continue; }
-    if (head.includes('/') || !DATA_READERS.has(head) || (head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) return false;
+    if (RUNS_TEXT.has(baseName(head))) return false;
+    if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
+    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
+    // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
+    if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
+    return false;
   }
   return true;
 }
