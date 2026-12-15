@@ -354,7 +354,7 @@ test('resetAndTest passes --tests paths to supabase test db, after the local wor
   const f = fake();
   const wd = join(scratchDir(), 'wd');
   withEnv(f.env, () => resetAndTest({ workdir: wd, supabaseBin: fakeBin, tests: ['supabase/tests/pgtap', 'supabase/tests/extra'] }));
-  assert.deepEqual(f.calls().map((c) => c.argv)[1], ['test', 'db', '--local', '--workdir', wd, 'supabase/tests/pgtap', 'supabase/tests/extra']);
+  assert.deepEqual(f.calls().map((c) => c.argv)[1], ['test', 'db', '--local', '--workdir', wd, join(wd, 'supabase/tests/pgtap'), join(wd, 'supabase/tests/extra')]);
 });
 
 test('normalizeTestPaths keeps paths inside supabase/ and refuses any that leave it', async () => {
@@ -368,14 +368,15 @@ test('normalizeTestPaths keeps paths inside supabase/ and refuses any that leave
 });
 
 test('CLI reset-and-test --tests runs only the named folders; a bad or missing path exits 2 before any test runs', async () => {
-  const repo = await withSupabase({ 'supabase/tests/pgtap/rls.test.sql': 'select plan(1);\n', 'supabase/tests/0001_smoke.sql': 'select 1;\n' });
+  const repo = await withSupabase({ 'supabase/tests/pgtap/rls.test.sql': 'select plan(1);\n', 'supabase/tests/0001_smoke.sql': 'select 1;\n', 'supabase/tests/docs/README.md': 'notes\n' });
   const f = fake();
   const ok = await cliRun(repo, ['reset-and-test', '--project', 'demo', '--tests', 'supabase/tests/pgtap', '--tests', 'supabase/tests/rls.test.sql'], f.env);
   assert.equal(ok.code, 0, ok.stderr);
   const testCall = f.calls().find((c) => c.argv[0] === 'test');
-  assert.deepEqual(testCall.argv.slice(-2), ['supabase/tests/pgtap', 'supabase/tests/rls.test.sql']);
+  const wd = join(repo.dir, '.verify', 'supabase-workdir');
+  assert.deepEqual(testCall.argv.slice(-2), [join(wd, 'supabase/tests/pgtap'), join(wd, 'supabase/tests/rls.test.sql')]);
 
-  for (const bad of ['../outside', '/tmp', 'supabase/../outside', 'supabase/tests/nope']) {
+  for (const bad of ['../outside', '/tmp', 'supabase/../outside', 'supabase/tests/nope', 'supabase/tests/docs']) {
     const g = fake();
     const r = await cliRun(repo, ['reset-and-test', '--project', 'demo', '--tests', bad], g.env);
     assert.equal(r.code, 2, `${bad}: ${r.stderr}`);

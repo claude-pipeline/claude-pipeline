@@ -179,8 +179,8 @@ export function ensureDedicatedInstance({ repoRoot, project, portOffset = DEFAUL
 /**
  * --tests values: repo-relative paths that must stay inside supabase/ (a repo whose supabase/tests/ also holds hand-run,
  * non-pgTAP .sql scripts points the run at its pgTAP folder). Returns them normalised to POSIX form; throws on an absolute
- * path, a drive or UNC path, or one that leaves supabase/ (".." segments). The supabase CLI changes into --workdir, so a
- * relative path names the same place inside the dedicated copy.
+ * path, a drive or UNC path, or one that leaves supabase/ (".." segments). resetAndTest hands them to the CLI as absolute
+ * paths inside the dedicated copy, so they never depend on how the CLI resolves a relative path.
  */
 export function normalizeTestPaths(paths = []) {
   return paths.map((raw) => {
@@ -201,7 +201,7 @@ export function normalizeTestPaths(paths = []) {
 export function resetAndTest({ workdir, supabaseBin = 'supabase', cwd = dirname(dirname(workdir)), tests = [] }) {
   const reset = cli(supabaseBin, ['db', 'reset', '--local', '--workdir', workdir], { cwd });
   if (reset.code !== 0) return { ok: false, failedStep: 'reset', reset, test: null };
-  const test = cli(supabaseBin, ['test', 'db', '--local', '--workdir', workdir, ...tests], { cwd });
+  const test = cli(supabaseBin, ['test', 'db', '--local', '--workdir', workdir, ...tests.map((t) => join(workdir, t))], { cwd });
   return { ok: test.code === 0, failedStep: test.code === 0 ? null : 'test', reset, test };
 }
 
@@ -245,8 +245,12 @@ export async function main(argv = process.argv.slice(2), { env = process.env, cw
       process.stdout.write(`${envLines(info, { project: values.project }).join('\n')}\n`);
       return 0;
     }
-    // A typo must not run zero tests and pass: every path has to exist in the synced copy.
-    for (const t of tests) if (!existsSync(join(info.workdir, t))) throw new Error(`--tests ${t}: not found in the project's supabase/ directory`);
+    // A typo must not run zero tests and pass: every path has to exist in the synced copy, and a folder must hold a test file.
+    for (const t of tests) {
+      const abs = join(info.workdir, t);
+      if (!existsSync(abs)) throw new Error(`--tests ${t}: not found in the project's supabase/ directory`);
+      if (statSync(abs).isDirectory() && !listFiles(abs).some((f) => /\.(sql|pg)$/i.test(f))) throw new Error(`--tests ${t}: no .sql or .pg test file in that folder`);
+    }
     const r = resetAndTest({ workdir: info.workdir, supabaseBin, tests });
     for (const [label, step] of [['db reset', r.reset], ['db test', r.test]]) {
       if (!step) continue;
