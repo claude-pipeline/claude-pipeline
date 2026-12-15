@@ -938,7 +938,8 @@ function matchesOwnManifest(dir, manifest) {
   const listed = new Map();
   for (const [rel, sha] of Object.entries(manifest.files ?? {})) if (rel.startsWith('pipeline/')) listed.set(rel.slice('pipeline/'.length), sha);
   let whole = true;
-  const onDisk = walkFiles(dir, { onError: () => { whole = false; } }).filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
+  // No test/ or node_modules exclusion here: the owner's file in either is still the owner's, so it makes the folder "not intact" (R6-B1). Only the macOS noise file is ignored.
+  const onDisk = walkFiles(dir, { exclude: new Set(['.DS_Store']), topLevel: new Set(), onError: () => { whole = false; } }).filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
   if (!whole || onDisk.some((r) => !listed.has(r))) return false;
   try { return [...listed].every(([r, sha]) => sha256File(path.join(dir, ...r.split('/'))) === sha); } catch { return false; }
 }

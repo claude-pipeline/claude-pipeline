@@ -2606,10 +2606,38 @@ test('#1525 cleanup and uninstall keep a restored backup of a version folder tha
   assert.equal(existsSync(join(restored, '.retired')), false, 'and not marked');
   assert.equal(later.warnings.length, 1, 'one warning');
   assert.ok(later.warnings[0].includes(restored), 'naming the folder');
+  writeFileSync(join(restored, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`); // marked as retired long ago, so only the contents check (f.intact) stands between the uninstall and the notes
   const u = install(home, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.equal(readFileSync(join(restored, 'notes.txt'), 'utf8'), 'mine\n', 'and the uninstall leaves it');
 });
+
+// R6-B1: failure caught = the contents check skipping a top-level test/ and every node_modules, so a restored backup whose only owner file sits there looked "intact" and cleanup and uninstall deleted it.
+for (const rel of ['test/notes.txt', 'node_modules/notes.txt']) {
+  test(`#1525 cleanup and uninstall keep a restored version folder whose only owner file is ${rel}`, () => {
+    const home = newHome();
+    assert.equal(install(home, ['--json']).status, 0);
+    const src = copyFixture();
+    writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+    assert.equal(install(home, ['--json'], { source: src }).status, 0);
+    const current = realpathSync(join(home, 'pipeline'));
+    const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
+    const restored = join(home, 'pipeline-versions', oldName);
+    const keepCopy = join(scratch('cp-backup'), 'copy');
+    cpSync(restored, keepCopy, { recursive: true });
+    cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+    assert.equal(existsSync(restored), false);
+    cpSync(keepCopy, restored, { recursive: true });
+    mkdirSync(dirname(join(restored, ...rel.split('/'))), { recursive: true });
+    writeFileSync(join(restored, ...rel.split('/')), 'mine\n');
+    writeFileSync(join(restored, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
+    const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+    assert.deepEqual(c.removed, [], 'not removed');
+    const u = install(home, ['--uninstall', '--json']);
+    assert.equal(u.status, 0, u.stderr + u.stdout);
+    assert.equal(readFileSync(join(restored, ...rel.split('/')), 'utf8'), 'mine\n', 'and the uninstall leaves it');
+  });
+}
 
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
 test('#1525 an install over an edited old pipeline/ whose backup cannot be written leaves the old directory in place, not a dangling link', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
