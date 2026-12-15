@@ -2409,6 +2409,11 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
   assert.equal(evaluate('git fetch origin && git checkout -q agent/x && git push -u origin HEAD', guess).decision, 'allow', 'a quiet checkout still switches');
   assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
+  // R2-S1: a read-only `git branch` (a list, a filter, --show-current) changes no branch, so the made-branch record stays; -m / -D (deny twins above) still forget it
+  for (const f of ['--list topic', '-l topic', '-a', '-r', '--contains HEAD', '--merged', '--no-merged', '-v', '-vv', '--show-current', '--points-at HEAD']) {
+    const c = `git branch topic && git branch ${f} && git checkout topic && git push origin HEAD`;
+    assert.equal(evaluate(c, { branch: 'main', labels: [] }).decision, 'allow', c);
+  }
 });
 
 // #845: the real lookup, on real repositories. Failure caught: a guess accepted for a branch that is local, on two remotes, or behind checkout.guess=false would read as that branch when git does something else.
@@ -2519,11 +2524,12 @@ test('R1-B6 / R1-B11: real repository: agent/x never fetched, a tracked path of 
 
 // R1-B12: failure caught = `while read -r pr; do [ -n "$pr" ] || continue; gh pr view "$pr"; done < prs.txt` was refused ("assigned more than once"): the most common way to skip blank lines read the loop name.
 test('R1-B12: a string emptiness test (-n / -z) of the loop name keeps the read as data; a numeric or pattern comparison still reads it', () => {
-  for (const t of ['[ -n "$pr" ]', '[ -z "$pr" ]', 'test -n "$pr"', 'test -z $pr', '[ -n ${pr} ]']) {
+  for (const t of ['[ -n "$pr" ]', '[ -z "$pr" ]', 'test -n "$pr"', 'test -z "${pr}"', '[ -n "${pr}" ]']) {
     const c = `while read -r pr; do ${t} || continue; gh pr view "$pr"; done < prs.txt`;
     assert.equal(evaluate(c, { labels: [] }).decision, 'allow', c);
   }
-  for (const t of ['[ "$pr" -eq 1 ]', '[[ $pr -eq 1 ]]', '[ -n "$pr" -a x ]', '[ "$pr" = main ]', '[[ -n $pr ]]', '[ -n "${pr}x" ]']) {
+  // R2-F1: unquoted, the value splits into words (`-v a[$(cmd)]`), so the test reads it
+  for (const t of ['[ "$pr" -eq 1 ]', '[[ $pr -eq 1 ]]', 'test -z $pr', '[ -n ${pr} ]', '[ -n $pr ]', '[ -n "$pr" -a x ]', '[ "$pr" = main ]', '[[ -n $pr ]]', '[ -n "${pr}x" ]']) {
     const c = `while read -r pr; do ${t} || continue; gh pr view "$pr"; done < prs.txt`;
     assert.equal(evaluate(c, { labels: [] }).decision, 'deny', c);
   }

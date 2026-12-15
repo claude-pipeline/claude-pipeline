@@ -715,7 +715,9 @@ function trackBranch(args, d, gitDir, ctx, gitDirUnknown = false) {
   const { flags, positionals } = parseOpts(args, { longValue: ['set-upstream-to', 'contains', 'merged', 'no-merged', 'sort', 'format'], shortValue: 'u' });
   if (flags.some((f) => (f.short ? f.name === 'u' : ['set-upstream-to', 'unset-upstream', 'set-upstream'].includes(f.name)))) ctx.cfgDirty = true;
   // (R1-B3: any `git branch` with a flag (rename, delete, copy ...) may change or remove a branch made earlier on the line: those records are forgotten, for this directory or, when it is unknown, for all)
-  if (flags.length > 0) for (const [k, e] of ctx.branches) if (k.includes('\0made\0') && (d === null || k.startsWith(`${d}\0made\0`))) e.name = null;
+  // (R2-S1: the read-only forms -- a list, a filter, --show-current -- change no branch: the records stay)
+  const readOnly = flags.length > 0 && flags.every((f) => (f.short ? 'alrv'.includes(f.name) : ['list', 'all', 'remotes', 'verbose', 'show-current', 'contains', 'merged', 'no-merged', 'points-at'].includes(f.name)));
+  if (flags.length > 0 && !readOnly) for (const [k, e] of ctx.branches) if (k.includes('\0made\0') && (d === null || k.startsWith(`${d}\0made\0`))) e.name = null;
   if (flags.length === 0 && d !== null && !gitDir && !gitDirUnknown && positionals.length >= 1 && positionals.length <= 2) { // #845: `git branch NAME [start]` makes a local branch (a start on main / master makes it track it, as for checkout -b)
     const name = expandVars(positionals[0], ctx);
     if (SAFE_BRANCH(name)) {
@@ -3031,10 +3033,11 @@ const LOOP_NEUTRAL = new Set(['cd', 'true', 'false', ':', 'sleep', 'sort', 'uniq
 const RUNS_TEXT = new Set([...SHELLS, 'eval', 'source', '.', 'xargs']);
 // #677: a read-only gh subcommand takes the value as a later argument only (gh cannot alias or extend over a built-in command, so a literal pair names the built-in)
 const GH_READ_ONLY = new Set(['pr view', 'pr list', 'pr checks', 'pr diff', 'pr status', 'issue view', 'issue list', 'issue status', 'run view', 'run list']);
-// (R1-B12: `[ -n "$k" ]`, `[ -z $k ]`, `test -n "$k"`: exactly that, one string-emptiness operator and the name alone: the value is only looked at, never compared as a number or used as a pattern)
-const emptinessTest = (argv, k) => {
+// (R1-B12: `[ -n "$k" ]`, `test -z "${k}"`: exactly that, one string-emptiness operator and the name alone: the value is only looked at, never compared as a number or used as a pattern)
+// (R2-F1: and double-quoted. Unquoted, the value splits into words: `[ -n $k ]` fed `-v a[$(cmd)]` becomes `[ -n -v a[$(cmd)] ]`-style input that runs cmd. `quoted` = the command's quotedWords: words quoted at every use)
+const emptinessTest = (argv, k, quoted) => {
   const body = argv[0] === '[' ? (argv[argv.length - 1] === ']' ? argv.slice(1, -1) : null) : argv[0] === 'test' ? argv.slice(1) : null;
-  return body !== null && body.length === 2 && (body[0] === '-n' || body[0] === '-z') && (body[1] === `$${k}` || body[1] === `\${${k}}`);
+  return body !== null && body.length === 2 && (body[0] === '-n' || body[0] === '-z') && (body[1] === `$${k}` || body[1] === `\${${k}}`) && quoted?.has(body[1]) === true;
 };
 function readLandsAsData(cmds, k, at = -1) {
   if (SPECIAL_NAMES.test(k)) return false;
@@ -3048,7 +3051,7 @@ function readLandsAsData(cmds, k, at = -1) {
     if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
     if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
     if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
-    if (!head.includes('/') && emptinessTest(c.argv, k)) continue;
+    if (!head.includes('/') && emptinessTest(c.argv, k, c.quotedWords)) continue;
     // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
     if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
     return false;
