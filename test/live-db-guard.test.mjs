@@ -1057,6 +1057,7 @@ test('auto: the switch-on time is compared with the PR\'s merge time, not the da
   const queued = await autoScene(t, { since });
   queued.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 60_000); });
   assert.equal(apply(queued).decision, 'allow', 'commit dated before the switch-on, merged after it');
+  assert.match(queryOf(queued.calls[0]), /associatedPullRequests\(first:5\)\{ nodes \{[^}]*\bmergedAt\b/, 'the file query asks for mergedAt');
   const both = await autoScene(t, { since });
   both.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 3_600_000 + 30_000); });
   assert.equal(apply(both).decision, 'deny');
