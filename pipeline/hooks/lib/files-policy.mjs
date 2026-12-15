@@ -4540,13 +4540,19 @@ const PRODUCER_HEADS = new Set(['cat', 'echo', 'printf']);
 const groupFeedsGit = (cmds, c) => {
   const at = cmds.indexOf(c);
   const sh = cmds.shape;
-  if (at < 1 || at !== cmds.length - 1 || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
+  // (#1417: a later command is fine when it only follows git on `&&` / `;` / `||` (git is the pipeline's last stage); a later `|`, `&` or group is not)
+  if (at < 1 || !cmds.slice(at + 1).every((d) => ['', ';', '&&', '||'].includes(d.sep ?? '')) || cmds.truncated || cmds.ctlBroken || cmds.dynamic || !Array.isArray(sh) || sh.length === 0 || sh.length % 2 !== 0 || c.sep !== '|' || c.pipe !== true) return false;
   for (let e = 0; e < sh.length; e += 2) if (sh[e].kind !== '{' || sh[e + 1].kind !== '}' || sh[e + 1].at <= sh[e].at || (e > 0 && sh[e].at < sh[e - 1].at)) return false;
-  if (sh[sh.length - 1].at !== at) return false;
+  // (#1417: the group's own `2>/dev/null` comes out as an empty-argv record of the group right before git; that one stderr discard is the only group redirect let through)
+  const gr = cmds[at - 1];
+  const groupDiscard = gr !== undefined && sh[sh.length - 1].at === at - 1 && gr.argv.length === 0 && gr.up?.length === 1 && gr.up[0].kind === 'brace' && gr.pipe === true && Object.keys(gr.env ?? {}).length === 0
+    && gr.redirects?.length === 1 && gr.redirects[0].op === '>' && String(gr.redirects[0].fd) === '2' && gr.redirects[0].target === '/dev/null';
+  if (sh[sh.length - 1].at !== at && !groupDiscard) return false;
   const inGroup = (k) => { for (let e = 0; e < sh.length; e += 2) if (k >= sh[e].at && k < sh[e + 1].at) return true; return false; };
   return cmds.every((d, k) => {
     if (d.bg === true || d.maybeBg === true || d.wrapped === true || d.spawn === true || d.sep === '&' || d.wrapperOuts?.length || (d.depth ?? 0) !== 0 || (d.grp?.length ?? 0) !== 0) return false;
     // (a producer's only enclosing record is its flat brace group; no other command is inside any substitution, subshell or group)
+    if (groupDiscard && d === gr) return true;
     if (inGroup(k) ? !(d.up?.length === 1 && d.up[0].kind === 'brace') : (d.up?.length ?? 0) !== 0) return false;
     if (SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || d.ctl?.loop || d.ctl?.fn || d.ctl?.trap) return false;
     if (d === c) return k === at && !d.ctl?.cond;

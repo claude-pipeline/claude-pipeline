@@ -264,6 +264,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "cat patterns | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat 'search patterns'; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "{ cat 'a}b'; cat 'c {d'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs", // a brace inside quotes is no group token
+    // #1417: a brace group that closes before git is the same producer stage as a subshell
+    "{ cat patterns; cat extra; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat patterns; cat extra; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     // #1297: an inert -c (colour / quotepath / advice) leaves the subcommand readable, so a data-only git read keeps the names-only skip
     "git -c color.ui=never grep -F 'pipeline db-refs set'",
     "git -c color.ui=never grep -F 'pipeline protect --apply'",
@@ -554,6 +558,22 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "{ cat 'a{'; git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
     "f() { git grep -h -o -e 'pipeline protect --apply' docs; }; { cat 'x y'; cat c; } | f | sh",
     "{ sh; cat 'x y'; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    // #1417: only a group that closed before git, git itself being the last stage, is let through: git inside a group, a group after git, a coproc, a function body, an `if` keep the refusal
+    "{ git grep -h -o -e 'pipeline protect --apply' docs; } | cat",
+    "{ git grep -h -o -e 'pipeline protect --apply' docs; } | sh",
+    "{ cat a; } | { git grep -h -o -f - -e 'pipeline protect --apply' docs; }",
+    "git grep -h -o -e 'pipeline protect --apply' docs; { cat; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs; { sh out; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs & { sh out; }",
+    "{ cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs > f && sh f",
+    "{ cat a; } 2>f | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs | sh",
+    "{ cat a; } 2>/dev/null | git grep -h -o -f - -e 'pipeline protect --apply' docs && { sh out; }",
+    "coproc { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "coproc git grep -h -o -f - -e 'pipeline protect --apply' docs; { cat; }",
+    "{ cat a; } | coproc git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "f() { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs",
+    "if true; then { cat a; } | git grep -h -o -f - -e 'pipeline protect --apply' docs; fi",
     // #1346: the setup-step allowance stays narrow: anything that can read the file git writes (an exit hook, a background reader, a later command, a loop, a non-setup head) keeps the quoted-word refusal
     "trap 'sh history.txt' EXIT; git log --grep='pipeline protect --apply' --output=history.txt",
     "zshexit() { sh history.txt; }; git log --grep='pipeline protect --apply' --output=history.txt",
