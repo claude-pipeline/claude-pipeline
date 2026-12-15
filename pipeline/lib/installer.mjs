@@ -936,7 +936,11 @@ export function markRetired(dir, now = new Date()) {
 // carries the right `folder` name too, so only its contents tell it from the folder we made; one with the owner's notes in it is never ours to remove (R5-B2).
 function matchesOwnManifest(dir, manifest) {
   const listed = new Map();
-  for (const [rel, sha] of Object.entries(manifest.files ?? {})) if (rel.startsWith('pipeline/')) listed.set(rel.slice('pipeline/'.length), sha);
+  for (const [rel, sha] of Object.entries(manifest.files ?? {})) {
+    if (!rel.startsWith('pipeline/')) continue;
+    if (!safeManifestKey(rel)) return false; // a key like pipeline/../x would make the hash below read a file outside the folder (R6-B2)
+    listed.set(rel.slice('pipeline/'.length), sha);
+  }
   let whole = true;
   // No test/ or node_modules exclusion here: the owner's file in either is still the owner's, so it makes the folder "not intact" (R6-B1). Only the macOS noise file is ignored.
   const onDisk = walkFiles(dir, { exclude: new Set(['.DS_Store']), topLevel: new Set(), onError: () => { whole = false; } }).filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);

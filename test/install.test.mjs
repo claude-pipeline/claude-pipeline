@@ -2612,6 +2612,29 @@ test('#1525 cleanup and uninstall keep a restored backup of a version folder tha
   assert.equal(readFileSync(join(restored, 'notes.txt'), 'utf8'), 'mine\n', 'and the uninstall leaves it');
 });
 
+// R6-B2: failure caught = a planted manifest key `pipeline/../outside` making the contents check hash a file outside the version folder (an oversized one exhausts memory), and a match deleting the folder.
+test('#1525 a retired folder whose manifest lists a path escaping the folder is kept, and that path is not read', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const current = realpathSync(join(home, 'pipeline'));
+  const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
+  const old = join(home, 'pipeline-versions', oldName);
+  const outside = join(home, 'pipeline-versions', 'outside');
+  writeFileSync(outside, 'elsewhere\n');
+  const manifestFile = join(old, 'INSTALLED.json');
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+  manifest.files['pipeline/../outside'] = sha(outside); // its hash is right, so only the key itself can keep the folder
+  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(join(old, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
+  const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+  assert.deepEqual(c.removed, [], 'not removed');
+  assert.equal(existsSync(old), true);
+  assert.equal(c.warnings.length, 1, 'with a warning');
+});
+
 // R6-B1: failure caught = the contents check skipping a top-level test/ and every node_modules, so a restored backup whose only owner file sits there looked "intact" and cleanup and uninstall deleted it.
 for (const rel of ['test/notes.txt', 'node_modules/notes.txt']) {
   test(`#1525 cleanup and uninstall keep a restored version folder whose only owner file is ${rel}`, () => {
