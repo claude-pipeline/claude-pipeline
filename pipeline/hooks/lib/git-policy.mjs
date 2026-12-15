@@ -696,12 +696,25 @@ function trackSwitch(sub, args, d, ctx, g) {
     if (made && made.name === x && !switchedAny && andJoined(ctx, made)) { setBranch(ctx, d, x, made.trackMain, true); return; }
     if (d !== null && plain && SAFE_BRANCH(x) && ctx.guessOff !== true && !switchedAny && !ctx.cfgDirty && !ctx.envCfgDirty && !(g?.configs ?? []).some((c) => c.key.startsWith('checkout.')) && !(g?.configEnvKeys ?? []).some((k) => k.startsWith('checkout.'))
       && !ctx.lexists(joinDir(d, x, ctx)) && !ctx.pathExists(joinDir(d, x, ctx))) {
-      // (R1-B11: a `git fetch` right before, joined by &&, may be what brings the remote branch in: the lookup then needs no remote ref yet, only that NAME is no path in the index)
-      // (R2-B1: not once the line has already switched branches: the index the lookup reads is then the old branch's, see switchedAny)
-      const onlyFetchBefore = ctx.gitAt?.cmds.slice(0, ctx.fetchMark?.i ?? 0).every((c) => c.argv?.[0] === 'cd' && c.argv.length === 2) === true;
-      const fetched = onlyFetchBefore && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark, true);
+      // (R4-B1: one clamp for both lookups. They read the hook-time index, worktree and remote refs, so they run only when that state is provably still what the checkout sees: the checkout is at the line's own top level (no `$( )`, `sh -c`,
+      // function, group or loop) and EVERY command before it on the line is a plain `cd DIR`, a read-only `git status`, or one strict `git fetch` (no -p / --prune, no refspec) right before the checkout, all joined by &&.
+      // The fetch then makes the fetched lookup (the remote ref need not exist yet, R1-B11); without it the ordinary one. Anything else before (a restore, a stash, an index write, a pruning fetch, a `;`) leaves the branch unknown.)
+      const at = ctx.gitAt;
+      const top = (x) => x && !x.pipe && !x.bg && !x.maybeBg && !x.spawn && (x.up ?? []).length === 0 && (x.depth ?? 0) === 0 && (x.loops ?? []).length === 0;
+      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['-s', '--short', '-b', '--branch', '--porcelain'].includes(w));
+      let provable = at?.level === 0 && top(at.cmds[at.i]);
+      let sawFetch = false;
+      for (let k = 0; provable && k < at.i; k++) {
+        const x = at.cmds[k];
+        const a = x.argv ?? [];
+        const isFetch = k === at.i - 1 && a[0] === 'git' && ctx.fetchMark?.d === d && ctx.fetchMark.i === k && andJoined(ctx, ctx.fetchMark, true);
+        if (isFetch) sawFetch = true;
+        provable = top(x) && x.chdir === undefined && (k === 0 || x.sep === '&&') && (isFetch || (a[0] === 'cd' && a.length === 2) || readOnlyStatus(a));
+      }
+      provable &&= at.i === 0 || at.cmds[at.i].sep === '&&';
+      const fetched = sawFetch;
       let guessed = false;
-      try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
+      if (provable) try { guessed = memoLookup(ctx, ['guess', d, g?.gitDir ?? null, x, fetched], () => ctx.remoteGuess(d, x, { gitDir: g?.gitDir, leftMs: leftOf(ctx), fetched })) === true; } catch { guessed = false; }
       if (guessed) { setBranch(ctx, d, x, false, true); return; }
     }
     ctx.checkoutDoubt = true;
@@ -777,9 +790,9 @@ function trackGit(sub, args, g, ctx) {
   if (sub === 'checkout' || sub === 'switch') { ctx.switches = (ctx.switches ?? 0) + 1; trackSwitch(sub, args, d, ctx, g); } // (#754: counted, so the walk can tell a command that switched a branch)
   else if (sub === 'branch') trackBranch(args, d, g.gitDir, ctx, g.gitDirUnknown);
   else if (sub === 'fetch') {
-    // (R1-B11: a plain `git fetch [-q] [-p] [REMOTE | --all]` that a checkout right after it may rely on; any other shape of fetch leaves no mark)
+    // (R1-B11: a plain `git fetch [-q] [REMOTE | --all]`, never pruning (R4-B1) that a checkout right after it may rely on; any other shape of fetch leaves no mark)
     const { flags, positionals } = parseOpts(args, {});
-    const plainFetch = d !== null && !g.gitDir && !g.gitDirUnknown && positionals.length <= 1 && flags.every((f) => (f.short ? 'qp'.includes(f.name) : ['quiet', 'prune', 'all'].includes(f.name)));
+    const plainFetch = d !== null && !g.gitDir && !g.gitDirUnknown && positionals.length <= 1 && g.configs.length === 0 && g.configEnvKeys.length === 0 && flags.every((f) => (f.short ? f.name === 'q' : ['quiet', 'all'].includes(f.name)));
     ctx.fetchMark = plainFetch ? { d, ...hereAt(ctx) } : null;
   }
   else if (sub === 'config') return trackConfig(args, ctx);
@@ -4316,7 +4329,7 @@ function evalString(str, startDir, ctx, level, child = false) {
       const unsure = unsureVarUsed([...argv.slice(1), ...Object.values(c.env)], ctx);
       if (unsure !== null && ctx.zshNames?.has(unsure)) verdict = deny(zshModifiedReason(unsure));
       else if (unsure !== null) verdict = deny(`$${unsure} was assigned more than once on this line, so its value (and what this ${name} command does with it) cannot be verified. Assign it once, or write the value out.`);
-      else if (name === 'git') { ctx.gitAt = { cmds, i }; verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? ''); }
+      else if (name === 'git') { ctx.gitAt = { cmds, i, level }; verdict = checkGit(argv, c.env, dir, ctx, c.raw ?? ''); }
       else {
         // (the parser's words of THIS command and which of them hold no expansion: apiReviewMarkerVerdict's GraphQL quoting test)
         ctx.ghWords = { argv, lit: c.litWords ?? null };
