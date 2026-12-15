@@ -480,11 +480,13 @@ const isInstruction = (a) => isObj(a) && Object.keys(a).length === 1 && a.instru
 
 // The typed go(s) an ask binds (the string answers of its action map: `go migration <name>` / `go data <sha12>` for a live-db ask).
 const boundGo = (a) => sortedJson(Object.values(a.actions).filter((v) => typeof v === 'string').sort());
+// The dialog's title line without the ask id (`issueAsk` writes it as `<title> (<askId>)`).
+const askTitle = (a) => String(a.dialog.question).split('\n\n')[0].replace(/ \(ask-[0-9a-f]{12}\)$/, '');
 // #275: a superseded ask nobody ever answered is pruned once it is older than this (twice the age a click is accepted at, never under a day), together with its marker. Only an ask whose files are
 // exactly `<id>.json` + `<id>.superseded` goes: a spent marker, a pending / settled click pointer (clickProvenance, clickNotes and followUpClickState read them with the ask) keep the whole set.
 const pruneAfterMs = () => 2 * Math.max(MAX_AGE_MS, 24 * 60 * 60 * 1000); // (a function: MAX_AGE_MS is an owner-go.mjs binding, which may not be read while this module loads)
 // An older ask of the same kind + repository + PRs that is still answerable no longer is (a fresh dry run's ask replaces the one before it). (#597) A live-db ask is one change: two asks for DIFFERENT
-// changes (another migration of the same PR, another data fix) do not replace each other; only a re-present of the same typed go does.
+// changes (another migration of the same PR, another data fix, the same go for another project) do not replace each other; only a re-present of the same typed go does.
 function supersedeOlder(ask, home) {
   let all = [];
   try { all = readdirSync(asksDir(home)); } catch { return; }
@@ -499,7 +501,7 @@ function supersedeOlder(ask, home) {
       continue;
     }
     if (old.ask.kind !== ask.kind || old.ask.repo !== ask.repo || sortedJson([...old.ask.prs].sort()) !== sortedJson([...ask.prs].sort())) continue;
-    if (ask.kind === 'live-db' && boundGo(old.ask) !== boundGo(ask)) continue;
+    if (ask.kind === 'live-db' && (boundGo(old.ask) !== boundGo(ask) || askTitle(old.ask) !== askTitle(ask))) continue; // (R1-B4: the title names the project the go is for: the same SQL for another live project is another change)
     if (Date.parse(old.ask.issuedAt) > Date.parse(ask.issuedAt) || marked(id, 'spent', home) || marked(id, 'superseded', home)) continue;
     writeExclusive(askFile(id, 'superseded', home), { v: 1, askId: id, supersededBy: ask.askId }, home);
   }

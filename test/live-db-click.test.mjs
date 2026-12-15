@@ -167,6 +167,11 @@ test('#597 a newer live-db ask for ANOTHER change does not supersede the unanswe
   const second = issueAsk({ ...parts2, home: w.home, now: () => w.answeredAt - 5000 });
   assert.ok(second.askId, JSON.stringify(second));
   assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'another migration of the same PR leaves the first ask answerable');
+  // R1-B4: the SAME migration presented for ANOTHER live project is another change (the go binds the project ref): failure caught: the first project's dialog refused as superseded, because the typed go carries no ref
+  const blockOther = buildBlock({ op: 'migration', ref: OTHER, label: 'Other live', name: NAME, file: FILE, head: w.head, repo: 'acme/widgets', dir: w.repo.dir, sql: DEFAULT_SQL, summary: 'adds c' }).join('\n');
+  const otherProject = issueAsk({ ...liveDbAsk({ repo: 'acme/widgets', pr: 7, block: blockOther, op: 'migration', arg: NAME, label: 'Other live', ref: OTHER }), home: w.home, now: () => w.answeredAt - 4500 });
+  assert.ok(otherProject.askId, JSON.stringify(otherProject));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'the same migration for another project leaves the first ask answerable');
   const again = issueAsk({ ...w.parts, home: w.home, now: () => w.answeredAt - 4000 });
   assert.ok(again.askId, JSON.stringify(again));
   assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), true, 'the same change presented again replaces the earlier ask');
