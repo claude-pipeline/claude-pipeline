@@ -252,6 +252,27 @@ export function canonicalJson(value) {
   return JSON.stringify(value ?? null);
 }
 
+// ---- the redacted copy of a state (#1424) ----------------------------------------------------------------------------------
+
+// What stands in for reviewer- or model-written free text in a REDACTED copy of the review state: the copy the triage comment embeds when the repository's outbound scan refused the full state.
+export const STAND_IN = '(left out)';
+// Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
+// categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
+const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'evidence', 'cmd']);
+function redactDeep(value) {
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && FREE_TEXT_KEYS.has(k) && v !== '' ? STAND_IN : redactDeep(v)]));
+}
+export const redactItem = (item) => redactDeep(item);
+// A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
+export function redactRound(round) {
+  const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(redactItem) } : {}) };
+  const f = round.arbiter?.failure;
+  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: STAND_IN } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: STAND_IN } : {}) } };
+  return out;
+}
+
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the
 // published one from one that disagrees with it. Items are compared by id, in id order.
 export function decidedItemsKey(round) {
@@ -264,8 +285,10 @@ export function decidedItemsKey(round) {
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
 // contentHashAtToHead and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
+// A REDACTED published state (`redacted: true`) is compared with the local one redacted the same way: the text differs, never the decisions.
 export function stateExtends(local, published) {
-  const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
+  const view = published.redacted === true ? redactRound : (r) => r;
+  const mine = new Map((local.rounds ?? []).map((r) => [r.n, view(r)]));
   return (published.rounds ?? []).every((p) => {
     const r = mine.get(p.n);
     return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && decidedItemsKey(r) === decidedItemsKey(p);

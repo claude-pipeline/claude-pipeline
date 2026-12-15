@@ -20,7 +20,7 @@ export const meta = {
     '  Each issue body starts with <!-- claude-pipeline:followup pr=N fp=FINGERPRINT -->; before creating, an issue of ours',
     '  (any state) with that marker is REUSED (several: lowest number is canonical, the rest are listed, never closed)',
     '  (the scan reads 100 per page under its own 180 s limit and, when the PR creation time is readable, only issues updated since 1 h before it)',
-    '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to the PR\'s triage comment for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
+    '  When the repository\'s outbound scan refuses an issue\'s title or body (they quote the finding), that issue is filed once with a stand-in instead: the title "[agent-suggestion] PR #N follow-up ID", and a body that keeps the first-line marker and the PR link but points to `pipeline state show --round R` (the local review state) for the finding text; its entry in created gains findingsOmitted:true and warnings names it (a refusal that remains fails outbound-scan-blocked)',
     '  A finding raised again in a later round after its fix was deferred past the round limit is linked by codex-review to the issue already filed for it (item.followupIssue, item.reraisedDeferral), the triage comment lists it under "Raised again after a deferral", and no second issue is filed (when it is accepted again its fix is made in the PR, and the line says to close the issue when the PR merges)',
   ].join('\n'),
 };
@@ -93,12 +93,12 @@ export function issueBody(item, pr) {
 }
 
 // The same issue without the quoted finding text (#1424): the marker (a re-run and the reuse scan find the issue by it) and the PR link stay.
-export function standInIssue(item, pr) {
+export function standInIssue(item, pr, round) {
   const id = oneLine(item.id);
   return {
     title: clip(`${TITLE_PREFIX}PR #${pr} follow-up ${id}`, TITLE_MAX),
     body: `${followupMarker(pr, item)}\n${defuseMarkdown([
-      `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here. Read it in the review triage comment of PR #${pr} (item ${id}).`,
+      `The repository's outbound scan refused the review-finding text of this follow-up, so it is left out here (the PR's triage comment shows stand-ins too). Read it from the review state of the machine that ran the review: \`pipeline state show --round ${round}\` (item ${id}).`,
       '',
       `From PR #${pr}, item ${id}.`,
       '',
@@ -181,7 +181,7 @@ export const run = guarded(async (argv, ctx) => {
               const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
               if (!kinds.includes('title') && !kinds.includes('body')) throw err;
               omitted = true;
-              issue = gh.issueCreate({ ...standInIssue(item, state.pr), labels: [FOLLOWUP_LABEL] });
+              issue = gh.issueCreate({ ...standInIssue(item, state.pr, n), labels: [FOLLOWUP_LABEL] });
             }
           }
           return have;
@@ -199,7 +199,7 @@ export const run = guarded(async (argv, ctx) => {
         saveState(root, state); // record before the next call: a later failure must not lose this one
         if (item.fingerprint) filed.set(item.fingerprint, issue.url);
         created.push({ id: item.id, number: issue.number, url: issue.url, ...(omitted ? { findingsOmitted: true } : {}) });
-        if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (the finding text is in the PR's triage comment)`);
+        if (omitted) warnings.push(`the outbound scan refused the text of the follow-up issue ${item.id}: it was filed with a stand-in title and body (read the finding text with \`pipeline state show --round ${n}\` on the machine that ran the review)`);
       }
       return { exitCode: EXIT.OK, output: { ok: true, round: n, created, reused, duplicates, skipped, held, ...(warnings.length > 0 ? { warnings } : {}) } };
     });

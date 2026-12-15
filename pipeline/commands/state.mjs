@@ -23,10 +23,7 @@ import { hashBranch, prBaseBranch, trustedDefaultBranch } from '../lib/risk.mjs'
 import { addRound, loadState, lowerCapTo, saveState, updateItems } from '../lib/state.mjs';
 import { DEFERRABLE_ACCEPT_BY, arbiterFailures, capLowItems, countsTowardCap, finalIsReopenable, isDeferrableAccept, isOwnerDeferral, isOwnerRuled, isPostMaxFinal, isProtectedFinal, reviewedRoundCount, opusRoundsNeedingReview, roundOutcome, staleFableRounds, staleSubstituteFableRounds } from '../lib/triage.mjs';
 import { newerFormatText, pastRoundHistoryProblem, publishTriage, readBaseline, readPublished, reviewContentHash, writeBaseline } from '../lib/review-publish.mjs';
-import {
-  allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, refreshBaseRef, requireState, reviewBaseRef,
-  adoptPublishedGrants, roundDir, setAsideRemedy, stateExtends, withStateLock,
-} from '../lib/review-context.mjs';
+import { adoptPublishedGrants, allItems, canonicalJson, currentContentHash, decidedItemsKey, findItem, findRound, followupsPending, newStaleDir, quarantineReviewDir, redactItem, redactRound, refreshBaseRef, requireState, reviewBaseRef, roundDir, setAsideRemedy, stateExtends, withStateLock } from '../lib/review-context.mjs';
 
 export const meta = {
   summary: 'show or update the review loop state (.review/state.json)',
@@ -191,7 +188,9 @@ function itemIsAhead(i, before) {
 // state with this copy, so a copy that lost a published item or round would drop it from the PR. Extra local rounds and items (an unpublished trailing round) are fine.
 function localAheadOfPublished(local, published, baseline) {
   if (baseline === null || published.hash !== baseline) return false;
-  const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
+  // A REDACTED published state (#1424) has no free text: this copy's items are compared the same way, so only decisions can differ.
+  const view = published.state.redacted === true ? redactItem : (i) => i;
+  const mine = new Map((local.rounds ?? []).map((r) => [r.n, { ...r, items: (r.items ?? []).map(view) }]));
   let ahead = false;
   for (const p of published.state.rounds ?? []) {
     const r = mine.get(p.n);
@@ -228,6 +227,7 @@ function publishedAtLocalGrants(published, local) {
 // round comes after the newest published one. Only then has this copy "seen everything the PR holds", so its publication baseline may follow the PR (a stale copy that lacks
 // a published item decision or round-level proof must keep its old baseline, or its next publication would erase it).
 function equalsPublishedApartFromGrants(local, published) {
+  const view = published.redacted === true ? redactRound : (r) => r;
   const theirs = new Map((published.rounds ?? []).map((p) => [p.n, p]));
   const newest = Math.max(0, ...theirs.keys());
   const kept = [];
@@ -237,7 +237,7 @@ function equalsPublishedApartFromGrants(local, published) {
       if (r.n < newest) return false; // a gap in the PR's history, not a trailing round
       continue;
     }
-    const { ownerGrant: _g, admission: _a, ...bare } = r;
+    const { ownerGrant: _g, admission: _a, ...bare } = view(r);
     kept.push({ ...bare, ...(p.ownerGrant === undefined ? {} : { ownerGrant: p.ownerGrant }), ...(p.admission === undefined ? {} : { admission: p.admission }) });
   }
   return kept.length === theirs.size && canonicalJson(kept) === canonicalJson(published.rounds ?? []);

@@ -10,6 +10,8 @@ import { roundWorld, findingsOf, low } from './helpers/round-world.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { publishSteps } from '../pipeline/commands/round.mjs';
 import { decodeFromComment } from '../pipeline/lib/state.mjs';
+import { reviewContentHash } from '../pipeline/lib/review-publish.mjs';
+import { decisionsDiff } from '../pipeline/lib/review-context.mjs';
 import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -157,13 +159,51 @@ test('publish: a refused finding title in the triage comment and the follow-up i
   const [comment] = w.fake.comments();
   assert.ok(!comment.body.includes(PLANTED), 'no finding text in the comment');
   assert.match(comment.body, /\| R1-S1 \|/, 'the ids stay');
-  assert.deepEqual(decodeFromComment(comment.body).rounds, w.state().rounds, 'the embedded state is complete');
+  // the marker is only gzip+base64: the embedded state is redacted too, and carries the hash of the full one
+  const decoded = decodeFromComment(comment.body);
+  assert.ok(!JSON.stringify(decoded).includes(PLANTED), 'no planted value anywhere in the decoded marker');
+  assert.equal(decoded.redacted, true);
+  assert.equal(decoded.fullHash, reviewContentHash(w.state()), 'fullHash is the hash of the full local state');
+  assert.equal(reviewContentHash(decoded), reviewContentHash(w.state()), 'the redacted copy hashes as the full state');
+  assert.deepEqual(decoded.rounds[0].items.map((i) => [i.id, i.bucket, i.final.decision]), w.state().rounds[0].items.map((i) => [i.id, i.bucket, i.final.decision]), 'ids, buckets and decisions stay');
+  assert.deepEqual(decisionsDiff(w.state(), decoded), { same: true, differing: [] });
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(again, 0, again.stdout + again.stderr);
+  assert.equal(again.json.action, 'unchanged', 'the unchanged state is not stale against its redacted copy');
+  assert.equal(w.fake.comments().length, 1);
   const issues = issueBodies(w);
   assert.equal(issues.length, 1, 'filed once: the refused first try was never posted');
   assert.equal(issues[0].title, '[agent-suggestion] PR #7 follow-up R1-S2');
   assert.match(issues[0].body, /^<!-- claude-pipeline:followup pr=7 fp=\S+ -->\n/);
   assert.ok(!issues[0].body.includes(PLANTED));
   assert.deepEqual(r.json.followups, [{ id: 'R1-S2', issue: w.issueUrl(31) }]);
+});
+
+test('publish: a refused value only in a hidden detail (the rendered body is clean) still publishes redacted (#1444)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  assertExit(w.codex(1, findingsOf([], [low({ title: 'Fix me', detail: `hidden ${PLANTED}` })])), 0);
+  assertExit(w.judge(1, { 'R1-S1': ['ACCEPT'] }), 0);
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: makeScanner(join(w.scratch, 'scan'), 'scan').command } });
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.findingsOmitted, true);
+  const [comment] = w.fake.comments();
+  assert.ok(!JSON.stringify(decodeFromComment(comment.body)).includes(PLANTED));
+  assert.match(comment.body, /\(left out\)/, 'the rows say (left out)');
+});
+
+test('publish: after a redacted publish a real decision change still differs from what the PR holds (owner-go equality) and is not read as unchanged (#1424)', (t) => {
+  const w = scannedWorld(t);
+  assertExit(pub(w), 0);
+  const decoded = decodeFromComment(w.fake.comments()[0].body);
+  assert.equal(reviewContentHash(decoded), reviewContentHash(w.state()));
+  w.edit((s) => { s.rounds[0].items.find((i) => i.id === 'R1-S1').final.decision = 'REJECT'; });
+  assert.notEqual(reviewContentHash(decoded), reviewContentHash(w.state()), 'the hash the merge check compares moves with a decision');
+  assert.equal(decisionsDiff(w.state(), decoded).same, false);
+  const r = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(r.json.action, 'updated', 'the changed decision is published (a redacted copy), not skipped as unchanged');
+  assert.equal(decodeFromComment(w.fake.comments()[0].body).rounds[0].items.find((i) => i.id === 'R1-S1').final.decision, 'REJECT');
 });
 
 test('publish: a refusal the stand-in does not cure, or a scan that cannot run, still fails outbound-scan-blocked and posts nothing (#1424)', (t) => {

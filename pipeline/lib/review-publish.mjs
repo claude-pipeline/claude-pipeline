@@ -19,9 +19,17 @@ import { Fail } from './cmd-common.mjs';
 import { MARKERS, triageComment } from './render.mjs';
 import { SUPPORTED_STATE_VERSION, decodeFromComment, newerFormatInComment } from './state.mjs';
 import { REVIEW_COMPLETE_MARKER, latestReviewComment } from './review-marker.mjs';
-import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
+import { canonicalJson, compareHistory, decisionsDiff, historyDiff, historyPreserved, redactRound, reviewDir, sha256, stateExtends, writeJson } from './review-context.mjs';
 
-export const reviewContentHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
+const roundsHash = (state) => sha256(canonicalJson(state?.rounds ?? []));
+const HEX64 = /^[0-9a-f]{64}$/;
+// The hash of the whole review (every round). A REDACTED copy (`redacted: true`, #1424: the triage comment's embedded state without the reviewers' free text) hashes as the FULL state it was made from
+// (`fullHash`) for as long as its own rounds are the ones it was published with (`redactedHash`): the compare-and-swap, the owner-go equality and the review-complete marker then see the same state as
+// on the machine that holds the text. A copy restored from the PR and then changed here hashes by its own rounds, like any state.
+export const reviewContentHash = (state) => {
+  const own = roundsHash(state);
+  return state?.redacted === true && HEX64.test(state.fullHash ?? '') && state.redactedHash === own ? state.fullHash : own;
+};
 
 const startsWithAny = (c, markers) => typeof c?.body === 'string' && markers.some((m) => c.body.startsWith(m));
 
@@ -116,12 +124,14 @@ export const lossText = ({ lostRounds, lostGrants }) => [
  * Throws Fail(EXIT.FAILED, {ok:false, error:'stale-publication', reason}) when the PR holds a different state than this copy last published
  * (or, with no usable baseline for this PR, one this copy does not extend: a state from an older CLI is still allowed to move forward). Throws GhError
  * when GitHub fails (the caller decides: exit 3, or "local result stands").
- * `omitOnRefusal` (`comment --kind triage`): when the repository's outbound scan refuses the rendered comment (its body), the comment is rendered without the reviewers' free text instead (#1424, the same shape as #1396's
- * summary): the embedded state is the same, so the compare-and-swap is unaffected; a refusal that remains, or any other scan failure (config unreadable, scanner missing), still throws OutboundScanBlocked from the write. -> {..., findingsOmitted: true} then.
+ * The repository's outbound scan reads the rendered comment AND the state its marker embeds (the logical payload: the marker is only gzip+base64). When it refuses either, the comment is published REDACTED instead (#1424): no
+ * reviewer- or model-written free text in the rows or in the embedded state (`redactRound`), `redacted: true`, `fullHash` = the hash of the full state, so every comparison against the PR still sees the full state's hash. The decision
+ * is made BEFORE the last read of the PR's comments, so a state another machine publishes meanwhile is seen by the stale-publication check. Still refused after that (the owner's own words), or any other scan failure (config unreadable,
+ * scanner missing, timeout), throws OutboundScanBlocked as before, with nothing posted. -> {..., findingsOmitted: true} when it published the redacted copy.
  * `replaceGrants`: round numbers whose PUBLISHED owner grant may be replaced by this copy's (`state past-round-grant` re-approving a grant whose owner record is
  * gone, after it verified the new one and found the old one unverifiable); every other changed or dropped grant is still history-loss.
  */
-export function publishTriage({ gh, root, pr, state, replaceGrants = [], omitOnRefusal = false }) {
+export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
   // A rate-limit retry re-runs the READ and the checks (what another checkout published during the wait is seen and judged, not overwritten, #276); the write below is not retried:
   // a rate-limited write may have landed, so it throws a GhError and the command is re-run, re-reading first. A gh without `retrying` (a test fake) runs the checks once.
   // When a write is needed the comments are read and judged AGAIN, last of all and inside the same retried unit: the write goes to what THAT read found (the viewer's own newest triage
@@ -131,10 +141,29 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [], omitOnR
     if (published.newerFormat) throw new Fail(EXIT.FAILED, { ok: false, error: 'newer-format', reason: newerFormatText(published.newerFormat), pr });
     checkPublication({ published, mine, root, pr, state, replaceGrants });
   };
+  let candidate = null;
+  const pickCandidate = () => {
+    const scanned = (s, body) => [{ kind: 'body', text: body }, { kind: 'state', text: JSON.stringify(s) }];
+    const full = { state, body: triageComment(state), omitted: false };
+    if (typeof gh.scanOutbound !== 'function') return full;
+    try {
+      gh.scanOutbound(() => scanned(full.state, full.body));
+      return full;
+    } catch (err) {
+      const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
+      if (!kinds.includes('body') && !kinds.includes('state')) throw err;
+    }
+    const rounds = (state.rounds ?? []).map(redactRound);
+    const redacted = { ...state, redacted: true, fullHash: mine, redactedHash: roundsHash({ rounds }), rounds };
+    const out = { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
+    gh.scanOutbound(() => scanned(out.state, out.body)); // still refused (the owner's own words): fails as before, nothing posted
+    return out;
+  };
   const check = () => {
     let published = readPublished(gh, pr);
     judge(published);
     if (!(published.state !== null && published.hash === mine)) {
+      candidate ??= pickCandidate(); // the scan decides what is written BEFORE the last read, so a ruling another machine published during it is judged below, not patched over
       published = readPublished(gh, pr); // the lookup of the write's target, as close to the write as a read can be
       judge(published);
     }
@@ -147,16 +176,8 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [], omitOnR
     result = { action: 'unchanged' };
   } else {
     // One PATCH by the id the last read found, or one POST when it found none. A gh without updateComment / createComment (a test fake) falls back to the upsert, which lists again.
-    let body = triageComment(state);
-    if (omitOnRefusal && typeof gh.scanOutbound === 'function') {
-      try {
-        gh.scanOutbound(() => [{ kind: 'body', text: body }]);
-      } catch (err) {
-        if (!(err instanceof OutboundScanBlocked) || typeof err.extra?.exited !== 'number' || !err.extra.kinds?.split(', ').includes('body')) throw err;
-        body = triageComment(state, { omitFindings: true });
-        findingsOmitted = true;
-      }
-    }
+    const { body, omitted } = candidate ?? pickCandidate();
+    findingsOmitted = omitted;
     let r;
     if (published.targetId != null && typeof gh.updateComment === 'function') r = gh.updateComment(published.targetId, MARKERS.triage, body);
     else if (published.targetId == null && typeof gh.createComment === 'function') r = { ...gh.createComment(pr, body), action: 'created' };

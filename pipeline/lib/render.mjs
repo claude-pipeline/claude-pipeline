@@ -123,7 +123,7 @@ function modelRefusalLines(rounds) {
   return [...models].map((m) => `- Codex refused the configured model${m ? ` ${m}` : ''} (model_not_found), so a substitute gave the second review: fix review.codex_model on the default branch, then bring that fix into this branch`);
 }
 
-const TRIAGE_LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this comment quotes (finding titles, files and reasoning). The ids, decisions and the full review state are unchanged; read the text with `pipeline state show`._';
+const TRIAGE_LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this comment quotes (finding titles, files and reasoning). The embedded review state is redacted the same way (it carries `redacted: true` and the hash of the full state); the ids, decisions and hashes are unchanged, and the text stays in the local review state: `pipeline state show`._';
 
 // `omitFindings`: the comment without the reviewers' and arbiter's free text (finding titles, files, reasoning, arbiter failure causes), for a repository whose outbound scan refused it (#1424).
 // The owner's own words (rulings, grants) and the embedded state marker are unchanged, so the compare-and-swap on the state (lib/review-publish.mjs) sees the same state.
