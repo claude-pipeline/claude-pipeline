@@ -859,7 +859,7 @@ export function computeDrift({ home, plan, manifest, settings, settingsProblem, 
 // link keeps loading ITS version after the link moves, and an update no longer has to wait for running commands and detached jobs to end. This section knows the layout:
 // which kind of thing <home>/pipeline is, the link switch, the retired-folder marker and the cleanup of old folders.
 //   layout kinds: 'missing' (nothing there), 'dir' (the old layout: a real directory, what every install made before this), 'ours' (a link into pipeline-versions/<id>), 'foreign'
-//   (any other link, or one that cannot be resolved: the owner's, never followed as ours).
+//   (any other link, one that cannot be resolved, or one beside a pipeline-versions/ that is itself a link: the owner's, never followed as ours).
 
 export { VERSIONS_DIR };
 export const RETIRED_MARK = '.retired';
@@ -878,6 +878,8 @@ export function pipelineLayout(home) {
   if (!st.isSymbolicLink()) return { kind: 'dir' };
   let real;
   try { real = fs.realpathSync.native(link); } catch { return { kind: 'foreign' }; }
+  // pipeline-versions/ must be a real directory of this home: a link there (a shared root, a dotfiles manager) leads into someone else's folders, which nothing here may write or remove.
+  try { if (!fs.lstatSync(versionsRoot(home)).isDirectory()) return { kind: 'foreign' }; } catch { return { kind: 'foreign' }; }
   const root = canonicalPath(versionsRoot(home));
   const parent = path.dirname(real);
   return samePath(parent, root) && FOLDER_NAME.test(path.basename(real)) ? { kind: 'ours', dir: real } : { kind: 'foreign' };

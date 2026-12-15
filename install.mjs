@@ -188,10 +188,19 @@ function swapIn(home, unit, staging, { keepOld, ts, warnings }) {
   return backup;
 }
 
+// pipeline-versions/ that exists but is not a real directory (a link into another home, or the owner's own) is never written through: a version planted in someone else's
+// folder is theirs to clean up, and its link would dangle once they do (R2-F1).
+function refuseForeignVersionsRoot(home) {
+  let st;
+  try { st = fs.lstatSync(versionsRoot(home)); } catch { return; }
+  if (!st.isDirectory()) throw new InstallError(`${versionsRoot(home)} is not a real directory (it is a link, or a file): the versioned install would write into whatever it leads to. Nothing was changed; move it away and re-run.`);
+}
+
 // The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, pipeline/lib/installer.mjs): a process already running keeps
 // loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
 // and that one swap is the only one with a gap. A link of ours is replaced in one step and its folder is marked retired for the cleanup.
 function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
+  refuseForeignVersionsRoot(home);
   const target = I.unitTarget(home, unit);
   const layout = pipelineLayout(home);
   fs.mkdirSync(versionsRoot(home), { recursive: true });
@@ -373,6 +382,7 @@ function doInstall(ctx) {
   if (conflicts.length > 0 && !opts.force) {
     throw new InstallError(conflicts.map((rel) => `refusing to overwrite ${rel}: it exists in ${home} and was not installed by claude-pipeline (it is not listed in ${I.MANIFEST_REL}). Move it away, or re-run with --force (the old copy is kept in backups/).`).join('\n'));
   }
+  if (plan.units.some((u) => u.kind === 'pipeline' && states.get(u.rel) !== 'same')) refuseForeignVersionsRoot(home); // before the first write
   const backupsExisted = I.lexists(path.join(home, 'backups'));
   const retiredNames = retiredSkillNames(ctx.env);
   const retiredRels = I.retiredSkillUnits(retiredNames).map((u) => `${u.rel}/`);
@@ -543,11 +553,16 @@ function doUninstall(ctx) {
 
   const removed = [];
   const layout = pipelineLayout(home);
-  // A link that is not ours leads somewhere else (a copy of a home keeps a link into the ORIGINAL home): nothing is read or removed through it. Our own link is never pruned
+  // A link that is not ours leads somewhere else (a copy of a home keeps a link into the ORIGINAL home): nothing is removed through it, and the manifest read through it is that other
+  // installation's, so it only authorizes removing a skill or agent file that is byte-for-byte what it lists (R2-B2). Our own link is never pruned
   // as an "empty directory" (on Windows rmdir removes a junction even when its target is not empty).
   const throughForeignLink = (rel) => layout.kind === 'foreign' && (rel === 'pipeline' || rel.startsWith('pipeline/'));
+  const sameAsListed = (rel, sha) => { try { return I.sha256File(I.fromRel(home, rel)) === sha; } catch { return false; } };
   const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
-  for (const rel of Object.keys(manifest?.files ?? {})) if (!throughForeignLink(rel) && removeInstalledFile(home, rel, keep)) removed.push(rel);
+  for (const [rel, sha] of Object.entries(manifest?.files ?? {})) {
+    if (throughForeignLink(rel) || (layout.kind === 'foreign' && !sameAsListed(rel, sha))) continue;
+    if (removeInstalledFile(home, rel, keep)) removed.push(rel);
+  }
   if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
   // The versioned layout (#1525): our link and every version folder we made go; anything else in pipeline-versions/ stays (and so does the folder). What the owner added to
   // the current version stays, as it does in a real directory: then that folder and the link stay (reported below) and only the old folders go.
