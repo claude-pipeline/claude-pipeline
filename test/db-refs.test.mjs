@@ -262,6 +262,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "cat a | (cat b) | git grep -h -o -f - -e 'pipeline protect --apply' docs",
     "(cat patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs && git status --short",
     "(cat coprocess-patterns; cat extra) | git grep -h -o -f - -e 'pipeline protect --apply' docs", // #1438: a file name that only contains the letters `coproc` is no coproc keyword
+    "(cat coprocess-patterns; cat extra) | git grep -h -o -f - \\\n  -e 'pipeline protect --apply' docs", // R2-B1: a continuation between the arguments does not turn the file name into a keyword
     // #1345: a Git search whose matches only go to a counter / trimmer (wc, head, tail, uniq with flags only) never reaches a shell: it is a terminal read
     "git grep -h -o 'pipeline protect --apply' docs | wc -l",
     "git grep -h -o 'pipeline protect --apply' docs | head -n 3",

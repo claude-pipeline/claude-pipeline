@@ -3871,10 +3871,25 @@ class Parser {
     // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
     // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
     // R6-B1: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`), so a word boundary on that text misses it; removing one never splits the letters of a keyword.
-    // #1438: the word boundary is back (`coprocess-patterns` is no keyword) only for a text with no backslash-newline at all; any continuation keeps the letters-anywhere reading on the text with the continuations removed (R1-B1, R1-F1: a comment scan cannot be trusted there).
+    // #1438: `coprocess-patterns` is no keyword. Every occurrence of the letters on the text with the continuations removed counts when a word character does not touch it on both sides; a place where a continuation was removed counts as a boundary
+    // (it can end a comment or a word and glue the next line's keyword to it: R1-B1, R1-F1, R2-B1), a continuation inside the six letters joins them. Without a continuation this is `\bcoproc\b` on the text.
     this.ctx.hasCoproc ??= (() => {
       const src = this.ctx.rootSrc ?? '';
-      return /\\\r?\n/.test(src) ? /coproc/.test(src.replace(/\\\r?\n/g, '')) : /\bcoproc\b/.test(src);
+      const cut = new Set();
+      let s = '';
+      let from = 0;
+      for (const m of src.matchAll(/\\\r?\n/g)) {
+        s += src.slice(from, m.index);
+        cut.add(s.length);
+        from = m.index + m[0].length;
+      }
+      s += src.slice(from);
+      for (let i = s.indexOf('coproc'); i >= 0; i = s.indexOf('coproc', i + 1)) {
+        const left = i === 0 || !/\w/.test(s[i - 1]) || cut.has(i);
+        const right = i + 6 === s.length || !/\w/.test(s[i + 6]) || cut.has(i + 6);
+        if (left && right) return true;
+      }
+      return false;
     })();
     if (this.ctx.hasCoproc) return;
     const c = this.ctx.out[last.span[0]];
