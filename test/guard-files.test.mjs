@@ -47,6 +47,7 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.claude/pipeline-state/codex',
     '/home/u/.codex/sessions',
     '/home/u/.claude/pipeline-local', // (#648)
+    '/home/u/.claude/scripts', // (#805)
   ]);
   assert.equal(protectedRoots('C:\\Users\\u\\')[0], 'C:/Users/u/.claude/skills/ship');
 });
@@ -2297,6 +2298,31 @@ test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protect
   const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-eaglewatch', '.claude'] : null) };
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/pipeline-local/outbound-scan.json', content: '{}' }, acct), 'deny');
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/notes.md', content: 'x' }, acct), 'allow');
+});
+
+// cp #805: failure caught = an agent edits a script in ~/.claude/scripts that a scheduled job (LaunchAgent) or a hook later runs with the owner's full rights, outside any guarded session.
+test('#805 the user config scripts folder (~/.claude/scripts) is protected from every write, move and delete, in every account config dir; reading and running its scripts stays open', () => {
+  const F = '/home/u/.claude/scripts/memory-health.mjs';
+  for (const p of [F, '~/.claude/scripts/memory-health.mjs']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }), 'deny', p);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }), 'deny', p);
+  }
+  for (const cmd of [
+    'echo x > ~/.claude/scripts/a.sh', 'rm ~/.claude/scripts/a.sh', 'mv /tmp/x ~/.claude/scripts/a.mjs', `cp /tmp/forged.mjs ${F}`, 'rm -rf ~/.claude/scripts',
+    'mv ~/.claude/scripts /tmp/x && mkdir ~/.claude/scripts',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  for (const cmd of [
+    'node ~/.claude/scripts/worktree-autoclean.mjs --dry-run', 'cat ~/.claude/scripts/x.mjs', 'ls ~/.claude/scripts', `grep -n foo ${F}`,
+    'echo x > ~/.claude/scripts-old/x', 'echo x > ~/.claude/projects/p/notes.md',
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  const read = runHook({ tool_name: 'Read', tool_input: { file_path: F } }, { home: '/home/u' });
+  assert.equal(read.stdout, '', 'the Read tool is not the guard\'s: no refusal');
+  assert.equal(file('Write', { file_path: '/home/u/.claude/projects/p/notes.md', content: 'x' }), 'allow', 'an unrelated sibling');
+  assert.equal(file('Write', { file_path: '/home/u/.claude/scripts-old/a.md', content: 'x' }), 'allow', 'a prefix lookalike');
+  // another account's config dir (~/.claude-other) holds the same folder
+  const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-other', '.claude'] : null) };
+  assert.equal(file('Write', { file_path: '/home/u/.claude-other/scripts/x.mjs', content: 'x' }, acct), 'deny');
+  assert.equal(file('Write', { file_path: '/home/u/.claude-other/notes.md', content: 'x' }, acct), 'allow');
 });
 
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {
