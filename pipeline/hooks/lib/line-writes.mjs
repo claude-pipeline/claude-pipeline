@@ -1352,7 +1352,7 @@ export function newWriteFrame(cmds, { expand, locate, isAbs, p, ci = false, driv
   const runsLater = procSub || cmds.fns?.size > 0 || cmds.some((c) => FUNCTION_DEF.test(c.raw ?? '') || LATER_CODE.has(commandName(c.argv[0] ?? '')));
   const bgFrom = first < 0 ? Infinity : runsLater ? 0 : early >= 0 ? Math.min(first, early) : first;
   const bgWork = seps > 0 || opaque || cmds.some((c) => c.maybeBg === true); // (#529: a `&>` span the parser recognised, never the raw text: quoted `&>` data makes no frame opaque)
-  return { locateStart, cmds, recs: w.recs, unmodelled: w.unmodelled, from: flowStart(cmds), i: -1, expand, locate, isAbs, p, ci, driveRel, real, stamp, tick, deferred: hasDeferred(cmds), opaque, bgFrom, bgWork };
+  return { locateStart, text: typeof text === 'string' ? text : null, cmds, recs: w.recs, unmodelled: w.unmodelled, from: flowStart(cmds), i: -1, expand, locate, isAbs, p, ci, driveRel, real, stamp, tick, deferred: hasDeferred(cmds), opaque, bgFrom, bgWork };
 }
 
 // The text the shell reads as command syntax, for the lone-`&` count (#919: a `&` in a comment, quotes or a quoted heredoc body is text, no background job).

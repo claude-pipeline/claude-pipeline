@@ -863,6 +863,12 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     ['cd "$d" 2>/dev/null || break', loop('cd "$d" 2>/dev/null || break')],
     ['cd "$d" 2>/dev/null || exit 1', loop('cd "$d" 2>/dev/null || exit 1')],
     ['cd "$d" 2>>cd.err || continue', loop('cd "$d" 2>>cd.err || continue')],
+    // (#1385: a quoted file name of the stderr redirect is the same redirect; its quotes are no mark of a literal operand)
+    ["cd \"$d\" 2>>'cd.err' || continue", loop("cd \"$d\" 2>>'cd.err' || continue")],
+    ['cd "$d" 2>>"cd.err" || continue', loop('cd "$d" 2>>"cd.err" || continue')],
+    ["cd \"$d\" 2> 'cd.err' 2>&1 || continue", loop("cd \"$d\" 2> 'cd.err' 2>&1 || continue")],
+    // (several blanks between the redirects: the whole run is cut with each redirect, not one blank)
+    ["cd \"$d\" 2>>'cd.err'   2>&1 || continue", loop("cd \"$d\" 2>>'cd.err'   2>&1 || continue")],
     ['cd "$d" 2>&1 || continue', loop('cd "$d" 2>&1 || continue')],
     ['cd -- "$d" 2>/dev/null || continue', loop('cd -- "$d" 2>/dev/null || continue')],
     ['cd sub1 2>/dev/null || continue (a literal operand)', loop('cd sub1 2>/dev/null || continue')],
@@ -916,6 +922,12 @@ test('#694: cd "$d" || continue / break / exit 1 over literal loop words is read
     // (#1378 R3-B1: a `>` inside a quoted word of the cd is no redirect: the cd's text is read with no redirect cut, so the quote after it still marks `$d` as literal)
     ['a quoted > then a single-quoted operand', loop(`cd "archive>"'$d' || continue`), BRANCH],
     ['a quoted > then a backslashed operand', loop('cd "a>"\\$d || continue'), BRANCH],
+    // (#1385: only the redirects' own tail is cut: a quoted operand still marks `$d` as literal, and a quoted target must be the plain file name the parser read)
+    ["a single-quoted operand and a single-quoted stderr file", loop("cd '$d' 2>>'cd.err' || continue"), BRANCH],
+    ["a quoted > then a single-quoted operand and a quoted stderr file", loop("cd \"archive>\"'$d' 2>>'cd.err' || continue"), BRANCH],
+    ["a quoted stderr file that expands", loop("cd \"$d\" 2>>'$x' || continue"), BRANCH],
+    ["a quoted stderr file with a blank", loop("cd \"$d\" 2>>'a b' || continue"), BRANCH],
+    ["a stderr file with a quote inside its name", loop("cd \"$d\" 2>>c'd'.err || continue"), BRANCH],
   ]) {
     denies(what, line, files, reason);
     denies(`${what}, in a script`, RUN_SH, { ...script('echo', line), ...files }, reason);

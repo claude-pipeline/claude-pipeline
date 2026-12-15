@@ -1318,6 +1318,13 @@ const SHORT_FLAGS = {
 // files): refused. As for a script file (judgeScript): `own` is the line's writes the guard places; `any` also counts a target only known
 // at run time and every command we do not model before this one (`exists` false: even a file that is on disk may be rewritten by one), and
 // must add nothing to `own`.
+// (#1335) Whether every heredoc body of the frame reaches its file as written: a quoted one always; an unquoted one only when its body (the span the parser placed, from the frame's own text)
+// holds no `$`, backtick or backslash. A heredoc the parser could not place (no spans array, a span outside the text) is not readable.
+function heredocsReadLiterally(f) {
+  const spans = f.cmds?.heredocSpans;
+  if (!Array.isArray(spans)) return false;
+  return spans.every(([a, b, quoted]) => quoted === true || (typeof f.text === 'string' && Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b && b <= f.text.length && !/[$`\\]/.test(f.text.slice(a, b))));
+}
 function earlierWrittenTexts(ctx, abs) {
   const frames = ctx.writeFrames ?? [];
   const opts = { readText: ctx.readText };
@@ -1328,7 +1335,8 @@ function earlierWrittenTexts(ctx, abs) {
   }
   const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
-  if (frames.some((f) => !Array.isArray(f.cmds?.heredocSpans) || f.cmds.heredocSpans.some((s) => !s[2]))) return null;
+  // (#1335: unless its body holds none of `$`, a backtick or a backslash, the only characters an unquoted heredoc body expands through in bash and zsh: the file then holds exactly the body text)
+  if (frames.some((f) => !heredocsReadLiterally(f))) return null;
   // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
   if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
@@ -1414,7 +1422,7 @@ function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
     // a body file an earlier command on this line wrote holds text that does not exist yet: judged on the texts the line puts there; refused when they cannot be worked out
     const built = earlierWrittenTexts(ctx, abs);
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t))) return deny(REVIEW_MARKER_DENIED);
       continue;
     }
@@ -1461,7 +1469,7 @@ function apiReviewMarkerVerdict(ep, rawEp, haystack, body, dir, ctx) {
     if (dir === null) return deny('cannot tell which directory this runs in, so the input file cannot be checked for the pipeline markers (review-complete, triage). Use an absolute path, or chain the cd with &&.');
     const built = earlierWrittenTexts(ctx, path.resolve(dir, file));
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t) || mentionsReviewMarker(decodeUnicodeEscapes(t)))) return deny(REVIEW_MARKER_DENIED);
     }
   }
@@ -3095,6 +3103,21 @@ function withoutHeredocBodies(str, cmds) {
 // #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
 // Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
 const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
+// (#1385) The cd's raw text with its stderr redirects (see stderrOnly: #1378 R3-B2) cut off the END, one by one from the last, each exactly as `2>`/`2>>` (optional blank before the file) or `2>&1`, preceded by a blank, with a target that is the
+// parsed file name bare or in ONE pair of single or double quotes. Nothing is cut by pattern anywhere else (R3-B1: a quoted `>` inside a word is no redirect), so a tail that does not match exactly, or redirects that
+// are not stderrOnly, leave the raw text whole: the quote test then refuses as before. A quote or backslash left in the remainder (the operand, `cd '$d' 2>>'cd.err'`) still refuses; a target that is not a plain file name never reaches here (stderrOnly).
+function cdRawWithoutStderrTail(c) {
+  let raw = String(c.raw ?? "'");
+  const rs = c.redirects ?? [];
+  if (!stderrOnly(rs)) return raw;
+  for (let k = rs.length - 1; k >= 0; k--) {
+    const r = rs[k];
+    const m = r.op === '>&' ? /\s+2>&1$/.exec(raw) : new RegExp(`\\s+2${r.op}\\s*(?:${escapeRe(r.target)}|'${escapeRe(r.target)}'|"${escapeRe(r.target)}")$`).exec(raw);
+    if (!m) return String(c.raw ?? "'");
+    raw = raw.slice(0, m.index);
+  }
+  return raw;
+}
 function loopWordsAtCd(cmds, ctx, str) {
   const reached = new Set();
   for (const c of cmds) {
@@ -3102,7 +3125,8 @@ function loopWordsAtCd(cmds, ctx, str) {
     for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
       // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header.
       // R3-B1: the whole raw text is tested, no redirect is cut out of it first: a quoted `>` (`cd "archive>"'$d'`) is no redirect, and the parser keeps no per-word raw text to tell the two apart. A redirected cd with a quoted file name is refused, as before this reading)
-      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      // (#1385: the one cut made, only when the parsed redirects are stderrOnly: the redirects' own text is taken off the END of the raw text, exactly as spelled, so a quoted file name (`2>>'cd.err'`) no longer marks the operand as literal; see cdRawWithoutStderrTail)
+      if (/['\\]/.test(cdRawWithoutStderrTail(c))) return null;
       reached.add(m[1] ?? m[2]);
     }
   }
