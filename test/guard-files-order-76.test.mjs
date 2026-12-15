@@ -294,6 +294,8 @@ deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo \\\n
 // Failure caught (#1440 R4-B1): a `\` at the end of a COMMENT is plain text, but the newline after it was refused as a command boundary (the R3-B1 rule), so the real `esac` (and equally a `case`) on the next line was missed, the `<(…)` never closed and the
 // loop's `done` was read at the wrong level (harmless copy refused). The newline that ends a comment is a boundary; a `\<newline>` outside a comment still is none (the rows above).
 allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1470): a line holding only a `\` (a continuation bash removes) between that comment and the `esac` hid the `esac` from the scan, so the `<(…)` never closed, the loop's `done` was read at the wrong level and the harmless copy was refused.
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n\\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
 // Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
@@ -343,3 +345,5 @@ deny('x=$[1<<2]\nfor stage in build test; do bash "run-$previous-$stage.sh"; pre
 deny('x=${a[1<<2]}\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('a[1<<2]=x\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('let x=1<<2\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1490): a shift in a `${a[…]}` subscript inside a loop, followed by a newline before `done`, was read as a here-document whose body hid the real `done`, so the harmless copy after the loop was refused.
+allow('dest=report; for stage in build test; do echo "$dest"; echo ${array[1<<2]}\ndone; dest=$stage; cp result "$dest"');

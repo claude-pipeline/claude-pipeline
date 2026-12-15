@@ -3848,9 +3848,9 @@ function quoteLevels(text, literal) {
   const arith = []; // the open `$(( ))` / `(( ))`, where `<<` is a shift: [stack depth, open parens] (#1446)
   const subs = []; // the open `$[ ]` / `${ }`, where `<<` is a shift or part of a subscript: [stack depth, closer, open openers] (#1487 pre-R4)
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
-  // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
+  // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
   const caseStep = (i, ch, open) => {
-    const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^[ \t]*$/.test(text.slice(commentNl + 1, i));
+    const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^(?:[ \t]|\\\r?\n)*$/.test(text.slice(commentNl + 1, i));
     if (ch === 'c') { PROC_CASE.lastIndex = i; return PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5))) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
     return 0;
