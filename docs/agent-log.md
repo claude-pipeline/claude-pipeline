@@ -566,3 +566,4 @@ full record.
 - 2026-12-15 · #1441 · Round publish: a review finding the outbound scan refuses no longer blocks the round (#1424) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · merged — prod smoke pending · Codex 7d: 1392 runs (459 high)
 - 2026-12-15 · #1473 · Guard: sign-off / amend / no-sign spellings of a stdin commit message are no longer refused; editor check closes --no-file (#1410 #1411 #1412 #1452 #1456) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1415 runs (466 high)
 - 2026-12-15 · #1474 · Guard: a quoted =( in a later search and a word containing coproc are no longer refused (#1457 #1438) · risk high · rounds 3 · arbiter 3 (opus 2) · merged · Codex 7d: 1416 runs (466 high)
+- 2026-12-15 · #1463 · Ruling dialog shows Claude's pick and reason on the button; owner-go fixes (#1453 #552 #597 #275) · risk high · rounds 6 · arbiter 6 (fix-verify 2, opus 4) · awaiting-owner-merge · Codex 7d: 1418 runs (465 high)
