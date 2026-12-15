@@ -35,7 +35,10 @@ const QUOTA_LOG = { [`rollout-2026-11-11T15-23-30-${QUOTA_ID}.jsonl`]: 'codex-0.
 
 function run(dir, extraEnv, over = {}) {
   const outPath = join(dir, 'out.json');
-  const env = { ...process.env, PIPELINE_CODEX: `node "${FAKE}"`, FAKE_CODEX_OUTPUT: join(dir, 'answer.json'), ...extraEnv };
+  // #1031: a test that names no CODEX_HOME gets an empty one under its scratch dir, never the machine's real ~/.codex
+  const defaultHome = join(dir, 'codex-home-default');
+  mkdirSync(defaultHome, { recursive: true });
+  const env = { ...process.env, CODEX_HOME: defaultHome, PIPELINE_CODEX: `node "${FAKE}"`, FAKE_CODEX_OUTPUT: join(dir, 'answer.json'), ...extraEnv };
   for (const k of ['FAKE_CODEX_EXIT', 'FAKE_CODEX_STDERR', 'FAKE_CODEX_TURN_FAILED', 'FAKE_CODEX_STDOUT', 'FAKE_CODEX_CONFIRM_STDOUT', 'FAKE_CODEX_CONFIRM_EXIT', 'FAKE_CODEX_SIGNAL', 'FAKE_CODEX_HANG_ONCE', 'FAKE_CODEX_CAPTURE', 'FAKE_CODEX_THREAD_ID', 'FAKE_CODEX_FAIL_ONCE', 'FAKE_CODEX_HANG', 'PIPELINE_CODEX_TIMEOUT_MS', 'PIPELINE_CODEX_CAPACITY_RETRY_MS', 'PIPELINE_CODEX_RATE_RETRY_MS']) {
     if (!(k in extraEnv)) delete env[k];
   }
