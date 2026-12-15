@@ -435,6 +435,8 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "EDITOR=sh git commit -F - 'docs/日本 語.md' <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit 'docs/café.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - docs/café.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // R1-F2 of #1549: a decomposed accent (`cafe` + U+0301, the form macOS writes to disk) is a combining mark, not a letter
+    "git -c commit.cleanup=strip commit -F - 'docs/cafe\u0301.md' <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R2-B1 of #1528: words after `--` are pathspecs, never options (the editor-variable path stops there too)
     "git -c commit.cleanup=strip commit -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --no-status -F - -- \"$file\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",

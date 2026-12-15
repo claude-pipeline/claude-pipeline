@@ -2183,7 +2183,7 @@ function cdUnknownShape(argv, ctx, cmd) {
 // (extendedglob, redirections, history) and whatever else a shell may read as more than the characters themselves make a word non-literal
 const literalWord = (w) => /^[A-Za-z0-9_.,:\/=@%+-]+$/.test(w);
 // #1514 #1519: a plain positional before a stdin message (a tag name, a pathspec): a literal word that does not start with a dash, spaces allowed once dequoted (`Release Notes.md`), letters and digits of any script; never a `$`, backtick, glob or `~` word, which may expand to --edit
-const literalPositional = (w) => /^[\p{L}\p{N}_.,:\/=@%+][\p{L}\p{N}_.,:\/=@%+ -]*$/u.test(w); // (#1532: a letter or digit of any script, so `docs/café.md` is literal; still no `$`, backtick, glob, `~`, quote, backslash or leading dash)
+const literalPositional = (w) => /^[\p{L}\p{M}\p{N}_.,:\/=@%+][\p{L}\p{M}\p{N}_.,:\/=@%+ -]*$/u.test(w); // (#1532: a letter, combining mark or digit of any script, so `docs/café.md` (also decomposed) is literal; still no `$`, backtick, glob, `~`, quote, backslash or leading dash)
 // R14-F3: a command word may also be `~/` + the literal shape (a path under HOME; never `~x` / `~+` / `~-`), and a literal-shape word with spaces that holds a `/` (a dequoted path such as `/Applications/Some App.app/.../tool`): neither can be a builtin or a modifier
 const spacedPath = (w) => w.includes('/') && /^[A-Za-z0-9_.,:\/=@%+ -]+$/.test(w);
 const literalCommand = (w) => w === '[' || literalWord(w) || spacedPath(w) || (w.startsWith('~/') && (literalWord(w.slice(2)) || spacedPath(w.slice(2)))); // (the test builtin `[` is a name, not a glob)
@@ -2582,8 +2582,10 @@ const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|
 // #1506: the end-of-word alternative of the operator (`printf %d 1 -lt;`: the word stands last before `;` `&` `|` `)` or the line end) can only mean a numeric test where a command that evaluates operators (test, [, [[, printf, let, eval, a shell,
 // a wrapper that runs another command) or a run-time word (`$` / backtick / backslash, a parser that gave up) can be on the line; elsewhere `ls DIR -lt` is an option cluster, as on the merge base (whitespace after the operator still counts everywhere).
 const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\s;&|)]|$)', '(?=\\s)'), 'u');
-const OPERATOR_EVALUATORS = new Set(['test', '[', '[[', 'printf', 'let', 'eval', 'command', 'builtin', 'exec', 'env', 'sudo', 'nice', 'nohup', 'time', 'noglob', 'nocorrect', 'xargs', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'source', '.', 'integer', 'typeset', 'declare', 'local']);
-const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => OPERATOR_EVALUATORS.has(baseOf(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
+const OPERATOR_WORD = /^-(?:eq|ne|lt|gt|le|ge)$/;
+const OPERATOR_IN_WORD = /(?:^|\s)-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/; // (an operator inside a longer word: a trap string, an eval operand)
+// R1-B1 / R1-F1: a list of evaluating commands is never complete (exit, return, break, continue, logout, bye, print -f, repeat and a trap string all evaluate `-lt`), so the rule is positive: the space-only pattern is used only when every operator word on the line belongs to a lister (`ls DIR -lt`) and no other word carries one.
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(c.argv[0]) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
 const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
 const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));

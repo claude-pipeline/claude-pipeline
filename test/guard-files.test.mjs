@@ -2320,6 +2320,7 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
   const S = '~/.codex/sessions';
   for (const cmd of [
     `git status; ls ${S} -lt`,
+    `git diff -- test; ls ${S} -lt`, // (R1-B4: a word that merely reads `test` is no evaluator)
     `npm ls; ls ${S}/2026/11/20 -lt`,
     `git log | ls ${S} -lt`,
     `echo 'a b' | ls ${S} -lt`,
@@ -2328,6 +2329,9 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
     `git x; test 1 -lt; ls ${S}`, `git x; test 1 -lt\nls ${S}`, `git x; [ 1 -lt ]; ls ${S}`, `git x; [ 1 -lt\nls ${S}`, `git x; [[ 1 -lt ]]; ls ${S}`,
     `git x; printf %d 1 -lt; ls ${S}`, `git x; let 1 -lt; ls ${S}`, `git x; eval printf %d 1 -lt; ls ${S}`, `git x; command printf %d 1 -lt; ls ${S}`,
     `git x; 'printf' %d 1 -lt; ls ${S}`, `git x; $c 1 -lt; ls ${S}`, `git x; sh -c printf %d 1 -lt; ls ${S}`, `git x; env test 1 -lt; ls ${S}`,
+    // R1-B1 / R1-F1: zsh also evaluates the operand of exit, return, break, continue, logout, bye, print -f, repeat and a trap string
+    `ls ${S}; exit -lt`, `ls ${S}; return -lt`, `ls ${S}; break -lt`, `ls ${S}; continue -lt`, `ls ${S}; logout -lt`, `ls ${S}; bye -lt`,
+    `git status; print -f %d 1 -lt; ls ${S}`, `repeat -lt; do ls ${S}; done`, `trap 'printf %d 1 -lt;' EXIT; ls ${S}`,
     // the whitespace form was refused before and stays so on any non-lister line
     `git status; ls -lt ${S}`,
   ]) assert.equal(bash(cmd), 'deny', cmd);
