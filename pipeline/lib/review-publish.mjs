@@ -240,9 +240,9 @@ function checkPublication({ published, root, pr, state, replaceGrants }) {
         pr,
       });
     }
-    // A restored REDACTED copy whose own rounds the PR holds exactly, under another claim: its own republish landed but died before adoptWrittenClaim and the baseline (#1469). Nothing is lost by taking
-    // the published claim (same rounds), so the retry is judged as the copy it is; any other rounds fall through to the baseline rule.
-    if (state?.redacted === true && roundsHash(published.state) === roundsHash(state)) {
+    // A restored REDACTED copy whose own rounds the PR holds exactly, under the hash ITS OWN write produces (the writer strips inherited claims and derives its own from these rounds, so that is roundsHash(state)):
+    // its republish landed but died before adoptWrittenClaim and the baseline (#1469). Another claim on the same redacted rounds is another checkout's publication and falls through, like any other rounds, to the baseline rule.
+    if (state?.redacted === true && roundsHash(published.state) === roundsHash(state) && published.hash === roundsHash(state)) {
       adoptWrittenClaim(root, state, published.state);
       if (sameAsPublished(published, state)) return;
     }

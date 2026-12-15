@@ -369,6 +369,8 @@ test('publish: a retry after a republish whose write landed but whose claim was 
   assertExit(again, 0, again.stdout + again.stderr);
   assert.equal(again.json.action, 'unchanged', 'identical rounds: nothing is written again');
   assert.equal(w.fake.comments().length, 1, 'no second triage comment');
+  const baseline = JSON.parse(readFileSync(join(w.repo.dir, '.review', 'published-baseline.json'), 'utf8'));
+  assert.equal(baseline.hash, reviewContentHash(w.state()), 'the baseline written is the adopted local copy\'s hash, not the old claim');
   const now = decodeFromComment(w.fake.comments()[0].body);
   assert.equal(sameAsPublished({ state: now, hash: reviewContentHash(now) }, w.state()), true, 'the local claim now matches the PR');
   const shown = w.cli(['state', 'show', '--pr', '7']);
@@ -387,6 +389,19 @@ test('publish: the same retry still fails stale-publication when the PR holds DI
   const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
   assert.equal(again.json.error, 'stale-publication');
   assert.equal(decodeFromComment(w.fake.comments()[0].body).rounds[0].items.find((i) => i.id === 'R1-S1').final.decision, 'REJECT', 'the other checkout\'s comment is untouched');
+});
+
+test('publish: the same retry still fails stale-publication when the PR holds the same redacted rounds under ANOTHER checkout\'s claim (#1469)', (t) => {
+  // Catches: adopting any claim on equal redacted rounds, so a copy takes another checkout's publication (changed free text, same stand-ins) as its own and advances its baseline past it.
+  const { w, readGh } = republishCrashWorld(t);
+  const other = decodeFromComment(w.fake.comments()[0].body);
+  other.fullHash = 'f'.repeat(64); // the other checkout's full review differs only in text the stand-ins hide
+  const g = readGh();
+  g.comments[0].body = triageComment(other, { omitFindings: true });
+  writeFileSync(w.fake.env.PIPELINE_FAKE_GH_STATE, JSON.stringify(g));
+  const again = w.cli(['comment', '--pr', '7', '--kind', 'triage']);
+  assert.equal(again.json.error, 'stale-publication');
+  assert.equal(decodeFromComment(w.fake.comments()[0].body).fullHash, 'f'.repeat(64), 'the other checkout\'s comment is untouched');
 });
 
 test('compare: the stand-in view applies only to published rounds that are themselves redacted (a round published in full keeps its text) (#1424)', () => {
