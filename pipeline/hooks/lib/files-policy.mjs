@@ -2571,7 +2571,7 @@ function arithView(raw) {
 // evaluates a %d argument as arithmetic). Any other line, a wrapper, a path or an unknown command keeps the operator alternative.
 const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
-const listersOnly = (cmds, raw) => !/[$`\\'"[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? ''));
+const listersOnly = (cmds, raw) => !/[$`\\'"[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '') || (c.argv.length === 2 && c.argv[0] === 'cd' && /^[\w./~-]+$/.test(c.argv[1]))); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
@@ -4374,11 +4374,12 @@ const DB_REFS_RAW = /\bpipeline(?:\.mjs)?["']?\s[^;&|\n]*\bdb-refs\b(?!\s+show\b
 // #649 (guard false refusal): the CLI prints usage and exits WITHOUT running the command when the words after the command name, before any `--`, include an exact `--help` or `-h` (pipeline/bin/pipeline.mjs). That
 // is no write, but only on a strictly plain line, so that the word the CLI sees is the word read here: no quote, expansion, brace, redirect, pipe, `;`, `=`, glob or comment, and no `&` but one leading `cd DIR && `;
 // one command (`node PIPELINE.mjs` or the bare binary), `db-refs` right after it, ONE `db-refs` on the line, and the flag before any `--`. Every other line is judged as before.
-const DB_REFS_HELP_BAIL = /[$`\\'"{}()<>|;=#*?]/;
+const DB_REFS_HELP_BAIL = /[$`\\'"{}()<>|;=#*?[\]]/;
 function isDbRefsHelpOnly(cmds, raw) {
   if (DB_REFS_HELP_BAIL.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken) return false;
   const body = raw.replace(/^\s*cd\s+[\w./~-]+\s+&&\s+/, '');
-  if (body.includes('&') || (raw.match(/db-refs/g) ?? []).length !== 1) return false;
+  if (body.includes('&') || cmds.reduce((n, c) => n + c.argv.filter((w) => w === 'db-refs').length, 0) !== 1) return false; // (exact words: a directory or worktree name holding `db-refs` is no second subcommand)
+  if (cmds.some((c) => c.wrapped === true || c.spawn === true || c.fanWords || c.viaRunner || (c.depth ?? 0) > 0)) return false; // (an xargs / parallel / env / sudo / timeout / nohup / npx word, a group or a child: the words the parser unwraps are not the words the CLI is handed)
   const last = cmds[cmds.length - 1];
   if (!last || cmds.length !== (body === raw ? 1 : 2) || (cmds.length === 2 && (cmds[0].argv.length !== 2 || cmds[0].argv[0] !== 'cd'))) return false;
   const i = last.argv.findIndex((a) => PIPELINE_BIN_NAMES.has(baseOf(a)));

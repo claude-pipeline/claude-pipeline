@@ -181,6 +181,7 @@ test('guard (#649): db-refs --help / -h on a plain line is allowed; a write dres
     `${PIPE} db-refs remove --help`,
     `cd /tmp && ${PIPE} db-refs --help`,
     `${PIPE} db-refs show`,
+    `cd /x/agent-db-refs-help && ${PIPE} db-refs --help`, // a worktree name holding db-refs is no second subcommand
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `${PIPE} db-refs set x`,
@@ -203,6 +204,11 @@ test('guard (#649): db-refs --help / -h on a plain line is allowed; a write dres
     `${PIPE} db-refs set --ref=${REF} --help`, // an `=` word: not plain
     `${PIPE} db-refs set --help *`,
     `X=1 ${PIPE} db-refs set --help`,
+    `xargs -a /tmp/words -I --help ${PIPE} db-refs set x --help`, // xargs hands the child words the guard cannot see: `--help` is a replacement token
+    `timeout 5 ${PIPE} db-refs --help`, `nohup ${PIPE} db-refs --help`, `sudo ${PIPE} db-refs --help`, 'npx pipeline db-refs --help',
+    `cd /tmp && xargs ${PIPE} db-refs --help`,
+    'xargs -a /tmp/words -I --help pipeline db-refs set x --help', 'xargs -a /tmp/words -I --help pipeline db-refs --help',
+    `${PIPE} db-refs server add -[-] --help`, // a bracket glob can expand to `--`, which ends the CLI's help scan
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

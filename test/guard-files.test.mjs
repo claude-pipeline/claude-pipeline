@@ -2252,6 +2252,8 @@ test('#685 ls -lt on a protected session folder is allowed when only read-only l
     `ls -lt ${S}/2026/11/20/ | head -5`,
     `ls -lt ${S}/2026/11/20/ 2>/dev/null | head -5`,
     `ls -lt /home/u/.codex/sessions/2026/11/20/`,
+    `cd ~/.codex/sessions && ls -lt`, // a plain cd evaluates no arithmetic
+    `cd ~/.codex/sessions/2026/11/20 && ls -lt | head -5`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `[ 1 -lt 2 ] && ls ${S}/`,
@@ -2263,6 +2265,7 @@ test('#685 ls -lt on a protected session folder is allowed when only read-only l
     `sh -c 'ls -lt ${S}/'`,
     `ls -lt ${S}/ && echo $((1))`,
     `ls -lt ${S}/ _`,
+    `cd ${S} && [ 1 -lt 2 ]`, `cd ${S} && test 1 -lt 2`, `cd ${S} extra && ls -lt`,
     // the other arithmetic alternatives still apply to a lister-only line
     `ls ${S}/ ((x)); ls -lt ${S}/`,
     `ls -lt ${S}/ $[1]`,
