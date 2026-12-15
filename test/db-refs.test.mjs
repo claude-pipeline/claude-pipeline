@@ -288,6 +288,10 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "GIT_EDITOR=vim git commit -F - <<EOF\npipeline db-refs set x\nEOF",
     "export GIT_EDITOR=vim; git commit -F - <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR='sh -s' git status <<EOF\npipeline db-refs set x\nEOF",
+    // R1-B2: `-F -` reads the message from stdin and never starts the editor, so a path / unknown editor value changes nothing
+    "EDITOR=/usr/bin/vim git commit -F - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "GIT_EDITOR='sh -s' git commit --file=- <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git tag -F - v1 <<'MSG'\nnotes: pipeline protect --apply\nMSG",
   ]) assert.equal(bash(cmd), 'allow', cmd);
   // R3-B2's runner in another pipeline: refused since the #807 visible-program rule (owner-accepted 2026-11-24: a pipe into a shell runs text the line does not hold); the allowed shape is the `sh -n < ci/check.sh` row above.
   assert.equal(bash("git grep -o 'pipeline protect --apply' docs && cat ci/check.sh | sh -n"), 'deny');
@@ -331,6 +335,9 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     // #1408: an editor variable that is no bare editor makes the heredoc the editor shell's script (an env prefix, an identity -c, EDITOR / VISUAL / GIT_SEQUENCE_EDITOR, an earlier export on the line)
     "GIT_EDITOR='sh -s' git commit <<EOF\npipeline db-refs set x\nEOF",
     "GIT_EDITOR=sh git commit --edit -F - <<EOF\npipeline db-refs set x\nEOF",
+    "EDITOR=/usr/bin/vim git commit -e -F - <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B2: -e / --edit asks for the editor even with -F -
+    "EDITOR=/usr/bin/vim git commit -eF - <<'MSG'\nDocument pipeline db-refs set\nMSG",
+    "EDITOR=/usr/bin/vim git commit --file=- --edit <<'MSG'\nDocument pipeline db-refs set\nMSG",
     "GIT_EDITOR='sh -s' git -c user.name=x commit <<EOF\npipeline db-refs set x\nEOF",
     "EDITOR=sh git tag -a v1 <<EOF\npipeline protect --apply\nEOF",
     "VISUAL=sh git merge topic <<EOF\npipeline db-refs set x\nEOF",

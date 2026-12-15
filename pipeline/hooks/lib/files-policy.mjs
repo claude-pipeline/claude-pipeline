@@ -4430,6 +4430,11 @@ const gitEditorSub = (argv) => {
   while (i < argv.length && argv[i].startsWith('-')) i += GIT_VALUE_GLOBALS.has(argv[i]) ? 2 : 1;
   const sub = argv[i];
   const rest = argv.slice(i + 1);
+  // R1-B2: commit / tag / notes given `-F -` (or `--file=-`) read the message from stdin and start no editor unless -e / --edit asks for it (-p / --patch read the heredoc as selections: kept)
+  if (sub === 'commit' || sub === 'tag' || sub === 'notes') {
+    const fromStdin = rest.some((a, k) => /^(?:-[A-Za-z]*F-|--file=-)$/.test(a) || (/^(?:-[A-Za-z]*F|--file)$/.test(a) && rest[k + 1] === '-'));
+    if (fromStdin && !rest.some((a) => /^(?:-[A-Za-z]*[ep][A-Za-z]*|--edit|--patch)$/.test(a))) return false;
+  }
   return GIT_EDITOR_SUBS.has(sub)
     || (sub === 'rebase' && rest.some((a) => /^(?:-[A-Za-z]*i|--int)/.test(a)))
     || (sub === 'config' && rest.some((a) => /^(?:-[A-Za-z]*e|--ed)/.test(a)))
