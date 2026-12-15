@@ -1117,7 +1117,9 @@ test('rulingsDigest / rulingsBlock: none when empty, otherwise the digest of the
   assert.equal(rulingsBlock(empty), '');
   const s = mk([ruled('R1-B2'), ruled('R1-B1')]);
   const { rows } = rulingsInventory(s);
-  assert.equal(rulingsDigest(s), sha256(rows.join('\n')));
+  // #1458: the digest hashes one digest per row (head fields + the digest of the row's text), not the row text, so a redacted copy can carry the text part; a changed row text still changes it
+  assert.match(rulingsDigest(s), /^[0-9a-f]{64}$/);
+  assert.notEqual(rulingsDigest(change(s, 'R1-B1', { title: 'another title' })), rulingsDigest(s), 'the title is part of the row');
   assert.equal(rulingsBlock(s), [`Rulings ${rulingsDigest(s).slice(0, 12)}`, ...rows].join('\n'));
   assert.notEqual(rulingsDigest(change(s, 'R1-B1', { final: decided({ decision: 'FOLLOW-UP', by: 'arbiter' }) })), rulingsDigest(s), 'a changed decision changes the digest');
 });

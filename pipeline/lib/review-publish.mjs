@@ -35,7 +35,7 @@ export const reviewContentHash = (state) => {
 
 // The same review as what the PR holds: equal hashes AND, when either side is a redacted copy (its hash is a self-declared `fullHash`), equal redacted projections of the rounds: the claim of a hand-edited state.json
 // cannot make other rounds look equal (hash equality means round equality again).
-const projectionHash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map(redactRound) });
+const projectionHash = (s) => roundsHash({ rounds: (s?.rounds ?? []).map((r) => redactRound(r, { stamp: false })) }); // no stamps: the row digests only feed the rulings digest, which is compared on its own
 export const sameAsPublished = (published, state) => published?.state != null && published.hash === reviewContentHash(state)
   && ((published.state.redacted !== true && state?.redacted !== true) || projectionHash(state) === projectionHash(published.state));
 
@@ -172,7 +172,7 @@ export function publishTriage({ gh, root, pr, state, replaceGrants = [] }) {
       const kinds = err instanceof OutboundScanBlocked && typeof err.extra?.exited === 'number' ? String(err.extra.kinds).split(', ') : [];
       if (!kinds.includes('body') && !kinds.includes('state')) throw err;
     }
-    const rounds = (bare.rounds ?? []).map(redactRound);
+    const rounds = (bare.rounds ?? []).map((r) => redactRound(r));
     const redacted = { ...bare, redacted: true, fullHash: roundsHash(bare), redactedHash: roundsHash({ rounds }), rounds };
     const out = { state: redacted, body: triageComment(redacted, { omitFindings: true }), omitted: true };
     gh.scanOutbound(() => scanned(out.state, out.body)); // still refused (the owner's own words): fails as before, nothing posted
