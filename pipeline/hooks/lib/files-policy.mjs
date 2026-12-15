@@ -4469,9 +4469,16 @@ const gitEditorSub = (argv) => {
   const rest = argv.slice(i + 1);
   // R1-B2 #1435 #1432 (fail closed): commit / tag / notes add|append start no editor only with a real stdin message (`-F -`, `-F-`, `--file=-`, `--file -`) before any `--`, and every other word before it a plain positional or an exact flag-only option below;
   // any other dash word (a value-taking option whose value could be read as `-F`, -e / -p, a cluster, an abbreviation) keeps the heredoc check; #1452: the exact negations --no-gpg-sign / --no-signoff (commit) and --no-sign (tag) are flag-only options too
+  // #1454: `git notes` alone may lead with its own `--ref=<ref>` / `--ref <ref>` (exact spelling, the ref a plain value: non-empty, no leading `-`, no whitespace); it is stepped over before add / append, anything else there fails closed
   const SAFE_FLAGS = { commit: ['-a', '--all', '-S', '--gpg-sign', '-q', '--quiet', '-s', '--signoff', '-n', '--no-verify', '--allow-empty', '--amend', '--no-edit', '--no-gpg-sign', '--no-signoff'], tag: ['-a', '--annotate', '-s', '--sign', '-f', '--force', '--no-sign'], notes: ['-f', '--force', '--allow-empty'] };
-  if (Object.hasOwn(SAFE_FLAGS, sub) && (sub !== 'notes' || rest[0] === 'add' || rest[0] === 'append')) {
-    const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+  let args = rest;
+  if (sub === 'notes') {
+    const plainRef = (v) => typeof v === 'string' && v !== '' && !v.startsWith('-') && !/\s/.test(v);
+    if (/^--ref=/.test(args[0] ?? '') && plainRef(args[0].slice(6))) args = args.slice(1);
+    else if (args[0] === '--ref' && plainRef(args[1])) args = args.slice(2);
+  }
+  if (Object.hasOwn(SAFE_FLAGS, sub) && (sub !== 'notes' || args[0] === 'add' || args[0] === 'append')) {
+    const opts = args.includes('--') ? args.slice(0, args.indexOf('--')) : args;
     let fromStdin = false;
     let safe = true;
     for (let k = 0; k < opts.length && safe; k++) {
