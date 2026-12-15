@@ -396,6 +396,7 @@ test('codex-review: a rate limit on the history read after Codex answered is wai
   assertExit(r, 0, r.stdout + r.stderr);
   assert.equal(w.state().rounds.length, 1, 'the round is recorded');
   assert.ok(existsSync(w.roundFile(1, 'codex.json')), 'the paid answer is kept');
+  assert.match(r.stderr, /rate limit; retrying in/);
 });
 
 test('codex-review: a fresh worktree (no local state) cannot start round 1 over a published history', (t) => {
