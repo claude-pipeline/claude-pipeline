@@ -492,6 +492,7 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git grep -h -o 'pipeline db-refs set x' docs > f && sh -c \"$(cat f)\"",
     "sh -c \"$(git grep -h -o 'pipeline protect --apply' docs)\"",
     "{ git grep -h -o 'pipeline protect --apply' docs; } > f && sh f",
+    "{ cat p | git grep -h -o 'pipeline protect --apply' docs; } > f && echo ok", // #1395: the group's own redirect sends git's output to a file, so git is not printing to the terminal (catches a terminal-stage check that ignores an enclosing group's redirect); `&& echo ok` keeps it from leaning on the separate "runs the output file" rule
     "exec > f; git grep -h -o 'pipeline protect --apply' docs; sh f",
     // R5-B1 / R5-F1: a wrapper moves git's stdout to a file or a pipe the terminal check does not see
     "nohup git grep -h -o 'pipeline protect --apply' docs; sh nohup.out",
