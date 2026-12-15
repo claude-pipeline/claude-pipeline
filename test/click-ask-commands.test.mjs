@@ -671,6 +671,14 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   const two = (await askRec(mixed2, '--recommend', 'follow-up', '--why', 'fix-separately')).output;
   assert.deepEqual([two.recommend, two.dialogVariant, 'recommendWarned' in two], [null, 'ruling-v1', false], 'one item, two causes: no pick');
   assert.match(two.recommendRefused, /second review says ACCEPT.*contradicted its "same on base" scope/);
+  // R2-B2: a severity note must not hide the cause checks after it. failure caught: a BLOCKING item waiting on a security dismissal (not low severity AND another wait reason), or an open BLOCKING accepted fix the second review also
+  // says ACCEPT for, got ONE warning (the severity one); a click recheck after the cause changed (low confidence -> security dismissal) then waived it. Two causes: no pick, the reason lists both.
+  const sevPlusWait = (await askRec(triageWorld(CHAT(), { final: waiting('security-dismissal') }), '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([sevPlusWait.recommend, sevPlusWait.dialogVariant, 'recommendWarned' in sevPlusWait], [null, 'ruling-v1', false], 'minor-later: severity + another wait reason: no pick');
+  assert.match(sevPlusWait.recommendRefused, /not low severity.*waits for a human for a reason other than low confidence/);
+  const sevPlusSecond = (await askRec(triageWorld(CHAT(), { final: DEFERRABLE, secondReview: { decision: 'ACCEPT', confidence: 'high' } }), '--recommend', 'follow-up', '--why', 'fix-separately')).output;
+  assert.deepEqual([sevPlusSecond.recommend, sevPlusSecond.dialogVariant, 'recommendWarned' in sevPlusSecond], [null, 'ruling-v1', false], 'fix-separately: severity + second-review ACCEPT: no pick');
+  assert.match(sevPlusSecond.recommendRefused, /not low severity.*second review says ACCEPT/);
   // allowed twins: an open LOW-severity deferrable ACCEPT may get fix-separately AND minor-later; a BLOCKING one gets neither recommended (#956; cp #1453: its pick is shown WITH the not-low-severity warning); never reject
   // failure caught (#956): Claude putting "Follow-up all (Recommended)" first on a serious (BLOCKING / security) accepted fix, so one click moves it out of the PR
   const low = triageWorld(CHAT(), { bucket: 'SUGGESTION', category: 'docs', final: DEFERRABLE });

@@ -896,7 +896,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
           continue;
         }
         if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
-        if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
+        if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: the second-review check below may add a second, different cause)
       }
       if (!forced && item.secondReview?.decision === 'ACCEPT') { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); } // (no `continue`: R1-F1, the scope checks below may add a second, different cause for the same item)
       // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
@@ -927,7 +927,7 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
       continue;
     }
     if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
-    if (severity.level !== 'low') { note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); continue; }
+    if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: the wait-cause check below may add a second, different cause)
     if (isDeferrableAccept(item)) continue;
     if (item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
   }

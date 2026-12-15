@@ -1086,7 +1086,8 @@ async function rulingRequest(rest, ctx) {
     const verdict = values.recommend === undefined ? null : recommendationVerdict({ root, config, state, items, recommend: values.recommend, code: values.why });
     const refusedRaw = verdict?.reason ?? null;
     // minor-later claims "the pipeline rates it low": when that is what refused it, name the code that makes no such claim, but only when fix-separately would itself be shown for the whole batch (#956: a serious open accepted fix, a contrary second review or a contradicted scope refuse it too, so the neutral dialog is the way; an item waiting on a malfunction is re-run, not asked, so it is judged from the batch itself (the probe stops at the first refused item and may not reach it) and the advice is the re-run, never the neutral dialog).
-    const severityRefused = refusedRaw !== null && values.why === 'minor-later' && / is not low severity \(/.test(refusedRaw);
+    // R2-F1: only a warned (single-cause) verdict: a multiple-causes refusal also contains the severity text but gives the neutral dialog, which shows no warning
+    const severityRefused = refusedRaw !== null && verdict?.kind === 'warn' && values.why === 'minor-later' && / is not low severity \(/.test(refusedRaw);
     // R1-B3: a minor-later batch holding a malfunction wait is refused as unrecordable BEFORE severity is judged: it gets the same re-run advice, without the severity text
     const malfunctionFirst = values.why === 'minor-later' && verdict?.cause === 'malfunction';
     const malfunctions = severityRefused || malfunctionFirst ? items.filter((i) => i.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(i))) : [];
