@@ -269,8 +269,15 @@ export function claimNext({ home, via, session, now, facts, seen, leftMs, io = {
 
 // ---- the auto check -----------------------------------------------------------------------------------------------------------------------
 
+// #1495: the file is compared by its git blob id (sha1 of `blob <byte length>\0` + the bytes; the format of a repository on GitHub), not by the text GitHub decodes: that text is not reliable byte for byte
+// for a file holding characters such as U+2028 or NBSP, which refused a file whose bytes were right.
+const gitBlobOid = (text) => {
+  const bytes = Buffer.from(text, 'utf8');
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+};
+
 const GRAPHQL = `query($o:String!,$n:String!,$p:String!){ repository(owner:$o,name:$n){ nameWithOwner defaultBranchRef { name target { ... on Commit {
-  oid file(path:$p){ object { ... on Blob { text isBinary isTruncated } } }
+  oid file(path:$p){ object { ... on Blob { oid isBinary isTruncated } } }
   history(path:$p, first:2){ nodes { oid committedDate associatedPullRequests(first:5){ nodes { number merged mergedAt baseRefName
     baseRepository { nameWithOwner } mergeCommit { oid }
     files(first:100){ pageInfo { hasNextPage endCursor } nodes { path changeType } } } } } } } } } } }`;
@@ -460,8 +467,8 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   const branch = repo.defaultBranchRef;
   if (!isObj(branch) || typeof branch.name !== 'string' || !isObj(branch.target)) return notEligible('GitHub shows no default branch for the repository');
   const blob = branch.target.file?.object;
-  if (!isObj(blob) || typeof blob.text !== 'string' || blob.isBinary !== false || blob.isTruncated !== false) return notEligible(`${file} is not on the default branch of ${entry.repo} as a whole text file`);
-  if (!Buffer.from(query, 'utf8').equals(Buffer.from(blob.text, 'utf8'))) return notEligible(`the query is not byte for byte the file ${file} on the default branch`);
+  if (!isObj(blob) || typeof blob.oid !== 'string' || blob.isBinary !== false || blob.isTruncated !== false) return notEligible(`${file} is not on the default branch of ${entry.repo} as a whole text file`);
+  if (gitBlobOid(query) !== blob.oid) return notEligible(`the query is not byte for byte the file ${file} on the default branch`);
   const nodes = branch.target.history?.nodes;
   if (!Array.isArray(nodes) || nodes.length !== 1 || !isObj(nodes[0])) return notEligible(`${file} was not added by exactly one commit on the default branch (it was edited, or re-added)`);
   const commit = nodes[0];

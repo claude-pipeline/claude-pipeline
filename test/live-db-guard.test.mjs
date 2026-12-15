@@ -727,7 +727,9 @@ const isoAt = (ms) => new Date(ms).toISOString();
 const fileList = (nodes, next = null) => ({ pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes });
 const prNode = (over = {}) => ({ number: 42, merged: true, mergedAt: isoAt(NOW - 3_600_000), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: fileList([{ path: FILE, changeType: 'ADDED' }]), ...over });
 // GitHub's answer for an eligible file: on main, identical text, one history node (PR 42's merge commit, an hour old), the PR ADDED the file
-const ghBase = ({ name = NAME, text = SQL, head = HEAD_SHA } = {}) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: head, file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: isoAt(NOW - 3_600_000), associatedPullRequests: { nodes: [prNode({ files: fileList([{ path: `supabase/migrations/${name}.sql`, changeType: 'ADDED' }]) })] } }] } } } } } });
+// GitHub's git blob id for text (sha1 of `blob <bytes>\0` + bytes), computed here with `git hash-object`'s own rule so the test does not borrow the production helper
+const blobOid = (text) => { const b = Buffer.from(text, 'utf8'); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
+const ghBase = ({ name = NAME, text = SQL, head = HEAD_SHA, oid = blobOid(text) } = {}) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: head, file: { object: { oid, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: isoAt(NOW - 3_600_000), associatedPullRequests: { nodes: [prNode({ files: fileList([{ path: `supabase/migrations/${name}.sql`, changeType: 'ADDED' }]) })] } }] } } } } } });
 const tip = (a) => a.data.repository.defaultBranchRef.target;
 const firstCommit = (a) => tip(a).history.nodes[0];
 const firstPr = (a) => firstCommit(a).associatedPullRequests.nodes[0];
@@ -771,6 +773,20 @@ test('auto off (flag absent) and execute_sql with the switch on: the go is neede
   for (const query of ['update t set a = 1 where id = 7', 'begin;\ndrop table t;\nrollback;', SQL]) assert.equal(sql(on, query).decision, 'deny', query);
   assert.equal(on.calls.length, 0);
   assert.deepEqual(hist(on), []);
+});
+
+test('auto: invisible characters (U+2028, NBSP) in the file are compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
+  // Failure caught: a merged file with U+2028 / NBSP in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
+  const odd = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;
+  const s = await autoScene(t);
+  s.answer = () => { const a = ghBase({ text: odd }); tip(a).file.object.text = odd.replace(/[\u2028\u00a0\u3000]/g, ' '); return a; };
+  assert.equal(apply(s, { query: odd }).decision, 'allow', 'the blob id of the query is the blob id GitHub holds');
+  const other = await autoScene(t);
+  other.answer = () => ghBase({ text: odd.replace('\u2028', ' ') });
+  const r = apply(other, { query: odd });
+  assert.equal(r.decision, 'deny', 'a different blob id is refused');
+  assert.match(r.reason, /not byte for byte/);
+  assert.deepEqual(hist(other), []);
 });
 
 test('auto: one byte different (trailing newline, BOM, CRLF) needs the go and burns nothing', async (t) => {
