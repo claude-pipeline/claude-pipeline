@@ -112,6 +112,23 @@ test('every scheduled run runs the cleanup of old pipeline versions (also when c
   }
 });
 
+// R1-S1: failure caught = a removal that fails on every run (permissions) leaving no trace in the scheduled log while retired folders pile up.
+test('a warning from the cleanup of old pipeline versions is logged, and the run\'s outcome is unchanged', async () => {
+  const lines = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  let r;
+  try {
+    const t = rig();
+    const args = ['--scheduled', '--claude-home', t.home];
+    r = await update(args, { env: {}, hasClaudeCodeAncestor: () => false, auto: { ...t.auto, cleanupVersions: async () => ({ removed: [], kept: [], warnings: ['could not remove the old pipeline version /h/pipeline-versions/x: EACCES'] }) } });
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.ok(lines.some((l) => /could not remove the old pipeline version .*EACCES/.test(l)), lines.join(''));
+  assert.equal(r.exitCode, 0);
+});
+
 test('behind: installs with expectInstalled + requireNoLiveReviews, tells the owner "pipeline updated to <sha7> (<PR title>)", status current', async () => {
   const t = rig();
   const r = await t.go();

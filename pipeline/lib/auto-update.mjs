@@ -289,7 +289,10 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
   };
 
   // Old pipeline-versions/ folders (#1525) are cleaned up on every run, whatever else this run decides. Never fails the run.
-  try { await auto.cleanupVersions?.({ home, env }); } catch { /* a failed cleanup is retried by the next run */ }
+  try {
+    const cleaned = await auto.cleanupVersions?.({ home, env });
+    for (const warning of cleaned?.warnings ?? []) say(`scheduled update: ${warning}`);
+  } catch { /* a failed cleanup is retried by the next run */ }
 
   try {
     main = auto.mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });
