@@ -825,7 +825,7 @@ function hookSurfaceBashReason(cmds, frame, ctx, io) {
       total += words.length;
       if (total > MAX_SURFACE_WORDS) return 'the command line has too many words to check for writes to a file that can declare hooks';
       for (const w of words) {
-        checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command; #1033: and each word of any writer)
+        if (c.wrapperOuts !== undefined) checkDeadline(ctx.budget); // (#902: up to 16 wrapper files on one command are looked up one by one: the clock is read for each, never only per command; #1033: any other writer reads it per located path, below, not per word: a per-word read made a long loop spend its clock on readings)
         const e = frame.expand(w);
         if (e === null) {
           if (maybeSurface(w, { ci: ctx.ci, dirs: io.dirs, dot: ctx.dotGlob === true, surfaceDirs: ctx.surfaceDirs() })) unpinned.push(w);
