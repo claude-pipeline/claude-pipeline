@@ -1270,7 +1270,7 @@ const hasDeferred = (cmds) => cmds.some((c) => FUNCTION_DEF.test(c.raw ?? '') ||
 
 // Can the command at `idx` run before the command at `at`, or while it runs? Anything earlier on the line counts (even a conditional
 // one); a later one counts when they share a pipeline, when `at` is a background job, or when a loop may repeat them.
-function visible(frame, at, idx, late = false) {
+export function visible(frame, at, idx, late = false) {
   if (idx === at) return false;
   if (idx < at || frame.deferred || late) return true;
   const { cmds, from } = frame;
@@ -1352,7 +1352,7 @@ export function newWriteFrame(cmds, { expand, locate, isAbs, p, ci = false, driv
   const runsLater = procSub || cmds.fns?.size > 0 || cmds.some((c) => FUNCTION_DEF.test(c.raw ?? '') || LATER_CODE.has(commandName(c.argv[0] ?? '')));
   const bgFrom = first < 0 ? Infinity : runsLater ? 0 : early >= 0 ? Math.min(first, early) : first;
   const bgWork = seps > 0 || opaque || cmds.some((c) => c.maybeBg === true); // (#529: a `&>` span the parser recognised, never the raw text: quoted `&>` data makes no frame opaque)
-  return { locateStart, cmds, recs: w.recs, unmodelled: w.unmodelled, from: flowStart(cmds), i: -1, expand, locate, isAbs, p, ci, driveRel, real, stamp, tick, deferred: hasDeferred(cmds), opaque, bgFrom, bgWork };
+  return { locateStart, text: typeof text === 'string' ? text : null, cmds, recs: w.recs, unmodelled: w.unmodelled, from: flowStart(cmds), i: -1, expand, locate, isAbs, p, ci, driveRel, real, stamp, tick, deferred: hasDeferred(cmds), opaque, bgFrom, bgWork };
 }
 
 // The text the shell reads as command syntax, for the lone-`&` count (#919: a `&` in a comment, quotes or a quoted heredoc body is text, no background job).
@@ -1760,7 +1760,8 @@ const MAX_CHAIN = 24; // a file copied from a file copied from a file ... (longe
 // `pieces`: it is built from pieces and cannot be put together (a piece unknown, computed or too many), so no single piece can be judged for what the file runs.
 // The texts a file may hold after the line's writes to it (w: a writtenTo result), with `disk` its text now (null when missing: '' then, as a write may fail),
 // or null when they cannot be built (a content only known at run time, pieces, an inline program's output, a rewrite of other files, a copied file we cannot read).
-export function writtenCandidates(w, disk, readText) {
+// (#1334: `exists` true says the file IS on disk: a `disk` that is no string then is a text we could not read (over the 1,000,000-byte limit, no permission), not an empty one, so the texts are unknown, as they are for a file read directly; a missing file stays '')
+export function writtenCandidates(w, disk, readText, exists = false) {
   if (w.unknown || w.pieces || w.authored || w.programs.length || w.scans.length) return null;
   const out = [...w.texts, ...w.joined]; // ('' too: an edit that empties the part changes the stream -- Codex recheck of a5c0e5a)
   for (const f of w.files) {
@@ -1768,6 +1769,7 @@ export function writtenCandidates(w, disk, readText) {
     if (typeof t !== 'string') return null;
     out.push(t);
   }
+  if (exists === true && typeof disk !== 'string') return null;
   out.push(typeof disk === 'string' ? disk : '');
   return [...new Set(out)];
 }

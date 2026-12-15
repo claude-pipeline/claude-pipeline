@@ -21,7 +21,7 @@ export { VAR_BUILTINS, DIR_CHANGERS }; // (the names the command loop takes befo
 import { PM_RUN_ALIASES, PM_WRAPPERS, pmScriptOf, pmCannotRunScript, pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames, defaultLexists } from './package-scripts.mjs';
 import { catchAllReason, guardedCommandText, dataLessArgs } from './guarded-text.mjs';
 import { REVIEW_MARKER_TEXT } from '../../lib/review-marker.mjs';
-import { flattenProgram, newWriteFrame, writesUnderGit, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, flowStart, mayNotRun } from './line-writes.mjs';
+import { flattenProgram, newWriteFrame, writesUnderGit, exportRecords, writtenTo, writtenCandidates, joinedReadings, writtenNamesIn, writeSignature, unmodelledBefore, flowStart, mayNotRun, visible } from './line-writes.mjs';
 import { ZSH_MODIFIED, zshModifiedNames, scriptCandidates, spliceLines, execLinesOf, assigningDefaults, defaultReadDir, defaultReadHead, isShellHead, newEvalBudget, checkDeadline, budgetExpired, wallLeftMs, countScript, countReading, substitute, rememberExpansions, GuardLimit } from './script-candidates.mjs';
 
 // (what proves the shell left on a `|| exit`: shell-parse's plainExit, which also refuses a wrapped / spawned exit)
@@ -864,20 +864,24 @@ function gatherBody(flags, dir, ctx) {
   let text = '';
   let unknown = false;
   let hasInput = false; // an --input flag is on the line (whatever its file holds)
+  let inputUnknown = false; // an --input body cannot be read (stdin or an unreadable file): unlike `unknown`, a -F @file field does not set it
   const fields = [];
   const queries = [];
   const files = []; // every file the request body is read from (--input F, -F key=@F), as written
+  let writeUnknown = false; // the last fromFile read a file an earlier command on the line rewrites with a text that cannot be worked out (the disk text is stale)
   const inputs = []; // the texts each --input file may hold, one list per file (every one is a request body of its own)
   // The texts a body file may hold when the request is sent: its text now, or (#663) every text an earlier command on the line may put there
   // (a case apiReviewMarkerVerdict refuses when they cannot be worked out: the old read stays, and its check of the write runs after).
   const fromFile = (p) => {
     files.push(p);
+    writeUnknown = false;
     const named = dir !== null && !/^~|[*?[\]{}]/.test(p) && !DYNAMIC.test(p);
     const built = named ? earlierWrittenTexts(ctx, path.resolve(dir, p)) : undefined;
     if (Array.isArray(built)) {
       for (const t of built) text += `\n${t}`;
       return built;
     }
+    if (built === null) writeUnknown = true;
     if (dir !== null) countScript(ctx.budget); // a file read like any other (its size is up to 1 MB), so it is counted
     const t = dir === null ? null : ctx.readText(path.resolve(dir, p));
     if (typeof t === 'string') { text += `\n${t}`; return [t]; }
@@ -894,15 +898,20 @@ function gatherBody(flags, dir, ctx) {
       const key = eq < 0 ? f.value : f.value.slice(0, eq);
       let value = eq < 0 ? '' : f.value.slice(eq + 1);
       const at = typed ? /^@(.+)$/.exec(value) : null;
-      const values = at ? (fromFile(at[1]) ?? ['']) : [value];
+      if (at?.[1] === '-') { unknown = true; writeUnknown = false; } // (`@-` is gh's stdin, never a file named `-`)
+      const read = at ? (at[1] === '-' ? null : fromFile(at[1])) : undefined;
+      const unreadable = at !== null && (read === null || writeUnknown); // (stdin, an unreadable file or a stale one: the field's text is not known)
+      const values = at ? (read ?? ['']) : [value];
       for (const v of values) {
-        fields.push({ key, value: v, written: f.value }); // (written: the flag as on the line, before any @file was read)
+        fields.push({ key, value: v, written: f.value, unreadable }); // (written: the flag as on the line, before any @file was read)
         if (key === 'query') queries.push(v);
       }
     } else if (!f.short && f.name === 'input') {
       hasInput = true;
-      if (f.value === '-') { unknown = true; text += `\n${ctx.fullText}`; continue; }
-      const candidates = fromFile(f.value) ?? [];
+      if (f.value === '-') { unknown = true; inputUnknown = true; text += `\n${ctx.fullText}`; continue; }
+      const read = fromFile(f.value);
+      if (read === null || writeUnknown) inputUnknown = true;
+      const candidates = read ?? [];
       if (candidates.length) inputs.push(candidates);
       for (const t of candidates) {
         try {
@@ -913,7 +922,7 @@ function gatherBody(flags, dir, ctx) {
       }
     }
   }
-  return { text, unknown, fields, queries, files, inputs, hasInput };
+  return { text, unknown, inputUnknown, fields, queries, files, inputs, hasInput };
 }
 
 // ---- graphql mutation allowlist ---------------------------------------------------------------------------
@@ -1054,8 +1063,13 @@ function checkApi(rest, env, dir, ctx) {
     const sent = body.inputs.flat().filter((t) => t.trim() !== ''); // (an empty text is the file failing to be written: gh sends no request from it)
     // (with --input gh sends the file as the body and moves -f/-F fields to the query string: only the files name the branch then)
     // (an --input whose text is unknown (stdin, an unreadable file) or empty hides the body that picks the branch: never fall back to the fields then)
-    if (body.hasInput && (body.unknown || !sent.length)) {
+    // (with a readable --input the unreadable -F @file fields are query-string params: only the body's own uncertainty counts, #1353)
+    if (body.hasInput && (body.inputUnknown || !sent.length)) {
       return deny(`${method} to the contents API with --input from stdin or an unreadable/empty file: the body picks the branch and cannot be verified. Write the request to a file first and name a non-main branch in it.`);
+    }
+    // (no --input: a branch field read from stdin or an unreadable / rewritten file is the branch itself, and its text is not known)
+    if (!body.hasInput && body.fields.some((f) => f.key === 'branch' && !f.input && f.unreadable)) {
+      return deny(`${method} to the contents API with a branch field read from stdin or an unreadable file: the branch cannot be verified. Name a non-main branch with -f branch=agent/<slug>, or use git.`);
     }
     const named = body.hasInput ? sent.map(branchIn) : flagged.length ? flagged : [/"branch"\s*:\s*"([^"]*)"/.exec(body.text)?.[1]];
     if (named.some((n) => n === undefined || DYNAMIC.test(n) || isProtectedBranch(stripHeads(n)))) {
@@ -1304,6 +1318,37 @@ const SHORT_FLAGS = {
 // files): refused. As for a script file (judgeScript): `own` is the line's writes the guard places; `any` also counts a target only known
 // at run time and every command we do not model before this one (`exists` false: even a file that is on disk may be rewritten by one), and
 // must add nothing to `own`.
+// (#1335) Whether every heredoc body of the frame reaches its file as written: a quoted one always; an unquoted one only when its body (the span the parser placed, from the frame's own text)
+// holds no `$`, backtick or backslash. A heredoc the parser could not place (no spans array, a span outside the text) is not readable.
+// (#1421: `after`: the indexes of the spans that cannot run before the read, see heredocsAfterRead: only the rest are judged)
+function heredocsReadLiterally(f, after = new Set()) {
+  const spans = f.cmds?.heredocSpans;
+  if (!Array.isArray(spans)) return false;
+  return spans.every(([a, b, quoted], k) => after.has(k) || quoted === true || (typeof f.text === 'string' && Number.isInteger(a) && Number.isInteger(b) && a >= 0 && a <= b && b <= f.text.length && !/[$`\\]/.test(f.text.slice(a, b))));
+}
+// (#1421) The indexes of the heredoc spans whose command can only run AFTER the command being judged (the gh read), so what they print or write cannot reach its body file: a later
+// `cat <<END ... $USER ... END` after the post. Only for the one straight-line frame the read is in (not nested in a sh -c / eval, whose callers' heredocs keep counting) and only when the
+// order is proven: the parser's flatSeq (simple commands joined by newline, `;`, `&&` and `||` only: no group, `&` or compound command, whose closer or stage can carry a heredoc that feeds the read
+// before it runs) with no pipe either (a stage starts with the read), and then no loop, function, trap, background job or pipeline puts that command before the read (the visible() test the write records use), no `&` or function / trap /
+// eval anywhere in the frame, no substitution (the spans are matched to the commands' `<<` redirects in order, which holds for top-level commands only, and the counts must agree).
+// Anything else: empty, every heredoc of the frame counts as before. The command's own heredoc (gh ... <<END) is never later.
+function heredocsAfterRead(frames) {
+  const none = new Set();
+  if (frames.length !== 1) return none;
+  const f = frames[0];
+  const cmds = f.cmds;
+  const spans = cmds?.heredocSpans;
+  const at = f.i;
+  if (!Array.isArray(spans) || !Number.isInteger(at) || at < 0 || at >= cmds.length) return none;
+  if (cmds.flatSeq !== true || cmds.truncated || cmds.undecidable || cmds.ctlBroken || cmds.subshell || f.opaque || f.deferred || f.bgWork || f.bgFrom !== Infinity) return none;
+  if (cmds.some((c) => c.depth !== 0 || c.bg === true || c.maybeBg === true || c.sep === '&' || c.sep === '|')) return none;
+  const owners = [];
+  cmds.forEach((c, j) => { for (const r of c.redirects ?? []) if (r.op === '<<') owners.push(j); });
+  if (owners.length !== spans.length) return none;
+  const after = new Set();
+  owners.forEach((j, k) => { if (j > at && !visible(f, at, j)) after.add(k); });
+  return after;
+}
 function earlierWrittenTexts(ctx, abs) {
   const frames = ctx.writeFrames ?? [];
   const opts = { readText: ctx.readText };
@@ -1314,11 +1359,13 @@ function earlierWrittenTexts(ctx, abs) {
   }
   const any = writtenTo(frames, abs, { ...opts, exists: () => false, ignoreUnmodelled: ctx.ignoreUnmodelled === true });
   // an unquoted heredoc (or one the parser could not place) puts the shell's expansion of its body in the file, not the text the guard sees
-  if (frames.some((f) => !Array.isArray(f.cmds?.heredocSpans) || f.cmds.heredocSpans.some((s) => !s[2]))) return null;
+  // (#1335: unless its body holds none of `$`, a backtick or a backslash, the only characters an unquoted heredoc body expands through in bash and zsh: the file then holds exactly the body text)
+  const after = heredocsAfterRead(frames);
+  if (frames.some((f) => !heredocsReadLiterally(f, f === frames[0] ? after : undefined))) return null;
   // (`joined` is left out: it starts from the file's text, which `any` takes as empty, so it differs for a write that may be skipped; `own` has the disk text)
   if (any === null || any.viaUnmodelled || JSON.stringify({ ...any, viaUnmodelled: false, joined: [] }) !== JSON.stringify({ ...own, viaUnmodelled: false, joined: [] })) return null;
   countScript(ctx.budget);
-  return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q));
+  return writtenCandidates(own, ctx.readText(abs), (q) => ctx.readText(q), ctx.pathExists(abs));
 }
 
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
@@ -1400,7 +1447,7 @@ function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
     // a body file an earlier command on this line wrote holds text that does not exist yet: judged on the texts the line puts there; refused when they cannot be worked out
     const built = earlierWrittenTexts(ctx, abs);
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is posted cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t))) return deny(REVIEW_MARKER_DENIED);
       continue;
     }
@@ -1447,7 +1494,7 @@ function apiReviewMarkerVerdict(ep, rawEp, haystack, body, dir, ctx) {
     if (dir === null) return deny('cannot tell which directory this runs in, so the input file cannot be checked for the pipeline markers (review-complete, triage). Use an absolute path, or chain the cd with &&.');
     const built = earlierWrittenTexts(ctx, path.resolve(dir, file));
     if (built !== undefined) {
-      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own.`);
+      if (built === null) return deny(`${file} may be written earlier on this line, so the body that is sent cannot be checked for the pipeline markers (review-complete, triage). Write the file in a command of its own (a heredoc with an unquoted delimiter that holds $, a backtick or a backslash may also be written with a quoted one: <<'EOF').`);
       if (built.some((t) => mentionsReviewMarker(t) || mentionsReviewMarker(decodeUnicodeEscapes(t)))) return deny(REVIEW_MARKER_DENIED);
     }
   }
@@ -2081,7 +2128,7 @@ function checkJoinedScripts(sf, dir, ctx, level) {
     const own = writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: true });
     const wr = own ?? writtenTo(ctx.writeFrames, abs, { exists: ctx.pathExists, readText: ctx.readText, ignoreUnmodelled: sf.startup === true || ctx.ignoreUnmodelled === true });
     if (wr) {
-      cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q)) : null;
+      cands = own ? writtenCandidates(own, typeof text === 'string' ? text : null, (q) => ctx.readText(q), ctx.pathExists(abs)) : null;
       // (a part the line itself rewrites with a text the guard cannot build, `tr X s < src > b.sh`: the stream cannot be rebuilt; Codex recheck of a5c0e5a)
       if (own && cands === null && sf.kind !== 'scan') return deny(`${w} is rewritten earlier on the line with a text that cannot be worked out, and it is fed to one program together with other files, so what runs cannot be verified. Run the files one by one, or write the text out.`);
       if (cands === null) {
@@ -2282,13 +2329,58 @@ const redirectsFirm = (rs) => (rs ?? []).length === 0;
 // the failure ends the body and the rest of it runs only after a cd that moved. A stdin / stdout redirect, `&>`, `>&2`, a here-string, a target that expands (`$`, backtick, glob, `~`, brace) or has other characters: not covered)
 const STDERR_FILE = /^[A-Za-z0-9_@%+:,./-]+$/;
 const stderrOnly = (rs) => (rs ?? []).length > 0 && rs.every((r) => String(r.fd) === '2' && typeof r.target === 'string' && (((r.op === '>' || r.op === '>>') && STDERR_FILE.test(r.target)) || (r.op === '>&' && r.target === '&1')));
+// #699 (the failure group of a loop body, `cd D || { echo no >&2; continue; }`), a model of its own. #1026 tried it on the non-loop failGroup / restoreAfterGroup machinery (a restore that assumes the group's last command ends the shell):
+// four review rounds found 6, 2, 5 and 3 holes and the owner cut it. Nothing here restores or snapshots anything. THE MODEL:
+//  1. Read ONLY: in a loop body, a plain `cd` that the plain-leave rule already trusts (a loopOnly tracker: no wrapper, `;`-led, not negated / piped / background, no redirect but #1378's stderr-only ones)
+//     followed right away by `|| { H1; …; Hn; }`: ONE flat top-level brace group, nothing before it joined to the cd.
+//  2. The group is flat: every command of it is at the cd's level plus exactly the group's own level (no nested group / if / loop / subshell / `$( )` / `bash -c` / coproc: their commands sit one level deeper or at depth > 0),
+//     in the cd's loop, one per `;` or line (the first reached by `||`), not in a pipeline, not in the background, not negated, no wrapper, no env prefix, no bare assignment, no redirect on the closer.
+//  3. H1..Hn-1 are INERT: the bare word echo / printf / : / true / false / exit, output only to a descriptor or /dev/null, no expansion that assigns (`$((`, `${x=…}`, printf -v), no PATH on the line, no package-script bin
+//     directory: nothing a handler does can change the directory, a branch, a variable or the shell. Hn is a plain `exit` / `continue` / `break` (plainLeave: this loop, no count, no redirect, not in a child).
+//  4. Then it IS the plain `cd D || exit|continue|break` the walk already knows: the cd is proven for the commands AFTER the group, within the body, and the tracker is forgotten where the body ends (settle: kept
+//     through the handler, proven at Hn, soft as for the plain leave); the next iteration's start places are read as for it (loopEndDirs: a `continue` also starts one where the cd stood).
+//  5. Anything else falls back to today's reading: the tracker is forgotten at the group's first command, the next `;` forgets what the cd moved, loopEndDirs adds the cd's target as a place the body may end in. Nothing is
+//     proven FOR the handler: it ran where the cd failed, which is why a handler with a push, a switch, a cd or a write is not read at all. Only `cd`: a switch / pushd followed by a group is not read.
+// Returns the index of Hn (the command that leaves), or -1.
+const HANDLER_FD = /^&(?:\d+|-)$/;
+const handlerInert = (x, cmds, ctx) => {
+  if (!INERT_DATA.has(x.argv[0]) || x.viaRunner || x.binPath || typeof ctx.scriptBinDir === 'string') return false;
+  if (x.argv.some((w) => /\$\(\(|\$\[|\$\{[^}]*=/.test(String(w))) || (x.argv[0] === 'printf' && x.argv.some((w) => /^-v/.test(String(w))))) return false;
+  if (!(x.redirects ?? []).every((r) => ['>', '>>', '>&', '&>', '&>>'].includes(r.op) && (r.target === '/dev/null' || (r.op === '>&' && HANDLER_FD.test(String(r.target ?? '')))))) return false;
+  return !cmds.some((y) => Object.keys(y.env ?? {}).some((k) => /^PATH$/i.test(k)) || y.argv.some((w) => /(?:^|[^A-Za-z_])PATH(?![A-Za-z_])/.test(String(w)))); // (a PATH the line sets or reads can make `echo` a program)
+};
+function leaveGroupEnd(cmds, i, ctx) {
+  const c = cmds[i];
+  const first = cmds[i + 1];
+  if (c === undefined || first === undefined || cmds.truncated || cmds.dynamic || cmds.ctlBroken || c.argv[0] !== 'cd') return -1;
+  if (c.sep !== ';' || c.ctl?.loop !== true || c.ctl.fn || c.ctl.trap || c.ctl.cond || !(c.loops?.length > 0) || c.wrapped === true || c.spawn === true || c.bg === true || c.maybeBg === true || c.pipe === true || c.negated === true) return -1;
+  const n = c.up?.length ?? 0;
+  const level = first.up?.[n];
+  // (an `if` / `while` after || has the same level: the parser's `group` mark (R1-B1: a `{ }` group, not an if / else / elif arm, not a coprocess: `co`) and the raw text tell a group. `{` and a line end: the parser drops the brace, the first command is joined by `;` and its text is the bare command)
+  const opened = first.sep === '||' && /^\{\s/.test(first.raw ?? '');
+  if (level === undefined || level.kind !== 'blk' || level.group !== true || level.co === true || level.sep !== '||' || !(opened || (first.sep === ';' && first.argv.length > 0 && (first.raw ?? '').trimStart().startsWith(first.argv[0])))) return -1;
+  const ownUp = cmds.loopUps?.get(c.loops.at(-1));
+  let to = i + 1;
+  while (to + 1 < cmds.length && cmds[to + 1].up?.[n] === level) to++;
+  for (let k = i + 1; k <= to; k++) {
+    const x = cmds[k];
+    const word = (k === i + 1 && opened ? (x.raw ?? '').replace(/^\{\s+/, '') : (x.raw ?? '')).trimStart();
+    if (x.up?.length !== n + 1 || x.up[n] !== level || !c.up.every((u, m) => x.up[m] === u) || (x.depth ?? 0) !== (c.depth ?? 0) || x.loops?.length !== c.loops.length || !x.loops.every((l, m) => l === c.loops[m])) return -1;
+    if (x.sep !== (k === i + 1 && opened ? '||' : ';') || x.argv.length === 0 || !word.startsWith(x.argv[0]) || Object.keys(x.env ?? {}).length > 0) return -1;
+    if (x.ctl?.loop !== true || x.ctl.fn || x.ctl.trap || x.bg === true || x.maybeBg === true || x.pipe === true || x.negated === true || x.wrapped === true || x.spawn === true || x.paren === true) return -1;
+    if (k < to ? !handlerInert(x, cmds, ctx) : !plainLeave(x, c.loops, ownUp)) return -1;
+  }
+  const after = cmds[to + 1];
+  return after === undefined || ((after.sep === ';' || after.sep === '&&') && !(after.argv.length === 0 && (after.redirects ?? []).length > 0)) ? to : -1;
+}
 // (the leave right after cmds[i], the checks the tracker repeats where it consumes it: the next command is reached by `||` on the same level, is a plain leave of this body, and no pipe, `&` or redirected closer follows it)
-const leaveFollows = (cmds, i, c) => {
+const leaveFollows = (cmds, i, c, ctx) => {
   const next = cmds[i + 1];
+  if (leaveGroupEnd(cmds, i, ctx) >= 0) return true; // (#699: the inert failure group, see leaveGroupEnd)
   return next !== undefined && next.sep === '||' && (next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1)))
     && cmds[i + 2]?.sep !== '|' && cmds[i + 2]?.sep !== '&' && !(cmds[i + 2] !== undefined && cmds[i + 2].argv.length === 0 && (cmds[i + 2].redirects ?? []).length > 0);
 };
-const redirectedCdLeaves = (cmds, i, c) => i !== undefined && baseName(c.argv[0]) === 'cd' && c.wrapped !== true && stderrOnly(c.redirects) && leaveFollows(cmds, i, c);
+const redirectedCdLeaves = (cmds, i, c, ctx) => i !== undefined && baseName(c.argv[0]) === 'cd' && c.wrapped !== true && stderrOnly(c.redirects) && leaveFollows(cmds, i, c, ctx);
 // (the closer of a { } group: listed as a command of no words in the group, after its last one, its raw text starting with the `}`; one with no raw text is taken for a closer, the rule only erring toward unknown.
 // A bare `>x` or `A=1 < f` in the group is a command of its own: it fails alone)
 const isCloser = (x) => !x.argv.length && (typeof x.raw !== 'string' || /^\s*\}/.test(x.raw));
@@ -2333,7 +2425,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
   // (the command surely runs in this shell whenever the body reaches it: after `;` (first of its list), at the loop's own loop depth (a loop inside the body may run zero times), not in a branch, a function or
   // trap body, not negated, not a pipeline stage or in the background, no redirection that can fail on it, and every level between the loop and it entered by `;` (not behind && / || / &: `false && eval 'cd d'`))
   const surelyHere = (x, k) => x.sep === ';' && !x.ctl?.cond && !x.ctl?.fn && !x.ctl?.trap && x.negated !== true && x.bg !== true && x.maybeBg !== true && x.pipe !== true
-    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && (redirectsFirm(x.redirects) || redirectedCdLeaves(cmds, k, x)) && (x.loops?.length ?? 0) <= ownLoops
+    && cmds[k + 1]?.sep !== '|' && cmds[k + 1]?.sep !== '&' && (redirectsFirm(x.redirects) || redirectedCdLeaves(cmds, k, x, ctx)) && (x.loops?.length ?? 0) <= ownLoops
     && (x.up ?? []).slice(ownUp.length).every((u) => u.sep === ';' && u.kind !== 'sub' && !u.proc && entered(u, k));
   // (`continue N` goes on with the loop N levels out, counted from the command's own; a count that is not a plain number may reach any)
   const continuesThis = (x) => {
@@ -2350,10 +2442,11 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     const next = cmds[j + 1];
     // (#427: the same rule as the files guard's cd narrowing: only a plain `exit` leaves, and no redirection on the closer of its group, `{ exit 1; } < f`)
     // (#694: the one "leaves the body" rule, plainLeave: a plain `continue` / `break` of this loop leaves it too, for a cd directly in the body: `cd d || continue` ends the iteration in the places the body was in before the cd (the cd failed),
-    // a `break` / `exit` starts no iteration. The failure-group form `|| { …; continue; }` stays refused in loop texts, see #699)
+    // a `break` / `exit` starts no iteration. The inert failure-group form `|| { echo no >&2; continue; }` is read by leaveGroupEnd, #699; any other group stays refused in loop texts)
     // (R5-F1: a plain exit keeps main's rule, at any level (`cd d || { exit 1; }`); the same-level test is for the jumps only. #1055: but not out of a subshell or a coprocess level below the cd, `cd d || coproc { exit 1; }` / `|| ( exit 1 )` end only a child, the shell stays where it was)
     const nextSep = (next?.up?.length ?? 0) > (c.up?.length ?? 0) ? next.up[c.up?.length ?? 0]?.sep : next?.sep; // (the operator that reaches `next`: a `( … )` group's first command carries `;`, the group's own `||` is on its level)
-    const orExits = nextSep === '||' && ((plainExit(next) && (next.up ?? []).slice(c.up?.length ?? 0).every((e) => e.kind !== 'sub' && e.co !== true)) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
+    const group = leaveGroupEnd(cmds, j, ctx); // (#699: an inert failure group of this cd leaves as the plain form does: its handler runs only where the cd failed and moves nothing, its last command leaves)
+    const orExits = group >= 0 || nextSep === '||' && ((plainExit(next) && (next.up ?? []).slice(c.up?.length ?? 0).every((e) => e.kind !== 'sub' && e.co !== true)) || ((next.up?.length ?? 0) === (c.up?.length ?? 0) && plainLeave(next, c.loops, cmds.loopUps?.get(c.loops?.at(-1))))) && cmds[j + 2]?.sep !== '|' && cmds[j + 2]?.sep !== '&'
       && !(cmds[j + 2] !== undefined && cmds[j + 2].argv.length === 0 && (cmds[j + 2].redirects ?? []).length > 0);
     const sure = surelyHere(c, j) && !(nextSep === '||' && !orExits);
     let moved = dirs.map((d) => (nm === 'chdir' || c.extCd === true ? null : nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}))); // (#425 R1-F2: chdir leaves the directory unknown; T2: so does a cd behind `time` / `command`)
@@ -2370,7 +2463,7 @@ function loopEndDirs(cmds, loop, from, ctx, cdp) {
     }
     // (#352 R35-F1: a cd in a loop inside the body may run any number of times: one that moves again from where it took the shell (`cd ..`) leads to places that cannot be listed)
     if ((c.loops?.length ?? 0) > ownLoops && moved.some((d) => d === null || nextDir(d, nm, c.argv, ctx, cdp, c.env ?? {}) !== d)) moved.push(null);
-    if (sure && orExits) { if (next.argv[0] === 'continue') ends.push(...dirs); j++; } // (the leaving command is skipped: it ran only when the cd failed)
+    if (sure && orExits) { if ((group >= 0 ? cmds[group] : next).argv[0] === 'continue') ends.push(...dirs); j = group >= 0 ? group : j + 1; } // (the leaving command, and the inert handler before it, are skipped: they ran only when the cd failed)
     dirs = [...new Set(sure ? moved : [...dirs, ...moved])];
     if (dirs.length > 8) return [null];
   }
@@ -3035,6 +3128,21 @@ function withoutHeredocBodies(str, cmds) {
 // #694: the readings (onceAssignedNames) of the loop names that a cd / pushd takes its target from, when EVERY word of each such name's loop is plain literal text (no glob, expansion, split, brace or `~`) and the name has no other reading (no unset or assigned mode).
 // Null when no cd reads a loop name or any of these does not hold: the line is then judged as before (the cd leaves the directory unknown).
 const CD_LOOP_WORD = /^[A-Za-z0-9_@%+:,./-]+$/;
+// (#1385) The cd's raw text with its stderr redirects (see stderrOnly: #1378 R3-B2) cut off the END, one by one from the last, each exactly as `2>`/`2>>` (optional blank before the file) or `2>&1`, preceded by a blank, with a target that is the
+// parsed file name bare or in ONE pair of single or double quotes. Nothing is cut by pattern anywhere else (R3-B1: a quoted `>` inside a word is no redirect), so a tail that does not match exactly, or redirects that
+// are not stderrOnly, leave the raw text whole: the quote test then refuses as before. A quote or backslash left in the remainder (the operand, `cd '$d' 2>>'cd.err'`) still refuses; a target that is not a plain file name never reaches here (stderrOnly).
+function cdRawWithoutStderrTail(c) {
+  let raw = String(c.raw ?? "'");
+  const rs = c.redirects ?? [];
+  if (!stderrOnly(rs)) return raw;
+  for (let k = rs.length - 1; k >= 0; k--) {
+    const r = rs[k];
+    const m = r.op === '>&' ? /\s+2>&1$/.exec(raw) : new RegExp(`\\s+2${r.op}\\s*(?:${escapeRe(r.target)}|'${escapeRe(r.target)}'|"${escapeRe(r.target)}")$`).exec(raw);
+    if (!m) return String(c.raw ?? "'");
+    raw = raw.slice(0, m.index);
+  }
+  return raw;
+}
 function loopWordsAtCd(cmds, ctx, str) {
   const reached = new Set();
   for (const c of cmds) {
@@ -3042,7 +3150,8 @@ function loopWordsAtCd(cmds, ctx, str) {
     for (const w of c.argv.slice(1)) for (const m of String(w).matchAll(VAR_REF)) if (unsureVar(ctx, m[1] ?? m[2])) {
       // (R1-B2: `cd '$d'` / `cd \$d` enter a directory literally named `$d`, argv holds the word after quote removal: the reading is taken only when the cd's own text holds no single quote or backslash, as for a loop header.
       // R3-B1: the whole raw text is tested, no redirect is cut out of it first: a quoted `>` (`cd "archive>"'$d'`) is no redirect, and the parser keeps no per-word raw text to tell the two apart. A redirected cd with a quoted file name is refused, as before this reading)
-      if (/['\\]/.test(String(c.raw ?? "'"))) return null;
+      // (#1385: the one cut made, only when the parsed redirects are stderrOnly: the redirects' own text is taken off the END of the raw text, exactly as spelled, so a quoted file name (`2>>'cd.err'`) no longer marks the operand as literal; see cdRawWithoutStderrTail)
+      if (/['\\]/.test(cdRawWithoutStderrTail(c))) return null;
       reached.add(m[1] ?? m[2]);
     }
   }
@@ -3809,7 +3918,7 @@ function evalString(str, startDir, ctx, level, child = false) {
     // (#530 / #545: after a plain `|| exit` a redirected move (x.redir) is proven to have happened: it goes on as a certain one. The tracker is replaced by a copy, never changed in place: snap() and the loop frames share them)
     const proven = new Map();
     // (D: a change made directly in a loop body (x.loopOnly: no other body mark, not after &&) proven by a plain `|| exit` is reached by every later command of that body: kept (soft) through ; and || until the body is
-    // left, where the blk rule forgets it (an early break / continue skips the cd and everything after it). The `|| { …; exit 1; }` group form is not read in a text with a loop (no shape events there): still refused)
+    // left, where the blk rule forgets it (an early break / continue skips the cd and everything after it). The `|| { …; exit 1; }` group form: only the inert one, see leaveGroupEnd, #699; any other is not read in a text with a loop (no shape events there): still refused)
     // (#754: a branch switch not proven to have succeeded (x.unproven) is proven by the same plain `|| exit`: the copy goes on as before)
     const exits = (x) => {
       let y = null;
@@ -3821,6 +3930,8 @@ function evalString(str, startDir, ctx, level, child = false) {
     };
     trackers = trackers.filter((x) => {
       if (!x.up.every((e, k) => c.up[k] === e)) return false; // (its level has ended: the rule of that level took over)
+      // (#699: the commands of the inert failure group of a loop body's cd, see leaveGroupEnd: they run only where the cd failed and change nothing the tracker holds, so it goes on through them; the group's last command leaves, and proves the cd for what follows, as the plain `|| exit` / `|| continue` does (soft: only for the rest of the body))
+      if (x.leaveTo >= 0 && i > x.at && i <= x.leaveTo) return i < x.leaveTo ? true : exits(x);
       if (x.soft) return true;
       const deeper = c.up.length > x.up.length;
       const own = deeper ? c.up[x.up.length] : c;
@@ -4216,12 +4327,13 @@ function evalString(str, startDir, ctx, level, child = false) {
     }
     if (argv.length > 0 && (changesStateWords || changedState)) {
       // (#662: 'pipe': a switch in the last stage of a pipeline that the `&&` after it proves, see pipeSwitchProven. It lives only for that && chain: cond and and, never promoted by an exit)
-      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd), i) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
+      const how = certainChange(cmds, c, trusted, changedState || (DIR_CHANGERS.includes(name) && !childCd), i, ctx) ?? (pipeSwitchProven(cmds, c, i, { trusted, level, child, str }) ? 'pipe' : null);
       const x = { up: c.up, cond: c.sep === '&&' || how === 'chain' || how === 'redir' || how === 'pipe', redir: how === 'redir', and: c.sep === '&&' || how === 'pipe', andOnly: c.sep === '&&' && how !== 'chain' && how !== 'redir' && how !== 'pipe', scoped: how === 'chain', loopOnly: how === 'chain' && c.sep === ';' && c.ctl.loop && !c.ctl.fn && !c.ctl.trap && !c.ctl.cond, loops: c.loops, loopUp: cmds.loopUps?.get(c.loops?.at(-1)), soft: false, lost: changesStateWords, mover: argv.length > 0 && baseName(argv[0]) === 'git' && movesBranch(argv, ctx), unproven: name === 'git' && changedState && (ctx.switches ?? 0) > switchesBefore ? true : null, before, fn: c.ctl?.fn === true, trap: c.ctl?.trap === true };
       // (#478 R1-B1: `cd X || { …; exit 1; }`, read by exitOfGroup; doubt: not certain, or only for a chain (in a loop / branch / function body: the walk's state after the group would be one pass's)
       // (#557: a git command opens the group only when it can move a branch: a read ending a nested text with an exit would leave every branch unknown for the caller)
       // (#530: a redirected change that is not chained (`cd d 2>/dev/null || { …; exit 1; }`) is certain once the group is left, since the exit is validated by exitOfGroup: its snapshot is sound)
       // (an exit behind a wrapper (`env exit 1`, `command exit 1`, `/usr/bin/time exit 1`) may leave no shell: it proves nothing about the redirected move)
+      if (x.loopOnly && name === 'cd' && !childCd) { x.at = i; x.leaveTo = leaveGroupEnd(cmds, i, ctx); } // (#699)
       const redirOnly = how === 'redir' && c.sep !== '&&';
       if (changesStateWords && !failGroup && (x.mover || DIR_CHANGERS.includes(name)) && exitsAsGroup(i)) failGroup = { to: exitOfGroup(i), snap: null, doubt: !how || (x.cond && !redirOnly && !(x.andOnly && x.unproven)), from: i, byDir: DIR_CHANGERS.includes(name) };
       if (how) {
@@ -4284,14 +4396,14 @@ function evalString(str, startDir, ctx, level, child = false) {
 // ('chain': it is in a branch / loop / function body or a trap but otherwise as above: the command chained to it with && sees it (`if x; then cd d && git push; fi`: it runs only when the change did), nothing else does)
 // (#352 R35-F2, R36, R37-F1: `moves`: the command moved the directory or changed the git state the walk holds; then a redirection on it (none is firm, redirectsFirm) means it may not have run at all: its change is unknown at once, NO exception for
 // && (R36 kept it as 'chain' for the command chained to it, but nothing settled it when the text ended, so a script ending in `git switch b > /missing/f` handed b to its caller, which pushed the branch the failed switch left))
-function certainChange(cmds, c, trusted, moves = true, at = undefined) {
+function certainChange(cmds, c, trusted, moves = true, at = undefined, ctx = undefined) {
   if (c.extCd === true && DIR_CHANGERS.includes(baseName(c.argv[0]))) return null; // (T2: a cd behind `time` / `command` may have run as an external program in this shell's name: the directory is unknown, whatever follows)
   if (!trusted || cmds.ctlBroken || cmds.truncated || c.negated === true || c.bg === true || c.pipe === true || c.spawn === true || !(c.sep === ';' || c.sep === '&&' || c.sep === '&')) return null;
   const inBody = Object.values(c.ctl).some(Boolean);
   // (#530 / #545: a failed redirection stops the command and gives status 1, so what follows it with && (or after `|| exit`, a plain exit) runs only when the move happened: 'redir', a tracker that is conditional
   // and is not settled by a `;`. Redirected in a body keeps today's reading: unknown at once)
   // (R3-B2: in a body, a cd with only stderr redirects and a plain leave right after it: see redirectedCdLeaves)
-  if (moves && !redirectsFirm(c.redirects)) return inBody ? (redirectedCdLeaves(cmds, at, c) ? 'chain' : null) : 'redir';
+  if (moves && !redirectsFirm(c.redirects)) return inBody ? (redirectedCdLeaves(cmds, at, c, ctx) ? 'chain' : null) : 'redir';
   return inBody ? 'chain' : 'certain';
 }
 

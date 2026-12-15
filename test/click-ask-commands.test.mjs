@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { cli, ghEntries, PR, REPO, scenario, ymlFor } from './helpers/gate-env.mjs';
 import { addRound, emptyState, saveState } from '../pipeline/lib/state.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
+import { ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
 import { toPosix } from '../pipeline/lib/paths.mjs';
 import { presentedRequests, presentedRoundRequest, presentedRuling, readyLine } from '../pipeline/hooks/lib/owner-go.mjs';
 import { asksDir, issueAsk, readAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
@@ -681,6 +682,74 @@ test('triage ruling-request --recommend reject|fix-separately: refused for an im
   const bothRefused = (await triage(both, newHome(), 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1,R1-S3', '--ask', '--recommend', 'follow-up', '--why', 'minor-later')).output.recommendRefused;
   assert.match(bothRefused, /R1-S3 \(model-proof\) waits because of a malfunction.*re-run the judge\/arbiter/);
   assert.doesNotMatch(bothRefused, /no --recommend/);
+});
+
+// What settleSecondReview writes when a Codex ACCEPT overrules a waiting arbiter final (cp #1413).
+const forcedAccept = (overruled, over = {}) => ({
+  secondReview: { decision: 'ACCEPT', confidence: 'high', reasoning: 'x' },
+  final: { decision: 'ACCEPT', by: 'claude', forcedBy: 'second-review', needsHuman: false, reason: 'x', claude: { ruledAt: 'a', cause: 'low-confidence', critical: false, overruled } },
+  ...over,
+});
+const LOW_CONF = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'low-confidence', reason: 'arbiter low confidence', scopeContradicted: false };
+
+test('triage ruling-request --ask --recommend: an item a second review forced to ACCEPT still gets Claude\'s fix-separately / reject recommendation, with a row naming the second review, and the click is recorded', async () => {
+  // failure caught (cp #1413): after a Codex second review forced the final to ACCEPT, the recommendation was refused ("not waiting for a human"), so the owner's dialog had no "(Recommended)" option for Claude's own pick
+  const s = triageWorld(CHAT(), forcedAccept(LOW_CONF));
+  const home = newHome();
+  const r = await triage(s, home, 'ruling-request', '--pr', String(PR), '--ids', 'R1-B1', '--ask', '--recommend', 'follow-up', '--why', 'fix-separately');
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.deepEqual([r.output.recommend, r.output.dialogVariant, 'recommendRefused' in r.output], ['follow-up', 'ruling-v2-follow-up-any', false], JSON.stringify(r.output.recommendRefused));
+  assert.deepEqual(labelsOf(r), ['Follow-up all (Recommended)', 'Accept all', 'Reject all', 'Not now']);
+  const q = r.output.ask.questions[0].question;
+  assert.match(q, /\nSecond review said ACCEPT for R1-B1; Claude's recommendation below differs, so both are shown for you to choose\.\nClaude recommends Follow-up all \(when asked\): [^\n]*\n⚖️ Owner ruling needed/);
+  const raw = readAsk(r.output.ask.askId, { home });
+  assert.equal(raw.ok, true, 'the installed verifier reads the dialog with the extra row');
+  assert.equal(raw.ask.actions['Follow-up all (Recommended)'], 'R1-B1: follow-up', 'the recommended click records a FOLLOW-UP ruling');
+  assert.equal(ownerRulingRefusal({ id: 'R1-B1', ...forcedAccept(LOW_CONF) }, 'R1-B1', 1, 'FOLLOW-UP'), null, 'owner-ruling can record that click');
+  const reject = await askRec(s, '--recommend', 'reject', '--why', 'not-a-bug');
+  assert.deepEqual([reject.output.dialogVariant, 'recommendRefused' in reject.output], ['ruling-v2-reject', false], JSON.stringify(reject.output.recommendRefused));
+  assert.match(reject.output.ask.questions[0].question, /\nSecond review said ACCEPT for R1-B1;[^\n]*\nClaude recommends Reject all/);
+  // the row is only for a differing recommendation: ACCEPT agrees with the second review, so no row
+  const accept = await askRec(s, '--recommend', 'accept', '--why', 'real-problem');
+  assert.doesNotMatch(accept.output.ask.questions[0].question, /Second review said ACCEPT/);
+  // a cached copy of a forced ACCEPT (reuseRuled keeps the final but not the item's secondReview) is recognised from its final
+  const cached = await askRec(triageWorld(CHAT(), forcedAccept(LOW_CONF, { secondReview: undefined })), '--recommend', 'reject', '--why', 'not-a-bug');
+  assert.deepEqual([cached.output.dialogVariant, 'recommendRefused' in cached.output], ['ruling-v2-reject', false], JSON.stringify(cached.output.recommendRefused));
+  assert.match(cached.output.ask.questions[0].question, /\nSecond review said ACCEPT for R1-B1;/);
+});
+
+test('triage ruling-request --recommend: a forced second-review ACCEPT is refused for minor-later, when implemented, and for fix-separately when the overruled final\'s scope is contradicted or unreadable', async () => {
+  // failure caught (cp #1413): the exception widening into a recommendation that hides a built fix, a PR-contradicted "same on base" scope, or a scope nobody can read
+  const refused = async (over, recommend, why, re) => {
+    const r = await askRec(triageWorld(CHAT(), over), '--recommend', recommend, '--why', why);
+    assert.deepEqual([r.output.recommend, r.output.dialogVariant], [null, 'ruling-v1'], JSON.stringify(over));
+    assert.match(r.output.recommendRefused, re);
+  };
+  await refused(forcedAccept(LOW_CONF), 'follow-up', 'minor-later', /not low severity/);
+  // an implemented forced item is not even askable (no ruling can be recorded for it): the exit 1 `unaskable` refusal, never a dialog
+  for (const [recommend, why] of [['follow-up', 'fix-separately'], ['reject', 'not-a-bug']]) {
+    const r = await askRec(triageWorld(CHAT(), forcedAccept(LOW_CONF, { implemented: true })), '--recommend', recommend, '--why', why);
+    assert.deepEqual([r.exitCode, r.output.ok, r.output.askable], [1, false, []], `${why}: ${JSON.stringify(r.output)}`);
+    assert.match(r.output.reason, /already implemented/);
+  }
+  await refused(forcedAccept({ ...LOW_CONF, scopeContradicted: true }), 'follow-up', 'fix-separately', /contradicted/);
+  await refused(forcedAccept({ ...LOW_CONF, scopeContradicted: undefined }), 'follow-up', 'fix-separately', /before the scope check was recorded/);
+  // a deeper chain: the scope marker two finals down is still read
+  await refused(forcedAccept({ decision: 'ACCEPT', by: 'claude', needsHuman: false, claude: { overruled: { ...LOW_CONF, scopeContradicted: true } } }), 'follow-up', 'fix-separately', /contradicted/);
+  await refused(forcedAccept(undefined), 'follow-up', 'fix-separately', /not readable/);
+  // an incomplete chain fails closed: an empty overruled final, no writer, an unknown decision, or a Claude-ruled link that kept no final of its own
+  await refused(forcedAccept({}), 'follow-up', 'fix-separately', /not readable/);
+  await refused(forcedAccept({ ...LOW_CONF, by: undefined }), 'follow-up', 'fix-separately', /not readable/);
+  await refused(forcedAccept({ ...LOW_CONF, decision: 'MAYBE' }), 'follow-up', 'fix-separately', /not readable/);
+  await refused(forcedAccept({ decision: 'REJECT', by: 'arbiter', cause: 'low-confidence' }), 'follow-up', 'fix-separately', /not readable/); // (no needsHuman: the unmarked-scope check would be skipped)
+  // a forced marker next to a recorded second review that is not ACCEPT is contradictory, not forced
+  await refused(forcedAccept(LOW_CONF, { secondReview: { decision: 'REJECT', confidence: 'high', reasoning: 'x' } }), 'reject', 'not-a-bug', /not waiting for a human decision/);
+  // R3-B1: a null verdict is not a recorded ACCEPT: refused, never a TypeError
+  await refused(forcedAccept(LOW_CONF, { secondReview: null }), 'reject', 'not-a-bug', /not waiting for a human decision/);
+  await refused(forcedAccept({ decision: 'ACCEPT', by: 'claude', needsHuman: false, claude: { ruledAt: 'a', cause: 'low-confidence' } }), 'follow-up', 'fix-separately', /not readable/);
+  await refused(forcedAccept(LOW_CONF, { final: { ...forcedAccept(LOW_CONF).final, claude: { ruledAt: 'a', cause: 'model-proof', critical: false, overruled: LOW_CONF } } }), 'reject', 'not-a-bug', /model-proof malfunction/);
+  // a second review that says ACCEPT while the final is NOT its forced ACCEPT stays refused
+  await refused({ secondReview: { decision: 'ACCEPT', confidence: 'high' }, final: LOW_CONF }, 'reject', 'not-a-bug', /second review says ACCEPT/);
 });
 
 test('triage ruling-request --recommend: an unreadable reviewed diff refuses minor-later only; reject and fix-separately judge no severity and need no diff', async () => {

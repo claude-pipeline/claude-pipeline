@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   BLOCKING_LABELS, CANONICAL_CHECKS, GATE_MAX_AGE_MS, abandonMerge, blockingLabelsOf, expectedCheckNames, gateRefusals,
-  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitForMerge,
+  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitBlockers, waitForMerge,
 } from '../pipeline/lib/finalgate.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
 import { claimGrantMarkers, grantIdOf, ownerGoDir, recordPastRoundGrant, recordRoundGrant } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -255,10 +255,55 @@ test('waitForMerge: a blocker found on an OPEN poll ends the wait at once; MERGE
   assert.deepEqual(r, { state: 'blocked', problems: ['blocking label(s): needs-human'] });
   assert.deepEqual(seen, [0, 1]);
   assert.deepEqual(gh.calls[0].fields, ['state', 'mergeCommit', 'labels']);
+  // Failure caught (#888 review): a label / pause blocker waited behind a second PR read before the caller could disarm auto-merge; only the tip-moved problem earns that read.
+  assert.equal(gh.calls.length, 2, 'a non-tip blocker returns at once: no re-read');
 
   const merged = fakeGh([{ state: 'MERGED', mergeCommit: { oid: 'abc' }, labels: [{ name: 'needs-human' }] }]);
   const never = async () => { throw new Error('blockers must not run for a merged PR'); };
   assert.deepEqual(await waitForMerge({ gh: merged, pr: 12, waitMs: 1000, pollMs: 10, blockers: never, ...clock() }), { state: 'merged', mergeSha: 'abc' });
+});
+
+// Failure caught (#888): the PR's own auto-merge lands between the state read and the blockers' base-tip read, the tip check sees the PR's own merge commit as "main moved",
+// and the wait ends 'blocked' on a PR that just merged (abandonMerge then disables auto-merge on it and can report not-merged if GitHub's state lags).
+test('waitForMerge: a blocker found on a poll whose re-read now says MERGED / CLOSED ends merged / closed (the PR\'s own merge moved the tip); a failed re-read stays blocked', async () => {
+  const blockers = async () => Object.assign(['main moved since the check (aaaaaaaa → bbbbbbbb): scan again'], { tipMoved: true });
+  const gh = fakeGh([{ state: 'OPEN', labels: [] }, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]);
+  assert.deepEqual(await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'merged', mergeSha: 'own-merge' });
+  assert.deepEqual(gh.calls[1].fields, ['state', 'mergeCommit']);
+  assert.deepEqual(await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, { state: 'CLOSED' }]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'closed' });
+  const failed = await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, new Error('502')]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() });
+  assert.equal(failed.state, 'blocked');
+});
+
+// Failure caught (#888 review round 2): the re-read ran for a failed compare, a retargeted base, or a moved tip beside a pause issue, so the caller's auto-merge disarm waited behind another PR read.
+// Through the real waitBlockers: only a successful compare that names a different tip, and is the poll's only problem, earns the re-read.
+test('waitForMerge: a failed compare, a retargeted base, or a moved tip beside a pause issue ends blocked with no second PR read; a moved tip alone is re-read', async () => {
+  const evaluated = { branch: 'main', tip: 'c'.repeat(40) };
+  const head = 'h'.repeat(40);
+  const open = { state: 'OPEN', labels: [], baseRefName: 'main' };
+  const run = async ({ view = open, compare, pause = false }) => {
+    const gh = {
+      ...fakeGh([view, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]),
+      compare,
+      listIssues: ({ label }) => (pause && label === 'pipeline-pause' ? [{ number: 9 }] : []),
+    };
+    const r = await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers: waitBlockers(gh, { evaluated, head }), ...clock() });
+    return { r, reads: gh.calls.length };
+  };
+  const moved = () => ({ baseSha: 'd'.repeat(40) });
+  const failed = await run({ compare: () => { throw new Error('HTTP 502'); } });
+  assert.equal(failed.r.state, 'blocked');
+  assert.equal(failed.reads, 1, 'a failed compare: no re-read');
+  const retargeted = await run({ view: { ...open, baseRefName: 'release' }, compare: moved });
+  assert.equal(retargeted.r.state, 'blocked');
+  assert.equal(retargeted.reads, 1, 'a retargeted base: no re-read');
+  const withPause = await run({ compare: moved, pause: true });
+  assert.equal(withPause.r.state, 'blocked');
+  assert.equal(withPause.r.problems.length, 2);
+  assert.equal(withPause.reads, 1, 'a moved tip beside a pause issue: no re-read');
+  const alone = await run({ compare: moved });
+  assert.deepEqual(alone.r, { state: 'merged', mergeSha: 'own-merge' });
+  assert.equal(alone.reads, 2, 'a moved tip alone: re-read');
 });
 
 test('waitForMerge: MERGED without a merge commit is re-read three times before giving up', async () => {

@@ -29,6 +29,8 @@ import { grantIdOf, markerPath, presentedRoundRequest, readGrantMarker } from '.
 import { fableFindingItems, rulingContentDigest } from '../pipeline/lib/triage.mjs';
 import { reviewCheck } from '../pipeline/lib/finalgate.mjs';
 import { noClaudeSession } from './helpers/no-claude-session.mjs';
+import { decodeRecord } from '../pipeline/lib/run-record.mjs';
+import { PLANTED, makeScanner, writeScanConfig } from './helpers/outbound-scan.mjs';
 import { ACCEPT_QUOTE, BAD_NAME, CAP1_CHAT, CAP1_LABEL, CAP2_CHAT, CHANGES, CHAT_YML, COMMENTS, DISPUTED, FABLE_CLEAN, FP_ISSUE, FRAMED, FROM_MAIN, GH, GH_CREATED, ISSUES_URL, JUDGE_TAG, MAIN_EDITS_V12, MAX1, NOT_WRITTEN, NO_COMMENTS, NO_ISSUES, OLD_FABLE, PR_VIEW_AFTER, QUOTE, RECHECK_ADD, RECHECK_OK, RECHECK_REMOVE, REJECT_QUOTE, REMOVE_LABEL, REVIEW_COMMENT, SENSITIVE_YML, SEQ_GH, SMUGGLED, SORT_RULINGS, STANDARD_JUDGE, aFile, acceptedWorld, addFableItem, applyRound2, arbiterRun, askedContent, assertAllNeedHuman, atCap, bFile, bin, codexThree, commentsEntry, conflictFableWorld, conflictKeepingOurs, conflictMerge, countedAs, disputedWorld, editState, fakeCodex, fenced, finding, findingsOf, fixA, fixSrcA, followupWorld, gateReview, gotPr, here, installTranscript, issue, judgeTranscript, ledgerOf, markA, mergeMainInto, mine, noIssues, noRoundWritten, noState, oldProofWorld, ownerAnswers, ownerGrantsRound, ownerWorld, patchOf, postedBodies, posts, promptFor, proveRound, publishedWorld, readyForArbiter, refreshOf, refusedAs, refusedUnresolved, reviewAndFix, reviewJson, rule, scanLines, settleArgs, sha256, sinceWorld, staleDirs, standardFindings, transcript, triageNote, twoFableRounds, uniqueSlug, waitingForHuman, withModel, world, worldIgnoringReview } from './helpers/cli-review-world.mjs';
 
 test('codex-review: a clean main merge that edits lines next to the PR hunk changes the content hash; the round is baseOnly and the PR still completes', (t) => {
@@ -928,6 +930,66 @@ test('summary reads model proofs from the state rounds, the files only as a fall
   writeFileSync(w.roundFile(1, 'model-proof.json'), JSON.stringify({ ok: true, transcript: '/t/from-file.jsonl', models: { 'claude-fable-5-1': 1 }, efforts: { high: 1 } }));
   assertExit(w.cli(['summary', '--pr', '7', '--outcome', 'merged']), 0);
   assert.ok(body().includes('from-file.jsonl'));
+});
+
+// #1396: the Outliers list quotes a reviewer's finding with its file path, and a path the repository's outbound scan refuses made `P summary` fail forever (the author cannot reword generated text).
+function scannedSummaryWorld(t, { comments = [], title, cleanFindings = false } = {}) {
+  const url = 'https://github.com/acme/widgets/pull/7#issuecomment-5';
+  const w = ownerWorld(t, {
+    gh: [...(title === undefined ? [] : [{ match: '^pr view 7', stdoutJson: { title, body: 'Adds compute() to a.js', headRefName: 'feat/x', id: 'PR_node7' } }]), ...GH,{ match: '^api user', stdout: 'me\n' }, { match: 'issues/7/comments --paginate', stdoutJson: comments },
+      { match: '^api -X POST repos/acme/widgets/issues/7/comments ', stdoutJson: { id: 5, html_url: url } },
+      { match: '^api -X PATCH repos/acme/widgets/issues/comments/9 ', stdoutJson: { id: 9, html_url: url } }],
+  });
+  assertExit(w.codex(1, findingsOf([finding({ file: cleanFindings ? 'src/a.js' : `src/${PLANTED}/a.js` })])), 0);
+  assertExit(w.judge(1, { 'R1-B1': ['REJECT'] }), 0); // a BLOCKING finding the judge rejects is an outlier
+  const scanner = makeScanner(join(w.scratch, 'scan'), 'scan');
+  writeScanConfig(w.fake.scanHome, { [w.slug]: { command: scanner.command } });
+  const posted = () => w.fake.calls().filter((c) => c.argv.join(' ').includes('/comments ') && c.argv.includes('POST')).map((c) => JSON.parse(c.stdin).body);
+  return { w, posted };
+}
+
+test('summary: a refused path in the quoted findings is retried once without the finding lists, and says so (#1396)', (t) => {
+  const { w, posted } = scannedSummaryWorld(t);
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', 'Adds compute()']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.outliersOmitted, true);
+  assert.match(r.json.warnings.join('\n'), /outbound scan refused the review-finding lists/);
+  const bodies = posted();
+  assert.equal(bodies.length, 1, 'the refused body was never posted');
+  assert.ok(!bodies[0].includes(PLANTED), 'no finding text in the posted comment');
+  assert.match(bodies[0], /### Outliers\n\n_Left out: /);
+  assert.ok(bodies[0].includes('Adds compute()') && bodies[0].includes('**merged**'), 'the author text and the outcome stay');
+  // the agent-log line has no finding text: the one printed is the one stored in the posted record
+  assert.equal(decodeRecord(bodies[0]).record.agentLogLine, r.json.agentLogLine);
+});
+
+test('summary: an invalid stored record and a refused finding path post the run-resumed event exactly once (#1396)', (t) => {
+  const invalid = { id: 9, user: { login: 'me' }, body: `${MARKERS.summary}\n\nsome text\n\n<!-- claude-pipeline:record:bm90LWpzb24= -->` };
+  const { w, posted } = scannedSummaryWorld(t, { comments: [invalid] });
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', 'Adds compute()']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.outliersOmitted, true);
+  assert.equal(posted().filter((b) => b.includes('claude-pipeline:event:run-resumed:')).length, 1, 'a second write must not post a second append-only event');
+  const patched = w.fake.calls().filter((c) => c.argv.includes('PATCH')).map((c) => JSON.parse(c.stdin).body);
+  assert.equal(patched.length, 1, 'the summary is written once');
+  assert.ok(!patched[0].includes(PLANTED));
+});
+
+test('summary: a refused word in the author\'s --built text still fails after the retry, and nothing is posted (#1396)', (t) => {
+  const { w, posted } = scannedSummaryWorld(t);
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', `Adds ${PLANTED}`]);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'outbound-scan-blocked');
+  assert.equal(r.json.outliersOmitted, undefined);
+  assert.equal(posted().length, 0, 'the retry does not launder the author text');
+});
+
+test('summary: a refused word only in the PR title (it rides in the run record) still fails, and nothing is posted (#1396)', (t) => {
+  const { w, posted } = scannedSummaryWorld(t, { title: `Adds ${PLANTED}`, cleanFindings: true });
+  const r = w.cli(['summary', '--pr', '7', '--outcome', 'merged', '--built', 'Adds compute()']);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'outbound-scan-blocked');
+  assert.equal(posted().length, 0, 'the title is not published inside the record');
 });
 
 test('triage owner-ruling: refused in label mode, for an item that needs no human, a missing item, an empty quote or reason', (t) => {
