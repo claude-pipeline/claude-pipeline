@@ -806,6 +806,15 @@ test('triage ruling-request --recommend: an unreadable reviewed diff refuses min
   const minor = await askRec(s, '--recommend', 'follow-up', '--why', 'minor-later');
   assert.deepEqual([minor.output.recommendWarned, 'recommendRefused' in minor.output, minor.output.dialogVariant], ['severity-unknown', false, 'ruling-v3-follow-up-warned'], 'cp #1453: an unreadable diff is an opinion refusal: the pick is shown with its warning');
   assert.match(minor.output.recommendWarnedReason, /reviewed diff could not be read/);
+  // R2-B2: failure caught: an unreadable diff ending the item's checks, so one that ALSO waits on a security dismissal got the single severity-unknown warning (a click recheck after the cause changed would waive it)
+  const stateB = JSON.parse(readFileSync(file, 'utf8'));
+  Object.assign(stateB.rounds[0].items[0], { final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, cause: 'security-dismissal', reason: 'arbiter security dismissal', scopeContradicted: false } });
+  writeFileSync(file, JSON.stringify(stateB));
+  const unknownPlus = (await askRec(s, '--recommend', 'follow-up', '--why', 'minor-later')).output;
+  assert.deepEqual([unknownPlus.recommend, unknownPlus.dialogVariant, 'recommendWarned' in unknownPlus], [null, 'ruling-v1', false], 'severity unknown + another wait reason: no pick');
+  assert.match(unknownPlus.recommendRefused, /reviewed diff could not be read.*waits for a human for a reason other than low confidence/);
+  Object.assign(stateB.rounds[0].items[0], { final: WAITING_ACCEPT });
+  writeFileSync(file, JSON.stringify(stateB));
   for (const [recommend, why, variant] of [['reject', 'already-handled', 'ruling-v3-reject'], ['follow-up', 'fix-separately', 'ruling-v3-follow-up-any']]) {
     const r = await askRec(s, '--recommend', recommend, '--why', why);
     assert.deepEqual([r.output.dialogVariant, 'recommendRefused' in r.output], [variant, false], JSON.stringify(r.output.recommendRefused));

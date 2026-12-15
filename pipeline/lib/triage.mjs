@@ -888,15 +888,14 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
         continue;
       }
       if (code === 'fix-separately' && !waits && !forced) {
-        let severity;
+        // (no `continue` after a severity note, R2-B2: the second-review check below may add a second, different cause)
         try {
-          severity = itemSeverity(item, ctx);
+          const severity = itemSeverity(item, ctx);
+          if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) note('severity-unknown', ctx.unreadable); // (the command could not read the diff or config: that is what the reason says, not a high severity)
+          else if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`);
         } catch (err) {
           note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
-          continue;
         }
-        if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
-        if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: the second-review check below may add a second, different cause)
       }
       if (!forced && item.secondReview?.decision === 'ACCEPT') { note('second-review-accept', `${item.id}: the second review says ACCEPT, so Claude does not recommend dismissing it`); } // (no `continue`: R1-F1, the scope checks below may add a second, different cause for the same item)
       // R2-B4 (#954): the writer before the marker stored only the generic security reason when BOTH the blocking-security and the contradicted-scope conditions held, so an arbiter security-dismissal final
@@ -919,16 +918,16 @@ export function rulingRecommendationVerdict(items, decision, ctx = {}, code = un
     // R1-B3: no pick for a round-cap deferral or a malfunction wait either (checked before severity, so an unreadable diff cannot show one): the same two unrecordable causes as the fix-separately scan
     if (isRoundCapDeferral(item)) return unrecordable('round-cap', `${item.id} was deferred past the round limit, which only the owner's typed ruling can reopen`);
     if (item.final?.needsHuman === true && MALFUNCTION_CAUSES.includes(needsHumanCause(item))) return unrecordable('malfunction', `${item.id} waits because of a ${needsHumanCause(item)} malfunction: ${RERUN}`);
-    let severity;
+    // R2-B2: a severity note (not low, or unknown) does not end the item's checks: an item that WAITS for another reason adds a second, different cause below
+    let serious = true;
     try {
-      severity = itemSeverity(item, ctx);
+      const severity = itemSeverity(item, ctx);
+      if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) note('severity-unknown', ctx.unreadable); // (the command could not read the diff or config: that is what the reason says, not a high severity)
+      else if (severity.level !== 'low') note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`);
+      else serious = false;
     } catch (err) {
       note('severity-unknown', `severity could not be judged (${asciiLine(err?.message, 120)})`);
-      continue;
     }
-    if (ctx.unreadable !== undefined && severity.reasons.length === 1 && severity.reasons[0] === DIFF_UNKNOWN) { note('severity-unknown', ctx.unreadable); continue; } // (the command could not read the diff or config: that is what the reason says, not a high severity)
-    const serious = severity.level !== 'low';
-    if (serious) note('not-low-severity', `${item.id} is not low severity (${severity.reasons.map((r) => asciiLine(r, 160)).join('; ')})`); // (no `continue`, R2-B2: an item that WAITS for another reason adds a second, different cause below)
     if (isDeferrableAccept(item)) continue;
     if (serious ? item.final?.needsHuman === true && needsHumanCause(item) !== 'low-confidence' : item.final?.needsHuman !== true || needsHumanCause(item) !== 'low-confidence') note('other-wait-reason', `${item.id} waits for a human for a reason other than low confidence, which a recommendation to follow up must not hide`);
   }
