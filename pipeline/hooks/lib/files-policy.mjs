@@ -5381,17 +5381,17 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
 // R4-B1 / R4-B2 / R9-B1: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like and PHP: a small lexer reads the lines in order
 // and carries its state across them (code, '...', "...", a template literal with its `${` nesting, a block comment); a line is a comment line only when it STARTS in code (no template open) or inside a block comment and holds nothing but whitespace
 // and comment text (`/* x */ const d = ...` and a `//` line inside an open template are not), so a quote, a backtick or a regex before a usage comment cannot flip anything. A `/` after `)` / `}` / `++` is read both as a regex and as a division; the
-// line goes on only when the readings agree (a regex that never closes on its line cannot be the real reading). Anything the lexer does not model with certainty (a heredoc, `?>`, an unknown character, a string left open) masks NOTHING from that line to
+// line goes on only when the readings agree (a regex that never closes on its line cannot be the real reading). Anything the lexer does not model with certainty (a heredoc, `?>`, an unknown character, a string left open, an HTML-like `<!--` comment, a nested regex class, a lone CR or U+2028 / U+2029 line end) masks NOTHING from that line to
 // the end of the file. PHP: `#` (not a `#[` attribute), `//` and block comments, no regex literals, lexing starts after the first `<?php`. A leading `#!` line is skipped.
 const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
 const JS_REGEX_KEYWORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
-// the end of the regex literal that opens at line[at] (a `/`), or -1 when it does not close on this line
+// the end of the regex literal that opens at line[at] (a `/`), -1 when it does not close on this line, or -2 when it cannot be modelled (a `[` inside a class nests with the `v` flag)
 function regexEndOf(line, at) {
   let cls = false;
   for (let i = at + 1; i < line.length; i++) {
     const c = line[i];
     if (c === '\\') i++;
-    else if (c === '[') cls = true;
+    else if (c === '[') { if (cls) return -2; cls = true; }
     else if (c === ']') cls = false;
     else if (c === '/' && !cls) {
       i++;
@@ -5446,11 +5446,13 @@ function lexCommentLine(line, st, php, budget, from = 0) {
       break;
     }
     if (two === '/*') { mode = 'blk'; i += 2; continue; }
+    if (!php && (line.startsWith('<!--', i) || (!code && line.startsWith('-->', i)))) return done('desync'); // (Annex B: an HTML-like comment runs to the end of the line)
     code = true;
     if (php && (two === '?>' || line.startsWith('<<<', i))) return done('desync');
     if (c === '/' && !php) {
       if (prev === 'D') { i++; prev = 'R'; continue; }
       const re = regexEndOf(line, i);
+      if (re === -2) return done('desync');
       if (prev === 'R') {
         if (re < 0) return done('impossible');
         i = re;
@@ -5503,7 +5505,7 @@ function commentLinesOf(lines, interp) {
   const out = new Array(lines.length).fill(false);
   const php = interp === 'php';
   if (HASH_COMMENT_INTERP.test(interp)) {
-    lines.forEach((l, i) => { out[i] = /^\s*#/.test(l); });
+    lines.forEach((l, i) => { out[i] = /^\s*#/.test(l) && !/\r(?!$)/.test(l); }); // (a lone CR ends a line in python: the text after it is code)
     return out;
   }
   if (!JS_INTERP.test(interp) && !php) return out;
@@ -5516,6 +5518,7 @@ function commentLinesOf(lines, interp) {
     from = lines[at].search(/<\?php/i) + 5;
   } else if (lines[0]?.startsWith('#!')) at = 1;
   for (let i = at; i < lines.length; i++, from = 0) {
+    if (/\r(?!$)|[\u2028\u2029]/.test(lines[i])) break; // (a lone CR, U+2028 or U+2029 ends a line in JS and PHP: the line is not one line, so nothing from here is a comment line)
     const clean = (st.mode === 'code' && st.stack.length === 0) || st.mode === 'blk';
     const r = lexCommentLine(lines[i], st, php, { n: 0 }, from);
     if (r.end !== 'ok') break; // (not modelled with certainty: nothing from here to the end is a comment line)
