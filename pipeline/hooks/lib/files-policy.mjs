@@ -3814,6 +3814,8 @@ function substitutionSpan(text, at) {
 const MAX_CARRIED_LOOPS = 64;
 const MAX_CARRIED_TOKENS = 20_000;
 // The quoting level of each character: the start index of the innermost '…', "…", `…` or $(…) around it, -1 outside all of them (one pass; a `\` outside '…' escapes the next character).
+const PROC_CASE = /(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)case\s/y;
+const PROC_ESAC = /(?<=[;&|\n(){][ \t]*)esac(?![\w])/y;
 function quoteLevels(text) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth]
@@ -3865,9 +3867,9 @@ function quoteLevels(text) {
     if (proc && proc[2] === stack.length) {
       if (ch === '(') { proc[0]++; continue; }
       if (ch === ')') { if (proc[0] > 0) proc[0]--; else if (!proc[1]) { ps.pop(); closed = i; } continue; }
-      const edge = i === 0 || /[\s;&|(){]/.test(text[i - 1]);
-      if (ch === 'c' && edge && /^case\s/.test(text.slice(i, i + 5))) proc[1]++;
-      else if (ch === 'e' && edge && proc[1] && /^esac(?![\w])/.test(text.slice(i, i + 5))) proc[1]--;
+      // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case)
+      if (ch === 'c') { PROC_CASE.lastIndex = i; if (PROC_CASE.test(text)) proc[1]++; }
+      else if (ch === 'e' && proc[1]) { PROC_ESAC.lastIndex = i; if (PROC_ESAC.test(text)) proc[1]--; }
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && ch === '(') top[2]++;

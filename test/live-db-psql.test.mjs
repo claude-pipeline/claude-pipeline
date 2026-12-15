@@ -717,6 +717,8 @@ test('an output redirect to exactly /dev/stdout, /dev/stderr, /dev/fd/1 or /dev/
     // #1434: a trailing comment (a real one: the shell lexer's own rule) is skipped to the end of its line, the next line is read on
     "echo '{log}' '<p>{name}</p>' >/dev/stderr # progress\nbash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # it's {fd}> a note\nbash ok.sh", "echo '{log}' '<p>{name}</p>' >/dev/stderr # a\n# b\nbash ok.sh",
     "echo '{log}' '<p>{name}</p>' \"${x}\" >/dev/stderr # progress\nbash ok.sh",
+    // #1440 R2-B2: the line after a comment's trailing backslash starts a new word, so a `#` there is a comment too
+    "echo '{a}' >/dev/stderr # first\\\n# {fd}>x\nbash ok.sh",
   ]) mustAllow(line);
   for (const line of [
     // a socket or a descriptor above 2, in either direction, still reaches text the line does not hold
@@ -764,6 +766,8 @@ test('unquotedNamedFd skips a real trailing comment to its line end and still co
     'a=(1 # c \\\n2) true {fd}>f', "echo '{a}' # c \\\n{fd}>f", "echo '{a}' # c \\\r\n{fd}>f",
   ]) assert.equal(unquotedNamedFd(t), true, t);
   // ... while a continuation inside a real comment's text that leaves no descriptor outside it stays allowed, and a continuation before the descriptor still joins it
-  for (const t of ["echo '{a}' # c \\\nmore\nbash ok.sh", "echo '{a}' >/dev/stderr # c \\\n# d"]) assert.equal(unquotedNamedFd(t), false, t);
+  for (const t of ["echo '{a}' # c \\\nmore\nbash ok.sh", "echo '{a}' >/dev/stderr # c \\\n# d", "echo '{a}' # first\\\n# {fd}>ignored", "echo '{a}' # first\\\n#{fd}>ignored"]) assert.equal(unquotedNamedFd(t), false, t);
+  // ... and a real descriptor on the line after that comment is still read
+  assert.equal(unquotedNamedFd("echo '{a}' # first\\\n# note\necho {fd}>f"), true);
   assert.equal(unquotedNamedFd('echo {fd}\\\n>f'), true);
 });

@@ -283,3 +283,7 @@ deny('for stage in build test; do echo <(echo ok) # status; done\nbash "run-$pre
 deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do cat >(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build)# don\'t rebuild\necho ok;; esac); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1440 R2-F1 / R2-B1): a `case` that is only an ARGUMENT inside `<(…)` (`grep case a`) was counted as an open case, so the `)` of `<(…)` and of the `$(` around it closed nothing, the loop's real `done` was
+// missed and the harmless `cp result "$dest"` after the loop was refused (the base allowed it). A `case` counts only in command position.
+allow('dest=report; for stage in build test; do x=$(diff <(grep case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo <(grep case a)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');

@@ -1388,6 +1388,7 @@ export const unquotedNamedFd = (raw) => { // (exported for its own test rows)
   let arith = false; // a `((` or `$[` was seen outside quotes: arithmetic has no comments, and the scanner does not follow where it ends
   let escaped = -2; // the last character a `\` escaped
   const braces = []; // the quote state around each open `${`: its `}` closes only in that same state
+  let lineStart = -1; // where the physical line after a comment's cut begins: a word start although the text before it is the comment's last character (#1440 R2-B2)
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (q === "'") { if (ch === "'") q = ''; continue; }
@@ -1399,12 +1400,13 @@ export const unquotedNamedFd = (raw) => { // (exported for its own test rows)
     if (ch === "'" || ch === '"') { q = ch; continue; }
     if (ch === '$' && text[i + 1] === '[') { arith = true; continue; }
     if (ch === '(' && text[i + 1] === '(') { arith = true; continue; }
-    if (ch === '#' && (i === 0 || /[ \t\r\n]/.test(text[i - 1]))) { // (#1440 R1-B1: the lexer's own blanks, not JS `\s`: a no-break space, \v or \f keeps `label #1` one word)
+    if (ch === '#' && (i === 0 || i === lineStart || /[ \t\r\n]/.test(text[i - 1]))) { // (#1440 R1-B1: the lexer's own blanks, not JS `\s`: a no-break space, \v or \f keeps `label #1` one word)
       if (arith || braces.length || escaped === i - 1) return NAMED_FD_RAW.test(text);
       const end = text.indexOf('\n', i);
       const cut = cuts.find((c) => c > i && (end < 0 || c <= end));
       const stop = cut ?? end;
       if (stop < 0) break;
+      if (cut !== undefined) lineStart = cut;
       i = stop - 1;
       continue;
     }
