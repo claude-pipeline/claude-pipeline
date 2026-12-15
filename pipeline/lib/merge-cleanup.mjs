@@ -79,11 +79,12 @@ export function classifyMergeCommand(ran) {
 
 // #711: before `P merge` runs the merge command (or enqueues), every open PR stacked on this one (its base = this PR's head branch) is
 // pointed at this PR's own base. A squash merge plus the head branch's delete would otherwise close the stacked PR or leave it on a branch
-// that is gone. Fail closed: a list that cannot be read or a retarget GitHub refuses is a reason, and the caller refuses before merging
-// (nothing merged; the PRs already retargeted stay on the base, which is where they belong once this one lands).
+// that is gone. Fail closed: a view of this PR that cannot be read or is incomplete, a list that cannot be read or a retarget GitHub refuses is a reason, and the caller
+// refuses before merging (nothing merged). Each stacked PR's base is read again right before its edit, and one that is no longer on this PR's head branch is left alone.
+// A failed edit puts the PRs already moved back on this PR's head branch, and `restore()` does the same for a merge that then fails (undoStackedUnlessMerged).
 // A PR from a fork is skipped: its head branch lives in another repository, so no PR here is stacked on it.
 //
-// -> { retargeted: [numbers] } | { problem: '<reason>' }
+// -> { retargeted: [numbers], restore: () => [numbers that could not be put back] } | { problem: '<reason>' }
 export function retargetStacked({ gh, pr }) {
   let view;
   try {
@@ -91,29 +92,49 @@ export function retargetStacked({ gh, pr }) {
   } catch (err) {
     return { problem: `could not read the PR's branches to look for PRs stacked on it (${shortError(err)}): nothing was merged` };
   }
-  if (view?.isCrossRepository === true) return { retargeted: [] };
   const head = view?.headRefName;
   const base = view?.baseRefName;
-  if (typeof head !== 'string' || !head || typeof base !== 'string' || !base) {
+  if (typeof view?.isCrossRepository !== 'boolean' || typeof head !== 'string' || !head || typeof base !== 'string' || !base) {
     return { problem: `could not read the PR's branches to look for PRs stacked on it: nothing was merged` };
   }
+  if (view.isCrossRepository) return { retargeted: [], restore: () => [] };
   let stacked;
   try {
     stacked = gh.openPrsOnBase(head).filter((n) => n !== Number(pr));
   } catch (err) {
     return { problem: `could not list the open PRs stacked on ${head} (${shortError(err)}): nothing was merged` };
   }
-  const retargeted = [];
+  const moved = [];
+  const restore = () => {
+    const failed = [];
+    for (const n of moved.splice(0)) {
+      try { gh.retargetPr(n, head); } catch { failed.push(n); }
+    }
+    return failed;
+  };
   for (const n of stacked) {
     try {
+      const current = gh.prView(n, ['baseRefName'])?.baseRefName;
+      if (typeof current !== 'string' || !current) throw new Error('its current base could not be read');
+      if (current !== head) continue; // moved by someone else since the list: not ours to overwrite
       gh.retargetPr(n, base);
     } catch (err) {
-      const done = retargeted.length > 0 ? ` (already moved to ${base}: ${retargeted.map((x) => `#${x}`).join(', ')})` : '';
+      const before = moved.length;
+      const failed = restore();
+      const done = before === 0 ? '' : failed.length === 0 ? ` (the PRs already moved were put back on ${head})` : ` (could not put back on ${head}: ${failed.map((x) => `#${x}`).join(', ')}; move them back by hand)`;
       return { problem: `could not point stacked PR #${n} at ${base} before merging (${shortError(err)})${done}: nothing was merged; retarget it by hand, close it, or run this merge again` };
     }
-    retargeted.push(n);
+    moved.push(n);
   }
-  return { retargeted };
+  return { retargeted: [...moved], restore };
+}
+
+// After the merge step: a PR that did not merge (and is not sitting in the merge queue) leaves no stacked PR moved. Best effort: the numbers that could
+// not be put back stay in `retargeted` and are named in `stackedRestoreFailed`. `restore` is the one retargetStacked returned (absent: nothing moved).
+export function undoStackedUnlessMerged(output, restore) {
+  if (typeof restore !== 'function' || !output || output.merged === true || (output.queued !== undefined && output.queued !== false)) return;
+  const failed = restore();
+  if (failed.length > 0) { output.retargeted = failed; output.stackedRestoreFailed = failed; } else delete output.retargeted;
 }
 
 const shortError = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 160);

@@ -10,23 +10,27 @@ import { assertExit } from './helpers/assert-exit.mjs';
 
 const unique = (repo) => { bump(repo); repo.write('.salt', randomUUID()); };
 const LIST = '^pr list --base agent/feature --state open';
-const stackedOn = (numbers, { listCode = 0, editCode = 0 } = {}) => [
+const stackedOn = (numbers, { listCode = 0, editCode = 0, bases = {} } = {}) => [
   listCode === 0
     ? { match: LIST, stdoutJson: numbers.map((number) => ({ number, baseRefName: 'agent/feature' })) }
     : { match: LIST, code: listCode, stderr: 'gh: Server Error (HTTP 502)' },
+  // each stacked PR's base as GitHub says right before its edit (default: still the parent's head branch)
+  ...numbers.map((n) => ({ match: `^pr view ${n} --json baseRefName`, stdoutJson: { baseRefName: bases[n] ?? 'agent/feature' } })),
   ...numbers.map((n) => ({ match: `^pr edit ${n} --base main$`, code: editCode, ...(editCode ? { stderr: 'gh: Validation Failed (HTTP 422)' } : {}) })),
 ];
+const FAIL = { code: 1, stderr: 'gh: Validation Failed (HTTP 422)' };
+const OPEN = { mergeView: { state: 'OPEN', mergeCommit: null } };
 
 const ROUTES = {
-  gated: (t, gh) => {
+  gated: (t, gh, env = {}) => {
     const s = scenario({ gh });
     assertExit(s.gate(), 0);
-    return { s, r: s.merge() };
+    return { s, r: s.merge(env) };
   },
-  'owner-go': (t, gh) => {
+  'owner-go': (t, gh, env = {}) => {
     const s = scenario({ yml: ymlFor(), report: null, state: null, change: unique, gh });
     ownerSays(t, 'merge', mergeRequest(PR, s.head, 'none'));
-    return { s, r: cli(['merge', '--pr', String(PR), '--owner-go'], { dir: s.repo.dir, fake: s.fake, env: s.env }) };
+    return { s, r: cli(['merge', '--pr', String(PR), '--owner-go'], { dir: s.repo.dir, fake: s.fake, env: { ...s.env, ...env } }) };
   },
 };
 
@@ -60,6 +64,43 @@ for (const [route, go] of Object.entries(ROUTES)) {
     const { s, r } = go(t, { extra: stackedOn(Array.from({ length: 101 }, (_, i) => 100 + i)) });
     assertExit(r, 1);
     assert.match(JSON.stringify(r.json), /stacked/);
+    assert.equal(s.mergeCalls().length, 0);
+  });
+
+  test(`${route}: a stacked PR whose base moved since the list is left alone, never overwritten`, (t) => {
+    const { s, r } = go(t, { extra: stackedOn([31, 32], { bases: { 31: 'release/other' } }) });
+    assertExit(r, 0);
+    assert.deepEqual(r.json.retargeted, [32]);
+    const lines = s.fake.lines();
+    assert.ok(!lines.some((l) => l.startsWith('pr edit 31')), lines.join('\n'));
+    assert.ok(lines.includes('pr edit 32 --base main'));
+  });
+
+  test(`${route}: a later stacked PR refused: the ones already moved are put back on the parent's branch, nothing merged`, (t) => {
+    const { s, r } = go(t, { extra: [{ match: '^pr edit 32 --base main$', ...FAIL }, { match: '^pr edit 31 --base agent/feature$' }, ...stackedOn([31, 32])] });
+    assertExit(r, 1);
+    assert.notEqual(r.json.merged, true);
+    assert.match(JSON.stringify(r.json), /put back on agent\/feature/);
+    assert.ok(s.fake.lines().includes('pr edit 31 --base agent/feature'), 'PR 31 was restored');
+    assert.equal(s.mergeCalls().length, 0);
+  });
+
+  test(`${route}: every move succeeds but the merge fails: the moved PRs are put back; one that cannot be is named`, (t) => {
+    const { s, r } = go(t, { extra: [{ match: '^pr edit 32 --base agent/feature$', ...FAIL }, { match: '^pr edit 31 --base agent/feature$' }, ...stackedOn([31, 32])], ...OPEN }, { FAKE_MERGE_EXIT: '1' });
+    assertExit(r, 1);
+    assert.equal(r.json.merged, false);
+    const lines = s.fake.lines();
+    assert.ok(lines.includes('pr edit 31 --base agent/feature'), lines.join('\n'));
+    assert.deepEqual(r.json.stackedRestoreFailed, [32]);
+    assert.deepEqual(r.json.retargeted, [32]);
+  });
+
+  test(`${route}: a PR view without a boolean isCrossRepository refuses before any retarget`, (t) => {
+    const view = { headRefOid: 'x', headRefName: 'agent/feature', baseRefName: 'main', id: 'PR_node_12' };
+    const { s, r } = go(t, { extra: [{ match: '^pr view 12 --json headRefOid,headRefName,baseRefName', stdoutJson: view }, ...stackedOn([31])] });
+    assertExit(r, 1);
+    assert.match(JSON.stringify(r.json), /stacked/);
+    assert.ok(!s.fake.lines().some((l) => l.startsWith('pr edit 31')));
     assert.equal(s.mergeCalls().length, 0);
   });
 

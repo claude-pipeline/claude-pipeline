@@ -28,7 +28,7 @@ import {
   GATE_FILE, PR_FIELDS, READABLE_MERGE_STATES, abandonMerge, baseMovedAfterMerge, disableAutoMerge, evaluateGate, evaluateOwnerGo, gateRefusals, localContentHash, mergeTiming, ownerGoBaseProblem, ownerItemsMoved, substituteRouteProblem, preMergeProblems, readReviewJson,
   waitBlockers, waitForMerge,
 } from '../lib/finalgate.mjs';
-import { classifyMergeCommand, cleanStatusRetry, commandTail, retargetStacked, waitFailureNote } from '../lib/merge-cleanup.mjs';
+import { classifyMergeCommand, cleanStatusRetry, commandTail, retargetStacked, undoStackedUnlessMerged, waitFailureNote } from '../lib/merge-cleanup.mjs';
 import { hashBranch } from '../lib/risk.mjs';
 
 // The default branch the gate resolved for its run (finalgate.mjs#evaluateGate's trustedBranch), recorded in the gate file; absent (an older gate file) -> undefined, so the hash helper works it out.
@@ -344,6 +344,7 @@ export const run = guarded(async (argv, ctx) => {
       inFlight: inFlightSince(recorder, 'merge', queue.on ? route.maxMinutes + 15 : 2 * config.merge.wait_minutes + 15),
     }, { initialStep: 'merge' });
     const retargeted = []; // #711: the stacked PRs moved to this PR's base (step 3c), reported on any outcome
+    let restoreStacked; // puts them back when the PR then does not merge
     const attempt = async () => {
       // 3a. The live gate ran slow probes after it read the PR: look at GitHub once more, right before the merge command.
       const late = await preMergeProblems({ gh, pr, head: gate.head, ...(queue.on ? { queueMode: true } : {}) });
@@ -373,6 +374,7 @@ export const run = guarded(async (argv, ctx) => {
       const stack = retargetStacked({ gh, pr });
       if (stack.problem) return refuse('pre-merge', [stack.problem]);
       retargeted.push(...stack.retargeted);
+      restoreStacked = stack.restore;
 
       // 4q. Queue mode: enqueue the approved head (or run the repo's own enqueueing command), watch the entry, re-queue once.
       if (queue.on) return route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
@@ -437,6 +439,7 @@ export const run = guarded(async (argv, ctx) => {
         : { step: 'gate', inFlight: null });
     }
     if (retargeted.length > 0 && result?.output) result.output.retargeted = retargeted;
+    undoStackedUnlessMerged(result?.output, restoreStacked);
     warnings.push(...recorder.warnings);
     if (warnings.length > 0) result.output.warnings = warnings;
     return result;
@@ -653,14 +656,17 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
   // Queue mode: the enqueue replaces the merge command; the lift / restore wrapper below is unchanged (the hold builder's seam: lib/queue-route.mjs onBeforeAttempt / onTerminal).
   // #711: right before the merge command / enqueue (after the guards settled), PRs stacked on this one move to its base; a failure refuses with nothing merged.
   const retargeted = new Set();
+  let restoreStacked;
   const stackStep = () => {
     const stack = retargetStacked({ gh, pr });
     if (stack.problem) return refuse('pre-merge', [stack.problem], { head });
     for (const n of stack.retargeted) retargeted.add(n);
+    restoreStacked = stack.restore;
     return null;
   };
   const withStacked = (result) => {
     if (retargeted.size > 0 && result?.output) result.output.retargeted = [...retargeted];
+    undoStackedUnlessMerged(result?.output, restoreStacked);
     return result;
   };
   const queueStep = async () => (await settleGuards()) ?? stackStep() ?? route.enqueueAndWatch({ requeue: pre.requeue === true, removal: pre.removal ?? null });
