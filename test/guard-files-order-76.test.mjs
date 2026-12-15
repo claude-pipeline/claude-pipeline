@@ -256,3 +256,16 @@ deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"
 allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
 // Failure caught (#1386 R4-B1): a `#` right after a case label's `)` was not read as a comment, so the apostrophe in `# don't rebuild` opened a quote, the real `done` was skipped and the harmless run was refused.
 allow('for stage in build test; do case $stage in build)# don\'t rebuild\n:;; esac; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1399): the backslash-newline before a comment line counted as an escaped character, so the `#` at the start of the next line was not read as a comment, the apostrophe in `don't` opened a quote,
+// the real `done` was skipped and the harmless run was refused. Bash removes `\<newline>`, so the `#` follows the blank before the backslash and starts a comment.
+allow('for stage in build test; do bash "run-$previous-$stage.sh" \\\n# don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... while a `done` inside such a comment still closes nothing (the second pass's script is judged).
+deny('for stage in build test; do \\\n# status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1392): the `for` / `while` / `until` words in a quoted message raised the loop depth while its quoted `done` did not lower it, so the real `done` did not close the loop, `dest=$stage` after it counted as
+// carried and the harmless `cp result "$dest"` was refused. Fixed with #1386 R2-B1 (loop keywords count only at the loop's own quoting level); these rows keep it fixed.
+allow('dest=report; for stage in build test; do echo "waiting for $stage to be done in $dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "waiting for stage to be done"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "wait: while true; do until x; for q in a; do"; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... while the same message with the copy INSIDE the loop (a real carry: `dest` holds the previous pass's word) or after a real nested loop is still refused.
+deny('dest=report; for stage in build test; do echo "waiting for $stage to be done in $dest"; dest=$stage; done; cp result "$dest"');
+deny('dest=report; for stage in build test; do echo waiting for $dest; for x in a; do echo y; done; dest=$stage; done; cp result "$dest"');
