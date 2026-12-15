@@ -18,6 +18,7 @@ import {
   readRecords, ROUND_CLAIMS_REL, roundTicketKey, roundCoverage, roundCoverageSource, pastRoundGrantsFor, ownerPastRoundRecords,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
+import { readRepoMoves } from '../pipeline/hooks/lib/repo-moves.mjs';
 import { HOME_CONFIG_DIR_RE, TRANSCRIPT_PROJECT_RE, isTranscriptFile, toPosix, transcriptConfigDirs, transcriptRes } from '../pipeline/lib/paths.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { OWNER_ENTRY, linesOf, ownerGrants, pastRoundRequest, roundRequest, runHook } from './helpers/owner-go.mjs';
@@ -1962,6 +1963,19 @@ test('repo moved: ownerGrantedRounds (grantsFor) follows the same rule', () => {
   assert.equal(ask(LATER_MOVE), 2);
   assert.equal(ask([]), 0);
   assert.equal(ask(EARLIER_MOVE), 0);
+});
+
+test('repo moved: ownerGrantLookups uses the moves read it was handed, not a second read of the file (defer-fixes shares one read with its click lookup)', () => {
+  const home = tmp();
+  twoGrants(home);
+  const movesFile = join(ownerGoDir(home), 'repo-moves.json');
+  writeFileSync(movesFile, JSON.stringify({ v: 1, moves: LATER_MOVE }));
+  const saved = readRepoMoves({ home });
+  assert.equal(saved.moves.length, 1);
+  rmSync(movesFile); // the history changes after the first read
+  const ask = (movesRead) => ownerGrantLookups({ repo: NEW_NAME, pr: 58, home, now: () => AT + 2000, movesRead }).grants(4).length;
+  assert.equal(ask(saved), 2, 'the saved read still resolves the old name');
+  assert.equal(ask(undefined), 0, 'without it the lookup reads the file again and finds no move');
 });
 
 test('repo moved: a "merge" recorded under the old name before the move approves the new name (approvalGap / approvedRequest / approvedPr)', () => {
