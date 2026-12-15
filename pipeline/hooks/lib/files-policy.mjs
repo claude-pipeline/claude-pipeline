@@ -3819,7 +3819,8 @@ const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
 const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
-function quoteLevels(text) {
+// (#1487 R3-B1/F1: `literal`, when given, is a Uint8Array the length of the text: 1 at each character whose innermost frame is a here-document body, quoted or not, i.e. printed text; text in a `$(` / backtick there has its own frame and stays 0)
+function quoteLevels(text, literal) {
   const level = new Int32Array(text.length);
   const stack = []; // [kind, start, paren depth, open cases (`$(` only)]
   let escaped = -1; // the last character a `\` escaped
@@ -3856,6 +3857,7 @@ function quoteLevels(text) {
     }
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
+    if (literal && top?.[0] === '<<') literal[i] = 1;
     const ch = text[i];
     const kind = top?.[0];
     if (kind === "'") { if (ch === "'") stack.pop(); continue; }
@@ -3970,10 +3972,14 @@ function quoteLevels(text) {
 }
 function carriedLoopNames(text) {
   const out = new Set();
-  const loops = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
-  if (loops.length > MAX_CARRIED_LOOPS) return null;
+  const found = [...text.matchAll(/(?<![\w$.\/-])for\s+([A-Za-z_]\w*)\s+in\b/g)];
+  if (found.length > MAX_CARRIED_LOOPS) return null;
   let tokens = 0;
-  const level = loops.length ? quoteLevels(text) : null;
+  const literal = new Uint8Array(text.length);
+  const level = found.length ? quoteLevels(text, literal) : null;
+  // (#1487 R3-B1/F1: a `for` written in here-document text is printed, not run: it opens no loop, so its quoted `for example in` and its printed `done` cannot make a later assignment look loop-carried.
+  // Its keywords need no filter of their own: they sit at the body's level, never at a real loop's own level. Text inside a `$(` / backtick of an unquoted body has a level of its own and still counts)
+  const loops = found.filter((m) => !literal[m.index]);
   for (const m of loops) {
     const off = m.index + m[0].length;
     const rest = text.slice(off);

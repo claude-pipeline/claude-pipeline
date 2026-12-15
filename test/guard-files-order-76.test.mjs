@@ -333,3 +333,7 @@ allow('dest=report; for stage in build test; do cat <<<"x"\necho "$dest"; done; 
 deny('for stage in build test; do v=$(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while a balanced `$(…)` with a case inside it leaves the loop's own `done` where it was (the harmless copy after the loop stays allowed).
 allow('dest=report; for stage in build test; do v=$(case $stage in build) echo b;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1487 R3-B1): a loop printed in a quoted-delimiter heredoc body counted as a loop, its quoted "for example in" as a nested one, so the printed `done` closed only that one and the harmless `dest=out-$s; cp result "$dest"` after the delimiter was read as loop-carried and refused.
+allow('dest=report; cat <<\'EOF\'\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
+// Failure caught (#1487 R3-F1): the same printed loop in an UNQUOTED-delimiter body (quotes there are text, one level) was refused the same way.
+allow('dest=report; cat <<EOF\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
