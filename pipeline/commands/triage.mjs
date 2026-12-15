@@ -1379,8 +1379,8 @@ async function deferFixes(rest, ctx) {
     const o = { cwd: root };
     // The owner's typed "extra round" always wins over a deferral, at whatever head it was typed for (the head moved when the fixes were reverted).
     // STRICT lookups (hooks/lib/owner-go.mjs#ownerGrantLookups): a record that cannot be read refuses, it never reads as "no grant".
-    const movesRead = readRepoMoves({ home: ctx.home }); // read ONCE, before the lookups: the click lookup below uses this same read (a file removed in between cannot change its answer); a read error is left to the click lookup to hit again (fail closed)
-    const strict = ownerGrantLookups({ repo: slug, pr, home: ctx.home });
+    const movesRead = readRepoMoves({ home: ctx.home }); // read ONCE: the grant lookups and the click lookup below use this same read, so a rename recorded in between cannot split them; a read error makes the grant lookups refuse and the click lookup read again (fail closed)
+    const strict = ownerGrantLookups({ repo: slug, pr, home: ctx.home, movesRead });
     const grants = asGrants(strict.grants);
     const grantGap = strict.grantGap;
     const diff = reviewedDiff(root, config, state);

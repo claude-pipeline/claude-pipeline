@@ -1827,9 +1827,10 @@ export function ownerGrantGap(q = {}) {
 // unreadable or not a real folder, a session file that cannot be read, is not a regular file or is over the size limit, a repo-moves file that is present but unreadable, and a
 // consumed-grants folder that is not a real folder (readGrantMarker would call every grant spent), and a marker whose lookup fails for any reason but "not there" (a consumed folder that cannot be searched). An absent folder (nothing was ever recorded) is no grant, as before.
 // Returns { grants(k), grantGap(k) } for the repository and PR at counted round k and ANY head: grants -> the records the owner typed (provenance confirmed), grantGap -> 'none' | 'provenance' | 'ok'.
-export function ownerGrantLookups({ repo, pr, home = accountHome(), now = Date.now } = {}) {
+// `movesRead` (optional): an already made readRepoMoves answer, so a caller that also reads the moves elsewhere (defer-fixes' click lookup) uses ONE read for both.
+export function ownerGrantLookups({ repo, pr, home = accountHome(), now = Date.now, movesRead } = {}) {
   const base = [];
-  const moves = readRepoMoves({ home });
+  const moves = movesRead ?? readRepoMoves({ home });
   if (moves.error) base.push(`the recorded repository moves cannot be read (${moves.error})`);
   if (chainState(home, CONSUMED_REL) === 'unsafe') base.push('the consumed-grants folder is not a real folder');
   const read = (k) => {
