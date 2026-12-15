@@ -762,15 +762,25 @@ function mergePickFrom(values, many) {
   return { pick: values.recommend, reason };
 }
 
-// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of level 1 or 2, or the end), comments dropped, white space collapsed, printable ASCII only,
-// at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
+// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings), comments dropped, white space collapsed,
+// common typographic punctuation mapped to ASCII, printable ASCII only, at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
 export const MERGE_DONE_MAX = 600;
 export function whatWasDoneOf(body) {
   const lines = String(body ?? '').replace(/<!--[\s\S]*?-->/g, ' ').split(/\r?\n/);
-  const start = lines.findIndex((l) => /^#{1,6}[ \t]+in plain english[ \t#]*$/i.test(l.trim()));
+  // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in) and closes at the same character, at least as long
+  let fence = null;
+  const level = lines.map((l) => {
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(l);
+    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`+|~+)[ \t]*$/.test(l)) fence = null; return 0; }
+    if (f) { fence = f[1]; return 0; }
+    const h = /^ {0,3}(#{1,6})([ \t]|$)/.exec(l);
+    return h ? h[1].length : 0;
+  });
+  const start = lines.findIndex((l, i) => level[i] > 0 && /^ {0,3}#{1,6}[ \t]+in plain english[ \t#]*$/i.test(l));
   if (start < 0) return null;
-  const end = lines.findIndex((l, i) => i > start && /^#{1,2}[ \t]/.test(l));
-  const text = asciiLine(lines.slice(start + 1, end < 0 ? undefined : end).join(' '), Number.MAX_SAFE_INTEGER);
+  const end = level.findIndex((n, i) => i > start && n > 0 && n <= level[start]);
+  const flat = lines.slice(start + 1, end < 0 ? undefined : end).join(' ').replace(/[\u2013\u2014]/g, '-').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u2026/g, '...').replace(/\u2192/g, '->');
+  const text = asciiLine(flat, Number.MAX_SAFE_INTEGER);
   if (text === '') return null;
   if (text.length <= MERGE_DONE_MAX) return text;
   const cut = text.slice(0, MERGE_DONE_MAX - 3);

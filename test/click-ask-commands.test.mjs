@@ -40,7 +40,7 @@ const CHAT = (extra = '') => `${ymlFor()}owner_approval: chat\n${extra}`;
 // #713: a click is only asked on a Claude Code build the recorder accepts (CLICK_BUILDS), read from AI_AGENT: every test here runs as one of them unless it sets another.
 const baseEnv = (s) => ({ ...process.env, AI_AGENT: 'claude-code_2-1-323_agent', PIPELINE_MERGEABLE_PAUSE_MS: '1', PIPELINE_MACHINE_ID: 'click-ask-test', ...s.fake.env, ...s.env });
 // What GitHub says about the PR for the dry run (see merge-dry-run.test.mjs).
-const prView = (s, body) => ({ match: '^pr view 12 --json state,headRefOid.*baseRefOid', stdoutJson: { state: 'OPEN', headRefOid: s.head, baseRefName: 'main', isDraft: false, labels: [], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', baseRefOid: s.baseTip, ...(body === undefined ? {} : { body }) } });
+const prView = (s, body) => ({ match: `^pr view 12 --json state,headRefOid.*baseRefOid${body === undefined ? '' : ',body'}`, stdoutJson: { state: 'OPEN', headRefOid: s.head, baseRefName: 'main', isDraft: false, labels: [], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', baseRefOid: s.baseTip, ...(body === undefined ? {} : { body }) } });
 const script = (s, gh = {}) => [REPO, prView(s, gh.body), ...ghEntries({ prHead: s.head, prFiles: s.prFiles, baseOid: s.baseTip, mergeStateStatus: 'CLEAN', ...gh })]; // (baseOid: an up-to-date PR's compare names its base commit as the tip)
 const mergeArgs = (...more) => ['--pr', String(PR), '--dry-run', '--owner-go', ...more];
 const mergeCtx = (s, home) => ({ cwd: s.repo.dir, env: baseEnv(s), home, managedPaths: [] });
@@ -298,7 +298,7 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   const body = '## Summary\nprose\n\n## In Plain English\nGuards now see their own\nshift list — no more paper.\n\n- Supervisors approve a day off in one tap.\n\n## Tests\nnot shown';
   const withRow = await dry(s, { home, gh: { body } });
   assert.equal(withRow.exitCode, 0, JSON.stringify(withRow.output));
-  assert.equal(withRow.output.ask.questions[0].question, `Merge #${PR}? (${withRow.output.ask.askId})\n\nWhat was done: Guards now see their own shift list ? no more paper. - Supervisors approve a day off in one tap.\n${withRow.output.ownerStep.closing}`);
+  assert.equal(withRow.output.ask.questions[0].question, `Merge #${PR}? (${withRow.output.ask.askId})\n\nWhat was done: Guards now see their own shift list - no more paper. - Supervisors approve a day off in one tap.\n${withRow.output.ownerStep.closing}`);
   assert.equal(readAsk(withRow.output.ask.askId, { home }).ok, true, 'the issued ask verifies');
   const picked = await dry(s, { home, args: ['--ask', '--recommend', 'merge', '--why', 'checked it'], gh: { body } });
   assert.match(picked.output.ask.questions[0].question, /\n\nWhat was done: [^\n]+\nClaude recommends merge because checked it\.\nHead /, 'done row, then the recommendation row, then the closing');
@@ -307,6 +307,11 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   const longRow = long.output.ask.questions[0].question.split('\n')[2];
   assert.ok(longRow.length <= 'What was done: '.length + 600 && longRow.endsWith('word...'), longRow.slice(-30));
   assert.equal(readAsk(long.output.ask.askId, { home }).ok, true);
+  // failure caught: a fenced / indented template with the heading shown to the owner instead of the real section (or a "# comment" in a fence cutting it short), and a level-3 heading swallowing the sibling sections after it
+  const fenced = await dry(s, { home, gh: { body: '```md\n## In plain English\nEXAMPLE text\n```\n\n    ## In plain English\n    indented example\n\n## In plain English\nReal summary.\n```sh\n# comment\n```\nmore real.\n\n## Tests\nnot shown' } });
+  assert.match(fenced.output.ask.questions[0].question, /\n\nWhat was done: Real summary\. ```sh # comment ``` more real\.\n/);
+  const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
+  assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
     const r = await dry(s, { home, gh: { body: bare } });
     assert.equal(r.output.ask.questions[0].question, `Merge #${PR}? (${r.output.ask.askId})\n\n${r.output.ownerStep.closing}`, JSON.stringify(bare));
