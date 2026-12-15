@@ -579,3 +579,4 @@ full record.
 - 2026-12-15 · #1508 · Two follow-up fixes: orphan refusal scope, dead-end split option (#1475 #1462) · risk high · rounds 5 · arbiter 5 (fix-verify 2, opus 2) · substitute 1 · awaiting-owner-merge · Codex 7d: 1441 runs (475 high)
 - 2026-12-15 · #1512 · Live DB: a data fix with an invisible character is refused with its cause (#1499) · risk high · rounds 3 · arbiter 3 (opus 2) · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
 - 2026-12-15 · #1510 · Guard: safe stdin commit/tag messages (-sF -, --no-… / --cleanup= / tag name before -F -, signing key letters) go through (#1485 #1480 #1482) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
+- 2026-12-15 · #1518 · Guard: a continued blank line before esac is no longer refused; lock in the array-index shift fix (#1470 #1490) · risk high · rounds 1 · arbiter 1 · awaiting-owner-merge · Codex 7d: 1442 runs (475 high)
