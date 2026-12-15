@@ -304,12 +304,22 @@ deny('dest=report; for stage in build test; do cat <<\'TEXT\'\nThe syntax starts
 deny('for stage in build test; do cat <<\'TEXT\'\nit\'s <(\nTEXT\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // a `done` in an UNTERMINATED heredoc body is no loop end (bash reads the body to the end of the text), so the carried name is still seen
 deny('dest=report; for stage in build test; do cat <<TEXT\ncp result "$dest"; dest=$stage\ndone');
+// Failure caught (#1446 review R1-B1/R1-F1): a heredoc body was one flat level, so a loop that starts inside a body (an unquoted body runs its `$(…)`) lost its quoting: a `done` in a quoted string there closed it early, `previous` was not carried and the protected script ran unjudged on the second pass.
+deny('cat <<EOF\n$(for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
+// ... and a quoted `for example in` in such a body counted as a nested loop, so the loop's real `done` no longer ended the scan (the harmless copy after it was refused).
+allow('dest=report; cat <<EOF\n$(for s in a b; do echo "for example in x"; echo "$dest"; done; dest=$s; cp result "$dest")\nEOF');
+// Failure caught (#1446 review R1-S1): a line `done` INSIDE a heredoc body is text, not the loop's end (it closed the loop on the base), so the carried `previous` after the heredoc is still seen.
+deny('for stage in build test; do cat <<\'TEXT\'\ndone\nTEXT\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // `<<` is a shift inside `$(( ))` / `(( ))`, and `<<<` a here-string: neither opens a heredoc that would hide the real loop
 deny('dest=report; x=$((1<<2))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
 deny('dest=report; (( x = 1<<2 ))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
 deny('dest=report; cat <<<word\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
 allow('dest=report; echo $((1<<2))\nfor stage in build test; do echo "$dest"\n2\ndone; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do cat <<<"x"; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1446 review R1-F2): the rows that ruled out a shift / here-string read as a heredoc passed either way. Inside the loop body, followed by a newline before `done`, a wrongly queued heredoc would hide the real `done`:
+allow('dest=report; for stage in build test; do (( x = 1<<2 ))\necho "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo $((1<<2\n+1)); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do cat <<<"x"\necho "$dest"; done; dest=$stage; cp result "$dest"');
 // Failure caught (#1447): the `$(` frame was closed by a case pattern's `)` (the #1440 R1-F1 shape, here for `$(…)`), so the inner loop lost its level, its `done` closed the OUTER loop, the carried name was missed and the protected script was allowed.
 deny('for stage in build test; do v=$(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while a balanced `$(…)` with a case inside it leaves the loop's own `done` where it was (the harmless copy after the loop stays allowed).

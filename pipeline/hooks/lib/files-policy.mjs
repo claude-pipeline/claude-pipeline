@@ -3829,6 +3829,7 @@ function quoteLevels(text) {
   let joinFrom = -2;
   let commentNl = -2; // the newline that ended the last comment: a command boundary even after a `\` in the comment (#1440 R4-B1)
   const heredocs = []; // the here-documents whose body starts at the next command-boundary newline: [delimiter, `<<-`, stack depth] (#1446)
+  const bodies = []; // the open here-document bodies: [index where the body ends, stack length around it] (#1446)
   const arith = []; // the open `$(( ))` / `(( ))`, where `<<` is a shift: [stack depth, open parens] (#1446)
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
@@ -3839,6 +3840,14 @@ function quoteLevels(text) {
     return 0;
   };
   for (let i = 0; i < text.length; i++) {
+    // (#1446: the end of a body: every frame the body opened is dropped, so an apostrophe, quote or `$(` the body leaves open cannot reach the text after its delimiter line)
+    const over = bodies.findIndex((b) => i >= b[0]);
+    if (over >= 0) {
+      stack.length = bodies[over][1];
+      bodies.length = over;
+      while (ps.length && ps.at(-1)[2] > stack.length) ps.pop();
+      while (heredocs.length && heredocs.at(-1)[2] > stack.length) heredocs.pop();
+    }
     const top = stack.at(-1);
     level[i] = top ? top[1] : -1;
     const ch = text[i];
@@ -3847,8 +3856,8 @@ function quoteLevels(text) {
     while (arith.length && arith.at(-1)[0] > stack.length) arith.pop();
     while (heredocs.length && heredocs[0][2] > stack.length) heredocs.shift();
     // (#1446: the newline that ends a command line starts the body of every here-document that line opened, up to and including the line that is the delimiter (`<<-`: leading tabs stripped; none: the end of the text, as bash reads it).
-    // The body gets its own level, as a comment does, so an apostrophe, quote, `<(` or `$(` in it opens nothing and a `done` in it closes nothing. A line read as a heredoc that is none only reads on: its text is not at the loop's level,
-    // so a `done` in it closes no loop and more names count as carried, never fewer. The newline itself stays a boundary at the level around it)
+    // The body is a frame of its own around the text, read with the usual rules (quotes, `$(`, backticks, comments keep their own levels, so a loop that starts in a body and a `done` in a quoted string there are read as anywhere else),
+    // and the frame is dropped at its end (above). A `<<` directly in a body opens no here-document: the shell reads it as text. The newline itself stays a boundary at the level around it)
     if (ch === '\n' && heredocs.length && heredocs[0][2] === stack.length) {
       let at = i + 1;
       let stop = at;
@@ -3862,8 +3871,8 @@ function quoteLevels(text) {
           if ((strip ? line.replace(/^\t+/, '') : line) === delim) break;
         }
       }
-      for (let j = i + 1; j < stop; j++) level[j] = i + 1;
-      i = stop - 1;
+      bodies.push([stop, stack.length]);
+      stack.push(['<<', i + 1, 0]);
       continue;
     }
     if (ch === '\\') {
@@ -3894,7 +3903,7 @@ function quoteLevels(text) {
     // (#1446: an unquoted `<<` / `<<-` outside arithmetic opens a here-document: its delimiter word (quotes and backslashes removed) is read here, its body at the next boundary newline. `<<<` is a here-string and opens none; no delimiter word: not read as one)
     if (ch === '<' && text[i + 1] === '<') {
       if (text[i + 2] === '<') { level[i + 1] = level[i + 2] = level[i]; i += 2; continue; }
-      if (!(ar && ar[0] === stack.length)) {
+      if (!(ar && ar[0] === stack.length) && kind !== '<<') {
         let j = i + 2;
         const strip = text[j] === '-';
         if (strip) j++;
