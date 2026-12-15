@@ -53,7 +53,9 @@ function vendorIdentity({ versionDir, pipelineDir }, items) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
     const home = claudeHomeOf(pipelineDir);
     // The link may have moved to a newer install since this process started: its manifest then says nothing about the files vendor copies from here (R2-B6).
-    const id = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
+    // Checked again after the read: an update between the check and the read (the identity opens files through the link) would stamp the newer install on these files (R4-B2).
+    const read = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
+    const id = read && isCurrentVersionDir(home, pipelineDir) ? read : null;
     if (id) return { base: id.base, stamp: id.stamp };
     let base = 'unknown';
     try { base = readFileSync(join(pipelineDir, VERSION_FILE), 'utf8').trim() || 'unknown'; } catch { /* unknown */ }

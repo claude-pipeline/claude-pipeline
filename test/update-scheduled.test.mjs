@@ -118,7 +118,7 @@ test('the scheduled cleanup removes retired versions only in the account\'s own 
     const root = join(home, 'pipeline-versions');
     for (const name of ['cur', 'old']) {
       mkdirSync(join(root, name), { recursive: true });
-      writeFileSync(join(root, name, 'INSTALLED.json'), '{}\n');
+      writeFileSync(join(root, name, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
     }
     writeFileSync(join(root, 'old', '.retired'), `${new Date(Date.now() - 9 * 24 * HOUR).toISOString()}\n`);
     symlinkSync(join(root, 'cur'), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');

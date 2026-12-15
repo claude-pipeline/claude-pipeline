@@ -6,6 +6,7 @@ import { readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { emit, errorResult, EXIT } from '../lib/cli.mjs';
+import { samePath, sameSpelling } from '../lib/paths.mjs';
 import { holdReviewLease, isLeasedCommand, readInstalledStamp, releaseHeldLease, settleReviewLease } from '../lib/review-lease-wiring.mjs';
 
 const commandsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'commands');
@@ -109,10 +110,11 @@ function isMain() {
     // The home part of argv[1] (above pipeline/bin/) still exists in the gap: realpath it, so a home reached through an alias (a symlinked account folder) matches the real one.
     const entry = resolve(process.argv[1]);
     const home = dirname(dirname(dirname(entry)));
-    if (entry !== join(home, 'pipeline', 'bin', 'pipeline.mjs')) return false;
+    // Windows spells the same junction in either case (Pipeline\bin\pipeline.mjs): compare the way the other path checks do, not byte for byte (R4-B4).
+    if (!sameSpelling(entry, join(home, 'pipeline', 'bin', 'pipeline.mjs'))) return false;
     let realHome = home;
     try { realHome = realpathSync(home); } catch { /* keep the path as given */ }
-    return realHome === dirname(versions);
+    return samePath(realHome, dirname(versions));
   }
 }
 

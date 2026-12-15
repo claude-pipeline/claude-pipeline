@@ -23,7 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { run, seamFlag, seamValue } from './pipeline/lib/proc.mjs';
-import { accountHome, canonicalPath, expandHome, isInside, safeTimestamp, samePath } from './pipeline/lib/paths.mjs';
+import { accountHome, canonicalPath, expandHome, insideStrict, isInside, safeTimestamp, samePath } from './pipeline/lib/paths.mjs';
 // `pipeline update` (commands/update.mjs installerAcceptsPrivateTmpSource) detects this import to know the installer accepts its download.
 import { TMP_ROOT_REL } from './pipeline/lib/private-tmp.mjs';
 import * as I from './pipeline/lib/installer.mjs';
@@ -145,6 +145,12 @@ function stageUnit(home, unit, ts, manifestText) {
   return staging;
 }
 
+// The manifest written through <home>/pipeline keeps the name of the version folder it lands in (see swapInPipeline).
+function withFolder(home, manifestObj) {
+  const layout = pipelineLayout(home);
+  return layout.kind === 'ours' ? { ...manifestObj, folder: path.basename(layout.dir) } : manifestObj;
+}
+
 function uniquePath(base) {
   let candidate = base;
   for (let i = 1; I.lexists(candidate); i++) candidate = `${base}-${i}`;
@@ -205,6 +211,9 @@ function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha 
   const layout = pipelineLayout(home);
   fs.mkdirSync(versionsRoot(home), { recursive: true });
   const versionDir = uniquePath(path.join(versionsRoot(home), `${(sourceSha ?? 'local').slice(0, 12)}-${ts}`));
+  // The manifest records the folder it lives in: the proof (a copy of the folder cannot carry it) that cleanup and uninstall may remove this folder (R4-B1).
+  const stagedManifest = path.join(staging, 'INSTALLED.json');
+  fs.writeFileSync(stagedManifest, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(stagedManifest, 'utf8')), folder: path.basename(versionDir) }, null, 2)}\n`);
   I.renameWithRetry(staging, versionDir);
   let backup = null;
   let published = false; // the link points at versionDir: while it does, the new folder must not be removed
@@ -412,7 +421,7 @@ function doInstall(ctx) {
       if (states.get(unit.rel) === 'same') {
         unchanged += unit.files.length;
         // The pipeline files stay, but a later unit is about to change: the manifest must say "unfinished" until the end.
-        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, manifestText, I.lexists(manifestFile));
+        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, `${JSON.stringify(withFolder(home, manifestObj), null, 2)}\n`, I.lexists(manifestFile));
         continue;
       }
       const foreign = conflicts.includes(unit.rel);
@@ -445,7 +454,7 @@ function doInstall(ctx) {
   if (settingsChanged) writeSettingsFile(current.file, merged, current.exists);
 
   // Everything is in place: mark the install complete. A byte-identical no-op run keeps its file (only the time differs).
-  const finalObj = { ...manifestObj, complete: true };
+  const finalObj = withFolder(home, { ...manifestObj, complete: true });
   // (any unit change means the manifest on disk is now the staged, incomplete copy)
   const alreadyFinal = manifest && !anyUnitChanges && I.manifestComplete(manifest)
     && isDeepStrictEqual(I.manifestWithoutTime({ ...manifest, complete: true }), I.manifestWithoutTime(finalObj));
@@ -560,7 +569,7 @@ function doUninstall(ctx) {
   const sameAsListed = (rel, sha) => { try { return I.sha256File(I.fromRel(home, rel)) === sha; } catch { return false; } };
   // A skills/ or agents/ folder that is itself a link into another home is no better: a file whose parent is not really inside this home is never read or removed (R3-B1).
   const realHome = layout.kind === 'foreign' ? canonicalPath(home) : null;
-  const outsideHome = (rel) => { try { return !isInside(fs.realpathSync.native(path.dirname(I.fromRel(home, rel))), realHome); } catch { return true; } };
+  const outsideHome = (rel) => { try { return !insideStrict(fs.realpathSync.native(path.dirname(I.fromRel(home, rel))), realHome); } catch { return true; } };
   const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
   for (const [rel, sha] of Object.entries(manifest?.files ?? {})) {
     if (throughForeignLink(rel) || (layout.kind === 'foreign' && (outsideHome(rel) || !sameAsListed(rel, sha)))) continue;

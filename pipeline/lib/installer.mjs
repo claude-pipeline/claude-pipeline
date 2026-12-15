@@ -933,8 +933,8 @@ export function markRetired(dir, now = new Date()) {
   try { writeRetiredMark(dir, now); } catch { /* the cleanup then judges it by its own age */ }
 }
 
-// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked }]. Only a real directory with a manifest in it counts as one we made; the
-// current target and anything else (a stray file, a link, a folder without INSTALLED.json) is never listed. A folder with no marker is listed with its own age
+// Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked }]. Only a real directory whose INSTALLED.json records its own folder name counts as
+// one we made (a copy of a folder, an owner's backup, records another name); the current target and anything else (a stray file, a link, a folder without that) is never listed. A folder with no marker is listed with its own age
 // (marked: false; cleanupVersions starts its clock). Nothing at all unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another
 // link, a missing one (a switch in progress on Windows) or a root that leads into another home, "the current one" cannot be told from the rest.
 export function retiredFolders(home) {
@@ -951,7 +951,9 @@ export function retiredFolders(home) {
     const dir = path.join(root, name);
     try {
       const st = fs.lstatSync(dir);
-      if (!st.isDirectory() || !fs.statSync(path.join(dir, 'INSTALLED.json')).isFile()) continue;
+      if (!st.isDirectory()) continue;
+      // A copy of a version folder carries its manifest too, so the manifest must name the folder it sits in: only the installer writes `folder` (R4-B1).
+      if (JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, '')).folder !== name) continue;
       if (samePath(canonicalPath(dir), current)) continue;
       let retiredAt = NaN;
       try { retiredAt = Date.parse(fs.readFileSync(path.join(dir, RETIRED_MARK), 'utf8').trim()); } catch { /* no marker */ }

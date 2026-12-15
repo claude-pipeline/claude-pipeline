@@ -2386,7 +2386,7 @@ function versionsHome(retired, { mtimeAgo = {} } = {}) {
   const make = (name, retiredAgo) => {
     const dir = join(root, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'INSTALLED.json'), '{}\n');
+    writeFileSync(join(dir, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
     if (retiredAgo !== null) writeFileSync(join(dir, '.retired'), `${new Date(now - retiredAgo).toISOString()}\n`);
     if (mtimeAgo[name] !== undefined) utimesSync(dir, new Date(now - mtimeAgo[name]), new Date(now - mtimeAgo[name]));
   };
@@ -2480,7 +2480,7 @@ test('#1525 cleanup does nothing unless <home>/pipeline is our link and pipeline
   const mine = scratch('cp-mine');
   mkdirSync(join(mine, 'pipeline-versions'), { recursive: true });
   mkdirSync(join(mine, 'pipeline-versions', 'mine'));
-  writeFileSync(join(mine, 'pipeline-versions', 'mine', 'INSTALLED.json'), '{}\n');
+  writeFileSync(join(mine, 'pipeline-versions', 'mine', 'INSTALLED.json'), `${JSON.stringify({ folder: 'mine' })}\n`);
   rmSync(join(mine, 'pipeline-versions'), { recursive: true });
   symlinkSync(other.root, join(mine, 'pipeline-versions'), linkKind);
   symlinkSync(join(other.root, 'older'), join(mine, 'pipeline'), linkKind);
@@ -2545,6 +2545,25 @@ test('#1525 --uninstall keeps a folder in pipeline-versions/ that carries no ret
   const u = install(home, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), ['my-backup'], 'the retired folder of ours is gone, the owner\'s copy is not');
+  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
+});
+
+// R4-B1: failure caught = the scheduled cleanup marking the owner's backup copy as retired (it holds an INSTALLED.json), after which the cleanup or the uninstall deletes it with their notes.
+test('#1525 a cleanup run does not turn an owner\'s copy of a version folder into one we may remove', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const backup = join(home, 'pipeline-versions', 'my-backup');
+  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
+  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
+  cleanupVersions(home, { scan: () => [] }); // the first run is the one that marks a folder with no marker
+  const c = cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * 24 * 60 * 60 * 1000 });
+  assert.deepEqual(c.removed.filter((n) => n === 'my-backup'), [], 'the copy is not removed');
+  assert.equal(existsSync(join(backup, '.retired')), false, 'and not marked either');
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
   assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
 });
 
@@ -2679,6 +2698,23 @@ test('#1525 the CLI still runs its command in the junction gap when its home is 
   const gap = join(home, 'gap.mjs');
   writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
   const r = run(['version'], { script: join(alias, 'pipeline', 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// R4-B4: failure caught = the same silent exit 0 when the entry path is spelled in another case (Pipeline/bin/pipeline.mjs on a case-insensitive volume, Windows or macOS).
+test('#1525 the CLI still runs its command in the junction gap when its entry path is spelled in another case', () => {
+  const home = scratch('cp-main-case');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const cased = join(home, 'Pipeline', 'bin', 'pipeline.mjs');
+  if (!existsSync(cased)) return; // a case-sensitive volume: the other spelling is a different path, nothing to prove
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: cased, lead: ['--import', gap] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });

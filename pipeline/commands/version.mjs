@@ -23,7 +23,9 @@ export function versionReport(pipelineDir) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
     const home = claudeHomeOf(pipelineDir);
     // A retained older folder run after a newer install: the stable link's manifest is the newer one's, so it cannot vouch for this folder's files (R1-B12).
-    const id = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
+    // Checked again after the read: an update between the check and the read would report the newer install for this folder (R4-B2).
+    const read = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
+    const id = read && isCurrentVersionDir(home, pipelineDir) ? read : null;
     if (id) {
       return { ok: true, version: id.stamp, base: id.base, sourceSha: id.sourceSha, complete: id.complete, modified: id.modified, missing: id.missing, extra: id.extra, ...(id.scanError.length > 0 ? { scanError: id.scanError } : {}), kind: 'installed' };
     }
