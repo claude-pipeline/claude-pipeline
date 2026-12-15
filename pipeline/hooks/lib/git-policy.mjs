@@ -2897,7 +2897,7 @@ function collectAssignments(cmds, ctx, topLevelLocal = false, level = 0, text = 
     // unless the command evaluates words in this shell or the line defines a function, which sees it, as before. Replay 11-19: `cd d && PATH=/opt/homebrew/bin:$PATH gh pr view 1` was refused)
     // (R1: only when the name is read by no other word of the line (`B=main export B` leaves B set here, and `F=b.mjs node $F` expands the $F of the line, not the prefix's), and not on a builtin whose prefix persists)
     const prefixLocal = c.argv.length > 0 && topLevelLocal && readsOnlyData(c) && !PREFIX_PERSISTS.has(baseName(c.argv[0]));
-    for (const k of Object.keys(c.env)) if (!sameValue(ctx, k, c.env[k]) && (!prefixLocal || readElsewhere(cmds, k, c))) bump(k, n);
+    for (const k of Object.keys(c.env)) if (!sameValue(ctx, k, c.env[k]) && (!prefixLocal || readElsewhere(cmds, k))) bump(k, n);
     if (c.argv.length && VAR_BUILTINS.includes(baseName(c.argv[0]))) {
       // `declare -n X=F` makes X a NAMEREF: $X reads $F at run time, while the text says "F". Unknown, like a binder.
       // Why: -L / -R / -Z / -i change the value the text gives (width cut, arithmetic): unknown too. -l / -u are applied where the value is recorded; declared
@@ -2950,8 +2950,9 @@ function bindsRunTimeName(c) {
 // R1: builtins whose prefix assignment outlives the command (bash: `B=main export B` leaves B set; POSIX mode: all the special builtins).
 const PREFIX_PERSISTS = new Set(['export', ':', 'set', 'unset', 'shift', 'return', 'exit', 'break', 'continue', 'times']);
 const wordReads = (w, k) => { for (const m of String(w).matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/g)) if (m[1] === k) return true; return false; };
-// Is $k read by a word of the line other than the value of the prefix `k=` of `own` itself?
-const readElsewhere = (cmds, k, own) => cmds.some((d) => [...d.argv, ...Object.entries(d.env ?? {}).filter(([ek]) => !(d === own && ek === k)).map(([, ev]) => ev), ...(d.redirects ?? []).map((r) => r.target ?? '')].some((w) => wordReads(w, k)));
+// Is $k read by a word of the line other than the value of a command's own `k=` prefix? (#678: that value reads the outer $k before any prefix applies, on every command that runs
+// with it for itself alone; a prefix that persists (PREFIX_PERSISTS) or sits on no command (a bare assignment) is not left out)
+const readElsewhere = (cmds, k) => cmds.some((d) => [...d.argv, ...Object.entries(d.env ?? {}).filter(([ek]) => !(ek === k && d.argv.length > 0 && !PREFIX_PERSISTS.has(baseName(d.argv[0])))).map(([, ev]) => ev), ...(d.redirects ?? []).map((r) => r.target ?? '')].some((w) => wordReads(w, k)));
 // Commands that never run a word as code, never hand a word on to another program and have no option that runs a program: the only readers of a loop `read` value that leave it as data.
 // (R1 follow-up: an allowlist. The denylist it replaces missed any code-taking command it did not name, and a copy of the value into another variable.)
 const DATA_READERS = new Set(['ps', 'kill', 'pgrep', 'cat', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'ls', 'head', 'tail', 'wc', 'cut', 'tr', 'basename', 'dirname', 'realpath', 'readlink', 'stat', 'file', 'du', 'lsof', 'cmp', 'shasum', 'sha256sum', 'md5', 'date']);

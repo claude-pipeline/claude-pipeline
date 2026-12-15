@@ -467,6 +467,15 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
     'cd /work/repo && mkdir -p .codex && printf x | PATH="$HOME/.local/bin:$PATH" codex exec hi']) {
     assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   }
+  // #678: each prefix reads the outer $PATH, so two of them on one line (`&&` or `;`) are no second assignment either (refused as "$PATH is assigned more than once")
+  for (const sep of ['&&', ';']) {
+    const cmd = `PATH=/opt/homebrew/bin:$PATH gh pr view 1 ${sep} PATH=/opt/homebrew/bin:$PATH gh pr checks 1`;
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
+  for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
   // deny controls: two real assignments still make it unknown where it is read, a prefix on a command that evaluates words here (or on a line that
   // defines a function) still counts, and a prefix PATH does not hide a push
   for (const cmd of ['PATH=/x; PATH=/y; echo $PATH | sh', 'F=a; F=b; bash $F', 'cd /work/repo && F=run.sh eval "bash $F"', 'f() { echo; }; cd /work/repo && PATH=/x:$PATH gh pr view 1']) {
