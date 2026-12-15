@@ -761,7 +761,7 @@ function noteRefusal({ out, ask, askId, session, toolUseId, home, now }) {
   try {
     if (typeof out?.refused === 'string' && out.refused !== 'spent' && ROUND_FOLLOW_UP_VARIANTS.includes(ask.variant)) {
       const clickId = clickIdOf(session, toolUseId, askId);
-      writeExclusive(clickFile(askId, clickId, 'settled', home), { v: 1, askId, clickId, outcome: 'refused', reason: out.refused, settledAt: new Date(now()).toISOString() }, home);
+      writeExclusive(clickFile(askId, clickId, 'settled', home), { v: 1, askId, clickId, outcome: 'refused', reason: out.refused, settledAt: new Date(now()).toISOString(), repo: ask.repo, prs: ask.prs, issuedAt: ask.issuedAt }, home); // repo / prs / issuedAt (#1475): whose ask it was, so a lookup for another PR can pass it by once the ask JSON is gone
     }
   } catch { /* the refusal is still returned */ }
   return out;
@@ -1235,6 +1235,10 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
         const m = SETTLED_RE.exec(name);
         if (m === null || m[1] !== id || names.includes(`${id}.${m[2]}.pending`)) continue;
         const r = readSmallJson(path.join(asksDir(home), name));
+        // #1475: a refusal that names another repo or PR (all three fields well formed) is that ask's, not this lookup's; one that lacks them (an older install's) or has them malformed still counts
+        const v = r.state === 'ok' && isObj(r.value) ? r.value : {};
+        if (typeof v.repo === 'string' && typeof v.issuedAt === 'string' && Array.isArray(v.prs) && v.prs.length > 0 && v.prs.every(Number.isInteger)
+          && (!v.prs.includes(pr) || !sameRepo({ recorded: v.repo, recordedAt: v.issuedAt, current: key, moves: recorded }))) continue;
         let ms = isObj(r.value) ? isoMs(r.value.settledAt) : NaN;
         if (!Number.isFinite(ms)) { try { ms = lstatSync(path.join(asksDir(home), name)).mtimeMs; } catch { ms = nowMs; } }
         if (live(ms) && (evidence === null || ms > evidence)) evidence = ms;
