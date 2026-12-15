@@ -280,6 +280,8 @@ test('#1421: an expanding heredoc that runs only AFTER the gh read does not make
   assert.equal(decide(heredoc('notes', '') + gh + '\n' + later), 'allow', 'newline');
   assert.equal(decide(heredoc('notes', '') + gh + '; ' + later), 'allow', ';');
   assert.equal(decide(heredoc('notes', '') + gh + ' && ' + later), 'allow', '&&');
+  // (#1421 R2: a diagnostic on the right of `||` starts only after gh has exited, so it cannot change the body gh read)
+  assert.equal(decide(heredoc('notes', '') + gh + ' || cat >&2 <<END\nComment failed for $USER\nEND\n'), 'allow', '||');
   // catches: skipping the body-file read whenever a later heredoc is present: a marker split over a printf and a plain heredoc append is on no line of the command,
   // so only the rebuilt file holds it (the harmless suffix is the allow control)
   const split = (suffix) => `printf 'claude-pipeline:review-' > ${BF}\ncat >> ${BF} <<EOF\n${suffix}\nEOF\n`;
@@ -301,6 +303,9 @@ test('#1421: an expanding heredoc that can run BEFORE the gh read keeps the body
   assert.equal(decide(heredoc('plain') + gh + ' | cat <<END\n$USER\nEND\n'), 'deny', 'pipeline with gh');
   assert.equal(decide(heredoc('plain') + '{ ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n} &\n'), 'deny', 'backgrounded group');
   assert.equal(decide(heredoc('plain') + '( ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n)\n'), 'deny', 'subshell');
+  // catches: reading `||` as proof of order in both directions: an expanding rewrite on the left of `||` runs before gh, so it still refuses
+  assert.equal(decide(heredoc('plain', '') + 'cat > ' + BF + ' <<END || true\nhi $USER\nEND\n' + gh), 'deny', 'expanding write with || true, then gh');
+  assert.equal(decide(heredoc('plain', '') + 'false || cat > ' + BF + ' <<END\n$USER\nEND\n' + gh), 'deny', '|| write before gh');
   // catches: a heredoc on a group closer or on `fi` / `esac` (the shell feeds it to the whole group before its commands run, but the parser lists it after gh)
   assert.equal(decide('{ cat > ' + BF + '; ' + gh + '; } <<END\n$USER\nEND\n'), 'deny', 'heredoc on a group closer');
   assert.equal(decide('if true; then cat > ' + BF + '; ' + gh + '; fi <<END\n$USER\nEND\n'), 'deny', 'heredoc on fi');
