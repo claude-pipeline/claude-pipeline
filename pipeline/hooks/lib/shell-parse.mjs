@@ -3379,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -3729,8 +3729,9 @@ class Parser {
         endSeg(this.i);
         if (nx !== '|') this.markClosedOut(closed);
         if (closed !== undefined) { this.pipeStart = Math.min(this.lastClosePS, this.pipeStart); if (nx !== '|') { this.pipeHead = Math.min(this.lastClosePH, this.pipeHead); this.pipeLead = this.lastClosePL; } }
-        if (nx !== '|' && closed !== undefined && pl) pl.bad = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
-        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = true; } // (#662)
+        if (nx !== '|' && closed !== undefined && pl) pl.bad = pl.unplaced = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
+        if (nx !== '|' && closedSeg) closedSeg.pipedAfter = true; // (#1366: this stage feeds a later one, see plLast)
+        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) { pl.bad = true; if (pl.segs.length) pl.segs[pl.segs.length - 1].pipedAfter = true; } } // (#662; #1366 R1-F1: a `|` after a word-less group or glob word still feeds a later stage from the pipeline's last one)
         if (nx !== '|') this.markPipe(this.pipeHead); // (#352 R11-F1: the stage before a `|` ran in a subshell, whatever stage comes after it)
         if (nx === '|') { lastSep = '||'; this.i += 2; }
         else if (nx === '&') { lastSep = '|'; this.i += 2; }
@@ -3860,7 +3861,24 @@ class Parser {
   // (#662: the pipeline record, on the command of the LAST stage: pipeRec = { from: the ctx.out index where the pipeline began (its first stage's substitutions are inside), stages: the commands each stage emitted, ops: the operators as written
   // (`|` or `|&`), wrapped: a stage had a wrapper stripped (command / env / nohup / exec / time ...), pending: false }. Attached once the pipeline has closed and every stage is finished. None when the parser cannot tell: a stage waiting for
   // a heredoc, a group / subshell stage, a last stage that emitted anything but one command. Not enumerable.)
+  // (#1366: the command of the LAST stage of a pipeline whose earlier stages the pipeline record cannot place (a group or subshell stage in front: `(a; b) | git grep …`): pipeLast = true. Only the order of the stages is
+  // unknown there, never what follows the last stage: it is a stage that no `|` / `|&` came after (pipedAfter), alone in its pipeline (it emitted one command), with no heredoc or subshell tail or loop closer behind the record (unplaced).
+  // The last stage prints on the shell's own stdout; the unplaced stages before it only feed it. Not enumerable; pipeRec stays the proof of a fully placed pipeline.)
+  plLast(pl) {
+    if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
+    const last = pl.segs[pl.segs.length - 1];
+    if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
+    // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
+    // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
+    // R6-B1: the letters anywhere, no word boundary: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`); removing one never splits these letters)
+    this.ctx.hasCoproc ??= /coproc/.test((this.ctx.rootSrc ?? '').replace(/\\\r?\n/g, ''));
+    if (this.ctx.hasCoproc) return;
+    const c = this.ctx.out[last.span[0]];
+    if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });
+  }
+
   plDone(pl) {
+    this.plLast(pl);
     if (pl.attached || !pl.closed || pl.bad || pl.segs.length < 2 || pl.ops.length !== pl.segs.length - 1) return;
     if (!pl.segs.every((x) => x.span !== undefined && x.pending === 0 && !x.pipeOut && !x.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')')))) return;
     const last = pl.segs[pl.segs.length - 1];

@@ -4477,8 +4477,8 @@ const foregroundWrapped = (c) => {
   }
   return stripped > 0 && w.length === c.argv.length && w.every((x, i) => x === c.argv[i]);
 };
-// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`)
-const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || c.pipeRec === undefined);
+// #1361: a command that starts a pipeline (`git … | (sh)`: the `(` resets the next command's separator, so the separator test above misses it) or is a middle stage the parser cannot place (`pipe` is set on every stage, the last too: the last stage of a clean pipeline carries `pipeRec`, and #1366 the last stage after a group or subshell stage the record cannot place carries `pipeLast`: no `|` came after it)
+const pipesOut = (c) => c.pipe === true && (c.sep !== '|' || (c.pipeRec === undefined && c.pipeLast !== true));
 // #1345: every stage after `c` in its pipeline is a consumer that cannot run its input as a program or write it to a file, so what `c` prints ends on the terminal. A small exact list: wc, head, tail (they only read their operands), uniq with letter flags only (its
 // second operand is a file it writes); NOT sort (--compress-program), grep, xargs, tee, sh, env, awk, sed. Read from the parser's own pipeline record (pipeRec: every stage, plain `|` only, one command per later stage), so a substitution, group or
 // wrapper in a later stage leaves the record without it and the answer false. A redirect, an assignment, a wrapper or a background flag on a consumer disqualifies it.
@@ -4531,11 +4531,12 @@ const SIDE_CHANNEL_HEADS = new Set(['exec', 'mkfifo', 'mknod', 'coproc', ...NAME
 const finishedBefore = (cmds, at) => {
   const NO = () => false;
   const g = cmds[at];
-  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape) || cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')')) return NO;
+  if (!g || cmds.truncated || cmds.ctlBroken || !Array.isArray(cmds.shape)) return NO;
   if (cmds.some((d) => d.bg === true || d.maybeBg === true || d.sep === '&' || (d !== g && d.spawn === true) || d.wrapperOuts?.length || SIDE_CHANNEL_HEADS.has(baseOf(d.argv[0] ?? '')) || /[$`*?[]/.test(d.argv[0] ?? '') || (d.up ?? []).some((u) => u.psub === true || u.co === true))) return NO;
   const top = cmds.filter((d) => (d.depth ?? 0) === 0);
   const ta = top.indexOf(g);
   if (ta < 0 || (g.up?.length ?? 0) > 0) return NO;
+  if (cmds.shape.some((e) => e.kind !== '(' && e.kind !== ')' && !(e.at > ta))) return NO; // (#1404 R1-B2: a brace group, `if`, loop or branch that opens at git or before it keeps the whole-line answer; one that opens only after git (`…; if test -s f; then …; fi`) cannot make an earlier command run again)
   const units = [];
   for (let k = 0, e = 0; k <= ta;) {
     const open = cmds.shape[e];
@@ -4562,7 +4563,8 @@ const finishedBefore = (cmds, at) => {
     let b = u;
     while (b + 1 <= ug && units[b + 1].lead === '|') b += 1;
     if (b >= ug) return false; // (git is a stage of the pipeline)
-    for (let x = b + 1; x <= ug; x += 1) if (!JOIN_ENDS.includes(units[x].lead)) return false;
+    // (#1404: between the runner's pipeline and git, a later pipeline of its own is complete before git starts, however many pipes it has: a `|` there joins two stages of THAT pipeline, which a list separator then ends. Git's own join must be a list separator: a `|` into git, whatever feeds it, keeps the line-wide answer)
+    for (let x = b + 1; x <= ug; x += 1) if (!(x < ug ? [...JOIN_ENDS, '|'] : JOIN_ENDS).includes(units[x].lead)) return false;
     return top.slice(units[a].from, units[b].to + 1).every((d) => d.bg !== true && d.maybeBg !== true && d.wrapped !== true && d.spawn !== true && !(d.wrapperOuts?.length) && !Object.values(d.ctl ?? {}).some(Boolean) && (d.up ?? []).every((x) => x.kind === 'sub') && (d.grp?.length ?? 0) <= 1);
   };
 };
