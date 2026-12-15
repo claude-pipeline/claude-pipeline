@@ -573,3 +573,4 @@ full record.
 - 2026-12-15 · #1497 · Guard: three everyday false refusals fixed (#810 #678 #842) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1420 runs (464 high)
 - 2026-12-15 · #1483 · Files guard: stop lookups after the time limit, PATH-run script startup env, pin benign shapes (#1033 #1085 #746) · risk high · rounds 5 · arbiter 5 (opus 4) · awaiting-owner-merge · Codex 7d: 1414 runs (463 high)
 - 2026-12-15 · #1501 · Guard: ls -lt on Codex session logs and pipeline db-refs --help are no longer refused (#685 #649) · risk high · rounds 4 · arbiter 4 (opus 3) · awaiting-owner-merge · Codex 7d: 1415 runs (464 high)
+- 2026-12-15 · #1504 · Review publish: a retry adopts its own re-posted triage comment instead of failing stale (#1469) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1415 runs (464 high)
