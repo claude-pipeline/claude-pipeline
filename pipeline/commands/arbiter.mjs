@@ -21,7 +21,7 @@ import { BRIEFS, BRIEF_FIX_VERIFY, BRIEF_FULL, OPUS_PREFIX, acceptedEfforts, cou
 import { applyPostMaxDefault } from '../lib/triage.mjs';
 import { assessRisk, regressionOnlyFor, reviewLane, riskHits, sensitiveSidePaths, threatModelsFor, trustedBase } from '../lib/risk.mjs';
 import { claudeCodeStatus } from '../lib/claude-code-version.mjs';
-import { floorBypass, floorOutput, judgeAndPublish } from '../lib/floor-proof.mjs';
+import { floorBypass, floorOutput, judgeAndPublish, judgeFloor } from '../lib/floor-proof.mjs';
 import { MIN_OPUS, checkOpusModels, readFloor, readReviewGate } from '../lib/model-floor.mjs';
 import { seamFlag } from '../lib/proc.mjs';
 import { STATE_VERSION_OUT_OF_MODEL, STATE_VERSION_SAME_ON_BASE, saveState, stateNeedsOutOfModelVersion, stateNeedsSameOnBaseVersion, updateItems, withStateVersion } from '../lib/state.mjs';
@@ -894,7 +894,9 @@ async function applyLocked({ n, agentId, givenTag, askedModel, askedEffort, maxA
 
   // The transcript ends in a temporary API failure of the model provider (a synthetic server_error / rate_limit / overloaded line, nothing else wrong): the arbiter never answered,
   // so nothing is ruled, parked or counted. Only the failure is saved; a plain `needed` and a new arbiter call (after the back-off in `retry`) answer the round.
-  if (proof.transientApiError) {
+  // Unless a real turn already ran on a Fable below the floor (judged read-only here): that is no outage to wait out, the normal path below answers stale-model with restartRequired.
+  const belowFloor = proof.transientApiError ? judgeFloor({ models: proof.models, claudeCodeVersions: proof.claudeCodeVersions ?? [], env }) : null;
+  if (proof.transientApiError && !(belowFloor.applies === true && belowFloor.ok === false)) {
     const detail = [proof.transientApiError.error, proof.transientApiError.apiErrorStatus].filter((x) => x !== null).join(' ');
     failApply('transient-api-error', `the arbiter transcript ends in a temporary API error (${detail || 'api error'}) on line ${proof.transientApiError.line}: nothing was ruled`,
       `run \`arbiter needed --round ${n}\` and the arbiter again after the back-off in retry.backoffSeconds; this never parks the PR`,

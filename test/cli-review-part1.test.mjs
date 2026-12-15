@@ -1029,6 +1029,18 @@ test('arbiter apply: a mid-run API error that is not temporary, or a wrong model
   }
 });
 
+// Failure caught: a trailing outage on a transcript whose real turns ran on a Fable below the floor answered transient-api-error, so the review retried in the same stale terminal three times instead of being told to restart.
+test('arbiter apply: a temporary API error after a turn on a Fable below the floor is stale-model (restartRequired), not transient-api-error', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const old = { type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: OLD_FABLE, id: 'msg_old', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } };
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest, {}, { before: [old] }) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.error, 'stale-model');
+  assert.equal(r.json.restartRequired, true);
+  assert.equal(r.json.retry, undefined);
+});
+
 // Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.
 test('arbiter apply: only a temporary API error is transient-api-error; a wrong model or any other synthetic line keeps the model-proof refusal', (t) => {
   const cases = [
