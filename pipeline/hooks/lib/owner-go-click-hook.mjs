@@ -41,6 +41,8 @@ function pendingLine(p) {
     const all = runs.length > 1 ? `${runs.slice(0, -1).join(', ')} and ${runs[runs.length - 1]}` : runs[0];
     return all ? `${said}: if the owner chose to approve, run ${all} now (one per PR the owner ticked; a PR that was not ticked is refused); if they chose not to, stop: nothing is approved` : said;
   }
+  // #1437: Claude's pick of Not yet puts it first as "Not yet (Recommended)": name the labels, as the word "Not yet" alone does not say which label is the decline
+  if (p?.kind === 'merge' && p.variant === 'merge-v2-claude-not-yet') return prs.length ? `${said}: if the owner chose "Merge", run P merge --pr ${prs[0]} --owner-go now; if they chose "Not yet (Recommended)", stop: nothing is approved` : said;
   if (p?.kind === 'merge') return prs.length ? `${said}: if the owner chose to approve, run P merge --pr ${prs[0]} --owner-go now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'live-db') return `${said} (live-database go): if the owner chose to apply, call the Supabase write (apply_migration or execute_sql) with exactly the SQL shown now, the guard verifies the click then; if they chose not to, stop: nothing is applied`;
   if (p?.kind === 'round' && ROUND_FOLLOW_UP_VARIANTS.includes(p.variant)) {

@@ -84,22 +84,42 @@ export const dialogSha256 = (q) => { const c = canonicalDialog(q); return c === 
 const MERGE_WHY = 'Recommended: the merge dry run found nothing blocking this head (the PR is open, the CI checks the pipeline requires are satisfied, it has no blocking label, and no pipeline pause or rollback issue is open).';
 const mergeNotYet = () => ({ label: 'Not yet', description: 'Do not merge now. Nothing is recorded; I will ask again when it is ready.' }); // (a fresh object per call: nothing a caller does to the parts may reach the other dialog)
 const mergeApprove = (pr) => `Approve exactly what is shown above for #${pr}, the same as typing "merge".`;
+// #1437 Claude's own pick on the merge dialog (`merge --dry-run --owner-go --ask --recommend merge|not-yet --why ...`): `pick` is the word the one recommendation row (`Claude recommends <pick> because <why>.`, directly above the binding closing
+// block) must name, `row` whether the dialog carries it ('none' = never: the legacy dialog and the pipeline's own; 'optional': merge-v2-recommended may add it when the pick is Merge; 'required'). The pick variants carry no fixed why: the
+// row is the only reason shown, because the pipeline made no recommendation there (or Claude's differs). A click on "Merge (Recommended)" maps to the answer "Merge" maps to; "Not yet (Recommended)" records nothing.
 const MERGE_VARIANTS = Object.freeze({
-  'merge-v1': { options: (pr) => [mergeNotYet(), { label: 'Merge', description: mergeApprove(pr) }], actions: { 'Not yet': null, Merge: 'merge' } },
+  'merge-v1': { options: (pr) => [mergeNotYet(), { label: 'Merge', description: mergeApprove(pr) }], actions: { 'Not yet': null, Merge: 'merge' }, pick: null, row: 'none' },
   'merge-v2-recommended': {
     options: (pr) => [{ label: 'Merge (Recommended)', description: `${MERGE_WHY} ${mergeApprove(pr)}` }, mergeNotYet()],
-    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null },
+    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null }, pick: 'merge', row: 'optional',
+  },
+  'merge-v2-claude-merge': {
+    options: (pr) => [{ label: 'Merge (Recommended)', description: mergeApprove(pr) }, mergeNotYet()],
+    actions: { 'Merge (Recommended)': 'merge', 'Not yet': null }, pick: 'merge', row: 'required',
+  },
+  'merge-v2-claude-not-yet': {
+    options: (pr) => [{ label: 'Not yet (Recommended)', description: mergeNotYet().description }, { label: 'Merge', description: mergeApprove(pr) }],
+    actions: { 'Not yet (Recommended)': null, Merge: 'merge' }, pick: 'not yet', row: 'required',
   },
 });
+// The dialog Claude's pick issues, by the dialog the pipeline would have issued (`base`): merge over merge-v2-recommended keeps that dialog (only the row is added).
+export const MERGE_PICKS = Object.freeze(['merge', 'not-yet']);
+export const MERGE_PICK_VARIANTS = Object.freeze({
+  'merge-v1': Object.freeze({ merge: 'merge-v2-claude-merge', 'not-yet': 'merge-v2-claude-not-yet' }),
+  'merge-v2-recommended': Object.freeze({ merge: 'merge-v2-recommended', 'not-yet': 'merge-v2-claude-not-yet' }),
+});
+export const MERGE_PICK_WORDS = Object.freeze({ merge: 'merge', 'not-yet': 'not yet' });
 export const MERGE_VARIANT_IDS = Object.freeze(Object.keys(MERGE_VARIANTS));
 export const MERGE_VARIANT_LEGACY = 'merge-v1';
 const MERGE_V2_IDS = Object.freeze(MERGE_VARIANT_IDS.filter((id) => id !== MERGE_VARIANT_LEGACY));
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
-export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY }) {
+// `row` (#1437): Claude's one recommendation row, put above the closing block; the closing itself stays exactly as given and last.
+export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY, row }) {
   if (typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
   const v = MERGE_VARIANTS[variant];
+  if (row !== undefined && (v.pick === null || typeof row !== 'string')) return null;
   return {
-    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: closing,
+    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: row === undefined ? closing : `${row}\n${closing}`,
     options: v.options(pr), actions: structuredClone(v.actions),
     ...(variant === MERGE_VARIANT_LEGACY ? {} : { variant }),
   };
@@ -293,7 +313,17 @@ function installedParts(ask, home) {
   const title = head.slice(0, -suffix.length);
   const block = q.slice(cut + 2);
   const one = (re) => { const m = re.exec(title); return m ? Number(m[1]) : null; };
-  if (ask.kind === 'merge') { const pr = one(/^Merge #(\d{1,6})\?$/); return pr === null ? null : mergeAsk({ repo: ask.repo, pr, closing: block, variant: ask.variant ?? MERGE_VARIANT_LEGACY }); }
+  if (ask.kind === 'merge') {
+    const pr = one(/^Merge #(\d{1,6})\?$/);
+    const variant = ask.variant ?? MERGE_VARIANT_LEGACY;
+    if (pr === null || typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
+    // Claude's recommendation row (#1437) is installed text too: at most one, the FIRST line of the block, naming the variant's own pick; the rest of the block is the closing, unchanged. The legacy dialog never carries one, the pick dialogs always.
+    const lines = block.split('\n');
+    const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
+    const v = MERGE_VARIANTS[variant];
+    if (rows.length > 1 || (rows.length === 1 && (v.pick === null || lines[0] !== rows[0] || !new RegExp(`^${RECOMMENDS}${v.pick} because [\\x20-\\x7e]+\\.$`).test(rows[0]))) || (rows.length === 0 && v.row === 'required')) return null;
+    return mergeAsk({ repo: ask.repo, pr, closing: rows.length === 1 ? lines.slice(1).join('\n') : block, variant, ...(rows.length === 1 ? { row: rows[0] } : {}) });
+  }
   if (ask.kind === 'round') { const pr = one(/^One more review round for #(\d{1,6})\?$/); return pr === null ? null : roundAsk({ repo: ask.repo, pr, line: block, variant: ask.variant ?? ROUND_VARIANT_LEGACY }); }
   if (ask.kind === 'ruling') {
     const pr = one(/^Your ruling on #(\d{1,6})\?$/);

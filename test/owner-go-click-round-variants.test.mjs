@@ -468,6 +468,10 @@ test('hook lines: a Follow-up instruction says it is no grant and names defer-fi
   assert.doesNotMatch(pend('round-v2-chosen'), /defer-fixes/);
   assert.match(pend('round-v2-chosen'), /"Yes, one more round \(your choice\)".*"No, stop and park"/);
   assert.equal(pend(undefined), pend('round-v2-extra-round'), 'legacy and the extra-round variant keep today\'s wording');
+  // #1437: the merge dialog that puts Not yet (Recommended) first names its labels (the plain "Not yet" wording would leave the controller guessing which label declines)
+  const pendMerge = (variant) => clickLine({ pending: { askId: 'ask-000000000000', clickId: 'c', kind: 'merge', repo: REPO, prs: [58], ...(variant ? { variant } : {}) } });
+  assert.match(pendMerge('merge-v2-claude-not-yet'), /"Merge", run P merge --pr 58 --owner-go now; if they chose "Not yet \(Recommended\)", stop/);
+  assert.equal(pendMerge('merge-v2-claude-merge'), pendMerge(undefined), 'the other merge dialogs keep today\'s wording');
 });
 
 test('roundDialogVariant and the lever: the first option follows the summary\'s recommendation (a blocking loop wins, no recommendation and no loop is legacy); only the exact value "legacy" narrows', () => {
@@ -747,16 +751,18 @@ test('a ruling ask issued by the code before the variants (the literal from 4bcf
 });
 
 // ---- 10 the merge dialog's variants (cp #1172) -------------------------------------------------------------------------------------------------
-const mergeParts = (variant) => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO), variant });
+const mergeParts = (variant, row) => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO), variant, ...(row === undefined ? {} : { row }) });
 const mergeShape = (p) => sha(JSON.stringify({ header: p.header, options: p.options, actions: p.actions }));
 const MERGE_PINNED = {
   'merge-v1': '2a32b8bb8709e6d685927df05e86ea3778ddd61bb843b4f2a75cd7f928d0dc27', // (hashed from the literal text of the dialog as shipped before the variants, never from the builder's output)
   'merge-v2-recommended': '2ba60ccb27830983e80c184835073e698f7cf7582f257f2a858ff9d7dec24892',
+  'merge-v2-claude-merge': '6fcbe1730e673393762af5d7d9a418713fdb6a54b910f1c17dbafccf08f1eb53',
+  'merge-v2-claude-not-yet': 'b7bb6be774cfd24a3af0d237e9b4270f22b880d22dbd9b7b8a6b125051453930',
 };
 
 test('the merge variants are immutable: a pinned sha256 per id, the legacy dialog keeps Not yet first with no variant key, the recommended one has Merge (Recommended) first with its fixed why', () => {
   // failure caught: a reworded label / description / answer under a merge id that asks already carry, or a legacy dialog that drifts (every merge ask already issued would then fail to verify after `pipeline update`)
-  assert.deepEqual(MERGE_VARIANT_IDS, ['merge-v1', 'merge-v2-recommended']);
+  assert.deepEqual(MERGE_VARIANT_IDS, ['merge-v1', 'merge-v2-recommended', 'merge-v2-claude-merge', 'merge-v2-claude-not-yet']);
   assert.deepEqual(Object.fromEntries(MERGE_VARIANT_IDS.map((id) => [id, mergeShape(mergeParts(id))])), MERGE_PINNED);
   assert.equal(mergeShape(mergeParts(undefined)), MERGE_PINNED['merge-v1'], 'no variant = the legacy dialog');
   assert.equal(Object.hasOwn(mergeParts(undefined), 'variant'), false);
@@ -801,6 +807,47 @@ test('a forged recommended merge ask is refused: altered description, another ac
   assert.equal(invalid(forged(t, rec, { v: 1 })).ok, false, 'the v2 dialog as a legacy ask');
   assert.equal(invalid(forged(t, rec, { v: 2, variant: 'round-v2-extra-round' })).ok, false, 'a round id on a merge ask');
   assert.equal(invalid(forged(t, rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1'], line: rulingRequest(58, ['R1-B1'], REPO, 'c0ffee000000') }), { v: 2, variant: 'merge-v2-recommended' })).ok, false, 'a merge id on a ruling ask');
+});
+
+const ROW_MERGE = 'Claude recommends merge because the Rulings were checked against the code.';
+const ROW_NOT_YET = 'Claude recommends not yet because one ruling still needs the owner.';
+test('#1437 Claude\'s pick on the merge dialog: Merge (Recommended) records what Merge records, Not yet (Recommended) records nothing, the row sits above a closing that stays last and byte-identical', async (t) => {
+  // failure caught: a recommended label that maps to another answer than its plain twin (an owner who clicks "Not yet (Recommended)" merging, or "Merge (Recommended)" recording nothing), or a row that moves the closing so the hook binds another request
+  const want = (await world(t, { parts: mergeParts(undefined), answer: 'Merge' }).click()).recorded;
+  for (const [variant, row, label] of [['merge-v2-claude-merge', ROW_MERGE, 'Merge (Recommended)'], ['merge-v2-recommended', ROW_MERGE, 'Merge (Recommended)'], ['merge-v2-claude-not-yet', ROW_NOT_YET, 'Merge']]) {
+    const w = world(t, { parts: mergeParts(variant, row), answer: label });
+    assert.equal(mergeParts(variant, row).block, `${row}\n${mergeRequest(58, HEAD, ITEMS, REPO)}`, 'the row first, the closing unchanged and last');
+    const got = (await w.click()).recorded;
+    assert.deepEqual([got.prs, got.requests, got.prompt, got.via], [want.prs, want.requests, want.prompt, 'ask'], `${variant} ${label}`);
+    assert.equal(got.ask.variant, variant);
+  }
+  const no = world(t, { parts: mergeParts('merge-v2-claude-not-yet', ROW_NOT_YET), answer: 'Not yet (Recommended)' });
+  assert.equal((await no.click()).recorded ?? null, null);
+  assert.deepEqual(no.records(), []);
+  assert.equal(no.gap(), 'none');
+  const first = (v) => mergeParts(v, v === 'merge-v2-claude-not-yet' ? ROW_NOT_YET : ROW_MERGE).options[0].label;
+  assert.deepEqual(['merge-v2-claude-merge', 'merge-v2-claude-not-yet'].map(first), ['Merge (Recommended)', 'Not yet (Recommended)']);
+});
+
+test('#1437 a merge ask with a recommendation row is verified: required on the pick variants, optional on merge-v2-recommended, never on the legacy dialog; first line only, once, naming the variant\'s own pick', (t) => {
+  // failure caught: a dialog whose first button says one thing and whose row says another (a "Not yet (Recommended)" under a row recommending merge), or a row smuggled into the legacy dialog or onto a later line of the closing
+  const ok = (variant, row) => invalid(forged(t, mergeParts(variant, row), { v: 2, variant })).ok;
+  assert.equal(ok('merge-v2-claude-merge', ROW_MERGE), true);
+  assert.equal(ok('merge-v2-claude-not-yet', ROW_NOT_YET), true);
+  assert.equal(ok('merge-v2-recommended', ROW_MERGE), true, 'the pipeline\'s own recommended dialog may add the row');
+  assert.equal(ok('merge-v2-recommended', undefined), true);
+  assert.equal(ok('merge-v2-claude-merge', undefined), false, 'a pick variant without its row');
+  assert.equal(ok('merge-v2-claude-not-yet', ROW_MERGE), false, 'a row recommending merge under Not yet (Recommended)');
+  assert.equal(ok('merge-v2-claude-merge', ROW_NOT_YET), false);
+  assert.equal(ok('merge-v2-recommended', ROW_NOT_YET), false);
+  assert.equal(invalid(forged(t, mergeParts(undefined), true)).ok, true);
+  assert.equal(mergeParts(undefined, ROW_MERGE), null, 'the legacy dialog takes no row');
+  const lateRow = { ...mergeParts('merge-v2-claude-merge'), block: `${mergeRequest(58, HEAD, ITEMS, REPO)}\n${ROW_MERGE}` };
+  assert.equal(invalid(forged(t, lateRow, { v: 2, variant: 'merge-v2-claude-merge' })).ok, false, 'a row below the closing');
+  const twice = { ...mergeParts('merge-v2-claude-merge', ROW_MERGE), block: `${ROW_MERGE}\n${ROW_MERGE}\n${mergeRequest(58, HEAD, ITEMS, REPO)}` };
+  assert.equal(invalid(forged(t, twice, { v: 2, variant: 'merge-v2-claude-merge' })).ok, false, 'two rows');
+  const rec = mergeParts('merge-v2-claude-not-yet', ROW_NOT_YET);
+  assert.equal(invalid(forged(t, { ...rec, actions: { 'Not yet (Recommended)': 'merge', Merge: null } }, { v: 2, variant: 'merge-v2-claude-not-yet' })).ok, false, 'approve and decline swapped');
 });
 
 test('a legacy merge ask (v 1, no variant key, the dialog as shipped before the variants) still verifies and its Merge click approves', async (t) => {
