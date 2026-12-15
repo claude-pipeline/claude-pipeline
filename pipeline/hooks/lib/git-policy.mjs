@@ -425,7 +425,7 @@ function checkRefspec(spec, dir, gitDir, ctx) {
   }
   if (dst === 'HEAD' || dst === '@') {
     const { branch: b } = effectiveBranch(dir, gitDir, ctx);
-    if (b === null) return deny('cannot determine the current branch for `git push … HEAD`, so it cannot be verified. Name the destination branch explicitly. A common cause: a branch switch earlier on the line that is not joined by `&&` (it may have failed, so the branch is unknown): join it with `&&`, or add `|| exit 1` after it.' + checkoutHint(ctx));
+    if (b === null) return deny('cannot determine the current branch for `git push … HEAD`, so it cannot be verified. Name the destination branch explicitly. A common cause: a branch switch earlier on the line that is not joined by `&&` (it may have failed, so the branch is unknown): chain every command from the switch through the push with `&&`, or add `|| exit 1` right after the switch.' + checkoutHint(ctx));
     dst = b;
   }
   if (isProtectedBranch(dst)) return deny(`pushing to ${dst} is blocked. Push an agent/<slug> branch and open a PR; the owner merges.`);
@@ -578,7 +578,7 @@ function pushReading(args, dir, gitDir, ctx, configs) {
     // push.default=upstream (or a branch created from origin/main) can send agent/x to main: ask git where it goes
     const dest = overridden ? (b === null ? null : pushDestOf(dir, gitDir, ctx, b)) : pushDestOf(dir, gitDir, ctx);
     if (dest !== null && isProtectedRef(dest)) return deny(`a bare \`git push\` here would update ${dest} (the branch's push destination). Push explicitly: git push -u origin HEAD:agent/<slug>.`);
-    if (b === null) return deny('cannot determine the current branch (detached HEAD, switched to an unknown ref earlier on the line, or not a repository), so a push with no refspec cannot be verified. A common cause: a branch switch earlier on the line that is not joined by `&&` (it may have failed): join it with `&&`, or add `|| exit 1` after it. Or name the branch: `git push -u origin agent/<slug>`.' + checkoutHint(ctx));
+    if (b === null) return deny('cannot determine the current branch (detached HEAD, switched to an unknown ref earlier on the line, or not a repository), so a push with no refspec cannot be verified. A common cause: a branch switch earlier on the line that is not joined by `&&` (it may have failed): chain every command from the switch through the push with `&&`, or add `|| exit 1` right after the switch. Or name the branch: `git push -u origin agent/<slug>`.' + checkoutHint(ctx));
     if (isProtectedBranch(b)) return deny(`this checkout is on ${b}; a push with no refspec would push it. Switch to an agent/<slug> branch.`);
     return null;
   }

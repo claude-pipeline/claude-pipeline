@@ -202,13 +202,13 @@ test('docker psql: the file read is bounded and the redirect must be the one lit
   ]) mustRefuse(line);
 });
 
-// Catches: an agent's habitual `2>&1` after the file form costing a refused call (the `-c` form already passes with it); a descriptor duplicate cannot change what psql reads, a write to a file can.
+// Catches: an agent's habitual `2>&1` after the file form costing a refused call (the `-c` form already passes with it); a descriptor duplicate cannot change what psql reads, a write to a file can (a file named `&1` spelled in ANSI-C quoting included).
 test('docker psql file form: descriptor duplicates onto stdout/stderr pass next to the one `<`; any redirect that writes a file stays refused', () => {
   dockerConfig(null);
   sql(GOOD_FILE);
   const D = 'docker exec -i supabase_db_x psql -X -f -';
   for (const line of [`${D} < t.sql 2>&1`, `${D} 2>&1 < t.sql`, `${D} < t.sql >&2`, `${D} < t.sql 1>&2`]) mustAllow(line);
-  for (const line of [`${D} < t.sql 2>&1 > out.txt`, `${D} < t.sql &> x`, `${D} < t.sql 2> t.sql`, `${D} < t.sql 0>&1`, `${D} < t.sql 2>&3`, `${D} 2>&1`]) mustRefuse(line);
+  for (const line of [`${D} < t.sql 2>&1 > out.txt`, `${D} < t.sql &> x`, `${D} < t.sql 2> t.sql`, `${D} < t.sql 0>&1`, `${D} < t.sql 2>&3`, `${D} 2>&1`, `${D} < t.sql >& $'\\x261'`]) mustRefuse(line);
 });
 
 // Catches: a docker psql that is pointed anywhere but the local container's own server, or that changes what runs in the container.
