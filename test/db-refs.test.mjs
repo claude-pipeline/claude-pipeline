@@ -438,6 +438,16 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - -S0xabc -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - --author='A <a@b>' -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip tag -a -F - -u0xabc -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    // R4-B1 of #1528: ONE shape before `--`: flag-only letters, optionally ending in the attached-value letter with its value (commit S / u, tag u)
+    "git -c commit.cleanup=strip commit -F - -sS0xabc -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -S -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -u -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -uno -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -su -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -asS0xabc -- README.md <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -a -F - -au0xabc -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - -u0xabc -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - -sa -- v1 <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "EDITOR=/usr/bin/vim git commit 'Release Notes.md' -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "GIT_EDITOR='sh -s' git constructor --short <<'MSG'\nDocument pipeline db-refs set\nMSG", // R1-B3: an Object.prototype name is no subcommand and must not crash the flag table
@@ -568,6 +578,11 @@ test('guard (#1265 #1283): a search or message that only names db-refs / protect
     "git -c commit.cleanup=strip commit -F - --no-xyz <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     // R1-B1 of #1528: on the -c path a run-time word AFTER -F - may be --no-file / --edit too
     "git -c commit.cleanup=strip commit -F - \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -m -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -F -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip commit -F - -sF -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -a -F - -u -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
+    "git -c commit.cleanup=strip tag -F - -au -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit -F - --author -- \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG", // R2-B1: a value-taking option right before `--` takes it as its value
     "git -c commit.cleanup=strip commit -F - --no-status \"$M\" <<'MSG'\nDocument pipeline db-refs set x\nMSG",
     "git -c commit.cleanup=strip commit --no-status \"$M\" -F - <<'MSG'\nDocument pipeline db-refs set x\nMSG",

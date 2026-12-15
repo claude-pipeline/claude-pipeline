@@ -4921,8 +4921,8 @@ const runtimeWordFree = (words) => {
   if (dd < 0) return true;
   const p = rest[dd - 1];
   const lead = STDIN_LEAD[words[0]];
-  return p === '-' || (p !== undefined && (literalPositional(p) || SAFE_NEGATIONS.has(p) || (words[0] === 'commit' && COMMIT_STATUS.has(p)) || lead.long.has(p) || new RegExp(`^-[${lead.letters}]+$`).test(p)
-    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${lead.letters}]*F-$`).test(p) || (words[0] === 'commit' ? /^-S./ : /^-u./).test(p))); // R3-B1: an attached value (`--name=value`, `-F-`, `-S<key>` / `-u<key>`) cannot take the `--`
+  return p === '-' || (p !== undefined && (literalPositional(p) || SAFE_NEGATIONS.has(p) || (words[0] === 'commit' && COMMIT_STATUS.has(p)) || lead.long.has(p)
+    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${lead.letters}]*F-$`).test(p) || new RegExp(`^-[${lead.letters}]*${words[0] === 'commit' ? '(?:[Su].*)?' : '(?:u.+)?'}$`).test(p))); // R3-B1 / R4-B1: an attached value (`--name=value`, `-F-`) or a short cluster of flag-only letters, optionally ending in the attached-value letter with its value (commit -S<key> / -u[<mode>], tag -u<key>) cannot take the `--`
 };
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
   || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && runtimeWordFree(words)));
