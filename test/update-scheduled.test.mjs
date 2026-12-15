@@ -99,6 +99,19 @@ test('current and unmodified: exit 0, silent, no compare, no install, no notice;
   assert.equal(u.status().state, 'current');
 });
 
+// #1525: failure caught = retired pipeline-versions/ folders pile up when the install is usually current (cleanup only after an install) or while GitHub is unreachable.
+test('every scheduled run runs the cleanup of old pipeline versions (also when current, also when main cannot be resolved); a cleanup that throws never changes the outcome', async () => {
+  for (const over of [{ id: pristine(SHA_A) }, { main: { ok: false, reason: 'offline' } }]) {
+    const seen = [];
+    const a = rig(over);
+    const ra = await a.go({ cleanupVersions: async ({ home }) => { seen.push(home); } });
+    assert.deepEqual(seen, [a.home]);
+    const b = rig(over);
+    const rb = await b.go({ cleanupVersions: async () => { throw new Error('disk gone'); } });
+    assert.deepEqual([rb.exitCode, rb.output.action], [ra.exitCode, ra.output.action]);
+  }
+});
+
 test('behind: installs with expectInstalled + requireNoLiveReviews, tells the owner "pipeline updated to <sha7> (<PR title>)", status current', async () => {
   const t = rig();
   const r = await t.go();

@@ -6,11 +6,13 @@
 //   current and unmodified            -> nothing at all (silent, exit 0)
 //   behind main                       -> download main, run its installer with --require-no-live-reviews and --expect-installed <sha>
 //     installed                       -> notify "pipeline updated to <sha7> (<PR title>)"
-//     deferred (work is in flight)    -> exit 0, one log line naming what is live; retried every run. "In flight" = a pipeline command or detached job running at that
-//                                        moment, a held lock, a merge-queue record (live-work-scan.mjs); a session sitting BETWEEN commands does not defer (owner
-//                                        decision 2026-12-13: its open review continues on the new install at its next command). Deferred for more than 24 h
-//                                        (wall clock, from the first deferral; a clock that jumps backwards starts the count again) -> ONE notice
-//                                        naming the lease holders
+//     deferred (work is in flight)    -> exit 0, one log line naming what is live; retried every run. Only the install that MOVES an old-layout install (a real
+//                                        <home>/pipeline directory) to the versioned layout waits for a quiet moment (#1525: from then on <home>/pipeline is a link to
+//                                        pipeline-versions/<id>/, a running process keeps loading its own version, and nothing running defers an install). "In flight" =
+//                                        a pipeline command or detached job running at that moment, a held lock, a merge-queue record (live-work-scan.mjs); a session
+//                                        sitting BETWEEN commands does not defer (owner decision 2026-12-13: its open review continues on the new install at its next
+//                                        command). Deferred for more than 24 h (wall clock, from the first deferral; a clock that jumps backwards starts the count again)
+//                                        -> ONE notice naming the lease holders. Also deferred: admission busy, and a scan that overran its deadline (that one install)
 //     installed copy changed meanwhile (an owner edit, a manual install: the installer's expect-installed-mismatch) -> nothing written;
 //                                        judged again as if found that way
 //     verify failed (the installer's own verification, or its --check after the install) -> ONE notice with the drift list; this main sha is not
@@ -21,7 +23,9 @@
 //   any other failure                 -> a notice once per (reason, main sha)
 //
 // Rollout (PR B): the first install of this code is the owner's manual `pipeline update`. From then on every pipeline command is a fresh
-// process running the installed code, so a command that loaded older modules cannot outlive an install, and the job needs no restart.
+// process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder until the cleanup below
+// removes it, so the job needs no restart.
+// Cleanup: every run (deps.cleanupVersions) removes retired pipeline-versions/ folders: after 1 hour when no live work is found, after 3 days whatever is running.
 //
 // STATUS FILE  <accountHome>/.claude/pipeline-state/update-status.json   (accountHome(): the passwd home, never $HOME). Written atomically
 // (a private temp file, then rename) on every run; a write that fails never fails the run. Read by the SessionStart hook, which must stay
@@ -283,6 +287,9 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
     writeStatus({ state: 'current', installedSha: sha, mainSha: sha });
     return done(EXIT.OK, { ok: true, action: 'none' }, true);
   };
+
+  // Old pipeline-versions/ folders (#1525) are cleaned up on every run, whatever else this run decides. Never fails the run.
+  try { await auto.cleanupVersions?.({ home, env }); } catch { /* a failed cleanup is retried by the next run */ }
 
   try {
     main = auto.mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });
