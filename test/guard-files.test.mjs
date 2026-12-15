@@ -2411,15 +2411,16 @@ test('#805 R4: comments are read by the program\'s own syntax: a JS `#field` or 
     [`${SD}/jsdoc.mjs`]: "/**\n * Usage: node ~/.claude/scripts/jsdoc.mjs\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/cont.mjs`]: "/**\n * Usage: node ~/.claude/scripts/cont.mjs \\\n *   --out report.md\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/contprev.mjs`]: "import fs from 'node:fs';\nconst d = '/home/u/.claude/scripts/s.mjs' + \\\n/* x */ '';\nfs.writeFileSync(d, 'x');\n",
-    [`${SD}/contq.mjs`]: "import fs from 'node:fs';\n/*\n * const d = '/home/u/.claude/scripts/s.mjs' + \\\n */\nfs.writeFileSync('/home/u/.claude/scripts/s.mjs', 'x');\n",
+    [`${SD}/contarg.mjs`]: "/**\n * Usage: node ~/.claude/scripts/contarg.mjs --title \"Daily report\" \\\n *   --out report.md\n */\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
     [`${SD}/usage.py`]: "# Usage: python3 ~/.claude/scripts/usage.py\nopen('report.md', 'w').write('x')\n",
   });
   for (const f of ['priv', 'after', 'quote', 'quote2']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('node ~/.claude/scripts/jsdoc.mjs', files), 'allow', 'jsdoc');
   assert.equal(bash('python3 ~/.claude/scripts/usage.py', files), 'allow', 'python usage');
-  // R6-B1: a shell continuation ` \` ending a JSDoc usage line is prose (allowed); a backslash that continues a string into the span (line before `/*`, or a quoted span line) still unmasks it
+  // R6-B1 / R7-B1: a shell continuation ` \` ending a JSDoc usage line is prose (allowed), quoted arguments or not; a backslash that continues a string into the span (the line before `/*`) still unmasks it
   assert.equal(bash('node ~/.claude/scripts/cont.mjs', files), 'allow', 'jsdoc usage with a shell continuation');
-  for (const f of ['contprev', 'contq']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
+  assert.equal(bash('node ~/.claude/scripts/contarg.mjs', files), 'allow', 'jsdoc usage with a quoted argument and a continuation');
+  assert.equal(bash('node ~/.claude/scripts/contprev.mjs', files), 'deny', 'contprev');
   // R5-B1: a plain apostrophe in block-comment prose does not unmask its usage line; R5-B2: PHP `//` comments mask, a `#[` attribute does not
   assert.equal(bash('node ~/.claude/scripts/apos.mjs', files), 'allow', 'apostrophe in JSDoc');
   assert.equal(bash('php ~/.claude/scripts/r.php', files), 'allow', 'php // usage');

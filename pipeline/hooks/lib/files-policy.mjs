@@ -5379,8 +5379,8 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
 }
 
 // R4-B1 / R4-B2: which lines of a program are ONLY a comment, by the program's own comment syntax (an unknown program: none). Hash languages: a line that starts with `#`. JS-like: never `#` (a private field `#dest = '...'`),
-// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no backtick or `${` in it, the line before the opener not ending in a backslash, and no span line that has a quote and ends in one
-// (a plain quote is ordinary prose, `today's`; so is a shell continuation ending a usage line): any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
+// a line that starts with `//`, and a `/* ... */` span whose first line starts with `/*`, whose closing line ends with the first `*/` after the opener, with no backtick or `${` in it, and the line before the opener not ending in a backslash (a string carried into the opener); once a line starts with `/*`,
+// everything to the first `*/` is comment, so a quote or a shell continuation ending a usage line is prose: any other case masks nothing. PHP: `#` (not a `#[` attribute) plus the JS-like `//` and block forms.
 const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
 function commentLinesOf(lines, interp) {
   const out = new Array(lines.length).fill(false);
@@ -5403,9 +5403,9 @@ function commentLinesOf(lines, interp) {
       break; // code after the first `*/` (or the span closed early): not a comment span
     }
     if (end < 0) continue;
-    // (a trailing backslash only matters when it continues a string into the span: the line before the opener ends in one, or a span line holds a quote and ends in one; a shell continuation in a usage example is prose)
+    // (a trailing backslash only matters when it continues a string into the span: the line before the opener ends in one; a shell continuation in a usage example is prose)
     if (i > 0 && /\\\s*$/.test(lines[i - 1])) continue;
-    if (lines.slice(i, end + 1).some((l) => /`|\$\{|['"].*\\\s*$/.test(l))) continue;
+    if (lines.slice(i, end + 1).some((l) => /`|\$\{/.test(l))) continue;
     for (let k = i; k <= end; k++) out[k] = true;
     i = end;
   }
