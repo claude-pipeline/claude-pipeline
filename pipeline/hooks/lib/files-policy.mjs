@@ -6047,8 +6047,8 @@ function steersWrites(ctx, abs) {
     // (the command word as written: the keywords a segment may start with (`then`, `do`, `if`, `!` ...) and the prefix assignments come before it, as in git-policy's headResolves)
     const word = (c.raw ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:do|then|else|elif|if|while|until|\{|\(|!)$/.test(w)) ?? '';
     // (a program named by the variable is plain only where the word is the parsed command word itself: a wrapper the parser unwrapped is not)
-    // (#1114: a loop variable head whose loop lists only plain words (loopHeadWords) names each as plainly as the literal word is: judged by the STEERABLE test on every word)
-    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && (plainVarProgram(word, c, f.cmds, ctx) || (loopHeadWords(c, f.cmds, ctx.ghLine ?? '')?.every((w) => !startsPrograms(baseOf(w))) ?? false));
+    // (#1114: a loop variable head whose loop lists only plain words (loopHeadWords) names each as plainly as the literal word is: judged by the STEERABLE test on every word, and by runsInlineCode with the word in place)
+    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && (plainVarProgram(word, c, f.cmds, ctx) || (loopHeadWords(c, f.cmds, ctx.ghLine ?? '')?.every((w) => !startsPrograms(baseOf(w)) && !runsInlineCode({ ...c, argv: [w, ...c.argv.slice(1)] }, ctx)) ?? false));
     return STEERABLE.test(baseOf(c.argv[0] ?? '')) || STEERABLE.test(baseOf(word.replace(/^['"]|['"]$/g, ''))) || runsInlineCode(c, ctx) || (c.raw ?? '').includes(name) || (/[$`]/.test(c.argv[0] ?? '') && !plain);
   }));
 }
