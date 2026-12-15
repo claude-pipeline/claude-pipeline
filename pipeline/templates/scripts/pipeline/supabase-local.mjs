@@ -4,11 +4,11 @@
 // into .verify/supabase-workdir/, its project_id gets a "-pipeline" suffix (own containers) and every port is shifted by
 // an offset derived from the project name (own ports; see portOffsetFor). Nothing here ever touches a remote project: only local commands, never --linked/--db-url.
 // verify.mjs holds the machine-wide "db-<project>" lock while using this instance, so two verifies never overlap.
-// CLI: node scripts/pipeline/supabase-local.mjs reset-and-test --project X   |   ... env --project X
+// CLI: node scripts/pipeline/supabase-local.mjs reset-and-test --project X [--tests supabase/tests/pgtap]...   |   ... env --project X
 // Vendored into projects by `pipeline vendor` (imports ./lib/*).
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { git } from './lib/git.mjs';
@@ -176,11 +176,32 @@ export function ensureDedicatedInstance({ repoRoot, project, portOffset = DEFAUL
   };
 }
 
-/** db reset (re-applies every migration + seed), then the pgTAP tests. --local: never a linked or remote database. */
-export function resetAndTest({ workdir, supabaseBin = 'supabase', cwd = dirname(dirname(workdir)) }) {
+/**
+ * --tests values: repo-relative paths that must stay inside supabase/ (a repo whose supabase/tests/ also holds hand-run,
+ * non-pgTAP .sql scripts points the run at its pgTAP folder). Returns them normalised to POSIX form; throws on an absolute
+ * path, a drive or UNC path, or one that leaves supabase/ (".." segments). The supabase CLI changes into --workdir, so a
+ * relative path names the same place inside the dedicated copy.
+ */
+export function normalizeTestPaths(paths = []) {
+  return paths.map((raw) => {
+    const p = String(raw ?? '').trim().replace(/\\/g, '/');
+    if (!p) throw new Error('--tests needs a path inside supabase/');
+    if (isAbsolute(p) || posix.isAbsolute(p) || /^[A-Za-z]:/.test(p)) throw new Error(`--tests ${raw}: must be relative to the repo, not absolute`);
+    const norm = posix.normalize(p).replace(/\/+$/, '');
+    if (!norm.startsWith('supabase/')) throw new Error(`--tests ${raw}: must be inside supabase/`);
+    if (norm.split('/').includes('..')) throw new Error(`--tests ${raw}: must be inside supabase/`);
+    return norm;
+  });
+}
+
+/**
+ * db reset (re-applies every migration + seed), then the pgTAP tests (only `tests`, when given: paths from
+ * normalizeTestPaths). --local: never a linked or remote database.
+ */
+export function resetAndTest({ workdir, supabaseBin = 'supabase', cwd = dirname(dirname(workdir)), tests = [] }) {
   const reset = cli(supabaseBin, ['db', 'reset', '--local', '--workdir', workdir], { cwd });
   if (reset.code !== 0) return { ok: false, failedStep: 'reset', reset, test: null };
-  const test = cli(supabaseBin, ['test', 'db', '--local', '--workdir', workdir], { cwd });
+  const test = cli(supabaseBin, ['test', 'db', '--local', '--workdir', workdir, ...tests], { cwd });
   return { ok: test.code === 0, failedStep: test.code === 0 ? null : 'test', reset, test };
 }
 
@@ -199,13 +220,13 @@ export function envLines(info, { project } = {}) {
   return pairs.filter(([, v]) => v).map(([k, v]) => `${k}=${v}`);
 }
 
-const USAGE = 'usage: supabase-local.mjs reset-and-test|env --project NAME [--repo DIR] [--port-offset N]   (port offset default: derived from the project name; PIPELINE_SUPABASE overrides the supabase command)';
+const USAGE = 'usage: supabase-local.mjs reset-and-test|env --project NAME [--repo DIR] [--port-offset N] [--tests PATH]...   (--tests: reset-and-test only, repeatable, a path inside supabase/ to run instead of all of supabase/tests; port offset default: derived from the project name; PIPELINE_SUPABASE overrides the supabase command)';
 
 export async function main(argv = process.argv.slice(2), { env = process.env, cwd = process.cwd() } = {}) {
   try {
     const { values, positionals } = parseArgs({
       args: argv,
-      options: { project: { type: 'string' }, repo: { type: 'string' }, 'port-offset': { type: 'string' } },
+      options: { project: { type: 'string' }, repo: { type: 'string' }, 'port-offset': { type: 'string' }, tests: { type: 'string', multiple: true } },
       allowPositionals: true,
       strict: true,
     });
@@ -214,6 +235,8 @@ export async function main(argv = process.argv.slice(2), { env = process.env, cw
     if (!values.project) throw new Error(`missing --project\n${USAGE}`);
     const portOffset = values['port-offset'] === undefined ? portOffsetFor(values.project) : Number(values['port-offset']);
     if (!Number.isInteger(portOffset)) throw new Error('--port-offset must be an integer');
+    if (values.tests && command !== 'reset-and-test') throw new Error(`--tests is for reset-and-test only\n${USAGE}`);
+    const tests = normalizeTestPaths(values.tests ?? []);
     const repoRoot = values.repo ? resolve(cwd, values.repo) : resolve(git(['rev-parse', '--show-toplevel'], { cwd }).trim());
     const supabaseBin = env.PIPELINE_SUPABASE?.trim() || 'supabase';
 
@@ -222,7 +245,9 @@ export async function main(argv = process.argv.slice(2), { env = process.env, cw
       process.stdout.write(`${envLines(info, { project: values.project }).join('\n')}\n`);
       return 0;
     }
-    const r = resetAndTest({ workdir: info.workdir, supabaseBin });
+    // A typo must not run zero tests and pass: every path has to exist in the synced copy.
+    for (const t of tests) if (!existsSync(join(info.workdir, t))) throw new Error(`--tests ${t}: not found in the project's supabase/ directory`);
+    const r = resetAndTest({ workdir: info.workdir, supabaseBin, tests });
     for (const [label, step] of [['db reset', r.reset], ['db test', r.test]]) {
       if (!step) continue;
       process.stdout.write(`$ supabase ${label} (exit ${step.code})\n${step.stdout}${step.stderr ? `\n${step.stderr}` : ''}\n`);

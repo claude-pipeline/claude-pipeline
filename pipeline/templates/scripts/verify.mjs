@@ -54,6 +54,8 @@ const STEPS = [
   { name: 'typecheck', cmd: 'npx tsc --noEmit', quick: true, quickCmd: 'npx tsc --noEmit --incremental --tsBuildInfoFile .verify/tsbuildinfo' },
   { name: 'lint', cmd: 'npm run lint', quick: true },
   { name: 'unit', cmd: 'npx vitest run', quick: true, quickCmd: 'npx vitest run --changed origin/main' },
+  // supabase/tests/ also holding hand-run, non-pgTAP .sql scripts? Keep pgTAP in supabase/tests/pgtap and append
+  // `--tests supabase/tests/pgtap` (repeatable; any path inside supabase/) so only those run.
   { name: 'db', cmd: `node scripts/pipeline/supabase-local.mjs reset-and-test --project ${PROJECT}`, quick: false, lockGroup: 'db' },
   { name: 'build', cmd: 'npm run build', quick: false, lockGroup: 'db', env: () => supabaseEnv() },
   { name: 'e2e', cmd: 'npx playwright test -c playwright.smoke.config.ts --project=smoke', quick: false, lockGroup: 'db', env: () => supabaseEnv() },

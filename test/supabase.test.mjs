@@ -349,6 +349,44 @@ test('CLI reset-and-test exits 0 on success and 1 when reset or tests fail, prin
   assert.equal(badTest.code, 1);
 });
 
+test('resetAndTest passes --tests paths to supabase test db, after the local workdir flags', async () => {
+  const { resetAndTest } = await lib();
+  const f = fake();
+  const wd = join(scratchDir(), 'wd');
+  withEnv(f.env, () => resetAndTest({ workdir: wd, supabaseBin: fakeBin, tests: ['supabase/tests/pgtap', 'supabase/tests/extra'] }));
+  assert.deepEqual(f.calls().map((c) => c.argv)[1], ['test', 'db', '--local', '--workdir', wd, 'supabase/tests/pgtap', 'supabase/tests/extra']);
+});
+
+test('normalizeTestPaths keeps paths inside supabase/ and refuses any that leave it', async () => {
+  const { normalizeTestPaths } = await lib();
+  assert.deepEqual(normalizeTestPaths(['supabase/tests/pgtap/', './supabase/tests/x.test.sql', 'supabase\\tests\\win']),
+    ['supabase/tests/pgtap', 'supabase/tests/x.test.sql', 'supabase/tests/win']);
+  assert.deepEqual(normalizeTestPaths(), []);
+  for (const bad of ['', '../other/supabase/tests', 'supabase/../secrets', 'supabase/tests/../../x', '/etc/passwd', 'C:\\x', 'C:supabase/tests', '\\\\server\\share', 'supabase', 'supabase/.', 'tests/pgtap']) {
+    assert.throws(() => normalizeTestPaths([bad]), /--tests/, `refuses ${JSON.stringify(bad)}`);
+  }
+});
+
+test('CLI reset-and-test --tests runs only the named folders; a bad or missing path exits 2 before any test runs', async () => {
+  const repo = await withSupabase({ 'supabase/tests/pgtap/rls.test.sql': 'select plan(1);\n', 'supabase/tests/0001_smoke.sql': 'select 1;\n' });
+  const f = fake();
+  const ok = await cliRun(repo, ['reset-and-test', '--project', 'demo', '--tests', 'supabase/tests/pgtap', '--tests', 'supabase/tests/rls.test.sql'], f.env);
+  assert.equal(ok.code, 0, ok.stderr);
+  const testCall = f.calls().find((c) => c.argv[0] === 'test');
+  assert.deepEqual(testCall.argv.slice(-2), ['supabase/tests/pgtap', 'supabase/tests/rls.test.sql']);
+
+  for (const bad of ['../outside', '/tmp', 'supabase/../outside', 'supabase/tests/nope']) {
+    const g = fake();
+    const r = await cliRun(repo, ['reset-and-test', '--project', 'demo', '--tests', bad], g.env);
+    assert.equal(r.code, 2, `${bad}: ${r.stderr}`);
+    assert.match(r.stderr, /--tests/);
+    assert.ok(!g.calls().some((c) => c.argv[0] === 'test' || c.argv[1] === 'reset'), `${bad}: no reset, no test run`);
+  }
+  const env = await cliRun(repo, ['env', '--project', 'demo', '--tests', 'supabase/tests/pgtap'], fake().env);
+  assert.equal(env.code, 2);
+  assert.match(env.stderr, /reset-and-test only/);
+});
+
 test('CLI honours --repo and --port-offset', async () => {
   const repo = await withSupabase();
   const other = await project();
