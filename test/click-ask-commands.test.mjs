@@ -15,6 +15,7 @@ import { presentedRequests, presentedRoundRequest, presentedRuling, readyLine } 
 import { asksDir, issueAsk, readAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { run as mergeRun, dryRunMany, withAsk } from '../pipeline/commands/merge.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
+import { UsageError } from '../pipeline/lib/cli.mjs';
 
 const homes = [];
 process.on('exit', () => { for (const h of homes) rmSync(h, { recursive: true, force: true }); });
@@ -334,6 +335,28 @@ test('triage round-request --ask: the question is the title and exactly the prin
   assert.deepEqual(q.options.map((o) => o.label), ['Yes, one more round (Recommended)', 'No'], 'the recommended choice the summary names is the first option');
   assert.equal(presentedRoundRequest(q.question).pr, PR);
   assert.equal(readAsk(r.output.ask.askId, { home }).ask.kind, 'round');
+});
+
+test('triage round-request --ask --recommend over an extra-round dialog: park puts "No, stop and park (Recommended)" first with the pipeline\'s advice beside it, yes agrees with the pipeline, follow-up (no such option here) is a usage error that issues nothing', async () => {
+  // failure caught (#1437): Claude\'s pick to stop and park shown only in the reply text while the button still says "Yes (Recommended)"; or a pick for an option the dialog does not have being issued as some other dialog
+  const s = triageWorld();
+  const home = newHome();
+  const run = (...more) => triage(s, home, 'round-request', '--pr', String(PR), '--ask', ...more);
+  const park = await run('--recommend', 'park', '--why', 'the same flaw came back twice');
+  assert.equal(park.exitCode, 0, JSON.stringify(park.output));
+  assert.equal(park.output.dialogVariant, 'round-v2-park');
+  assert.equal(park.output.recommend, 'extra-round', 'the pipeline\'s own recommendation field is unchanged');
+  const q = park.output.ask.questions[0];
+  assert.deepEqual(q.options.map((o) => o.label), ['No, stop and park (Recommended)', 'Yes, one more round']);
+  assert.equal(q.question, `One more review round for #${PR}? (${park.output.ask.askId})\n\nPipeline advises: one more round; Claude recommends stop and park because the same flaw came back twice.\n${park.output.line}`);
+  assert.equal(presentedRoundRequest(q.question).pr, PR, 'the typed line still ends the question');
+  assert.deepEqual(readAsk(park.output.ask.askId, { home }).ask.actions, { 'No, stop and park (Recommended)': null, 'Yes, one more round': 'extra round' }, 'the park label declines and the plain Yes label still grants');
+  const yes = await run('--recommend', 'yes', '--why', 'a one-line fix');
+  assert.equal(yes.output.dialogVariant, 'round-v2-extra-round');
+  assert.equal(yes.output.ask.questions[0].question, `One more review round for #${PR}? (${yes.output.ask.askId})\n\nClaude recommends one more round because a one-line fix.\n${yes.output.line}`, 'agreeing with the pipeline: no "Pipeline advises"');
+  const before = asks(home).length;
+  await assert.rejects(() => run('--recommend', 'follow-up', '--why', 'cosmetic'), (err) => err instanceof UsageError && /not offered by this dialog/.test(err.message));
+  assert.equal(asks(home).length, before, 'nothing was issued');
 });
 
 test('triage round-request --ask --after-process-review after a real trip: the dialog is round-v2-chosen (Yes first, no recommendation), the lever still narrows to legacy, and the flag without a trip changes nothing', async () => {

@@ -30,6 +30,33 @@ export function issuedRoundVariant({ env, recommend, longReview, afterProcessRev
   return roundDialogVariant(recommend, longReview);
 }
 
+// #1437: Claude's own pick for the dialog (`round-request --ask --recommend yes|park|follow-up --why <one line>`): its option goes first, labelled "(Recommended)", and a row in the question says why. The dialog is
+// always one of the fixed variants (owner-go-click.mjs), chosen from the one the pipeline itself would have issued (`base`): a pick the base does not offer (follow-up where there is no Follow up option, anything after
+// a process review the owner already answered, or with the legacy lever set) is refused, never shown as something else. When the pick differs from the pipeline's advice the row shows both.
+export const ROUND_PICKS = Object.freeze(['yes', 'park', 'follow-up']);
+export const ROUND_WHY_MAX = 300;
+const PICK_WORDS = { yes: 'one more round', park: 'stop and park', 'follow-up': 'follow up' };
+const BASE_ADVICE = { 'round-v2-follow-up': 'follow-up', 'round-v2-extra-round': 'yes', 'round-v2-park': 'park' }; // (round-v1: the pipeline made no recommendation)
+const ADVICE_WORDS = { 'round-v2-follow-up': 'follow up', 'round-v2-extra-round': 'one more round', 'round-v2-park': 'stop and park or split (a blocking loop)' };
+const PICK_VARIANTS = {
+  'round-v1': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
+  'round-v2-extra-round': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
+  'round-v2-park': { yes: 'round-v2-extra-round', park: 'round-v2-park' },
+  'round-v2-follow-up': { yes: 'round-v2-follow-up-yes', park: 'round-v2-follow-up-park', 'follow-up': 'round-v2-follow-up' },
+};
+// -> { variant, row } | { error }. `base` = the variant the pipeline would issue (issuedRoundVariant); `why` is Claude's one line (untrusted text: ASCII, one line, never able to add a line of its own).
+export function roundPickDialog({ pick, why, base, env }) {
+  if (!ROUND_PICKS.includes(pick)) return { error: `--recommend must be ${ROUND_PICKS.join('|')}` };
+  const reason = asciiLine(why, ROUND_WHY_MAX);
+  if (reason === '') return { error: '--why must not be empty: say why' };
+  if (roundDialogLever(env)) return { error: 'PIPELINE_ROUND_DIALOG=legacy is set, which narrows the dialog to the plain No | Yes one, so no recommendation can be shown' };
+  if (base === 'round-v2-chosen') return { error: 'the owner already chose one more round at the process review (--after-process-review), so no recommendation is shown on that dialog' };
+  const variant = PICK_VARIANTS[base]?.[pick];
+  if (variant === undefined) return { error: `--recommend ${pick} is not offered by this dialog (${base}): ${Object.keys(PICK_VARIANTS[base] ?? {}).join(' | ') || 'none'}` };
+  const advice = BASE_ADVICE[base] === pick || ADVICE_WORDS[base] === undefined ? '' : `Pipeline advises: ${ADVICE_WORDS[base]}; `;
+  return { variant, row: `${advice}Claude recommends ${PICK_WORDS[pick]} because ${reason.replace(/[.\s]+$/, '')}.` };
+}
+
 // The counted round (k) from which the ask also shows how the last rounds went (4-5 rounds in, the review is usually a loop the owner should see, not just pay for).
 export const LONG_REVIEW_FROM = 6;
 

@@ -128,6 +128,24 @@ const ROUND_VARIANTS = Object.freeze({
     ],
     actions: { 'No, stop and park (Recommended)': null, 'Yes, one more round': 'extra round' },
   },
+  // #1437: Claude's own pick (`round-request --recommend`) over a follow-up dialog: the pick first and "(Recommended)", the Follow up option kept (plain), every label mapping to the same answer as its plain twin above. (The other
+  // picks over the other dialogs are the variants above: yes over park / legacy is round-v2-extra-round, park over extra-round / legacy is round-v2-park.)
+  'round-v2-follow-up-yes': {
+    options: [
+      recommended(YES_ROUND),
+      { label: 'Follow up', description: 'Take the unreviewed fixes out and file them as follow-up issues. No review round is granted and nothing is merged.' },
+      NO_ROUND,
+    ],
+    actions: { 'Yes, one more round (Recommended)': 'extra round', 'Follow up': { instruction: 'follow-up' }, No: null },
+  },
+  'round-v2-follow-up-park': {
+    options: [
+      { label: 'No, stop and park (Recommended)', description: 'No more rounds now. Park the PR for a person to decide what stays open. Nothing is recorded.' },
+      { label: 'Follow up', description: 'Take the unreviewed fixes out and file them as follow-up issues. No review round is granted and nothing is merged.' },
+      YES_ROUND,
+    ],
+    actions: { 'No, stop and park (Recommended)': null, 'Follow up': { instruction: 'follow-up' }, 'Yes, one more round': 'extra round' },
+  },
   'round-v2-chosen': {
     options: [
       { label: 'Yes, one more round (your choice)', description: 'You chose one more round at the process review. Grant exactly the one extra counted round shown above, the same as typing "extra round".' },
@@ -138,6 +156,8 @@ const ROUND_VARIANTS = Object.freeze({
 });
 export const ROUND_VARIANT_IDS = Object.freeze(Object.keys(ROUND_VARIANTS));
 export const ROUND_VARIANT_LEGACY = 'round-v1';
+// The round dialogs with a Follow up option (a click on it is an instruction, never a grant): their refusals are noted and `defer-fixes` reads their clicks.
+export const ROUND_FOLLOW_UP_VARIANTS = Object.freeze(['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park']);
 // The ids an ask file may name (never the legacy one: a legacy ask is `v: 1` with no `variant` key, its one canonical encoding).
 const ROUND_V2_IDS = Object.freeze(ROUND_VARIANT_IDS.filter((id) => id !== ROUND_VARIANT_LEGACY));
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
@@ -625,7 +645,7 @@ export async function recordClick(input, { home = accountHome(), now = Date.now,
 // taken from a settled file without a pointer). A click on a spent ask is not noted (its spent marker is what decides). A failed write leaves the refusal as it was: the hook still returns it to the session.
 function noteRefusal({ out, ask, askId, session, toolUseId, home, now }) {
   try {
-    if (typeof out?.refused === 'string' && out.refused !== 'spent' && ask.variant === 'round-v2-follow-up') {
+    if (typeof out?.refused === 'string' && out.refused !== 'spent' && ROUND_FOLLOW_UP_VARIANTS.includes(ask.variant)) {
       const clickId = clickIdOf(session, toolUseId, askId);
       writeExclusive(clickFile(askId, clickId, 'settled', home), { v: 1, askId, clickId, outcome: 'refused', reason: out.refused, settledAt: new Date(now()).toISOString() }, home);
     }
@@ -1173,7 +1193,7 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     };
     let verifiedMs = -Infinity; // when the newest ask's click was verified (instructed, recorded or declined)
     const result = (() => {
-      if (newest === null || newest.variant !== 'round-v2-follow-up') return say('none', newest?.askId ?? null);
+      if (newest === null || !ROUND_FOLLOW_UP_VARIANTS.includes(newest.variant)) return say('none', newest?.askId ?? null);
       const found = inspect(newest.askId);
       if (found.verified) verifiedMs = found.ms;
       return say(found.state, newest.askId, found.reason);
@@ -1183,7 +1203,7 @@ export function followUpClickState({ home = accountHome(), repo, pr, now = Date.
     if (['none', 'instructed', 'recorded', 'declined'].includes(result.state)) {
       let carried = null;
       for (const ask of rounds) {
-        if (ask.askId === newest?.askId || ask.variant !== 'round-v2-follow-up') continue;
+        if (ask.askId === newest?.askId || !ROUND_FOLLOW_UP_VARIANTS.includes(ask.variant)) continue;
         const found = inspect(ask.askId);
         if ((found.state === 'refused' || found.state === 'unverified') && (carried === null || found.ms > carried.found.ms)) carried = { ask, found };
       }

@@ -22,13 +22,13 @@ const V2 = ROUND_VARIANT_IDS.filter((id) => id !== 'round-v1');
 const parts = (variant) => roundAsk({ repo: REPO, pr: 58, line: LINE, variant });
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const tmpHome = () => mkdtempSync(join(tmpdir(), 'owner-go-click-variants-'));
-const YES = { 'round-v1': 'Yes, one more round', 'round-v2-follow-up': 'Yes, one more round', 'round-v2-extra-round': 'Yes, one more round (Recommended)', 'round-v2-park': 'Yes, one more round', 'round-v2-chosen': 'Yes, one more round (your choice)' };
+const YES = { 'round-v1': 'Yes, one more round', 'round-v2-follow-up': 'Yes, one more round', 'round-v2-extra-round': 'Yes, one more round (Recommended)', 'round-v2-park': 'Yes, one more round', 'round-v2-follow-up-yes': 'Yes, one more round (Recommended)', 'round-v2-follow-up-park': 'Yes, one more round', 'round-v2-chosen': 'Yes, one more round (your choice)' };
 
 // ---- 1 the table ----------------------------------------------------------------------------------------------------------------------------
 
 test('variant table: a v2 dialog shows its recommended choice FIRST with the suffix, has exactly one grant label and at most one instruction; the legacy dialog has no recommendation and no variant key', () => {
   // failure caught: a shipped variant whose first button is not the one the summary recommends, or two buttons that grant a round
-  assert.deepEqual(ROUND_VARIANT_IDS, ['round-v1', 'round-v2-follow-up', 'round-v2-extra-round', 'round-v2-park', 'round-v2-chosen']);
+  assert.deepEqual(ROUND_VARIANT_IDS, ['round-v1', 'round-v2-follow-up', 'round-v2-extra-round', 'round-v2-park', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-chosen']);
   // round-v2-chosen (#848) is the one v2 dialog with NO recommendation: it follows the owner's own choice at a process review, Yes first, and must not contradict a summary that recommends stopping
   const chosen = parts('round-v2-chosen');
   assert.deepEqual(chosen.options.map((o) => o.label), ['Yes, one more round (your choice)', 'No, stop and park']);
@@ -48,9 +48,17 @@ test('variant table: a v2 dialog shows its recommended choice FIRST with the suf
   assert.equal(Object.hasOwn(legacy, 'variant'), false);
   assert.deepEqual(legacy.options.map((o) => o.label), ['No', 'Yes, one more round']);
   assert.deepEqual(parts(undefined), legacy, 'no variant = the legacy dialog');
-  // Follow up only in the follow-up variant; the park variant has none (owner decision 4)
-  assert.deepEqual(ROUND_VARIANT_IDS.filter((id) => parts(id).options.some((o) => /^Follow up/.test(o.label))), ['round-v2-follow-up']);
+  // Follow up only in the follow-up variants (the plain one and Claude's yes / park picks over it, #1437); the park variant has none (owner decision 4)
+  assert.deepEqual(ROUND_VARIANT_IDS.filter((id) => parts(id).options.some((o) => /^Follow up/.test(o.label))), ['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park']);
   assert.deepEqual(parts('round-v2-follow-up').actions['Follow up (Recommended)'], { instruction: 'follow-up' });
+  // #1437: a "(Recommended)" label on ANY option keeps its meaning: the label's answer is the plain twin's (a decline stays a decline, only the Yes label grants, only Follow up instructs)
+  const meaning = (a) => (a === null ? 'decline' : typeof a === 'string' ? 'grant' : 'instruction');
+  for (const id of ['round-v2-follow-up', 'round-v2-follow-up-yes', 'round-v2-follow-up-park', 'round-v2-extra-round', 'round-v2-park']) {
+    for (const [label, act] of Object.entries(parts(id).actions)) {
+      const want = /^Yes/.test(label) ? 'grant' : /^Follow up/.test(label) ? 'instruction' : 'decline';
+      assert.equal(meaning(act), want, `${id}: "${label}" means ${want}`);
+    }
+  }
 });
 
 test('roundAsk: an unknown variant id (or a non-string) builds nothing, and the parts are a copy of the table', () => {
@@ -71,6 +79,8 @@ const PINNED = {
   'round-v2-follow-up': '61ab87edc7cb6cdf1077f6868ffb98a9f87a3056c22f9e54df9c161b5d79e20d',
   'round-v2-extra-round': '8219888dba1ac84da6e097b121c2c2add8ed2195aeff1667e0a5f4301a458bfb',
   'round-v2-park': '3c217adface77b46f45245433ae59a6b387789a459886a900944feb214e9747e',
+  'round-v2-follow-up-yes': 'adf83759f39de6d4c51e3dfe1809386ebcdd3bd071d9d746d6970ce74616b0a0',
+  'round-v2-follow-up-park': 'e49ca819ef624bafa191b00c46cbe08e109ef58687130956a713703b7c3b327d',
   'round-v2-chosen': '77496c8be34ed52840aa074470d1be60491a3bb87f9c51859bb071b7c3442349',
 };
 test('the variants are immutable: a pinned sha256 per id (legacy included) fails when shipped text is edited, and no two ids build the same dialog', () => {
@@ -185,6 +195,25 @@ test('round-v2-chosen: "No, stop and park" is a decline (spent marker declined, 
   const r = await yes.click();
   assert.equal(r.recorded?.kind, 'extra-round', JSON.stringify(r));
   assert.equal(r.recorded.prompt, 'extra round');
+});
+
+test('#1437 Claude\'s pick over a follow-up dialog: the recommended label of each pick records what its plain twin records (Yes grants, the park label declines, Follow up instructs), never the other way round', async (t) => {
+  // failure caught: a "(Recommended)" label that maps to another answer than the same button without it: a park click read as a grant (a round nobody wanted, paid for), or a Yes click read as a decline
+  const cases = [
+    ['round-v2-follow-up-yes', 'Yes, one more round (Recommended)', 'grant'], ['round-v2-follow-up-yes', 'No', 'decline'], ['round-v2-follow-up-yes', 'Follow up', 'instruction'],
+    ['round-v2-follow-up-park', 'No, stop and park (Recommended)', 'decline'], ['round-v2-follow-up-park', 'Yes, one more round', 'grant'], ['round-v2-follow-up-park', 'Follow up', 'instruction'],
+  ];
+  for (const [id, answer, want] of cases) {
+    const w = world(t, { parts: parts(id), answer });
+    const r = await w.click();
+    if (want === 'grant') assert.equal(r.recorded?.kind, 'extra-round', `${id} ${answer}: ${JSON.stringify(r)}`);
+    else if (want === 'decline') assert.equal(r.declined, answer, `${id} ${answer}: ${JSON.stringify(r)}`);
+    else assert.equal(r.instruction, 'follow-up', `${id} ${answer}: ${JSON.stringify(r)}`);
+    if (want !== 'grant') assert.deepEqual(w.records(), [], `${id} ${answer}: no grant record`);
+  }
+  // the label of the plain follow-up dialog is not a button of the Yes-pick dialog: typed into "Other" it binds nothing
+  const other = world(t, { parts: parts('round-v2-follow-up-yes'), answer: 'Follow up (Recommended)' });
+  assert.deepEqual(await other.click(), { refused: 'nothing-bound' });
 });
 
 test('"Other" text that is the label of ANOTHER variant\'s button binds nothing: a Follow-up label typed into the extra-round dialog records nothing and consumes nothing', async (t) => {
