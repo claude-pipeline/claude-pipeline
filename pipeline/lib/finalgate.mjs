@@ -24,8 +24,9 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
+import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
 import { readReviewGate } from './model-floor.mjs';
@@ -1063,9 +1064,27 @@ const stripRulings = ({ rulings, substitute, ...rest }) => rest;
 // The substitute reviews of a state (triage.mjs#substituteInventory), as the owner-go scan needs them: the digest the marker must carry and the owner-merge item line (null = none).
 const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refusal: null });
 const substituteOf = (state, gate) => ({ digest: substituteDigest(state), line: substituteItemLine(state), count: substituteInventory(state).length, refusal: substituteRefusal(state, gate) });
+// #1458: items of `local` that differ from the published item (same round and id) in what a Rulings row shows. Where the PR holds the item WITH its text, any difference in that text (a stand-in, a kept file
+// path beside a replaced title, any rewritten text) is listed; where the PR holds it without text, a different stamp is, and so is local text that does not hash to the published stamp (no stamp: that is not the full state the copy was made from). A restored redacted copy holds exactly the published stand-in items, so it is never listed.
+const rowTextOf = (i) => JSON.stringify([i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason]);
+const shortenedAgainst = (local, published) => {
+  const sameAsFull = sha256(canonicalJson(local.rounds ?? [])) === published?.fullHash; // the local rounds are the full state the copy was made from
+  const held = new Map();
+  for (const r of published?.rounds ?? []) for (const i of r.items ?? []) held.set(`${r.n}:${i.id}`, i);
+  return (local.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => {
+    const h = held.get(`${r.n}:${i.id}`);
+    if (h === undefined) return false;
+    if (!textGone(h)) return rowTextOf(i) !== rowTextOf(h);
+    // The PR holds the item as stand-ins: a local item without text must carry its stamp; one WITH text (the genuine full checkout) must hash to it, or its title / reason was rewritten.
+    if (textGone(i)) return h[RULING_TEXT_KEY] !== i[RULING_TEXT_KEY];
+    if (/^[0-9a-f]{64}$/.test(String(h[RULING_TEXT_KEY]))) return rulingTextStamp(i) !== h[RULING_TEXT_KEY];
+    // No stamp (a copy published before stamps existed): the text of a ruling item can only be vouched for by the full state's own hash.
+    return rulingTextStamp(i) !== undefined && !sameAsFull;
+  }).map((i) => i.id));
+};
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1110,7 +1129,14 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     if (m.record.stateHash === 'none') return `the review-complete comment carries no review-state hash (written by an older pipeline), so it cannot show it covers this state: ${RUN}`;
     if (!sameAsPublished(p, local)) return `the review state on this machine differs from the one published on the PR: ${RUN} (it publishes this copy first), or restore the published one with \`pipeline state show --pr ${pr}\``;
     if (m.record.stateHash !== mine || m.record.rounds !== local.rounds.length) return `the review-complete comment was issued for another review state (${short(m.record.stateHash)} with ${m.record.rounds} round(s) there, ${short(mine)} with ${local.rounds.length} now: the state was republished or changed after it): ${RUN}`;
-    if (m.record.rulingsDigest !== rulings.digest) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
+    // #1458: the local copy may differ from the PR in an item's text never: it holds the item the way the PR does (same text, or text gone with the same stamp), checked before any rulings digest is compared:
+    // the rows of a copy shortened or rewritten by hand would show a title and reason the PR does not hold, on either digest.
+    const shortened = shortenedAgainst(local, p.state);
+    if (shortened.length > 0) return `the review state on this machine holds a different text or stamp than the PR for ${shortened.slice(0, 5).join(', ')}${shortened.length > 5 ? ' and more' : ''}: restore the published state with \`pipeline state show --pr ${pr}\``;
+    // #1458: a restored REDACTED copy (its rows stand on stamps) cannot rebuild the rows rulingsDigest hashes; there, and only there, a marker that carries rulingsRowDigest is compared on that. A full state
+    // never passes on it: its own rulingsDigest must match. A marker without the field (written before it) fails closed on a restored copy exactly as before.
+    const rowsMatch = rulings.onStamps && m.record.rulingsRowDigest !== undefined && m.record.rulingsRowDigest === rulings.rowDigest;
+    if (m.record.rulingsDigest !== rulings.digest && !rowsMatch) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
     // The substitute reviews (a Claude stand-in for Codex) the marker vouches for are the ones the state holds now: a substitute round or second review added at the same head changes the digest.
     if ((m.record.substituteDigest ?? 'none') !== sub.digest) return `the review-complete comment does not carry the current substitute reviews (${(m.record.substituteDigest ?? 'none') === 'none' ? 'none' : short(m.record.substituteDigest)} there, ${sub.digest === 'none' ? 'none' : short(sub.digest)} now): ${RUN}`;
     return null;

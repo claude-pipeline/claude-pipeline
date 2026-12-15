@@ -20,7 +20,7 @@ import { routeConfigFor } from '../lib/review-round.mjs';
 import { isSubstituteRound, loadState, lowerCapTo } from '../lib/state.mjs';
 import { readReviewGate } from '../lib/model-floor.mjs';
 import { noteReviewed } from '../lib/codex-usage.mjs';
-import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
+import { fableBypassNote, fableBypassRounds, isAnchorRound, isOpusRound, reviewEligibilityProblems, reviewValidFor, roundOutcome, rulingsDigest, rulingsRowDigest, staleFableReason, staleFableRounds, substituteDigest, substituteRefusal, substituteSummary } from '../lib/triage.mjs';
 import { verifyOwnerGrants } from '../lib/owner-grants.mjs';
 import { docsExemptFrom } from '../lib/docs-exempt.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../lib/review-marker.mjs';
@@ -38,7 +38,7 @@ export const meta = {
     '  confirmed by a later round, and (exit 1 {error:closing-keywords}) a PR body that lists several issues after one closing keyword ("Closes #1, #2" closes only #1),',
     '  a substitute review (a Claude stand-in for Codex while its quota was spent) writes substitute {rounds, agents, models} and substituteDigest into the record, and codexModel none-substitute:<model> when no Codex round ran (the newest Codex model otherwise); it refuses (exit 1 {error}) substitute-escalation (a high-risk PR whose substitute rounds were Opus alone, with no later whole-PR Fable-substitute or Codex round) and substitute-unproven (a substitute round whose agent, models, effort or Fable floor proof does not hold)',
     '  then publishes the triage state when the PR holds a different one (exit 1 {error:stale-publication} when the PR holds a state this',
-    '  copy did not publish or restore: run `pipeline state show --pr N`; {error:newer-format} when the PR\'s triage comment was written by a newer pipeline: `pipeline update`), and only then posts the marker. The record carries rulingsDigest only when there are rulings',
+    '  copy did not publish or restore: run `pipeline state show --pr N`; {error:newer-format} when the PR\'s triage comment was written by a newer pipeline: `pipeline update`), and only then posts the marker. The record carries rulingsDigest only when there are rulings, and rulingsRowDigest beside it (the digest a restored redacted copy of the state, its reviewer text replaced by stand-ins, can reproduce; an older parser drops it)',
     '  the checked-out HEAD must be the head GitHub holds for the PR; the PR must have had every Fable pass its risk or paths need',
     `  the comment starts with the line ${'`<!-- claude-pipeline:review-complete v1 -->`'} and carries the JSON {contentHash, base, head, rounds, codexModel, modelProofDigest, stateHash}`,
     '  (base = the merge base the content hash is measured from; modelProofDigest = sha256 of the Fable model proofs, null when no Fable pass ran; stateHash = the hash of the review state the marker',
@@ -124,8 +124,8 @@ export function reviewRecord(state, { contentHash, base, head, modelProofs, defa
     modelProofDigest: modelProofs.length > 0 ? createHash('sha256').update(JSON.stringify(modelProofs)).digest('hex') : null,
     // The review state this marker vouches for (the one just published): the owner-go check refuses a state republished after it.
     stateHash: reviewContentHash(state),
-    // Only when there are rulings, so the marker of an ordinary review is byte-identical to what it always was.
-    ...(rulings === 'none' ? {} : { rulingsDigest: rulings }),
+    // Only when there are rulings (rulingsRowDigest: the digest a restored redacted copy can reproduce, #1458), so the marker of an ordinary review is byte-identical to what it always was.
+    ...(rulings === 'none' ? {} : { rulingsDigest: rulings, rulingsRowDigest: rulingsRowDigest(state) }),
     // Only when a substitute reviewed (triage.mjs#substituteInventory): the final gate compares the digest with the live inventory.
     ...(substitute === null ? {} : { substitute, substituteDigest: substituteDigest(state) }),
   };
