@@ -11,7 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, UsageError, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { checkoutIdentity, formatStamp, installedIdentity, parseStamp } from '../lib/identity.mjs';
 import { isAncestor } from '../lib/git.mjs';
+import { isCurrentVersionDir } from '../lib/installer.mjs';
 import { repoRoot } from '../lib/repo.mjs';
+import { claudeHomeOf } from '../lib/seams.mjs';
 
 export const meta = {
   summary: 'copy the CI-side scripts into a project (scripts/pipeline/); --check reports drift',
@@ -49,7 +51,11 @@ function layout() {
 // +unknown instead of passing for a clean build. Returns { base, stamp }.
 function vendorIdentity({ versionDir, pipelineDir }, items) {
   if (existsSync(join(pipelineDir, 'INSTALLED.json'))) {
-    const id = installedIdentity(resolve(pipelineDir, '..'));
+    const home = claudeHomeOf(pipelineDir);
+    // The link may have moved to a newer install since this process started: its manifest then says nothing about the files vendor copies from here (R2-B6).
+    // Checked again after the read: an update between the check and the read (the identity opens files through the link) would stamp the newer install on these files (R4-B2).
+    const read = isCurrentVersionDir(home, pipelineDir) ? installedIdentity(home) : null;
+    const id = read && isCurrentVersionDir(home, pipelineDir) ? read : null;
     if (id) return { base: id.base, stamp: id.stamp };
     let base = 'unknown';
     try { base = readFileSync(join(pipelineDir, VERSION_FILE), 'utf8').trim() || 'unknown'; } catch { /* unknown */ }

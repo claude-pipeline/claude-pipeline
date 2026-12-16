@@ -47,6 +47,7 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.claude/pipeline-state/codex',
     '/home/u/.codex/sessions',
     '/home/u/.claude/pipeline-local', // (#648)
+    '/home/u/.claude/pipeline-versions', // (#1525)
     '/home/u/.claude/scripts', // (#805)
   ]);
   assert.equal(protectedRoots('C:\\Users\\u\\')[0], 'C:/Users/u/.claude/skills/ship');
@@ -2359,6 +2360,23 @@ test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protect
   const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-eaglewatch', '.claude'] : null) };
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/pipeline-local/outbound-scan.json', content: '{}' }, acct), 'deny');
   assert.equal(file('Write', { file_path: '/home/u/.claude-eaglewatch/notes.md', content: 'x' }, acct), 'allow');
+});
+
+// #1525: failure caught = the pipeline folder becomes a link to a folder under pipeline-versions/, the guard resolves real paths, and an unprotected pipeline-versions/ would let an agent
+// rewrite a guard hook (a write "through" the link) without the guard ever seeing a protected path.
+test('#1525 the versioned install folder (~/.claude/pipeline-versions) is protected like ~/.claude/pipeline, also when a write reaches it through the link; reading it stays open', () => {
+  const V = '/home/u/.claude/pipeline-versions/abc123def456-20261215T100000Z';
+  const through = { realpath: (p) => p.replace('/.claude/pipeline/', '/.claude/pipeline-versions/abc123def456-20261215T100000Z/') };
+  for (const p of [`${V}/hooks/guard-git.mjs`, '~/.claude/pipeline-versions/x/hooks/guard-git.mjs']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }), 'deny', p);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }), 'deny', p);
+  }
+  assert.equal(file('Write', { file_path: '/home/u/.claude/pipeline/hooks/guard-git.mjs', content: 'x' }, through), 'deny', 'through the link');
+  for (const cmd of [`echo x > ${V}/hooks/guard-git.mjs`, `rm -rf ${V}`, 'rm -rf ~/.claude/pipeline-versions', `mv /tmp/forged ${V}`, 'cp -R /tmp/forged/. ~/.claude/pipeline-versions']) {
+    assert.equal(bash(cmd), 'deny', cmd);
+  }
+  for (const cmd of [`cat ${V}/hooks/guard-git.mjs`, 'ls ~/.claude/pipeline-versions', `grep -r guard ${V}/hooks`]) assert.equal(bash(cmd), 'allow', cmd);
+  assert.equal(file('Write', { file_path: '/home/u/.claude/pipeline-versions-notes/a.md', content: 'x' }), 'allow', 'a prefix lookalike');
 });
 
 // #805: failure caught = the memory-health LaunchAgent runs memory-health.mjs from the config scripts folder with the owner's rights, so an agent edit to that script runs unguarded at the next scheduled time.

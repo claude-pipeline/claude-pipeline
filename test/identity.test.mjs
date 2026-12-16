@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { installedIdentity, checkoutIdentity, parseStamp, formatStamp, fileProvenance } from '../pipeline/lib/identity.mjs';
 import { MANIFEST_REL, buildPlan, sha256File, walkFiles } from '../pipeline/lib/installer.mjs';
+import { claudeHomeOf, stablePipelineRoot } from '../pipeline/lib/seams.mjs';
 import { versionReport, meta as versionMeta } from '../pipeline/commands/version.mjs';
 
 const made = [];
@@ -252,6 +253,54 @@ test('pipeline version (installed copy): an edited file and an unfinished instal
   assert.equal(r.complete, false);
   assert.deepEqual(r.modified, ['pipeline/lib/identity.mjs']);
   assert.equal(r.kind, 'installed');
+});
+
+// #1525: the installed pipeline runs from <home>/pipeline-versions/<id>/ (import.meta.url is the real path). Failure caught: `pipeline version` read
+// <home>/pipeline-versions/pipeline/INSTALLED.json, found nothing and called a good install .unverified, and a schedule recorded the version folder (gone after the cleanup).
+test('pipeline version (versioned install): reports the install of the claude-home from inside the version folder; claudeHomeOf / stablePipelineRoot name the home and the stable link', () => {
+  const home = installedPipelineHome();
+  const dir = join(home, 'pipeline-versions', 'abc123def456-20261215T100000Z');
+  mkdirSync(dirname(dir), { recursive: true });
+  cpSync(join(home, 'pipeline'), dir, { recursive: true });
+  rmSync(join(home, 'pipeline'), { recursive: true });
+  symlinkSync(dir, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  const r = versionReport(dir);
+  assert.equal(r.version, '3.2.1+0123456');
+  assert.equal(r.kind, 'installed');
+  assert.equal(claudeHomeOf(dir), home);
+  assert.equal(stablePipelineRoot(dir), join(home, 'pipeline'));
+  assert.equal(claudeHomeOf(join(home, 'pipeline')), home, 'the old layout is unchanged');
+  assert.equal(stablePipelineRoot(join(home, 'pipeline')), join(home, 'pipeline'));
+});
+
+// R1-B12: failure caught = a retained older folder (a job started before an update) reporting the NEWER install's clean stamp for files it is not running.
+test('pipeline version (versioned install): a retained older folder does not report the stamp of the install the link now leads to', () => {
+  const home = installedPipelineHome();
+  const a = join(home, 'pipeline-versions', 'aaa111-20261215T100000Z');
+  const b = join(home, 'pipeline-versions', 'bbb222-20261215T110000Z');
+  mkdirSync(dirname(a), { recursive: true });
+  cpSync(join(home, 'pipeline'), a, { recursive: true });
+  cpSync(join(home, 'pipeline'), b, { recursive: true });
+  const newer = JSON.parse(readFileSync(join(b, 'INSTALLED.json'), 'utf8'));
+  writeFileSync(join(b, 'INSTALLED.json'), JSON.stringify({ ...newer, version: '4.0.0', sourceSha: 'f'.repeat(40) }));
+  rmSync(join(home, 'pipeline'), { recursive: true });
+  symlinkSync(b, join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(versionReport(b).version, '4.0.0+fffffff', 'the folder the link leads to reports itself');
+  const r = versionReport(a);
+  assert.equal(r.sourceSha, null, 'the older folder is not vouched for by the newer manifest');
+  assert.match(r.version, /\.unverified$/);
+});
+
+// R5-B4: failure caught = a retained version folder, run after a clean install of another build was restored as a real <home>/pipeline directory, reporting that build's clean stamp (isCurrentVersionDir said yes for every layout but a link of ours).
+test('pipeline version (versioned install): a retained folder does not report the stamp of a real <home>/pipeline directory restored over the link', () => {
+  const home = installedPipelineHome();
+  const a = join(home, 'pipeline-versions', 'aaa111-20261215T100000Z');
+  mkdirSync(dirname(a), { recursive: true });
+  cpSync(join(home, 'pipeline'), a, { recursive: true });
+  assert.equal(versionReport(join(home, 'pipeline')).version, '3.2.1+0123456', 'the real directory reports itself');
+  const r = versionReport(a);
+  assert.equal(r.sourceSha, null, 'the retained folder is not vouched for by the other build\'s manifest');
+  assert.match(r.version, /\.unverified$/);
 });
 
 test('pipeline version (installed copy): a corrupt manifest is labelled unverified, not trusted', () => {

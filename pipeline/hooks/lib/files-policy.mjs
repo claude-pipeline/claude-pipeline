@@ -71,6 +71,8 @@ const PROTECTED_REL = [
   '.codex/sessions',
   // cp #648: the machine-local folder (outbound-scan.json: the outbound text scanner's list and command, pipeline/lib/github.mjs). Removing or repointing it lets every later write go out unscanned, so only the owner edits it, from a terminal
   '.claude/pipeline-local',
+  // #1525 (the versioned install): the pipeline folder is a link to one folder in here, and the guard resolves real paths, so a write "through" the link lands in this folder
+  '.claude/pipeline-versions',
   // #805: the config scripts folder. A LaunchAgent (memory-health) runs a script from it, outside any agent session and with the owner's rights, so an agent edit to it would run unguarded: owner-only, like hooks. Every other account config dir gets it too (configRoots)
   '.claude/scripts',
 ];

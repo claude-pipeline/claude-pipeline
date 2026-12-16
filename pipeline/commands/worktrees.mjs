@@ -8,7 +8,7 @@
 import { mkdirSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { stablePipelineRoot } from '../lib/seams.mjs';
 import { EXIT, UsageError, errorResult, parseCommandArgs } from '../lib/cli.mjs';
 import { Fail, guarded } from '../lib/cmd-common.mjs';
 import { git } from '../lib/git.mjs';
@@ -175,7 +175,8 @@ async function sessions(rest, ctx) {
 
 const DEFAULT_AT = '02:30';
 
-const BIN_PATH = fileURLToPath(new URL('../bin/pipeline.mjs', import.meta.url));
+// The schedule this writes outlives one install: it names <home>/pipeline (the link to the current version), never the version folder this process runs from (#1525).
+const BIN_PATH = path.join(stablePipelineRoot(), 'bin', 'pipeline.mjs');
 
 // git and gh must be found on PATH at install time (the job's own PATH is minimal); null when both are found.
 function missingTool(which, why) {

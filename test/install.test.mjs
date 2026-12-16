@@ -4,16 +4,17 @@
 // temp claude-homes (one with a space in its path) and the miniature repo in test/fixtures/src-tree.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, cpSync,
   realpathSync, symlinkSync, lstatSync, chmodSync, statSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, dirname, delimiter } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, dirname, delimiter, basename } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
+import { switchLink } from '../pipeline/lib/installer.mjs';
 import {
   mergeSettings, removeOurSettings, isOurHandler, ourAllowEntries, renameWithRetry, collectDiagnostics,
   installLockName, shellRcPaths, parseArgs, buildPlan, walkFiles, safeManifestKey, GUARD_FILES_MATCHER, GUARD_GIT_MATCHER, HOOK_LOADER, joinNative,
@@ -2248,4 +2249,360 @@ test('the auto-update job is machine-wide like the queue sweep: a scratch home u
   assert.deepEqual(out.autoUpdate, { removed: false });
   assert.ok(!out.warnings.some((w) => /auto-update/.test(w)), `no warning for a job that was never ours: ${out.warnings}`);
   assert.equal(existsSync(join(u.userHome, 'Library', 'LaunchAgents')), false);
+});
+
+// ---- #1525: the versioned layout (<home>/pipeline is a link to <home>/pipeline-versions/<id>/) ----------------------------------------------------
+// The failure these catch: an update that swaps one path under a process that is still running loads its LATER modules from the new copy, which is why the unattended update had to
+// wait for every running command and detached job to end.
+
+const pipelineLinkOf = (home) => join(home, 'pipeline');
+const versionIds = (home) => readdirSync(join(home, 'pipeline-versions'));
+const linkKind = process.platform === 'win32' ? 'junction' : 'dir';
+// What an install made before #1525 looks like: a real <home>/pipeline directory, no pipeline-versions/.
+function toOldLayout(home) {
+  const real = realpathSync(pipelineLinkOf(home));
+  rmSync(pipelineLinkOf(home));
+  cpSync(real, pipelineLinkOf(home), { recursive: true });
+  rmSync(join(home, 'pipeline-versions'), { recursive: true, force: true });
+}
+
+test('#1525 a fresh install puts the pipeline in pipeline-versions/<id>/ behind a link; --check passes and the version folder is still an installed copy, so test seams stay off', async () => {
+  const home = newHome();
+  const r = install(home, ['--json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), true);
+  const ids = versionIds(home);
+  assert.equal(ids.length, 1);
+  const dir = realpathSync(pipelineLinkOf(home));
+  assert.equal(dir, join(realpathSync(home), 'pipeline-versions', ids[0]));
+  assert.deepEqual(driftOf(home), { status: 0, items: [] });
+  const { isInstalledCopy, seamValue } = await import('../pipeline/lib/seams.mjs');
+  assert.equal(isInstalledCopy(dir), true, 'the manifest is inside the version folder');
+  assert.equal(seamValue('PIPELINE_GH', { PIPELINE_GH: '/tmp/fake-gh' }, { root: dir, warn() {} }), undefined, 'an installed copy ignores the test seams');
+});
+
+test('#1525 a process started through the link before an update keeps loading ITS version of a module it imports later; the link itself moves on', async () => {
+  const src = copyFixture();
+  mkdirSync(join(src, 'pipeline', 'lazy'));
+  writeFileSync(join(src, 'pipeline', 'lazy', 'dep.mjs'), "export const which = 'v1';\n");
+  writeFileSync(join(src, 'pipeline', 'lazy', 'main.mjs'), [
+    "import fs from 'node:fs';",
+    'const [dir] = process.argv.slice(2);',
+    "fs.writeFileSync(`${dir}/ready`, '1');",
+    "while (!fs.existsSync(`${dir}/go`)) await new Promise((r) => setTimeout(r, 20));",
+    "console.log((await import('./dep.mjs')).which);",
+  ].join('\n'));
+  const home = newHome();
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const sync = scratch('cp-sync');
+  const child = spawn(process.execPath, [join(pipelineLinkOf(home), 'lazy', 'main.mjs'), sync], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const exited = new Promise((resolve) => child.on('close', resolve));
+  try {
+    for (let i = 0; i < 400 && !existsSync(join(sync, 'ready')); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(join(sync, 'ready')), 'the child is running');
+    writeFileSync(join(src, 'pipeline', 'lazy', 'dep.mjs'), "export const which = 'v2';\n");
+    const again = install(home, ['--json'], { source: src });
+    assert.equal(again.status, 0, again.stderr + again.stdout);
+    assert.match(readFileSync(join(pipelineLinkOf(home), 'lazy', 'dep.mjs'), 'utf8'), /v2/, 'the link now leads to the new version');
+    assert.equal(versionIds(home).length, 2, 'the old version folder is still there for the running process');
+    writeFileSync(join(sync, 'go'), '1');
+    await exited;
+    assert.equal(out.trim(), 'v1', 'the running process loaded its own version, not the new one');
+  } finally {
+    child.kill();
+  }
+});
+
+test('#1525 an install over the old real pipeline/ directory moves it to the versioned layout: nothing of the old directory is left, no drift', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  toOldLayout(home);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), false);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  const r = install(home, ['--json'], { source: src });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(lstatSync(pipelineLinkOf(home)).isSymbolicLink(), true);
+  assert.equal(versionIds(home).length, 1);
+  assert.equal(existsSync(join(pipelineLinkOf(home), 'newer.txt')), true);
+  assert.deepEqual(driftOf(home, src), { status: 0, items: [] });
+  assert.deepEqual(listTree(home).filter((f) => f.startsWith('backups/')), [], 'the unedited old directory is dropped, as before');
+});
+
+test('#1525 a link at <home>/pipeline that does not point into pipeline-versions/ is the owner\'s: read as modified (so the unattended update leaves it alone), and a manual install keeps it in backups/', async () => {
+  const { installedIdentity, isClean } = await import('../pipeline/lib/identity.mjs');
+  const { userEditedFiles } = await import('../pipeline/lib/installer.mjs');
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const unit = { kind: 'pipeline', name: 'pipeline', rel: 'pipeline' };
+  const manifest = readManifest(home);
+  assert.deepEqual(userEditedFiles(home, unit, manifest), [], 'our own link is not an edit');
+  assert.deepEqual(installedIdentity(home).modified, []);
+
+  const elsewhere = join(scratch('cp-elsewhere'), 'pipeline');
+  cpSync(realpathSync(pipelineLinkOf(home)), elsewhere, { recursive: true });
+  rmSync(pipelineLinkOf(home));
+  symlinkSync(elsewhere, pipelineLinkOf(home), linkKind);
+  assert.deepEqual(userEditedFiles(home, unit, manifest), ['pipeline']);
+  const id = installedIdentity(home);
+  assert.deepEqual(id.modified, ['pipeline']);
+  assert.equal(isClean(id), false);
+  const check = driftOf(home);
+  assert.equal(check.status, 1);
+  assert.ok(check.items.some((d) => d.kind === 'modified' && d.path === 'pipeline'), JSON.stringify(check.items));
+
+  const r = install(home, ['--json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(realpathSync(pipelineLinkOf(home)).startsWith(join(realpathSync(home), 'pipeline-versions')), true, 'now our link');
+  assert.equal(readdirSync(join(home, 'backups')).some((n) => n.startsWith('pipeline.')), true, 'the owner\'s link is kept in backups/');
+  assert.equal(existsSync(join(elsewhere, 'INSTALLED.json')), true, 'what it pointed at was not touched');
+});
+
+// Failure caught: an uninstall (or an install) deleting an OLD version folder: a process may still run from it, or the owner may have restored a backup into it; their removal is #1565.
+test('#1525 --uninstall removes the link and the current version folder only: an old version folder stays, with a warning that names it kept', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const ids = versionIds(home);
+  assert.equal(ids.length, 2, 'the install itself did not remove the old version folder');
+  const current = basename(realpathSync(pipelineLinkOf(home)));
+  const oldName = ids.find((n) => n !== current);
+  const oldDir = join(home, 'pipeline-versions', oldName);
+  const oldFiles = listTree(oldDir);
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')), [oldName], 'the current folder is gone, the old one is not');
+  assert.deepEqual(listTree(oldDir), oldFiles, 'and it is untouched');
+  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place.*old pipeline versions.*#1565/.test(w)));
+});
+
+test('#1525 --uninstall with only the current version folder removes the link, the folder and pipeline-versions/ itself, with no warning', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
+  assert.equal(existsSync(join(home, 'pipeline-versions')), false);
+  assert.deepEqual(JSON.parse(u.stdout).warnings, []);
+});
+
+// R1-B1 / R1-B2: failure caught = an uninstall that reaches through a copied home's link into the ORIGINAL installation, and one that deletes what the owner keeps in pipeline-versions/.
+test('#1525 --uninstall of a copied home leaves the original installation alone', () => {
+  const original = newHome();
+  assert.equal(install(original, ['--json']).status, 0);
+  const copy = newHome();
+  cpSync(original, copy, { recursive: true, verbatimSymlinks: true });
+  if (process.platform === 'win32') { // cpSync copies a junction's contents, not the junction: put back a link into the original
+    rmSync(join(copy, 'pipeline'), { recursive: true, force: true });
+    symlinkSync(realpathSync(join(original, 'pipeline')), join(copy, 'pipeline'), linkKind);
+  }
+  assert.equal(realpathSync(join(copy, 'pipeline')), realpathSync(join(original, 'pipeline')), 'the copy\'s link still leads into the original');
+  const u = install(copy, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(driftOf(original), { status: 0, items: [] }, 'the original installation is whole');
+  assert.equal(existsSync(join(original, 'pipeline', 'INSTALLED.json')), true);
+  assert.equal(existsSync(join(copy, 'pipeline')), true, 'the foreign link is the owner\'s: left in place and reported');
+  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline\/ in place/.test(w)));
+});
+
+// R3-B1: failure caught = an uninstall of a home whose skills/ and agents/ are links into another home deleting that home's skill and agent files (they match the manifest read through the link).
+test('#1525 --uninstall of a home whose skills/ and agents/ link into another home leaves that home\'s skills and agents alone', () => {
+  const original = newHome();
+  assert.equal(install(original, ['--json']).status, 0);
+  const other = newHome();
+  mkdirSync(other, { recursive: true });
+  symlinkSync(realpathSync(join(original, 'pipeline')), join(other, 'pipeline'), linkKind);
+  symlinkSync(join(original, 'skills'), join(other, 'skills'), linkKind);
+  symlinkSync(join(original, 'agents'), join(other, 'agents'), linkKind);
+  const u = install(other, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(JSON.parse(u.stdout).files.removed, [], 'nothing was removed through the links');
+  assert.deepEqual(driftOf(original), { status: 0, items: [] }, 'the original installation is whole');
+});
+
+// R5-B1: failure caught = on POSIX a skills/ link into a sibling folder named `<home>\archive` (a literal backslash) read as "inside the home" once the backslash was turned into a separator, so the uninstall deleted that folder's skill files.
+test('#1525 --uninstall does not treat a sibling folder named `<home>\\archive` as inside the home', { skip: process.platform === 'win32' }, () => {
+  const original = newHome();
+  assert.equal(install(original, ['--json']).status, 0);
+  const copy = newHome();
+  mkdirSync(copy, { recursive: true });
+  const archive = `${copy}\\archive`;
+  cpSync(join(original, 'skills'), archive, { recursive: true });
+  symlinkSync(realpathSync(join(original, 'pipeline')), join(copy, 'pipeline'), linkKind);
+  symlinkSync(archive, join(copy, 'skills'), linkKind);
+  const u = install(copy, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(JSON.parse(u.stdout).files.removed, [], 'nothing was removed through the link');
+  assert.equal(readFileSync(join(archive, 'review', 'SKILL.md'), 'utf8'), readFileSync(join(FIXTURE, 'skills', 'review', 'SKILL.md'), 'utf8'), 'the archive folder\'s skill file is still there');
+});
+
+test('#1525 --uninstall keeps what the owner put in pipeline-versions/ (a file, a copy of a version folder with notes in it), and the folder with it', () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  writeFileSync(join(home, 'pipeline-versions', 'notes.txt'), 'mine\n');
+  const backup = join(home, 'pipeline-versions', 'my-backup');
+  cpSync(realpathSync(join(home, 'pipeline')), backup, { recursive: true });
+  writeFileSync(join(backup, 'notes.txt'), 'mine\n');
+  const u = install(home, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(readdirSync(join(home, 'pipeline-versions')).sort(), ['my-backup', 'notes.txt'], 'the current folder is gone, the owner\'s are not');
+  assert.equal(readFileSync(join(backup, 'notes.txt'), 'utf8'), 'mine\n');
+  assert.equal(existsSync(pipelineLinkOf(home)), false);
+  assert.ok(JSON.parse(u.stdout).warnings.some((w) => /left pipeline-versions\/ in place/.test(w)));
+});
+
+// R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
+test('#1525 an install over an edited old pipeline/ whose backup cannot be written leaves the old directory in place, not a dangling link', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  toOldLayout(home);
+  writeFileSync(join(home, 'pipeline', 'hooks', 'guard-git.mjs'), '// my edit\n');
+  const staging = join(home, 'backups', '.staging');
+  mkdirSync(staging, { recursive: true });
+  mkdirSync(join(home, 'backups', '.locks'), { recursive: true }); // the install lock and staging live inside backups/, so only backups/ itself is made read-only
+  chmodSync(join(home, 'backups'), 0o555);
+  try {
+    const r = install(home, ['--json']);
+    assert.notEqual(r.status, 0, 'the install fails');
+    assert.equal(lstatSync(join(home, 'pipeline')).isSymbolicLink(), false, 'the old directory is back, not a link');
+    assert.equal(readFileSync(join(home, 'pipeline', 'hooks', 'guard-git.mjs'), 'utf8'), '// my edit\n');
+    assert.equal(existsSync(join(home, 'pipeline', 'INSTALLED.json')), true);
+    assert.equal(existsSync(join(home, 'pipeline-versions')) && readdirSync(join(home, 'pipeline-versions')).length > 0, false, 'the new folder is not left behind');
+  } finally {
+    chmodSync(join(home, 'backups'), 0o755);
+  }
+});
+
+// R1-B7: failure caught = on Windows the old junction removed and the new one failing, leaving no <home>/pipeline at all.
+test('#1525 switchLink on Windows puts the previous junction back when the new one cannot be made', () => {
+  const home = scratch('cp-switch');
+  const a = join(home, 'pipeline-versions', 'a');
+  const b = join(home, 'pipeline-versions', 'b');
+  mkdirSync(a, { recursive: true });
+  mkdirSync(b, { recursive: true });
+  symlinkSync(a, join(home, 'pipeline'), linkKind);
+  let calls = 0;
+  const failing = (target, link, type) => { calls += 1; if (calls === 1) throw new Error('EPERM: operation not permitted'); return symlinkSync(target, link, type); };
+  assert.throws(() => switchLink(home, b, { platform: 'win32', symlink: failing }), /EPERM/);
+  assert.equal(realpathSync(join(home, 'pipeline')), realpathSync(a), 'still the previous version');
+});
+
+// R1-B9: failure caught = a command that exits 0 with no output because an update moved the link between Node resolving the entry file and the dispatcher's own check.
+test('#1525 the CLI still runs its command when the link moves to the next version while it starts', () => {
+  const home = scratch('cp-main-race');
+  const a = join(home, 'pipeline-versions', 'a');
+  const b = join(home, 'pipeline-versions', 'b');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  cpSync(join(REPO, 'pipeline'), b, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const flip = join(home, 'flip.mjs');
+  writeFileSync(flip, [
+    "import fs from 'node:fs';",
+    `const link = ${JSON.stringify(link)};`,
+    'fs.rmSync(link);',
+    `fs.symlinkSync(${JSON.stringify(b)}, link, ${JSON.stringify(linkKind)});`,
+  ].join('\n'));
+  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(flip).href] }); // a URL: node reads `D:\...` as a protocol on Windows
+  assert.equal(realpathSync(link), realpathSync(b), 'the link did move while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// R1-B13: failure caught = a process that outlives its version folder (removed by the owner) reading the test seams from its environment as a "checkout" would.
+test('#1525 a root inside pipeline-versions/ is an installed copy even after its folder, and INSTALLED.json with it, was removed', async () => {
+  const { isInstalledCopy, seamValue } = await import('../pipeline/lib/seams.mjs');
+  const gone = join(scratch('cp-gone'), 'pipeline-versions', 'abc123-2026');
+  assert.equal(isInstalledCopy(gone), true);
+  assert.equal(seamValue('PIPELINE_GH', { PIPELINE_GH: '/tmp/fake-gh' }, { root: gone, warn() {} }), undefined);
+  assert.equal(isInstalledCopy(scratch('cp-checkout')), false, 'a checkout is still not one');
+});
+
+// R2-B1 / R2-B2 / R2-F1: a home B whose pipeline-versions/ is a link into home A's, with B's pipeline link pointing at A's live version.
+function sharedRootHomes() {
+  const a = newHome();
+  assert.equal(install(a, ['--json']).status, 0);
+  const b = newHome();
+  mkdirSync(b, { recursive: true });
+  symlinkSync(join(a, 'pipeline-versions'), join(b, 'pipeline-versions'), linkKind);
+  symlinkSync(realpathSync(join(a, 'pipeline')), join(b, 'pipeline'), linkKind);
+  return { a, b };
+}
+
+// Failure caught: uninstalling B deleting A's live pipeline files and manifest through the shared versions root (R2-B1), or a skill B owns that A's manifest happens to list (R2-B2).
+test('#1525 --uninstall of a home whose pipeline-versions/ leads into another home leaves that home whole and keeps a skill file it does not match', () => {
+  const { a, b } = sharedRootHomes();
+  const listed = Object.keys(JSON.parse(readFileSync(join(a, 'pipeline', 'INSTALLED.json'), 'utf8')).files).find((rel) => rel.startsWith('skills/'));
+  mkdirSync(dirname(join(b, listed)), { recursive: true });
+  writeFileSync(join(b, listed), '# my own skill, same path\n');
+  const u = install(b, ['--uninstall', '--json']);
+  assert.equal(u.status, 0, u.stderr + u.stdout);
+  assert.deepEqual(driftOf(a), { status: 0, items: [] }, 'home A is whole');
+  assert.equal(existsSync(join(a, 'pipeline', 'INSTALLED.json')), true);
+  assert.equal(readFileSync(join(b, listed), 'utf8'), '# my own skill, same path\n', 'a file that is not what the manifest lists is not removed');
+});
+
+// Failure caught: an install into B planting its new version inside A's pipeline-versions/ (a version planted in someone else's folder dangles once they remove it).
+test('#1525 an install into a home whose pipeline-versions/ is a link refuses and writes nothing through it', () => {
+  const { a, b } = sharedRootHomes();
+  const before = readdirSync(join(a, 'pipeline-versions')).sort();
+  const r = install(b, ['--json']);
+  assert.notEqual(r.status, 0, 'the install refuses');
+  assert.match(r.stderr + r.stdout, /pipeline-versions is not a real directory/);
+  assert.deepEqual(readdirSync(join(a, 'pipeline-versions')).sort(), before, 'no folder was added to the other home');
+  assert.deepEqual(driftOf(a), { status: 0, items: [] });
+});
+
+// Failure caught: the CLI exiting 0 with no output when the entry's realpath fails (the Windows junction gap) because the fallback compared the stable path with the version folder's.
+test('#1525 the CLI still runs its command when <home>/pipeline is briefly missing while it starts', () => {
+  const home = scratch('cp-main-gap');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(gap).href] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// R3-B3: failure caught = the same silent exit 0 when the home is reached through an alias (a symlinked account folder): argv[1] names the alias, the running file's real path does not.
+test('#1525 the CLI still runs its command in the junction gap when its home is reached through an alias', { skip: process.platform === 'win32' }, () => {
+  const home = scratch('cp-main-alias');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const alias = join(scratch('cp-alias'), 'account');
+  symlinkSync(home, alias, linkKind);
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: join(alias, 'pipeline', 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(gap).href] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
+});
+
+// R4-B4: failure caught = the same silent exit 0 when the entry path is spelled in another case (Pipeline/bin/pipeline.mjs on a case-insensitive volume, Windows or macOS).
+test('#1525 the CLI still runs its command in the junction gap when its entry path is spelled in another case', () => {
+  const home = scratch('cp-main-case');
+  const a = join(home, 'pipeline-versions', 'a');
+  mkdirSync(join(home, 'pipeline-versions'), { recursive: true });
+  cpSync(join(REPO, 'pipeline'), a, { recursive: true });
+  const link = join(home, 'pipeline');
+  symlinkSync(a, link, linkKind);
+  const cased = join(home, 'Pipeline', 'bin', 'pipeline.mjs');
+  if (!existsSync(cased)) return; // a case-sensitive volume: the other spelling is a different path, nothing to prove
+  const gap = join(home, 'gap.mjs');
+  writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
+  const r = run(['version'], { script: cased, lead: ['--import', pathToFileURL(gap).href] });
+  assert.equal(existsSync(link), false, 'the link was gone while the command started');
+  assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });

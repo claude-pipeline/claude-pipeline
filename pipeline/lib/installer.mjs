@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalPath, toPosix } from './paths.mjs';
+import { canonicalPath, samePath, toPosix } from './paths.mjs';
+import { VERSIONS_DIR } from './seams.mjs';
 
 // Kept exported from here: callers have imported it from the installer.
 export { canonicalPath };
@@ -69,8 +70,8 @@ const USAGE = `usage: node install.mjs [--claude-home DIR] [--source DIR] [--che
   --skip-file-guard   do not install the file-guard hook (guard-git is always installed)
   --force             overwrite a same-named skill/agent/pipeline dir this installer did not install (kept in backups/)
   --require-no-live-reviews  the unattended update's mode (the account's own claude-home only): after taking the install lock, take the
-                      machine-wide admission lock, scan for live reviews (leases, P jobs, state/merge locks, merge-queue records) and install
-                      only if there are none; otherwise exit 3 with {ok:false, deferred:true, live:[...]} and write nothing. Admission is held
+                      machine-wide admission lock and (only while <home>/pipeline is not yet our link into pipeline-versions/) scan for live reviews
+                      (leases, P jobs, state/merge locks, merge-queue records), installing only if there are none; otherwise exit 3 with {ok:false, deferred:true, live:[...]} and write nothing. Admission is held
                       through the swap and the installer's own --check pass. Exit 3 also covers deferred reason 'deadline' (the scan overran
                       --deadline-ms) and 'admission-busy' (another update holds admission).
   --deadline-ms N     with --require-no-live-reviews: give up before swapping (exit 3, reason 'deadline') if the scan is not done N ms after start (default 120000)
@@ -265,13 +266,16 @@ export function extraInstalledFiles(home, manifest) {
   return scanExtraInstalledFiles(home, manifest).extra;
 }
 
+// The pipeline unit's target is the link this installer makes into <home>/pipeline-versions/ (#1525): ours, not an edit. Any OTHER link is the owner's.
+const isOurPipelineLink = (home, unit) => unit.kind === 'pipeline' && pipelineLayout(home).kind === 'ours';
+
 // 'missing' (nothing at the target), 'same' (exactly our files, byte for byte) or 'different'.
 export function unitState(home, unit) {
   const target = unitTarget(home, unit);
   if (!lexists(target)) return 'missing';
   let st;
   try { st = fs.lstatSync(target); } catch { return 'different'; }
-  if (st.isSymbolicLink()) return 'different';
+  if (st.isSymbolicLink() && !isOurPipelineLink(home, unit)) return 'different';
   const disk = scanUnitDisk(home, unit);
   if (disk.size !== unit.files.length) return 'different';
   for (const f of unit.files) if (disk.get(f.rel) !== f.sha256) return 'different';
@@ -279,14 +283,14 @@ export function unitState(home, unit) {
 }
 
 // Home-relative paths of files in an installed unit that the user changed since install: a file whose hash
-// differs from the manifest, or one the manifest does not list. A symlinked target counts as edited. Empty
+// differs from the manifest, or one the manifest does not list. A symlinked target counts as edited (the pipeline's own link into pipeline-versions/ excepted). Empty
 // when the unit is absent or there is no manifest (nothing says what we installed).
 export function userEditedFiles(home, unit, manifest) {
   if (!manifest) return [];
   const target = unitTarget(home, unit);
   let st;
   try { st = fs.lstatSync(target); } catch { return []; }
-  if (st.isSymbolicLink()) return [unit.rel];
+  if (st.isSymbolicLink() && !isOurPipelineLink(home, unit)) return [unit.rel];
   const edited = [];
   for (const [rel, hash] of scanUnitDisk(home, unit)) if (manifest.files[rel] !== hash) edited.push(rel);
   return edited;
@@ -741,6 +745,7 @@ export function computeDrift({ home, plan, manifest, settings, settingsProblem, 
   else if (!manifestComplete(manifest)) add('incomplete', MANIFEST_REL, 'incomplete: a previous install did not finish; re-run the installer');
   const states = new Map();
   for (const unit of plan.units) states.set(unit.rel, unitState(home, unit));
+  if (pipelineLayout(home).kind === 'foreign') add('modified', 'pipeline', 'modified: pipeline is a link that claude-pipeline did not make (it does not point into pipeline-versions/); install keeps the old one in backups/');
 
   for (const rel of findConflicts({ home, plan, manifest, states })) {
     add('conflict', rel, `conflict: ${rel} exists and was not installed by claude-pipeline (install refuses without --force)`);
@@ -845,6 +850,67 @@ export function computeDrift({ home, plan, manifest, settings, settingsProblem, 
     }
   }
   return drift;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The versioned layout (#1525)
+// Why: the versioned install layout. Each install puts the whole pipeline unit into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the
+// current one (a symlink; a directory junction on Windows). Node resolves the real path of a main module and of every import, so a process that started through the
+// link keeps loading ITS version after the link moves, and an update no longer has to wait for running commands and detached jobs to end. This section knows the layout:
+// which kind of thing <home>/pipeline is and the link switch. Old version folders are kept: nothing removes them automatically (#1565).
+//   layout kinds: 'missing' (nothing there), 'dir' (the old layout: a real directory, what every install made before this), 'ours' (a link into pipeline-versions/<id>), 'foreign'
+//   (any other link, one that cannot be resolved, or one beside a pipeline-versions/ that is itself a link: the owner's, never followed as ours).
+
+export { VERSIONS_DIR };
+const FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export const versionsRoot = (home) => path.join(home, VERSIONS_DIR);
+export const pipelineLink = (home) => path.join(home, 'pipeline');
+
+// { kind: 'missing' | 'dir' | 'ours' | 'foreign', dir? }; `dir` (ours only) = the real path of the current version folder.
+export function pipelineLayout(home) {
+  const link = pipelineLink(home);
+  let st;
+  try { st = fs.lstatSync(link); } catch { return { kind: 'missing' }; }
+  if (!st.isSymbolicLink()) return { kind: 'dir' };
+  let real;
+  try { real = fs.realpathSync.native(link); } catch { return { kind: 'foreign' }; }
+  // pipeline-versions/ must be a real directory of this home: a link there (a shared root, a dotfiles manager) leads into someone else's folders, which nothing here may write or remove.
+  try { if (!fs.lstatSync(versionsRoot(home)).isDirectory()) return { kind: 'foreign' }; } catch { return { kind: 'foreign' }; }
+  const root = canonicalPath(versionsRoot(home));
+  const parent = path.dirname(real);
+  return samePath(parent, root) && FOLDER_NAME.test(path.basename(real)) ? { kind: 'ours', dir: real } : { kind: 'foreign' };
+}
+
+// Creates <home>/pipeline-versions/<name>'s link in place of <home>/pipeline: the switch. POSIX: a temp link beside it renamed over it (atomic: a reader sees the old
+// or the new one, never neither). Windows: a directory junction (no privilege needed), which cannot be renamed over, so the old link is removed first (the same short
+// gap the old swap had; when the new junction cannot be made the old one is put back, so the stable path never stays empty). The caller moves a real directory (or a
+// foreign link) out of the way before; `rename` is the installer's retrying rename, `symlink` a test seam.
+export function switchLink(home, versionDir, { rename = fs.renameSync, platform = process.platform, symlink = fs.symlinkSync } = {}) {
+  const link = pipelineLink(home);
+  const target = path.resolve(versionDir);
+  if (platform === 'win32') {
+    let previous = null;
+    try { previous = fs.readlinkSync(link); } catch { /* nothing there, or not a link */ }
+    try { fs.unlinkSync(link); } catch (err) { if (err?.code !== 'ENOENT') { try { fs.rmdirSync(link); } catch { /* the symlink below reports it */ } } }
+    try {
+      symlink(target, link, 'junction');
+    } catch (err) {
+      if (previous) { try { symlink(previous, link, 'junction'); } catch { /* the original error is the one that matters */ } }
+      throw err;
+    }
+    return;
+  }
+  const tmp = path.join(home, `.pipeline-link-${process.pid}`);
+  fs.rmSync(tmp, { force: true });
+  symlink(target, tmp, 'dir');
+  try { rename(tmp, link); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
+}
+
+// Is `dir` (the folder a process runs from) the one <home>/pipeline is now? False once a newer install moved the link, or once a real directory (a legacy-layout restore) replaced it:
+// the manifest read through <home>/pipeline then vouches for different files than the ones this process executes. Every layout compares the real locations (R5-B4).
+export function isCurrentVersionDir(home, dir) {
+  return samePath(canonicalPath(dir), canonicalPath(pipelineLink(home)));
 }
 
 // ---------------------------------------------------------------------------------------------------------
