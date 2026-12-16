@@ -12,7 +12,7 @@ import {
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter, basename } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tryAcquire, release, inspect } from '../pipeline/lib/locks.mjs';
 import { switchLink } from '../pipeline/lib/installer.mjs';
 import {
@@ -2397,6 +2397,10 @@ test('#1525 --uninstall of a copied home leaves the original installation alone'
   assert.equal(install(original, ['--json']).status, 0);
   const copy = newHome();
   cpSync(original, copy, { recursive: true, verbatimSymlinks: true });
+  if (process.platform === 'win32') { // cpSync copies a junction's contents, not the junction: put back a link into the original
+    rmSync(join(copy, 'pipeline'), { recursive: true, force: true });
+    symlinkSync(realpathSync(join(original, 'pipeline')), join(copy, 'pipeline'), linkKind);
+  }
   assert.equal(realpathSync(join(copy, 'pipeline')), realpathSync(join(original, 'pipeline')), 'the copy\'s link still leads into the original');
   const u = install(copy, ['--uninstall', '--json']);
   assert.equal(u.status, 0, u.stderr + u.stdout);
@@ -2505,7 +2509,7 @@ test('#1525 the CLI still runs its command when the link moves to the next versi
     'fs.rmSync(link);',
     `fs.symlinkSync(${JSON.stringify(b)}, link, ${JSON.stringify(linkKind)});`,
   ].join('\n'));
-  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', flip] });
+  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(flip).href] }); // a URL: node reads `D:\...` as a protocol on Windows
   assert.equal(realpathSync(link), realpathSync(b), 'the link did move while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });
@@ -2564,7 +2568,7 @@ test('#1525 the CLI still runs its command when <home>/pipeline is briefly missi
   symlinkSync(a, link, linkKind);
   const gap = join(home, 'gap.mjs');
   writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
-  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
+  const r = run(['version'], { script: join(link, 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(gap).href] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });
@@ -2581,7 +2585,7 @@ test('#1525 the CLI still runs its command in the junction gap when its home is 
   symlinkSync(home, alias, linkKind);
   const gap = join(home, 'gap.mjs');
   writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
-  const r = run(['version'], { script: join(alias, 'pipeline', 'bin', 'pipeline.mjs'), lead: ['--import', gap] });
+  const r = run(['version'], { script: join(alias, 'pipeline', 'bin', 'pipeline.mjs'), lead: ['--import', pathToFileURL(gap).href] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });
@@ -2598,7 +2602,7 @@ test('#1525 the CLI still runs its command in the junction gap when its entry pa
   if (!existsSync(cased)) return; // a case-sensitive volume: the other spelling is a different path, nothing to prove
   const gap = join(home, 'gap.mjs');
   writeFileSync(gap, ["import fs from 'node:fs';", `fs.rmSync(${JSON.stringify(link)});`].join('\n'));
-  const r = run(['version'], { script: cased, lead: ['--import', gap] });
+  const r = run(['version'], { script: cased, lead: ['--import', pathToFileURL(gap).href] });
   assert.equal(existsSync(link), false, 'the link was gone while the command started');
   assert.match(r.stdout, /\S/, `the command ran and printed its answer: ${r.stderr}`);
 });

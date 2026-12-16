@@ -109,9 +109,10 @@ async function withTmp(home, fn) {
 function copyHome(from, to) {
   cpSync(from, to, { recursive: true });
   const link = join(to, 'pipeline');
-  if (!lstatSync(link).isSymbolicLink()) return;
-  const id = basename(readlinkSync(link));
-  rmSync(link);
+  if (!lstatSync(join(from, 'pipeline')).isSymbolicLink()) return;
+  const id = basename(readlinkSync(join(from, 'pipeline')));
+  // on Windows cpSync copies a junction's contents as a real directory (the old layout): remove that, and the link is made below
+  if (lstatSync(link).isSymbolicLink()) rmSync(link); else rmSync(link, { recursive: true, force: true });
   symlinkSync(join(to, 'pipeline-versions', id), link, process.platform === 'win32' ? 'junction' : 'dir');
 }
 
