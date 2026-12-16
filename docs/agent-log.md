@@ -603,3 +603,4 @@ full record.
 - 2026-12-15 · #1557 · Guard: GitHub search / perl edit naming a database tool, keyword arguments before case, repeated bare PATH (#1547 #1492 #1503) · risk high · rounds 2 · arbiter 2 (opus 1) · awaiting-owner-merge · Codex 7d: 1499 runs (495 high)
 - 2026-12-15 · #1561 · Codex review: a GitHub rate limit after Codex answered no longer throws the paid answer away (#334) · risk high · rounds 4 · arbiter 4 (fix-verify 1, opus 3) · awaiting-owner-merge · Codex 7d: 1490 runs (493 high)
 - 2026-12-16 · #1545 · Merge dialog: leave the What was done line out when the summary heading is ambiguous (#1527) · risk high · rounds 6 · arbiter 6 (fix-verify 3, opus 5) · awaiting-owner-merge · Codex 7d: 1471 runs (480 high)
+- 2026-12-16 · #1511 · Guard: protect the user config scripts folder that scheduled jobs run (#805) · risk high · rounds 11 · arbiter 11 (opus 10) · closed · Codex 7d: 1464 runs (478 high)
