@@ -5385,21 +5385,30 @@ function judgeFoundScript(sf, abs, dir, ctx, opts) {
 // the end of the file. PHP: `#` (not a `#[` attribute), `//` and block comments, no regex literals, lexing starts after the first `<?php`. A leading `#!` line is skipped.
 const HASH_COMMENT_INTERP = /^(?:python[\d.]*|ruby|perl)$/;
 const JS_REGEX_KEYWORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
-// the end of the regex literal that opens at line[at] (a `/`), -1 when it does not close on this line, or -2 when it cannot be modelled (a `[` inside a class nests with the `v` flag)
+// the end of the regex literal that opens at line[at] (a `/`), -1 when it does not close on this line, or -2 when its end cannot be told. Two readings: plain (an inner `[` in a class is a literal) and `v` (it nests); a reading counts
+// only when its flags agree with it (plain: no `v`; v: has `v`). One valid reading: its end; none: -1; two that end in different places: -2 (a desync). Without an inner `[` the two readings are the same.
 function regexEndOf(line, at) {
-  let cls = false;
-  for (let i = at + 1; i < line.length; i++) {
-    const c = line[i];
-    if (c === '\\') i++;
-    else if (c === '[') { if (cls) return -2; cls = true; }
-    else if (c === ']') cls = false;
-    else if (c === '/' && !cls) {
-      i++;
-      while (i < line.length && /[A-Za-z]/.test(line[i])) i++;
-      return i;
+  const read = (nest) => {
+    let depth = 0;
+    for (let i = at + 1; i < line.length; i++) {
+      const c = line[i];
+      if (c === '\\') i++;
+      else if (c === '[') { if (depth === 0 || nest) depth++; }
+      else if (c === ']') { if (depth > 0) depth--; }
+      else if (c === '/' && depth === 0) {
+        let j = i + 1;
+        while (j < line.length && /[A-Za-z]/.test(line[j])) j++;
+        return { end: j, v: line.slice(i + 1, j).includes('v') };
+      }
     }
-  }
-  return -1;
+    return null;
+  };
+  const plain = read(false);
+  const nested = read(true);
+  const a = plain && !plain.v ? plain : null;
+  const b = nested && nested.v ? nested : null;
+  if (a && b) return a.end === b.end ? a.end : -2;
+  return a ? a.end : b ? b.end : -1;
 }
 // One line from column `from` in state `st` {mode, stack, prev, cont}: mode code / sq / dq / tpl / blk / pbt (PHP backtick); stack = brace depths of the open `${` expressions; prev = what a `/` would be after the last token
 // (R regex, D division, A ambiguous). Returns { end: 'ok' | 'impossible' (a reading no program can have) | 'desync', st, code } (code: a token other than whitespace and comment text was found).
@@ -5498,7 +5507,7 @@ function lexCommentLine(line, st, php, budget, from = 0) {
     else if ('(,=:[!&|?;+-*%<>~^#\\@'.includes(c) || (php && c === '/')) { prev = 'R'; i++; }
     else return done('desync');
   }
-  if ((mode === 'sq' || mode === 'dq') && !cont) return done('impossible');
+  if ((mode === 'sq' || mode === 'dq') && !cont && !php) return done('impossible'); // (a PHP string may span lines: the next line starts inside it, so it is never a comment line)
   return done('ok');
 }
 function commentLinesOf(lines, interp) {

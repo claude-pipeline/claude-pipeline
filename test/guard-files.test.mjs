@@ -2427,7 +2427,14 @@ test('#805 R4: comments are read by the program\'s own syntax: a JS `#field`, a 
     [`${SD}/crpy.py`]: "# x\rd = '/home/u/.claude/scripts/s.py'\nopen(d, 'w')\n",
     [`${SD}/html.mjs`]: "import fs from 'node:fs'; let x = 1 <!-- `\nconst d = `\n// /home/u/.claude/scripts/s.mjs\n`;\nfs.writeFileSync(d.trim().slice(3), 'x');\n",
     [`${SD}/nestre.mjs`]: "import fs from 'node:fs';\nconst re = /[[a]/]`/v;\nconst d = `\n// /home/u/.claude/scripts/s.mjs\n`;\nfs.writeFileSync(d.trim().slice(3), 'x');\n",
+    // R10: a literal `[` in a regex class (the escapeRegExp idiom, `/[[]/`) is not a desync, so the usage line after it stays a comment; a PHP string over several lines is carried into the next line (never a comment line)
+    [`${SD}/esc.mjs`]: "const esc = /[.*+?^${}()|[\\]\\\\]/g;\nconst e2 = /[[]/;\n// Usage: node ~/.claude/scripts/esc.mjs\nimport fs from 'node:fs';\nfs.writeFileSync('report.md', 'x');\n",
+    [`${SD}/phpml.php`]: "<?php\n$heading = \"Daily\nreport\";\n// Usage: php ~/.claude/scripts/phpml.php\nfopen('report.md', 'w');\n",
+    [`${SD}/phpopen.php`]: "<?php\n$d = \"\n// /home/u/.claude/scripts/s.php\n\";\nfopen(trim(substr($d, 1)), 'w');\n",
   });
+  for (const f of ['esc']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'allow', f);
+  assert.equal(bash('php ~/.claude/scripts/phpml.php', files), 'allow', 'php string over two lines before a // usage line');
+  assert.equal(bash('php ~/.claude/scripts/phpopen.php', files), 'deny', 'php string over lines holding the folder path, then written');
   for (const f of ['fence1', 'fence2', 'fence3', 'cmt', 're', 'pct', 'tplok']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'allow', f);
   for (const f of ['opentpl', 'nest', 'cr', 'html', 'nestre']) assert.equal(bash(`node ~/.claude/scripts/${f}.mjs`, files), 'deny', f);
   assert.equal(bash('python3 ~/.claude/scripts/crpy.py', files), 'deny', 'python: a lone CR ends the comment line');
