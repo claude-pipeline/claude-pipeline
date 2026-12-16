@@ -181,8 +181,8 @@ export function migrationNoTxProblem(sql) {
 }
 
 // #1495: a character a model cannot reliably re-type: Unicode white space other than space, tab and newline (NBSP and the other \p{Zs} come back as a plain space, U+2028/U+2029 as a newline) and the
-// zero-width / format characters (they come back dropped). A block that showed such a line could never be re-typed byte for byte, by the click or by the typed go.
-const UNTYPABLE_CHARS = /(?! )[\p{Zs}\p{Zl}\p{Zp}]|[\u200B-\u200D\u2060\uFEFF]/u;
+// zero-width and other invisible format characters (soft hyphen, direction marks, invisible operators, variation selectors: they come back dropped). A block that showed such a line could never be re-typed byte for byte, by the click or by the typed go.
+const UNTYPABLE_CHARS = /(?! )[\p{Zs}\p{Zl}\p{Zp}]|[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 
 // How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines and with no character a model cannot re-type, else 'summary' (one "SQL not shown" line with a link).
 // Decided by the file alone.
@@ -204,7 +204,7 @@ export function canonicalDataSql(text) {
   if (odd) {
     const cp = odd[0].codePointAt(0);
     const hex = cp.toString(16).toUpperCase().padStart(4, '0');
-    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, or a zero-width character): if it is meant as a space, use an ordinary space (Postgres does not treat it as white space); if it is data, write it with an escape such as E'\\u${hex.toLowerCase()}' or chr(${cp}); or make it a migration` };
+    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, a zero-width character, or another invisible format character such as a soft hyphen, direction mark or variation selector): if it is meant as a space, use an ordinary space (Postgres does not treat it as white space); if it is data, write it with an escape such as E'${cp > 0xffff ? `\\U${cp.toString(16).padStart(8, '0')}` : `\\u${hex.toLowerCase()}`}' or chr(${cp}); or make it a migration` };
   }
   if (lines.length > DATA_MAX_LINES || sql.length > DATA_MAX_CHARS) return { problem: `a data fix is at most ${DATA_MAX_LINES} lines and ${DATA_MAX_CHARS} characters: make it a migration` };
   return { sql };

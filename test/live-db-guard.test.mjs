@@ -799,18 +799,114 @@ test('auto: an after-deploy marker written with a Unicode space or an invisible 
   }
 });
 
-test('auto: invisible characters (U+2028, NBSP) in the file are compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
-  // Failure caught: a merged file with U+2028 / NBSP in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
-  const odd = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;
+test('auto: a file with a non-ASCII character outside the short symbol list is never auto-applied, so no look-alike letter can hide an after-deploy marker (#1502)', async (t) => {
+  // Failure caught: a migration marked with a look-alike letter, colon or dash is auto-applied right after merge, before its code deploys.
+  const queries = [
+    `-- pipeline: \u0430pply-after-deploy\n${SQL}`,
+    `-- pipeline\uff1aapply-after-deploy\n${SQL}`,
+    `-- pipeline: \uff41\uff50\uff50\uff4c\uff59-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u2010after-deploy\n${SQL}`,
+    `-- pipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- \u{1d429}ipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: ap\u0323ply-after-deploy\n${SQL}`,
+    `-- pipe\uff29ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u207bafter-deploy\n${SQL}`,
+    `-- pipeline: apply-after-depl\u0585y\n${SQL}`,
+    `-- \u{1d6d2}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u24dfipeline: apply-after-deploy\n${SQL}`,
+    `-- \u24abipeline: apply-after-deploy\n${SQL}`,
+    `-- pipel\u33cce: apply-after-deploy\n${SQL}`,
+    `-- pipeline\u02d0 apply-after-deploy\n${SQL}`,
+    `-- \u{1f15f}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f17f}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f1f5}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f18a}ipeline: apply-after-deploy\n${SQL}`, // crossed squared P
+    `-- \u2117ipeline: apply-after-deploy\n${SQL}`, // sound recording copyright sign
+    `-- \u00aeipeline: apply-after-deploy\n${SQL}`, // registered sign
+    `-- \u211eipeline: apply-after-deploy\n${SQL}`, // prescription take
+    `-- \u{1f12f}ipeline: apply-after-deploy\n${SQL}`, // copyleft symbol
+    `-- pipeline: apply\u2223after-deploy\n${SQL}`, // divides: a vertical line, not on the list
+    `-- \u4e2d\u4e2d\u4e2d\n${SQL}`, // a CJK run
+  ];
+  for (const query of queries) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /apply-after-deploy/);
+    assert.match(r.reason, /U\+[0-9A-F]{4,5} on line 1/);
+    assert.deepEqual(hist(s), []);
+    assert.equal(s.calls.length, 0, 'refused before GitHub is asked');
+  }
+  const line3 = await autoScene(t);
+  assert.match(apply(line3, { query: `select 1;\n\n-- \u0430\n${SQL}` }).reason, /U\+0430 on line 3/);
+  // Failure caught: an ordinary comment (an em dash, an emoji, an arrow, a ruler) or a marker-free file refused or read as a marker, so a plain migration waits for the deploy or is refused.
+  const ruler = '\u2500'.repeat(40);
+  const plain = [`-- pipeline: apply now\n${SQL}`, `-- apply after deploy, pipeline\n${SQL}`, `-- ${ruler}\n${SQL}`, `-- note \u2014 a dash\n${SQL}`, `-- \u{1f6a8} note\n${SQL}`, `-- \u26a0\ufe0f note\n${SQL}`, `-- a \u2192 b\n${SQL}`];
+  for (const query of plain) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    assert.equal(apply(s, { query }).decision, 'allow', JSON.stringify(query.slice(0, 30)));
+  }
+});
+
+test('auto: a file the go path refuses for its characters gets that reason, not the non-ASCII "takes the owner\'s go" one (#1502)', async (t) => {
+  // Failure caught: a file with a bidirectional-text control or U+FFFD is told "it takes the owner's go" though the go path refuses it ("the owner applies it"), so the owner is pointed at a go that cannot work.
+  for (const [query, want] of [[`-- a ‮ b\n${SQL}`, /bidirectional-text character/], [`-- a � b\n${SQL}`, /not valid UTF-8/]]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, want);
+    assert.doesNotMatch(r.reason, /takes the owner's go/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: a listed symbol standing in for the marker\'s dash or colon is still read as the marker (#1502)', async (t) => {
+  // Failure caught: a marker written with an em dash or a box-drawing dash auto-applied before its code deploys.
+  for (const query of [`-- pipeline: apply\u2014after\u2014deploy\n${SQL}`, `-- pipeline\u2500 apply-after-deploy\n${SQL}`, `-- pipeline: apply\u2192after\u21d2deploy\n${SQL}`, `-- pipeline: apply\u26a0\ufe0fafter-deploy\n${SQL}`]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /marked apply-after-deploy/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: an emoji style selector (U+FE0F) not directly after a listed symbol is refused (#1502)', async (t) => {
+  // Failure caught: an invisible selector inside a word hides the after-deploy marker from the reader and the match.
+  for (const query of [`-- pip\ufe0feline: apply-after-deploy\n${SQL}`, `${SQL}\ufe0f`, `\ufe0f${SQL}`, `-- a \u2014\ufe0f\ufe0f b\n${SQL}`]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /U\+FE0F/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: with only listed symbols in the file, it is compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
+  // Failure caught: a merged file with listed symbols in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
+  const odd = `select regexp_replace(a, '[\u2014\u2192\u00a7]', ' ') from t;\n`;
   const s = await autoScene(t);
-  s.answer = () => { const a = ghBase({ text: odd }); tip(a).file.object.text = odd.replace(/[\u2028\u00a0\u3000]/g, ' '); return a; };
+  s.answer = () => { const a = ghBase({ text: odd }); tip(a).file.object.text = odd.replace(/[\u2014\u2192\u00a7]/g, ' '); return a; };
   assert.equal(apply(s, { query: odd }).decision, 'allow', 'the blob id of the query is the blob id GitHub holds');
   const other = await autoScene(t);
-  other.answer = () => ghBase({ text: odd.replace('\u2028', ' ') });
+  other.answer = () => ghBase({ text: odd.replace('\u2014', ' ') });
   const r = apply(other, { query: odd });
   assert.equal(r.decision, 'deny', 'a different blob id is refused');
   assert.match(r.reason, /not byte for byte/);
   assert.deepEqual(hist(other), []);
+  // Failure caught: the old U+2028 / NBSP / U+3000 file (invisible, unlisted characters) reaching the blob compare instead of being refused first.
+  const invisible = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;
+  const blocked = await autoScene(t);
+  blocked.answer = () => ghBase({ text: invisible });
+  const b = apply(blocked, { query: invisible });
+  assert.equal(b.decision, 'deny');
+  assert.match(b.reason, /U\+2028 on line 1/);
+  assert.deepEqual(hist(blocked), []);
 });
 
 test('auto: one byte different (trailing newline, BOM, CRLF) needs the go and burns nothing', async (t) => {

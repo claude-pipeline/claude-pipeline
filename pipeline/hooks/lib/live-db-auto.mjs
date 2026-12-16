@@ -33,10 +33,44 @@ const REGISTRY_LOCK_WAIT_MS = 1000; // the longest the final registry check wait
 const REGISTRY_LOCK_POLL_MS = 25;
 export const STEM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 export const AFTER_DEPLOY_RE = /pipeline:[ \t]*apply-after-deploy/i; // anywhere in the query: detection only, the bytes stay exact
-// #1495: the same test with the characters a model cannot re-type read as a reviewer sees them (Unicode spaces as a space, every invisible format character gone), so a marker that looks right is never skipped
-const UNSEEN_RE = /[\p{Zs}\p{Zl}\p{Zp}]/gu;
-const ZERO_WIDTH_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu; // every format and default-ignorable character (zero-width, direction marks, variation selectors): as dialog-hooks.mjs reads hidden characters
-const markedAfterDeploy = (query) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_RE.test(query.replace(ZERO_WIDTH_RE, '').replace(UNSEEN_RE, ' '));
+// #1502 (the owner's 2026-12-16 re-plan, replacing a look-alike matcher that every review round found a new family to break): a migration whose SQL holds ANY non-ASCII character outside this short list is never auto-applied
+// (it takes the owner's go), so no look-alike letter can hide the marker. The list: characters real migrations hold; none is shaped like a letter of the marker; vertical box lines such as U+2502 are left out on purpose
+// (they look like 'l'); letters such as U+03A3 stay out. When the marker is spotted, each listed symbol counts as a dash or a colon (reading more as marked is the safe direction: marked = not applied before the deploy).
+// U+FE0F (the invisible emoji style selector) is allowed only directly after a listed symbol and goes with it; anywhere else it is refused like any other non-ASCII character, so it can never hide inside a word.
+const MARKER_SAFE_SYMBOLS = new Set([
+  0x2500, 0x2501, 0x2550, // box-drawing rulers
+  0x2014, 0x2013, 0x2212, // em dash, en dash, minus
+  0x2192, 0x21d2, 0x2194, // arrows
+  0x00a7, 0x00b7, 0x2022, 0x2026, // section sign, middle dot, bullet, ellipsis
+  0x26a0, 0x1f6a8, 0x1f511, // warning sign, rotating light, key
+  0x201c, 0x201d, // curly double quotes
+  0x2248, 0x2265, 0x2264, 0x222a, 0x2282, 0x22c8, // approx, >=, <=, union, subset, bowtie
+]);
+const EMOJI_STYLE = 0xfe0f;
+// -> { char: 'U+XXXX', line } for the first refused character, or { folded } : the text with each listed symbol (and a U+FE0F right after it) as '-' and ASCII unchanged
+function foldMarkerSafe(query) {
+  let folded = '';
+  let line = 1;
+  let afterSymbol = false;
+  for (const c of query) {
+    const cp = c.codePointAt(0);
+    if (cp < 0x80) {
+      if (c === '\n') line += 1;
+      folded += c;
+      afterSymbol = false;
+    } else if (MARKER_SAFE_SYMBOLS.has(cp)) {
+      folded += '-';
+      afterSymbol = true;
+    } else if (cp === EMOJI_STYLE && afterSymbol) {
+      afterSymbol = false;
+    } else {
+      return { char: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+    }
+  }
+  return { folded };
+}
+const AFTER_DEPLOY_FOLDED_RE = /pipeline[:-][ \t]*apply[:-]after[:-]deploy/i;
+const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_FOLDED_RE.test(folded);
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
@@ -443,13 +477,17 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 }
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
+  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work
+  const charProblem = sqlCharProblem(query);
+  if (charProblem !== null) return notEligible(charProblem);
+  // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
+  const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
+  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go`);
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
-  const marked = markedAfterDeploy(query);
+  const marked = markedAfterDeploy(query, fold.folded);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';
   if (marked && !registered) return notEligible('the file is marked apply-after-deploy: it takes the owner\'s go after the deploy (the owner can register the production deploy with `pipeline db-refs after-deploy on`, and marked files then apply once GitHub shows it succeeded)');
   if (typeof name !== 'string' || !STEM_RE.test(name)) return notEligible('the migration name is not a plain file name');
-  const charProblem = sqlCharProblem(query);
-  if (charProblem !== null) return notEligible(charProblem);
   const sqlSha256 = sha256Of(query);
   const h = history({ home, ref: entry.ref, name, sqlSha256, leftMs, io });
   if (h.status === 'no-time') return NO_TIME;
