@@ -9,9 +9,10 @@ import path from 'node:path';
 import { FUTURE_SKEW_MS, promptEntryOf, promptTextOf, realDirChain, replyBefore, replyBeforeToolUse } from './owner-go.mjs';
 import { clickProvenance, readAsk, settlePendingClicks } from './owner-go-click.mjs';
 import { autoEntry, isDevRef, readDbRefs, targetOf } from './db-refs.mjs';
-import { commandName, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram } from './shell-parse.mjs';
+import { commandName, implicitBindsOf, NAME_DISPATCHED, parallelProgram, REDEF_CMDS, REDEF_TABLE, replaceTokens, shellInvocation, SHELLS, WRAPPER_NAMES, wrapperWithoutProgram, ZSH_NAME_BINDERS } from './shell-parse.mjs';
 import { matchCatalogQuery } from './live-db-catalog.mjs';
 import { activeBinding, identify } from './mcp-servers.mjs';
+import { isLoopHeaderOf, loopEpochName } from './git-policy.mjs';
 import { DATA_MAX_CHARS, LIVE_DB_MAX_AGE_MS, canonicalDataSql, liveDbRecords, migrationLayout, migrationVersionOf, numberedMigrationReason, parseGo, sha256Of, verifyBlock, withGitDeadline } from './live-db-go.mjs';
 import { AUTO_MIN_CLAIM_MS, autoApply, claimGoMarker, claimNext, history } from './live-db-auto.mjs';
 
@@ -717,6 +718,21 @@ const isInlineProgram = (words, i) => {
   if (n === 'node') return ['-e', '--eval', '-p', '--print'].includes(words[i - 1]) || /^--(?:eval|print)=/.test(words[i]);
   return /^python(?:\d+(?:\.\d+)?)?$/.test(n) && words[i - 1] === '-c';
 };
+// (#1547: the program text of `perl` / `ruby` `-e|-E` (or a switch cluster ending in it, `-pe`, `-lne`): its words are code, so a `*` in it is no glob that could match a family name
+// (`perl -0pi -e 's/\*\*X/Y/' notes.md`); a family name written in it is still refused, as the docs/cli.md residual says)
+// (R1-B1: only an `-e` the interpreter still reads as a switch: after `--` or the first operand (`perl -e … -- -e 'psq?'`) every word is an argument, and a switch that takes a separate
+// value is not known here, so it ends the scan too (the word stays checked); R1-F1: `-0` with its octal digits (`-0pe`, `-0777pe`) is part of the cluster; `-E` is perl's only (ruby's takes an encoding))
+const isScriptText = (words, i) => {
+  const n = commandName(words[0] ?? '');
+  if (n !== 'perl' && n !== 'ruby') return false;
+  const cluster = n === 'perl' ? /^-(?:0[0-7]*|[npaslw])*[eE]$/ : /^-(?:0[0-7]*|[npaslw])*e$/;
+  for (let j = 1; j < i; j += 1) {
+    const w = words[j];
+    if (cluster.test(w)) { if (j + 1 === i) return true; j += 1; continue; }
+    if (w === '--' || w === '-' || !w.startsWith('-')) return false;
+  }
+  return false;
+};
 const NESTED_UNREAD = 'a quoted command string the guard could not read whole';
 const MAX_REPARSE_DEPTH = 2;
 
@@ -1100,6 +1116,9 @@ function dockerPsqlRefusal(c, x, p) {
 // (read-only helpers: `cd docs && rg …`, `rg … | sort | uniq`; runsProgram, which pgDataOnly applies, already refuses `sort -o` and its program options; `uniq IN OUT` writes OUT, so it is checked here)
 const PG_DATA = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'which', 'type', 'echo', 'printf', 'cat', 'head', 'tail', 'wc', 'ls', 'cd', 'pwd', 'cut', 'tr', 'sort', 'uniq']);
 const PG_DATA_GIT = new Set(['commit', 'grep', 'log', 'show', 'diff', 'status', 'blame', 'ls-files']);
+// (#1547: gh's read-only lookups print what GitHub holds; their words (a `--search` string, a search query) are text sent to GitHub, never a program here)
+const PG_DATA_GH = { issue: ['list', 'view', 'status'], pr: ['list', 'view', 'status'], search: ['issues', 'prs', 'code', 'commits', 'repos'] };
+const ghLookup = (argv) => argv[0] === 'gh' && Object.hasOwn(PG_DATA_GH, argv[1]) && PG_DATA_GH[argv[1]].includes(argv[2]); // (R1-B4: own keys only, `gh toString …`)
 // uniq [INPUT [OUTPUT]]: a second operand is a file it writes (line-writes.mjs reads it the same way); -f / -s / -w and their long spellings (a unique prefix too) take a value; after `--` or the first operand every word is an operand
 const UNIQ_LONG_VAL = ['skip-fields', 'skip-chars', 'check-chars'];
 const uniqWrites = (args) => {
@@ -1145,7 +1164,8 @@ const laterPgWord = (w) => {
 const PG_CATALOG = /^pg_(?:catalog|toast\w*|temp\w*|stat_\w+|statio_\w+|class|namespace|attribute|type|proc|index|indexes|roles|user|database|tables|views|settings|extension|constraint|trigger|policies|authid|depend|description|sequence|sequences|statistic|locks|matviews|shadow|am|amop|operator|opclass|collation|language|inherits|enum|range|available_\w+|prepared_\w+|replication_\w+|publication\w*|subscription\w*|foreign_\w+|cursors|timezone_\w+|file_settings|hba_file_rules)$/i;
 const laterPgValue = (v) => { const s = String(v).replace(/^!/, '').trim(); return !PG_CATALOG.test(s) && laterPgWord(s); };
 // the value after any NAME= or --option= of a command that is not data-only (`--rsh=pg_repack`, `-oProxyCommand=pgloader`, `SHELL=pgloader`); a catalog name is no program
-const laterPgOpt = (w) => laterPgWord(w) || globPg(w, 2) || (/^[^=\s]+=/.test(String(w)) && laterPgValue(String(w).slice(String(w).indexOf('=') + 1)));
+// (glob = false: the word is program text (see isScriptText), which no shell expands: only a visible name counts there)
+const laterPgOpt = (w, glob = true) => laterPgWord(w) || (glob && globPg(w, 2)) || (/^[^=\s]+=/.test(String(w)) && laterPgValue(String(w).slice(String(w).indexOf('=') + 1)));
 const envPg = (c) => Object.values(c.env ?? {}).some(laterPgValue); // PAGER=pg_repack, GIT_SSH_COMMAND='pgloader x'
 // heads whose operands are data (git add / switch, mkdir, rm, gh …), but not find / make, which can run a word
 // (`gh codespace ssh -- pg_repack`, `gh extension exec …` run the words after them: no exemption there)
@@ -1156,7 +1176,7 @@ const pgDataOnly = (c, plain) => {
   const w = c.argv[0];
   if (w === 'uniq' && uniqWrites(c.argv.slice(1))) return false;
   if (w === 'command' && /^-[pP]*[vV]$/.test(c.argv[1] ?? '')) return true; // a lookup (`command -v psql`), the same shape files-policy reads
-  return PG_DATA.has(w) || (w === 'git' && PG_DATA_GIT.has(c.argv[1]));
+  return PG_DATA.has(w) || (w === 'git' && PG_DATA_GIT.has(c.argv[1])) || ghLookup(c.argv);
 };
 // sed runs a program with its `e` command (`1e psql -h x`, `e psql`, `\%x%e psql`) and the `e` flag of `s` (`s|a|psql -h x|e`): every word that can be the script is read (see sedScripts), never the option words (`-e` itself); over-reads: a stray ` e ` in a pattern, a file named `e`
 const SED_E_CMD = /(?:^|[^A-Za-z_])e(?:[\s;}]|$)/;
@@ -1234,7 +1254,7 @@ function writtenNames(cmds, text) {
   }
   // (linear on a long line: a name starts only where a word does, after a non-word character, and a subscript is read up to 1000 characters; a longer one makes every name unknown)
   // (a match ends at an `=`: nothing after the last one is read, and a line with none is not scanned, so a long run of `a[` with no `]` costs one pass, not 1000 characters per `[`)
-  for (const m of text.slice(0, text.lastIndexOf('=') + 1).matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:?=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
+  for (const m of text.slice(0, text.lastIndexOf('=') + 1).matchAll(/\$\{!?([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?:{0,2}=|(?<!\w)([A-Za-z_]\w*)(?:\[[^\]]{0,1000}\])?\+=/g)) blocked.add(m[1] ?? m[2]);
   if (/\w\[[^\]]{1001}/.test(text)) scanAll = true;
   const arith = text.indexOf('(('); // (linear: some `((` with an `=` at least two characters after it; a regex over the whole line is quadratic on a long run of parentheses)
   if (arith >= 0 && text.lastIndexOf('=') > arith + 1) scanAll = true;
@@ -1654,6 +1674,61 @@ function envPipedShell(cmds, c) {
   }
   return stages.length > 0 && envStages(stages, cmds);
 }
+// #1114: a command head that is a `for` loop's own variable (`$v`, `${v}`, quoted or not) names one of the plain words the loop lists: `for v in a b; do $v --version; done` runs `a` or `b`.
+// Read only when nothing else can give the name a value at that command (the header is its one binder, or the one working loop of #746 D, loopEpochName), the command stands in that loop's body, and every
+// listed word is a plain literal that is no wrapper, shell, launcher or name-writing builtin. Each word is then judged as if it were written as the head (a clone of the command with the word in place).
+// null: not readable, the head stays an unreadable program.
+const LOOP_HEAD = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
+const LOOP_PLAIN_WORD = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/;
+// (the names a program-starting word is read under only by its literal spelling, NAME_DISPATCHED and STARTS_PROGRAMS: `find . -exec supabase db push \;`; the binders `printf -v` / zsh `print -v` and the zsh name binders)
+const LOOP_HEAD_REFUSED = new Set([...WRAPPER_NAMES, ...SHELLS, ...WRITES_ALL, ...WRITES_NAMES, ...NAME_DISPATCHED, ...STARTS_PROGRAMS, ...ZSH_NAME_BINDERS, 'printf', 'print', 'exec', 'command', 'builtin', 'xargs', 'parallel', 'at', 'batch', 'crontab', 'alias', 'unalias', 'env', 'time', 'coproc', 'set', 'shopt', 'test', 'cd', 'pushd', 'popd', 'hash']);
+const MAX_LOOP_HEAD_WORDS = 16;
+const cloneOf = new WeakMap(); // (clone -> the parsed command it stands for: the caller's own per-command tables are keyed by that one)
+export function loopHeadWords(c, cmds, str) {
+  const m = LOOP_HEAD.exec(String(c.argv?.[0] ?? ''));
+  if (!m || Object.keys(c.env ?? {}).length || cmds.truncated || cmds.ctlBroken || cmds.dynamicOther || cmds.undecidable || cmds.fns?.size > 0) return null;
+  // (a head in single quotes or behind a backslash is the text `$v`, a program of that name, not the expansion; the parser shows both as `$v`, but marks only the expansion as not literal)
+  if (c.litWords?.has(c.argv[0])) return null;
+  // (where IFS may be set an unquoted value splits into other words: `IFS=-; for v in nice-supabase; do $v db push; done` runs `nice supabase db push`)
+  if ([String(str), ...cmds.map((x) => String(x.raw ?? ''))].some((t) => /IFS/.test(t.replace(/['"\\]/g, '')))) return null;
+  const k = m[1] ?? m[2];
+  // (a command that gives the name a value without naming it: `read` REPLY, `getopts` OPTARG, `printf -v`, `$_` ... see implicitBindsOf)
+  if (cmds.some((x) => isLoopHeaderOf(x, k) ? false : implicitBindsOf(x).includes(k))) return null;
+  const headers = cmds.filter((x) => isLoopHeaderOf(x, k));
+  let header;
+  if (headers.length === 1) {
+    // (the header alone binds k: take it out and nothing on the rest of the line writes the name, by a command, an assignment prefix or the text scans)
+    const rest = writtenNames(cmds.filter((x) => x !== headers[0]), str);
+    if (rest.all || rest.blocked.has(k) || rest.once.has(k)) return null;
+    header = headers[0];
+  } else {
+    const epoch = headers.length > 1 ? loopEpochName(cmds, k, str, { tainted: false }) : null;
+    if (!epoch) return null;
+    header = cmds[epoch.site];
+  }
+  const id = header.loops?.[0];
+  const inBody = id !== undefined && header.loops.length === 1 && header.ctl?.loop === true && header.depth === 0 && !header.ctl.fn && !header.ctl.trap && !(header.subWords?.size > 0)
+    && c.loops?.length === 1 && c.loops[0] === id && c.depth === 0 && !c.ctl?.fn && !c.ctl?.trap && cmds.indexOf(c) > cmds.indexOf(header);
+  if (!inBody) return null;
+  const words = header.argv.slice(3);
+  if (!words.length || words.length > MAX_LOOP_HEAD_WORDS || !words.every((w) => LOOP_PLAIN_WORD.test(w) && !/^\.+$/.test(w) && !LOOP_HEAD_REFUSED.has(commandName(w)))) return null;
+  return [...new Set(words)];
+}
+// the readings of the line: each command with a words-list loop variable as its head stands as one clone per listed word (judged like the word written there); everything else as it is
+function readingsOf(cmds, str) {
+  return cmds.filter((c) => c.argv?.length).flatMap((c) => {
+    const words = loopHeadWords(c, cmds, str);
+    if (!words || (Array.isArray(c.typed) && (c.typed.length !== c.argv.length || c.typed.some((w, i) => w !== c.argv[i])))) return [c];
+    return words.map((w) => {
+      const argv = [w, ...c.argv.slice(1)];
+      const own = { argv: { value: argv, enumerable: true }, raw: { value: String(c.raw ?? '').replace(/^(\s*(?:do\s+)?)"?\$(?:\{\w+\}|\w+)"?/, (_, lead) => `${lead}${w}`), enumerable: true } };
+      if (Array.isArray(c.typed)) own.typed = { value: argv, enumerable: true };
+      const clone = Object.create(c, own);
+      cloneOf.set(clone, c);
+      return clone;
+    });
+  });
+}
 // the parser leaves the assignment words of `time VAR=$X cmd arg` in front of the program: the head is `cmd`
 const skipAssignments = (argv) => { let i = 0; while (i < argv.length && /^[A-Za-z_]\w*=/.test(argv[i])) i += 1; return i ? argv.slice(i) : argv; };
 function unreadableProgramRefusal(cmds, reading, lineText, scanRaw, reparse) {
@@ -1738,8 +1813,12 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     if (pgWord(namedProgram(c.argv[0])) || pgWord(namedProgram(typedWords(c)[0] ?? '')) || pgWord(c.argv[0]) || pgWord(typedWords(c)[0] ?? '') || globPg(c.argv[0], 0) || globPg(typedWords(c)[0] ?? '', 0)) return true;
     if (envPg(c)) return true;
     const runs = runsProgram(c); // once per command, not per word
-    const words = [...c.argv, ...typedWords(c)];
-    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && words.some((w) => laterPgOpt(w));
+    // (R1-B5: the typed words carry the same program text: aligned, they are the argv after `cut` prefix words (`PGAPPNAME=docs perl -pe …`); not aligned, they are read on their own)
+    const typed = typedWords(c);
+    const cut = typed.length - c.argv.length;
+    const aligned = cut >= 0 && c.argv.every((w, k) => typed[cut + k] === w);
+    const typedScript = (k) => (aligned ? k >= cut && isScriptText(c.argv, k - cut) : isScriptText(typed, k));
+    return !pgDataOnly(c, true) && (runs || !dataOperands(c.argv)) && (c.argv.some((w, i) => laterPgOpt(w, !isScriptText(c.argv, i))) || typed.some((w, k) => laterPgOpt(w, !typedScript(k))));
   });
   const sdb = SDB_TEXT.test(seen);
   if (!token && !sdb) return null;
@@ -1789,7 +1868,7 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
     const dataOps = !runs && dataOperands(argv);
     for (const [i, w] of words.entries()) {
       if (i < own.length && isInlineProgram(own, i)) continue;
-      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w)))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
+      if (PG_TOKEN.test(w) || PG_SET.has(commandName(w)) || (i === 0 && globPg(w, 0)) || (!dataOps && (pgWord(w) || laterPgOpt(w, !(i < own.length ? isScriptText(own, i) : !aligned && isScriptText(typed, i - own.length)))))) return `\`${w.slice(0, 40)}\` is a psql family program the guard does not know how to read here (a launcher, a quoted command string, or a client other than the two allowed psql shapes)`;
     }
   }
   return null;
@@ -1800,7 +1879,9 @@ function pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse 
 // `io` ({ cwd, env, home, readBytes, platform, depth }): what the psql family reads from the world (the docker config, the SQL file); an absent seam refuses
 export function findLiveDbCli(cmds, scanRaw, state, wordsOf = (c) => c.argv, reparse = null, io = {}) {
   const refuse = (why) => `live database: ${why}; ${OWNER_RUNS}.`;
-  const reading = cmds.filter((c) => c.argv?.length);
+  const reading = readingsOf(cmds, String(scanRaw ?? ''));
+  const wordsOfCmd = wordsOf;
+  wordsOf = (c) => { const o = cloneOf.get(c); return o ? [c.argv[0], ...wordsOfCmd(o).slice(1)] : wordsOfCmd(c); };
   const lineText = [scanRaw, ...cmds.map((c) => c.raw)].join('\n');
   const pg = pgFamilyRefusal(cmds, reading, scanRaw, lineText, wordsOf, io, reparse);
   if (pg) return refuse(pg);
@@ -1821,7 +1902,9 @@ export function findLiveDbCli(cmds, scanRaw, state, wordsOf = (c) => c.argv, rep
         if (why) return refuse(why);
       }
     }
-    for (const words of [c.argv, typed]) {
+    // (a clone stands for a command whose head is a loop variable: that command's own words too, so a rebinding the loop reading did not see still meets the variable-head check)
+    const original = cloneOf.get(c);
+    for (const words of [c.argv, typed, ...(original ? [original.argv, typedWords(original)] : [])]) {
       const why = variableHeadRefusal(words, state);
       if (why) return refuse(why);
     }

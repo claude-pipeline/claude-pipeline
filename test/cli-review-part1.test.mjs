@@ -388,6 +388,17 @@ test('codex-review: a counted round needs the local history to match the publish
   assert.equal(w.state().rounds.length, 3);
 });
 
+test('codex-review: a rate limit on the history read after Codex answered is waited out, not a lost paid answer (exit 3, no codex.json)', (t) => {
+  // The read of the PR's triage comment before Codex runs (admission) answers; the first read after Codex answered is rate limited, the next answers.
+  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' }, { stdoutJson: [] }] };
+  const w = world(t, { gh: [...GH, comments] });
+  const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '200' } });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(w.state().rounds.length, 1, 'the round is recorded');
+  assert.ok(existsSync(w.roundFile(1, 'codex.json')), 'the paid answer is kept');
+  assert.match(r.stderr, /rate limit; retrying in/);
+});
+
 test('codex-review: a fresh worktree (no local state) cannot start round 1 over a published history', (t) => {
   const donor = worldIgnoringReview(t);
   assertExit(donor.codex(1, findingsOf()), 0);
@@ -828,8 +839,22 @@ test('arbiter needed on a dispute round whose recorded toHead this clone lacks: 
   const r = w.cli(['arbiter', 'needed', '--round', '1']);
   assertExit(r, 2, r.stderr + r.stdout);
   assert.equal(r.json.error, 'head-unavailable');
+  assert.equal(r.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}'`);
   assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
   assert.equal(w.stateText(), before);
+
+  // A forced review refused here saves nothing (the refusal is write-free), so the retry it names must carry --force: a plain retry has no forced selection and silently skips the forced arbiter review.
+  const rf = w.cli(['arbiter', 'needed', '--round', '1', '--force']);
+  assertExit(rf, 2, rf.stderr + rf.stdout);
+  assert.equal(rf.json.error, 'head-unavailable');
+  assert.equal(rf.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}' --force`);
+  assert.ok(rf.json.message.includes('--force'), rf.json.message);
+  // --pr travels with the retry and --repo is the resolved absolute root, even for a relative --repo: a retry from another directory would otherwise run against that cwd and lose the wrong-PR guard.
+  const rp = w.cli(['arbiter', 'needed', '--round', '1', '--pr', '7', '--repo', '.', '--force']);
+  assertExit(rp, 2, rp.stderr + rp.stdout);
+  assert.equal(rp.json.retry, `arbiter needed --round 1 --pr 7 --repo='${w.repo.dir}' --force`);
+  assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
+  assert.equal(w.stateText(), before, 'the forced refusal writes nothing');
 
   // A retry after a failed model proof clears that ruling only once the commit is there: a refused retry must not lose the recorded failure.
   const w2 = world(t);

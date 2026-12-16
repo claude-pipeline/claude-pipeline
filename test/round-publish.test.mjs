@@ -412,6 +412,17 @@ test('compare: the stand-in view applies only to published rounds that are thems
   assert.equal(stateExtends({ rounds: [round(1, 'any text'), round(2, 'an older reason')] }, published), false, 'a stale reason of a full round is a real conflict');
 });
 
+test('compare: a redacted copy published before the ruling stamp existed still compares as the same decisions against a full local round (#1458)', () => {
+  // Catches: stamping the local view of a stamp-less published round, which would make every PR with such a copy read as "another review" (stale-publication, state show quarantine).
+  const round = { n: 1, toHead: '1'.repeat(40), contentHashAtToHead: '1'.repeat(64), items: [{ id: 'R1-B1', bucket: 'BLOCKING', category: 'security', title: 't', final: { decision: 'REJECT', by: 'arbiter', needsHuman: false, reason: 'why' } }] };
+  const old = { redacted: true, rounds: [redactRound(round, { stamp: false })] };
+  assert.equal(old.rounds[0].items[0].rulingText, undefined);
+  assert.equal(stateExtends({ rounds: [round] }, old), true);
+  const current = { redacted: true, rounds: [redactRound(round)] };
+  assert.match(current.rounds[0].items[0].rulingText, /^[0-9a-f]{64}$/);
+  assert.equal(stateExtends({ rounds: [round] }, current), true);
+});
+
 test('redaction: a legacy malfunction reason (no cause yet) keeps its cause, also on an overruled final (#1424)', () => {
   const final = { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: true, reason: 'invalid judge output' };
   assert.equal(needsHumanCause({ final }), 'invalid-judge');

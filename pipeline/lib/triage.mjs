@@ -1235,6 +1235,8 @@ export const asciiLine = (s, max) => {
 const issueNumber = (issue) => /\/issues\/(\d{1,9})$/.exec(typeof issue === 'string' ? issue : issue?.url ?? '')?.[1] ?? null;
 // The "why" of a row. A deferral Claude's CLI wrote says what happened in the CLI's own words (never the agent's reason, which stays in the state and the triage
 // comment): who accepted the fix, that it is out of this merge, and the issue. Anything else, and a deferral the owner re-ruled, shows the final's reason.
+// Is the why cell the final's own reason (free text), as opposed to words the CLI wrote from fields a redacted copy keeps?
+const whyIsReason = (item) => !(isOwnerDeferral(item) || isPostMaxFinal(item) || (isRoundCapDeferral(item) && isDeferralFinal(item)));
 function rowWhy(item) {
   if (isOwnerDeferral(item)) {
     const issue = issueNumber(item.followupIssue);
@@ -1268,11 +1270,29 @@ export const isSameOnBase = (item) => typeof item?.final?.sameOnBase === 'string
 const isCriticalItem = (item) => item.bucket === 'BLOCKING' || SECURITY_CATEGORIES.includes(item.category);
 const byIdAsc = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
+// #1458: a REDACTED copy (#1424, reviewer text replaced by stand-ins) cannot rebuild the rows `rulingsDigest` hashes. So a second digest exists beside it, `rulingsRowDigest`: one digest per row (its head
+// fields and `rowTextDigest`, the digest of the text parts: content digest, title cell, why cell), hashed together. A redacted copy carries each ruling item's text digest as a stamp, so a restored copy
+// gives the same rulingsRowDigest as the full state it was made from. `rulingsDigest` itself is unchanged (markers recorded before this still match on the machine that has the full state); the final gate
+// compares the row digest only for a restored redacted copy that carries stamps. Id, decision, bucket, category and who ruled are read from the copy, so a changed ruling still changes it.
+export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was
+export const RULING_TEXT_KEY = 'rulingText';
+const HEX64 = /^[0-9a-f]{64}$/;
+const isRulingItem = (i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i));
+export const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason].every((v) => v === undefined || v === null || v === '' || v === STAND_IN);
+// The stamp is read only for an item of a REDACTED state whose free text is actually gone: a full state (or an item that still has its text) always recomputes, so a hand-set stamp cannot spoof a row.
+const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEXT_KEY] === 'string' && HEX64.test(item[RULING_TEXT_KEY]) && textGone(item) ? item[RULING_TEXT_KEY] : null);
+// What redaction removes from a row, and only that: the content digest, the title cell and, when the why cell is the final's own reason, that reason. A why the CLI wrote from retained fields (issue number, who
+// accepted, round, limit, fix head) is not in it: the row digest hashes it from the live item, so a copy that changes one of them changes the digest.
+const removedText = (item) => createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null])).digest('hex');
+const rowTextDigest = (item, redacted) => createHash('sha256').update(JSON.stringify([stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX)])).digest('hex');
+// What redactRound writes on an item before its text is replaced: the digest of the text redaction removes from a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
+export const rulingTextStamp = (item) => (isRulingItem(item) ? (stampOf(item, true) ?? removedText(item)) : undefined);
+
 // -> { rows: [line], count }. Sorted by id; a by:'cache' copy is skipped when an item with the same fingerprint is already listed (a ruling
 // that was carried into later rounds is one dismissal, not several).
 function inventoryEntries(state) {
   const dismissed = allItems(state)
-    .filter((i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i)))
+    .filter(isRulingItem)
     .map((i) => ({ item: i, id: String(i.id) }))
     .sort(byIdAsc);
   const listed = new Set();
@@ -1285,10 +1305,15 @@ function inventoryEntries(state) {
   }
   // Deferral rows (a fix taken out at the round limit, an ACCEPT turned into a FOLLOW-UP past it, an ACCEPT the owner deferred) are their own group, after the critical rows; within a group by id.
   const group = (item) => (isRoundCapDeferral(item) || isPostMaxFinal(item) || isOwnerDeferral(item) ? 1 : 0);
-  return kept.sort((a, b) => group(a.item) - group(b.item) || byIdAsc(a, b)).map(({ item, id }) => ({ item, id, row: [
-    id, item.final.decision, item.bucket, asciiLine(item.category, 40) || '-', `by ${byLabel(item)}`, `content ${rulingContentDigest([item])}`,
-    `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`,
-  ].join(' · ') }));
+  return kept.sort((a, b) => group(a.item) - group(b.item) || byIdAsc(a, b)).map(({ item, id }) => {
+    const head = [id, item.final.decision, item.bucket, asciiLine(item.category, 40) || '-', `by ${byLabel(item)}`];
+    return {
+      item, id,
+      row: [...head, `content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`].join(' \u00b7 '),
+      stamped: stampOf(item, state?.redacted) !== null,
+      digest: createHash('sha256').update([...head, rowTextDigest(item, state?.redacted)].join(' \u00b7 ')).digest('hex'),
+    };
+  });
 }
 
 export function rulingsInventory(state) {
@@ -1308,6 +1333,13 @@ export function rulingsDigest(state) {
   const { rows } = rulingsInventory(state);
   return rows.length === 0 ? 'none' : createHash('sha256').update(rows.join('\n')).digest('hex');
 }
+// sha256 hex of the per-row digests joined by a newline (see the note above rowTextDigest); 'none' when there are no rulings.
+export function rulingsRowDigest(state) {
+  const entries = inventoryEntries(state);
+  return entries.length === 0 ? 'none' : createHash('sha256').update(entries.map((e) => e.digest).join('\n')).digest('hex');
+}
+// Is this a restored REDACTED copy whose rulings rows stand on stamps? Only then may the final gate compare rulingsRowDigest; a full state never does.
+export const rulingsStandOnStamps = (state) => state?.redacted === true && inventoryEntries(state).some((e) => e.stamped);
 
 // ---- the substitute inventory (plan 2026-11-11-codex-substitute-reviewer R4-1) --------------------------------------------------------------
 // Every review a Claude stand-in did instead of Codex: each substitute FIRST review (a round) and each substitute SECOND review (an item whose

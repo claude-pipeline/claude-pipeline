@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GhError } from '../pipeline/lib/proc.mjs';
 import { retrying, isRateLimited, retryAfterMs, retryCapMs, earliestExhaustedReset, DEFAULT_CAP_MS } from '../pipeline/lib/gh-retry.mjs';
-
+import { POST_ANSWER_RETRY_MS } from '../pipeline/commands/codex-review.mjs';
 const limited = (stderr, extra = {}) => Object.assign(new GhError({ code: 1, stderr, args: ['api', 'x'] }), { stdout: '', ...extra });
 const SECONDARY = 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)';
 const harness = (over = {}) => {
@@ -132,4 +132,12 @@ test('earliestExhaustedReset picks the earliest reset among exhausted resources 
   assert.equal(earliestExhaustedReset(() => ({ code: 0, stdout: JSON.stringify({ resources: { core: { remaining: 5, reset: 9 } } }) })), null);
   assert.equal(earliestExhaustedReset(() => ({ code: 1, stdout: '' })), null);
   assert.equal(earliestExhaustedReset(() => ({ code: 0, stdout: 'nope' })), null);
+});
+
+test('lowering the post-answer cap loses a paid answer behind an 8-minute Retry-After (#334)', () => {
+  const h = harness();
+  let calls = 0;
+  const out = retrying(() => { calls += 1; if (calls === 1) throw limited(`${SECONDARY}\nRetry-After: 480`); return 'read'; }, { ...h.opts, maxMs: POST_ANSWER_RETRY_MS });
+  assert.equal(out, 'read');
+  assert.deepEqual(h.waits, [480000]);
 });

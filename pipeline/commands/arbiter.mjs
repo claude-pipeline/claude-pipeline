@@ -65,7 +65,7 @@ export const meta = {
     '    the stop is saved as round.arbiter.failure {cause, advice, at}',
     '  a retry clears an unproven or malformed ruling (model-proof / invalid-arbiter, in either mode) so the arbiter answers again; the owner\'s and Claude\'s rulings are kept; an item the arbiter no longer needs is settled by the judge again',
     '  mode dispute (a judge round): only the items the dispute rules send; {needed:false} when there are none',
-    '  mode dispute, a round whose recorded toHead this clone does not have: exit 2 {ok:false, error: head-unavailable} before anything is written (the excerpts are read at that commit); fetch the commit, then run needed again',
+    '  mode dispute, a round whose recorded toHead this clone does not have: exit 2 {ok:false, error: head-unavailable} before anything is written (the excerpts are read at that commit); fetch the commit, then run needed again with the same flags (the JSON\'s `retry`)',
     '  start the arbiter prompt with promptHeader, pasted verbatim (the two lines ROUND: / INPUT-DIGEST:): without them `arbiter apply` cannot prove the arbiter saw this input and marks every item needsHuman',
     'pipeline arbiter apply --round R [--pr N] [--tag TAG | --agent-id ID] [--projects-dir DIR] [--max-age-ms N] [--repo DIR]',
     '  an Opus round (stored reviewer opus) is pinned to claude-opus- (at least claude-opus-5-5, else exit 1 stale-opus / unrecognised-opus), agent arbiter-opus / arbiter-opus-fix; apply first re-checks eligibility from the round, git and the configs (exit 1 opus-not-eligible / range-mismatch / off-switch-changed) and the input header (input-mismatch)',
@@ -635,7 +635,10 @@ async function neededLocked(values, n, root, ctx) {
       revParse(`${round.toHead}^{commit}`, { cwd: root });
     } catch (err) {
       if (!(err instanceof GitError)) throw err;
-      throw new Fail(EXIT.USAGE, { ok: false, error: 'head-unavailable', message: `round ${round.n} was reviewed at ${round.toHead.slice(0, 12)}, which this clone does not have: fetch that commit, then run \`arbiter needed\` again` });
+      // Write-free on purpose: nothing is saved, so the retry must carry --force itself (a plain retry has no forced selection and would skip the forced review).
+      // --pr is kept when given, and --repo is always the resolved absolute root (the form --repo=<quoted> so a leading '-' is never read as an option): the retry may run from another directory and must not lose the wrong-PR guard.
+      const retry = `arbiter needed --round ${round.n}${values.pr === undefined ? '' : ` --pr ${Number(values.pr)}`} --repo='${root.replaceAll("'", "'\\''")}'${values.force === true ? ' --force' : ''}`;
+      throw new Fail(EXIT.USAGE, { ok: false, error: 'head-unavailable', retry, message: `round ${round.n} was reviewed at ${round.toHead.slice(0, 12)}, which this clone does not have: fetch that commit, then run \`${retry}\` again` });
     }
   }
   const diff = review ? writeFableDiff(state, round, root, readReviewGate({ env: ctx.env ?? process.env })) : null;

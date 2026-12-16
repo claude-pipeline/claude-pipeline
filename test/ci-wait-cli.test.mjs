@@ -261,6 +261,7 @@ test('ci-wait: ci.merge_checks is waited on as well, and on a ci.e2e_label PR a 
   let t = 0;
   const calls = [];
   const gh = {
+    repo: () => ({ defaultBranch: 'main' }), fileAt: () => ({ found: false, why: 'absent' }), // the advisory-list read (a red or running non-required check asks for it)
     prView: (n, fields) => {
       calls.push(fields.join(','));
       return fields.includes('labels') ? { labels: [{ name: 'run-e2e' }] } : pr();
@@ -287,6 +288,7 @@ test('ci-wait: ci.merge_checks is waited on as well, and on a ci.e2e_label PR a 
 
 test('ci-wait (R1-B2): a pipeline.yml that exists but is invalid is a config error (exit 2), never a silent pass without ci.merge_checks / ci.e2e_label; a missing file is still allowed', async () => {
   const gh = {
+    repo: () => ({ defaultBranch: 'main' }), fileAt: () => ({ found: false, why: 'absent' }), // the advisory-list read (a red or running non-required check asks for it)
     prView: () => pr(),
     protection: () => ({ status: 200, json: { required_status_checks: { checks: [{ context: 'ci', app_id: 15368 }] } } }),
     branchRules: () => [],
@@ -312,4 +314,49 @@ test('ci-wait (R1-B2): a pipeline.yml that exists but is invalid is a config err
 
 test('meta: the usage names the new output fields and verdict', () => {
   for (const word of ['conflicting', 'others', 'notOwed']) assert.ok(meta.usage.includes(word), word);
+});
+
+// #1211 (R1-F3): the REAL advisory reader. The list comes from the default branch's file through gh, never from the working tree (the PR's own copy).
+function advisoryRun({ working, defaultFile, prBase = 'main', fileAt, reported = true } = {}) {
+  const repo = createTmpRepo();
+  repo.write('.claude/pipeline.yml', `${pipelineYml('github', ['ci'])}${working ? `  advisory_checks: [${working}]\n` : ''}`);
+  repo.commit('init');
+  const gh = {
+    prView: () => pr({ baseRefName: prBase }),
+    repo: () => ({ defaultBranch: 'main', defaultBranchReported: reported }),
+    fileAt: fileAt ?? ((path, ref) => (ref === 'main' && defaultFile !== undefined ? { found: true, text: defaultFile } : { found: false, why: 'absent' })),
+    protection: () => ({ status: 200, json: { required_status_checks: { checks: [{ context: 'ci', app_id: 15368 }] } } }),
+    branchRules: () => [],
+    checkRunsOf: () => [run(1, 'ci', 'success'), run(2, 'claude-review', 'failure')],
+    statusesOf: () => [], timelineOf: () => [], workflowRunsOfSuite: () => [],
+  };
+  let t = 0;
+  const clock = { now: () => t, sleep: async (ms) => { t += ms; } };
+  return ciWait(['--pr', '5'], { cwd: repo.dir, env: process.env, ciWait: { gh, clock, onProgress: () => {} } });
+}
+const withAdvisory = `${pipelineYml('github', ['ci'])}  advisory_checks: [claude-review]\n`;
+
+test('ci-wait #1211 allow: the default branch lists the red check and the working tree does not: passed with it in `advisory`', async () => {
+  const r = await advisoryRun({ defaultFile: withAdvisory });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.deepEqual(r.output.advisory, [{ name: 'claude-review', state: 'fail', url: 'https://github.example/runs/2' }]);
+});
+
+test('ci-wait #1211 deny: only the PR\'s own working tree lists the red check (a PR exempting itself), the default branch does not (or has no file, or the PR is stacked on another branch): failed, source unrequired', async () => {
+  for (const o of [{ working: 'claude-review', defaultFile: pipelineYml('github', ['ci']) }, { working: 'claude-review' }, { working: 'claude-review', defaultFile: withAdvisory, prBase: 'feature-a' }]) {
+    const r = await advisoryRun(o);
+    assert.equal(r.output.verdict, 'failed', JSON.stringify(o) + JSON.stringify(r.output));
+    assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['claude-review', 'unrequired']]);
+  }
+});
+
+test('ci-wait #1211 deny: a default-branch read that could not look (API error) is retried and ends `github`, never a pass', async () => {
+  const r = await advisoryRun({ working: 'claude-review', fileAt: () => { throw new Error('HTTP 502'); } });
+  assert.equal(r.output.verdict, 'github', JSON.stringify(r.output));
+});
+
+test('ci-wait #1211 deny (R2-B1): GitHub reported no default branch (defaultBranchRef null, repoSlug falls back to main), so a PR on a branch named main gets no advisory list from it: failed, source unrequired', async () => {
+  const r = await advisoryRun({ defaultFile: withAdvisory, reported: false });
+  assert.equal(r.output.verdict, 'failed', JSON.stringify(r.output));
+  assert.deepEqual(r.output.failures.map((f) => [f.name, f.source]), [['claude-review', 'unrequired']]);
 });

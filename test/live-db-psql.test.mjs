@@ -457,7 +457,7 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     'x=ps; y=ql; echo $x$y | xargs env', "printf 'ps\\\\\\\\x71l' | xargs printf | xargs env",
     // the visible-program rule: a program whose name is not written on the line (owner 2026-11-24)
     // (1) a command head that is built or hidden: a variable the line writes in any way, a substitution, a replace token, a positional parameter
-    'a=psq; a+=l; $a -h prod', "printf -v a '%s%s' ps ql; $a -h prod", '$(rev <<< lqsp) -h prod', '"$(base64 -d <<< cHNxbA==)" -h prod', 'read a <<< psql; $a -h prod', 'a=ps; b=ql; $a$b -h prod', 'a=ps; a=ql; $a -h prod', ': "${a:=ps}"; $a -h prod', 'declare a=ps; a+=ql; $a -h prod', 'for a in ps ql; do $a -h prod; done', 'eval "a=ps"; $a -h prod', 'f() { $1 -h prod; }; f ps', 'f() { "$@"; }; f ps', 'a=(ps ql); "${a[@]}"', 'x=ps; $x${y} -h prod', 'find . -execdir {} \;', '$(printf "ps%s" ql) -h prod', 'alias x="$(echo ps)ql"; x -h prod', 'let a=1; $a',
+    'a=psq; a+=l; $a -h prod', "printf -v a '%s%s' ps ql; $a -h prod", '$(rev <<< lqsp) -h prod', '"$(base64 -d <<< cHNxbA==)" -h prod', 'read a <<< psql; $a -h prod', 'a=ps; b=ql; $a$b -h prod', 'a=ps; a=ql; $a -h prod', ': "${a:=ps}"; $a -h prod', 'declare a=ps; a+=ql; $a -h prod', 'for a in ps $X; do $a -h prod; done', 'eval "a=ps"; $a -h prod', 'f() { $1 -h prod; }; f ps', 'f() { "$@"; }; f ps', 'a=(ps ql); "${a[@]}"', 'x=ps; $x${y} -h prod', 'find . -execdir {} \;', '$(printf "ps%s" ql) -h prod', 'alias x="$(echo ps)ql"; x -h prod', 'let a=1; $a',
     // (2) a launcher with no literal program, a replace token inside the program, a shell without a literal script
     'echo psql | xargs env', 'xargs sudo < f', 'echo sql | xargs -I@ p@ -h prod', 'echo psql | xargs nohup', 'echo psql | xargs timeout 5', 'echo psql | xargs bash', 'echo x | xargs -I@ sh -c \'@ -h prod\'', 'echo x | xargs -I@ sh -c "$X"', 'echo ps | xargs -I@ env @ql -h prod', 'parallel {1} ::: ps', 'parallel "$X" ::: a', 'cat cmds.txt | parallel', 'parallel ::: ps ql',
     // (3) text a runner runs that is not on the line
@@ -477,6 +477,8 @@ test('sweep bypass classes 1-3 and 6-8: decoded, assembled, globbed, valued and 
     "kubectl exec pod -- sh -c 'pg\"\"_repack -h x'", "gh codespace ssh 'cd x && pgloader y'", "gh codespace ssh -c name -- -t 'ps\"\"ql -h prod'",
   ]) mustRefuse(line);
   for (const line of [
+    // #1114: a loop of plain words names each program it runs (`ps`, then `ql`: two harmless programs, no `psql`)
+    'for a in ps ql; do $a -h prod; done',
     // the program of a launcher is written on the line and its text only supplies arguments: an echo / printf around it (a status line) or feeding it changes nothing
     'echo checking; xargs -a files.txt -n1 node --check; echo done', "printf 'Checking batch %02d\\n' 1; xargs -n1 node --check < files.txt", "printf '%s:\\n' lint; xargs -a f -n1 node --check", "printf 'Checking batch %02d\\n' 1; parallel node --check ::: a b", 'echo checking; echo -n x; xargs -n1 node --check < f', 'echo a; echo b; xargs -n1 node --check <<< "$FILES"', 'echo a; echo b; parallel echo ::: a b', 'echo "n $X"; xargs -a f x; echo done',
     '(echo a.mjs; echo b.mjs) | xargs node --check', "printf '%s,' a b | xargs -d, node --check", "printf '%s%s\\n' a b | xargs -n1 node --check", 'xargs', 'echo a b | xargs', 'xargs -I{} cp {} dest/ < list', "xargs -I{} sh -c 'mv {} {}.bak' < list", "find . -name '*.mjs' -exec node --check {} \;",
@@ -785,4 +787,31 @@ test('unquotedNamedFd skips a real trailing comment to its line end and still co
   // ... and a real descriptor on the line after that comment is still read
   assert.equal(unquotedNamedFd("echo '{a}' # first\\\n# note\necho {fd}>f"), true);
   assert.equal(unquotedNamedFd('echo {fd}\\\n>f'), true);
+});
+
+test('#1547: a gh lookup\'s search text and the program text of perl / ruby are data; a family name in that text, or any other gh form that names one, is still refused', () => {
+  // Failure caught: a GitHub search that only names psql, and a `perl -0pi -e 's/\*\*X/…/'` note edit (the `**` read as a glob that could match a pg_* program), were refused as live-database lines.
+  for (const line of [
+    'gh issue list -R o/r --search "psql perl in:title,body"',
+    'gh pr list --search "pg_dump in:body"',
+    "gh search issues 'psql guard' -R o/r",
+    "perl -0pi -e 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md",
+    "perl -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md", // (R1-S1: program texts the old glob check refused)
+    "ruby -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "perl -0pe 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md", // (R1-F1: `-0` and its octal digits in the cluster)
+    "perl -i -0777pe 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md",
+    "PGAPPNAME=docs perl -0pi -e 's/\\*\\*HAND-OFF s9k\\*\\*/**HAND-OFF s9l**/' notes.md", // (R1-B5: the typed words, which hold the prefix, carry the same program text)
+    'gh toString --help', // (R1-B4: a subcommand named like an Object.prototype key is no lookup, and no crash)
+  ]) mustAllow(line);
+  for (const line of [
+    "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
+    'gh api repos/o/r --search psql', // only the listed read-only lookups are data
+    'gh codespace ssh -- psql -h prod',
+    'PGHOST=prod gh issue list --search psql',
+    'gh issue list --search psql && psql -h prod',
+    'perl -e 1 && /opt/pg/bin/* -h prod', // a glob in a program position is still read
+    "perl -e 'print join(q{ }, @ARGV)' -- -e 'psq?'", // (R1-B1: after `--` or the first operand an `-e` is an argument, so the word after it is no program text)
+    "perl -e 'print 1' notes.md -e 'psq?'",
+    "ruby -E 'psq?' x.rb", // (ruby's `-E` takes an encoding, not program text)
+  ]) mustRefuse(line);
 });

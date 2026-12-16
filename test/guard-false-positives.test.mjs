@@ -476,6 +476,13 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
   for (const cmd of ['PATH=./tools:$PATH PATH=$PATH gh pr checks 1', 'PATH=$PATH gh pr view 1 && PATH=./tools:$PATH PATH=$PATH gh pr checks 1']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
+  // #1503: the same two assignments as a line of their own run left to right too (`./tools` stays first on PATH, so `gh` is ./tools/gh): the lookup was given only the last value, `$PATH`, and allowed it;
+  // it now reads the earlier one as `PATH=./tools:$PATH; PATH=$PATH; gh …` is read (refused when tools/gh exists, as a single bare `PATH=./tools:$PATH; gh …` is)
+  const withTool = fakeFs(GIT_ROOT, { 'tools/gh': '#!/bin/sh\n' }, [...DIRS, 'tools']);
+  for (const cmd of ['PATH=./tools:$PATH PATH=$PATH; gh pr checks 1', 'PATH=./tools:$PATH; PATH=$PATH; gh pr checks 1']) assert.equal(gitOf(cmd, withTool).decision, 'deny', cmd);
+  assert.equal(gitOf('PATH=/opt/homebrew/bin:$PATH; gh pr checks 1', withTool).decision, 'allow');
+  // R1-B3 (failure caught: the earlier values were kept on a plain object, so a repeated name that is an Object.prototype key threw and the line was "too complex to verify")
+  for (const cmd of ['constructor=a constructor=b; echo ok', 'toString=a toString=b', '__proto__=a __proto__=b; echo ok']) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
   for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
@@ -514,6 +521,28 @@ test('11: `while read p` in a pipe stage binds p once, like `while read pid a b`
   }
   // (outside a loop, a name assigned elsewhere, or a read with options stays unknown)
   for (const cmd of ['read f; echo hi | sh -c $f', 'f=a; ls | while read f; do ps -p $f; done; bash $f', 'ls | while read -p x f; do ps -p $f; done']) assert.equal(gitOf(cmd).decision, 'deny', cmd);
+});
+
+// #682 / #677: failure caught = everyday loop lines refused as "$p is unsure" because ANY non-reader command on the line (cd, true, awk before the loop, sleep, sort, a read-only gh) kept the loop read at count two.
+test('#682: a loop read stays data beside commands that cannot receive or run what a reader prints; a later stage, a substitution or a shell still keeps it unknown', () => {
+  for (const cmd of [
+    'cd /work/repo && pgrep -f next | while read p; do ps -p $p; done',
+    'lsof -ti :4000 | while read p; do kill $p 2>/dev/null || true; done',
+    "ps aux | grep next | awk '{print $2}' | while read p; do kill $p; done",
+    'pgrep -f next | sort -u | while read p; do ps -p $p; done',
+    'pgrep -f next | while read p; do kill $p; sleep 1; done',
+    // #677: a literal read-only gh pair takes the value as a later argument only
+    'while read -r pr; do gh pr view "$pr" --json title; done < prs.txt',
+    'while read -r n; do gh issue view "$n" --json state; gh run list --limit 3; done < ids.txt',
+  ]) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  // deny twins: a stage after a reader, a substitution, a shell / xargs / eval, a program by path, and a gh command that picks its own command from the value
+  for (const body of ['echo "$f" | sh', 'echo $(sh -c "$f")', './ps -p $f', 'ps -p $f | awk "{system(1)}"', 'gh api "$f"', 'gh "$f" view', 'gh alias set x "$f"', 'gh pr checkout "$f"', 'gh pr view $f | sh']) {
+    const cmd = `while read f; do ${body}; done < list`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  for (const cmd of ['while read f; do ps -p $f; done < list | sh', 'while read f; do ps -p $f; done < list | sort | sh', 'while read f; do ps -p $f; done < list | sort | xargs rm', 'ls | while read -p x f; do ps -p $f; done', 'echo x | sh; pgrep a | while read f; do ps -p $f; done']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
 });
 
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {

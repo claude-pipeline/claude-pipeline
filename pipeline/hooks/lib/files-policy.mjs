@@ -21,7 +21,7 @@ import { frontmatterHooksValue } from './frontmatter.mjs';
 import { SQL_UNKNOWN_VAR } from './sql-clients.mjs';
 import { pmCall, pmMoverName, runnerShellSetting, isRunnerCommand, runnerSettingReason, packageScripts, defaultLexists, localBin, nameAtRunTimeIn, markPackageState, pkgOwnWrite, pkgMarkersFor, pmStartDirs, binIsProgram, binSite, binInterpreter, MAX_BIN_INTERPRETERS, lineNames } from './package-scripts.mjs';
 import os from 'node:os';
-import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
+import { evaluateSupabaseMcp, findLiveDbCli, gitReadSub, loopHeadWords, gitRunsProgram, gitWritesOutput, serverSegment, supabaseMatch } from './live-db-guard.mjs';
 import { readDbRefs } from './db-refs.mjs';
 import path from 'node:path';
 import { toPosix, expandHome, isInside, sameSpelling, sameFileStrict, insideStrict, drivePosix, transcriptRes, configDirOf, HOME_CONFIG_DIR_RE } from '../../lib/paths.mjs';
@@ -73,6 +73,8 @@ const PROTECTED_REL = [
   '.claude/pipeline-local',
   // #1525 (the versioned install): the pipeline folder is a link to one folder in here, and the guard resolves real paths, so a write "through" the link lands in this folder
   '.claude/pipeline-versions',
+  // #805: the config scripts folder. A LaunchAgent (memory-health) runs a script from it, outside any agent session and with the owner's rights, so an agent edit to it would run unguarded: owner-only, like hooks. Every other account config dir gets it too (configRoots)
+  '.claude/scripts',
 ];
 
 // The directories that hold them. Writing INTO them is fine (history, projects, CLAUDE.md, other skills), but
@@ -755,7 +757,7 @@ function hooksDifference(kind, before, after, shown, words) {
 }
 const HOOKS_MSG = 'a hook on AskUserQuestion could answer the owner\'s dialog in the owner\'s name or hide a refusal; permission edits stay allowed, hooks are the owner\'s to change, from a terminal';
 
-// The account config dirs besides ~/.claude (a folder directly under the home with the HOME_CONFIG_DIR_RE shape, and $CLAUDE_CONFIG_DIR): hooks/, settings.json and settings.local.json in each.
+// The account config dirs besides ~/.claude (a folder directly under the home with the HOME_CONFIG_DIR_RE shape, and $CLAUDE_CONFIG_DIR): hooks/, scripts/, pipeline-local/, settings.json and settings.local.json in each.
 function accountConfigDirs({ base, cfgDir, readDir, home }) {
   const dirs = new Set();
   const names = readDir(home);
@@ -764,7 +766,7 @@ function accountConfigDirs({ base, cfgDir, readDir, home }) {
   return [...dirs];
 }
 function configRoots(o) {
-  return accountConfigDirs(o).flatMap((d) => ['hooks', 'settings.json', 'settings.local.json', 'pipeline-local'].map((r) => `${d}/${r}`));
+  return accountConfigDirs(o).flatMap((d) => ['hooks', 'settings.json', 'settings.local.json', 'pipeline-local', 'scripts'].map((r) => `${d}/${r}`));
 }
 // The scripts of the dialog-hook list the owner approved (<home>/.claude/pipeline-state/owner-go/dialog-hooks.json, written by `P owner-go approve-dialog-hooks`): each one is a hook on
 // AskUserQuestion, so an edit to it changes what runs on the owner's dialogs. Read fail-safe: a missing or unreadable list adds nothing (the folder that holds it is protected already).
@@ -907,7 +909,7 @@ const OWNER_GO_LIBS = String.raw`owner-go(?:-click(?:-hook)?)?|live-db-go|live-d
 const OWNER_GO_RECORDER = new RegExp(String.raw`(?:^|/)hooks/(?:lib/)?(?:${OWNER_GO_LIBS})\.mjs$`, 'i');
 const OWNER_GO_WORD = new RegExp(String.raw`(?:${OWNER_GO_LIBS})\.mjs`, 'i');
 
-const PROTECTED_MSG = 'skills, agents, ~/.claude/pipeline, ~/.claude/settings.json, the owner-go records (~/.claude/pipeline-state/owner-go) and the database registry (~/.claude/pipeline-state/db-refs.json) can only be changed by the owner with PIPELINE_ADMIN=1; a repo\'s review state (.review/state.json, .review/round-<n>/, final-gate.json, substitute-attempts.json, *-smoke.json, prod-before.json, published-baseline.json) only by the pipeline commands that write it (pipeline state, codex-review, triage, arbiter, final-gate …)';
+const PROTECTED_MSG = 'skills, agents, ~/.claude/pipeline, ~/.claude/settings.json, ~/.claude/scripts, the owner-go records (~/.claude/pipeline-state/owner-go) and the database registry (~/.claude/pipeline-state/db-refs.json) can only be changed by the owner with PIPELINE_ADMIN=1; a repo\'s review state (.review/state.json, .review/round-<n>/, final-gate.json, substitute-attempts.json, *-smoke.json, prod-before.json, published-baseline.json) only by the pipeline commands that write it (pipeline state, codex-review, triage, arbiter, final-gate …)';
 
 // MCP servers (a filesystem server, any other server's write tools, a browser or IDE that runs code) reach the
 // same files without Edit/Write. Their tool_input has no fixed shape, so values are picked out by key name.
@@ -1382,7 +1384,7 @@ function ancestorRegexes(ctx) {
 const SEP = "(?=[ \\t]*[/'\"`,+])[/'\"`,+ \\t]+"; // between pieces of a code-built path: '.claude', 'skills', 'ship'
 function suffixBody(sep, bareCodex = '') {
   const end = '(?![\\w.\\-])';
-  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|arbiter-opus|arbiter-opus-fix|substitute-opus|substitute-fable)\\.md${end}))`;
+  return `(?:${bareCodex}\\.codex${sep}sessions${end}|\\.claude${sep}(?:settings(?:\\.local)?\\.json${end}|hooks${end}|scripts${end}|pipeline${end}|skills${sep}(?:ship|verify|pipeline-setup)${end}|agents${sep}(?:implementer|verifier|judge|arbiter|arbiter-fix|arbiter-opus|arbiter-opus-fix|substitute-opus|substitute-fable)\\.md${end}))`;
 }
 // ...preceded by something only known at run time: a variable, a command substitution, a template `${...}`, a call
 // result `)`, a `+` or `,` joining pieces, `~user`, `.join(` / `.joinpath(`.
@@ -2184,6 +2186,8 @@ function cdUnknownShape(argv, ctx, cmd) {
 // R12: a word is provably literal when nothing in it is settled at run time. R13: a POSITIVE shape (letters, digits and `_ . , : / = @ % + -`), not a list of bad characters: zsh's `^ # ~ < > !`
 // (extendedglob, redirections, history) and whatever else a shell may read as more than the characters themselves make a word non-literal
 const literalWord = (w) => /^[A-Za-z0-9_.,:\/=@%+-]+$/.test(w);
+// #1514 #1519: a plain positional before a stdin message (a tag name, a pathspec): a literal word that does not start with a dash, spaces allowed once dequoted (`Release Notes.md`), letters and digits of any script; never a `$`, backtick, glob or `~` word, which may expand to --edit
+const literalPositional = (w) => /^[\p{L}\p{M}\p{N}_.,:\/=@%+][\p{L}\p{M}\p{N}_.,:\/=@%+ -]*$/u.test(w); // (#1532: a letter, combining mark or digit of any script, so `docs/café.md` (also decomposed) is literal; still no `$`, backtick, glob, `~`, quote, backslash or leading dash)
 // R14-F3: a command word may also be `~/` + the literal shape (a path under HOME; never `~x` / `~+` / `~-`), and a literal-shape word with spaces that holds a `/` (a dequoted path such as `/Applications/Some App.app/.../tool`): neither can be a builtin or a modifier
 const spacedPath = (w) => w.includes('/') && /^[A-Za-z0-9_.,:\/=@%+ -]+$/.test(w);
 const literalCommand = (w) => w === '[' || literalWord(w) || spacedPath(w) || (w.startsWith('~/') && (literalWord(w.slice(2)) || spacedPath(w.slice(2)))); // (the test builtin `[` is a name, not a glob)
@@ -2579,11 +2583,22 @@ function arithView(raw) {
 // #1505 / #1506: the allowlist was widened for `cd -- DIR && ls -lt` and `find DIR -name '*.jsonl' | …; ls -lt` (a `| xargs …` stage on a protected path is still refused by the separate fan-out gate below). Quotes are fine: every command is judged from the parser's de-quoted argv (`'printf'`, `pr''intf` and `"test"` are still printf / test, so
 // still no lister), `$` and backtick are refused anywhere (a double-quoted body cannot expand) and a single-quoted body is literal; xargs is unwrapped by the parser, so its inner command is the one judged (`xargs ls -lt` is `ls`, `xargs test 1` is `test`).
 const ARITH_CONTEXT_NO_TEST = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s;&|(){`])(?:typeset|declare|local)\s+-[A-Za-z]*i|(?<![$\p{L}\p{N}_]|\$\{)_(?![\p{L}\p{N}_])/u;
+// #1506: the end-of-word alternative of the operator (`printf %d 1 -lt;`: the word stands last before `;` `&` `|` `)` or the line end) can only mean a numeric test where a command that evaluates operators (test, [, [[, printf, let, eval, a shell,
+// a wrapper that runs another command) or a run-time word (`$` / backtick / backslash, a parser that gave up) can be on the line; elsewhere `ls DIR -lt` is an option cluster, as on the merge base (whitespace after the operator still counts everywhere).
+const ARITH_CONTEXT_SPACE_ONLY = new RegExp(ARITH_CONTEXT.source.replace('(?=[\\s;&|)]|$)', '(?=\\s)'), 'u');
+const OPERATOR_WORD = /^-(?:eq|ne|lt|gt|le|ge)$/;
+const OPERATOR_IN_WORD = /(?:^|\s)-(?:eq|ne|lt|gt|le|ge)(?=[\s;&|)]|$)/; // (an operator inside a longer word: a trap string, an eval operand)
+// R1-B1 / R1-F1: a list of evaluating commands is never complete (exit, return, break, continue, logout, bye, print -f, repeat and a trap string all evaluate `-lt`), so the rule is positive: the space-only pattern is used only when every operator word on the line belongs to a lister (`ls DIR -lt`) and no other word carries one.
+const mayEvaluateOperator = (cmds, raw) => /[$`\\]/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || cmds.some((c) => (c.argv[0] === 'cd' && !plainCd(c)) || c.argv.some((w) => (OPERATOR_WORD.test(w) ? !LISTERS.has(bareName(c.argv[0])) : OPERATOR_IN_WORD.test(w)))); // (a `cd` with extra or odd operands is no plain directory change: kept refused as before)
 const LISTERS = new Set([...READ_ONLY].filter((w) => !['test', '[', 'printf'].includes(w)));
-const PLAIN_DIR = /^[\w./~-]+$/;
-const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(c.argv[0] ?? '')
+// R2-B1: `/bin/ls` is `ls`: an absolute path straight inside a system bin folder reads as its bare name; a relative path or any other folder stays no lister
+const SYSTEM_BIN_CMD = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\/([^/]+)$/;
+const bareName = (w) => SYSTEM_BIN_CMD.exec(w ?? '')?.[1] ?? (w ?? '');
+const PLAIN_DIR = /^[\w./~ -]+$/; // (#1517: a space too: argv is de-quoted, so a space inside one operand was quoted (`cd -- "/tmp/review notes"`); an unquoted one makes more operands, which the word counts below refuse)
+const plainCd = (c) => c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2])));
+const listersOnly = (cmds, raw) => !/[$`\\[\](){}#=]|<</.test(raw) && !cmds.truncated && !cmds.dynamic && !cmds.ctlBroken && cmds.length > 0 && cmds.every((c) => LISTERS.has(bareName(c.argv[0]))
   || (c.argv[0] === 'find' && !c.argv.slice(1).some((a) => FIND_UNSAFE.test(a)))
-  || (c.argv[0] === 'cd' && ((c.argv.length === 2 && PLAIN_DIR.test(c.argv[1])) || (c.argv.length === 3 && c.argv[1] === '--' && PLAIN_DIR.test(c.argv[2]))))); // (a plain `cd DIR` evaluates nothing)
+  || plainCd(c)); // (a plain `cd DIR` evaluates nothing)
 const FD_DUP =/^&(?:\d+|-)$/; // (the only redirect targets that are descriptors)
 const isFdDup = (r, target = r.target) => (r.op === '>&' || r.op === '<&') && FD_DUP.test(target); // (#900: only a dup operator makes it one: `> '&1'` opens a file named &1)
 // #902: every file a command opens for writing: its write redirects, and the output files its wrappers open (the log of `script` / `screen`, `time -o`, the lock file of `flock`, a terminal's `nohup.out`: see wrapperOuts in
@@ -3836,8 +3851,14 @@ const MAX_CARRIED_TOKENS = 20_000;
 // (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
 const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
-const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK}|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))${PROC_BLANKS})case\s`, 'y');
-const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&|(){]|${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
+// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too)
+const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*)case\s`, 'y');
+const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
+// (#1520: a `case` followed by `)` or `|` has no word to test, so it opens no case: in bash and zsh it is a case PATTERN (`case )`, `( case )`, `case | other)`) and as a command a syntax error.
+// `at` is the index just after the word `case`. #1544 R1-B1/B2/F1: likewise an `esac` after a single `|` or an opening `(` closes no case: it is a pattern (`case | esac)`, `( esac )`), and
+// `cmd | esac` / `( esac` are syntax errors in bash and zsh. After `||` it still counts: zsh accepts `cmd || esac`; so does zsh's `;|` arm end (`echo ok;| esac`, R2-B1))
+const CASE_AS_PATTERN = /(?:\s|\\\r?\n)*[|)]/y;
+const caseIsPattern = (s, at) => { CASE_AS_PATTERN.lastIndex = at; return CASE_AS_PATTERN.test(s); };
 // (#1487 R3-B1/F1: `literal`, when given, is a Uint8Array the length of the text: 1 at each character whose innermost frame is a here-document body, quoted or not, i.e. printed text; text in a `$(` / backtick there has its own frame and stays 0.
 // #1487 pre-R4: only a body whose delimiter line was found is marked: an unterminated one (a misread shift, `a[1<<2]=x`, `let x=1<<2`) runs to the end of the text and must not drop a real loop after it: more names carried, never fewer)
 function quoteLevels(text, literal) {
@@ -3858,7 +3879,7 @@ function quoteLevels(text, literal) {
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
   const caseStep = (i, ch, open) => {
     const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^(?:[ \t]|\\\r?\n)*$/.test(text.slice(commentNl + 1, i));
-    if (ch === 'c') { PROC_CASE.lastIndex = i; return PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5))) ? 1 : 0; }
+    if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
     return 0;
   };
@@ -4018,13 +4039,13 @@ function carriedLoopNames(text) {
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
     // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer)
-    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=[;&|\n(){][ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
+    for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!]|(?<![\w$.\/-])(?:do|then|else|if|elif|while|until|time))[ \t]*)(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
       if (t[3]) { if (own) depth++; }
-      else if (t[5]) { if (own) cases++; }
+      else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
       else if (t[6]) { if (own && cases > 0) cases--; }
       else if (t[4]) {
         if (!own) continue;
@@ -4628,6 +4649,8 @@ const gitEditorSub = (argv) => {
       if (a === '-F-' || a === '--file=-' || clusterF?.[1] === '-') fromStdin = true;
       else if ((a === '-F' || a === '--file' || clusterF) && opts[k + 1] === '-') { fromStdin = true; k++; }
       else if ((sub === 'commit' || sub === 'tag') && /^--cleanup=[a-z]+$/.test(a)) continue;
+      else if (!a.startsWith('-')) { if (!literalPositional(a)) safe = false; }
+      else if (sub === 'commit' && COMMIT_STATUS.has(a)) continue;
       else if (a.startsWith('-') && !SAFE_FLAGS[sub].includes(a) && !(sub === 'commit' && /^(?:-S.|--gpg-sign=)/.test(a)) && !(sub === 'tag' && /^-u./.test(a))) safe = false;
     }
     if (fromStdin && safe) return false;
@@ -4893,17 +4916,24 @@ const STDIN_LEAD = {
   commit: { letters: 'asqvn', long: new Set(['--amend', '--signoff', '--all', '--quiet', '--verbose', '--allow-empty', '--allow-empty-message']) },
   tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--force']) },
 };
+// R5-B1 R5-F1 of #1528: every flag-only option of commit / tag (exact spelling; `git commit -h`, `git tag -h`): none takes a separate value or opens an editor, so one right before a `--` cannot swallow it; used only by runtimeWordFree
+const FLAG_ONLY = {
+  commit: { letters: 'asqvnioz', long: new Set(['--all', '--signoff', '--no-signoff', '--quiet', '--verbose', '--no-verify', '--verify', '--allow-empty', '--allow-empty-message', '--amend', '--no-edit', '--reset-author', '--include', '--only', '--dry-run', '--short', '--branch', '--ahead-behind', '--porcelain', '--long', '--null', '--status', '--no-status', '--no-gpg-sign', '--gpg-sign', '--untracked-files', '--pathspec-file-nul']) },
+  tag: { letters: 'asf', long: new Set(['--annotate', '--sign', '--no-sign', '--force', '--create-reflog']) },
+};
 const messageFromStdin = (sub, w) => {
   if (!Object.hasOwn(STDIN_LEAD, sub ?? '')) return false;
   const lead = STDIN_LEAD[sub];
   const cluster = new RegExp(`^-[${lead.letters}]+$`);
   let i = 0;
   // #1480: the exact negations of SAFE_NEGATIONS, `--cleanup=<mode>` (attached value only) and a plain LITERAL positional (a tag name, a pathspec: no dash, it consumes nothing; R1-B1 of #1510: never a `$`, backtick, glob or `~` word, which may expand to --edit) may also come before -F -
-  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (/^[^-]/.test(w[i]) && literalWord(w[i])))) i += 1;
+  while (i < w.length && (cluster.test(w[i]) || lead.long.has(w[i]) || SAFE_NEGATIONS.has(w[i]) || /^--cleanup=[a-z]+$/.test(w[i]) || (sub === 'commit' && COMMIT_STATUS.has(w[i])) || literalPositional(w[i]))) i += 1;
   const [a, b] = [w[i], w[i + 1]];
   return (new RegExp(`^-[${lead.letters}]*F$`).test(a ?? '') && b === '-') || new RegExp(`^-[${lead.letters}]*F-$`).test(a ?? '') || a === '--file=-' || (a === '--file' && b === '-');
 };
 // (#1452: these exact negations keep -F - in effect and open no editor; any other `--no-…`, an abbreviation included, still counts as one)
+// #1481: `--status` / `--no-status` (commit only) shape the template text; they start no editor and keep -F - in effect
+const COMMIT_STATUS = new Set(['--status', '--no-status']);
 const SAFE_NEGATIONS = new Set(['--no-gpg-sign', '--no-sign', '--no-verify', '--no-signoff', '--no-edit']);
 // #1482: the letters of a short cluster after the one that takes the rest of the word as its value (`-S<keyid>` for commit, `-u<keyid>` for tag) are that value, not options: the `c` of `-S0xcafe` is no -c
 const clusterOpensEditor = (a, sub) => {
@@ -4913,9 +4943,21 @@ const clusterOpensEditor = (a, sub) => {
   }
   return false;
 };
-const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a)) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+const opensEditor = (w, sub) => w.some((a) => clusterOpensEditor(a, sub) || (a.startsWith('--no-') && !SAFE_NEGATIONS.has(a) && !(sub === 'commit' && COMMIT_STATUS.has(a))) || (a.startsWith('--') && a.split('=')[0].length >= 3 && ['--edit', '--reedit-message', '--reuse-message', '--template', '--patch', '--interactive'].some((l) => l.startsWith(a.split('=')[0]))));
+// R1-B1 / R2-B1 of #1528: a non-dash word that is not a literal positional (even after -F -) may be --no-file / --edit at run time; the words after a `--` are pathspecs and are not read, but only when the word just before it is `-` (the -F - pair), a literal positional an exact flag-only option or an option with an attached value (any other option may take the `--` as its value)
+const runtimeWordFree = (words) => {
+  const rest = words.slice(1);
+  const dd = rest.indexOf('--');
+  const head = dd < 0 ? rest : rest.slice(0, dd);
+  if (!head.every((x) => x.startsWith('-') || literalPositional(x))) return false;
+  if (dd < 0) return true;
+  const p = rest[dd - 1];
+  const flags = FLAG_ONLY[words[0]];
+  return p === '-' || (p !== undefined && (literalPositional(p) || flags.long.has(p) || SAFE_NEGATIONS.has(p) // R6-B1: the base's exact negations (--no-edit, --no-verify, ...) take no value either
+    || /^--[A-Za-z-]+=/.test(p) || new RegExp(`^-[${flags.letters}]*F-$`).test(p) || new RegExp(`^-[${flags.letters}]*${words[0] === 'commit' ? '(?:[Su].*)?' : '(?:u.+)?'}$`).test(p))); // R3-B1 / R4-B1: an attached value (`--name=value`, `-F-`) or a short cluster of flag-only letters, optionally ending in the attached-value letter with its value (commit -S<key> / -u[<mode>], tag -u<key>) cannot take the `--`
+};
 const configsAreInert = (kept, words) => configKeysOf(kept).every((k) => GIT_PLAIN_CONFIG.test(k) || GIT_INERT_CONFIG.test(k)
-  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0])));
+  || (GIT_MESSAGE_SHAPE_CONFIG.test(k) && messageFromStdin(words[0], words.slice(1)) && !opensEditor(words.slice(1), words[0]) && runtimeWordFree(words)));
 // #1347: git ignores an alias that shadows ANY builtin, so a heredoc fed to one is no shell input: the names of git's builtin subcommands (`git help -a`, porcelain and plumbing), less the ones that can start a command that inherits stdin or run a program
 // given as an option (rebase -x, bisect run, submodule foreach, difftool, filter-branch, credential helpers, merge-index and hook (they run the program they are given), and the transports with --upload-pack / --receive-pack / --exec); external commands (svn, p4, send-email, filter-repo …) are no builtin, an alias does replace them
 const GIT_BUILTIN_DOC_EXEMPT = new Set([
@@ -6049,7 +6091,8 @@ function steersWrites(ctx, abs) {
     // (the command word as written: the keywords a segment may start with (`then`, `do`, `if`, `!` ...) and the prefix assignments come before it, as in git-policy's headResolves)
     const word = (c.raw ?? '').trim().split(/\s+/).find((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:do|then|else|elif|if|while|until|\{|\(|!)$/.test(w)) ?? '';
     // (a program named by the variable is plain only where the word is the parsed command word itself: a wrapper the parser unwrapped is not)
-    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && plainVarProgram(word, c, f.cmds, ctx);
+    // (#1114: a loop variable head whose loop lists only plain words (loopHeadWords) names each as plainly as the literal word is: judged by the STEERABLE test on every word, and by runsInlineCode with the word in place)
+    const plain = word.replace(/"/g, '') === (c.argv[0] ?? '') && (plainVarProgram(word, c, f.cmds, ctx) || (loopHeadWords(c, f.cmds, ctx.ghLine ?? '')?.every((w) => !startsPrograms(baseOf(w)) && !runsInlineCode({ ...c, argv: [w, ...c.argv.slice(1)] }, ctx)) ?? false));
     return STEERABLE.test(baseOf(c.argv[0] ?? '')) || STEERABLE.test(baseOf(word.replace(/^['"]|['"]$/g, ''))) || runsInlineCode(c, ctx) || (c.raw ?? '').includes(name) || (/[$`]/.test(c.argv[0] ?? '') && !plain);
   }));
 }
@@ -7453,7 +7496,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : ARITH_CONTEXT).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

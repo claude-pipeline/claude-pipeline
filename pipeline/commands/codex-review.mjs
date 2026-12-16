@@ -31,6 +31,7 @@ import { hashBranch } from '../lib/risk.mjs';
 import { admitRound, baseOnlyFindings, effortNoteText, headMoved, modelNoteFor, planRange, planRound, recordRound, roundPrompt, routeConfigFor, unavailable } from '../lib/review-round.mjs';
 import { roundDir, writeFileAtomic } from '../lib/review-context.mjs';
 import { createGitHub } from '../lib/github.mjs';
+import { readPublished } from '../lib/review-publish.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { higherRisk, maxRiskOf } from '../lib/state.mjs';
 import { substituteAgentFor } from '../lib/triage.mjs';
@@ -76,7 +77,7 @@ export const meta = {
     '    base-only rounds and resolution-only rounds (below) never count toward the cap',
     '  exit 2 {error:stale-history | unpublished-history | history-unreadable} for a COUNTED round, before Codex runs (read again under the final lock): the PR\'s triage comment is the',
     '    published history. stale-history: this copy lacks a published round or owner grant (run `pipeline state show --pr N`); unpublished-history: this copy holds rounds the PR',
-    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check',
+    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes) before the round is recorded',
     '  reviewer: fable (medium/high risk, except medium for size only, or a sensitive path: risk.high_risk_paths, review.arbiter_always_paths) records the round as fableRequired',
     '    (the Fable pass must run: arbiter needed/apply) and gives Codex an attacker\'s brief for the sensitive files; judge otherwise. Once fable, always fable.',
     '    The judge also reviews a medium PR that is medium ONLY for its size (no hard-stop hit of any kind, no sensitive path, base branch = the default branch) unless',
@@ -111,6 +112,9 @@ export const meta = {
 };
 
 export { CODEX_TIMEOUT_MS };
+
+// The retry cap of the post-answer pre-read in run() (#334); a test pins that it still covers an 8-minute Retry-After.
+export const POST_ANSWER_RETRY_MS = 10 * 60 * 1000;
 
 // The plan as the command prints it (an unbounded line count, binary, is null).
 const planOutput = (p) => ({
@@ -320,6 +324,17 @@ export const run = guarded(async (argv, ctx) => {
   const { findings, retried } = baseOnly
     ? { findings: baseOnlyFindings(), retried: undefined }
     : await askCodex();
+
+  // #334: Codex has answered (paid, minutes long) and recordRound reads the PR's triage comment under its locks. A rate limit on that one read must not lose the answer
+  // (exit 3, nothing written), so the same read is made here first, where waiting is harmless: the route lock's waiters give up after 15 s, so no wait ever happens under a lock.
+  // Any error is swallowed: the locked check inside recordRound still decides, and fails closed as before. Same rounds as checkPublished checks (not base-only, not resolution-only).
+  // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes (gh-retry's 8-attempt limit). codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
+  if (!baseOnly && !resolutionOnly) {
+    try {
+      const gh = createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } });
+      gh.retrying(() => readPublished(gh, pr));
+    } catch { /* the locked read in recordRound decides */ }
+  }
 
   // The round is recorded only while route.json still holds this attempt (compare-and-swap under the review lock): else exit 2 superseded and nothing is written.
   let pendingRoute;

@@ -12,7 +12,8 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
-import { SCOPE_CONTRADICTED_REASON, needsHumanCause } from './triage.mjs';
+import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, needsHumanCause, rulingTextStamp } from './triage.mjs';
+export { STAND_IN };
 
 export const EXCERPT_RADIUS = 20;
 
@@ -256,7 +257,6 @@ export function canonicalJson(value) {
 // ---- the redacted copy of a state (#1424) ----------------------------------------------------------------------------------
 
 // What stands in for reviewer- or model-written free text in a REDACTED copy of the review state: the copy the triage comment embeds when the repository's outbound scan refused the full state.
-export const STAND_IN = '(left out)';
 // Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
 // categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
 // `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
@@ -283,8 +283,16 @@ function redactDeep(value, parent = '') {
 }
 export const redactItem = (item) => redactDeep(item);
 // A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
-export function redactRound(round) {
-  const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(redactItem) } : {}) };
+// `stamp` (default): each ruling item also carries `rulingText`, the digest of the text its Rulings row is built from, computed BEFORE the text is replaced (a restored copy then recomputes the
+// rulings digest of the full state, #1458; an item already redacted keeps its stamp, any other stamp is recomputed or dropped). `stamp: false` is the projection the comparisons use: no stamp at all, so a copy
+// published without stamps and one with them compare as the same decisions.
+export function redactRound(round, { stamp = true } = {}) {
+  const item = (i) => {
+    const { [RULING_TEXT_KEY]: _old, ...rest } = i;
+    const text = stamp ? rulingTextStamp(i) : undefined;
+    return { ...redactItem(rest), ...(text === undefined ? {} : { [RULING_TEXT_KEY]: text }) };
+  };
+  const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(item) } : {}) };
   const f = round.arbiter?.failure;
   if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: STAND_IN } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: STAND_IN } : {}) } };
   return out;
@@ -292,7 +300,12 @@ export function redactRound(round) {
 
 // How a LOCAL round is compared with PUBLISHED round `p`: a REDACTED published state (`redacted: true`) is sticky, but only the rounds that were redacted lack their text (a restored copy publishes a later round in full),
 // so the stand-in view is applied to the local round only where `p` is itself redacted (redacting it changes nothing); a round published in full is compared with its text.
-export const viewOfPublishedRound = (published, p) => (published?.redacted === true && canonicalJson(redactRound(p)) === canonicalJson(p) ? redactRound : (r) => r);
+// The local round is stamped only when the published one is (a copy published before the stamp existed compares as it was); the published stamp itself is part of what is compared.
+export const viewOfPublishedRound = (published, p) => {
+  if (published?.redacted !== true) return (r) => r;
+  const stamp = (p.items ?? []).some((i) => i?.[RULING_TEXT_KEY] !== undefined);
+  return canonicalJson(redactRound(p, { stamp })) === canonicalJson(p) ? (r) => redactRound(r, { stamp }) : (r) => r;
+};
 
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the
 // published one from one that disagrees with it. Items are compared by id, in id order.

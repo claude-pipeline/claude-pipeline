@@ -114,12 +114,16 @@ export const MERGE_VARIANT_LEGACY = 'merge-v1';
 const MERGE_V2_IDS = Object.freeze(MERGE_VARIANT_IDS.filter((id) => id !== MERGE_VARIANT_LEGACY));
 // `variant` omitted = the legacy dialog; an id outside the table (or any non-string) -> null. The parts of a legacy dialog carry no `variant` key, so an ask built from them is byte-identical to today's.
 // `row` (#1437): Claude's one recommendation row, put above the closing block; the closing itself stays exactly as given and last.
-export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY, row }) {
+// `done`: the one "What was done: <text>" row (the PR body's plain-English section; untrusted text), the FIRST line of the block, above the recommendation row; any variant may carry it. Absent = byte-identical to before.
+export const MERGE_DONE_PREFIX = 'What was done: ';
+export const MERGE_DONE_ROW = /^What was done: [\x20-\x7e]{1,600}$/;
+export function mergeAsk({ repo, pr, closing, variant = MERGE_VARIANT_LEGACY, row, done }) {
   if (typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
   const v = MERGE_VARIANTS[variant];
   if (row !== undefined && (v.pick === null || typeof row !== 'string')) return null;
+  if (done !== undefined && (typeof done !== 'string' || !MERGE_DONE_ROW.test(done))) return null;
   return {
-    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: row === undefined ? closing : `${row}\n${closing}`,
+    kind: 'merge', repo, prs: [pr], header: 'Merge', title: `Merge #${pr}?`, block: [done, row, closing].filter((x) => x !== undefined).join('\n'),
     options: v.options(pr), actions: structuredClone(v.actions),
     ...(variant === MERGE_VARIANT_LEGACY ? {} : { variant }),
   };
@@ -328,10 +332,13 @@ export function liveDbAsk({ repo, pr = null, block, op, arg, label, ref }) {
 }
 // merge-many (fold-in): `entries` = [{ pr, lines: [that PR's Areas / Head lines, '#N'-prefixed] }] for 2-4 PRs; `ready` = the ONE `🔀 Ready to merge #a, #b — say "merge"` line.
 // multiSelect: the owner ticks the PRs to merge; there is no decline option (a dialog dismissed records nothing). Null when the count is out of range.
+// An entry's optional `done` (a full "What was done: <text>" row) is printed as `#N <row>` in a group ABOVE all the Areas / Head lines (never between them: the hook reads the contiguous block that ends at the 🔀 line).
 export function mergeManyAsk({ repo, entries, ready }) {
   if (!Array.isArray(entries) || entries.length < 2 || entries.length > 4) return null;
+  if (entries.some((e) => e.done !== undefined && (typeof e.done !== 'string' || !MERGE_DONE_ROW.test(e.done)))) return null;
+  const doneRows = entries.filter((e) => e.done !== undefined).map((e) => `#${e.pr} ${e.done}`);
   return {
-    kind: 'merge-many', repo, prs: entries.map((e) => e.pr), header: 'Merge', title: `Which of these ${entries.length} PRs should merge?`, block: `${entries.flatMap((e) => e.lines).join('\n')}\n${ready}`,
+    kind: 'merge-many', repo, prs: entries.map((e) => e.pr), header: 'Merge', title: `Which of these ${entries.length} PRs should merge?`, block: `${[...doneRows, ...entries.flatMap((e) => e.lines)].join('\n')}\n${ready}`,
     options: entries.map((e) => ({ label: `Merge #${e.pr}`, description: `Approve exactly what is shown above for #${e.pr}.` })),
     actions: Object.fromEntries(entries.map((e) => [`Merge #${e.pr}`, `merge #${e.pr}`])),
     multiSelect: true,
@@ -356,10 +363,17 @@ function installedParts(ask, home) {
     if (pr === null || typeof variant !== 'string' || !Object.hasOwn(MERGE_VARIANTS, variant)) return null;
     // Claude's recommendation row (#1437) is installed text too: at most one, the FIRST line of the block, naming the variant's own pick; the rest of the block is the closing, unchanged. The legacy dialog never carries one, the pick dialogs always.
     const lines = block.split('\n');
+    // The "What was done" row (untrusted text) is installed text too: at most one, only as the FIRST line, one ASCII line; what follows it must start like a recommendation row or the closing (so a second line of it cannot ride in), and no other line may be one.
+    let done;
+    if (lines[0].startsWith(MERGE_DONE_PREFIX)) {
+      if (!MERGE_DONE_ROW.test(lines[0]) || !/^(Claude recommends |Rulings |Areas |Hold |Head )/.test(lines[1] ?? '')) return null;
+      done = lines.shift();
+    }
+    if (lines.some((l) => l.startsWith(MERGE_DONE_PREFIX))) return null;
     const rows = lines.filter((l) => l.startsWith(RECOMMENDS));
     const v = MERGE_VARIANTS[variant];
     if (rows.length > 1 || (rows.length === 1 && (v.pick === null || lines[0] !== rows[0] || !new RegExp(`^${RECOMMENDS}${v.pick} because [\\x20-\\x7e]+\\.$`).test(rows[0]))) || (rows.length === 0 && v.row === 'required')) return null;
-    return mergeAsk({ repo: ask.repo, pr, closing: rows.length === 1 ? lines.slice(1).join('\n') : block, variant, ...(rows.length === 1 ? { row: rows[0] } : {}) });
+    return mergeAsk({ repo: ask.repo, pr, closing: rows.length === 1 ? lines.slice(1).join('\n') : lines.join('\n'), variant, ...(rows.length === 1 ? { row: rows[0] } : {}), ...(done === undefined ? {} : { done }) });
   }
   if (ask.kind === 'round') { const pr = one(/^One more review round for #(\d{1,6})\?$/); return pr === null ? null : roundAsk({ repo: ask.repo, pr, line: block, variant: ask.variant ?? ROUND_VARIANT_LEGACY }); }
   if (ask.kind === 'ruling') {
@@ -399,6 +413,19 @@ function installedParts(ask, home) {
   const ready = /^🔀 Ready to merge (#\d{1,6}(?:, #\d{1,6}){1,3}) — say "merge"$/.exec(block.split('\n').at(-1));
   if (ready === null) return null;
   const entries = ready[1].split(', ').map((p) => ({ pr: Number(p.slice(1)), lines: [] }));
+  // The "What was done" rows (untrusted text): one per PR at most, in the 🔀 line's order, as ONE group at the top of the block, each `#N What was done: <one ASCII line>`; the line after the group starts an entry (Areas / Head / Hold).
+  const qlines = block.split('\n');
+  const lead = qlines.findIndex((l) => !/^#\d{1,6} What was done:/.test(l));
+  const doneAt = qlines.map((l, i) => (/^#\d{1,6} What was done:/.test(l) ? i : -1)).filter((i) => i >= 0);
+  if (doneAt.length !== (lead < 0 ? 0 : lead)) return null;
+  let at = -1;
+  for (const i of doneAt) {
+    const m = /^#(\d{1,6}) (What was done: [\x20-\x7e]{1,600})$/.exec(qlines[i]);
+    const idx = m === null ? -1 : entries.findIndex((e) => e.pr === Number(m[1]));
+    if (idx <= at) return null;
+    at = idx;
+  }
+  if (doneAt.length > 0 && !/^#\d{1,6} (Areas|Hold|Head) /i.test(qlines[doneAt.length])) return null;
   const parts = mergeManyAsk({ repo: ask.repo, entries, ready: '' });
   return parts === null || title !== parts.title ? null : parts;
 }

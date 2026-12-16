@@ -48,6 +48,7 @@ test('protectedRoots lists the pipeline files under <home>/.claude in POSIX form
     '/home/u/.codex/sessions',
     '/home/u/.claude/pipeline-local', // (#648)
     '/home/u/.claude/pipeline-versions', // (#1525)
+    '/home/u/.claude/scripts', // (#805)
   ]);
   assert.equal(protectedRoots('C:\\Users\\u\\')[0], 'C:/Users/u/.claude/skills/ship');
 });
@@ -2292,9 +2293,14 @@ test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted 
     `find ${S} -name '*.jsonl' | head -3; ls -lt`,
     `find ${S} -name "*.jsonl" | ls -lt | head -3`,
     `ls -lt "/home/u/.codex/sessions/2026/11/20/"`,
+    // #1517: a quoted folder with a space is still one plain directory word (the parser hands cd the de-quoted operand)
+    `cd -- "/tmp/review notes" && ls -lt ${S}/`,
+    `cd '/tmp/review notes' && ls -lt ${S}/`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `cd -- ${S} extra && ls -lt`,
+    // #1517: the space is fine only inside one word: an extra word after the quoted folder, or an unquoted space (two or more operands), keeps the operator alternative
+    `cd -- "/tmp/review notes" extra && ls -lt ${S}/`, `cd -- /tmp/review notes && ls -lt ${S}/`, `cd /tmp/review notes && ls -lt ${S}/`,
     // a quoted command name is still the test / printf command (the parser de-quotes argv[0])
     `'printf' %d 1 -lt; ls ${S}/`, `pr''intf %d 1 -lt; ls ${S}/`, `"test" 1 -lt 2; ls ${S}/`,
     // a find that runs or writes (-exec, -delete ...) is no plain lister; xargs hands a non-lister (sh, printf, test) the same operator word
@@ -2308,6 +2314,33 @@ test('#1505 #1506 ls -lt after `cd -- DIR`, behind a quoted find or on a quoted 
   const r = evaluateBashForFiles(`find /tmp/notes -fls /dev/null; ls -lt ${S}/`, { ...LINUX, cwd: '/repo' });
   assert.equal(r.decision, 'deny');
   assert.match(r.reason, /arithmetic context/);
+});
+
+// cp #1506: failure caught = a line that is not lister-only (a git or npm command, a pipe stage) and ends in `-lt` after a protected path refused as arithmetic: the end-of-word alternative of the operator exists
+// for `printf %d 1 -lt;` and applies only where a command that evaluates numeric operators (test, [, [[, printf, let, eval, a shell, a wrapper) or a run-time word can be on the line.
+test('#1506 a word ending in -lt on a line with no evaluating command is no numeric test; every line that can evaluate it stays refused', () => {
+  const S = '~/.codex/sessions';
+  for (const cmd of [
+    `git status; ls ${S} -lt`,
+    `git diff -- test; ls ${S} -lt`, // (R1-B4: a word that merely reads `test` is no evaluator)
+    `npm ls; ls ${S}/2026/11/20 -lt`,
+    `git log | ls ${S} -lt`,
+    `echo 'a b' | ls ${S} -lt`,
+    // R2-B1: a lister named by its absolute path in a system bin folder is the same lister
+    `/bin/ls ${S} -lt`, `/usr/bin/ls ${S} -lt`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    `git x; test 1 -lt; ls ${S}`, `git x; test 1 -lt\nls ${S}`, `git x; [ 1 -lt ]; ls ${S}`, `git x; [ 1 -lt\nls ${S}`, `git x; [[ 1 -lt ]]; ls ${S}`,
+    `git x; printf %d 1 -lt; ls ${S}`, `git x; let 1 -lt; ls ${S}`, `git x; eval printf %d 1 -lt; ls ${S}`, `git x; command printf %d 1 -lt; ls ${S}`,
+    `git x; 'printf' %d 1 -lt; ls ${S}`, `git x; $c 1 -lt; ls ${S}`, `git x; sh -c printf %d 1 -lt; ls ${S}`, `git x; env test 1 -lt; ls ${S}`,
+    // R1-B1 / R1-F1: zsh also evaluates the operand of exit, return, break, continue, logout, bye, print -f, repeat and a trap string
+    `ls ${S}; exit -lt`, `ls ${S}; return -lt`, `ls ${S}; break -lt`, `ls ${S}; continue -lt`, `ls ${S}; logout -lt`, `ls ${S}; bye -lt`,
+    `git status; print -f %d 1 -lt; ls ${S}`, `repeat -lt; do ls ${S}; done`, `trap 'printf %d 1 -lt;' EXIT; ls ${S}`,
+    // R2-B1: only a system bin folder counts as the bare name; a relative or other folder stays no lister, and an absolute test is still no lister
+    `./ls ${S}; exit -lt`, `./ls ${S} -lt`, `/tmp/x/ls ${S} -lt`, `/bin/sub/ls ${S} -lt`, `/usr/bin/test 1 -lt 2; /bin/ls ${S}`,
+    // the whitespace form was refused before and stays so on any non-lister line
+    `git status; ls -lt ${S}`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
@@ -2344,6 +2377,32 @@ test('#1525 the versioned install folder (~/.claude/pipeline-versions) is protec
   }
   for (const cmd of [`cat ${V}/hooks/guard-git.mjs`, 'ls ~/.claude/pipeline-versions', `grep -r guard ${V}/hooks`]) assert.equal(bash(cmd), 'allow', cmd);
   assert.equal(file('Write', { file_path: '/home/u/.claude/pipeline-versions-notes/a.md', content: 'x' }), 'allow', 'a prefix lookalike');
+});
+
+// #805: failure caught = the memory-health LaunchAgent runs memory-health.mjs from the config scripts folder with the owner's rights, so an agent edit to that script runs unguarded at the next scheduled time.
+test('#805 the config scripts folder (~/.claude/scripts) is protected from every write, move and delete, in every account config dir; reading it and lookalike folders stay open', () => {
+  const F = '/home/u/.claude/scripts/memory-health.mjs';
+  for (const p of [F, '~/.claude/scripts/memory-health.mjs']) {
+    assert.equal(file('Write', { file_path: p, content: 'x' }), 'deny', p);
+    assert.equal(file('Edit', { file_path: p, old_string: 'a', new_string: 'b' }), 'deny', p);
+  }
+  for (const cmd of [
+    `echo x > ${F}`, 'echo x > ~/.claude/scripts/memory-health.mjs', `rm ${F}`, 'rm -rf ~/.claude/scripts', `mv /tmp/x.mjs ${F}`, `cp /tmp/forged.mjs ${F}`,
+    'cp -R /tmp/forged/. ~/.claude/scripts', 'mv ~/.claude/scripts /tmp/x && mkdir ~/.claude/scripts',
+    // (R1-B10, owner ruling: running a script from the folder is refused too, as it always was for memory-health: only the owner runs those)
+    'node ~/.claude/scripts/memory-health.mjs', 'sh ~/.claude/scripts/x.sh',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+  for (const cmd of ['cat ~/.claude/scripts/memory-health.mjs', `ls ${F}`, 'echo x > ~/.claude/scripts-notes/x', 'echo x > ~/claude-notes/x']) assert.equal(bash(cmd), 'allow', cmd);
+  assert.equal(file('Write', { file_path: '/home/u/.claude/scripts-notes/x', content: 'x' }), 'allow', 'a prefix lookalike');
+  assert.equal(file('Write', { file_path: '/home/u/claude-notes/x', content: 'x' }), 'allow');
+  // another account's config dir (~/.claude-work) holds the same folder, and so does $CLAUDE_CONFIG_DIR
+  const acct = { readDir: (d) => (d === '/home/u' ? ['.claude-work', '.claude'] : null) };
+  assert.equal(file('Write', { file_path: '/home/u/.claude-work/scripts/memory-health.mjs', content: 'x' }, acct), 'deny');
+  assert.equal(bash('echo x > ~/.claude-work/scripts/memory-health.mjs', acct), 'deny');
+  assert.equal(file('Write', { file_path: '/home/u/.claude-work/scripts-notes/x', content: 'x' }, acct), 'allow');
+  const envDir = { env: { CLAUDE_CONFIG_DIR: '/opt/cfg' } };
+  assert.equal(file('Write', { file_path: '/opt/cfg/scripts/memory-health.mjs', content: 'x' }, envDir), 'deny');
+  assert.equal(file('Write', { file_path: '/opt/cfg/notes.md', content: 'x' }, envDir), 'allow');
 });
 
 test('#256 R5-B1 the ~/.codex folder itself is a protected reference: a recursive copy, move, remove or cd+relative write into it is denied, plain reads stay open', () => {
@@ -2881,12 +2940,23 @@ test('#746 D (files): a loop name also assigned plainly is allowed when one loop
     assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
     assert.deepEqual(r.reads, reads, line);
   }
-  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): `$v --version` runs a loop variable as the program)
-  for (const line of [D_LINE_F, 'sh /work/line.sh', 'bash /work/line.sh']) {
+  // (#1114: `$v --version` runs a loop variable as the program; it names one of the plain words the loop lists, so the line, alone or in a script, is allowed.
+  // Failure caught: the live-database check refused it as "a program whose name is not written on the line")
+  for (const line of [D_LINE_F, 'sh /work/line.sh', 'bash /work/line.sh', 'for v in a b; do sh ./$v.sh; $v --version; done']) {
+    const r = judgedF746(line);
+    assert.equal(r.v.decision, 'allow', `${line} -> ${r.v.reason ?? ''}`);
+  }
+  // a loop word that is a client, a second value for the name, a use outside the loop, or a listed word that is no plain literal keeps the refusal; a loop word whose script writes a protected file is named by the files policy
+  for (const line of [
+    'for v in a psql; do sh ./$v.sh; $v --version; done', 'for v in a b; do sh ./$v.sh; v=c; $v --version; done', 'for v in a b; do sh ./$v.sh; done; $v --version',
+    'for v in a $X; do sh ./$v.sh; $v --version; done', 'for v in a b; do sh ./$v.sh; $v --version; done; v=z; $v --version',
+  ]) {
     const r = judgedF746(line);
     assert.equal(r.v.decision, 'deny', line);
-    assert.match(r.v.reason ?? '', /live database:/, line);
   }
+  const writer = judgedF746('for v in a bad2; do sh ./$v.sh; $v --version; done');
+  assert.equal(writer.v.decision, 'deny');
+  assert.match(writer.v.reason ?? '', /^the script \.\/bad2\.sh would run: the command redirects output to \/home\/u\/\.claude\/settings\.json, which is a protected pipeline file/);
 });
 
 test('#746 D (files): the working loop is still judged word by word, a write outside it and a second use keep the refusal', () => {
