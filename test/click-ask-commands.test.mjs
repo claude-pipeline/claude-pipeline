@@ -316,9 +316,15 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   // failure caught (#1527): a fenced example of the heading inside a list item shown as the summary (or hiding the real one); the row is left out whenever the heading appears more than once, since a wrong row is worse than none
   const listed = await dry(s, { home, gh: { body: "- ```md\n  ## In plain English\n  Example only.\n  ```\n\n## In plain English\nActual change." } });
   assert.equal(listed.output.ask.questions[0].question, `Merge #${PR}? (${listed.output.ask.askId})\n\n${listed.output.ownerStep.closing}`);
-  // failure caught (#1527): a list item with a fence that holds no heading making the fail-safe drop a row that is certain (one heading, at column 0)
-  const listfence = await dry(s, { home, gh: { body: "- Step\n  ```sh\n  npm test\n  ```\n\n## In plain English\nActual change." } });
-  assert.match(listfence.output.ask.questions[0].question, /\n\nWhat was done: Actual change\.\n/);
+  // failure caught (#1527): a column-0 code block before the heading making the fail-safe drop a row that is certain (one heading, at column 0, only top-level fences before it)
+  const topfence = await dry(s, { home, gh: { body: "```sh\nnpm test\n```\n\n## In plain English\nActual change." } });
+  assert.match(topfence.output.ask.questions[0].question, /\n\nWhat was done: Actual change\.\n/);
+  // failure caught (#1527 review 5): a fence opened after a list marker going unseen, so its closer opens a fence the next block's opener closes, and the example heading inside that block is shown
+  const listtilde = await dry(s, { home, gh: { body: "- ~~~sh\n  echo ok\n  ~~~\n\n~~~\n## In plain English\nExample only.\n~~~" } });
+  assert.equal(listtilde.output.ask.questions[0].question, `Merge #${PR}? (${listtilde.output.ask.askId})\n\n${listtilde.output.ownerStep.closing}`);
+  // failure caught (#1527 review 5): a list-item fence ended by a dedent still read as open, so the next top-level fence is taken as its closer and the example heading inside it is shown
+  const dedent = await dry(s, { home, gh: { body: "- a\n\n  ~~~\nx\n~~~\n## In plain English\nExample only.\n~~~" } });
+  assert.equal(dedent.output.ask.questions[0].question, `Merge #${PR}? (${dedent.output.ask.askId})\n\n${dedent.output.ownerStep.closing}`);
   // failure caught (#1527): the only heading being an indented one inside a list-item fence (an example) shown as the summary
   const onlyindented = await dry(s, { home, gh: { body: "- ```md\n  ## In plain English\n  Example only.\n  ```" } });
   assert.equal(onlyindented.output.ask.questions[0].question, `Merge #${PR}? (${onlyindented.output.ask.askId})\n\n${onlyindented.output.ownerStep.closing}`);
