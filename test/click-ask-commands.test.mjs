@@ -307,12 +307,31 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
   const longRow = long.output.ask.questions[0].question.split('\n')[2];
   assert.ok(longRow.length <= 'What was done: '.length + 600 && longRow.endsWith('word...'), longRow.slice(-30));
   assert.equal(readAsk(long.output.ask.askId, { home }).ok, true);
-  // failure caught: a fenced / indented template with the heading shown to the owner instead of the real section (or a "# comment" in a fence cutting it short), and a level-3 heading swallowing the sibling sections after it
+  // failure caught: an example of the heading anywhere (top-level fence, 4-space-indented code) next to the real one; which one is real is a guess, so the row is left out rather than risk showing the example
   const fenced = await dry(s, { home, gh: { body: '```md\n## In plain English\nEXAMPLE text\n```\n\n    ## In plain English\n    indented example\n\n## In plain English\nReal summary.\n```sh\n# comment\n```\nmore real.\n\n## Tests\nnot shown' } });
-  assert.match(fenced.output.ask.questions[0].question, /\n\nWhat was done: Real summary\. ```sh # comment ``` more real\.\n/);
+  assert.equal(fenced.output.ask.questions[0].question, `Merge #${PR}? (${fenced.output.ask.askId})\n\n${fenced.output.ownerStep.closing}`);
   // failure caught: a line of inline code that starts with three backticks opening a fence and hiding the real heading, so the dialog loses its row
   const inline = await dry(s, { home, gh: { body: '```example```\n\n## In plain English\nOwners can export reports.' } });
   assert.match(inline.output.ask.questions[0].question, /\n\nWhat was done: Owners can export reports\.\n/);
+  // failure caught (#1527): a fenced example of the heading inside a list item shown as the summary (or hiding the real one); the row is left out whenever the heading appears more than once, since a wrong row is worse than none
+  const listed = await dry(s, { home, gh: { body: "- ```md\n  ## In plain English\n  Example only.\n  ```\n\n## In plain English\nActual change." } });
+  assert.equal(listed.output.ask.questions[0].question, `Merge #${PR}? (${listed.output.ask.askId})\n\n${listed.output.ownerStep.closing}`);
+  // failure caught (#1527): a column-0 code block before the heading making the fail-safe drop a row that is certain (one heading, at column 0, only top-level fences before it)
+  const topfence = await dry(s, { home, gh: { body: "```sh\nnpm test\n```\n\n## In plain English\nActual change." } });
+  assert.match(topfence.output.ask.questions[0].question, /\n\nWhat was done: Actual change\.\n/);
+  // failure caught (#1527 review 5): a fence opened after a list marker going unseen, so its closer opens a fence the next block's opener closes, and the example heading inside that block is shown
+  const listtilde = await dry(s, { home, gh: { body: "- ~~~sh\n  echo ok\n  ~~~\n\n~~~\n## In plain English\nExample only.\n~~~" } });
+  assert.equal(listtilde.output.ask.questions[0].question, `Merge #${PR}? (${listtilde.output.ask.askId})\n\n${listtilde.output.ownerStep.closing}`);
+  // failure caught (#1527 review 5): a list-item fence ended by a dedent still read as open, so the next top-level fence is taken as its closer and the example heading inside it is shown
+  const dedent = await dry(s, { home, gh: { body: "- a\n\n  ~~~\nx\n~~~\n## In plain English\nExample only.\n~~~" } });
+  assert.equal(dedent.output.ask.questions[0].question, `Merge #${PR}? (${dedent.output.ask.askId})\n\n${dedent.output.ownerStep.closing}`);
+  // failure caught (#1527): the only heading being an indented one inside a list-item fence (an example) shown as the summary
+  const onlyindented = await dry(s, { home, gh: { body: "- ```md\n  ## In plain English\n  Example only.\n  ```" } });
+  assert.equal(onlyindented.output.ask.questions[0].question, `Merge #${PR}? (${onlyindented.output.ask.askId})\n\n${onlyindented.output.ownerStep.closing}`);
+  // failure caught (#1527): a quoted copy of the heading next to the real one shown as, or hiding, the summary
+  const quoted = await dry(s, { home, gh: { body: "> ## In plain English\n> quoted\n\n## In plain English\nReal." } });
+  assert.equal(quoted.output.ask.questions[0].question, `Merge #${PR}? (${quoted.output.ask.askId})\n\n${quoted.output.ownerStep.closing}`);
+  // failure caught: a level-3 heading swallowing the sibling sections after it
   const level3 = await dry(s, { home, gh: { body: '### In plain English\nGuards see their shifts.\n#### Detail\nstill part.\n### Tests\nnpm test ran' } });
   assert.match(level3.output.ask.questions[0].question, /\n\nWhat was done: Guards see their shifts\. #### Detail still part\.\n/);
   for (const bare of [undefined, '## Summary\nno such section', '## In plain English\n\n## Next\nx', '## In plain English\n<!-- fill in -->\n']) {
