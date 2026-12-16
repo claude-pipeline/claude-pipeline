@@ -477,7 +477,10 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 }
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
-  // #1502: the first check: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
+  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work
+  const charProblem = sqlCharProblem(query);
+  if (charProblem !== null) return notEligible(charProblem);
+  // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
   if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go`);
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
@@ -485,8 +488,6 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';
   if (marked && !registered) return notEligible('the file is marked apply-after-deploy: it takes the owner\'s go after the deploy (the owner can register the production deploy with `pipeline db-refs after-deploy on`, and marked files then apply once GitHub shows it succeeded)');
   if (typeof name !== 'string' || !STEM_RE.test(name)) return notEligible('the migration name is not a plain file name');
-  const charProblem = sqlCharProblem(query);
-  if (charProblem !== null) return notEligible(charProblem);
   const sqlSha256 = sha256Of(query);
   const h = history({ home, ref: entry.ref, name, sqlSha256, leftMs, io });
   if (h.status === 'no-time') return NO_TIME;

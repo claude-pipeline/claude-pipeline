@@ -850,6 +850,19 @@ test('auto: a file with a non-ASCII character outside the short symbol list is n
   }
 });
 
+test('auto: a file the go path refuses for its characters gets that reason, not the non-ASCII "takes the owner\'s go" one (#1502)', async (t) => {
+  // Failure caught: a file with a bidirectional-text control or U+FFFD is told "it takes the owner's go" though the go path refuses it ("the owner applies it"), so the owner is pointed at a go that cannot work.
+  for (const [query, want] of [[`-- a ‮ b\n${SQL}`, /bidirectional-text character/], [`-- a � b\n${SQL}`, /not valid UTF-8/]]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, want);
+    assert.doesNotMatch(r.reason, /takes the owner's go/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
 test('auto: a listed symbol standing in for the marker\'s dash or colon is still read as the marker (#1502)', async (t) => {
   // Failure caught: a marker written with an em dash or a box-drawing dash auto-applied before its code deploys.
   for (const query of [`-- pipeline: apply\u2014after\u2014deploy\n${SQL}`, `-- pipeline\u2500 apply-after-deploy\n${SQL}`, `-- pipeline: apply\u2192after\u21d2deploy\n${SQL}`, `-- pipeline: apply\u26a0\ufe0fafter-deploy\n${SQL}`]) {
