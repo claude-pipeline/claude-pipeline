@@ -15,7 +15,7 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { arbiterItem, claudeItem, comment, markerBody, publishedComments, rulingState } from './helpers/rulings-world.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
 import { evaluateOwnerGo, localContentHash, reviewCheck, reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
-import { rulingsBlock, rulingsDigest, rulingsRowDigest } from '../pipeline/lib/triage.mjs';
+import { rulingsBlock, rulingsDigest, rulingsRowDigest, rulingsRowDigests } from '../pipeline/lib/triage.mjs';
 import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, loadState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { canonicalJson, redactRound, sha256, withReviewLock } from '../pipeline/lib/review-context.mjs';
@@ -43,8 +43,9 @@ test('hook: a request ending with the block binds exactly the block (its normali
   const q = only(reply(H, ROW1, ROW2));
   assert.equal(q.rulings, rulingsBlockDigest(BLOCK));
   assert.match(q.rulings, /^[0-9a-f]{64}$/);
-  const { rulings, ...rest } = q;
+  const { rulings, rulingRows, ...rest } = q;
   assert.deepEqual(rest, { pr: 58, head: HEAD.slice(0, 12), items: ITEMS, repo: REPO });
+  assert.equal(rulingRows.length, 2, 'cp #1556: one candidate list per shown row');
   // white space is normalized, a changed row is a changed digest
   assert.equal(only(reply(`  ${H}  `, ROW1.replace(' · ', '  ·  '), ROW2)).rulings, q.rulings);
   assert.notEqual(only(reply(H, ROW1.replace('false positive', 'true positive'), ROW2)).rulings, q.rulings);
@@ -110,6 +111,54 @@ test('approvalGap: a record with a block never covers a PR whose live block diff
   assert.equal(approvalGap({ ...q, rulings: rulingsBlockDigest(`${BLOCK}\nR1-B3 · REJECT · x`) }), 'none');
   assert.equal(approvalGap({ ...q }), 'none', 'a caller that forgot the field compares as none');
   assert.equal(approvalGap({ ...q, rulings: null }), 'ok', 'the gated route binds no block');
+});
+
+// cp #1556: the dialog may have been rendered from a restored REDACTED copy (stamps, "(left out)") and the click verified against the full state of another checkout, or the other way round. Same
+// rulings, different shown text. Catches: the owner's "merge" refused on one checkout for a click given on the other although no ruling changed.
+const crossWorld = () => {
+  const full = rulingState({ hash: 'h'.repeat(40), items: [claudeItem(), arbiterItem()] });
+  return { full, restored: restoredOf(full) };
+};
+const crossQ = { repo: REPO, pr: 58, head: HEAD, items: ITEMS, areas: [], hold: undefined };
+const liveOf = (state) => ({ rulings: rulingsBlockDigest(rulingsBlock(state)), rulingRows: rulingsRowDigests(state) });
+const shownBlock = (state) => rulingsBlock(state).split('\n');
+test('approvalGap: a click on a block shown from a restored redacted copy approves the full state, and the other way round (#1556)', (t) => {
+  const { full, restored } = crossWorld();
+  assert.notEqual(liveOf(full).rulings, liveOf(restored).rulings, 'the shown blocks differ (that is the bug)');
+  assert.match(shownBlock(restored)[1], / · text [0-9a-f]{64} · /, 'a stamped row shows its stamp');
+  ownerSays(t, 'merge', reply(...shownBlock(restored)));
+  assert.equal(approvalGap({ ...crossQ, ...liveOf(restored) }), 'ok', 'same checkout still approves');
+  assert.equal(approvalGap({ ...crossQ, ...liveOf(full) }), 'ok', 'restored dialog, full state');
+});
+test('approvalGap: a click on a block shown from the full state approves the restored copy (#1556)', (t) => {
+  const { full, restored } = crossWorld();
+  ownerSays(t, 'merge', reply(...shownBlock(full)));
+  assert.equal(approvalGap({ ...crossQ, ...liveOf(full) }), 'ok');
+  assert.equal(approvalGap({ ...crossQ, ...liveOf(restored) }), 'ok', 'full dialog, restored state');
+});
+test('approvalGap: a changed id, decision, title, stamp, a missing or an extra row is still refused across checkouts (#1556)', (t) => {
+  const { full, restored } = crossWorld();
+  const [header, ...rows] = shownBlock(restored);
+  const cells = (row) => row.split(' · ');
+  const edit = (row, i, value) => cells(row).map((c, j) => (j === i ? value : c)).join(' · ');
+  const variants = {
+    id: [header, edit(rows[0], 0, 'R9-B9'), rows[1]],
+    decision: [header, edit(rows[0], 1, 'FOLLOW-UP'), rows[1]],
+    title: [header, edit(rows[0], 6, '"Another title"'), rows[1]],
+    stamp: [header, edit(rows[0], 5, `text ${'e'.repeat(64)}`), rows[1]],
+    missing: [header, rows[0]],
+    extra: [header, ...rows, edit(rows[1], 0, 'R2-B9')],
+  };
+  for (const [what, block] of Object.entries(variants)) {
+    ownerSays(t, 'merge', reply(...block));
+    assert.equal(approvalGap({ ...crossQ, ...liveOf(full) }), 'none', `${what} against the full state`);
+    assert.equal(approvalGap({ ...crossQ, ...liveOf(restored) }), 'none', `${what} against the restored copy`);
+  }
+  // a record with no candidate list (an older record), and a live side without row digests, never match on the rows
+  assert.equal(approvalGap({ ...crossQ, rulings: liveOf(full).rulings }), 'none', 'no record of this block at all');
+  ownerSays(t, 'merge', reply(...shownBlock(restored)));
+  assert.equal(approvalGap({ ...crossQ, rulings: liveOf(full).rulings }), 'none', 'an absent live row list fails closed');
+  assert.equal(approvalGap({ ...crossQ, rulings: liveOf(full).rulings, rulingRows: [] }), 'none');
 });
 
 test('approvalGap: a record with no rulings field approves a PR without rulings and refuses one with them', (t) => {

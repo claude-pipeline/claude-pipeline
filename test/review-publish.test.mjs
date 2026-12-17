@@ -20,7 +20,8 @@ import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
 import { REVIEW_COMPLETE_MARKER } from '../pipeline/lib/review-marker.mjs';
 import { assertPublishedHistory, establishBaseline, pastRoundHistoryProblem, readBaseline, readPublished, publishTriage, reviewContentHash, writeBaseline } from '../pipeline/lib/review-publish.mjs';
 import { adoptPublishedGrants, compareHistory, decisionsDiff, historyPreserved, redactRound, reviewLockName } from '../pipeline/lib/review-context.mjs';
-import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
+import { rowDigestCandidates } from '../pipeline/lib/ruling-rows.mjs';
+import { reviewEligibilityProblems, rulingContentDigest, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsRowDigests, rulingsStandOnStamps } from '../pipeline/lib/triage.mjs';
 import { OutboundScanBlocked } from '../pipeline/lib/cli.mjs';
 import { buildReviewPrompt } from '../pipeline/lib/codex.mjs';
 
@@ -1148,6 +1149,30 @@ test('rulingsRowDigest: a redacted copy restored from the PR gives the digest re
   assert.equal(rulingsStandOnStamps(full), false);
   assert.equal(reviewContentHash(restored), reviewContentHash(full), 'the stamp does not change what the copy hashes as (fullHash)');
   assert.ok(!JSON.stringify(full).includes('rulingText'), 'redacting never stamps the full local state');
+});
+
+test('rowDigestCandidates: every row of a full state and of its restored copy lists the live row digest among its candidates (#1556)', (t) => {
+  // Catches: the shown-row reader and the live row digest drifting apart (a cell format change in one only), which refuses the owner's click on any row.
+  const deferred = ruled('R1-S1', { bucket: 'SUGGESTION', category: 'maintainability', title: 'a title', followupIssue: { url: 'https://github.com/acme/widgets/issues/41' },
+    final: decided({ decision: 'FOLLOW-UP', by: 'owner', reason: 'owner defers', ownerQuote: 'R1-S1: follow-up', ruledAt: 'later', ownerDeferral: { accepted: 'arbiter', ruledAt: 'later' }, overruled: decided({ by: 'arbiter' }) }) });
+  for (const full of [fullWithRulings(), mk([deferred])]) {
+    const restored = full.rounds.length > 0 && JSON.stringify(full).includes(SECRET_TITLE) ? publishRedacted(t, full) : { ...full, redacted: true, rounds: full.rounds.map((r) => redactRound(r)) };
+    for (const state of [full, restored]) {
+      const { rows } = rulingsInventory(state);
+      const digests = rulingsRowDigests(state);
+      assert.equal(rows.length, digests.length);
+      rows.forEach((row, i) => assert.ok(rowDigestCandidates(row)?.includes(digests[i]), `${state.redacted ? 'restored' : 'full'} row ${i}: ${row}`));
+    }
+    assert.deepEqual(rulingsRowDigests(restored), rulingsRowDigests(full));
+    assert.ok(rulingsInventory(restored).rows.every((r) => / · text [0-9a-f]{64} · /.test(r)), 'a stamped row shows its stamp');
+  }
+});
+
+test('rulingsInventory: the rows of a full state keep their shape (content digest cell), and rowDigestCandidates rejects what is not a row (#1556)', () => {
+  const full = fullWithRulings();
+  assert.ok(rulingsInventory(full).rows.every((r) => / · content [0-9a-f]{12} · "/.test(r) && !r.includes(' · text ')));
+  assert.equal(rowDigestCandidates('R1-B1 · REJECT · only some cells'), null);
+  assert.equal(rowDigestCandidates(`${rulingsInventory(full).rows[0]} · extra`), null);
 });
 
 test('rulingsRowDigest: a redacted copy whose stamp was altered, or whose ruling changed, no longer matches (fails closed) (#1458)', (t) => {

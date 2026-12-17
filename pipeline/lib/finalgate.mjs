@@ -24,7 +24,7 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsRowDigests, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
 import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
@@ -1059,7 +1059,7 @@ export function ownerItemsCheck({ items, hardstops, integrity, label }) {
 // dismissal the owner is shown. Work that never ran the review skill (no review comment by us, no local state for the PR) passes unchanged. Grants and the Fable lane are NOT re-proved here: the
 // marker for this very content, issued for this very review state (its stateHash and round count), plus state equality already prove review-complete checked them on exactly what is judged here.
 // Equality of the local and the published state alone would not: a state republished after the marker (`comment --kind triage`) is equal on both sides but was never checked.
-const NO_RULINGS = Object.freeze({ block: '', digest: 'none', blockDigest: 'none', count: 0 });
+const NO_RULINGS = Object.freeze({ block: '', digest: 'none', blockDigest: 'none', rowDigests: [], count: 0 });
 const stripRulings = ({ rulings, substitute, ...rest }) => rest;
 // The substitute reviews of a state (triage.mjs#substituteInventory), as the owner-go scan needs them: the digest the marker must carry and the owner-merge item line (null = none).
 const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refusal: null });
@@ -1084,7 +1084,7 @@ const shortenedAgainst = (local, published) => {
 };
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), rowDigests: rulingsRowDigests(state), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1280,6 +1280,8 @@ export async function evaluateOwnerGo({ root, config, pr, gh, env, sleep = defau
     rulings: completion.rulings.block,
     rulingsDigest: completion.rulings.digest,
     rulingsBlockDigest: completion.rulings.blockDigest,
+    // cp #1556: the per-row digests the owner's click may be bound to instead (a shown block from the other kind of checkout, full vs restored redacted copy): approvalsFor `rulingRows`.
+    rulingRowDigests: completion.rulings.rowDigests,
     rulingCount: completion.rulings.count,
   };
 }

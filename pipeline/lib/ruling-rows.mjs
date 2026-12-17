@@ -1,0 +1,48 @@
+// The per-row digest of one Rulings row (#1458 rulingsRowDigest, cp #1556), and the way a READER of the shown row rebuilds it. Light on purpose (node:crypto only): the owner-go hook loads it, and
+// lib/triage.mjs builds its own row digests with the same helpers, so the two cannot drift.
+//
+// A row is `id · decision · bucket · category · by X · <content cell> · "title" · why: W` (cells joined by U+00B7, which asciiLine never lets into a cell). Its digest hashes the five head cells and a
+// text digest of the rest: `removedText` (the content, title and, when the why is the final's own reason, why cells) and, when the why is words the CLI wrote, those words. A full state computes
+// `removedText` from the cells; a restored REDACTED copy carries it as a stamp, shown in the row as `text <stamp>` in place of the `content <digest>` cell, so a reader of the shown row has what
+// the live digest hashes either way: a click recorded on a full checkout matches a restored copy and the other way round.
+import { createHash } from 'node:crypto';
+
+export const ROW_SEP = ' · ';
+export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was (lib/triage.mjs re-exports it)
+const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+
+// The digest of the text a redacted copy removes from a row: its content cell, title cell and why cell (null when the why is CLI-written, not the final's own reason).
+export const removedTextDigest = (contentCell, titleCell, whyCell) => sha256(JSON.stringify([contentCell, titleCell, whyCell]));
+// The text part of a row digest: `removed` (removedTextDigest, or the stamp) and the CLI-written why cell's text (null when the why is the final's own reason, which `removed` already holds).
+export const rowTextOf = (removed, cliWhy) => sha256(JSON.stringify([removed, cliWhy]));
+// The row digest: the five head cells and the text part.
+export const rowDigestOf = (head, textDigest) => sha256([...head, textDigest].join(ROW_SEP));
+
+// The row digests a shown row can stand for, or null when it does not have the shape of a row. A reader cannot tell whether the why cell is the final's own reason or CLI-written, so the digest is
+// returned for both readings; each is computed from the shown text alone, so a match against the live row digest means the shown text hashes to the live row (a changed id, decision, bucket, category,
+// author, title, content, stamp or why gives a digest no live row has). A stamped row (`text <stamp>`) uses the shown stamp as the removed text, and only when its title cell is the stand-in (and, for the own-reason reading, its why cell too).
+export function rowDigestCandidates(rowText) {
+  const cells = String(rowText ?? '').split(ROW_SEP);
+  if (cells.length !== 8) return null;
+  const [head, [contentCell, titleCell, whyCell]] = [cells.slice(0, 5), cells.slice(5)];
+  if (head.some((c) => c === '') || !/^"[^"]*"$/.test(titleCell) || !whyCell.startsWith('why: ')) return null;
+  const stamp = /^text ([0-9a-f]{64})$/.exec(contentCell)?.[1];
+  if (stamp === undefined && !/^content [0-9a-f]{12}$/.test(contentCell)) return null;
+  // A stamp stands for the title and (when it is the final's own reason) the why text, so a stamped row may show nothing there but the stand-in: free text next to a stamp would be shown to the owner
+  // without being bound to anything.
+  if (stamp !== undefined && titleCell !== `"${STAND_IN}"`) return null;
+  const cliWhy = whyCell.slice('why: '.length);
+  const asReason = stamp ?? removedTextDigest(contentCell, titleCell, whyCell);
+  const asCli = stamp ?? removedTextDigest(contentCell, titleCell, null);
+  const out = [];
+  if (stamp === undefined || cliWhy === STAND_IN) out.push(rowDigestOf(head, rowTextOf(asReason, null)));
+  out.push(rowDigestOf(head, rowTextOf(asCli, cliWhy)));
+  return out;
+}
+
+// Does a record's shown rows (`rulingRows`: one array of candidate digests per shown row, in order) cover the LIVE row digests (strings, in order)? Same count, and each live digest among that
+// row's candidates. False for anything else, and for no live rows: an absent live value fails closed.
+export function rowsCover(shown, live) {
+  return Array.isArray(shown) && Array.isArray(live) && live.length > 0 && shown.length === live.length
+    && live.every((d, i) => typeof d === 'string' && Array.isArray(shown[i]) && shown[i].includes(d));
+}
