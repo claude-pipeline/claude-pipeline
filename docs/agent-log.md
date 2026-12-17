@@ -607,3 +607,4 @@ full record.
 - 2026-12-16 · #1529 · live-db: more invisible characters refused; a look-alike after-deploy marker counts as marked (#1500 #1516 #1502) · risk high · rounds 8 · arbiter 8 (fix-verify 5, opus 7) · awaiting-owner-merge · Codex 7d: 1450 runs (471 high)
 - 2026-12-17 · #1575 · Test: an absolute-path lister on a mixed line stays allowed (#1554) · risk low · rounds 1 · arbiter 0 · awaiting-owner-merge · Codex 7d: 1182 runs (374 high)
 - 2026-12-17 · #1576 · Guard: git status -u before a checkout push, and if case after a backslash comment, no longer refused (#1540 #1558) · risk unknown · rounds 0 · arbiter 0 · awaiting-review · Codex 7d: 1149 runs (367 high)
+- 2026-12-17 · #1577 · Guard: a command word named like a JavaScript built-in (constructor, __proto__) no longer crashes the check (#1562) · risk high · rounds 2 · arbiter 2 (fix-verify 1, opus 1) · awaiting-owner-merge · Codex 7d: 1154 runs (371 high)
