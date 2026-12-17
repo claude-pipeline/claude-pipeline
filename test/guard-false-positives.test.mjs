@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
-import { simpleCommands, startupFilesOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { simpleCommands, startupFilesOf, wrapperOutputs, isSqlShellProgram } from '../pipeline/hooks/lib/shell-parse.mjs';
 import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
 
 function fakeFs(root, files, dirs = []) {
@@ -584,4 +584,31 @@ test('#746: zsh script with cd + perl alarm/exec, python3.11 -m venv, make -C, r
   refused(`pip install -r requirements.txt --target ${prot}/pipeline`, { 'requirements.txt': 'requests==2.0\n' });
   refused(`cp requirements.txt ${prot}/settings.json`, { 'requirements.txt': 'requests==2.0\n' });
   refused('bash s.sh', { 's.sh': `for v in 3.11 3.12; do echo $v > ${prot}/settings.json; done\n` });
+});
+
+// Failure caught (#1562): a command word that is an Object.prototype member (`gh constructor x`, `gh __proto__ list`, `constructor x`, `x *.md` named constructor) was looked up in a plain-object table, found a
+// function / the prototype and either crashed the guard ("internal error while checking this command") or took a wrapper / client / copier row that no command has. Each line must now be judged exactly like the
+// same line with an ordinary unknown word (`frobnicate`): no internal-error refusal, the same verdict from both guards. (An own key keeps its row: the rest of this file and the gh rows above cover those.)
+test('#1562: an Object.prototype member as a gh group / command name / sed class is judged like an unknown word, never an internal error', () => {
+  const lines = ['gh W x', 'gh W list', 'gh pr W', 'gh issue W', 'W x', 'W x y', 'W -e x', 'W --version', 'W *.md', "sed 's/[[:W:]]/x/' f", 'time W x', 'sh -c "W x"'];
+  for (const line of lines) {
+    const control = both(line.replaceAll('W', 'frobnicate'));
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+      const r = both(line.replaceAll('W', name));
+      for (const k of ['git', 'files']) {
+        assert.doesNotMatch(r[k].reason ?? '', /internal error/, `${k}: ${line.replaceAll('W', name)} -> ${r[k].reason}`);
+        assert.equal(r[k].decision, control[k].decision, `${k}: ${line.replaceAll('W', name)}`);
+      }
+    }
+  }
+});
+
+// Failure caught (#1562): wrapperOutputs('constructor') ran Object() as if it were a wrapper and returned its own arguments as written files, and a variable holding `constructor` / `__proto__` was read as a SQL client
+// program (isSqlShellProgram true), which lifts the shell-program check for it.
+test('#1562: wrapperOutputs and the SQL client lookup know only their own rows', () => {
+  for (const name of ['constructor', '__proto__', 'toString']) {
+    assert.deepEqual(wrapperOutputs([name, 'a', 'b']), [], name);
+    assert.equal(isSqlShellProgram(name), false, name);
+  }
+  assert.equal(isSqlShellProgram('psql'), true);
 });
