@@ -509,6 +509,7 @@ test('with <home>/pipeline already our link into pipeline-versions/, a running j
   assert.notEqual(realpathSync(join(w.home, 'pipeline')), before, 'the link moved to a new version folder');
   assert.equal(existsSync(join(w.home, 'pipeline', 'newer-1525.txt')), true);
   assert.equal(existsSync(join(before, 'INSTALLED.json')), true, 'the folder a running process loads from is still there');
+  assert.equal(existsSync(join(before, '.retired')), true, 'and is marked retired for the cleanup');
   assert.equal(await admissionFree(w), true);
 });
 

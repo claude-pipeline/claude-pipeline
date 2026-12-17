@@ -15,7 +15,7 @@ import { EXIT, UsageError, parseCommandArgs } from '../lib/cli.mjs';
 import { installedIdentity, isClean as clean } from '../lib/identity.mjs';
 import { readManifest } from '../lib/installer.mjs';
 import { insideClaudeCode } from '../lib/owner-only.mjs';
-import { expandHome } from '../lib/paths.mjs';
+import { canonicalPath, expandHome, samePath } from '../lib/paths.mjs';
 import { runSchedule } from '../lib/update-schedule.mjs';
 import { SEAM_VARS, isInstalledCopy } from '../lib/seams.mjs';
 import { run as runProcess } from '../lib/proc.mjs';
@@ -166,6 +166,15 @@ async function verifyInstalled({ home, main, env }) {
   }
 }
 
+// The scheduled run's cleanup of retired pipeline-versions/ folders (#1525): the live-work scan is asked only when it can change an answer, and a scan that fails or
+// overruns leaves only the 3-day rule. Only the account's own claude-home (<account home>/.claude): the unattended installer refuses any other home, and so does this (R1-B10).
+async function removeOldVersions({ home, env, accountHome: account }) {
+  if (account && !samePath(canonicalPath(home), canonicalPath(path.join(account, '.claude')))) return { removed: [], kept: [], warnings: [] };
+  const { cleanupVersions } = await import('../lib/installer.mjs');
+  const { scanLiveWork } = await import('../lib/live-work-scan.mjs');
+  return cleanupVersions(home, { scan: () => scanLiveWork({ env, deadlineAt: Date.now() + 30_000 }) });
+}
+
 export async function run(argv, ctx = {}) {
   if (argv[0] === 'schedule') return runSchedule(argv.slice(1), ctx);
   const env = ctx.env ?? process.env;
@@ -188,7 +197,7 @@ export async function run(argv, ctx = {}) {
   }
 
   const home = path.resolve(expandHome(values['claude-home'] || path.join(os.homedir(), '.claude')));
-  if (values.scheduled) return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled } });
+  if (values.scheduled) return runScheduled({ home, env, ctx, say, deps: { mainSha, installedIdentity, relate, performUpdate, verifyInstalled, cleanupVersions: removeOldVersions } });
   const main = mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });
   const before = installedIdentity(home);
 

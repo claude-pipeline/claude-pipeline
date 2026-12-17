@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { run as update, meta } from '../pipeline/commands/update.mjs';
@@ -97,6 +97,59 @@ test('current and unmodified: exit 0, silent, no compare, no install, no notice;
   const u = rig({ relation: { status: 'identical' } });
   assert.equal((await u.go()).silent, true);
   assert.equal(u.status().state, 'current');
+});
+
+// #1525: failure caught = retired pipeline-versions/ folders pile up when the install is usually current (cleanup only after an install) or while GitHub is unreachable.
+test('every scheduled run runs the cleanup of old pipeline versions (also when current, also when main cannot be resolved); a cleanup that throws never changes the outcome', async () => {
+  for (const over of [{ id: pristine(SHA_A) }, { main: { ok: false, reason: 'offline' } }]) {
+    const seen = [];
+    const a = rig(over);
+    const ra = await a.go({ cleanupVersions: async ({ home }) => { seen.push(home); } });
+    assert.deepEqual(seen, [a.home]);
+    const b = rig(over);
+    const rb = await b.go({ cleanupVersions: async () => { throw new Error('disk gone'); } });
+    assert.deepEqual([rb.exitCode, rb.output.action], [ra.exitCode, ra.output.action]);
+  }
+});
+
+// R1-B10: failure caught = a scheduled run pointed at another --claude-home deleting that home's retired folders, which the unattended installer refuses to touch.
+test('the scheduled cleanup removes retired versions only in the account\'s own claude-home', async () => {
+  const world = (home) => {
+    const root = join(home, 'pipeline-versions');
+    for (const name of ['cur', 'old']) {
+      mkdirSync(join(root, name), { recursive: true });
+      writeFileSync(join(root, name, 'INSTALLED.json'), `${JSON.stringify({ folder: name })}\n`);
+    }
+    writeFileSync(join(root, 'old', '.retired'), `${new Date(Date.now() - 9 * 24 * HOUR).toISOString()}\n`);
+    symlinkSync(join(root, 'cur'), join(home, 'pipeline'), process.platform === 'win32' ? 'junction' : 'dir');
+    return root;
+  };
+  const run = async (homeOf) => {
+    const t = rig();
+    const home = homeOf(t);
+    const root = world(home);
+    await update(['--scheduled', '--json', '--claude-home', home], { env: {}, hasClaudeCodeAncestor: () => false, auto: t.auto });
+    return readdirSync(root).sort();
+  };
+  assert.deepEqual(await run((t) => join(t.dir, 'elsewhere')), ['cur', 'old'], 'another home: nothing removed');
+  assert.deepEqual(await run((t) => join(t.auto.accountHome, '.claude')), ['cur'], 'the account\'s own home: the old folder goes');
+});
+
+// R1-S1: failure caught = a removal that fails on every run (permissions) leaving no trace in the scheduled log while retired folders pile up.
+test('a warning from the cleanup of old pipeline versions is logged, and the run\'s outcome is unchanged', async () => {
+  const lines = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  let r;
+  try {
+    const t = rig();
+    const args = ['--scheduled', '--claude-home', t.home];
+    r = await update(args, { env: {}, hasClaudeCodeAncestor: () => false, auto: { ...t.auto, cleanupVersions: async () => ({ removed: [], kept: [], warnings: ['could not remove the old pipeline version /h/pipeline-versions/x: EACCES'] }) } });
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.ok(lines.some((l) => /could not remove the old pipeline version .*EACCES/.test(l)), lines.join(''));
+  assert.equal(r.exitCode, 0);
 });
 
 test('behind: installs with expectInstalled + requireNoLiveReviews, tells the owner "pipeline updated to <sha7> (<PR title>)", status current', async () => {
