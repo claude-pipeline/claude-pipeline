@@ -3590,3 +3590,12 @@ test('PR #1163 R2-B2: a guarded push behind an abbreviated --command, or as the 
   for (const l of [`script --co '${PUSH_G}' /dev/null`, `script --comm='${PUSH_G}' /dev/null`, `script -q --command '${PUSH_G}' /dev/null`, `script -c true -c '${PUSH_G}' /dev/null`, `script -c true --command='${PUSH_G}' /dev/null`]) assert.equal(evaluate(l).decision, 'deny', l);
   for (const l of ["script --co 'git status' /dev/null", "script -c true -c 'git status' /dev/null"]) assert.equal(evaluate(l).decision, 'allow', l);
 });
+
+// #1562: a word the user typed (`constructor`, `__proto__`, `hasOwnProperty`...) was looked up in a plain-object table and found Object.prototype's own value, so a harmless line was
+// refused with "internal error while checking this command (subs.includes is not a function)". Failure caught: a false refusal with a confusing message; each line below reaches a different table.
+test('#1562: a command, gh group or option named like an Object.prototype member is judged, never an internal error', () => {
+  for (const l of ['gh constructor x', 'gh constructor list', 'gh __proto__ list', 'gh hasOwnProperty x', 'constructor x', '__proto__ -c x', 'cp --constructor a b', 'constructor --__proto__ *.md']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
+  }
+});

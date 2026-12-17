@@ -3695,3 +3695,12 @@ test('#1143 R3-B1: a report that filters for the string literal \'import\' is al
     assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
   }
 });
+
+// #1562: a word the user typed (`constructor`, `__proto__`...) was looked up in a plain-object table and found Object.prototype's own value, so a harmless line was refused with
+// "internal error while checking this command (subs.includes is not a function)". Failure caught: a false refusal with a confusing message; each line below reaches a different table.
+test('#1562: a command or gh group named like an Object.prototype member is judged, never an internal error', () => {
+  for (const l of ['gh constructor x', 'gh constructor list', 'gh __proto__ list', 'gh hasOwnProperty x', 'constructor x', 'constructor -c x', '__proto__ -c x', 'cp --constructor a b', 'constructor --__proto__ *.md']) {
+    const v = evaluateBashForFiles(l, { ...LINUX, cwd: '/repo' });
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
+  }
+});
