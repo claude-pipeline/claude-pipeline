@@ -401,9 +401,9 @@ test('codex-review: a rate limit on the history read after Codex answered is wai
 
 test('codex-review: a rate limit on the locked history read inside the final record is waited out outside the locks, not a lost paid answer (#1564)', (t) => {
   // Reads of the PR's triage comment: admission answers, the pre-read after Codex answered uses the last quota and answers, the locked read inside recordRound is rate limited,
-  // the re-read outside the locks waits and answers, the second locked read answers.
+  // the re-read outside the locks is limited too, waits and answers, the second locked read answers (the last entry answers every later read).
   const limit = { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' };
-  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { stdoutJson: [] }, limit, { stdoutJson: [] }, { stdoutJson: [] }] };
+  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { stdoutJson: [] }, limit, limit, { stdoutJson: [] }] };
   const w = world(t, { gh: [...GH, comments] });
   const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '200' } });
   assertExit(r, 0, r.stdout + r.stderr);

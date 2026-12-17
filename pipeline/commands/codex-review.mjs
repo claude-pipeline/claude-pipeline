@@ -24,6 +24,7 @@ import path from 'node:path';
 import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '../lib/cli.mjs';
 import { FINDINGS_SCHEMA_PATH, buildCodexArgs, validateFindings } from '../lib/codex.mjs';
 import { CODEX_TIMEOUT_MS, execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
+import { GhError } from '../lib/proc.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { DEFAULTS } from '../lib/config.mjs';
 import { headSha, revParse } from '../lib/git.mjs';
@@ -77,7 +78,7 @@ export const meta = {
     '    base-only rounds and resolution-only rounds (below) never count toward the cap',
     '  exit 2 {error:stale-history | unpublished-history | history-unreadable} for a COUNTED round, before Codex runs (read again under the final lock): the PR\'s triage comment is the',
     '    published history. stale-history: this copy lacks a published round or owner grant (run `pipeline state show --pr N`); unpublished-history: this copy holds rounds the PR',
-    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes) before the round is recorded',
+    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes) before the round is recorded; the final check under the locks is covered too: a limit there releases the locks, waits outside them within the same cap and runs the check again (up to 3 tries; exit 3 {reason:github, rateLimited:true} when it still fails)',
     '  reviewer: fable (medium/high risk, except medium for size only, or a sensitive path: risk.high_risk_paths, review.arbiter_always_paths) records the round as fableRequired',
     '    (the Fable pass must run: arbiter needed/apply) and gives Codex an attacker\'s brief for the sensitive files; judge otherwise. Once fable, always fable.',
     '    The judge also reviews a medium PR that is medium ONLY for its size (no hard-stop hit of any kind, no sensitive path, base branch = the default branch) unless',
@@ -115,6 +116,8 @@ export { CODEX_TIMEOUT_MS };
 
 // The retry cap of the post-answer pre-read in run() (#334); a test pins that it still covers an 8-minute Retry-After.
 export const POST_ANSWER_RETRY_MS = 10 * 60 * 1000;
+// The runs of recordRound when its locked history read hits a rate limit (#1564); the waits between them share POST_ANSWER_RETRY_MS.
+const RECORD_ATTEMPTS = 3;
 
 // The plan as the command prints it (an unbounded line count, binary, is null).
 const planOutput = (p) => ({
@@ -327,18 +330,23 @@ export const run = guarded(async (argv, ctx) => {
 
   // #334: Codex has answered (paid, minutes long) and recordRound reads the PR's triage comment under its locks. A rate limit on that one read must not lose the answer
   // (exit 3, nothing written), so the same read is made here first, where waiting is harmless: the route lock's waiters give up after 15 s, so no wait ever happens under a lock.
-  // Any error is swallowed: the locked check inside recordRound still decides, and fails closed as before. Same rounds as checkPublished checks (not base-only, not resolution-only).
+  // Any error of this first read is swallowed: the locked check inside recordRound still decides, and fails closed as before. Same rounds as checkPublished checks (not base-only, not resolution-only).
+  // #1564: the locked read is a fresh one, so a limit that starts between the two reads (or a quota the first read just used up) still reaches it. recordRound then fails with rateLimited, having released its locks;
+  // the read is made again through the SAME retrying client (one cumulative cap: the wait, outside every lock) and recordRound runs again with the same validated findings, re-checking everything fresh
+  // (round order, the route.json compare-and-swap, cap, base, published history, head). The gate only re-copies the attempt's files and afterSave runs only after a save, so a repeat is safe. At most
+  // RECORD_ATTEMPTS runs; when the cap is spent or another error comes, it surfaces as exit 3 (a GitHub error) or as it was thrown.
   // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes (gh-retry's 8-attempt limit). codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
-  if (!baseOnly && !resolutionOnly) {
+  const waitGh = !baseOnly && !resolutionOnly ? createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } }) : null;
+  const readHistory = () => waitGh.retrying(() => readPublished(waitGh, pr));
+  if (waitGh !== null) {
     try {
-      const gh = createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } });
-      gh.retrying(() => readPublished(gh, pr));
+      readHistory();
     } catch { /* the locked read in recordRound decides */ }
   }
 
   // The round is recorded only while route.json still holds this attempt (compare-and-swap under the review lock): else exit 2 superseded and nothing is written.
   let pendingRoute;
-  const { items, state, grantUsed } = await recordRound({
+  const record = () => recordRound({
     adm, findings, roundFields: {
       codexModel: model, ...(promptSha256 === undefined ? {} : { promptSha256 }),
       ...(plan === null ? {} : { effort }),
@@ -355,6 +363,22 @@ export const run = guarded(async (argv, ctx) => {
       afterSave: () => writeFinalRoute(root, round, pendingRoute, { evidence: 'none', outcome: 'recorded' }),
     }),
   });
+  let recorded;
+  for (let tries = 1; ; tries += 1) {
+    try {
+      recorded = await record();
+      break;
+    } catch (err) {
+      if (waitGh === null || !(err instanceof Fail) || err.output?.rateLimited !== true || tries >= RECORD_ATTEMPTS) throw err;
+      try {
+        readHistory(); // the wait, outside every lock; the retrier gives up at the cap
+      } catch (waitErr) {
+        if (waitErr instanceof GhError) throw unavailable('github', { error: 'unavailable', message: waitErr.message });
+        throw waitErr;
+      }
+    }
+  }
+  const { items, state, grantUsed } = recorded;
   // Codex answered: the PR is no longer waiting for it and its last outage is over (best effort).
   const warnings = baseOnly ? [] : await noteCodexAnswered({ pr, repo: repoSlug, env: ctx.env });
 
