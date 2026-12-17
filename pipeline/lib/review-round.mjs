@@ -73,7 +73,7 @@ export const decisionsPublished = ({ gh, pr, state }) => {
   try {
     return decisionsArePublished({ gh, pr, state });
   } catch (err) {
-    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message });
+    if (err instanceof GhError) throw unavailable('github', { error: 'unavailable', message: err.message, ...(isRateLimited(err) ? { rateLimited: true } : {}) }); // (rateLimited: as checkPublished, #1564)
     throw err;
   }
 };
