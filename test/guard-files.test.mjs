@@ -2328,6 +2328,8 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
     `echo 'a b' | ls ${S} -lt`,
     // R2-B1: a lister named by its absolute path in a system bin folder is the same lister
     `/bin/ls ${S} -lt`, `/usr/bin/ls ${S} -lt`,
+    // cp #1554: the same on a mixed line (a git stage too), which is not lister-only and so reaches mayEvaluateOperator's own bare-name check
+    `git log | /bin/ls ${S} -lt`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     `git x; test 1 -lt; ls ${S}`, `git x; test 1 -lt\nls ${S}`, `git x; [ 1 -lt ]; ls ${S}`, `git x; [ 1 -lt\nls ${S}`, `git x; [[ 1 -lt ]]; ls ${S}`,
