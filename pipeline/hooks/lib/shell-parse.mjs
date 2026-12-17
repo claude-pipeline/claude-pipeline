@@ -11,6 +11,7 @@
 // non-enumerable `feeds`; scriptFeedsOf turns it into script-file records for the callers.
 
 import { sqlShellEscapes, sqlFamilyOf, sqlClientPlan, SQL_CLIENT_NAMES, SQL_RC_MENTION } from './sql-clients.mjs';
+import { posix } from 'node:path';
 const MAX_COMMANDS = 500;
 // (#352 R22-F1: a named-descriptor word `{fd}` before a redirect operator; bash >= 4.3 also takes an array element (`{a[0]}>f` assigns the number to a[0]), any subscript: a nested one too (`{a[b[0]]}`, R23-B1))
 const FD_NAME_WORD = /^\{([A-Za-z_]\w*)(?:\[.*\])?\}$/s; // (s: a subscript may hold a newline, inside a substitution: R24-B1)
@@ -18,7 +19,7 @@ const FD_NAME_WORD = /^\{([A-Za-z_]\w*)(?:\[.*\])?\}$/s; // (s: a subscript may 
 // continuations are removed, as the shell removes them before it reads the word (`{a\<newline>['0']}>f`, R24-F1))
 const FD_SUB_RAW = /^\{[A-Za-z_]\w*\[.*\]\}$/s;
 const MAX_NEST = 200; // in-place nesting of $( ), ( ), <( ) before we give up on the line
-const MAX_WORK = 8_000_000; // total characters lexed across all recursive parses
+export const MAX_WORK = 8_000_000; // total characters lexed across all recursive parses
 const HARD_MAX_DEPTH = 50;
 const ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/;
 // the counter (ctx.ctl) each construct kind of ctlOpen raises: in a loop, a function body, an if / case branch
@@ -50,7 +51,10 @@ const MAX_QUALIFIER_CHARS = 65_536; // characters of those code strings, togethe
 const PS_ENV_RE = /^\$env:([A-Za-z_][A-Za-z0-9_]*)(=?)([\s\S]*)$/i;
 const MAX_BRACE_WORK = 20_000; // brace-expansion results across one line; beyond it words stay unexpanded and the parse is flagged truncated
 const BRACE_CAP = 64; // results of one brace expression; beyond it we keep the first ones and set `truncated`
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ash', 'ksh', 'ksh93', 'mksh', 'pdksh', 'yash', 'rbash', 'fish', 'csh', 'tcsh']);
+export const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ash', 'ksh', 'ksh93', 'mksh', 'pdksh', 'yash', 'rbash', 'fish', 'csh', 'tcsh']);
+// The command names interpretWords reads what they start under (find -exec, tmux runners, watch, trap, eval, cmd / PowerShell launchers, the SQL clients ...), only under the LITERAL name: a name held in a variable hides it.
+// Keep in step with the name branches of interpretWords (the files policy refuses such a name as a variable command word).
+export const NAME_DISPATCHED = new Set(['find', 'tmux', 'watch', 'trap', 'eval', 'source', '.', 'cmd', 'pwsh', 'powershell', 'iex', 'invoke-expression', 'start', 'start-process', 'saps', ...SQL_CLIENT_NAMES]);
 const TMUX_RUNNERS = new Set(['new-session', 'new', 'new-window', 'neww', 'split-window', 'splitw', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw', 'run-shell', 'run', 'pipe-pane', 'pipep', 'display-popup', 'popup', 'if-shell', 'if']);
 const TMUX_KEY_RE = /^(Enter|Space|Tab|Escape|BSpace|Up|Down|Left|Right|Home|End|PageUp|PageDown|[CMS]-.+|F[0-9]+|KP.+)$/;
 const PS_START_VALUED = ['workingdirectory', 'verb', 'windowstyle', 'redirectstandardinput', 'redirectstandardoutput', 'redirectstandarderror', 'credential', 'environment'];
@@ -61,7 +65,8 @@ const ANSI_C = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\
 
 const isSpace = (c) => c === ' ' || c === '\t' || c === '\r';
 // Why: zsh EQUALS expansion: a command word `=git` runs the `git` found on PATH, so it names the same command (`=` alone and `==x` are ordinary words).
-const base = (w) => String(w).split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, '');
+// (the last segment is cut by position: a 200 kB word of separators is not split into 200 000 pieces, and this runs on a word many times)
+const base = (w) => { const s = String(w); return s.slice(Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')) + 1).toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '').replace(/^=(?=[^=(~])/, ''); };
 
 // The name hooks should compare against: basename, lowercased, without .exe/.cmd/.bat/.com.
 // Handles /usr/bin/git, C:\Git\bin\Git.EXE and .\git.exe alike.
@@ -245,6 +250,14 @@ const envLong = (name) => (ENV_LONG.includes(name) ? name : (ENV_LONG.filter((o)
 // `coproc exit 1`: a child; `time`, `builtin`, `noglob`) may leave no shell either: `wrapped` / `spawn` are no current-shell exit. A `coproc { exit 1; }` group is judged by its level (git-policy settle: `co`).
 // One rule for the files guard (cd narrowing) and the git guard (settle, orExits, the group proof exitFollows, the snapshot restore).
 export const plainExit = (c) => c.argv[0] === 'exit' && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && /^\d{1,3}$/.test(c.argv[1])));
+// A plain `continue` / `break` (alone or with the literal count 1, no wrapper / child / redirect, as plainExit): inside the body of a loop it leaves that body just as a plain exit does, the rest of the body is not reached.
+// `continue 2` / `break 2` end an OUTER loop's turn and prove nothing here.
+const plainJump = (c) => (c.argv[0] === 'continue' || c.argv[0] === 'break') && c.wrapped !== true && c.spawn !== true && (c.redirects ?? []).length === 0 && (c.argv.length === 1 || (c.argv.length === 2 && c.argv[1] === '1'));
+// The ONE "leaves the body" rule: a plain exit, or (loops: the `loops` marks of a change made directly in a loop body, undefined elsewhere; ownUp: the level (cmds.loopUps) that loop's own commands are at) a plain continue / break of that same loop, in a command that is no function or trap body
+// and in no subshell, substitution, `bash -c` text, process substitution, coproc or pipeline stage of its own between that level and itself (Bash 5 resets the loop state there: the jump only reports an error and the shell goes on).
+// (`return` is no part of it: a text that defines a function is a hazard to the git guard, which forgets what it knows at every command of it. The plain `|| continue` / `|| break` form; `|| { echo no >&2; continue; }` is the git guard's leaveGroupEnd, #699, which asks plainLeave of the group's last command.)
+export const plainLeave = (c, loops, ownUp) => plainExit(c) || (loops !== undefined && plainJump(c) && c.ctl?.loop === true && c.ctl.fn !== true && c.ctl.trap !== true && c.loops?.length === loops.length && c.loops.every((l, i) => l === loops[i])
+  && ownUp !== undefined && (c.up ?? []).slice(ownUp.length).every((u) => u.kind !== 'sub' && u.co !== true && !u.proc && u.sep !== '|'));
 // The shape events of a command list (see simpleCommands), by `at`: Map at -> [event].
 export function shapeAt(shape) {
   const evAt = new Map();
@@ -365,9 +378,19 @@ function unwrapEnv(argv) {
       i += step;
       continue;
     }
-    const kv = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(t);
-    if (!kv) break;
-    setEnv(env, kv[1], kv[2]);
+    // (#1074: real env takes EVERY word holding `=` before the program as a setting, whatever its name: `env a.b=1 git push` runs git. Only a name that can
+    // be a variable is recorded; an odd one (`a.b`, `X%%`, empty) is consumed and the words after it are still judged.)
+    const eq = t.indexOf('=');
+    if (eq < 0) break;
+    const name = t.slice(0, eq);
+    // (R1-B1/F1: a word the shell rewrites before env sees it is no setting by its written text. A `$` or backtick before the `=` (`${X:=git}`, `$A=1`, `$(x)=1`) is a run-time word: stop there as the
+    // base did, the head stays run-time. zsh `=git` is the path of git: stop there too (commandName reads it as git), and also read it as a literal empty-name setting, `env =1 git push`.)
+    if (/[$`]/.test(name)) break;
+    if (EQUALS_WORD.test(t)) {
+      if (i + 1 < a.length) alts.push(['env', ...a.slice(i + 1)]);
+      break;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) setEnv(env, name, t.slice(eq + 1));
     i++;
   }
   const out = rest(a, i, env);
@@ -389,10 +412,35 @@ function unwrapCommand(argv) {
 
 const shellCmd = (script) => ({ argv: ['sh', '-c', script], env: {} });
 
+// (#963) the directory sudo's -D DIR / -DDIR / --chdir DIR / --chdir=DIR names, read the way skipOpts steps over the options (the last one wins): a string, or null when no word names it or the shell expands the word before sudo starts (a glob, a brace list, a leading ~): which directory that is stays unknown, as it always was
+function sudoChdir(argv, end, shortVal, longVal) {
+  let dir = null;
+  for (let i = 1; i < end; i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const name = eq < 0 ? t : t.slice(0, eq);
+      if (name === '--chdir') dir = eq >= 0 ? t.slice(eq + 1) : argv[i + 1] ?? null;
+      if (eq < 0 && longVal.includes(t)) i++;
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      if (!shortVal.includes(t[k])) continue;
+      const glued = t.slice(k + 1);
+      if (t[k] === 'D') dir = glued !== '' ? glued : argv[i + 1] ?? null;
+      if (glued === '') i++;
+      break;
+    }
+  }
+  return dir === '' || /[*?[{]|^~/.test(dir) ? null : dir;
+}
+
 function unwrapSudo(shortVal, longVal) {
   return (argv) => {
     const seen = new Set();
     let i = skipOpts(argv, 1, shortVal, longVal, seen);
+    const optEnd = i;
     const env = {};
     for (; i < argv.length; i++) {
       const kv = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(argv[i]);
@@ -400,10 +448,10 @@ function unwrapSudo(shortVal, longVal) {
       setEnv(env, kv[1], kv[2]);
     }
     if (i >= argv.length) return null;
-    const moved = seen.has('D') || seen.has('--chdir'); // (sudo -D DIR / --chdir: runs the command in DIR, not worked out here: unknown)
+    const moved = seen.has('D') || seen.has('--chdir'); // (sudo -D DIR / --chdir: runs the command in DIR; unknown (null) when no word names it)
     // sudo -s / -i 'string': the string runs through a shell (`sh -c`), it is not a program name
     const out = seen.has('s') || seen.has('i') || seen.has('--shell') || seen.has('--login') ? { argv: ['sh', '-c', argv.slice(i).join(' ')], env } : rest(argv, i, env);
-    if (out && moved) Object.defineProperty(out, 'chdir', { value: null, enumerable: false });
+    if (out && moved) Object.defineProperty(out, 'chdir', { value: sudoChdir(argv, optEnd, shortVal, longVal), enumerable: false });
     return out;
   };
 }
@@ -478,14 +526,25 @@ function unwrapTaskset(argv) {
 }
 
 // script -c 'string' [file]  (util-linux)  /  script [-q] file cmd...  (BSD, macOS)
+// (#990) util-linux also reads `script [options] [file] -- command...`: the words after the `--` are the command, where the BSD reading above takes the first of them for the typescript file
+// (`script -- git push origin main` judged a command named `push`). Both readings are judged: the util-linux one is an `alts` child (see unwrapEnv), the only one when the BSD one has no command left.
+// (#1004) a -c / --command after the first operand (BSD's typescript file) is the child's (`script -q /dev/null git -c k=v push`): the BSD child is the command, util-linux's `sh -c TEXT` an `alts` child; before the file it is util-linux's alone.
 function unwrapScript(argv) {
-  for (let i = 1; i < argv.length; i++) {
-    const t = argv[i];
-    if (t === '--command') return argv[i + 1] === undefined ? null : shellCmd(argv[i + 1]);
-    if (t.startsWith('--command=')) return shellCmd(t.slice('--command='.length));
-    if (/^-[A-Za-z]*c$/.test(t)) return argv[i + 1] === undefined ? null : shellCmd(argv[i + 1]);
-  }
-  return rest(argv, skipOpts(argv, 1, 't') + 1); // + the typescript file
+  const ul = scriptUtilLinux(argv);
+  const dash = ul.dash; // (a -c / --command after script's own `--` is the child's: `script -- git -c k=v push`)
+  const file = skipOpts(argv, 1, 't'); // BSD's typescript file
+  // (#1029 `-qc"git status"`: c in a short-option cluster takes the rest of the word; R1-B3 / B5: the -c is the one util-linux's own walk finds, past the values its options consume: `--log-out -capture.log -c date`, `-qctsc /dev/null`)
+  const at = ul.cmd ? ul.cmd.at : -1, text = ul.cmd?.text;
+  if (at >= 0 && at < file) return text === undefined ? null : shellCmd(text);
+  const out = scriptLongOpt(argv) ? null : rest(argv, file + 1); // + the typescript file (#1028: a line with a literal util-linux long option has no BSD reading, as scriptOutputs reads it)
+  const alts = [];
+  if (at >= 0 && text !== undefined) alts.push(shellCmd(text).argv);
+  const afterDashes = scriptCommandAfterDashes(argv);
+  if (afterDashes !== null) alts.push(afterDashes);
+  if (!alts.length) return out;
+  const first = out ?? { argv: alts.shift(), env: {} };
+  if (alts.length) Object.defineProperty(first, 'alts', { value: alts, enumerable: false });
+  return first;
 }
 
 // screen [opts] cmd args  /  screen -X stuff 'string'
@@ -500,10 +559,19 @@ function unwrapScreen(argv) {
 }
 
 // GNU parallel [opts] template ::: args  — the template is a shell command line; {} stands for an argument
-function unwrapParallel(argv) {
+const parallelTemplate = (argv) => {
   const i = skipOpts(argv, 1, 'jNnSaIdLmsTEUCwoteqXr', ['--jobs', '--sshlogin', '--arg-file', '--delimiter', '--max-args', '--header', '--colsep']);
   const sep = argv.findIndex((w, k) => k >= i && /^::::?$/.test(w));
-  const template = argv.slice(i, sep < 0 ? argv.length : sep);
+  return { template: argv.slice(i, sep < 0 ? argv.length : sep), sep };
+};
+// the words a GNU parallel line runs, as written (replacement strings not yet filled in), transparent wrappers unwrapped: [] when it names no command (the live-database guard reads the program from them)
+export function parallelProgram(argv) {
+  let a = parallelTemplate(argv).template;
+  for (let guard = 0; guard < 32 && a.length; guard++) { const un = unwrap(a); if (!un) break; a = un.argv; }
+  return a;
+}
+function unwrapParallel(argv) {
+  const { template, sep } = parallelTemplate(argv);
   if (!template.length) return null;
   const args = sep < 0 ? [] : argv.slice(sep + 1);
   const text = template.join(' ');
@@ -519,13 +587,45 @@ function unwrapWsl(argv) {
 }
 
 // npx / bunx / pnpx [opts] cmd args, `-c 'string'`; npm|pnpm|yarn exec|dlx|x [opts] cmd args
-function unwrapPackageRunner(argv, fromIndex) {
-  for (let k = fromIndex; k < argv.length; k++) {
-    const t = argv[k];
-    if (t === '--call' || t === '-c') return argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]);
-    if (t.startsWith('--call=')) return shellCmd(t.slice('--call='.length));
-  }
-  return rest(argv, skipOpts(argv, fromIndex, 'p', ['--package', '--prefix', '--workspace', '--registry', '--cache']));
+// (#920) `shell` names a runner that also runs a STRING through a shell, an extra reading judged next to the one above ('pnpm': `-c` / `--shell-mode` is a boolean flag among pnpm's own options, and the command words, joined by single
+// spaces, run with `sh -c`; 'yarn': `yarn exec` (yarn 2+) parses its first word as shell text). The guard cannot tell the manager's version, so the reading is ADDED, never swapped for the other one.
+const SHELL_MODE_FLAG = (t) => t === '-c' || t === '--shell-mode' || (t.startsWith('--shell-mode=') && !/^(?:false|0|)$/i.test(t.slice('--shell-mode='.length)));
+function unwrapPackageRunner(argv, fromIndex, shell = null) {
+  const LONG_VAL = ['--package', '--prefix', '--workspace', '--registry', '--cache'];
+  const EITHER = ['--logs-dir', '--cache-dir', '--store-dir']; // a value word for the runner that knows the option, a boolean (the next word is the command) for the one that does not: npm / npx know --logs-dir, pnpm the other two
+  const at = skipOpts(argv, fromIndex, 'p', [...LONG_VAL, ...EITHER]);
+  // (R1-F1) both readings of each of the three: every place the command can start is judged (more readings, never fewer), the reading that skips them all stays the main one
+  // (#1059) a -c / --call is the runner's only where some reading of its own options reaches it as an option, before the command word (`npx git -c k=v push`: git's own -c); the text after it is shell text and ends that reading
+  const starts = new Set();
+  const calls = [];
+  const seenAt = new Set();
+  const walk = (i) => {
+    if (seenAt.has(i)) return;
+    seenAt.add(i);
+    if (argv[i] === '--call' || argv[i] === '-c' || argv[i]?.startsWith('--call=')) { calls.push(i); return; }
+    if (EITHER.includes(argv[i])) { walk(i + 1); walk(i + 2); return; }
+    const j = argv[i] === undefined ? i : skipOpts([argv[i]], 0, 'p', LONG_VAL) + i;
+    if (j === i || argv[i] === '--') { if (j < argv.length) starts.add(j); } else walk(j);
+  };
+  walk(fromIndex);
+  const callText = (k) => (argv[k].startsWith('--call=') ? shellCmd(argv[k].slice('--call='.length)) : argv[k + 1] === undefined ? null : shellCmd(argv[k + 1]));
+  const reads = calls.sort((x, y) => x - y).map(callText);
+  if (!calls.length || starts.has(at)) reads.push(rest(argv, at));
+  starts.delete(at);
+  reads.push(...[...starts].sort((x, y) => y - x).map((st) => rest(argv, st)));
+  // (#1059) the first -c / --call anywhere was the runner's call before this fix, so it stays one more reading when the walk did not reach it as an option (an npx that reads its flags anywhere: `npx playwright test -c f.sh`): the command stays the main one
+  const anyCall = argv.findIndex((w, k) => k >= fromIndex && (w === '--call' || w === '-c' || w.startsWith('--call=')));
+  if (anyCall >= 0 && !calls.includes(anyCall)) reads.push(callText(anyCall));
+  const live = reads.filter(Boolean);
+  let main = live.shift() ?? null;
+  if (main && live.length) Object.defineProperty(main, 'alts', { value: [...(main.alts ?? []), ...live.map((o) => o.argv)], enumerable: false, configurable: true });
+  let text = null;
+  if (shell === 'pnpm') { if (at < argv.length && argv.slice(fromIndex, at).some(SHELL_MODE_FLAG)) text = argv.slice(at).join(' '); } else if (shell === 'yarn') text = argv[at] ?? null;
+  if (text === null || text === '') return main;
+  if (!main) return shellCmd(text);
+  const alts = [...(main.alts ?? []), shellCmd(text).argv];
+  Object.defineProperty(main, 'alts', { value: alts, enumerable: false, configurable: true });
+  return main;
 }
 // `playwright test` options: its config is the word `-c FILE`, `--config FILE` or `--config=FILE`. A word that is a config option or could be one but cannot be named (a cluster holding c, an attached `-cFILE`, a
 // config option with no file) gives null. Playwright uses the LAST config, so `loose` marks a line whose config is not exactly one literal file (several config options, or another word that expands: it may hold one,
@@ -557,7 +657,7 @@ const unwrapNpx = (argv, trust) => {
   if (cfg && r && r.argv[0] !== 'playwright') return { ...r, alts: [argv.slice(1)] };
   return cfg && !r ? rest(argv, 1) : r;
 };
-const runnerAt = (subs) => (argv) => (subs.includes(argv[1]) ? unwrapPackageRunner(argv, 2) : null);
+const runnerAt = (subs, shellOf = () => null) => (argv) => (subs.includes(argv[1]) ? unwrapPackageRunner(argv, 2, shellOf(argv[1])) : null);
 
 const WRAPPERS = {
   env: unwrapEnv,
@@ -571,10 +671,10 @@ const WRAPPERS = {
   wsl: unwrapWsl,
   npx: unwrapNpx,
   bunx: (argv) => unwrapPackageRunner(argv, 1),
-  pnpx: (argv) => unwrapPackageRunner(argv, 1),
+  pnpx: (argv) => unwrapPackageRunner(argv, 1, 'pnpm'),
   npm: runnerAt(['exec', 'x']),
-  pnpm: runnerAt(['exec', 'dlx']),
-  yarn: runnerAt(['exec', 'dlx']),
+  pnpm: runnerAt(['exec', 'dlx'], () => 'pnpm'),
+  yarn: runnerAt(['exec', 'dlx'], (sub) => (sub === 'exec' ? 'yarn' : null)),
   command: unwrapCommand,
   builtin: plain(),
   noglob: plain(), // (zsh precommand modifiers: `noglob read k` runs read; #56 Fable review of 2edea61)
@@ -597,6 +697,423 @@ const WRAPPERS = {
   caffeinate: plain('tw'),
   busybox: plain(),
 };
+// ---- #902: the files a wrapper itself writes (its log, timing report, lock file) -----------------------------------------------------------------------------------
+// The parser unwraps a wrapper and judges only the command inside it, so a file the wrapper opens for itself was never judged: `script -q <protected file> ls` is `ls` to the guards. Each wrapper's output words are recorded as
+// `cmd.wrapperOuts` ([{ target, wrapper, chdir, dyn?, tty?, pty? }], not enumerable and NOT in `cmd.redirects`: git-policy reads `redirects` in ~28 places that must keep their verdicts). A target is a word, judged by the guards
+// like the target of a `>`: we cannot tell BSD from util-linux `script` by name, so every reading's candidates are listed (more readings, never fewer). `chdir` is the directory change that came BEFORE the wrapper (its own -C
+// applies after): the log lands where the wrapper starts. `dyn`: a name only known at run time (screen's `screenlog.%n`). `tty`: written only when stdout is a terminal (nohup.out); `pty`: a pty-giving wrapper stood before it.
+// Platform facts (macOS, 11-28): `script -q F -- cmd` fails on macOS but still creates F; stock macOS `screen` has no -Logfile; `/usr/bin/time` has no --output / -f; `nohup` writes nohup.out only under a pty.
+
+// util-linux `script [options] [file] [-- command [argument...]]`: getopt_long with permutation. The long options are its own (an unambiguous prefix is read as the option); 0: no value, 1: a value that is no file,
+// 2: a file the wrapper writes, 3: an optional attached file. `ops`: the operands before a `--` (the words after it are the COMMAND, never operands), `logs`: every file option's value, `dash`: where the `--` stands (-1: none).
+const SCRIPT_UL_LONG = { append: 0, command: 1, echo: 1, return: 0, flush: 0, force: 0, 'log-io': 2, 'log-in': 2, 'log-out': 2, 'log-timing': 2, 'logging-format': 1, 'output-limit': 1, quiet: 0, timing: 3, version: 0, help: 0 };
+function scriptUtilLinux(argv) {
+  const ops = [];
+  const logs = [];
+  let dash = -1;
+  let cmd = null; // (R1-B3 / B5; R2-B2) the LAST -c / --command (getopt keeps the last): { at: the word, text: its value }, found by this walk so the value a preceding option consumed (`--log-out -capture.log`) is never read as one
+  let outLog = false; // (R3-B2) an out / in log option (-O / -I / -B, --log-out / --log-in / --log-io): util-linux then opens no default `typescript`; a timing-only log leaves it
+  let early = false; // (R2-B3) -h / -V / --help / --version (or an unambiguous prefix): util-linux prints and exits before it opens any file
+  let valid = true; // (#1001) false: a short option util-linux does not have (`-lT`): it refuses to run, so this reading writes no file
+  for (let i = 1; i < argv.length; i++) {
+    const t = argv[i];
+    if (t.length < 2 || t[0] !== '-') { ops.push(t); continue; }
+    if (t === '--') { dash = i; break; }
+    if (t[1] === '-') {
+      const eq = t.indexOf('=');
+      const name = eq < 0 ? t.slice(2) : t.slice(2, eq);
+      const kinds = Object.hasOwn(SCRIPT_UL_LONG, name) ? [SCRIPT_UL_LONG[name]] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name)).map((n) => SCRIPT_UL_LONG[n]);
+      const names = Object.hasOwn(SCRIPT_UL_LONG, name) ? [name] : Object.keys(SCRIPT_UL_LONG).filter((n) => n.startsWith(name));
+      if (names.length === 1 && (names[0] === 'help' || names[0] === 'version') && valid) early = true;
+      if (names.length === 1 && ['log-io', 'log-in', 'log-out'].includes(names[0])) outLog = true;
+      if (kinds.includes(3) && eq >= 0) logs.push(t.slice(eq + 1));
+      if (kinds.some((k) => k === 1 || k === 2)) {
+        const at = i;
+        const v = eq >= 0 ? t.slice(eq + 1) : argv[++i];
+        if (names.length === 1 && names[0] === 'command') cmd = { at, text: v };
+        if (kinds.includes(2) && v !== undefined) logs.push(v);
+      }
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      const c = t[k];
+      if ('cEmo'.includes(c)) { if (c === 'c') cmd = { at: i, text: k === t.length - 1 ? argv[i + 1] : t.slice(k + 1) }; if (k === t.length - 1) i++; break; }
+      if ('OIB'.includes(c)) outLog = true;
+      if ('OIBT'.includes(c)) { const v = k === t.length - 1 ? argv[++i] : t.slice(k + 1); if (v !== undefined) logs.push(v); break; }
+      if (c === 't') { if (k < t.length - 1) logs.push(t.slice(k + 1)); break; }
+      if ((c === 'h' || c === 'V') && valid) early = true;
+      if (!'aefqVh'.includes(c)) { if (hasExpansion(c)) break; valid = false; } // (R1-B2: an expansion in the cluster is an unknown, not a proven bad letter; a literal unknown letter makes util-linux refuse, the rest of the cluster is still read for a -c)
+    }
+  }
+  return { ops, logs: valid ? logs : [], dash, valid, cmd, early, outLog };
+}
+// (#1028) a literal long option among script's leading options: BSD script has none, so the line is util-linux's alone. A `--` word holding an expansion is no literal option (#1009): it may expand to nothing or to a short one.
+function scriptLongOpt(argv) {
+  let i = 1;
+  while (i < argv.length) {
+    const t = argv[i];
+    if (t === '--' || t.length < 2 || t[0] !== '-') return false;
+    if (t[1] === '-') { if (hasExpansion(t.split('=')[0])) { i++; continue; } return true; } // (R1-B4: only the option NAME decides, `--command="echo $HOME"` is a literal option)
+    let step = 1;
+    for (let k = 1; k < t.length; k++) if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) step = 2; break; }
+    i += step;
+  }
+  return false;
+}
+function scriptOutputs(argv) {
+  const out = [];
+  { // BSD / macOS: script [-adeFkpqr] [-t time] [-T fmt] [file [command ...]]: the first word that is no option is the file, every later word is the child's (its own -c or input file is never an output). (BSD script has no long options: each reading ends at a literal one it reaches, so a line with a literal long option among its leading options has no BSD file; R9-B1: no whole-line precheck, the variable-name reading may reach the file before the long option)
+    // A worklist over (word index, help) states, each walked once (#1166: a fork per ambiguous word, each recursing AND continuing, grew with the Fibonacci numbers). Each word is read as an option of a reading; a trailing t / T / c after an expansion has two readings (R6-B1 / R7-B1):
+    // the option's value is the next word (continue at i + 2), or the letter is part of a variable name and the next word is read as an option again (continue at i + 1; that word stays a transcript candidate). A reading ends at the file position.
+    const nodes = new Map();
+    const stack = [[1, false]];
+    const fileWords = (j) => { // (a run-time word may expand to an option or to nothing: the word after it may be the file)
+      if (j >= argv.length) return ['typescript'];
+      const w = [argv[j]];
+      for (let m = j; hasExpansion(argv[m]) && m + 1 < argv.length; m++) w.push(argv[m + 1]);
+      return w;
+    };
+    while (stack.length) {
+      const [i, help] = stack.pop(); // (R3-B1: help is -h / -V among the LEADING options of this reading: BSD has neither (an illegal option, it runs nothing and writes nothing), a -h after the file is the child's own; R4-B1: -O / -I / -B (util-linux log options) are illegal to BSD the same way, so `-O/tmp/session.log` never reaches the default `typescript`)
+      const key = i + ':' + help;
+      if (nodes.has(key)) continue;
+      const node = { i, kids: [], cand: undefined, outs: [] };
+      nodes.set(key, node);
+      const t = argv[i];
+      if (t === '--') { node.outs = help ? [] : fileWords(i + 1); continue; }
+      if (t === undefined || t.length < 2 || t[0] !== '-') { node.outs = help ? [] : fileWords(i); continue; }
+      if (t[1] === '-') { // (#1009: a `--` word holding an expansion keeps the BSD reading; the word after it is one more candidate, it may be that option's value; a literal long option ends a reading that reaches it: BSD has none)
+        if (!hasExpansion(t.split('=')[0])) continue;
+        if (argv[i + 1] !== undefined) node.cand = argv[i + 1];
+        node.kids.push(i + 1 + ':' + help);
+        stack.push([i + 1, help]);
+        continue;
+      }
+      let step = 1;
+      let h = help;
+      let fork = false;
+      let seenExp = false; // (R5-B1: the letters after an expansion may be a variable name, no options; the t / T / c step below still reads them)
+      for (let k = 1; k < t.length; k++) { if (hasExpansion(t[k])) seenExp = true; if (!seenExp && 'hVOIB'.includes(t[k])) h = true; if (t[k] === 't' || t[k] === 'T' || t[k] === 'c') { if (k === t.length - 1) { step = 2; fork = seenExp && argv[i + 1] !== undefined; } break; } } // (-c: util-linux's command word, never the file)
+      if (fork) { node.cand = argv[i + 1]; node.kids.push(i + 1 + ':' + h); stack.push([i + 1, h]); }
+      node.kids.push(i + step + ':' + h);
+      stack.push([i + step, h]); // (popped first: the reading with the option value is walked before the variable-name one)
+    }
+    const live = new Map(); // a state is live when some reading from it reaches the file position without a help letter; the walk only moves right, so the highest index first sees its successors
+    for (const [key, n] of [...nodes].sort((x, y) => y[1].i - x[1].i)) live.set(key, n.kids.length ? n.kids.some((k) => live.get(k)) : n.outs.length > 0);
+    let first = true;
+    for (const [key, n] of nodes) if (!n.kids.length && live.get(key)) { for (const o of n.outs) if (first || !out.includes(o)) out.push(o); first = false; }
+    for (const [key, n] of nodes) if (n.cand !== undefined && live.get(key) && !out.includes(n.cand)) out.push(n.cand);
+  }
+
+  { // util-linux: its file options are outputs whatever stands around them; the operand (or the default name `typescript`) only when at most one is left (it refuses more: nothing is written)
+    const ul = scriptUtilLinux(argv);
+    if (!ul.early) { // (R2-B3: help / version exit before any file is opened; R3-B1: only this reading, a child's -h is no help)
+      out.push(...ul.logs);
+      if (ul.valid && ul.ops.length <= 1 && (ul.ops.length === 1 || !ul.outLog)) out.push(ul.ops[0] ?? 'typescript'); // (R3-B2: no default name beside an out / in log)
+    }
+  }
+  return out;
+}
+// the util-linux reading of `script [options] [file] -- command...` as a command of its own (#990): the words after the `--` run, when at most one operand stands before it
+function scriptCommandAfterDashes(argv) {
+  const ul = scriptUtilLinux(argv);
+  return ul.dash >= 0 && ul.ops.length <= 1 && ul.dash + 1 < argv.length ? argv.slice(ul.dash + 1) : null;
+}
+const TIME_LONG_NOVAL = ['append', 'portability', 'verbose', 'quiet', 'help', 'version'];
+function timeOutputs(argv) {
+  const out = [];
+  for (let i = 1; i < argv.length; i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    const dyn = hasExpansion(t);
+    if (t.length < 2 || t[0] !== '-') {
+      if (!dyn) break;
+      if (argv[i + 1] !== undefined) out.push(argv[i + 1]); // (a run-time word may be an option that takes the next word)
+      continue;
+    }
+    if (t[1] === '-') {
+      const eq = t.indexOf('=');
+      const name = eq < 0 ? t.slice(2) : t.slice(2, eq);
+      if (name !== '' && 'output'.startsWith(name)) { const v = eq >= 0 ? t.slice(eq + 1) : argv[++i]; if (v !== undefined) out.push(v); }
+      else if (name !== '' && 'format'.startsWith(name)) { if (eq < 0) i++; }
+      else if (TIME_LONG_NOVAL.some((n) => n.startsWith(name))) { /* no value */ }
+      else if (eq < 0 && argv[i + 1] !== undefined) out.push(argv[i + 1]); // (an option not known: it may take the next word)
+    } else {
+      for (let k = 1; k < t.length; k++) { // (getopt, left to right: `f` and `o` each take the rest of the word, else the next; only `o`'s value is a file, so `-fo X` is a format "o")
+        if (t[k] === 'o') { const v = k === t.length - 1 ? argv[++i] : t.slice(k + 1); if (v !== undefined) out.push(v); break; }
+        if (t[k] === 'f') { if (k === t.length - 1) i++; break; }
+      }
+    }
+    if (dyn && argv[i + 1] !== undefined) out.push(argv[i + 1]);
+  }
+  return out;
+}
+function flockOutputs(argv) {
+  let i = 1;
+  const scan = () => { // (unwrapFlock's own walk)
+    while (i < argv.length) {
+      const t = argv[i];
+      if (t === '--') { i++; return null; }
+      if (t.length < 2 || t[0] !== '-') return null;
+      if (t === '--command') { const s = argv[i + 1] ?? ''; i += 2; return s; }
+      if (t.startsWith('--command=')) { i++; return t.slice('--command='.length); }
+      if (t[1] === '-') { i += !t.includes('=') && ['--timeout', '--wait', '--conflict-exit-code'].includes(t) ? 2 : 1; continue; }
+      let step = 1;
+      let script = null;
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === 'c' && k === t.length - 1) { script = argv[i + 1] ?? ''; step = 2; break; }
+        if ('wE'.includes(t[k])) { if (k === t.length - 1) step = 2; break; }
+      }
+      i += step;
+      if (script !== null) return script;
+    }
+    return null;
+  };
+  if (scan() !== null) return argv.slice(i).filter((w) => !(w.length > 1 && w[0] === '-')); // form B: flock [opts] -c STR FILE
+  return i < argv.length ? [argv[i]] : []; // form A: flock [opts] FILE CMD... / flock [opts] FILE -c STR
+}
+function screenOutputs(argv, childAt) {
+  const out = [];
+  let logging = false;
+  for (let i = 1; i < childAt; i++) {
+    const t = argv[i];
+    if (/^-logfile$/i.test(t)) { if (argv[i + 1] !== undefined) out.push(argv[i + 1]); i++; continue; }
+    if (/^-[A-Za-z]*L[A-Za-z]*$/.test(t)) logging = true;
+  }
+  if (logging && !out.length) out.push({ dyn: 'screenlog.*' }); // (screenlog.%n: a name only known at run time, in the command's directory)
+  return out;
+}
+
+// (#991) A package runner's own directory options and config environment: the directories the RUNNER fills (npm's cache and logs, pnpm's store, yarn's cache folder), whatever its child does.
+// Returns [{ dir, layout, via }]. Reads the runner's ORIGINAL argv: its own words only (npx / pnpx / bunx: up to the first positional or `--`; npm: every word up to `--`;
+// pnpm / yarn: the option words before the subcommand, and after exec / dlx up to the first positional or `--`). The option list is a union over the runners.
+// Matching: an exact name is that option only; a long option of 4+ letters that is a prefix of a name counts as it (nopt takes an unambiguous abbreviation: more readings, never fewer), unless the word is itself an
+// option of the runner (`--global` is no abbreviation of `--global-dir`, `--cache` none of `--cache-dir`). Layouts: `npm-cache` = npm's `<dir>/_logs, _cacache, _npx, _tuf, _update-notifier-last-checked` (npx / npm only);
+// `logs` = npm's --logs-dir, whose file names are only known at run time; `prefix` = npm's --prefix, where npm writes nothing (measured); `unknown` = another tool's directory.
+const RUNNER_DIR_OPTS = { cache: 'npm-cache', 'logs-dir': 'logs', prefix: 'prefix', 'store-dir': 'unknown', 'cache-dir': 'unknown', 'virtual-store-dir': 'unknown', 'global-dir': 'unknown', 'cache-folder': 'unknown', 'global-folder': 'unknown' };
+const RUNNER_DIR_ENV = { yarn_cache_folder: 'unknown', yarn_global_folder: 'unknown', bun_install_cache_dir: 'unknown' }; // (the other tools' own keys; npm and pnpm read every option as [p]npm_config_<name>)
+const RUNNER_OTHER_OPTS = new Set(['global', 'globalconfig', 'global-style', 'prefer-offline', 'prefer-online', 'prefer-dedupe', 'cache-min', 'cache-max', 'logs-max', 'loglevel', 'prefer-frozen-lockfile', 'prefer-workspace-packages', 'global-bin-dir']);
+const RUNNER_INSTALL_CMDS = new Set(['install', 'i', 'add', 'update', 'up', 'upgrade', 'remove', 'rm', 'fetch']); // (pnpm / yarn subcommands that fill the store / cache themselves)
+const PNPM_BOOL = new Set(['-r', '--recursive', '-w', '--workspace-root']);
+const NPM_CI_CMDS = new Set(['ci', 'clean-install', 'ic', 'install-clean', 'isntall-clean', 'cit', 'clean-install-test', 'install-ci-test']); // (npm's aliases of the clean install)
+const runnerDirLayout = (n, npmFamily) => (n === 'cache' && !npmFamily ? 'unknown' : RUNNER_DIR_OPTS[n]); // (`--cache` is npm's; pnpm / yarn / bun spell it --cache-dir / --cache-folder: not measured, unknown layout)
+const runnerDirLayouts = (opt, npmFamily) => {
+  if (Object.hasOwn(RUNNER_DIR_OPTS, opt)) return [runnerDirLayout(opt, npmFamily)];
+  if (RUNNER_OTHER_OPTS.has(opt) || opt.length < 4) return [];
+  const out = new Set();
+  for (const n of Object.keys(RUNNER_DIR_OPTS)) if (n.startsWith(opt)) out.add(runnerDirLayout(n, npmFamily));
+  return [...out];
+};
+export function runnerDirOutputs(argv, env = {}, inherited = {}, session = {}) {
+  const name = base(argv[0] ?? '');
+  if (!PACKAGE_RUNNERS.has(name)) return [];
+  const npmFamily = name === 'npx' || name === 'npm';
+  const out = [];
+  let prefixed = false; // (R3-B1: npm was given a CLI `--prefix` / `-C` word, exactly spelled: only that moves the project root off the walk up from the current directory; an abbreviation or an environment value is one more reading, never a removal of a check)
+  const ci = name === 'npm' && argv.slice(1, argv.includes('--') ? argv.indexOf('--') : undefined).some((w) => NPM_CI_CMDS.has(w)); // (as the scan: every word up to `--`)
+  // (npm resolves an empty path OPTION to the current directory, measured: `--logs-dir=` writes its log into the cwd, `--cache=` its `_logs`; an empty ENV value is skipped, see below)
+  const add = (dir, layout, via) => {
+    if (typeof dir === 'string' && dir !== '' && ci && layout === 'prefix' && /^-+(?:prefix|C)$/.test(via)) prefixed = true;
+    if (typeof dir !== 'string') return;
+    const d = dir === '' ? '.' : dir;
+    if (!out.some((o) => o.dir === d && o.layout === layout)) out.push({ dir: d, layout, via });
+    // (R1-B1: `npm ci` empties the `node_modules` under its prefix, following a link there: the prefix's own `node_modules` is judged too, as the prefix word is)
+    if (ci && layout === 'prefix') { const nd = `${d.replace(/\/+$/, '')}/node_modules`; const ex = out.find((o) => o.dir === nd && o.layout === layout); if (ex) ex.tree = true; else out.push({ dir: nd, layout, via: `${via}, \`npm ci\` empties its node_modules`, tree: true }); } // (R3-S2: a record already there, spelled without the flag, gets it)
+  };
+  const pdirs = []; // (#1054: pnpm's `-C D` / `--dir D`, `-C=D`, `-CD`, `--dir=D`: the directory pnpm works in; read only for an install-family subcommand, below)
+  // all: the runner reads its options past positionals, up to `--`; else its words end at the first positional. Returns the index of that positional, or -1.
+  const scan = (from, all) => {
+    for (let i = from; i < argv.length; i++) {
+      const t = argv[i];
+      if (t === '--') return -1;
+      if (t.length < 2 || t[0] !== '-') { if (all) continue; return i; }
+      if (t === '-c' || t === '--call') { i++; continue; } // (the child's text)
+      if (t.startsWith('--call=')) continue;
+      if (name === 'pnpm' && (t === '-C' || t === '--dir')) { if (argv[i + 1] !== undefined) { pdirs.push([argv[i + 1], t]); i++; } continue; }
+      if (name === 'pnpm' && (/^--dir=/.test(t) || /^-C./.test(t))) { pdirs.push([t.startsWith('--') ? t.slice(6) : t.slice(2).replace(/^=/, ''), t.startsWith('--') ? '--dir' : '-C']); continue; }
+      if (name === 'pnpm' && PNPM_BOOL.has(t)) continue; // (R2-B3: pnpm's no-value flags take no word: `pnpm -C app -r install` still has its subcommand)
+      const eq = t.indexOf('=');
+      if (t[1] === '-') {
+        const opt = eq < 0 ? t.slice(2) : t.slice(2, eq);
+        const layouts = runnerDirLayouts(opt, npmFamily);
+        if (layouts.length) {
+          const v = eq >= 0 ? t.slice(eq + 1) : argv[i + 1];
+          for (const l of layouts) add(v, l, `--${opt}`);
+          if (eq < 0 && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; // (a word after the option is its value; one that starts with `-` is ALSO read as an option)
+          continue;
+        }
+      }
+      const dashes = /^-*/.exec(t)[0].length;
+      if (npmFamily && dashes !== 2 && t.length > 2) { // (S1, measured: npm reads a word of ONE dash or of three or more, `-cache=D`, `-cache D`, `---cache=D`, `-C=D`, as the option of that EXACT name: no abbreviation; two dashes are read above)
+        const nm = t.slice(dashes).split('=')[0];
+        const nl = nm === 'C' && dashes === 1 ? 'prefix' : Object.hasOwn(RUNNER_DIR_OPTS, nm) ? runnerDirLayout(nm, npmFamily) : undefined;
+        if (nl !== undefined) { add(eq >= 0 ? t.slice(eq + 1) : argv[i + 1], nl, `${'-'.repeat(dashes)}${nm}`); if (eq < 0 && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; continue; }
+      }
+      if (npmFamily && t === '-C') { add(argv[i + 1], 'prefix', '-C'); if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; continue; } // (npm's shorthand of --prefix)
+      if (eq >= 0 || RUN_BOOL.has(t) || RUN_INFO.has(t) || /^-p./.test(t)) continue;
+      if (RUN_VALUE.has(t)) { i++; continue; }
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; // (an option not known: the next word may be its value (npx-cli); the walk goes on after it)
+    }
+    return -1;
+  };
+  if (name === 'npm') scan(1, true);
+  else if (name === 'pnpm' || name === 'yarn') { const s = scan(1, false); if (s >= 0 && (argv[s] === 'exec' || argv[s] === 'dlx')) scan(s + 1, false); else if (s >= 0 && RUNNER_INSTALL_CMDS.has(argv[s])) { scan(s + 1, true); for (const [d, via] of pdirs) { add(d, 'prefix', via); if (d !== '') add(`${d.replace(/\/+$/, '')}/node_modules`, 'prefix', `${via}, pnpm installs its node_modules`); } } } // (R1-B2: `pnpm install --store-dir D`, `yarn add --cache-folder D`: the options of the install itself, read past its packages up to `--`; another subcommand's words (`pnpm eslint --cache-dir x`) are the tool's)
+  else scan(1, false);
+  // (R1-B3) what an earlier `export` / `declare -x` / bare assignment of the line left in the shell's environment (`inherited`: { NAME: [values] }, see lineAssignments): read like the command's own prefix assignments, unless this command sets
+  // the name itself (its own value, even an empty one, replaces it) or a wrapper in front removed it (`env -u`, `env -i`; an unsure removal keeps it)
+  const own = new Set(Object.keys(env ?? {}).map((k) => k.toLowerCase()));
+  const lineSet = Object.entries(inherited ?? {}).filter(([k]) => !own.has(k.toLowerCase()));
+  const lineNames = new Set([...own, ...lineSet.map(([k]) => k.toLowerCase())]);
+  // (R2-B2) the setting the launching session's environment holds (the hook's own, when the guard was given it), read like an assignment of the line unless the line sets the name; not HOME: npm's default place is no setting
+  const sess = Object.entries(session ?? {}).filter(([k]) => k !== 'HOME' && !lineNames.has(k.toLowerCase()));
+  const vars = Object.entries(env ?? {}).concat(lineSet.flatMap(([k, vs]) => vs.map((v) => [k, v])), sess);
+  for (const [k, v] of vars) {
+    if (typeof v !== 'string' || v === '' || envUnset(env, k) === true) continue; // (npm skips an empty environment value; a key that was removed again is gone; an unsure removal (null) is kept)
+    if (k === 'HOME') { if (npmFamily) add(`${v.replace(/\/+$/, '')}/.npm`, 'npm-cache', 'HOME'); continue; } // (measured: HOME=D writes D/.npm/_logs)
+    const nk = String(k).toLowerCase().replace(/-/g, '_');
+    const cfg = /^p?npm_config_(.+)$/.exec(nk)?.[1].replace(/_/g, '-');
+    const layout = Object.hasOwn(RUNNER_DIR_ENV, nk) ? RUNNER_DIR_ENV[nk] : cfg !== undefined && Object.hasOwn(RUNNER_DIR_OPTS, cfg) ? runnerDirLayout(cfg, npmFamily) : undefined;
+    if (layout !== undefined) add(v, layout, k);
+  }
+  if (ci && !prefixed) out.push({ dir: 'node_modules', layout: 'prefix', via: '`npm ci` empties the node_modules of its project, found from the current directory upward', tree: true, up: true }); // (R2-B1, R3-B1: `up`: the node_modules of the current directory and of each directory above it)
+  return out;
+}
+// (R1-B3) the assignments the commands of the line BEFORE this one made to the shell's own variables: bare `X=v` and the words of `export` / `declare` / `typeset` / `local` / `readonly`, exported or not, as startupValues reads them (more readings, never fewer)
+function lineAssignments(cmds) {
+  const out = Object.create(null); // (R2-B4: a variable may be named `constructor` / `__proto__`)
+  const put = (k, v) => { (out[k] ??= []).push(v); };
+  for (const c of cmds) {
+    if (!c.argv.length) { for (const [k, v] of Object.entries(c.env)) put(k, v); continue; }
+    if (!VAR_DECLS.has(base(c.argv[0]))) continue;
+    for (const w of c.argv.slice(1)) { const m = ASSIGN_RE.exec(w); if (m) put(m[1], w.slice(m[0].length)); }
+  }
+  return out;
+}
+// (#991, the unwrap path) A package runner's own directories as the words the parser unwraps give them: npm writes its cache, its prefix (global installs, node_modules) and its logs there, pnpm its cache and its store, so a directory option (`--cache DIR`, `--prefix=DIR`, `--logs-dir`,
+// `--cache-dir`, `--store-dir`) read from the runner's own words (before its command), or the setting of the same name in the environment of the line (a prefix assignment, an `env` wrapper), is a place the runner writes below:
+// recorded as a directory target ({ dir }), judged with the questions a wrapper's file is asked, except that only the directory itself or a place inside it counts (a directory ABOVE a protected one is no write to it: `npx --prefix . ls` stays).
+// Every runner takes every one of the names (more readings, never fewer); `npm` and `pnpm` only behind `exec` / `x` / `exe` / `dlx`, the subcommands the parser unwraps.
+const RUNNER_WORD_OPTS = new Set(['--cache', '--prefix', '--logs-dir', '--cache-dir', '--store-dir']);
+const RUNNER_WORD_ENV = /^(?:npm|pnpm)_config_(?:cache|prefix|logs_dir|cache_dir|store_dir)$/i;
+function runnerWordDirs(argv, childAt, env) {
+  const name = base(argv[0] ?? '');
+  if (name === 'npm' && !RUN_SUBS.has(argv[1])) return [];
+  if (name === 'pnpm' && !['exec', 'dlx'].includes(argv[1])) return [];
+  const out = [];
+  for (let i = name === 'npx' || name === 'pnpx' ? 1 : 2; i < Math.min(childAt, argv.length); i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    if (RUNNER_WORD_OPTS.has(t)) { if (argv[i + 1] !== undefined) out.push({ dir: argv[i + 1] }); i++; continue; }
+    const eq = t.indexOf('=');
+    if (eq > 0 && RUNNER_WORD_OPTS.has(t.slice(0, eq))) out.push({ dir: t.slice(eq + 1) });
+  }
+  for (const k of Object.keys(env ?? {})) if (RUNNER_WORD_ENV.test(k) && typeof env[k] === 'string' && env[k] !== '') out.push({ dir: env[k] });
+  return out;
+}
+const noWordDirs = () => []; // (bunx / yarn: no word reading here; their directories come from runnerDirOutputs, read from the original words in process())
+// Every wrapper has an answer: a function (its output words), 'none' (it writes no file of its own) or 'shell' (its text becomes `sh -c`, which the shell-hand rule reads). A test walks WRAPPER_NAMES.
+export const WRAPPER_OUTPUTS = {
+  script: scriptOutputs, time: timeOutputs, flock: flockOutputs, screen: screenOutputs, nohup: () => [{ tty: 'nohup.out' }],
+  env: 'none', unbuffer: 'none', taskset: 'none', 'sandbox-exec': 'none', ssh: 'shell', parallel: 'shell', wsl: 'none', npx: runnerWordDirs, bunx: noWordDirs, pnpx: runnerWordDirs, npm: runnerWordDirs, pnpm: runnerWordDirs, yarn: noWordDirs,
+  command: 'none', builtin: 'none', noglob: 'none', nocorrect: 'none', '-': 'none', exec: 'none', setsid: 'none', nice: 'none', ionice: 'none', stdbuf: 'none', timeout: 'none', xargs: 'none',
+  sudo: 'none', doas: 'none', su: 'shell', arch: 'none', caffeinate: 'none', busybox: 'none',
+};
+// the candidate output words of the wrapper argv[0] (a string, or { dyn } / { tty } for a name known only at run time / written only under a terminal); childAt: where the child command starts in argv
+export function wrapperOutputs(argv, childAt = argv.length, env = {}) {
+  const f = WRAPPER_OUTPUTS[base(argv[0] ?? '')];
+  if (typeof f !== 'function') return [];
+  const seen = new Set();
+  return f(argv, childAt, env).filter((w) => { const k = typeof w === 'string' ? w : JSON.stringify(w); if (seen.has(k) || (typeof w === 'string' && w === '')) return false; seen.add(k); return true; });
+}
+export const MAX_WRAPPER_OUTS = 16;
+export const REFUSED_WRAPPER_OUTS = "the command's wrappers name more than 16 possible output files (logs, timing or lock files), too many to check; split the command up";
+// The wrapper outputs of a command that count as writes. nohup.out is written only when stdout is a terminal: it is dropped when the command's stdout is provably not one (a write redirect of stdout, or the command is
+// not the last stage of a pipe), unless a pty-giving wrapper (script, screen, unbuffer, ssh) stood before the nohup: the redirect is then that wrapper's own and nohup still sees the pty.
+// A stdout target that proves "not a terminal": /dev/null, or a regular file (normalised: `/dev/./tty`, `//dev/tty`, `/dev/null/../tty` are devices; a relative path with a `..` could reach one). Anything under /dev or /proc is no proof.
+function notTerminal(target) {
+  const p = posix.normalize(target);
+  if (p === '/dev/null') return true;
+  if (p === '/dev' || p === '/proc' || p.startsWith('/dev/') || p.startsWith('/proc/')) return false;
+  return p.startsWith('/') || !p.split('/').includes('..');
+}
+export function wrapperTargetsOf(c, next) {
+  const outs = c?.wrapperOuts;
+  if (!outs || !outs.length) return [];
+  if (!outs.some((o) => o.tty && !o.pty)) return outs;
+  const piped = next?.sep === '|' || next?.sep === '|&'; // (exactly: `||` is no pipe, stdout stays the terminal)
+  // (#1009) the LAST redirect that applies to fd 1 decides (a later `> /dev/tty` undoes an earlier `> /dev/null`), and it is proof only when it opens a file the allow-list names: a dup (`>&2`), a run-time target, a device or a /proc path is none
+  const toOne = (c.redirects ?? []).filter((r) => ['>', '>>', '&>', '&>>', '>|', '>&'].includes(r.op) && (r.op.startsWith('&') || r.fd === null || r.fd === undefined || r.fd === 1));
+  const last = toOne[toOne.length - 1];
+  const redirected = last !== undefined && typeof last.target === 'string' && !/^&?(?:\d+|-)$/.test(last.target) && !hasExpansion(last.target) && notTerminal(last.target);
+  // (R1-B6: the pipe is connected first, then the command's own redirects apply: a pipe is proof only when no explicit fd-1 redirect is the last word on fd 1)
+  return (last === undefined ? piped : redirected) ? outs.filter((o) => !o.tty || o.pty) : outs;
+}
+export const WRAPPER_NAMES = Object.keys(WRAPPERS); // (the names the parser unwraps; the #904 tests walk them)
+
+// #903 B: a bare npm runner (`npx`, `npm exec`: no command word, no -c text) starts npm's script shell, which reads its stdin as shell text. Is this argv one, and does it run once per workspace?
+// null: not a bare runner (a command word or a -c / --call text is there, an info flag makes npm exit first, `npm help`, another command). Else { workspace }.
+// The option lists are npm's own: the value options take the next word; the no-value ones (npx-cli's `switches`: every Boolean npm option) do not. An option the list does not know that is followed by exactly ONE more
+// non-option word and nothing else reads as bare too (that word may be its value: more readings, never fewer); with two or more words after it a command word is there either way (npm: an unknown option never takes the command word).
+const RUN_INFO = new Set(['--version', '-v', '--help', '-h', '-H', '--usage', '-?']);
+const RUN_VALUE = new Set(['-p', '--package', '--prefix', '--workspace', '-w', '--registry', '--cache', '--userconfig', '--loglevel', '--shell']);
+const RUN_BOOL = new Set(['-y', '--yes', '--no-yes', '--no', '--no-install', '-q', '--quiet', '-s', '--silent', '-d', '-dd', '-ddd', '--verbose', '--offline', '--prefer-offline', '--prefer-online', '--json', '--color', '--no-color',
+  '--ignore-scripts', '--foreground-scripts', '--include-workspace-root', '--workspaces', '-ws', '--no-workspaces', '--legacy-peer-deps', '--force', '-f', '--global', '-g', '--if-present', '--ignore-existing', '--always-spawn', '--shell-auto-fallback']);
+const RUN_WS = /^(?:-w.*|--workspaces?(?:=.*)?)$/; // (`-w`, `-ws`, `-wDIR`, `--workspace[=D]`, `--workspaces[=B]`)
+const RUN_SUBS = new Set(['exec', 'x', 'exe']); // (`exe` is the unique abbreviation npm reads as exec)
+// (#920) `npm explore PKG` with no command (nothing after the package, nothing after a `--`) starts the script shell in the package's directory, which reads its stdin as shell commands. A command word after the package, or after a
+// `--`, is run through a shell by npm (the package-script judgment reads it), so only the bare shape reads stdin. npm reads `explo`, `explor` and `explore` as the subcommand.
+const EXPLORE_RUN_SUB = /^explo(?:r(?:e)?)?$/;
+function exploreBare(argv, from, workspace, info) {
+  const words = [];
+  for (let k = from; k < argv.length; k++) {
+    const t = argv[k];
+    if (t === '--') { words.push(...argv.slice(k + 1)); break; }
+    if (t.startsWith('-') && t !== '-') {
+      if (RUN_INFO.has(t)) info = true;
+      if (RUN_WS.test(t)) workspace = true;
+      if (RUN_VALUE.has(t)) k++;
+      continue;
+    }
+    words.push(t);
+  }
+  return words.length <= 1 && !info ? { workspace } : null;
+}
+function bareRunner(argv) {
+  const name = base(argv[0] ?? '');
+  if (name !== 'npx' && name !== 'npm') return null;
+  let i = 1;
+  let workspace = false;
+  let info = false;
+  const scan = (from, stopAtSub) => {
+    for (i = from; i < argv.length; i++) {
+      const t = argv[i];
+      if (t === '--') { i++; return argv[i] === undefined ? 'bare' : stopAtSub ? 'sub' : 'command'; }
+      if (!t.startsWith('-') || t === '-') return stopAtSub ? 'sub' : 'command';
+      if (RUN_WS.test(t)) workspace = true;
+      if (t === '-c' || t === '--call' || t.startsWith('--call=')) {
+        const text = t === '-c' || t === '--call' ? argv[i + 1] : t.slice('--call='.length);
+        if (text !== undefined && text !== '') return 'text'; // (the text runs as a shell line already; an empty or missing one falls back to the stdin shell)
+        if (t === '-c' || t === '--call') i++;
+        continue;
+      }
+      if (RUN_INFO.has(t)) { info = true; continue; }
+      if (RUN_VALUE.has(t)) { i++; continue; }
+      if (RUN_BOOL.has(t) || RUN_WS.test(t) || t.includes('=') || /^-p./.test(t)) continue;
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) i++; // (an option not known: it may take the next word)
+    }
+    return 'bare';
+  };
+  if (name === 'npm') {
+    // npm [global options] exec|x|exe [exec options] [--]
+    if (scan(1, true) !== 'sub') return null; // (`npm help exec`, another subcommand, none, or a -c text before it)
+    if (EXPLORE_RUN_SUB.test(argv[i])) return exploreBare(argv, i + 1, workspace, info);
+    if (!RUN_SUBS.has(argv[i])) return null;
+    const r = scan(i + 1, false);
+    return r === 'bare' && !info ? { workspace } : null;
+  }
+  const r = scan(1, false);
+  return r === 'bare' && !info ? { workspace } : null;
+}
 
 const SHELL_OWN_WRAPPERS = new Set(['command', 'builtin', 'exec', 'noglob', 'nocorrect', 'time']);
 const PACKAGE_RUNNERS = new Set(['npx', 'bunx', 'pnpx', 'npm', 'pnpm', 'yarn']);
@@ -604,6 +1121,13 @@ function unwrap(argv, trust = false) {
   const name = base(argv[0]);
   return Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name](argv, trust) : null;
 }
+export const unwrapWords = unwrap; // (#1350: the files guard re-walks a command's typed words through the same table, one wrapper at a time)
+// a wrapper the parser unwraps that stands with nothing to run left (`xargs env`, `xargs sudo`): the program is not on the line. npm / pnpm / yarn are wrappers only for exec / dlx / x
+export const wrapperWithoutProgram = (argv) => {
+  const name = base(argv[0] ?? '');
+  if (!Object.hasOwn(WRAPPERS, name)) return false;
+  return !['npm', 'pnpm', 'yarn'].includes(name) || ['exec', 'x', 'dlx'].includes(argv[1]);
+};
 
 // ---- interpreter invocations --------------------------------------------------------------------
 
@@ -616,10 +1140,32 @@ const EQUALS_WORD = /^=[^=(~\s]/;
 export const isEqualsWord = (w) => EQUALS_WORD.test(w);
 // Why: `source NAME` / `. NAME` without a slash looks NAME up in the PATH directories first, then in the cwd (bash; zsh also searches PATH): the record then lists PATH as places to look
 // (only when the line itself sets PATH -- a prefix, `export PATH=...`, `PATH=...; ` -- the hook's own PATH holds the user's tools, not files the line plants)
+export const lineBindsPath = (cmds) => cmds.some((c) => Object.hasOwn(c.env ?? {}, 'PATH') || (c.argv ?? []).some((a) => /^PATH(?:\+?=|\[)/.test(a)));
 export function sourcePathSearch(rec, argv, cmds = []) {
-  if (!cmds.some((c) => Object.hasOwn(c.env ?? {}, 'PATH') || (c.argv ?? []).some((a) => /^PATH(?:\+?=|\[)/.test(a)))) return false;
+  if (!lineBindsPath(cmds)) return false;
   if (!rec || rec.kind !== 'shell' || !['source', '.'].includes(base(argv?.[0] ?? ''))) return false;
   return (rec.words ?? [rec.file]).some((w) => typeof w === 'string' && w !== '' && !w.includes('/'));
+}
+// (#942) A bare command name runs the file it names in the first PATH directory that holds one. `lineSetDirs` lists the directories the line's own PATH values name, in PATH order, each expanded by the policy's `expand`: `dirs` are the
+// ones that are known (an empty entry is the cwd, `$PATH` itself is the hook's own PATH and adds none), `dynamic` says one still holds a `$` / backtick. The shell builtins never look a name up.
+const BARE_NAME = /^[\w.+@%-]+$/;
+const NO_PATH_LOOKUP = new Set(['cd', 'chdir', 'pushd', 'popd', 'dirs', 'export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'set', 'shift', 'echo', 'printf', 'print', 'read', 'test', 'true', 'false', 'pwd', 'type', 'hash', 'alias', 'unalias',
+  'eval', 'exit', 'return', 'break', 'continue', 'wait', 'kill', 'let', 'trap', 'umask', 'ulimit', 'getopts', 'shopt', 'setopt', 'unsetopt', 'builtin', 'command', 'exec', 'source', '.', ':', 'jobs', 'fg', 'bg', 'history', 'times', 'whence', 'where', 'which', 'enable', 'mapfile', 'readarray', 'compgen', 'complete', 'for', 'while', 'until', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'noglob', 'nocorrect', 'repeat']);
+export const looksUpOnPath = (name) => BARE_NAME.test(name) && !NO_PATH_LOOKUP.has(name);
+export function lineSetDirs(values, expand) {
+  const out = [];
+  let dynamic = false;
+  for (const v of values) {
+    const dirs = [];
+    for (const comp of v.split(':')) {
+      if (/^\$\{?PATH\}?$/.test(comp)) continue;
+      const d = comp === '' ? '.' : expand(comp);
+      if (/[$`]/.test(d)) dynamic = true;
+      else dirs.push(d.length > 1 ? d.replace(/\/+$/, '') : d);
+    }
+    out.push(dirs);
+  }
+  return { values: out, dynamic };
 }
 const hasExpansion = (w) => EXPANDS.test(w);
 // A word that is a process substitution: the shell runs a command and reads its output through a /dev/fd path.
@@ -634,7 +1180,7 @@ const isProcSub = (w) => w.startsWith('<(') || w.startsWith('=(') || /^\$\{[^}]*
 // R17-F1: bash lets EVERY o / O in an option cluster take the next argv word, wherever it sits in the cluster (`bash -abouo emacs ignoreeof -hP`, `bash -oe pipefail f.sh`: o takes `pipefail`);
 // zsh ends the cluster at its first LOWERCASE o (the rest of the cluster is the option name: `zsh -ocdablevars f`, and `-oe` is the name `e`); R18-F3: in zsh an uppercase O is a plain flag (`zsh -Oc TEXT`, `zsh -O -c TEXT`, `zsh -cO TEXT` run TEXT). Where the two readings lead to another operand the record is ambiguous
 // (amb: every word is a candidate for the file kind) and `alt` holds the zsh reading, so a -c text is parsed both ways.
-function shellInvocation(argv) {
+export function shellInvocation(argv) {
   const bashReading = shellScan(argv, false);
   const zshReading = shellScan(argv, true);
   if (bashReading.at === zshReading.at && bashReading.kind === zshReading.kind) return bashReading; // (R18-F3: `zsh -O -c TEXT` ends at the same word, but there it is the -c text)
@@ -676,7 +1222,18 @@ function shellScan(argv, zshGlued) {
 
 // ---- script files -------------------------------------------------------------------------------
 
-const INTERPRETER = /^(?:node|nodejs|deno|bun|tsx|ts-node|python\d*(?:\.\d+)*|ruby|perl|php)$/;
+export const INTERPRETER = /^(?:node|nodejs|deno|bun|tsx|ts-node|python\d*(?:\.\d+)*|ruby|perl|php)$/;
+// the replacement strings an xargs / parallel word list defines (`{}` always; `-I X`, `-IX`, `-J X`, `-iX`, `--replace=X`)
+export const replaceTokens = (fan) => {
+  const repl = new Set(['{}']);
+  for (let k = 1; k < fan.length; k++) {
+    const t = fan[k];
+    if ((t === '-I' || t === '-J') && fan[k + 1] !== undefined) repl.add(fan[k + 1]);
+    else if (/^-[IJ]./.test(t) || /^--replace=./.test(t)) repl.add(t.startsWith('--') ? t.slice(10) : t.slice(2));
+    else if (/^-i./.test(t)) repl.add(t.slice(2));
+  }
+  return repl;
+};
 export const SCRIPT_EXT = /\.(?:m?[jt]s|cjs|jsx|tsx|py|rb|pl|php|sh|bash|zsh)$/i;
 const SYSTEM_BIN = /^(?:\/usr)?(?:\/local)?\/(?:s?bin|libexec)\/|^\/opt\/homebrew\/s?bin\//;
 // Flags that make an interpreter run inline code, a module or a test runner instead of a file.
@@ -1044,6 +1601,12 @@ const ZSH_ALTERNATION = /(?<![$<>=(])\([^\s]*\|[^\s]*\)/;
 
 // (the arguments of a program named by a variable, for the policies that judge the command line it expands to; not part of the record's shape)
 const withArgs = (sf, argv) => Object.defineProperty(sf, 'args', { value: argv.slice(1), enumerable: false });
+// (#904) a program run by path: the word holds a slash and is not a system bin. One predicate for the script-file record below and for the `pathRuns` mark, so the two never drift.
+export function pathRunRecord(argv) {
+  if (!argv.length || !(/[/]/.test(argv[0]) || WIN_PATH_RE.test(argv[0])) || SYSTEM_BIN.test(argv[0])) return null; // (a Windows path word, `.\node.cmd`, is a path too: the parser keeps its backslashes, see winFix)
+  // `./ev*.sh` / `$D/x.sh`: the shell runs whatever the word expands to, so it is a candidate list of one word
+  return hasExpansion(argv[0]) ? withArgs({ kind: 'exec', file: argv[0], ambiguous: true, words: [argv[0]] }, argv) : { kind: 'exec', file: argv[0] };
+}
 function scriptFileOfArgv(argv) {
   if (!argv.length) return null;
   const name = base(argv[0]);
@@ -1082,13 +1645,10 @@ function scriptFileOfArgv(argv) {
     const needExt = name !== 'node' && !INTERPRETER_NO_EXT.has(name);
     if (argv.slice(1, i + 1).some(hasExpansion)) return { kind: 'interp', file, ambiguous: true, words: argv.slice(1), needExt };
     if (file === undefined || (needExt && !SCRIPT_EXT.test(file))) return null;
-    return STDIN_FILES.has(file) ? null : { kind: 'interp', file };
+    return STDIN_FILES.has(file) ? null : Object.defineProperty({ kind: 'interp', file }, 'interp', { value: name, enumerable: false }); // (interp: the interpreter's own name, so the caller can tell JavaScript from another language, #1143; not part of the record's shape)
   }
   // (a backslash is an ordinary file name character off Windows, so a path holding one is judged like any other)
-  if (/[/]/.test(argv[0]) && !SYSTEM_BIN.test(argv[0])) {
-    // `./ev*.sh` / `$D/x.sh`: the shell runs whatever the word expands to, so it is a candidate list of one word
-    return hasExpansion(argv[0]) ? withArgs({ kind: 'exec', file: argv[0], ambiguous: true, words: [argv[0]] }, argv) : { kind: 'exec', file: argv[0] };
-  }
+  if (/[/]/.test(argv[0])) { const pr = pathRunRecord(argv); if (pr) return pr; } // (forward slash only, as before #904: a plain Windows path word is not read as a script file)
   // `=tool`: zsh runs the file `tool` resolves to on PATH (the candidates are its PATH directories, see script-candidates.mjs)
   // `X=./evil.sh; $X`: a program named by a variable has no `/` to show it is a path
   if (/[$`]/.test(argv[0]) || EQUALS_WORD.test(argv[0])) return withArgs({ kind: 'exec', file: argv[0], ambiguous: true, words: [argv[0]] }, argv);
@@ -1123,8 +1683,52 @@ function interpReadsStdin(argv) {
 const PWSH_VALUE_FLAGS = ['executionpolicy', 'windowstyle', 'workingdirectory', 'inputformat', 'outputformat', 'version', 'configurationname', 'settingsfile', 'custompipename'];
 const PWSH_VALUE_ALIASES = ['ep', 'w', 'wd', 'if', 'of', 'o', 'v', 'config'];
 
+// (#1073 R2: PowerShell text, as the bash parser below reads it. PowerShell ends a line at CRLF, at a lone CR and at LF (a `#` comment too), and a backslash before the line end is a path separator, no continuation: so every line end OUTSIDE
+// quotes is written as LF and a backslash right before one is doubled (bash then reads a literal backslash and a line end, the twin of `C:\ ; cmd`). A CR inside a quote is data PowerShell hands on as it is (to a `bash -c "…"`, which reads it as a word
+// character): it stays, and wherever that text is run as a script the nested parse refuses it. Quotes and comments are followed as the bash lexer follows them, so both read the same text outside. Only the PowerShell tool's own text and a pwsh payload go through it; bash text keeps its rules.)
+export function psLineEnds(text) {
+  const s = String(text);
+  const n = s.length;
+  let out = '';
+  let q = '';
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    if (q) {
+      out += c;
+      if (q === '"' && c === '\\' && i + 1 < n) out += s[++i];
+      else if (c === q) q = '';
+    } else if (c === '\r') {
+      if (s[i + 1] === '\n') i++;
+      out += '\n';
+    } else if (c === '\\') {
+      const nx = s[i + 1];
+      if (nx === '\n' || nx === '\r') out += '\\\\';
+      else if (nx === undefined) out += c;
+      else { out += c + nx; i++; }
+    } else if (c === '`') {
+      const nx = s[i + 1];
+      if (nx === '\n' || nx === '\r') { out += ' '; if (nx === '\r' && s[i + 2] === '\n') i++; i++; } // (R3-B3: PowerShell's line continuation: the next line goes on this one)
+      else if (nx === '`') { out += '``'; i++; } // (an escaped backtick, no continuation)
+      else out += c;
+    } else if (c === "'" || c === '"') {
+      q = c;
+      out += c;
+    } else if (c === '#' && (i === 0 || /[\s;|&(){}]/.test(s[i - 1]))) {
+      let j = i;
+      while (j < n && s[j] !== '\r' && s[j] !== '\n') j++;
+      out += s.slice(i, j);
+      i = j - 1;
+    } else out += c;
+  }
+  return out;
+}
+
 // pwsh -NoProfile -Command "script" / -c / -EncodedCommand <base64 utf16le> / positional script text
 function pwshInvocation(argv) {
+  const text = pwshText(argv);
+  return text === null ? null : psLineEnds(text);
+}
+function pwshText(argv) {
   for (let i = 1; i < argv.length; i++) {
     const f = argv[i].toLowerCase();
     if (f[0] !== '-' && f[0] !== '/') return argv.slice(i).join(' ');
@@ -1930,7 +2534,7 @@ function arithBodies(s, g, cmds) {
   return out;
 }
 // (Defence in depth for expansionText, which blanks a quoted body for the scans that read it: this one covers the zsh bare-subscript scan and the no-cmds fallback of the [[ scan)
-const quotedBodiesBlank = (s, cmds) => {
+export const quotedBodiesBlank = (s, cmds) => {
   if (!/<</.test(s)) return s;
   const spans = cmds?.heredocSpans;
   if (!Array.isArray(spans)) return s;
@@ -1943,7 +2547,7 @@ const quotedBodiesBlank = (s, cmds) => {
 };
 // The text the subscript, substring and append scans read: what the shell expands. Single-quoted strings, comments and (in double quotes) every word that is no expansion are blanked, so a
 // program text (`node -e "…a[i]=…; s+=…"`) is no assignment; a heredoc body is cut to its expansions (${…}, $[ ], $(( ))). Null from the scanner (`$'…'`, an open quote): the text as written.
-function expandedOnly(s) {
+export function expandedOnly(s) {
   let out = '';
   const blank = (x) => x.replace(/[^\n]/g, ' ');
   const closer = (i, open, close) => { // the end (after the closer) of a balanced `open … close` that starts at i, or the end of the text
@@ -2097,12 +2701,12 @@ function startupScan(argv, lit, zsh) {
 // Values a startup variable may have for `cmd`: its own prefix (`BASH_ENV=f.sh bash`, `env BASH_ENV=f.sh bash`) replaces every other
 // source; otherwise every bare or `export`/`declare`/... assignment anywhere on the line (exported or not, before or after,
 // reached or not), `inherited(name)` (the policy's own variable tracking) and the hook's environment. Values are words as written.
-function startupValues(cmd, cmds, name, env, inherited) {
+function startupValues(cmd, cmds, name, env, inherited, keepEmpty = false) {
   const own = cmd.env && Object.hasOwn(cmd.env, name) ? cmd.env[name] : undefined;
-  if (own !== undefined && own !== '') return [own];
+  if (own !== undefined && (own !== '' || keepEmpty)) return [own];
   const out = new Set(inherited(name));
   for (const c of cmds) {
-    if (!c.argv.length) { if (Object.hasOwn(c.env, name)) out.add(c.env[name]); continue; }
+    if (!c.argv.length) { if (Object.hasOwn(c.env, name)) out.add(c.env[name]); for (const v of c.envEarlier?.[name] ?? []) out.add(v); continue; }
     if (!VAR_DECLS.has(base(c.argv[0]))) continue;
     for (const w of c.argv.slice(1)) {
       const m = ASSIGN_RE.exec(w);
@@ -2111,7 +2715,7 @@ function startupValues(cmd, cmds, name, env, inherited) {
   }
   for (const k of Object.keys(env ?? {})) if (k.toUpperCase() === name && typeof env[k] === 'string') out.add(env[k]);
   out.delete(undefined);
-  out.delete('');
+  if (!keepEmpty) out.delete('');
   return [...out];
 }
 
@@ -2128,7 +2732,7 @@ export function shebangShell(text) {
       const t = tokens[i];
       if (/^-[uC]$|^--(?:unset|chdir)$/.test(t)) i++; // options with a value
       else if (/^-S./.test(t) && !t.startsWith('--')) { tokens[i] = t.slice(2); break; } // `-Sbash -l`
-      else if (!t.startsWith('-') && !ASSIGN_RE.test(t)) break;
+      else if (!t.startsWith('-') && !t.includes('=')) break; // (env takes every word holding `=` as a setting, #1074)
     }
   }
   const prog = tokens[i];
@@ -2137,10 +2741,12 @@ export function shebangShell(text) {
 
 // The values PATH may have for `cmd` (words as written), where zsh looks up `=tool`: its own prefix replaces every other source, unless it
 // refers to `$PATH` (`PATH=bin:$PATH cmd`), which stands for them; those are every assignment on the line, what the policy knows and the hook's environment.
-export function pathValuesOf(cmd, cmds = [], { env = {}, inherited = () => [] } = {}) {
-  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') && cmd.env.PATH !== '' ? cmd.env.PATH : undefined;
+// (R1-B11) `keepEmpty` (only the bare-name lookup passes it): an explicitly empty PATH (`PATH= cmd`, `export PATH=; cmd`) is kept as '': bash looks a bare name up in the current directory then (lineSetDirs reads the empty component as `.`).
+// (R2-B1) Without it an empty PATH is no source: zsh expands `=tool` before the child gets its empty PATH, so `PATH= bash =tool` still looks in the other sources.
+export function pathValuesOf(cmd, cmds = [], { env = {}, inherited = () => [], keepEmpty = false } = {}) {
+  const own = cmd?.env && Object.hasOwn(cmd.env, 'PATH') && (cmd.env.PATH !== '' || keepEmpty) ? cmd.env.PATH : undefined;
   if (own !== undefined && !/\$\{?PATH\b/.test(own)) return [own];
-  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited)])];
+  return [...new Set([...(own === undefined ? [] : [own]), ...startupValues({ env: {} }, cmds, 'PATH', env, inherited, keepEmpty)])];
 }
 
 // What the line assigns to the startup variables, for the scripts it runs in this shell (`BASH_ENV=f.sh; source outer.sh`): {NAME: [values]}.
@@ -2220,7 +2826,7 @@ function zshAlternationAt(s, i) {
 // off (enable -n, zsh disable), `hash -p` / `hash name=path` (rebinds a command name), zsh's functions / aliases / builtins / commands tables (`functions[echo]=:`, `read -A aliases`, `commands[echo]=path`), autoload, a sourced or eval'd text, a trap --
 // switches the rebuild off for the whole line (as does any function it defines: ctx.fns). Codex review 4 of #50; the owner chose this over chasing each name.
 export const REDEF_CMDS = new Set(['alias', 'unalias', 'enable', 'disable', 'functions', 'unfunction', 'unhash', 'hash', 'autoload', 'source', '.', 'eval', 'emulate', 'zmodload', 'trap']);
-const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
+export const REDEF_TABLE = /^(?:dis_)?(?:functions|functions_source|aliases|galiases|saliases|builtins|reswords|commands)(?:\[|\+?=|$)/;
 function noteRedef(ctx, argv, env) {
   if (!ctx.defs || ctx.defs.redef) return;
   if (argv.length && REDEF_CMDS.has(base(argv[0]))) ctx.defs.redef = true;
@@ -2242,6 +2848,8 @@ function emit(ctx, argv, env, raw, depth, redirects = [], sep = ';', afterClose 
   const cmd = { argv, env, raw, depth, redirects };
   // up (#352 R9-B1 R9-F1): the operator and negation of every level that holds the text this command is in (a `bash -c` / eval text: the holder's own operator, negation included; a substitution: its holder's operator), outermost first. Not enumerable
   Object.defineProperty(cmd, 'up', { value: ctx.up, enumerable: false });
+  // holds: the levels that hold the text this command runs, when it holds one (its own `up` plus a level of kind `text`, the same object the commands of that text carry at that level): proves which command holds a text. Not enumerable
+  if (ctx.upHold) Object.defineProperty(cmd, 'holds', { value: ctx.upHold, enumerable: false });
   // grp: the subshells (`$( )`, `( )`, backticks, `<( )`) it runs inside, outermost first, as ids: a cd in one is lost when it ends. Not enumerable
   Object.defineProperty(cmd, 'grp', { value: ctx.grp, enumerable: false });
   // ctl: it is in a loop (may run again after a later command), a function body or a trap action (runs when called / when the signal fires: maybe after any command),
@@ -2314,6 +2922,7 @@ class Parser {
   constructor(ctx, src) {
     this.ctx = ctx;
     this.src = src;
+    this.ps = false; // this text is PowerShell's own (see subParse)
     this.i = 0;
     this.queue = []; // finished segments waiting for their heredoc bodies before they are interpreted
     this.hd = []; // heredocs whose bodies start after the current line
@@ -2364,10 +2973,13 @@ class Parser {
   // Parses text found inside this one (backticks, bash -c, eval, ...) as its own script at `depth`.
   // Returns the segments that parse interpreted (used to find what a substitution prints).
   // (hold: the levels that hold the text, see emit: up. While a command is being finished (finalize) it is that command's own, ctx.upHold; from the lexer, the current text's levels and the operator being read)
-  subParse(text, depth, hold = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }]) {
+  subParse(text, depth, hold = this.ctx.upHold ?? [...this.ctx.up, { sep: this.lexOp?.().sep ?? ';', lead: this.lexOp?.().lead ?? null, kind: 'text' }], ps = false) {
     const ctx = this.ctx;
     if (depth > ctx.maxDepth) { ctx.truncated = true; return []; }
+    // (#1073 R1-S1: the text of a `bash -c $'a\rb'`, an eval or a script a pipe feeds a shell is DECODED text: it may hold a carriage return the typed line only spelled, which the shells read as a word character and this parser as a blank)
+    if (!ps && text.includes('\r')) { ctx.refused ??= CARRIAGE_RETURN; ctx.truncated = true; return []; } // (R3: ps = PowerShell's own text, a pwsh payload or a backtick span of PowerShell text: a quoted CR there is data; a POSIX shell it hands the text to reads it with ps off)
     const p = new Parser(ctx, text);
+    p.ps = ps;
     const up = ctx.up;
     const upHold = ctx.upHold;
     ctx.up = hold;
@@ -2431,7 +3043,7 @@ class Parser {
     // (`$((` is arithmetic, where `a > b` compares, only when it closes as `))`; else it is a subshell in a command substitution -- `$((cmd > f) )` RUNS cmd and writes f, in bash and zsh -- and its redirects count)
     const outerBrace = this.dbrace; // (a real command substitution inside a declined ${…} is commands again: its own comments and newlines are the shell's)
     this.dbrace = 0;
-    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }))); } finally { this.dbrace = outerBrace; }
+    try { this.ownHeredocs(() => this.inGroup(() => this.nestParse(depth + 1, { stopAtParen: true, noRedir: arithAt >= 0, maybeArith: s[start] === '$' && s[this.i] === '(' }), undefined, s[start] === '$' ? undefined : { psub: true })); } finally { this.dbrace = outerBrace; }
     // (#269 R19-B1, R19-F1) The proof counts raw parentheses; the shell skips a `)` inside `${…}`, a heredoc body or a comment of a nested `$( )`. When the parser
     // closed the construct anywhere else than where the proof did, the proof read a different text than the shell runs: refused (`$(( ${x:-0))} + $'$(cmd)' ))`).
     if (arithAt >= 0 && this.i !== start + arithAt) this.markRefused(REFUSED_ARITH);
@@ -2475,7 +3087,7 @@ class Parser {
       this.i++;
     }
     this.lexedBeforePending();
-    this.subAcc.push(...this.inGroup(() => this.subParse(body, depth + 1, this.ctx.up)));
+    this.subAcc.push(...this.inGroup(() => this.subParse(body, depth + 1, this.ctx.up, this.ps)));
     return s.slice(start, this.i);
   }
 
@@ -2767,7 +3379,7 @@ class Parser {
         if (!tail && lastSep !== '|') { this.pipeHead = ctx.out.length; this.pipeLead = lastSep; }
         lastAfterClose = false;
         // (#662: the pipeline record. A stage continues the pipeline of the segment before it only when a plain `|` / `|&` joined them; anything else begins a new one. A stage that is a subshell tail, or read while a heredoc waits, makes the record untrustworthy)
-        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
+        if (lastSep === '|' && pl && !pl.closed) { seg.pl = pl; if (tail || this.queue.length) pl.bad = pl.unplaced = true; } else { if (pl) { pl.closed = true; this.plDone(pl); } pl = { from: ctx.out.length, segs: [], ops: [], bad: !!tail || this.queue.length > 0, unplaced: this.queue.length > 0, closed: false, attached: false }; seg.pl = pl; }
         pl.segs.push(seg);
       }
     };
@@ -2802,7 +3414,8 @@ class Parser {
       if (mode === 'file') {
         // >&2 / 2>&1 duplicate a descriptor: the target is recorded as &2 / &1 so it is not mistaken for a file name
         const dup = (rop === '>&' || rop === '<&') && /^(?:[0-9]+|-)$/.test(text);
-        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd });
+        // (`dup` on the record: the word was an unquoted literal number; a quoted / ANSI-C / escaped word that decodes to `&1` names a file, and its target reads the same)
+        seg.redirects.push({ op: rop, target: dup ? '&' + text : text, fd: rfd, ...(dup && q < 0 ? { dup: true } : {}) });
         if (rop === '&>' || rop === '&>>') seg.ampDone = true; // (#529: the words after the target of a `&>` are read differently by the shells, see below)
         if (subs.length && text.startsWith('>(')) seg.outSubs.push(subs); // `cat f > >(bash)`: the substitution's commands read what this command writes
         // Why: `exec 3< f.sh; bash <&3`: a descriptor opened from a file earlier on the line (or a `{fd}<` named one) is read by the shell that gets it as stdin
@@ -3117,8 +3730,9 @@ class Parser {
         endSeg(this.i);
         if (nx !== '|') this.markClosedOut(closed);
         if (closed !== undefined) { this.pipeStart = Math.min(this.lastClosePS, this.pipeStart); if (nx !== '|') { this.pipeHead = Math.min(this.lastClosePH, this.pipeHead); this.pipeLead = this.lastClosePL; } }
-        if (nx !== '|' && closed !== undefined && pl) pl.bad = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
-        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) pl.bad = true; } // (#662)
+        if (nx !== '|' && closed !== undefined && pl) pl.bad = pl.unplaced = true; // (R1-F1: a stage that is the closer of a loop / if / case (`done |`): its body came out before the stage record began, so `from` would leave it out of the pipeline)
+        if (nx !== '|' && closedSeg) closedSeg.pipedAfter = true; // (#1366: this stage feeds a later one, see plLast)
+        if (nx !== '|') { if (pl && pl.segs.length && pl.segs[pl.segs.length - 1] === closedSeg && pl.ops.length === pl.segs.length - 1 && !pl.closed) pl.ops.push(nx === '&' ? '|&' : '|'); else if (pl) { pl.bad = true; if (pl.segs.length) pl.segs[pl.segs.length - 1].pipedAfter = true; } } // (#662; #1366 R1-F1: a `|` after a word-less group or glob word still feeds a later stage from the pipeline's last one)
         if (nx !== '|') this.markPipe(this.pipeHead); // (#352 R11-F1: the stage before a `|` ran in a subshell, whatever stage comes after it)
         if (nx === '|') { lastSep = '||'; this.i += 2; }
         else if (nx === '&') { lastSep = '|'; this.i += 2; }
@@ -3248,7 +3862,46 @@ class Parser {
   // (#662: the pipeline record, on the command of the LAST stage: pipeRec = { from: the ctx.out index where the pipeline began (its first stage's substitutions are inside), stages: the commands each stage emitted, ops: the operators as written
   // (`|` or `|&`), wrapped: a stage had a wrapper stripped (command / env / nohup / exec / time ...), pending: false }. Attached once the pipeline has closed and every stage is finished. None when the parser cannot tell: a stage waiting for
   // a heredoc, a group / subshell stage, a last stage that emitted anything but one command. Not enumerable.)
+  // (#1366: the command of the LAST stage of a pipeline whose earlier stages the pipeline record cannot place (a group or subshell stage in front: `(a; b) | git grep …`): pipeLast = true. Only the order of the stages is
+  // unknown there, never what follows the last stage: it is a stage that no `|` / `|&` came after (pipedAfter), alone in its pipeline (it emitted one command), with no heredoc or subshell tail or loop closer behind the record (unplaced).
+  // The last stage prints on the shell's own stdout; the unplaced stages before it only feed it. Not enumerable; pipeRec stays the proof of a fully placed pipeline.)
+  plLast(pl) {
+    if (!pl.closed || pl.unplaced || pl.segs.length === 0) return;
+    const last = pl.segs[pl.segs.length - 1];
+    if (last.pipedAfter || last.sep !== '|' || last.span === undefined || last.pending !== 0 || last.span[1] - last.span[0] !== 1 || last.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')'))) return;
+    // (R1-F2 / R4-B1 / R5-B1: a zsh `coproc` in front makes the whole pipeline the coprocess, its last stage's stdout the coprocess pipe. Every record spelling of that leaked (a redirect-only stage, `!`, a chain of groups, a keyword split by a
+    // backslash-newline), so: any `coproc` in the line's text with the line continuations removed, quoted or not, gives no pipeLast; #1420 #1422. R5-S1: read once per parse, after the cheap returns above.
+    // R6-B1: removing a continuation that ends a comment glues the next line's keyword to the comment (`# note\⏎coproc` → `# notecoproc`), so a word boundary on that text misses it; removing one never splits the letters of a keyword.
+    // #1438: `coprocess-patterns` is no keyword. Every occurrence of the letters on the text with the continuations removed counts when a word character does not touch it on both sides; a place where a continuation was removed counts as a boundary
+    // (it can end a comment or a word and glue the next line's keyword to it: R1-B1, R1-F1, R2-B1), a continuation inside the six letters joins them.
+    // #1477: a dot, a hyphen or a slash also glues the letters into a longer plain shell word (`coproc.txt`, `coproc-x`, `a/coproc`: bash and zsh look those up as commands, never as the keyword), so they count as word characters
+    // here; every other character (quotes, `$`, `{`, `#`, `=` …) and every removed continuation still counts as a boundary. Without a continuation this is `(?<![\w./-])coproc(?![\w./-])` on the text (no longer `\bcoproc\b`).
+    const glued = /[\w./-]/;
+    this.ctx.hasCoproc ??= (() => {
+      const src = this.ctx.rootSrc ?? '';
+      const cut = new Set();
+      let s = '';
+      let from = 0;
+      for (const m of src.matchAll(/\\\r?\n/g)) {
+        s += src.slice(from, m.index);
+        cut.add(s.length);
+        from = m.index + m[0].length;
+      }
+      s += src.slice(from);
+      for (let i = s.indexOf('coproc'); i >= 0; i = s.indexOf('coproc', i + 1)) {
+        const left = i === 0 || !glued.test(s[i - 1]) || cut.has(i);
+        const right = i + 6 === s.length || !glued.test(s[i + 6]) || cut.has(i + 6);
+        if (left && right) return true;
+      }
+      return false;
+    })();
+    if (this.ctx.hasCoproc) return;
+    const c = this.ctx.out[last.span[0]];
+    if (c && !c.pipeLast) Object.defineProperty(c, 'pipeLast', { value: true, enumerable: false, configurable: true });
+  }
+
   plDone(pl) {
+    this.plLast(pl);
     if (pl.attached || !pl.closed || pl.bad || pl.segs.length < 2 || pl.ops.length !== pl.segs.length - 1) return;
     if (!pl.segs.every((x) => x.span !== undefined && x.pending === 0 && !x.pipeOut && !x.words.some((w) => w.qa < 0 && (w.text === '{' || w.text === '}' || w.text === '(' || w.text === ')')))) return;
     const last = pl.segs[pl.segs.length - 1];
@@ -3297,7 +3950,7 @@ class Parser {
       if (isSpace(c)) this.i++;
       else if (c === '\n') { this.nlCheck(); this.i++; if (this.hd.length) this.readHeredocs(); this.lineStart = this.i; } // (#269 R24-B1)
       else if (c === '\\' && s[this.i + 1] === '\n') this.i += 2;
-      else if (c === '#') { while (this.i < n && s[this.i] !== '\n') this.i++; }
+      else if (c === '#') { const from = this.i; while (this.i < n && s[this.i] !== '\n') this.i++; if (this.comments) this.comments.push([from, this.i]); }
       else break;
     }
   }
@@ -3458,7 +4111,7 @@ class Parser {
     this.ctlHead.push(kind === 'loop' ? head : null);
     // (#352 R10: every construct is a level of its own (up): its commands run under the operator of the construct, whatever `;` they are separated by inside it)
     this.ctlUp.push(this.ctx.up);
-    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk' }];
+    this.ctx.up = [...this.ctx.up, { sep: seg ? seg.sep : this.lexOp().sep, lead: seg ? seg.lead : this.lexOp().lead, kind: kind === 'brace' ? 'brace' : 'blk', ...(kind === 'fn' ? { fn: true } : {}), ...(kind === 'brace' || kind === 'cbrace' ? { group: true } : {}) }]; // (fn: the level is a function body: a redirect on its closer applies to every call, not to the pipes that reach the definition; group: a `{ }` group, the one record that tells it from an if / else / elif block, which shares kind 'blk' and the `||` after it: R1-B1)
     if (seg) seg.up = this.ctx.up;
     this.ctlFrom.push(this.ctx.out.length);
     this.ctlNeg.push(neg);
@@ -3565,7 +4218,8 @@ class Parser {
   // (#352 R8-F2: op = the operator that came before the subshell, { sep, afterClose }: a walk applies the may-not-run rule for it when it enters the subshell, so what it saves is settled.
   // A substitution takes the operator of the command it is in (lexOp); anything else, none known: `;`, which trusts nothing.)
   // (holds: a substitution, which runs under the operator of the command it is in: its commands carry that operator, see emit: up. R9-F2: a may-skip mark still owed at this level is part of the operator)
-  inGroup(fn, opIn) {
+  // (#1356: extra = marks added to this level's `up` entry; a process substitution `<( )` / `>( )` / zsh `=( )` passes `psub: true`, which no command substitution, subshell or text carries: the one record that tells a reader running beside its host command from a substitution the host waits for)
+  inGroup(fn, opIn, extra) {
     let op = opIn ?? this.lexOp?.() ?? { sep: ';', afterClose: false };
     const saved = this.ctx.grp;
     const savedUp = this.ctx.up;
@@ -3574,7 +4228,7 @@ class Parser {
     if (op.sep === '&&' && !op.afterClose && owed && relLevel(owed, saved, owed.depth) === 'same') op = { sep: op.sep, afterClose: true, lead: op.lead };
     this.ctx.grp = [...saved, id];
     this.ctx.grpOps.set(id, op);
-    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub' }];
+    this.ctx.up = [...savedUp, { sep: op.sep, lead: op.lead ?? null, kind: 'sub', ...extra }];
     try { return fn(); } finally { this.ctx.grp = saved; this.ctx.up = savedUp; }
   }
 
@@ -3671,9 +4325,12 @@ class Parser {
       setEnv(env, ps[1], value);
       return emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
     }
+    const repeated = new Set(); // (R1-B2: a name assigned twice by the prefixes of ONE command keeps its last value in env, but zsh reads the earlier one in the later (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): collectAssignments makes it unsure)
+    const earlier = Object.create(null); // (R1-B3: no prototype, `constructor=a constructor=b`; #1503: the values a repeated name held before its last assignment, for a line of bare assignments only)
     for (; i < words.length; i++) {
       const a = assignOf(words[i]);
       if (!a) break;
+      if (Object.prototype.hasOwnProperty.call(env, a[0])) { repeated.add(a[0]); (earlier[a[0]] ??= []).push(env[a[0]]); }
       setEnv(env, a[0], a[1]);
     }
     for (let k = 0; k < words.length; k++) {
@@ -3682,7 +4339,17 @@ class Parser {
       const a = assignOf(words[k]);
       if (a && words[k].subs.length && (i >= words.length || k > i)) noteVarFeeds(this.ctx, a[0], words[k].subs);
     }
-    if (i >= words.length) return Object.keys(env).length ? emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose) : null;
+    if (i >= words.length) {
+      if (!Object.keys(env).length) return null;
+      // (#1503: a line of bare assignments only, `PATH=./tools:$PATH PATH=$PATH`, runs them left to right, so the later value can hold the earlier one (`$PATH` is `./tools:…` by then):
+      // the repeated name is marked as on a command's prefixes, and its earlier values are kept for startupValues, which reads every value a bare assignment gives)
+      const bare = emit(this.ctx, [], env, seg.raw, seg.depth, [], seg.sep, seg.afterClose);
+      if (bare && repeated.size) {
+        Object.defineProperty(bare, 'envRepeated', { value: repeated, enumerable: false });
+        Object.defineProperty(bare, 'envEarlier', { value: earlier, enumerable: false });
+      }
+      return bare;
+    }
     // brace expansion: {a,b} in an unquoted word becomes several words (assignment words before the command are exempt)
     const argv = [];
     for (const w of words.slice(i)) {
@@ -3699,6 +4366,7 @@ class Parser {
     }
     seg.typed = words.slice(i).map((w) => w.text); // (the command's words as typed, before any wrapper is unwrapped: see the `typed` property of process)
     const cmd = this.process(argv, env, seg, false);
+    if (cmd && repeated.size) Object.defineProperty(cmd, 'envRepeated', { value: repeated, enumerable: false });
     // (a leading `coproc` was stripped above: its command runs in a background child process, like env / nohup: it is `spawn`ed (its cd moves that child, nothing it does is certain) and wrapped (no plainExit). R1-B3: not when a
     // compound follows it (`coproc if cd D && P; then …`): the whole compound is the child, its level carries `co` (coChild), and the commands in it are judged as the group's are, so only `wrapped`)
     const coAt = words.slice(0, i).findIndex((w) => w.text === 'coproc' && w.qa < 0);
@@ -3716,24 +4384,50 @@ class Parser {
     return w === undefined ? a : [w, ...a.slice(1)];
   }
 
-  process(argv, env, seg, isExec, chdir0 = undefined) {
+  process(argv, env, seg, isExec, chdir0 = undefined, runner = null) {
     let a = this.winFix(argv, seg);
     // (a wrapper's -C / --chdir: the directory the command runs in; two of them, or one not readable: null. Codex recheck: a command inside a
     // script such a wrapper started (`env -C D sh -c '…'`) runs in D or wherever the script's own cd took it: unknown, null)
     let chdir = chdir0 !== undefined ? chdir0 : this.ctx.chdirInherit !== undefined ? null : undefined;
     let fan = null; // the xargs / parallel that built this command from stdin text
     let fanRuns = false; // (xargs / parallel is the command that runs, with or without a command to build: a bare `parallel` has none, `unwrap` gives nothing)
-    const runnerDirs = [];
+    const runnerDirs = [...(runner?.runnerDirs ?? [])]; // (an alternative reading of a runner's words carries the runner's context, see the alternatives loop)
     let spawn = isExec; // (#352 R10-F6: a wrapper that starts a child process (env, nohup, nice, timeout, sudo, xargs ...), find -exec, a launcher: what the command changes is the child's; command / builtin / exec / noglob / nocorrect / time stay this shell's)
     let wrapped = false; // (any wrapper unwrapped, one this shell runs itself too: `command exit 1` / `noglob exit 1` / `time exit 1` may leave no shell either; see plainExit. A leading `coproc` is also `spawn`, below)
-    let viaRunner = false; // a package runner (npx, npm exec, pnpm dlx ...) started it: a bare name is looked up in node_modules/.bin
+    let viaRunner = runner !== null; // a package runner (npx, npm exec, pnpm dlx ...) started it: a bare name is looked up in node_modules/.bin
+    let runnerIn = null; // (#903 B) a bare npx / npm exec among the wrappers: it reads its stdin as shell text (bareRunner)
     // extCd (T2): a `time`, `command` or `builtin` stood in front. Whether it ran the command as the shell's own builtin or as an external program differs by shell and spelling (dash has no `time` keyword, zsh's `command cd` runs /usr/bin/cd,
     // bash's `time` after an assignment is a program), so a `cd` behind it may or may not have moved THIS shell: git-policy leaves the directory unknown. Not `spawn` (bash really moves), not truncated (`\time make` is everyday).
     let extCd = false;
+    const wrapperOuts = []; // (#902) the wrappers' own output files, see wrapperOutputs
+    let ptyGiven = false; // (a script / screen / unbuffer / ssh stood before this point: nohup's stdout may be its pty)
+    const bareRuns = []; // (#942) every bare command name this command looks up on PATH ({ name, chdir, byName, final }): the wrappers' own names (read by name) and the program they start
+    const pathRuns = []; // (#904) every path-run program this command was read through BY NAME ({ rec, chdir }): the by-name reading drops the word before any record names the file
     for (let guard = 0; guard < 32 && a.length; guard++) {
       if (base(a[0]) === 'xargs' || base(a[0]) === 'parallel') fanRuns = true;
+      if (runnerIn === null && !fan) runnerIn = bareRunner(a); // (not behind an xargs / parallel: the pipe is that program's stdin, not the runner's)
+      // (#991) a package runner's own directories, read from its argv BEFORE the unwrap (a runner that does not unwrap, `npm view r --cache D`, is read too) with the environment in force here
+      if (PACKAGE_RUNNERS.has(base(a[0]))) for (const d of runnerDirOutputs(a, env, lineAssignments(this.ctx.out), this.ctx.sessionEnv)) {
+        const ent = { target: d.dir, wrapper: base(a[0]), chdir, dir: true, layout: d.layout, via: d.via, ...(d.tree ? { tree: true } : {}), ...(d.up ? { up: true } : {}) };
+        const dup = wrapperOuts.find((o) => o.dir === true && o.target === ent.target && o.chdir === ent.chdir && o.layout === ent.layout);
+        if (dup) { if (ent.tree) dup.tree = true; if (ent.up) dup.up = true; } else wrapperOuts.push(ent); // (R3-S2: the flags of a repeated record are merged onto the first)
+      }
       const un = unwrap(a, this.ctx.runnerPlain);
-      if (!un) break;
+      // (R1-B1 / R2-B1: a script line with no child (`script --log-timing t.log s.log`, `script -q session.log`) starts the default shell and still opens its files; help / version record none, scriptOutputs skips them)
+      const recordOuts = () => { // (#902) the wrapper's own output words, with the directory as it is BEFORE this wrapper's own -C (where the wrapper starts: `env -C D script -q x.log ls` writes D/x.log, `script -q x.log env -C D ls` writes ./x.log)
+        const tail = !un ? a.length : un.argv.length <= a.length && un.argv.every((w, k) => w === a[a.length - un.argv.length + k]) ? a.length - un.argv.length : a.length;
+        for (const w of wrapperOutputs(a, tail, env)) {
+          const ent = typeof w === 'string' ? { target: w, wrapper: base(a[0]), chdir } : w.dir !== undefined ? { target: w.dir, wrapper: base(a[0]), chdir, dir: true } : { target: w.dyn ?? w.tty, wrapper: base(a[0]), chdir, ...(w.dyn !== undefined ? { dyn: true } : {}), ...(w.tty !== undefined ? { tty: true, pty: ptyGiven } : {}) };
+          // (#991: the directory the runner's own words gave above, read again from the unwrapped words: ONE record, marked `strict` so the files guard also asks the unwrap reading's rule of it (the directory itself or a place inside it; null base and climbing included))
+          if (ent.dir === true) { const same = wrapperOuts.find((o) => o.dir === true && o.layout !== undefined && o.chdir === ent.chdir && (o.target === ent.target || (ent.target === '' && o.target === '.'))); if (same) { same.strict = true; continue; } }
+          if (!wrapperOuts.some((o) => o.target === ent.target && o.chdir === ent.chdir && o.tty === ent.tty && o.dir === ent.dir && o.layout === ent.layout)) wrapperOuts.push(ent);
+        }
+        if (['script', 'screen', 'unbuffer', 'ssh'].includes(base(a[0]))) ptyGiven = true;
+      };
+      if (!un) { if (base(a[0]) === 'script') recordOuts(); break; }
+      recordOuts();
+      if (looksUpOnPath(a[0])) bareRuns.push({ name: a[0], chdir, byName: true, final: false });
+      { const pr = pathRunRecord(a); if (pr) pathRuns.push({ rec: pr, chdir }); } // (#904: chdir as it is BEFORE this wrapper's own -C applies: where the wrapper itself is looked up)
       wrapped = true;
       if (base(a[0]) === 'time' || base(a[0]) === 'command' || base(a[0]) === 'builtin') extCd = true; // (`builtin`: dash has none, "not found": the cd never runs and the line goes on in the old directory)
       if (PACKAGE_RUNNERS.has(base(a[0]))) {
@@ -3754,7 +4448,7 @@ class Parser {
         if (this.ctx.envAlts > ALT_CAP) { this.ctx.truncated = true; break; }
         const altEnv = { ...env };
         applyEnvEdits(altEnv, { all: false, removed: [], unsure: true });
-        this.process(alt, altEnv, seg, true, chdir);
+        this.process(alt, altEnv, seg, true, chdir, viaRunner ? { runnerDirs: [...runnerDirs] } : null); // (R2-B1: a reading of a runner's own words is still looked up in node_modules/.bin, from the same --prefix directories as the main one)
       }
       applyEnvEdits(env, un.envEdits);
       for (const k of Object.keys(un.env)) {
@@ -3765,6 +4459,13 @@ class Parser {
     }
     // Why: bash sets $BASH to its own path (zsh leaves it unset), so `"${BASH:-bash}" f.sh` runs f.sh with bash: read as bash, unless the text (or the environment) can bind
     // the name. Every other spelling (`$BASH f.sh` vanishes under zsh and runs f.sh itself) keeps its run-time head AND adds the bash / sh readings, so it is judged as strictly as either
+    if (a.length) { // (#904: the final program, when a by-name branch of scriptFileOfArgv takes it before the path branch: a shell, an interpreter, `source`)
+      const pr = pathRunRecord(a);
+      const sf = pr ? scriptFileOfArgv(a) : null;
+      const byName = /[/]/.test(a[0]) || SHELLS.has(base(a[0])) || base(a[0]) === 'source' || INTERPRETER.test(base(a[0])); // (a plain Windows path word, `.\build.cmd`, is read as the file it is, not by name: no mark)
+      if (pr && byName && !(sf && sf.kind === 'exec' && sf.file === a[0])) pathRuns.push({ rec: pr, chdir });
+    }
+    if (a.length && looksUpOnPath(a[0])) bareRuns.push({ name: a[0], chdir, byName: SHELLS.has(a[0]) || INTERPRETER.test(a[0]), final: true });
     let bashAlso = null;
     if (a.length && BASH_WORD.test(a[0])) {
       if (this.ctx.bashPlain && BASH_DEFAULT.test(a[0])) { a = ['bash', ...a.slice(1)]; if (this.ctx.bashState) this.ctx.bashState.rewrote = true; }
@@ -3777,10 +4478,17 @@ class Parser {
     // typed: the words the command was typed with (a quoted string, a substitution and a heredoc body stay one word; comments are not words; leading NAME=value words are not in it), wrappers included. Not enumerable
     if (cmd && seg.typed) Object.defineProperty(cmd, 'typed', { value: seg.typed, enumerable: false });
     if (cmd && chdir !== undefined) Object.defineProperty(cmd, 'chdir', { value: chdir, enumerable: false });
+    if (cmd && pathRuns.length) Object.defineProperty(cmd, 'pathRuns', { value: pathRuns, enumerable: false });
+    if (cmd && bareRuns.length) Object.defineProperty(cmd, 'bareRuns', { value: bareRuns, enumerable: false });
+    if (cmd && wrapperOuts.length) { // (#902: more distinct output files than the guards resolve one by one: refused, with its own reason)
+      if (wrapperOuts.length > MAX_WRAPPER_OUTS) { this.ctx.refused ??= REFUSED_WRAPPER_OUTS; this.ctx.truncated = true; }
+      Object.defineProperty(cmd, 'wrapperOuts', { value: wrapperOuts, enumerable: false });
+    }
     if (cmd && spawn) Object.defineProperty(cmd, 'spawn', { value: true, enumerable: false });
     if (cmd && wrapped) Object.defineProperty(cmd, 'wrapped', { value: true, enumerable: false });
     if (cmd && extCd) Object.defineProperty(cmd, 'extCd', { value: true, enumerable: false });
     if (cmd && viaRunner) Object.defineProperty(cmd, 'viaRunner', { value: true, enumerable: false });
+    if (cmd && fan) Object.defineProperty(cmd, 'fanWords', { value: fan, enumerable: false }); // (the exact xargs / parallel words, the launched command's included, as the replace-token reading of fanOut sees them: the live-database guard reads the launcher's own options from them)
     if (cmd && fanRuns) Object.defineProperty(cmd, 'fan', { value: true, enumerable: false }); // (R11-F2: xargs / parallel is the command that runs, not a word among the arguments: the live-database guard)
     if (cmd && (seg.negated || segNeg(seg))) Object.defineProperty(cmd, 'negated', { value: true, enumerable: false }); // (#352 R8: see git-policy's may-not-run rule)
     if (cmd && runnerDirs.length) Object.defineProperty(cmd, 'runnerDirs', { value: runnerDirs, enumerable: false });
@@ -3832,7 +4540,28 @@ class Parser {
       addFeeds(cmd, st);
     }
     this.interpret(a, seg, cmd);
+    if (cmd && runnerIn) this.runnerStdin(seg, cmd, runnerIn);
     return cmd;
+  }
+
+  // (#903 B) What a bare npm runner's stdin holds is the text of npm's script shell: read as `sh` with no script operand reads it (pipe, heredoc, here-string, `< file`; an unknown feed is flagged). The command itself is not
+  // rewritten: it stays `npx` / `npm exec`, so every other reading of it is as before. A new process (a `cd` in the text does not move this shell), with node_modules/.bin on its PATH (as for `npx sh -c TEXT`); with a workspace
+  // option npm runs it once per workspace, in that workspace's directory: unknown (null), like the commands of a script text a `sudo -D` started. The mark `runnerStdin` ({ workspace, fed }) is for the policies' own rules.
+  runnerStdin(seg, cmd, r) {
+    const saved = this.cmd;
+    const savedBin = this.ctx.binPath;
+    const savedChdir = this.ctx.chdirInherit;
+    this.cmd = cmd;
+    this.ctx.binPath = true;
+    if (r.workspace) this.ctx.chdirInherit = null;
+    else if (cmd.chdir !== undefined) this.ctx.chdirInherit = cmd.chdir;
+    let src;
+    try {
+      this.markProc();
+      src = this.runStdin(seg, seg.depth + 1);
+    } finally { this.cmd = saved; this.ctx.binPath = savedBin; this.ctx.chdirInherit = savedChdir; }
+    const fed = src.texts.length > 0 || src.unknown || src.st.files.length > 0 || src.st.computed.length > 0;
+    Object.defineProperty(cmd, 'runnerStdin', { value: { workspace: r.workspace, fed }, enumerable: false });
   }
 
   // Why: `xargs -I{} sh -c '{}' < f.sh`, `xargs bash -c < f.sh`, `cat f.sh | xargs -0 sh -c`: xargs puts the text it reads into the command line of the shell, as the
@@ -3841,13 +4570,10 @@ class Parser {
   fanOut(seg, fan, argv, cmd) {
     if (!SHELLS.has(base(argv[0]))) return;
     const r = shellInvocation(argv);
-    const repl = new Set(['{}']);
+    const repl = replaceTokens(fan);
     let argFile = null;
     for (let k = 1; k < fan.length; k++) {
       const t = fan[k];
-      if ((t === '-I' || t === '-J') && fan[k + 1] !== undefined) repl.add(fan[k + 1]);
-      else if (/^-[IJ]./.test(t) || /^--replace=./.test(t)) repl.add(t.startsWith('--') ? t.slice(10) : t.slice(2));
-      else if (/^-i./.test(t)) repl.add(t.slice(2));
       if (t === '-a' || t === '--arg-file') argFile = fan[k + 1] ?? null;
       else if (/^-a./.test(t) && t[1] !== '-') argFile = t.slice(2);
       else if (t.startsWith('--arg-file=')) argFile = t.slice(11);
@@ -3957,10 +4683,10 @@ class Parser {
     if (hold) hold[hold.length - 1].proc = true;
   }
 
-  runScript(seg, words, text, depth) {
+  runScript(seg, words, text, depth, ps = false) {
     // Why: `eval "$(cat f)"`: the script is f's text, judged as it is (noteWords); read again, the text `$(cat f)` would be a command word, which is split (scanned)
     if (this.noteWords(seg, words, depth, true)) return;
-    this.subParse(text, depth);
+    this.subParse(text, depth, undefined, ps);
   }
 
   runStdin(seg, depth) {
@@ -3969,6 +4695,7 @@ class Parser {
     for (const text of src.texts) this.subParse(text, depth);
     if (src.unknown) this.ctx.dynamic = true;
     addFeeds(this.cmd, src.st);
+    return src;
   }
 
   // bash <(cmd) / source <(cmd): the script is whatever cmd prints
@@ -4094,10 +4821,10 @@ class Parser {
       this.tmux(argv, seg, depth);
     } else if (name === 'pwsh' || name === 'powershell') {
       const text = pwshInvocation(argv);
-      if (text) { this.markProc(); this.runScript(seg, argv.slice(1), text, depth); }
+      if (text) { this.markProc(); this.runScript(seg, argv.slice(1), text, depth, true); }
     } else if (name === 'iex' || name === 'invoke-expression') {
       const words = argv.slice(1).filter((w) => !/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/i.test(w));
-      if (words.length) this.runScript(seg, words, words.join(' '), depth);
+      if (words.length) { const text = words.join(' '); this.runScript(seg, words, this.ps ? psLineEnds(text) : text, depth, this.ps); } // (R4-B2: in PowerShell text the iex text is PowerShell, like a pwsh payload)
     } else if (name === 'start-process' || name === 'saps' || name === 'start') {
       this.startLauncher(argv, seg, name);
     } else if (name === 'cmd') {
@@ -4115,7 +4842,7 @@ function newCtx(maxDepth, expired, bashState) {
 
 // The text with every comment the lexer skips blanked out (newlines kept), from a lexing pass that interprets nothing (muted); null when that pass did not
 // read the whole text (a limit, an error): the caller keeps the text as it is.
-function withoutComments(src, maxDepth, expired) {
+export function withoutComments(src, maxDepth, expired) {
   const ctx = newCtx(Math.min(Math.max(maxDepth, 0), HARD_MAX_DEPTH), expired, null);
   ctx.muted = 1;
   const p = new Parser(ctx, src);
@@ -4131,6 +4858,30 @@ function withoutComments(src, maxDepth, expired) {
 // The reason a policy gives for a line whose parse is undecidable (see readHeredocs)
 export const UNDECIDABLE_HEREDOC = 'the line has a heredoc whose end the shells read differently (a backslash-newline or a carriage return in its body or delimiter), so it cannot be said what is body text and what is a command. Rewrite it with a plain delimiter and no trailing backslash or carriage return in the body (or write the text to a file first).';
 
+// #1073: bash and zsh read a carriage return as an ordinary word character (and a backslash before it escapes it: no line continuation); this parser reads it as a blank, so it would judge another line than the shell runs. Both guards refuse such a text instead: the typed line and every script, sourced or startup file read to judge it.
+export const CARRIAGE_RETURN = "the command holds a carriage return (\\r): bash and zsh read it as part of a word, so the guard cannot judge the line the way the shell runs it. Remove it; if you need one, write $'\\r' or printf '\\r'. A script file saved with CRLF line ends: save it with LF line ends, or (on Windows) run it directly as ./x.sh with #!/bin/bash (or no shebang).";
+
+// #1112: the one script file read as LF on Windows. Git Bash reads CR-LF as a line end, so a script saved with CRLF (core.autocrlf=true) runs; the guards still refuse it (#1073) unless PATH plays no part in which program runs it:
+// the command word IS the script path (it holds a / or \, no expansion, not a .cmd / .bat file: cmd.exe runs those), typed with nothing in front of it (no wrapper, no assignment, not inside a `bash -c` / `pwsh -Command` text), and the file's first line names a fixed shell (`#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/bash`,
+// `#!/usr/bin/sh`: no option, no other word) or there is no shebang (Git Bash then runs it itself). The line ends must be consistently CR-LF (every LF has a CR before it, no other CR, no backslash before a CR-LF: bash reads
+// that as an escaped CR, so joining the lines would be another text than the one it runs). -> the text with each CR-LF read as LF, else the text as it was (the caller's CARRIAGE_RETURN refusal stands). Never for a
+// typed line, decoded text, a sourced or startup file, a shell word's file or a script a wrapper starts, and never below the typed line's own script: a script that script runs, a feed, a package script or any other nested
+// evaluation keeps the refusal (another shell may run it: wsl, dash, npm's script shell, and the guard cannot tell which). `c` is the command that runs the file, `file` the word the script record names, `typedLine` whether
+// the file is read for a command of the typed line itself (evaluation depth 0).
+const CRLF_DIRECT_SHEBANG = /^#!\/(?:usr\/)?bin\/(?:bash|sh)$/;
+export function crlfDirectRunText(text, c, { platform, shell } = {}, file = undefined, typedLine = false) {
+  if (platform !== 'win32' || shell === 'powershell' || typedLine !== true || typeof text !== 'string' || !text.includes('\r')) return text;
+  const w = c?.argv?.[0];
+  if (typeof w !== 'string' || w !== file || !/[\\/]/.test(w) || /[$`*?[\]{}~]/.test(w)) return text;
+  if (/\.(?:cmd|bat)$/i.test(w)) return text; // (cmd.exe runs a batch file by its extension, whatever its first line says)
+  if (c.wrapped === true || c.spawn === true || c.viaRunner || (c.up ?? []).some((u) => u.kind === 'text') || c.typed?.[0] !== w || Object.keys(c.env ?? {}).length > 0) return text;
+  if (/(?<!\r)\n/.test(text) || /\\\r\n/.test(text)) return text;
+  const lf = text.replace(/\r\n/g, '\n');
+  if (lf.includes('\r')) return text;
+  if (lf.startsWith('#!') && !CRLF_DIRECT_SHEBANG.test(lf.split('\n', 1)[0])) return text;
+  return lf;
+}
+
 export function simpleCommands(str, opts) {
   const requested = Number.isFinite(opts?.maxDepth) ? Math.trunc(opts.maxDepth) : 5;
   // opts.expired: () => true once the evaluation's deadline (CPU limit or hard wall cap, see budgetExpired) has passed; scans that can run long poll it and give up (truncated)
@@ -4140,6 +4891,7 @@ export function simpleCommands(str, opts) {
   let parser = null;
   try {
     parser = new Parser(ctx, String(str ?? ''));
+    parser.ps = opts?.ps === true; // (the PowerShell tool's own text, already through psLineEnds)
     ctx.rootSrc = parser.src;
     // Why: every text of an evaluation (script, startup file, file the line wrote, heredoc body, nested frame) is parsed apart, but another text may bind BASH for the shell that runs this
     // one. The first text that can bind it ends the rewrite for every text after it; a text already rewritten before that is stale, and the policy reruns the evaluation (bashState.bound)
@@ -4147,6 +4899,7 @@ export function simpleCommands(str, opts) {
     const binds = bindsBash(parser.src) && bindsBash(withoutComments(parser.src, requested, expired) ?? parser.src);
     if (binds && bashState) bashState.bound = true;
     ctx.bashPlain = (opts?.env ?? process.env).BASH === undefined && !binds && !bashState?.bound;
+    ctx.sessionEnv = opts?.env; // (R2-B2: the launching session's environment, only where the caller gave it)
     ctx.runnerPlain = !rebindsRunner(parser.src); // (#746 C1: nothing on the line can make `npx` or its PATH lookup something else)
     parser.parseTop(0);
   } catch {
@@ -4154,6 +4907,8 @@ export function simpleCommands(str, opts) {
     try { parser?.drain(true); } catch { /* best effort */ }
   }
   Object.defineProperty(ctx.out, 'truncated', { value: ctx.truncated, enumerable: false });
+  // work: the characters this parse lexed in all (the budget MAX_WORK caps); a test reads it to prove a retry is charged without timing the run
+  Object.defineProperty(ctx.out, 'work', { value: ctx.work, enumerable: false });
   // refused: with `truncated`, the form the parser refuses to read (a ${ cmd; } or similar; #269 R17-F3), so the guard can name it; null otherwise
   Object.defineProperty(ctx.out, 'refused', { value: ctx.refused, enumerable: false });
   // undecidable: a heredoc whose end the shells read differently (see readHeredocs); truncated is set with it, so a caller that refuses a cut-short parse refuses this one too, and one that wants the cause can ask

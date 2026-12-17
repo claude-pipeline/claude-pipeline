@@ -20,13 +20,13 @@ import { readJob, waitJob } from '../lib/jobs.mjs';
 import { defaultRoundRange } from '../lib/review-round.mjs';
 import { seamValue } from '../lib/seams.mjs';
 import { loadState } from '../lib/state.mjs';
-import { ensureRoundDir, roundDir, writeFileAtomic } from '../lib/review-context.mjs';
+import { ensureRoundDir, roundDir, setAsideRemedy, writeFileAtomic } from '../lib/review-context.mjs';
 
 export const meta = {
   summary: 'run Codex\'s review round (codex) or the publish half of a round (publish) as one command',
   usage: [
     'pipeline round codex --pr N --round R [--base B] [--head H] [--max-minutes M] [--repo DIR]   (M default 60, max 120)   RUN IT IN THE BACKGROUND (Bash run_in_background): it waits for Codex',
-    '  -> exit 0 {ok, codex:{counts, codexPath, baseOnly?, resolutionOnly?, reviewKind?, resolutionIneligible?, fromState?}, reviewer, arbiter?}   reviewKind = what the round reviewed (merge-base | previous | synthetic | resolution | conflict (a counted round on the changes of the PR itself plus how each conflict with the default branch was resolved) | whole-pr; synthetic with no change of its own is baseOnly), resolutionIneligible = why the free resolution-only round was refused (the short code, e.g. history-nonmerge), display only   arbiter: the JSON of `arbiter needed --pr N --round R` verbatim, run once when reviewer is fable and the round has no arbiter record',
+    '  -> exit 0 {ok, codex:{counts, codexPath, baseOnly?, resolutionOnly?, catchUp?, reviewKind?, resolutionIneligible?, fromState?}, reviewer, arbiter?}   reviewKind = what the round reviewed (merge-base | previous | synthetic | resolution | conflict (a round on the changes of the PR itself plus how each conflict with the default branch was resolved; counted unless catchUp is true: reviewed in full, not counted, no owner grant) | whole-pr; synthetic with no change of its own is baseOnly), resolutionIneligible = why the free resolution-only round was refused (the short code, e.g. history-nonmerge), display only   arbiter: the JSON of `arbiter needed --pr N --round R` verbatim, run once when reviewer is fable and the round has no arbiter record',
     '     (with an arbiter record: arbiterState:{recorded, proofOk}; `arbiter needed` is not a read, so it is not called again)',
     '  -> a failed `arbiter needed` (non-zero exit or no JSON): {ok:false, step:"arbiter-needed", error, result:<its JSON>, codex, reviewer} with the step\'s exit code (error copied from the child; same shape as round publish), e.g. stale-terminal with restartRequired',
     '  -> exit 0 {ok, state:"running", next:"rerun round codex"}: still running after M minutes; the same command adopts the same job',
@@ -43,7 +43,7 @@ export const meta = {
     '     a job that exited 0 while the state records round R at another base:head (round discarded and recorded again during the wait) is exit 1 identity-mismatch with next `state show --pr N`: nothing reported, never `arbiter needed`',
     '  the command exits early when the process that started it is gone (the job keeps running; rerun it)',
     'pipeline round publish --pr N --round R [--repo DIR]',
-    '  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids], warnings, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read)',
+    '  -> exit 0 {ok, capDeferral:{applied, ids, refusals, rounds}, accepted:{ids, path, count}, followups:[{id, issue}], held:[ids], warnings, findingsOmitted?, outcome}; outcome is `state outcome` verbatim, needsHuman included (published first, then read); findingsOmitted:true when the outbound scan refused review-finding text and a step left it out (#1424)',
     '  steps, in order: triage cap-defer --pr N --round R · comment --pr N --kind triage · followups create --round R (and once more for each other round capDeferral.rounds names) · comment --pr N --kind triage · state show --round R --accepted · state outcome',
     '  capDeferral = `triage cap-defer` verbatim: at the last allowed round, accepts that are ALL low severity are turned into follow-up issues UNAPPLIED (review.cap_low_accepts): applied true when it did so now, ids = every deferred item of the state (also on a rerun, when applied is false), rounds = the rounds still to file; accepted.ids then excludes them: no implementer for them. A refusal is applied false and never stops the bundle',
     '  identity: .review/state.json is for PR N and records round R, else exit 1 identity-mismatch before anything runs',
@@ -92,7 +92,7 @@ function readState(root) {
 function checkIdentity(root, pr, round, { mayBeRecorded = false } = {}) {
   const state = readState(root);
   if (state && state.pr !== pr) {
-    throw identityMismatch(`.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run`);
+    throw identityMismatch(`.review/state.json belongs to PR #${state.pr}, not #${pr}: nothing was run.${setAsideRemedy(state.pr)}`);
   }
   const recorded = state?.rounds.some((r) => r.n === round) === true;
   if (recorded && !mayBeRecorded) {
@@ -136,7 +136,7 @@ function reportFromState(root, state, round) {
     ok: true,
     codex: {
       counts: countsFromState(r), codexPath: roundDir(root, round), fromState: true,
-      ...(r.baseOnly ? { baseOnly: true } : {}), ...(r.resolutionOnly ? { resolutionOnly: true } : {}),
+      ...(r.baseOnly ? { baseOnly: true } : {}), ...(r.resolutionOnly ? { resolutionOnly: true } : {}), ...(r.catchUp ? { catchUp: true } : {}),
       ...(typeof r.reviewBaseKind === 'string' ? { reviewKind: r.reviewBaseKind } : {}), ...(typeof r.resolutionIneligible === 'string' ? { resolutionIneligible: r.resolutionIneligible } : {}),
     },
     reviewer: state.reviewer,
@@ -149,7 +149,7 @@ function reportFromOutput(json) {
     ok: true,
     codex: {
       counts: json.counts, codexPath: json.path,
-      ...(json.baseOnly ? { baseOnly: true } : {}), ...(json.resolutionOnly ? { resolutionOnly: true } : {}),
+      ...(json.baseOnly ? { baseOnly: true } : {}), ...(json.resolutionOnly ? { resolutionOnly: true } : {}), ...(json.catchUp ? { catchUp: true } : {}),
       ...(typeof json.reviewKind === 'string' ? { reviewKind: json.reviewKind } : {}), ...(typeof json.resolutionIneligible === 'string' ? { resolutionIneligible: json.resolutionIneligible.split(':')[0] } : {}),
     },
     reviewer: json.reviewer,
@@ -446,7 +446,10 @@ async function roundPublish(rest, ctx) {
   const followups = (after?.rounds.filter((r) => filedRounds.has(r.n)).flatMap((r) => r.items ?? []) ?? [])
     .filter((i) => i.final?.decision === 'FOLLOW-UP' && typeof i.followupIssue === 'string')
     .map((i) => ({ id: i.id, issue: i.followupIssue }));
-  const warnings = ['cap-defer', 'comment', ...ran.filter((id) => id.startsWith('followups')), 'comment-links', 'accepted'].flatMap((id) => (Array.isArray(results[id].warnings) ? results[id].warnings : []));
+  const stepIds = ['cap-defer', 'comment', ...ran.filter((id) => id.startsWith('followups')), 'comment-links', 'accepted'];
+  const warnings = [...new Set(stepIds.flatMap((id) => (Array.isArray(results[id].warnings) ? results[id].warnings : [])))]; // the two triage comment passes warn alike
+  // The outbound scan refused review-finding text that a step then left out (#1424): one flag for the bundle, the warnings say where.
+  const findingsOmitted = stepIds.some((id) => results[id].findingsOmitted === true || (Array.isArray(results[id].created) && results[id].created.some((c) => c.findingsOmitted === true)));
   return {
     exitCode: EXIT.OK,
     output: {
@@ -456,6 +459,7 @@ async function roundPublish(rest, ctx) {
       followups,
       held: Array.isArray(results.followups.held) ? results.followups.held : [],
       warnings,
+      ...(findingsOmitted ? { findingsOmitted: true } : {}),
       outcome: results.outcome,
     },
   };

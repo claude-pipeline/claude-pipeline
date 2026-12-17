@@ -7,15 +7,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, cpSync, copyFileSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, copyFileSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createFakeGh } from './helpers/fakegh-env.mjs';
 import { run as update, meta, installerEnv, shQuote, psQuote } from '../pipeline/commands/update.mjs';
 import { compare, fetchRemote, ISO_DIR_PREFIX, isolatedGit, isolatedGitArgs, isolatedGitEnv, mainSha, makeIsoDir, withIsolatedGit, UPSTREAM_HOST, UPSTREAM_REPO, UPSTREAM_URL } from '../pipeline/lib/upstream.mjs';
 import { seamValue } from '../pipeline/lib/proc.mjs';
+import { sha256File } from '../pipeline/lib/installer.mjs';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -103,6 +104,28 @@ async function withTmp(home, fn) {
   }
 }
 
+// A copy of an installed home. The installed <home>/pipeline is a link to pipeline-versions/<id>/ (#1525) and a plain copy keeps pointing at the ORIGINAL home's folder (not
+// ours any more: a foreign link), so the copy's link is made to point into the copy.
+function copyHome(from, to) {
+  cpSync(from, to, { recursive: true });
+  const link = join(to, 'pipeline');
+  if (!lstatSync(join(from, 'pipeline')).isSymbolicLink()) return;
+  const id = basename(readlinkSync(join(from, 'pipeline')));
+  // on Windows cpSync copies a junction's contents as a real directory (the old layout): remove that, and the link is made below
+  if (lstatSync(link).isSymbolicLink()) rmSync(link); else rmSync(link, { recursive: true, force: true });
+  symlinkSync(join(to, 'pipeline-versions', id), link, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+// What an install made before #1525 looks like: <home>/pipeline a real directory, no pipeline-versions/. The one install that moves such a home to the versioned layout is
+// the only one that still waits for a quiet moment.
+function toOldLayout(home) {
+  const link = join(home, 'pipeline');
+  const real = realpathSync(link);
+  rmSync(link);
+  cpSync(real, link, { recursive: true });
+  rmSync(join(home, 'pipeline-versions'), { recursive: true, force: true });
+}
+
 // One real update into a throwaway home, reused (copied) by the --check tests.
 let updatedCache = null;
 async function updatedHome() {
@@ -114,7 +137,7 @@ async function updatedHome() {
     updatedCache = home;
   }
   const copy = newHome();
-  cpSync(updatedCache, copy, { recursive: true });
+  copyHome(updatedCache, copy);
   return copy;
 }
 
@@ -918,7 +941,7 @@ const OLD_SHA = 'c'.repeat(40);
 async function scheduledWorld() {
   const account = scratch('cp-upd-account');
   const home = join(account, '.claude');
-  cpSync(await updatedHome(), home, { recursive: true });
+  copyHome(await updatedHome(), home);
   const manifestFile = join(home, 'pipeline', 'INSTALLED.json');
   const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
   writeFileSync(manifestFile, `${JSON.stringify({ ...manifest, sourceSha: OLD_SHA }, null, 2)}\n`);
@@ -981,19 +1004,47 @@ test('scheduled, real installer: a different version installed during the downlo
   assert.equal(status.state, 'behind');
 });
 
-test('scheduled, real installer: a live review lease defers (exit 0), names the holder, writes nothing and tells nobody', async () => {
+test('scheduled, real installer: while the home still has the old real pipeline/ directory, a live review lease defers (exit 0), names the holder, writes nothing and tells nobody', async () => {
   const w = await scheduledWorld();
+  toOldLayout(w.home);
   const { openOrRenewLease } = await import('../pipeline/lib/review-lease.mjs');
-  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 });
+  const leaseOpts = { dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 };
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, ...leaseOpts });
+  const { psStarts } = await import('../pipeline/lib/worktree-prune/live-sessions.mjs');
+  // the session's running command: this very test process, as its own process lease (what the installer waits for; an idle session's entry does not block)
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...leaseOpts, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
   const before = readFileSync(w.manifestFile, 'utf8');
   const { r, notices, status } = await scheduledOver(w);
   assert.equal(r.exitCode, 0, JSON.stringify(r.output));
   assert.equal(r.output.action, 'deferred');
-  assert.match(r.output.message, /acme\/app #7/);
+  // a host without `ps` (Windows) cannot confirm the marker's process, so the blocker is a `scan-error` whose message names the lease, not the PR: repo and PR are read from the status record
+  assert.ok(status.deferredBy.some((b) => b.repo === 'acme/app' && b.pr === 7), JSON.stringify(status.deferredBy));
   assert.equal(readFileSync(w.manifestFile, 'utf8'), before, 'nothing was installed');
   assert.equal(notices.length, 0);
   assert.equal(status.state, 'deferred-by-review');
   assert.equal(status.deferredBy[0].repo, 'acme/app');
+  assert.equal(status.deferredBy[0].pr, 7);
+});
+
+test('scheduled, real installer: with the versioned layout a running command no longer defers - main installs, the folder the running command loads from stays', async () => {
+  const w = await scheduledWorld();
+  // an older but clean install: one file differs from main's, and the manifest vouches for it
+  const bin = join(w.home, 'pipeline', 'bin', 'pipeline.mjs');
+  writeFileSync(bin, '// an older build\n', { flag: 'a' });
+  const manifest = JSON.parse(readFileSync(w.manifestFile, 'utf8'));
+  manifest.files['pipeline/bin/pipeline.mjs'] = sha256File(bin);
+  writeFileSync(w.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+  const oldDir = realpathSync(join(w.home, 'pipeline'));
+  const { openOrRenewLease } = await import('../pipeline/lib/review-lease.mjs');
+  const { psStarts } = await import('../pipeline/lib/worktree-prune/live-sessions.mjs');
+  const leaseOpts = { dir: w.leases, home: w.account, env: { CLAUDECODE: '1' }, ancestorPid: null, waitMs: 150 };
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, ...leaseOpts });
+  await openOrRenewLease({ worktree: join(w.account, 'wt'), repoId: 'acme/app', pr: 7, command: 'verify', ...leaseOpts, asProcess: true, processHolder: { sessionId: `proc-${process.pid}-0123abcd`, pid: process.pid, pidStart: psStarts([process.pid])?.get(process.pid) } });
+  const { r, sha } = await scheduledOver(w);
+  assert.equal(r.output.action, 'updated', JSON.stringify(r.output));
+  assert.equal(readManifest(w.home).sourceSha, sha);
+  assert.notEqual(realpathSync(join(w.home, 'pipeline')), oldDir, 'the link moved to a new version folder');
+  assert.equal(existsSync(join(oldDir, 'bin', 'pipeline.mjs')), true, 'the old folder is still there');
 });
 
 // R2-F4: on Windows an environment name is case-insensitive, so a mixed-case spelling reaches the child's PIPELINE_TEST_MODE lookup all the same.

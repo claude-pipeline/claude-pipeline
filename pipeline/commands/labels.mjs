@@ -19,6 +19,7 @@ export const LABELS = Object.freeze([
   { name: 'agent-build', color: '1d76db', description: 'Ask the pipeline to build this' },
   { name: 'human-approved', color: '0e8a16', description: 'Owner approved this head (hard-stop)' },
   { name: 'test-change-approved', color: '0e8a16', description: 'Owner approved a test change' },
+  { name: 'in-progress', color: 'fef2c0', description: 'Being built: picks skip it (a merge closes it; the sweep clears a closed-unmerged PR within ~6 h)' },
   { name: 'pipeline-recheck', color: 'c5def5', description: 'Added and removed by review-complete to re-run the guards' },
 ]);
 

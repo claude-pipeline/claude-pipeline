@@ -200,7 +200,14 @@ function spawnHook(hooksDir, name, input, home, extraEnv = {}, timeout = undefin
   return spawnSync(process.execPath, [join(hooksDir, name)], { input: JSON.stringify(input), encoding: 'utf8', env, timeout });
 }
 const bashInput = (command, cwd) => ({ session_id: 'sess-h', cwd, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
-const decisionOf = (r) => (r.stdout.trim() === '' ? 'allow' : JSON.parse(r.stdout).hookSpecificOutput.permissionDecision);
+// #1298: an empty stdout is an allow only when the hook ran to the end and exited 0 (a crash or a timeout also prints nothing).
+// A deny already written before a kill (the blocked-logger tests) still reads as that deny.
+const decisionOf = (r) => {
+  if (r.stdout?.trim()) return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision;
+  assert.equal(r.error, undefined, `the hook did not run to the end: ${r.error?.message}`);
+  assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
+  return 'allow';
+};
 const reasonOf = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
 const FORCE_CMD = 'git push --force origin agent/x';
 
@@ -273,6 +280,18 @@ test('guard-files: a Bash deny writes one line (hook files), an allow and a file
   const writeDeny = spawnHook(HOOKS, 'guard-files.mjs', { session_id: 's', cwd: TMP, tool_name: 'Write', tool_input: { file_path: protectedFile, content: 'x' } }, home);
   assert.equal(decisionOf(writeDeny), 'deny');
   assert.equal(lines(home).length, 1);
+});
+
+// #874 (R1-B3): the working-folder hint puts the folder's path into the reason; the log must classify the unhinted refusal, not the folder name.
+test('guard-files: a refusal from a working folder named "plugin-dev" inside the protected folder still logs as protected, not plugin-cache', () => {
+  const home = freshHome();
+  const cwd = join(home, '.claude', 'pipeline', 'plugin-dev');
+  const r = spawnHook(HOOKS, 'guard-files.mjs', bashInput('pwd', cwd), home);
+  assert.equal(decisionOf(r), 'deny');
+  assert.match(reasonOf(r), /working folder \(.*plugin-dev\)/); // the user still sees the folder (the hint prints it with forward slashes, so no exact joined-path match)
+  const [entry, ...rest] = lines(home);
+  assert.equal(rest.length, 0);
+  assert.equal(entry.reason_code, 'protected');
 });
 
 test('both hooks: a FIFO at the log path still gets the deny out at once, and nothing is logged', { skip: !POSIX }, () => {

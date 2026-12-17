@@ -13,7 +13,7 @@ import { createTmpRepo } from './helpers/tmprepo.mjs';
 import { ymlFor } from './helpers/gate-env.mjs';
 import { seedRegistry } from './helpers/db-refs-owner.mjs';
 import { run as runLiveDb } from '../pipeline/commands/live-db.mjs';
-import { buildBlock, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { claimLiveDbGo, evaluateSupabaseMcp } from '../pipeline/hooks/lib/live-db-guard.mjs';
 import { asksDir, clickProvenance, liveDbAsk, issueAsk, matchesInstalledDialog, readAsk, recordClick } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { readRecords } from '../pipeline/hooks/lib/owner-go.mjs';
@@ -24,7 +24,8 @@ const REF = 'abcdefghij0123456789';
 const OTHER = 'klmnopqrst0123456789';
 const NAME = '20261117000000_add_col';
 const FILE = `supabase/migrations/${NAME}.sql`;
-const SQL = 'alter table t add column c int;\n';
+const DEFAULT_SQL = 'alter table t add column c int;\n';
+const SQL = DEFAULT_SQL;
 const LABEL = 'EagleWatch prod';
 const TOOL = 'mcp__plugin_supabase_supabase__';
 const OK = () => ({ ok: true, hookLayersSha256: null });
@@ -38,7 +39,7 @@ const text = (es) => `${es.map((e) => JSON.stringify(e)).join('\n')}\n`;
 // these content blocks), `{ result }` (a tool_result user entry) or `{ prompt }` (another owner prompt); `own: false` keeps it out of the dialog's own chain, `uuid` / `parent` set its place in the chain.
 // `promptOver`: fields written over the fixture's prompt entry (its provenance).
 const dir0 = (repo) => repo.dir;
-async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null } = {}) {
+async function world(t, { op = 'migration', answer = null, flush = false, modelAnswers = false, reply = null, flag = false, rebase = false, promptOver = null, dataText = 'update t set a = 1 where id = 7', sql: SQL = DEFAULT_SQL } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cp-live-db-click-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -47,7 +48,7 @@ async function world(t, { op = 'migration', answer = null, flush = false, modelA
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
   repo.write(FILE, SQL);
   const head = repo.commit('init');
-  const dataSql = 'update t set a = 1 where id = 7';
+  const dataSql = dataText;
   const block = (op === 'migration'
     ? buildBlock({ op, ref: REF, label: LABEL, name: NAME, file: FILE, head, repo: 'acme/widgets', dir: repo.dir, sql: SQL, summary: 'adds c' })
     : buildBlock({ op, ref: REF, label: LABEL, repo: 'acme/widgets', dir: repo.dir, sql: dataSql, summary: 'fix' })).join('\n');
@@ -81,7 +82,7 @@ async function world(t, { op = 'migration', answer = null, flush = false, modelA
       ? { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `toolu_fix${i}`, content: item.result }] }, uuid, parentUuid, timestamp, sessionId: use.sessionId }
       : item.prompt !== undefined
         ? { type: 'user', message: { role: 'user', content: item.prompt }, promptId: `pid-fix${i}`, uuid, parentUuid, timestamp, origin: { kind: 'human' }, promptSource: 'typed', entrypoint: 'cli', sessionId: use.sessionId }
-        : { ...structuredClone(use), uuid, parentUuid, timestamp, message: { role: 'assistant', content: item.blocks } };
+        : { ...structuredClone(use), uuid, parentUuid, timestamp, ...(item.extra ?? {}), message: { role: 'assistant', content: item.blocks } };
     if (item.own !== false) ownPrev = uuid;
     prev = uuid;
     return e;
@@ -151,6 +152,30 @@ test('the click binds only the exact block: another query, name or project is no
   assert.equal(w.claim({ now: () => w.answeredAt + 2 * 3600 * 1000 + 1000 }).status, 'expired');
   assert.equal(w.claim({ transcriptPath: `${w.file}.other` }).status, 'unverified');
   assert.equal(w.claim().status, 'claimed');
+});
+
+test('#597 a newer live-db ask for ANOTHER change does not supersede the unanswered one; a re-present of the SAME change does', async (t) => {
+  // failure caught: two live-db asks for different migrations of one PR (or two data fixes) marked the first superseded, so the owner's click on its dialog was refused and the go had to be typed
+  const w = await world(t);
+  const name2 = '20261117000001_add_col_two';
+  const file2 = `supabase/migrations/${name2}.sql`;
+  const sql2 = 'alter table t add column d int;\n';
+  w.repo.write(file2, sql2);
+  const head2 = w.repo.commit('second');
+  const block2 = buildBlock({ op: 'migration', ref: REF, label: LABEL, name: name2, file: file2, head: head2, repo: 'acme/widgets', dir: w.repo.dir, sql: sql2, summary: 'adds d' }).join('\n');
+  const parts2 = liveDbAsk({ repo: 'acme/widgets', pr: 7, block: block2, op: 'migration', arg: name2, label: LABEL, ref: REF });
+  const second = issueAsk({ ...parts2, home: w.home, now: () => w.answeredAt - 5000 });
+  assert.ok(second.askId, JSON.stringify(second));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'another migration of the same PR leaves the first ask answerable');
+  // R1-B4: the SAME migration presented for ANOTHER live project is another change (the go binds the project ref): failure caught: the first project's dialog refused as superseded, because the typed go carries no ref
+  const blockOther = buildBlock({ op: 'migration', ref: OTHER, label: 'Other live', name: NAME, file: FILE, head: w.head, repo: 'acme/widgets', dir: w.repo.dir, sql: DEFAULT_SQL, summary: 'adds c' }).join('\n');
+  const otherProject = issueAsk({ ...liveDbAsk({ repo: 'acme/widgets', pr: 7, block: blockOther, op: 'migration', arg: NAME, label: 'Other live', ref: OTHER }), home: w.home, now: () => w.answeredAt - 4500 });
+  assert.ok(otherProject.askId, JSON.stringify(otherProject));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), false, 'the same migration for another project leaves the first ask answerable');
+  const again = issueAsk({ ...w.parts, home: w.home, now: () => w.answeredAt - 4000 });
+  assert.ok(again.askId, JSON.stringify(again));
+  assert.equal(existsSync(join(asksDir(w.home), `${w.askId}.superseded`)), true, 'the same change presented again replaces the earlier ask');
+  assert.equal(existsSync(join(asksDir(w.home), `${second.askId}.superseded`)), false, 'and still not the other change');
 });
 
 test('a data fix is a click too: title with the sha, no PR, claimed once', async (t) => {
@@ -365,31 +390,223 @@ test('through the real hook entry: a pending click of this session and a git tha
 // ---- #741 (B1b): the reply right before the dialog -------------------------------------------------------------------------------------------------------------------------
 
 const present = (b) => [{ blocks: [{ type: 'tool_use', id: 'toolu_present', name: 'Bash', input: { command: 'node pipeline.mjs live-db present --ask' } }] }, { result: JSON.stringify({ ok: true, block: b }) }];
-const progress = { blocks: [{ type: 'thinking', thinking: 'Showing the block now', signature: 'sig' }] };
+// Claude Code 2.1.332's progress note: the entry shape of the real transcript (a one-sentence `thinking` summary, no reply text).
+const progress = { blocks: [{ type: 'thinking', thinking: 'I am applying the migration the owner approved', signature: 'sig' }], extra: { thinkingDisplay: 'updates', staysIfReplyIsCut: true, apiBlockIndex: 1 } };
 
-test('B1b: a dialog whose message holds only a progress note is refused with that reason at the click and at the claim', async (t) => {
-  // Failure caught (transcripts 3ba22acc, 9f16c301): Claude Code recorded only a narration `thinking` block before AskUserQuestion; the click was refused later with "a different block" and the agent could not tell why.
+test('#983: a dialog whose message holds only a progress note is accepted when the dialog\'s own question carries the block: the click hook is silent and the guard allows the apply once', async (t) => {
+  // Failure caught (owner clicked "Yes, apply" twice on 2026-11-28): Claude Code recorded only a progress note before AskUserQuestion, the owner read the block in the dialog's question, and the claim refused the click as "no reply text".
   const w = await world(t, { flush: true, reply: [progress] });
   const line = await clickHookLine(w.input, { home: w.home, now: () => w.t, sleep: noSleep, pollMs: 0, check: OK });
-  assert.match(line, /will not be accepted: no reply text before the dialog \(Claude Code recorded only a progress note\)/);
+  assert.doesNotMatch(line ?? '', /will not be accepted|progress note/);
+  assert.equal(w.claim().status, 'claimed');
+  assert.equal(w.apply().decision, 'deny', 'the go is used by the claim above: a second apply is refused');
+  const w2 = await world(t, { flush: true, reply: [progress] });
+  assert.ok((await w2.hook()).recorded);
+  assert.equal(w2.apply().decision, 'allow');
+});
+
+test('#989: a progress-note click on a block over the guard\'s row limit is refused at the click, naming the recovery; a block within the limit stays silent', async (t) => {
+  // Failure caught (#989): the click hook saying nothing (then "the click is recorded") for a 45-line block the guard will refuse at the write, so the agent finds out only when the write is denied.
+  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  const line = await clickHookLine(long.input, { home: long.home, now: () => long.t, sleep: noSleep, pollMs: 0, check: OK });
+  assert.match(line ?? '', /will not be accepted.*progress note.*40 screen rows.*end the reply with its block as text/);
+  assert.equal(long.claim().status, 'unverified', 'the guard does refuse it');
+  const short = await world(t, { op: 'data', flush: true, reply: [progress] });
+  assert.doesNotMatch(await clickHookLine(short.input, { home: short.home, now: () => short.t, sleep: noSleep, pollMs: 0, check: OK }) ?? '', /will not be accepted|progress note/);
+});
+
+test('#983: a progress note stands in for the reply only when the question carries the block: a question without it is not claimed; no progress note and no text is still refused', async (t) => {
+  // Failure caught: the progress-note exception accepting any click without checking the block, or widening to a turn with no text at all.
+  const w = await world(t, { flush: true, reply: [progress] });
+  assert.ok((await w.hook()).recorded);
+  const strip = (v) => (typeof v === 'string' ? v.split(w.block).join('(block removed)') : Array.isArray(v) ? v.map(strip) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [strip(k), strip(x)])) : v);
+  writeFileSync(w.file, text(readFileSync(w.file, 'utf8').trim().split('\n').map((l) => strip(JSON.parse(l)))));
   const c = w.claim();
   assert.equal(c.status, 'unverified');
-  assert.match(c.reason, /no reply text before the dialog \(Claude Code recorded only a progress note\)/);
   assert.equal(w.apply().decision, 'deny');
+  const none = await world(t, { flush: true, reply: [] });
+  assert.ok((await none.hook()).recorded);
+  const nc = none.claim();
+  assert.equal(nc.status, 'unverified');
+  assert.match(nc.reason, /no reply text before the dialog/);
+  assert.doesNotMatch(nc.reason, /progress note/);
+});
+
+test('R1-B1: hidden reasoning is not a progress note: redacted_thinking, or a thinking block on an entry Claude Code does not mark as shown, leaves the click refused', async (t) => {
+  // Failure caught: any thinking / redacted_thinking block letting a click through on the dialog's body alone, so a turn whose reasoning the owner never saw replaced the reply text.
+  for (const [what, note] of [['redacted_thinking', { blocks: [{ type: 'redacted_thinking', data: 'x' }] }], ['an unmarked thinking block', { blocks: progress.blocks }],
+    // R2-F1: ordinary hidden reasoning as Claude Code records it: empty `thinking`, thinkingDisplay "updates", no staysIfReplyIsCut
+    ['hidden reasoning with thinkingDisplay updates', { blocks: [{ type: 'thinking', thinking: '', signature: 'x' }], extra: { thinkingDisplay: 'updates', thinkingDurationMs: 3000, apiBlockIndex: 0 } }],
+    // R3-S1: a whitespace-only `thinking` text on a marked entry is not a note either
+    ['whitespace-only thinking on a marked entry', { blocks: [{ type: 'thinking', thinking: '  ', signature: 'x' }], extra: { thinkingDisplay: 'updates', staysIfReplyIsCut: true } }]]) {
+    const w = await world(t, { flush: true, reply: [note] });
+    assert.ok((await w.hook()).recorded, what);
+    const c = w.claim();
+    assert.equal(c.status, 'unverified', what);
+    assert.match(c.reason, /no reply text before the dialog/, what);
+    assert.equal(w.apply().decision, 'deny', what);
+  }
+});
+
+test('R1-B2: a dialog question with prose or other SQL before the block is never issued or bound, so no click path can carry it', async (t) => {
+  // Failure caught: verifyBlock reads the block as a suffix, so an ask whose question opened with a second description or another SQL block passed as the block the owner approved.
+  const w = await world(t);
+  const forged = liveDbAsk({ repo: 'acme/widgets', pr: 7, block: `This only adds a harmless column.\n\n${w.block}`, op: 'migration', arg: NAME, label: LABEL, ref: REF });
+  const issued = issueAsk({ ...forged, home: w.home, now: () => w.answeredAt - 20000 });
+  assert.equal(issued.askId, undefined, JSON.stringify(issued));
+  assert.ok(issued.error);
+});
+
+test('#1190 a click on a summary-layout dialog (a migration over 300 lines) records the go and the guard claims it; its Yes option names the linked file', async (t) => {
+  // Failure caught: a long migration whose dialog could not be issued, matched or claimed (no click path for it), or a summary dialog still saying the SQL is "shown above".
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { flush: true, sql: big });
+  assert.equal(w.block.split('\n').length, 7);
+  assert.match(w.block, /SQL not shown \(321 lines, \d+ bytes; over 300 lines\): https:\/\/github\.com\/acme\/widgets\/blob\/[0-9a-f]{40}\//);
+  assert.match(w.dialog.options[0].description, /Apply exactly the file linked above/);
+  assert.ok(matchesInstalledDialog(readAsk(w.askId, { home: w.home }).ask, w.home), 'the installed builder rebuilds the same dialog');
+  const r = await w.hook();
+  assert.equal(r.recorded?.via, 'ask', JSON.stringify(r));
+  assert.equal(w.claim({ sqlSha256: sha256Of(big) }).status, 'claimed');
+});
+
+test('#1190 the command-line binding claims a click from the session\'s main transcript; the hook-style claim with no transcript of its own still refuses it', async (t) => {
+  // Failure caught: the apply command unable to use a click (the dialog's transcript is not "this call's"), or the explicit option weakening the hook's same-transcript rule when a caller leaves transcriptPath out.
+  const hook = await world(t, { flush: true });
+  assert.ok((await hook.hook()).recorded);
+  assert.equal(hook.claim({ transcriptPath: undefined }).status, 'unverified', 'no option, no transcript: the strict rule holds');
+  const cli = await world(t, { flush: true });
+  assert.ok((await cli.hook()).recorded);
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: 'another-session' } }).status, 'error', 'a binding for another session is no binding');
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: cli.session } }).status, 'claimed');
+  assert.equal(cli.claim({ transcriptPath: undefined, transcript: { mode: 'session-main', sessionId: cli.session } }).status, 'spent');
+});
+
+test('R3-B1: apply claims a click that was still pending at its first lookup only for a link it verified, so a click on a block for another commit is not spent', async (t) => {
+  // Failure caught: the owner's click on a block linked at commit A, still a pending pointer when apply looks for records, spent by an apply run from commit B (same file, published) because the claim got no link filter and A's link never opened.
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { sql: big });
+  assert.ok((await w.hook()).pending, 'the click is a pending pointer');
+  w.flush();
+  const blob = String(w.repo.git(['rev-parse', `${w.head}:${FILE}`])).trim();
+  w.repo.write('README.md', 'later\n');
+  const later = w.repo.commit('a later commit with the same migration');
+  const published = [later];
+  const gh = (args) => { const ref = args.at(-1).split('?ref=')[1]; return published.includes(ref) ? { code: 0, stdout: JSON.stringify({ sha: blob }), stderr: '' } : { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }; };
+  const ran = [];
+  const supabase = { resolve: () => '/fake/bin/supabase', run: (file, args, opts) => { ran.push(args); return { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false }; } };
+  const apply = () => runLiveDb(['apply', '--project', REF, '--file', FILE], { home: w.home, cwd: w.repo.dir, env: { CLAUDE_CODE_SESSION_ID: w.session }, supabase, io: { gh }, platform: 'linux', now: () => w.t });
+  const refused = await apply();
+  assert.equal(refused.exitCode, 1, JSON.stringify(refused.output));
+  assert.match(refused.output.reason, /^(go-|link-unverified)/);
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 0, 'supabase never applied');
+  published.push(w.head);
+  const ok = await apply();
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 1, 'the refusal burnt nothing: the click applies once its own link opens');
+});
+
+test('R4-B2: a click on commit A still pending when apply runs from commit B is applied when A\'s own link serves the same blob', async (t) => {
+  // Failure caught: only the checkout's commit B verified for a pending click, so the claim dropped the click made on A (A absent from the verified links) and the owner was told "no go" though A's link opens the approved file.
+  const big = `${Array.from({ length: 320 }, (_, i) => `-- line ${i}`).join('\n')}\nalter table t add column c int;\n`;
+  const w = await world(t, { sql: big });
+  assert.ok((await w.hook()).pending, 'the click is a pending pointer');
+  w.flush();
+  const blob = String(w.repo.git(['rev-parse', `${w.head}:${FILE}`])).trim();
+  w.repo.write('README.md', 'later\n');
+  const later = w.repo.commit('a later commit with the same migration');
+  const published = [w.head, later];
+  const gh = (args) => { const ref = args.at(-1).split('?ref=')[1]; return published.includes(ref) ? { code: 0, stdout: JSON.stringify({ sha: blob }), stderr: '' } : { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }; };
+  const ran = [];
+  const supabase = { resolve: () => '/fake/bin/supabase', run: (file, args) => { ran.push(args); return { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false }; } };
+  const ok = await runLiveDb(['apply', '--project', REF, '--file', FILE], { home: w.home, cwd: w.repo.dir, env: { CLAUDE_CODE_SESSION_ID: w.session }, supabase, io: { gh }, platform: 'linux', now: () => w.t });
+  assert.equal(ok.exitCode, 0, JSON.stringify(ok.output));
+  assert.equal(ran.filter((a) => !a.includes('--read-only')).length, 1);
+});
+
+test('R1-F1: a block longer than the fallback bound is not claimed on a progress note; the same block shown as reply text still is', async (t) => {
+  // Failure caught: a long block (up to the line cap) approved on a dialog that may clip a tall question, so the owner never read all of the SQL.
+  const dataText = Array.from({ length: 45 }, (_, i) => `update t set a = ${i} where id = 7;`).join('\n');
+  const long = await world(t, { op: 'data', flush: true, reply: [progress], dataText });
+  assert.ok(long.block.split('\n').length > 40);
+  assert.ok((await long.hook()).recorded);
+  const c = long.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /at most 40 screen rows/);
+  const shown = await world(t, { op: 'data', flush: true, dataText });
+  assert.ok((await shown.hook()).recorded);
+  assert.equal(shown.claim().status, 'claimed');
+  // R2-B1: few newlines but one very wide line (about 43 rows in an 80-column terminal) is just as tall
+  const wide = `update t set a = 1 where id = 7 and b in (${'1,'.repeat(1700)}1)`;
+  const tall = await world(t, { op: 'data', flush: true, reply: [progress], dataText: wide });
+  assert.ok(tall.block.split('\n').length < 40);
+  assert.ok((await tall.hook()).recorded);
+  const tc = tall.claim();
+  assert.equal(tc.status, 'unverified');
+  assert.match(tc.reason, /at most 40 screen rows/);
+  // R3-B1 / R3-F1: a wide-glyph line (2 columns each) and a line of 44-character words (one per row once word-wrapped) are as tall as the dialog may render them, though a plain 80-column hard wrap says fewer rows
+  for (const [what, sql] of [['wide glyphs', `update t set n = '${'界'.repeat(1800)}'`], ['44-character words', Array.from({ length: 53 }, () => 'a'.repeat(44)).join(' ')],
+    // R4-B1: a 2-column glyph cannot straddle column 80, so each of these lines is 3 rows, not 2
+    ['a wide glyph at column 80', Array.from({ length: 13 }, () => `${'a'.repeat(79)}界${'a'.repeat(79)}`).join('\n')],
+    // R4-B2: leading whitespace counts: 70 spaces then two 41-character words is 3 rows when word-wrapped, not 2
+    ['indented words', Array.from({ length: 13 }, () => `${' '.repeat(70)}${'a'.repeat(41)} ${'b'.repeat(41)}`).join('\n')],
+    // R5-B1: any whitespace or control character but a plain space and newline keeps the fallback closed (a no-break space can no longer reach here: #1499, canonicalDataSql refuses it, asserted below; the tab covers the guard's own check)
+    ['a tab in a short block', 'update t set a = 1,\tb = 2 where id = 7']]) {
+    const x = await world(t, { op: 'data', flush: true, reply: [progress], dataText: sql });
+    assert.ok((await x.hook()).recorded, what);
+    const xc = x.claim();
+    assert.equal(xc.status, 'unverified', what);
+    assert.match(xc.reason, /at most 40 screen rows/, what);
+  }
+  // #1499: a no-break space inside data SQL is refused at `present`, so no block (and no click) can exist for it
+  assert.match(canonicalDataSql('update t set a = 1,\u00a0b = 2 where id = 7').problem, /U\+00A0/);
+});
+
+test('#983: a progress note followed by another turn\'s text before the dialog is still refused', async (t) => {
+  // Failure caught: the progress-note exception hiding that another visible turn printed text between the note and the dialog.
+  const w = await world(t, { flush: true, reply: [progress, { prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }] });
+  assert.ok((await w.hook()).recorded);
+  const c = w.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
+});
+
+test('#988: another turn\'s status text printed BEFORE the progress note does not refuse the click; the same text AFTER the note still does', async (t) => {
+  // Failure caught (#988): a note-only reply leaves no own text, so the intervening-turn scan started at the turn's prompt and an earlier status update from another turn refused a click the owner saw correctly (a typed go was needed).
+  const other = [{ prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }];
+  const before = await world(t, { flush: true, reply: [...other, progress] });
+  assert.ok((await before.hook()).recorded);
+  assert.equal(before.claim().status, 'claimed');
+  assert.equal(before.apply().decision, 'deny', 'the go is spent by the claim');
+  const after = await world(t, { flush: true, reply: [progress, ...other] });
+  assert.ok((await after.hook()).recorded);
+  const c = after.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
+});
+
+test('#988 R1-B1: own reply text, then another turn\'s text, then a progress note and the dialog is still refused (the note starts the scan only for a turn that never printed text)', async (t) => {
+  // Failure caught: the dialog's turn printed some other text, another turn's text cleared it, and the note then let the click be claimed on the dialog's block as if the turn had printed nothing.
+  const w = await world(t, { flush: true, reply: ['Applying the earlier change now.', { prompt: 'status?', own: false, uuid: 'u-p1' }, { blocks: [{ type: 'text', text: 'Still working on it.' }], own: false, uuid: 'u-tx', parent: 'u-p1' }, progress] });
+  assert.ok((await w.hook()).recorded);
+  const c = w.claim();
+  assert.equal(c.status, 'unverified');
+  assert.match(c.reason, /another turn printed text between the reply and the dialog/);
 });
 
 test('R1-B7: a PENDING click (the label is not known yet) on a dialog with no reply text tells the agent to recover only if the owner chose to apply, and to stop otherwise', async (t) => {
   // Failure caught: the pending click line told the agent unconditionally to show the dialog again, so after the owner's "Not yet" the agent asked for the same approval at once.
-  const w = await world(t, { reply: [progress] });
+  const w = await world(t, { reply: [] });
   const line = await clickHookLine(w.input, { home: w.home, now: () => w.t, sleep: noSleep, pollMs: 0, check: OK });
-  assert.match(line, /no reply text before the dialog \(Claude Code recorded only a progress note\)/);
+  assert.match(line, /no reply text before the dialog/);
   assert.match(line, /If the owner chose to apply, run live-db present again/);
   assert.match(line, /if they chose not to, stop: nothing is applied/);
 });
 
-test('B1b: an older valid block, a tool result, then a progress-note-only dialog is refused; present, a tool result, then the block as text and the dialog is claimed', async (t) => {
+test('B1b: an older valid block, then a tool result, then no text before the dialog is refused; present, a tool result, then the block as text and the dialog is claimed', async (t) => {
   // Failure caught: the block printed earlier in the turn (before another tool call) counted as the reply right before the dialog, so a click bound to text the owner was no longer shown last.
-  const old = await world(t, { flush: true, reply: (b) => [b, ...present(b), progress] });
+  const old = await world(t, { flush: true, reply: (b) => [b, ...present(b)] });
   assert.ok((await old.hook()).recorded);
   const c = old.claim();
   assert.equal(c.status, 'unverified');

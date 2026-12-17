@@ -8,14 +8,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   BLOCKING_LABELS, CANONICAL_CHECKS, GATE_MAX_AGE_MS, abandonMerge, blockingLabelsOf, expectedCheckNames, gateRefusals,
-  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitForMerge,
+  isDocsOnly, isLogOnly, labelNames, labelsCheck, mergeTiming, readPrSettled, readReviewJson, reviewCheck, waitBlockers, waitForMerge,
 } from '../pipeline/lib/finalgate.mjs';
 import { verifyOwnerGrants } from '../pipeline/lib/owner-grants.mjs';
-import { claimGrantMarkers, grantIdOf, ownerGoDir, recordRoundGrant } from '../pipeline/hooks/lib/owner-go.mjs';
+import { claimGrantMarkers, grantIdOf, ownerGoDir, recordPastRoundGrant, recordRoundGrant } from '../pipeline/hooks/lib/owner-go.mjs';
 import { asksDir, issueAsk, mergeAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { OWNER_ENTRY, linesOf, mergeRequest } from './helpers/owner-go.mjs';
 import { assertOnlyFails, named, scenario } from './helpers/gate-env.mjs';
-import { addRound, emptyState, saveState } from '../pipeline/lib/state.mjs';
+import { addRound, emptyState, lowerCapTo, saveState } from '../pipeline/lib/state.mjs';
 import { writeReviewJson } from '../pipeline/lib/cmd-io.mjs';
 import {
   AGENT_LOG_HEADER, appendLines, assertSingleLine, buildAgentLogLine, countArbiterCalls, resolveLogPath,
@@ -255,10 +255,55 @@ test('waitForMerge: a blocker found on an OPEN poll ends the wait at once; MERGE
   assert.deepEqual(r, { state: 'blocked', problems: ['blocking label(s): needs-human'] });
   assert.deepEqual(seen, [0, 1]);
   assert.deepEqual(gh.calls[0].fields, ['state', 'mergeCommit', 'labels']);
+  // Failure caught (#888 review): a label / pause blocker waited behind a second PR read before the caller could disarm auto-merge; only the tip-moved problem earns that read.
+  assert.equal(gh.calls.length, 2, 'a non-tip blocker returns at once: no re-read');
 
   const merged = fakeGh([{ state: 'MERGED', mergeCommit: { oid: 'abc' }, labels: [{ name: 'needs-human' }] }]);
   const never = async () => { throw new Error('blockers must not run for a merged PR'); };
   assert.deepEqual(await waitForMerge({ gh: merged, pr: 12, waitMs: 1000, pollMs: 10, blockers: never, ...clock() }), { state: 'merged', mergeSha: 'abc' });
+});
+
+// Failure caught (#888): the PR's own auto-merge lands between the state read and the blockers' base-tip read, the tip check sees the PR's own merge commit as "main moved",
+// and the wait ends 'blocked' on a PR that just merged (abandonMerge then disables auto-merge on it and can report not-merged if GitHub's state lags).
+test('waitForMerge: a blocker found on a poll whose re-read now says MERGED / CLOSED ends merged / closed (the PR\'s own merge moved the tip); a failed re-read stays blocked', async () => {
+  const blockers = async () => Object.assign(['main moved since the check (aaaaaaaa → bbbbbbbb): scan again'], { tipMoved: true });
+  const gh = fakeGh([{ state: 'OPEN', labels: [] }, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]);
+  assert.deepEqual(await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'merged', mergeSha: 'own-merge' });
+  assert.deepEqual(gh.calls[1].fields, ['state', 'mergeCommit']);
+  assert.deepEqual(await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, { state: 'CLOSED' }]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() }), { state: 'closed' });
+  const failed = await waitForMerge({ gh: fakeGh([{ state: 'OPEN', labels: [] }, new Error('502')]), pr: 12, waitMs: 60_000, pollMs: 10, blockers, ...clock() });
+  assert.equal(failed.state, 'blocked');
+});
+
+// Failure caught (#888 review round 2): the re-read ran for a failed compare, a retargeted base, or a moved tip beside a pause issue, so the caller's auto-merge disarm waited behind another PR read.
+// Through the real waitBlockers: only a successful compare that names a different tip, and is the poll's only problem, earns the re-read.
+test('waitForMerge: a failed compare, a retargeted base, or a moved tip beside a pause issue ends blocked with no second PR read; a moved tip alone is re-read', async () => {
+  const evaluated = { branch: 'main', tip: 'c'.repeat(40) };
+  const head = 'h'.repeat(40);
+  const open = { state: 'OPEN', labels: [], baseRefName: 'main' };
+  const run = async ({ view = open, compare, pause = false }) => {
+    const gh = {
+      ...fakeGh([view, { state: 'MERGED', mergeCommit: { oid: 'own-merge' } }]),
+      compare,
+      listIssues: ({ label }) => (pause && label === 'pipeline-pause' ? [{ number: 9 }] : []),
+    };
+    const r = await waitForMerge({ gh, pr: 12, waitMs: 60_000, pollMs: 10, blockers: waitBlockers(gh, { evaluated, head }), ...clock() });
+    return { r, reads: gh.calls.length };
+  };
+  const moved = () => ({ baseSha: 'd'.repeat(40) });
+  const failed = await run({ compare: () => { throw new Error('HTTP 502'); } });
+  assert.equal(failed.r.state, 'blocked');
+  assert.equal(failed.reads, 1, 'a failed compare: no re-read');
+  const retargeted = await run({ view: { ...open, baseRefName: 'release' }, compare: moved });
+  assert.equal(retargeted.r.state, 'blocked');
+  assert.equal(retargeted.reads, 1, 'a retargeted base: no re-read');
+  const withPause = await run({ compare: moved, pause: true });
+  assert.equal(withPause.r.state, 'blocked');
+  assert.equal(withPause.r.problems.length, 2);
+  assert.equal(withPause.reads, 1, 'a moved tip beside a pause issue: no re-read');
+  const alone = await run({ compare: moved });
+  assert.deepEqual(alone.r, { state: 'merged', mergeSha: 'own-merge' });
+  assert.equal(alone.reads, 2, 'a moved tip alone: re-read');
 });
 
 test('waitForMerge: MERGED without a merge commit is re-read three times before giving up', async () => {
@@ -394,23 +439,23 @@ const head = (c) => c.repeat(40);
 // the recorder writes the record, and (claim) codex-review's marker is created for `claimed` (default: the same head).
 function ownerWorld() {
   const home = mkdtempSync(join(tmpdir(), 'grant-home-'));
-  const grant = ({ k, at, pr = PR, repo = REPO, prompt = 'extra round', claim = true, claimed = at, claimK = k }) => {
+  const grant = ({ k, at, pr = PR, repo = REPO, prompt = 'extra round', claim = true, claimed = at, claimK = k, past = false }) => {
     const dir = mkdtempSync(join(tmpdir(), 'grant-tr-'));
     // #128: the record counts only while its prompt is the owner's in a transcript of the shape Claude Code gives it (helpers/owner-go.mjs); Codex #145 P1: in a root the guard protects,
     // here the temp account home's own config folder (the verify calls below pass the same home).
     mkdirSync(join(home, '.claude', 'projects', '-repo'), { recursive: true });
     const transcript = join(home, '.claude', 'projects', '-repo', `t-${randomUUID()}.jsonl`);
     const promptId = `pid-${randomUUID()}`;
-    const reply = `Round ${k - 1} left items open.\n🔁 Extra review round needed #${pr}: round ${k} · head ${at.slice(0, 12)} · repo ${repo}`;
+    const reply = past ? `🔂 Approve past review round #${pr}: round ${k} · head ${at.slice(0, 12)} · repo ${repo}` : `Round ${k - 1} left items open.\n🔁 Extra review round needed #${pr}: round ${k} · head ${at.slice(0, 12)} · repo ${repo}`;
     writeFileSync(transcript, linesOf([
       { type: 'user', message: { content: 'go' }, promptId: `pid-${randomUUID()}`, ...OWNER_ENTRY },
       { type: 'assistant', message: { content: [{ type: 'text', text: reply }] } },
       { type: 'user', message: { content: prompt }, promptId, ...OWNER_ENTRY },
     ]));
-    const record = recordRoundGrant({ hook_event_name: 'UserPromptSubmit', session_id: `test-${randomUUID()}`, transcript_path: transcript, cwd: dir, prompt, prompt_id: promptId }, { home });
+    const record = (past ? recordPastRoundGrant : recordRoundGrant)({ hook_event_name: 'UserPromptSubmit', session_id: `test-${randomUUID()}`, transcript_path: transcript, cwd: dir, prompt, prompt_id: promptId }, { home });
     assert.ok(record, 'the recorder wrote the grant');
     if (claim) assert.equal(claimGrantMarkers([record], { repo, pr, k: claimK, head: claimed, checkout: dir }, { home }).ok, true);
-    return { record, ownerGrant: { grantId: grantIdOf(record), k, quote: record.prompt, ownerTs: record.ts } };
+    return { record, ownerGrant: { grantId: grantIdOf(record), k, quote: record.prompt, ownerTs: record.ts, ...(past ? { past: true } : {}) } };
   };
   return { home, grant };
 }
@@ -500,6 +545,27 @@ test('verifyOwnerGrants: a non-finite max_rounds skips the cap rules but still v
   assert.match(verify(saved, w).problems.join(), CANNOT);
 });
 
+test('verifyOwnerGrants: a round at max+1 without an admission field ran as an ordinary round when the state ran under a higher cap, also after the lowered cap was saved; a past approval clears it (#923)', () => {
+  // failure caught: a legacy round 3 that was ordinary under cap 3 passes review-complete and the final gate as the automatic extra round once review.max_rounds is lowered to 2
+  const w = ownerWorld();
+  assert.equal(verify(granted([{}, {}, {}], { max: 2 }), w, { maxRounds: 2 }).ok, true, 'control: a state that never ran under a higher cap keeps the legacy automatic extra round');
+  const legacy = granted([{}, {}, {}], { max: 3 });
+  const refused = verify(legacy, w, { maxRounds: 2 });
+  assert.equal(refused.ok, false);
+  assert.match(refused.problems.join('; '), /round 3: .*ran as an ordinary round under a higher cap and carries no owner grant; .*round-request --pr \d+ --past.*past-round-grant/);
+  const saved = lowerCapTo(legacy, 2);
+  assert.deepEqual([saved.maxRounds, saved.capLoweredFrom], [2, 3]);
+  assert.equal(lowerCapTo(saved, 2).capLoweredFrom, 3, 'kept');
+  assert.equal(lowerCapTo({ ...saved, capLoweredFrom: 4 }, 2).capLoweredFrom, 4, 'the highest earlier cap is kept');
+  assert.equal(verify(saved, w, { maxRounds: 2 }).ok, false, 'the distinction survives the save that lowers the stored cap');
+  const approved = w.grant({ k: 3, at: head('1'), prompt: 'approve round', past: true });
+  const cleared = verify(granted([{}, {}, { ownerGrant: approved.ownerGrant }], { max: 3 }), w, { maxRounds: 2 });
+  assert.equal(cleared.ok, true, JSON.stringify(cleared));
+  assert.deepEqual(cleared.granted.map((x) => [x.n, x.k, x.past]), [[3, 3, true]]);
+  const normal = verify(granted([{ admission: 'normal' }, { admission: 'normal' }, { admission: 'normal' }], { max: 3 }), w, { maxRounds: 2 });
+  assert.match(normal.problems.join('; '), /round 3: .*past-round-grant/, 'a round admitted normal under the old cap names the same remedy');
+});
+
 test('verifyOwnerGrants: the configured cap is authoritative - a state whose maxRounds is null or larger cannot switch the cap rules off', () => {
   const w = ownerWorld();
   const three = [{ admission: 'normal' }, { admission: 'normal' }, { admission: 'normal' }];
@@ -511,8 +577,12 @@ test('verifyOwnerGrants: the configured cap is authoritative - a state whose max
   assert.match(withCap.problems.join('; '), /round 3: .*past review\.max_rounds \(1\)/);
   const looser = granted(three, { max: 5 });
   const r = verify(looser, w, { maxRounds: 1 });
-  assert.equal(r.ok, false, 'a state that records a larger cap than the configured one fails closed');
-  assert.match(r.problems.join('; '), /maxRounds/);
+  assert.equal(r.ok, false, 'a state that records a larger cap is still judged against the configured one: round 3 is past it');
+  assert.match(r.problems.join('; '), /round 3: .*past review\.max_rounds \(1\)/);
+  assert.equal(verify(granted([{ admission: 'normal' }], { max: 5 }), w, { maxRounds: 1 }).ok, true, 'a larger stored cap is no problem by itself (#923)');
+  const nonInt = granted([{ admission: 'normal' }], { max: 5 });
+  nonInt.maxRounds = 2.5;
+  assert.match(verify(nonInt, w, { maxRounds: 3 }).problems.join('; '), /the cap cannot be trusted/);
   assert.equal(verify(granted(three, { max: 1 }), w, { maxRounds: 1 }).ok, false, 'matching caps: counted round 3 is past max+1 and needs a grant');
   const ok = granted([{ admission: 'normal' }, { admission: 'auto-extra' }], { max: 1 });
   assert.equal(verify(ok, w, { maxRounds: 1 }).ok, true, 'a genuine state under the same cap still passes');
@@ -601,13 +671,20 @@ test('final gate review: the configured review.max_rounds is the cap - a state w
   assert.match(r.detail, /past review\.max_rounds \(1\)/);
 });
 
-test('final gate review: a state whose maxRounds exceeds the configured review.max_rounds fails with "the cap cannot be trusted"', () => {
+test('final gate review: a state stored under a higher cap than the configured review.max_rounds is judged against the configured cap; a missing stored cap still cannot be trusted', () => {
   const w = ownerWorld();
-  const state = granted([{ admission: 'normal' }], { max: 3 });
-  const r = reviewOf(state, w, { config: { review: { max_rounds: 2 } } });
+  const cfg = { config: { review: { max_rounds: 2 } } };
+  const lowered = reviewOf(granted([{ admission: 'normal' }], { max: 3 }), w, cfg);
+  assert.equal(lowered.ok, true, 'a state created under max_rounds 3 passes after the config was lowered to 2 (#923)');
+  const past = reviewOf(granted([{ admission: 'normal' }, { admission: 'normal' }, { admission: 'normal' }], { max: 3 }), w, cfg);
+  assert.equal(past.ok, false, 'its 3rd round is past the NEW limit and admitted as normal');
+  assert.match(past.detail, /past review\.max_rounds \(2\)/);
+  const missing = granted([{ admission: 'normal' }], { max: 2 });
+  missing.maxRounds = null;
+  const r = reviewOf(missing, w, cfg);
   assert.equal(r.ok, false);
-  assert.match(r.detail, /the review state records maxRounds 3, not within the configured review\.max_rounds \(2\): the cap cannot be trusted/);
-  assert.equal(reviewOf(granted([{ admission: 'normal' }], { max: 2 }), w, { config: { review: { max_rounds: 2 } } }).ok, true, 'a matching cap passes');
+  assert.match(r.detail, /the review state records maxRounds null, not within the configured review\.max_rounds \(2\): the cap cannot be trusted/);
+  assert.equal(reviewOf(granted([{ admission: 'normal' }], { max: 2 }), w, cfg).ok, true, 'a matching cap passes');
 });
 
 test('final gate review: a forged grant, a round past max+1 with none, or a wrong admission fails review', () => {

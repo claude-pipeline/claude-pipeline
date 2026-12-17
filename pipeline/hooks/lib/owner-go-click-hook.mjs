@@ -1,18 +1,27 @@
 // Why (#261): the PostToolUse half of hooks/owner-go.mjs, kept here so a test can hand it a home and a recorder (the hook script itself always runs, takes the account's real home
 // and exits 0). One AskUserQuestion hook input -> the one line the agent is told, or null (nothing printed). Never throws.
-import { recordClick } from './owner-go-click.mjs';
+import { ROUND_FOLLOW_UP_VARIANTS, readAsk, recordClick } from './owner-go-click.mjs';
 import { replyBeforeToolUse } from './owner-go.mjs';
+import { PROGRESS_NOTE_BLOCK_MAX_ROWS, renderedRows } from './live-db-guard.mjs';
 
 const HEAD = '[claude-pipeline owner-go]';
 
 // #741 (B1b): a live-database click is claimed only when the reply right before its dialog ends with the block (live-db-guard.mjs). The guard says why it refuses only when Claude calls the Supabase write; this says it
-// at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a progress note only, a hidden turn, another turn's block);
+// at the click, so the agent presents again at once instead of failing at the write. Only the reply rules that need no block rebuild are checked here (no text, a hidden turn, another turn's block; a progress note only is accepted when the dialog's question is short enough, see below);
 // silent when the dialog's tool_use entry is not in the transcript yet (no false refusal before the write lands) and for every click that is not a live-database one. null | the line.
 function liveDbDialogRefusal(input, result) {
   if (result?.pending?.kind !== 'live-db' && result?.recorded?.kind !== 'live-db-go') return null;
   let shown;
   try { shown = replyBeforeToolUse(String(input?.transcript_path ?? ''), input?.tool_use_id); } catch { return null; }
   if (shown.reason === undefined || shown.missing === true) return null;
+  // #983: a progress note instead of text is not a refusal: the guard accepts the click on the block the dialog's own question carries (live-db-guard.mjs), unless that block is over PROGRESS_NOTE_BLOCK_MAX_ROWS screen rows (#989):
+  // then the guard will refuse it at the write, so it is said here, with the same recovery (the block as reply text). The question is title, blank line, block (the guard's own cut); the rows are counted, the block is not rebuilt.
+  if (shown.progressNote === true) {
+    const question = String(input?.tool_input?.questions?.[0]?.question ?? '');
+    const cut = question.indexOf('\n\n');
+    if (cut < 0 || renderedRows(question.slice(cut + 2)) <= PROGRESS_NOTE_BLOCK_MAX_ROWS) return null;
+    shown = { reason: `Claude Code recorded only a progress note before the dialog, and the block in the dialog is over ${PROGRESS_NOTE_BLOCK_MAX_ROWS} screen rows, too tall to count as shown without the reply text` };
+  }
   // a pending click does not say which label the owner chose (the answer is not in the transcript yet), so the recovery is conditional on an approval; a recorded click is a Yes
   const again = 'run live-db present again, end the reply with its block as text (the last thing before the dialog) and show the dialog again, or ask the owner to type the go';
   if (result?.pending) return `${HEAD} the owner's click on the live-database dialog is received, and if it approves the guard will not accept it: ${shown.reason}. Nothing is applied. If the owner chose to apply, ${again}; if they chose not to, stop: nothing is applied`;
@@ -32,13 +41,20 @@ function pendingLine(p) {
     const all = runs.length > 1 ? `${runs.slice(0, -1).join(', ')} and ${runs[runs.length - 1]}` : runs[0];
     return all ? `${said}: if the owner chose to approve, run ${all} now (one per PR the owner ticked; a PR that was not ticked is refused); if they chose not to, stop: nothing is approved` : said;
   }
+  // #1437: Claude's pick of Not yet puts it first as "Not yet (Recommended)": name the labels, as the word "Not yet" alone does not say which label is the decline
+  if (p?.kind === 'merge' && p.variant === 'merge-v2-claude-not-yet') return prs.length ? `${said}: if the owner chose "Merge", run P merge --pr ${prs[0]} --owner-go now; if they chose "Not yet (Recommended)", stop: nothing is approved` : said;
   if (p?.kind === 'merge') return prs.length ? `${said}: if the owner chose to approve, run P merge --pr ${prs[0]} --owner-go now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'live-db') return `${said} (live-database go): if the owner chose to apply, call the Supabase write (apply_migration or execute_sql) with exactly the SQL shown now, the guard verifies the click then; if they chose not to, stop: nothing is applied`;
-  if (p?.kind === 'round' && p.variant === 'round-v2-follow-up') {
+  if (p?.kind === 'round' && ROUND_FOLLOW_UP_VARIANTS.includes(p.variant)) {
+    // The labels of THIS variant (#1437: Claude's pick carries the "(Recommended)" suffix on whichever option it chose; the meaning of each label is the same in all three)
+    const yes = p.variant === 'round-v2-follow-up-yes' ? 'Yes, one more round (Recommended)' : 'Yes, one more round';
+    const follow = p.variant === 'round-v2-follow-up' ? 'Follow up (Recommended)' : 'Follow up';
+    const no = p.variant === 'round-v2-follow-up-park' ? 'No, stop and park (Recommended)' : 'No';
     // Follow up grants nothing: the session first asks the CLI whether the click was verified, BEFORE it reverts anything (defer-fixes refuses "tree is not back" on that probe and prints followUpClick.state)
-    return where ? `${said} (extra round or follow-up for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "Follow up (Recommended)", that is NOT a grant and approves no merge: FIRST run P triage defer-fixes once (before reverting anything) and continue only if its followUpClick.state is "instructed"; otherwise stop and ask the owner to type "follow up"; if they chose "No", stop: nothing is approved` : said;
+    return where ? `${said} (extra round or follow-up for ${where}): if the owner chose "${yes}", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "${follow}", that is NOT a grant and approves no merge: FIRST run P triage defer-fixes once (before reverting anything) and continue only if its followUpClick.state is "instructed"; otherwise stop and ask the owner to type "follow up"; if they chose "${no}", stop: nothing is approved` : said;
   }
   if (p?.kind === 'round' && p.variant === 'round-v2-chosen') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round (your choice)", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park", stop and park the PR: nothing is approved` : said;
+  if (p?.kind === 'round' && p.variant === 'round-v2-park-yes') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round (Recommended)", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round' && p.variant === 'round-v2-park') return where ? `${said} (extra round for ${where}): if the owner chose "Yes, one more round", run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose "No, stop and park (Recommended)", stop and park the PR: nothing is approved` : said;
   if (p?.kind === 'round') return where ? `${said} (extra round for ${where}): if the owner chose to approve, run P codex-review --pr ${prs[0]} --round <the n from round-request> now; if they chose not to, stop: nothing is approved` : said;
   if (p?.kind === 'ruling') {
@@ -51,7 +67,7 @@ function pendingLine(p) {
 }
 
 // The line for one click result, in the style of the typed lines (hooks/owner-go.mjs). null prints nothing.
-export function clickLine(result) {
+export function clickLine(result, { followUpVariant = false } = {}) {
   if (result?.pending) return pendingLine(result.pending);
   if (result?.instruction === 'follow-up') {
     const n = Array.isArray(result.prs) ? result.prs.find(Number.isInteger) : undefined;
@@ -75,6 +91,8 @@ export function clickLine(result) {
     return `${HEAD} the owner's click is recorded: "merge" for ${shown.join('; ')} — run ${runs.join(' and ')} now`;
   }
   if (result?.declined !== undefined) return `${HEAD} the owner chose ${JSON.stringify(String(result.declined))}: nothing is approved; stop and say what stays open`;
+  // #629: a refused click on the Follow up dialog (round-v2-follow-up) leaves the refusal on record, so the owner may type "follow up" (defer-fixes then needs --typed-follow-up) or "extra round"
+  if (result?.refused && followUpVariant === true) return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead: "follow up" (then run P triage defer-fixes with --typed-follow-up; the refused click is on record) or "extra round"`;
   if (result?.refused) return `${HEAD} the click could not be verified (${result.refused}): ask the owner to type the closing words instead`;
   return null;
 }
@@ -96,12 +114,25 @@ export async function dialogHookCheck({ home, input }, load = () => import('./di
   }
 }
 
+// #629: was the refused click on the round dialog whose first option is Follow up (variant round-v2-follow-up)? Read from the issued ask, never from the click result (whose shape stays { refused }).
+function refusedFollowUp(input, result, home) {
+  try {
+    if (typeof result?.refused !== 'string' || result.refused === 'spent') return false;
+    const asked = input?.tool_input?.questions?.[0]?.question;
+    const ids = typeof asked === 'string' ? [...new Set(asked.split('\n')[0].match(/\bask-[0-9a-f]{12}\b/g) ?? [])] : [];
+    if (ids.length !== 1) return false;
+    const loaded = readAsk(ids[0], home === undefined ? {} : { home });
+    return loaded.ok === true && loaded.ask.kind === 'round' && ROUND_FOLLOW_UP_VARIANTS.includes(loaded.ask.variant);
+  } catch {
+    return false;
+  }
+}
 // `record` and `check` are injectable for tests; the options go to recordClick (home, now, sleep, pollMs).
 export async function clickHookLine(input, { record = recordClick, check = dialogHookCheck, ...opts } = {}) {
   try {
     if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'AskUserQuestion') return null;
     const result = await record(input, { ...opts, hookCheck: check });
-    return liveDbDialogRefusal(input, result) ?? clickLine(result);
+    return liveDbDialogRefusal(input, result) ?? clickLine(result, { followUpVariant: refusedFollowUp(input, result, opts.home) });
   } catch {
     return null;
   }

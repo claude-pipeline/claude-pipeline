@@ -527,6 +527,15 @@ test('a job directory without any runId is replaced for a caller that expects on
   assert.deepEqual(readJob('old', { cwd, expectRunId: 'run-1' }), { state: 'replaced' });
 });
 
+// R2-B3: a meta.json without runId reads as runId null everywhere; an unpinned event wait on it is not "replaced".
+test('an unpinned until-done wait on a job directory without a runId wakes on its event instead of answering replaced', async (t) => {
+  const cwd = scratch(t);
+  manualJob(cwd, 'norun', { meta: { runId: undefined }, log: 'pipeline-event 2026-12-07T00:00:00.000Z queue-removed-once {"pr":1}\n' });
+  const woke = await waitJob('norun', { cwd, timeoutMs: 5000, wakeOnEvent: true, pollMs: 20 });
+  assert.equal(woke.state, 'running');
+  assert.equal(woke.event?.name, 'queue-removed-once');
+});
+
 // ---- policy is required ----------------------------------------------------------------------
 
 test('startJob requires a policy function: there is no allow-all default', (t) => {

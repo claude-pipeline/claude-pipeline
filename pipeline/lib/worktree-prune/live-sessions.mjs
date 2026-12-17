@@ -378,6 +378,16 @@ export function callerOf(scan, env, ancestors) {
   return null;
 }
 
+// `found` (liveSessionsIn with `full`, from a `detail` scan) without the hits that are `caller` (callerOf): the session running
+// this command does not keep its own worktree (`worktrees prune --just-merged`). null caller => nothing is removed.
+export function withoutCaller(found, caller) {
+  if (!caller) return found;
+  return { ...found, hits: found.hits.filter((h) => !(h.sessionId === caller.sessionId && h.pid === caller.pid)) };
+}
+
+// Is `file` a transcript of that session: `<sessionId>.jsonl`, or one of its `<sessionId>/subagents/*.jsonl`?
+export const isSessionTranscript = (file, sessionId) => path.basename(file) === `${sessionId}.jsonl` || (path.basename(path.dirname(path.dirname(file))) === sessionId && path.basename(path.dirname(file)) === 'subagents');
+
 // ---- the per-session files of a dashboard (<dir>/<sessionId>.json: { sessionId, cwd, ts, ... }), advisory only ----------------
 // `pipeline worktrees sessions --session-files DIR`: a session that was busy in a worktree within `withinHours` and whose process
 // is no longer there to be seen (or never was: another tool) still counts as "someone worked here lately". The live scan stays the

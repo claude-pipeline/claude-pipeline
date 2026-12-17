@@ -215,7 +215,10 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return { ok: r.code === 0 && !r.timedOut, message: (r.stderr || r.stdout || '').trim() };
     },
 
-    prView: (n, fields) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(',')]),
+    // `{ repo: 'HOST/OWNER/NAME' }` pins the lookup to that repository (gh's -R/--repo) instead of the one gh resolves from the directory and the environment.
+    prView: (n, fields, { repo } = {}) => getJson(['pr', 'view', prNumber(n), '--json', fields.join(','), ...(repo ? ['--repo', repo] : [])]),
+    // The numbers of the OPEN PRs whose head branch is `branch` (state set-aside: the branch's own PR is not the one being put aside); `{ repo }` as for prView.
+    openPrsForBranch: (branch, { repo } = {}) => (getJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '20', ...(repo ? ['--repo', repo] : [])]) ?? []).map((p) => p.number),
     prLabels: (n) => (getJson(['pr', 'view', prNumber(n), '--json', 'labels']).labels ?? []).map((l) => l.name),
 
     // The pipeline's own transitions. The global hook stops agents doing some of these directly; that is intended.
@@ -230,6 +233,13 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       const edit = () => ok(['pr', 'edit', prNumber(n), ...labels.flatMap((l) => ['--remove-label', l])]);
       if (labels.length) (retry ? retrying(edit) : edit());
     },
+
+    // The issues the PR closes on merge (GitHub's own closing references, from its `Closes #N.` lines): [{number, repository: {name, owner: {login}}}].
+    prClosingIssues: (n) => getJson(['pr', 'view', prNumber(n), '--json', 'closingIssuesReferences']).closingIssuesReferences ?? [],
+    // Add one label to an ISSUE (the in-progress claim, lib/issue-claim.mjs); like the PR label edits it carries only an id and a fixed label name.
+    addIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--add-label', label]); },
+    // Remove one label from an ISSUE (the claim sweep releases a stranded in-progress mark, lib/issue-claim.mjs).
+    removeIssueLabel: (issue, label) => { ok(['issue', 'edit', prNumber(issue), '--remove-label', label]); },
 
     // REST DELETE of one label of a PR (not `pr edit`): `P merge --owner-go` lifts the needs-human hold the owner's "merge" named with it
     // (lib/hold.mjs). A label that is not on the PR answers 404 and throws, like any other failure.
@@ -352,9 +362,15 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       return retry ? retrying(run) : run();
     },
 
+    // The outbound scan alone (what a write runs first), for a caller whose logical payload is richer than the text it sends (a cost booking packs its data inside the body). Throws OutboundScanBlocked.
+    scanOutbound: (fields) => { scanOut(fields); },
+
     // Always a NEW comment, never an edit: for append-only evidence (run events) that no later writer may overwrite.
     createComment(n, body) {
-      const r = api('POST', `repos/${self.repo().slug}/issues/${prNumber(n)}/comments`, { body });
+      const route = `repos/${self.repo().slug}/issues/${prNumber(n)}/comments`;
+      const r = api('POST', route, { body });
+      // An answer without the new comment's id (empty, null): the POST was sent, so the outcome is unknown, not "nothing was posted" (a GhError: P cost then looks the booking up).
+      if (r === null || typeof r !== 'object' || r.id === undefined) throw new GhError({ code: 0, stderr: 'the reply to the comment POST had no comment id', args: ['api', '-X', 'POST', route] });
       return { id: r.id, url: r.html_url };
     },
 
@@ -419,6 +435,19 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
     checkRunsOf: (head) => pagedList(`repos/${self.repo().slug}/commits/${encodeURIComponent(head)}/check-runs?per_page=100`, '.check_runs'),
     // The status LIST of a commit (every status ever posted, newest first; carries creator.login). NOT the combined /status.
     statusesOf: (head) => pagedList(`repos/${self.repo().slug}/commits/${encodeURIComponent(head)}/statuses?per_page=100`),
+    // The steps of one GitHub Actions job ([{ name, conclusion }], in run order). A check run created by Actions has the same id as its job, so
+    // the merge queue's failure signature reads the failed step of a failed check run through this. Anything but a list of steps throws.
+    jobStepsOf(jobId) {
+      const text = self.apiText(`repos/${self.repo().slug}/actions/jobs/${Number(jobId)}`, '[.steps[] | {name, conclusion}]');
+      let steps;
+      try {
+        steps = JSON.parse(text);
+      } catch { /* reported below */ }
+      if (!Array.isArray(steps) || !steps.every((s) => s !== null && typeof s === 'object' && typeof s.name === 'string')) {
+        throw new GhError({ code: 0, stderr: `job ${jobId} has no readable steps: ${String(text).slice(0, 200)}`, args: ['api', 'actions/jobs', String(jobId)] });
+      }
+      return steps;
+    },
     // Rules that apply to a branch from repository rulesets; an empty list means none.
     branchRules: (branch) => pagedList(`repos/${self.repo().slug}/rules/branches/${encodePath(branch)}?per_page=100`),
     // The numeric id of this repository (a rename or transfer keeps it; the queue record binds to it). Read once; null when GitHub does not
@@ -533,7 +562,7 @@ export function createGitHub({ cwd, env, ghFn = gh, retry } = {}) {
       if (!data?.dequeuePullRequest || typeof data.dequeuePullRequest !== 'object') throw queueError('dequeuePullRequest returned no answer');
     },
 
-    // The timeline events of an issue or PR (ready_for_review, converted_to_draft, ...).
+    // The timeline events of an issue or PR (ready_for_review, convert_to_draft, ...).
     timelineOf: (n) => pagedList(`repos/${self.repo().slug}/issues/${prNumber(n)}/timeline?per_page=100`),
     // The workflow runs of one check suite (their created_at tells a draft-era run from a ready-era one).
     workflowRunsOfSuite: (suiteId) => pagedList(`repos/${self.repo().slug}/actions/runs?check_suite_id=${encodeURIComponent(suiteId)}&per_page=100`, '.workflow_runs'),

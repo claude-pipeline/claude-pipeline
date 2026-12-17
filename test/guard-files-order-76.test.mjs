@@ -134,3 +134,239 @@ deny('n=1; : $(( n += 6 ; bash s$n.sh', SCRIPTS);
 deny('n=1; echo "$[ n += 6 "; bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) , (2) , n += 6 )); bash s$n.sh', SCRIPTS);
 deny('n=1; : $(( (1) + (2) + (n += 6) )); bash s$n.sh', SCRIPTS);
+
+// ---- 4. a name copied from a name with more than one value (#1076) ---------------------------------------------------------
+// Failure caught: `G=$F` took the one value of F the reading pinned, so only "diagonal" readings were judged and `F=settings; G=$F; F=.json; cp x ~/.claude/$G$F`
+// (really the protected settings file) was allowed. The copy of a name that holds more than one value is only known at run time.
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; cp /work/x ~/${CL}/\${G}\${F}`);
+deny(`F=settings; G=$F; F=.json; cp /work/x "$HOME/${CL}/$G$F"`);
+deny(`F=settings; G=$F; F=.json; cat /work/x > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi > ~/${CL}/$G$F`);
+deny(`F=settings; G=$F; F=.json; echo hi | tee ~/${CL}/$G$F`);
+deny(`F=pipe; G=$F; F=line; rm -rf ~/${CL}/$G$F`);
+deny(`F=judge; G=$F; F=.md; cp /work/x ~/${CL}/agents/$G$F`);
+deny(`F=re; G=$F; F=view; rm -rf ~/${CL}/skills/$G$F`);
+deny(`F=owner; G=$F; F=-go; cp /work/x ~/${CL}/pipeline-state/$G$F`);
+// two loops over the same name: the copy keeps the first loop's word, the use sees the second's
+deny(`for v in a pipe; do X=$v; done; for v in line d; do rm -rf ~/${CL}/$X$v; done`);
+// still allowed: the copy is not used in a write, or the name has one value
+allow('F=a; G=$F; F=b; cp /work/x /work/out');
+allow('F=a; G=$F; cp /work/x /work/$G');
+allow('F=a; G=$F; cp /work/x /work/$G$F');
+// Failure caught (round 1): a copy of a multi-valued name must not be refused outright. Every value of the source is judged for the copy, so harmless values stay allowed.
+allow('if test -d dist; then dir=dist; else dir=build; fi; out="$dir/results.txt"; echo done > "$out"');
+allow('for name in api web; do log="logs/$name.log"; touch "$log"; done; for name in api web; do echo "$name"; done');
+allow('PORT=4000; URL=http://localhost:$PORT; curl $URL; PORT=4001; URL=http://localhost:$PORT; curl $URL');
+allow('dir=build; src="$dir/report.txt"; dir=archive; cp "$src" archive/report.txt');
+// ...and the combination of two values is still judged: a copy of one value next to another value of its source
+deny(`for v in a settings; do X=$v; done; for v in .json d; do cp /work/x ~/${CL}/$X$v; done`);
+deny(`if true; then F=settings; else F=safe; fi; G=$F; F=.json; cp /work/x ~/${CL}/$G$F`);
+// Failure caught (round 2): two names copied from ONE single-loop variable multiplied to 25 readings (> 16) and were refused; a single loop of 17+ words did the same with one copy.
+// A single loop is already pinned per word (loopReadings), so its words are not written out; only a name with more than one loop, or a plain assignment too, is.
+allow('for f in a b c d e; do log=logs/$f.log; report=out/$f.txt; touch "$log" "$report"; done');
+allow(`for f in ${Array.from({ length: 17 }, (_, i) => `a${i}`).join(' ')}; do out=dist/$f.js; cp src/$f.ts "$out"; done`);
+// ...a copy of a loop variable is still judged for every word of a single loop of a few words
+deny(`for f in settings safe; do g=$f; cp /work/x ~/${CL}/$g.json; done`);
+// Failure caught (round 2): a source that carries a case attribute was written out raw (`BUILD`), so `script=$job.sh` was judged as BUILD.sh while bash runs build.sh (the
+// attribute lowercases what job holds). The mirror case: the protected write sits in build.sh only.
+const CASE_SCRIPTS = { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' };
+deny('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', CASE_SCRIPTS);
+allow('declare -l job=BUILD; script=$job.sh; job=TEST; bash "$script"', { 'build.sh': 'echo hi', 'BUILD.sh': BAD, 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+// Failure caught (round 3): a copy of a `declare -l` name read beside the name's later value was judged only as build-build / test-test (the base diagonal); build-test.sh is the script bash runs.
+deny('declare -l stage=BUILD; previous=$stage; stage=TEST; bash "$previous-$stage.sh"', { 'build-test.sh': BAD, 'build-build.sh': 'echo hi', 'test-test.sh': 'echo hi', 'test-build.sh': 'echo hi' });
+// Failure caught (round 4): the case attribute was applied to every value of the name wherever it was declared. A value given BEFORE the declaration is not cased, and a second case
+// declaration changes what the first one cased: the script that runs (BUILD.sh, or build.sh) was left out of the readings. Only one case declaration made before every use is applied.
+deny('job=BUILD; script=$job.sh; declare -l job=TEST; bash "$script"', { 'BUILD.sh': BAD, 'build.sh': 'echo hi', 'test.sh': 'echo hi', 'TEST.sh': 'echo hi' });
+deny('declare -l j=BUILD; s=$j.sh; declare -u j=x; bash "$s"', { 'build.sh': BAD, 'BUILD.sh': 'echo hi', 'x.sh': 'echo hi', 'X.sh': 'echo hi' });
+
+// ---- 5. follow-ups of the copied-name rule (#1263, #1264, #1268) -------------------------------------------------------------
+// Failure caught (#1263): with more readings than the scan follows (here 5 x 5 values of two other names), a copy of a loop variable is only known at run time, and the rule read a single-quoted
+// literal `$name` as a copy of `name` (the value is scanned after its quotes are removed): the harmless sed edit of config.txt was refused. The name is not read: the quotes keep the text as it is.
+const MANY = ['a', 'b'].map((n) => [1, 2, 3, 4, 5].map((i) => `${n}=${i}`).join('; ')).join('; ');
+allow(`${MANY}; for name in api web; do token='$name'; sed -i "s/$token/$name/g" config.txt; done`);
+allow('name=old; token=\'$name\'; name=new; sed -i "s/$token/$name/g" config.txt');
+// ...a double-quoted `$name` is a read of `name`: the same line with `"$name"` is still a copy (only known at run time, so a protected write through it is refused)
+deny(`${MANY}; for name in api web; do token="$name"; echo x > ~/${CL}/$token; done`);
+deny(`F=settings; G="$F"; F=.json; cp /work/x ~/${CL}/$G$F`);
+// Failure caught (#1264): a name copied from the loop variable INSIDE the loop carries the previous pass's word into the next one (`G` holds `pip` while F is `eline`), but G followed F's one
+// pin per reading, so only `pippip/x`, `elineeline/x` and the not-run reading were judged and the second pass, which writes the protected pipeline folder, was allowed.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$F; done`);
+allow(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=; done`);
+// ...a copy made before the use in the same pass is the pin's word, as it was
+allow('for F in a b; do G=$F; cp /work/x /work/$G; done');
+// Failure caught (#1268): the pre-check stopped at the space inside the quoted value (`X="x $v"`), so the two-loop copy was judged on the diagonal only and the script `x settings.sh` (which
+// writes a protected file) was run unjudged.
+deny('for v in a settings; do X="x $v"; done; for v in .sh d; do bash "$X$v"; done', { 'x settings.sh': BAD, 'settings.sh': 'echo hi' });
+// Failure caught (#1287 R1-B1): the word was cut at `(`, so `token=$(basename "$name")` read as a value with no reads and the script `task-web-dev.sh`, picked by the copy and the second loop's word, was run unjudged.
+deny(`${MANY}; for name in api web; do token=$(basename "$name"); done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-web-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R1-F1): the word was cut at the blank inside `${pfx:-a b}`, so the `$name` after it was never read and the same cross-loop script was run unjudged.
+deny(`${MANY}; for name in api web; do token=\${pfx:-a b}$name; done; for name in dev prod; do bash "task-$token-$name.sh"; done`, { 'task-a bweb-dev.sh': BAD, 'task-api-api.sh': 'echo hi' });
+// Failure caught (#1287 R2-B1): a `$(…)` re-assignment of a name the loop body already read made it "carried" even though the substitution reads no variable: the everyday `tmp=$(mktemp)` after `cp "$file" "$tmp"` was refused.
+allow('for file in a b; do cp "$file" "$tmp"; tmp=$(mktemp); done');
+// Failure caught (#1287 R3-B1): the quoted form `tmp="$(mktemp)"` was not followed (a `$(` inside double quotes ended the scan), so `tmp` stayed carried and the same everyday copy was refused.
+allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp)"; done');
+// ... while a quoted substitution that reads the loop word still carries it.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo x $F)"; done`);
+// Failure caught (#1287 R4-B1): a quote inside the quoted `$(…)` ended the scan, so `tmp="$(mktemp '/tmp/copy batch.XXXXXX')"` and `tmp="$(mktemp "$dir/x.XXXXXX")"` kept `tmp` carried and the everyday copy was refused.
+allow(`for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp '/tmp/copy batch.XXXXXX')"; done`);
+allow('for file in a b; do cp "$file" "$tmp"; tmp="$(mktemp "$dir/x.XXXXXX")"; done');
+// ... while a quoted substitution with its own quotes that reads the loop word still carries it.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G="$(echo "x" $F)"; done`);
+// Failure caught (#1287 R2-B1 follow-up): a `)` inside quotes ended the substitution's span early, so `$F` after it was not read and `G=$(echo ")" $F)` (a copy of the loop word, carried to the next pass) stopped counting as carried.
+deny(`for F in pip eline; do cp /work/x ~/${CL}/$G\${F}/x; G=$(echo ")" $F); done`);
+// Failure caught (#1287 CI H2): the loop-carried scan read every loop to its `done`, so 200 kB of `for i in ` took two minutes; past 64 loops it stops and every name the line gives is only known at run time (a write through one is refused), never a longer scan.
+allow(`${'for q in x; do :; done; '.repeat(3)}D=ok; echo x > ~/$D/a.txt`);
+deny(`${'for q in x; do :; done; '.repeat(65)}D=ok; echo x > ~/$D/a.txt`);
+// Failure caught (#1291): any word starting with `done` ended the loop scan, so `done_count=0` (an assignment) or `echo done` (an argument) stopped it before `previous=$stage`: `previous`
+// was not counted as carried and the second pass's script `run-build-test.sh` (which writes a protected file) was run unjudged. Only a `done` in command position closes the loop.
+const RUN = { 'run-build-test.sh': BAD, 'run--build.sh': 'echo hi', 'run--test.sh': 'echo hi', 'run-build-build.sh': 'echo hi', 'run-test-test.sh': 'echo hi', 'run-test-build.sh': 'echo hi' };
+deny('for stage in build test; do done_count=0; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo done; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while a real `done` still closes the loop: a name assigned after it is not carried.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R1-B3): the scan's text starts in the loop's word list, so a line-start `done` matched the first WORD: `for state in done pending` closed at once and `previous` was not carried.
+deny('for state in done pending; do bash "run-$previous-$state.sh"; previous=$state; done', { 'run-done-pending.sh': BAD, 'run--done.sh': 'echo hi', 'run--pending.sh': 'echo hi', 'run-done-done.sh': 'echo hi', 'run-pending-pending.sh': 'echo hi', 'run-pending-done.sh': 'echo hi' });
+// Failure caught (#1386 R1-B1): a `done` before a closing quote (a loop inside `bash -c '…'`) no longer closed the loop, so the parent's later `dest=$dest.log` counted as carried and the harmless copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R1-B4): a `done` in quoted text (`echo "phase complete; done with checks"`) or a `done)` case label ended the scan, so `previous` was not carried and the second pass's
+// script `run-build-test.sh` was run unjudged. A `done` closes only at the loop's own quoting level, and inside a case a `done)` / `done|` is a label.
+deny('for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo "$(date) done with $stage"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
+allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
+allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R2-B1): a loop inside `$(…)` raised the depth, but its `done` (inside the substitution) was skipped, so the outer `done` did not close the loop and `previous=$stage`
+// after it counted as carried: the harmless script run was refused.
+allow('for stage in build test; do echo "$(for x in a b; do echo "$x"; done)"; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R2-B2): an apostrophe in a `#` comment opened a quote, so the real `done` on the next line was skipped and the same harmless run was refused.
+allow('for stage in build test; do bash "run-$previous-$stage.sh"; # don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... and a `done` inside a comment does not close the loop.
+deny('for stage in build test; do # all done; really\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R2-B3): the word `case` in a message opened a case, so the real `done | sort` read as a case label and the parent's `dest=$dest.log` counted as carried: the copy was refused.
+allow(`export dest=report; bash -c 'for item in a b; do echo "test case passed: $dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
+// Failure caught (#1386 R3-B1): a `#` after an escaped blank (`issue\ #123`, one word) was read as a comment, so the real `done` after it was skipped and the harmless run was refused.
+allow('for stage in build test; do echo issue\\ #123; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R3-B2): a `case` right after `if` opened no case, so its `done)` label closed the loop and `previous` was not carried: the script run was not judged.
+deny('for stage in build test; do if case $mode in\ndone) true;;\nesac; then :; fi; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-S1): a `done` in command position inside a `#` comment closed the loop (the comment's own level is what stops it).
+deny('for stage in build test; do # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1386 R3-F1): a comment inside backticks ran past the closing backtick, so the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do v=`date # now`; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1386 R4-B1): a `#` right after a case label's `)` was not read as a comment, so the apostrophe in `# don't rebuild` opened a quote, the real `done` was skipped and the harmless run was refused.
+allow('for stage in build test; do case $stage in build)# don\'t rebuild\n:;; esac; bash "run-$previous-$stage.sh"; done; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// Failure caught (#1399): the backslash-newline before a comment line counted as an escaped character, so the `#` at the start of the next line was not read as a comment, the apostrophe in `don't` opened a quote,
+// the real `done` was skipped and the harmless run was refused. Bash removes `\<newline>`, so the `#` follows the blank before the backslash and starts a comment.
+allow('for stage in build test; do bash "run-$previous-$stage.sh" \\\n# don\'t reuse the previous stage\ndone; previous=$stage', { ...RUN, 'run-build-test.sh': 'echo hi' });
+// ... while a `done` inside such a comment still closes nothing (the second pass's script is judged).
+deny('for stage in build test; do \\\n# status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1392): the `for` / `while` / `until` words in a quoted message raised the loop depth while its quoted `done` did not lower it, so the real `done` did not close the loop, `dest=$stage` after it counted as
+// carried and the harmless `cp result "$dest"` was refused. Fixed with #1386 R2-B1 (loop keywords count only at the loop's own quoting level); these rows keep it fixed.
+allow('dest=report; for stage in build test; do echo "waiting for $stage to be done in $dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "waiting for stage to be done"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "wait: while true; do until x; for q in a; do"; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... while the same message with the copy INSIDE the loop (a real carry: `dest` holds the previous pass's word) or after a real nested loop is still refused.
+deny('dest=report; for stage in build test; do echo "waiting for $stage to be done in $dest"; dest=$stage; done; cp result "$dest"');
+deny('dest=report; for stage in build test; do echo waiting for $dest; for x in a; do echo y; done; dest=$stage; done; cp result "$dest"');
+// Failure caught (#1433): the `)` that closed a process substitution `<(…)` / `>(…)` was read as a word boundary, so a `#` glued after it (bash makes it part of the word, `/dev/fd/63#123`) started a comment, the real `done`
+// was skipped, `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base allowed the joined spelling; the unjoined one was misread the same way on the base).
+allow('dest=report; for stage in build test; do echo <(echo ok)\\\n#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo <(echo ok)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo >(cat)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... while a name really carried across passes in a loop that has a process substitution is still refused, and a `#` after a blank still starts a comment that hides a `done` (the second pass's script is judged).
+deny('dest=report; for stage in build test; do echo <(echo ok)#123; cp result "$dest"; dest=$stage; done');
+deny('dest=report; for stage in build test; do echo >(cat) #123\necho "$dest"; dest=$stage; done; cp result "$dest"');
+deny('for stage in build test; do echo <(echo ok) # status; done\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1440 R1-F1 / R1-B3): the frame pushed for `<(` / `>(` was popped by a case pattern's `)`, so the inner loop of `<(for …; do case …) …;; esac; done)` lost its level (its `done` closed the OUTER loop, a carried name was missed and the protected
+// script was allowed), and a `#` after that pattern `)` was no comment (the apostrophe in `don't` hid the real `done`: a harmless copy refused).
+deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do cat >(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build)# don\'t rebuild\necho ok;; esac); done; dest=$stage; cp result "$dest"');
+// Failure caught (#1440 R2-F1 / R2-B1): a `case` that is only an ARGUMENT inside `<(…)` (`grep case a`) was counted as an open case, so the `)` of `<(…)` and of the `$(` around it closed nothing, the loop's real `done` was
+// missed and the harmless `cp result "$dest"` after the loop was refused (the base allowed it). A `case` counts only in command position.
+allow('dest=report; for stage in build test; do x=$(diff <(grep case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo <(grep case a)#123; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1440 R3-B1): the raw newline of a `\<newline>` continuation was read as a command boundary, so `grep \<nl>  case a` raised an open case and the loop's `done` was missed (harmless copy refused); a continued `esac`
+// ARGUMENT must not close a real case early either (the R1-F1 shape: the inner loop keeps its level, so the carried name is still seen).
+allow('dest=report; for stage in build test; do x=$(diff <(grep \\\n  case a) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do cat <(for x in a b; do case $x in a) echo \\\n esac;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1440 R4-B1): a `\` at the end of a COMMENT is plain text, but the newline after it was refused as a command boundary (the R3-B1 rule), so the real `esac` (and equally a `case`) on the next line was missed, the `<(…)` never closed and the
+// loop's `done` was read at the wrong level (harmless copy refused). The newline that ends a comment is a boundary; a `\<newline>` outside a comment still is none (the rows above).
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1470): a line holding only a `\` (a continuation bash removes) between that comment and the `esac` hid the `esac` from the scan, so the `<(…)` never closed, the loop's `done` was read at the wrong level and the harmless copy was refused.
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in build) echo ok;; # path ends in \\\n\\\n esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1520): a case PATTERN that is the word `case` (`case )`, `(case)`, `case|`) was counted as a nested case (after a continued blank line, a newline or a `;;`), so the single `esac` left the `$(` / `<(` open,
+// the loop's real `done` was missed and the harmless copy was refused. A `case` followed by `)` or `|` has no word to test, so it is never a real case: it is a pattern.
+allow('dest=report; for stage in build test; do x=$(case $stage in # keywords \\\n\\\n case ) echo ok;; *) echo other;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;;\n case ) echo kw;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(diff <(case $stage in ( case ) echo kw;; esac) b); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;; case | other) echo kw;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// ... and the loop's own reader: a `case )` pattern at the loop's level left a case counted open, so the loop's `done |` was read as a pattern label, the scan ran past the loop and `dest=$stage` counted as carried.
+allow('dest=report; for stage in build test; do case $stage in build) echo ok;; case ) echo kw;; esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1544 R1-B1/B2): in `case | esac)` the `case` was skipped as a pattern but the `esac` after the `|` still closed the case, so a `done)` pattern after it ended the loop early (the carried
+// `previous` was missed and the second pass's copy allowed), and inside `<(…)` the pattern's `)` closed the frame early (a harmless copy refused). An `esac` after a single `|` is a pattern too.
+deny('previous=report; for stage in build test; do case $stage in build) :;; case | esac) :;; done) :;; esac; cp result "$previous"; previous=$stage; done');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(case $stage in build) echo build;; case | esac)# don\'t expand keywords\n echo ok;; esac); done; dest=$stage; cp result "$dest"');
+// ... and the same with an `esac` pattern after an opening `(` (#1544 R1-F1): `( esac )` closed the case, so `( done )` ended the loop before `previous=$stage` was read.
+deny('previous=report; for stage in build test; do case $stage in build) :;; ( case ) :;; ( esac ) :;; ( done ) :;; esac; cp result "$previous"; previous=$stage; done');
+// ... while zsh's `;|` arm end before `esac` still closes the case (#1544 R2-B1): with only `||` kept, the `$(` stayed open / `done |` read as a pattern and the harmless copy after the loop was refused.
+allow('dest=report; for stage in build test; do x=$(case $stage in build) echo ok;| esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do case $stage in build) echo ok;| esac; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1492): a keyword word that is only an ARGUMENT (`if` as rg's search pattern) made the `case` file name after it count as an opening case, so the `$(` stayed open, the loop's `done` was missed
+// and the harmless copy after the loop was refused. A keyword opens the way to a `case` only in command position; a real `if case` / `do case` inside `$(` still counts.
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(rg -l if case notes); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(grep -l -e then -e do case notes); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(if case $stage in build) :;; esac; then echo ok; fi); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(for y in a; do case $y in a) :;; esac; done); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
+// `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
+allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <<-\'TEXT\'\n\tit\'s a "quote" and <(\n\tTEXT\ndone; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <<A; cat <<"B"\nit\'s <(\nA\nsay "hi $(\nB\ndone; dest=$stage; cp result "$dest"');
+// ... while a name really carried across passes in a loop with a heredoc is still refused (the heredoc hides only its own body), and so is a protected script run by the second pass.
+deny('dest=report; for stage in build test; do cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ncp result "$dest"; dest=$stage; done');
+deny('for stage in build test; do cat <<\'TEXT\'\nit\'s <(\nTEXT\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// a `done` in an UNTERMINATED heredoc body is no loop end (bash reads the body to the end of the text), so the carried name is still seen
+deny('dest=report; for stage in build test; do cat <<TEXT\ncp result "$dest"; dest=$stage\ndone');
+// Failure caught (#1446 review R1-B1/R1-F1): a heredoc body was one flat level, so a loop that starts inside a body (an unquoted body runs its `$(…)`) lost its quoting: a `done` in a quoted string there closed it early, `previous` was not carried and the protected script ran unjudged on the second pass.
+deny('cat <<EOF\n$(for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
+// ... and a quoted `for example in` in such a body counted as a nested loop, so the loop's real `done` no longer ended the scan (the harmless copy after it was refused).
+allow('dest=report; cat <<EOF\n$(for s in a b; do echo "for example in x"; echo "$dest"; done; dest=$s; cp result "$dest")\nEOF');
+// Failure caught (#1446 review R1-S1): a line `done` INSIDE a heredoc body is text, not the loop's end (it closed the loop on the base), so the carried `previous` after the heredoc is still seen.
+deny('for stage in build test; do cat <<\'TEXT\'\ndone\nTEXT\nbash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1487 R2-B1): a `#` in an unquoted heredoc body was read as a shell comment, so the loop and the quoted "for example in" after it on that line got one level (the quoted text counted as a nested loop), the real `done` was missed and the harmless copy after the heredoc was refused.
+allow('dest=report; cat <<EOF\n# $(for s in a b; do echo "for example in x"; echo "$dest"; done)\nEOF\ndest=out-$s; cp result "$dest"');
+// ... and a `#` before a `$(` in an unquoted body is no comment: the loop in it still runs, so the protected script run by its second pass is judged.
+deny('cat <<EOF\n# note $(for stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
+// Failure caught (#1487 R2-B2): the apostrophe in one heredoc body (text there) opened a quote frame that stayed open through the next body, so the second body's loop and its quoted "for example in" shared a level, the loop's end was missed and the harmless copy was refused.
+allow('dest=report; cat <<\'A\'; cat <<B\nit\'s ready\nA\n$(for s in a b; do echo "for example in x"; echo "$dest"; done)\nB\ndest=out-$s; cp result "$dest"');
+allow('dest=report; cat <<A; cat <<B\nit\'s ready\nA\n$(for s in a b; do echo "for example in x"; echo "$dest"; done)\nB\ndest=out-$s; cp result "$dest"');
+// ... and the missed carried name (#1494): an apostrophe in an unquoted body, then a loop in its `$(` whose quoted text holds a "; done": the loop's real `done` must still close it, so `previous` is seen as carried and the script is judged.
+deny('cat <<EOF\nit\'s ready\n$(for stage in build test; do echo "x; done y"; bash "run-$previous-$stage.sh"; previous=$stage; done)\nEOF', RUN);
+// `<<` is a shift inside `$(( ))` / `(( ))`, and `<<<` a here-string: neither opens a heredoc that would hide the real loop
+deny('dest=report; x=$((1<<2))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
+deny('dest=report; (( x = 1<<2 ))\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
+deny('dest=report; cat <<<word\nfor stage in build test; do cp result "$dest"; dest=$stage; done');
+allow('dest=report; echo $((1<<2))\nfor stage in build test; do echo "$dest"\n2\ndone; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do cat <<<"x"; echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1446 review R1-F2): the rows that ruled out a shift / here-string read as a heredoc passed either way. Inside the loop body, followed by a newline before `done`, a wrongly queued heredoc would hide the real `done`:
+allow('dest=report; for stage in build test; do (( x = 1<<2 ))\necho "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo $((1<<2\n+1)); echo "$dest"; done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do cat <<<"x"\necho "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1447): the `$(` frame was closed by a case pattern's `)` (the #1440 R1-F1 shape, here for `$(…)`), so the inner loop lost its level, its `done` closed the OUTER loop, the carried name was missed and the protected script was allowed.
+deny('for stage in build test; do v=$(for x in a b; do case $x in a) echo hit;; esac; done); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// ... while a balanced `$(…)` with a case inside it leaves the loop's own `done` where it was (the harmless copy after the loop stays allowed).
+allow('dest=report; for stage in build test; do v=$(case $stage in build) echo b;; esac); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1487 R3-B1): a loop printed in a quoted-delimiter heredoc body counted as a loop, its quoted "for example in" as a nested one, so the printed `done` closed only that one and the harmless `dest=out-$s; cp result "$dest"` after the delimiter was read as loop-carried and refused.
+allow('dest=report; cat <<\'EOF\'\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
+// Failure caught (#1487 R3-F1): the same printed loop in an UNQUOTED-delimiter body (quotes there are text, one level) was refused the same way.
+allow('dest=report; cat <<EOF\nfor s in a b; do echo "for example in x"; echo "$dest"; done\nEOF\ndest=out-$s; cp result "$dest"');
+// Failure caught (#1487 pre-R4): a `<<` that is a shift (`$[1<<2]`, `${a[1<<2]}`, `a[1<<2]=x`, `let x=1<<2`) was read as a here-document with no delimiter line, its body ran to the end of the text and marked the REAL loop after it as printed text, so the loop was dropped,
+// `previous` was not carried and the second pass's script `run-build-test.sh` (which writes a protected file) was run unjudged. A misread `<<` must never drop a real loop.
+deny('x=$[1<<2]\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('x=${a[1<<2]}\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('a[1<<2]=x\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('let x=1<<2\nfor stage in build test; do bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1490): a shift in a `${a[…]}` subscript inside a loop, followed by a newline before `done`, was read as a here-document whose body hid the real `done`, so the harmless copy after the loop was refused.
+allow('dest=report; for stage in build test; do echo "$dest"; echo ${array[1<<2]}\ndone; dest=$stage; cp result "$dest"');

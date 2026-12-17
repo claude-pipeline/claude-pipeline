@@ -31,6 +31,7 @@ import { hashBranch } from '../lib/risk.mjs';
 import { admitRound, baseOnlyFindings, effortNoteText, headMoved, modelNoteFor, planRange, planRound, recordRound, roundPrompt, routeConfigFor, unavailable } from '../lib/review-round.mjs';
 import { roundDir, writeFileAtomic } from '../lib/review-context.mjs';
 import { createGitHub } from '../lib/github.mjs';
+import { readPublished } from '../lib/review-publish.mjs';
 import { noteCodexAnswered, noteQuotaStop, recordCodexRun } from '../lib/codex-usage.mjs';
 import { higherRisk, maxRiskOf } from '../lib/state.mjs';
 import { substituteAgentFor } from '../lib/triage.mjs';
@@ -49,8 +50,8 @@ export const meta = {
     '    at least review.codex_budget.soft, every other round that is not protected use review.effort.small_fix. Protected rounds always keep the normal effort: round 1, the first round after a maxRisk rise (or one that sees the rise),',
     '    a round with confirmFixed items, a resolution-only round, a whole-PR round that is owed. The round records effort; a round the governor lowered also records governor:{usedPct, threshold, observedAt} (state version 4)',
     '  --plan prints what the round would do and runs nothing, writes no route.json and no round: {ok, plan:{route: codex|substitute, evidence: none|budget|governor, effort, why, round, base (the base to pass as --base: the previous round toHead, else the fork point), reviewBase + reviewBaseKind (the range the round reviews), wholePrOwed, protected, small, lowered?, budget:{used, budget},',
-    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
-    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried',
+    '    governor:{usedPct, soft, hard, observedAt}|null, facts:{changedLines, newFile, sensitive}, reviewKind, resolutionOnly?, catchUp?, resolutionIneligible?}, expectedEffort}; the skill passes expectedEffort as --effort (--effort is optional with --plan)',
+    '    reviewKind (display only) = what the round would review: merge-base (round 1 / a whole PR owed) | previous | synthetic (the default branch merged in cleanly) | resolution (resolutionOnly: true) | conflict (a conflicting default-branch merge, counted unless catchUp is true: the changes of the PR itself plus the conflict resolutions) | whole-pr; resolutionIneligible = the short code (and detail) of why the free resolution-only round was refused, when it was tried (it does not say the round counts); catchUp: true = a conflict round with no own commit since the last reviewed head (only merges of the default branch), reviewed in full but not counted and needing no owner grant',
     '  a small fix-check (not protected, see above) goes to the substitute instead of Codex when the PR has used review.codex_round_budget Codex runs (recorded Codex rounds and recorded Codex second reviews in the state; a killed or retried run',
     '    does not count) or the weekly Codex quota used is at least review.codex_budget.hard (P codex-status; an unreadable figure turns the governor off). Codex is not run: exit 3 {ok:false, unavailable:true, reason:withheld, message,',
     '    substitute:{eligible:true, why: budget-spent|governor-hard, evidence: budget|governor, agent, resetAt:null}, plan}; route.json holds {evidence: budget, budget:{used, budget}} or {evidence: governor, governor:{usedPct, threshold, observedAt}}',
@@ -76,20 +77,20 @@ export const meta = {
     '    base-only rounds and resolution-only rounds (below) never count toward the cap',
     '  exit 2 {error:stale-history | unpublished-history | history-unreadable} for a COUNTED round, before Codex runs (read again under the final lock): the PR\'s triage comment is the',
     '    published history. stale-history: this copy lacks a published round or owner grant (run `pipeline state show --pr N`); unpublished-history: this copy holds rounds the PR',
-    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check',
+    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes) before the round is recorded',
     '  reviewer: fable (medium/high risk, except medium for size only, or a sensitive path: risk.high_risk_paths, review.arbiter_always_paths) records the round as fableRequired',
     '    (the Fable pass must run: arbiter needed/apply) and gives Codex an attacker\'s brief for the sensitive files; judge otherwise. Once fable, always fable.',
     '    The judge also reviews a medium PR that is medium ONLY for its size (no hard-stop hit of any kind, no sensitive path, base branch = the default branch) unless',
     '    review.size_only_medium_reviewer is fable; the output then has sizeOnly:true and laneNote (and laneNotes when origin/HEAD and pipeline.yml name different default branches: see `pipeline risk`). The rating uses the working-tree config AND the one committed at the',
     '    default branch\'s fork point (stricter wins; an unreadable one means fable). A PR that goes from judge to fable reviews the WHOLE PR in that round (kind whole-pr)',
     '  confirm fixed: an accepted item that a forced or Claude ruling marked implemented through files other than the one it names (state mark-implemented,',
-    '    implementedVia other-files) is listed in the prompt of the next round that runs Codex (not a base-only one), with its original finding fenced as untrusted',
-    '    text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none)',
+    '    implementedVia other-files), or that was marked fixed by a clean merge of the default branch (--fixed-by-base-merge, implementedVia base-merge; that round is a counted confirm round, never base-only, catch-up or empty-range while the pinned merge is in the history of HEAD; its range is the classified one, and the prompt names the merge by its sha as default-branch code to check at HEAD) is listed in the prompt of the next round that runs Codex (not a base-only one), with its original finding fenced as untrusted',
+    '    text: Codex says whether it is really fixed and raises it again as BLOCKING when it is not. The round records round.confirmFixed:[ids] (absent when none; a base-merge item is recorded as <id>@<merge sha>)',
     '  commits merged in from the PR\'s base branch since the previous round are left out of the reviewed diff; a round that only merged them in',
     '    is recorded without running Codex: {ok:true, baseOnly:true, counts all 0}',
     '  when that merge conflicted and the resolution only chose lines the two sides already had, Codex reviews just the resolution:',
     '    {resolutionOnly:true, conflicted, conflictedCount}; the round is a real review but does not count toward the cap. Otherwise, when the history is the PR\'s own plus merges of the default branch and every conflict\'s resolution can be shown',
-    '    (git.mjs#conflictReviewBase), the round is a COUNTED conflict round (reviewKind conflict; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR\'s own changes since the last review plus',
+    '    (git.mjs#conflictReviewBase), the round is a conflict round (reviewKind conflict, counted unless catchUp: true; the round records conflicted, conflictedCount and records of the conflicts that are not plain text): the diff is the PR\'s own changes since the last review plus',
     '    how each text conflict was resolved, with the default branch\'s own commits left out; where that evidence cannot be complete (attributes, a foreign or octopus merge, a rewrite, markers left in, more than 50 conflicts) the whole PR is reviewed as before',
     '    (a counted round). Either way {resolutionIneligible:"<reason>"} says why the free resolution was not; every round output also carries reviewKind',
     '    taken alone',
@@ -100,17 +101,20 @@ export const meta = {
     '    in the machine-wide Codex record (P codex-status: lastOutage, waiting); the next Codex answer for the PR clears it (best effort: a failure there is a warnings entry, never a failed round)',
     '  a REFUSED MODEL (reason model: a non-zero exit and a last turn.failed that is Codex\'s typed model_not_found error, status 400 or 404; a retired, renamed or unavailable review.codex_model) is substitute-eligible like a quota stop, with the same proof discipline and no owner step: eligible only when its session log is found and also says model_not_found for the model this run asked for, names a provider, and ONE confirmation run (the same codex command and effort in a fresh empty temp dir with the one-line prompt "Reply OK"; free, a 400 costs no quota; not recorded in the codex-usage ledger) is refused the same way with its own log, the same model and the same provider. The output then carries modelStop:{proven, proof, model, unproven?} and a message that says where review.codex_model is read from and how to fix it (on the default branch, then bring that fix into the branch so its fork point moves) followed by the real substitute verdict (why model | model-unproven | mode-off; an unreadable fork-point config says to repair it with an owner commit). route.json then holds {evidence:model, model: the TRUSTED review.codex_model string, provider, proof:session-log, confirm:{threadId}, promptSha256, errorEvent}: never a model name taken from the provider\'s message. A model stop is never retried and is not noted in the Codex quota record (codex-status); it is evidence for 2 hours',
     '  effortNote / modelNote (#445, only when they differ; in --plan, the round output and an exit-3 stop; never for a round that goes to a substitute): effortNote {workingTree, configured, lane, from: fork-point|anchored-fork-point|built-in} says the working tree\'s own review.effort lane would have given another effort than the one that runs (each lane is the higher of the working tree\'s and the fork point\'s, so a lower lane applies only once it is on the default branch), and the effort-mismatch message names it; modelNote says the working tree\'s review.codex_model is not used (a key it omits reads "unset (built-in default <m>)"): the round runs the fork point\'s model, or the built-in default when the base config is unreadable. An older pipeline copy renders an evidence kind it does not know (model) as "Codex quota"; there is no state version bump',
-    '  a Codex timeout, or a failure whose last turn.failed says the model is at capacity, is retried once in total (same prompt, same attempt; capacity after a wait): retried:{reason:timeout|capacity}; a second timeout is exit 3 unavailable with timedOut:true, never a substitute; a second capacity failure keeps its usual classification (error); quota is never retried',
+    '  a Codex timeout, or a failure whose last turn.failed says the model is at capacity, is retried once in total (same prompt, same attempt; capacity after a wait): retried:{reason:timeout|capacity}; a second timeout is exit 3 unavailable with timedOut:true, never a substitute; a second capacity failure keeps its usual classification (error); a short 429 / rate-limit burst (not the usage-limit wording, and not a session log that says usage_limit_exceeded) is retried up to 2 more times after 60 s then 120 s (retried:{reason:rate-limit}) and, if it persists, is the ordinary quota failure; a spent quota is never retried',
     '  every Codex attempt first replaces .review/round-R/route.json with {attemptId, evidence:pending, round, base, head, patchSha256, risk, agent, at} and keeps its files in',
     '    round-R/attempt-<attemptId>/ (codex-raw.json, prompt.md). The final evidence (quota | none) and a recorded round are written under the review lock and a per-PR route lock (review, then route; the pending record takes the route lock alone, so a held review lock never stops Codex from starting) only while route.json still',
     '    holds this attempt in pending, else exit 2 {error:superseded} (nothing written, nothing deleted); the winner\'s files are copied to round-R/. The file is written by this command only',
     '  every real Codex run (not a base-only round), answered or failed, adds one line to <home>/.claude/pipeline-state/codex-usage.jsonl (the weekly figure `pipeline summary` prints);',
     '    a ledger that cannot be written never fails the round: it adds warnings:[…] to the reply',
-    '  env: PIPELINE_CODEX_TIMEOUT_MS overrides the 30 minute Codex timeout, PIPELINE_CODEX_CAPACITY_RETRY_MS the 30 second wait before the capacity retry (tests)',
+    '  env: PIPELINE_CODEX_TIMEOUT_MS overrides the 30 minute Codex timeout, PIPELINE_CODEX_CAPACITY_RETRY_MS the 30 second wait before the capacity retry, PIPELINE_CODEX_RATE_RETRY_MS the 60 second wait before the first rate-limit retry (doubled for the second) (tests)',
   ].join('\n'),
 };
 
 export { CODEX_TIMEOUT_MS };
+
+// The retry cap of the post-answer pre-read in run() (#334); a test pins that it still covers an 8-minute Retry-After.
+export const POST_ANSWER_RETRY_MS = 10 * 60 * 1000;
 
 // The plan as the command prints it (an unbounded line count, binary, is null).
 const planOutput = (p) => ({
@@ -189,7 +193,7 @@ export const run = guarded(async (argv, ctx) => {
   const plan = adm.baseOnly ? null : planRound(adm, { env: ctx.env });
   if (planOnly) {
     // What the round reviews (display only): its kind, and why the free resolution-only round was refused when it was tried.
-    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
+    const kind = { reviewKind: adm.review.kind, ...(resolutionOnly ? { resolutionOnly: true } : {}), ...(adm.catchUp ? { catchUp: true } : {}), ...(resolutionIneligible === undefined ? {} : { resolutionIneligible }) };
     return {
       exitCode: EXIT.OK,
       output: {
@@ -321,6 +325,17 @@ export const run = guarded(async (argv, ctx) => {
     ? { findings: baseOnlyFindings(), retried: undefined }
     : await askCodex();
 
+  // #334: Codex has answered (paid, minutes long) and recordRound reads the PR's triage comment under its locks. A rate limit on that one read must not lose the answer
+  // (exit 3, nothing written), so the same read is made here first, where waiting is harmless: the route lock's waiters give up after 15 s, so no wait ever happens under a lock.
+  // Any error is swallowed: the locked check inside recordRound still decides, and fails closed as before. Same rounds as checkPublished checks (not base-only, not resolution-only).
+  // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes (gh-retry's 8-attempt limit). codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
+  if (!baseOnly && !resolutionOnly) {
+    try {
+      const gh = createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } });
+      gh.retrying(() => readPublished(gh, pr));
+    } catch { /* the locked read in recordRound decides */ }
+  }
+
   // The round is recorded only while route.json still holds this attempt (compare-and-swap under the review lock): else exit 2 superseded and nothing is written.
   let pendingRoute;
   const { items, state, grantUsed } = await recordRound({
@@ -355,6 +370,7 @@ export const run = guarded(async (argv, ctx) => {
       },
       ...(baseOnly ? { baseOnly: true } : {}),
       reviewKind: adm.review.kind,
+      ...(adm.catchUp ? { catchUp: true } : {}),
       ...(retried ? { retried } : {}),
       ...(modelNote === undefined ? {} : { modelNote }),
       ...(plan?.effortNote === undefined ? {} : { effortNote: plan.effortNote }),

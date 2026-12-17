@@ -1,7 +1,8 @@
 // Retry of GitHub rate limits, for whole IDEMPOTENT operations only (#190 item 5). `retrying(fn)` re-runs fn from its
 // start, so fn must re-read what it is about to write on every attempt (upsertComment re-lists its marker comments, the
 // follow-up create re-reads the issues it deduplicates against). Safety rests on that re-read, not on GitHub having
-// rejected the request before running it.
+// rejected the request before running it. The run record and the triage comment retry only their read and checks: a rate-limited
+// write of theirs is not retried (it may have landed): the command fails and is re-run, re-reading first (#276).
 //
 // It is NOT a default of every gh call: merge, merge hold, merge queue, update-branch, the final gate and the hooks keep
 // their no-retry, no-sleep behaviour (a signal handler or a hold's cleanup must never block on a sleep).

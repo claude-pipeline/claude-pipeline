@@ -1,11 +1,13 @@
 // #262 (live-database guard, Task 4): the decision for a Supabase MCP call on a live project, and the claim that spends the owner's go. Scratch home, real git, real transcripts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { git as realGit } from '../pipeline/lib/git.mjs';
+import { release, tryAcquire } from '../pipeline/lib/locks.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTmpRepo } from './helpers/tmprepo.mjs';
@@ -13,6 +15,7 @@ import { OWNER_ENTRY, linesOf } from './helpers/owner-go.mjs';
 import { runOwnerCli, seedRegistry } from './helpers/db-refs-owner.mjs';
 import { buildBlock, liveDbGoOutcome, sha256Of } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { LIVE_DB_CONSUMED_REL, claimLiveDbGo, evaluateSupabaseMcp, isSupabaseTool } from '../pipeline/hooks/lib/live-db-guard.mjs';
+import { readDbRefs } from '../pipeline/hooks/lib/db-refs.mjs';
 import { buildCatalogQuery } from '../pipeline/hooks/lib/live-db-catalog.mjs';
 import { evaluateBashForFiles, evaluateFileTool } from '../pipeline/hooks/lib/files-policy.mjs';
 import { HOOK_CLOCK } from '../pipeline/hooks/lib/script-candidates.mjs';
@@ -30,7 +33,7 @@ const STATE = (home) => join(home, '.claude', 'pipeline-state');
 // one session: registry, repo, a transcript under the scratch home's config dir, the block shown, and the owner's go typed at `typedAt`
 // `flag`: the owner switched auto-apply on for REF (the attempt history applies); `home`: a second session in a home that already exists (its registry is the first scene's).
 // `middle`: (block) -> the transcript entries between the owner's first prompt and the typed go (default: the reply that shows the block)
-async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = SQL, flag = false, home: shared = null, middle = null, name: mName = NAME, record = true } = {}) {
+async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = SQL, flag = false, home: shared = null, middle = null, name: mName = NAME, record = true, fileSql = SQL } = {}) {
   const FILE = `supabase/migrations/${mName}.sql`; // (shadows the module's: the migration this scene shows)
   const NAME = mName;
   const home = shared ?? mkdtempSync(join(tmpdir(), 'cp-live-db-guard-'));
@@ -40,7 +43,7 @@ async function scene(t, { typedAt = NOW - 60_000, op = 'migration', shownSql = S
   }
   const repo = createTmpRepo();
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
-  repo.write(FILE, SQL);
+  repo.write(FILE, fileSql);
   const head = repo.commit('init');
   const session = `test-${randomUUID()}`;
   const transcript = join(home, '.claude-t', 'projects', '-repo', `${session}.jsonl`);
@@ -722,19 +725,21 @@ const HEAD_SHA = 'b'.repeat(40);
 const NAME2 = '20261117000001_add_col2';
 const isoAt = (ms) => new Date(ms).toISOString();
 const fileList = (nodes, next = null) => ({ pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes });
-const prNode = (over = {}) => ({ number: 42, merged: true, baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: fileList([{ path: FILE, changeType: 'ADDED' }]), ...over });
+const prNode = (over = {}) => ({ number: 42, merged: true, mergedAt: isoAt(NOW - 3_600_000), baseRefName: 'main', baseRepository: { nameWithOwner: 'acme/widgets' }, mergeCommit: { oid: COMMIT }, files: fileList([{ path: FILE, changeType: 'ADDED' }]), ...over });
 // GitHub's answer for an eligible file: on main, identical text, one history node (PR 42's merge commit, an hour old), the PR ADDED the file
-const ghBase = ({ name = NAME, text = SQL } = {}) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: HEAD_SHA, file: { object: { text, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: isoAt(NOW - 3_600_000), associatedPullRequests: { nodes: [prNode({ files: fileList([{ path: `supabase/migrations/${name}.sql`, changeType: 'ADDED' }]) })] } }] } } } } } });
+// GitHub's git blob id for text (sha1 of `blob <bytes>\0` + bytes), computed here with `git hash-object`'s own rule so the test does not borrow the production helper
+const blobOid = (text) => { const b = Buffer.from(text, 'utf8'); return createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex'); };
+const ghBase = ({ name = NAME, text = SQL, head = HEAD_SHA, oid = blobOid(text) } = {}) => ({ data: { repository: { nameWithOwner: 'acme/widgets', defaultBranchRef: { name: 'main', target: { oid: head, file: { object: { oid, isBinary: false, isTruncated: false } }, history: { nodes: [{ oid: COMMIT, committedDate: isoAt(NOW - 3_600_000), associatedPullRequests: { nodes: [prNode({ files: fileList([{ path: `supabase/migrations/${name}.sql`, changeType: 'ADDED' }]) })] } }] } } } } } });
 const tip = (a) => a.data.repository.defaultBranchRef.target;
 const firstCommit = (a) => tip(a).history.nodes[0];
 const firstPr = (a) => firstCommit(a).associatedPullRequests.nodes[0];
 const GH_OK = { code: 0, stdout: '', stderr: '', timedOut: false, overBuffer: false };
 
 // No go anywhere: a scratch home with the registry (REF flagged unless `flag` is false), the history folder, and a fake gh that records its calls and answers from `s.answer()` (or `s.respond(args, opts)`: a partial gh result)
-async function autoScene(t, { flag = true, since = '2026-11-01T00:00:00Z', refs = [] } = {}) {
+async function autoScene(t, { flag = true, since = '2026-11-01T00:00:00Z', refs = [], deploy = null } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-auto-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  seedRegistry(home, { refs: [{ ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', ...(flag ? { autoMigrations: true, autoSince: since } : {}) }, ...refs] });
+  seedRegistry(home, { refs: [{ ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', ...(flag ? { autoMigrations: true, autoSince: since, ...(deploy ?? {}) } : {}) }, ...refs] });
   mkdirSync(attempts({ home }), { recursive: true });
   const s = { home, calls: [], answer: () => ghBase(), respond: null };
   s.tweak = (fn, over) => { s.answer = () => { const a = ghBase(over); fn(a); return a; }; };
@@ -768,6 +773,140 @@ test('auto off (flag absent) and execute_sql with the switch on: the go is neede
   for (const query of ['update t set a = 1 where id = 7', 'begin;\ndrop table t;\nrollback;', SQL]) assert.equal(sql(on, query).decision, 'deny', query);
   assert.equal(on.calls.length, 0);
   assert.deepEqual(hist(on), []);
+});
+
+test('auto: an after-deploy marker written with a Unicode space or an invisible format character (zero-width, direction mark, variation selector) between its words is still a marker (#1495)', async (t) => {
+  // Failure caught: a marker that looks right to a reviewer but holds NBSP or a zero-width character is not seen as a marker, and the file applies before its code is deployed (the blob id matches, so nothing else stops it).
+  const nbsp = String.fromCodePoint(0xa0);
+  const ideographic = String.fromCodePoint(0x3000);
+  const zeroWidth = String.fromCodePoint(0x200b);
+  const leftToRight = String.fromCodePoint(0x200e);
+  const variationSelector = String.fromCodePoint(0xfe0f);
+  const queries = [
+    `-- pipeline:${nbsp}apply-after-deploy\n${SQL}`,
+    `-- pipeline:${ideographic}apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply-${zeroWidth}after-deploy\n${SQL}`,
+    `-- pipeline:${leftToRight}apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply-after-${variationSelector}deploy\n${SQL}`,
+  ];
+  for (const query of queries) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /apply-after-deploy/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: a file with a non-ASCII character outside the short symbol list is never auto-applied, so no look-alike letter can hide an after-deploy marker (#1502)', async (t) => {
+  // Failure caught: a migration marked with a look-alike letter, colon or dash is auto-applied right after merge, before its code deploys.
+  const queries = [
+    `-- pipeline: \u0430pply-after-deploy\n${SQL}`,
+    `-- pipeline\uff1aapply-after-deploy\n${SQL}`,
+    `-- pipeline: \uff41\uff50\uff50\uff4c\uff59-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u2010after-deploy\n${SQL}`,
+    `-- pipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- \u{1d429}ipe\u2160ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: ap\u0323ply-after-deploy\n${SQL}`,
+    `-- pipe\uff29ine: apply-after-deploy\n${SQL}`,
+    `-- pipeline: apply\u207bafter-deploy\n${SQL}`,
+    `-- pipeline: apply-after-depl\u0585y\n${SQL}`,
+    `-- \u{1d6d2}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u24dfipeline: apply-after-deploy\n${SQL}`,
+    `-- \u24abipeline: apply-after-deploy\n${SQL}`,
+    `-- pipel\u33cce: apply-after-deploy\n${SQL}`,
+    `-- pipeline\u02d0 apply-after-deploy\n${SQL}`,
+    `-- \u{1f15f}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f17f}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f1f5}ipeline: apply-after-deploy\n${SQL}`,
+    `-- \u{1f18a}ipeline: apply-after-deploy\n${SQL}`, // crossed squared P
+    `-- \u2117ipeline: apply-after-deploy\n${SQL}`, // sound recording copyright sign
+    `-- \u00aeipeline: apply-after-deploy\n${SQL}`, // registered sign
+    `-- \u211eipeline: apply-after-deploy\n${SQL}`, // prescription take
+    `-- \u{1f12f}ipeline: apply-after-deploy\n${SQL}`, // copyleft symbol
+    `-- pipeline: apply\u2223after-deploy\n${SQL}`, // divides: a vertical line, not on the list
+    `-- \u4e2d\u4e2d\u4e2d\n${SQL}`, // a CJK run
+  ];
+  for (const query of queries) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /apply-after-deploy/);
+    assert.match(r.reason, /U\+[0-9A-F]{4,5} on line 1/);
+    assert.deepEqual(hist(s), []);
+    assert.equal(s.calls.length, 0, 'refused before GitHub is asked');
+  }
+  const line3 = await autoScene(t);
+  assert.match(apply(line3, { query: `select 1;\n\n-- \u0430\n${SQL}` }).reason, /U\+0430 on line 3/);
+  // Failure caught: an ordinary comment (an em dash, an emoji, an arrow, a ruler) or a marker-free file refused or read as a marker, so a plain migration waits for the deploy or is refused.
+  const ruler = '\u2500'.repeat(40);
+  const plain = [`-- pipeline: apply now\n${SQL}`, `-- apply after deploy, pipeline\n${SQL}`, `-- ${ruler}\n${SQL}`, `-- note \u2014 a dash\n${SQL}`, `-- \u{1f6a8} note\n${SQL}`, `-- \u26a0\ufe0f note\n${SQL}`, `-- a \u2192 b\n${SQL}`];
+  for (const query of plain) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    assert.equal(apply(s, { query }).decision, 'allow', JSON.stringify(query.slice(0, 30)));
+  }
+});
+
+test('auto: a file the go path refuses for its characters gets that reason, not the non-ASCII "takes the owner\'s go" one (#1502)', async (t) => {
+  // Failure caught: a file with a bidirectional-text control or U+FFFD is told "it takes the owner's go" though the go path refuses it ("the owner applies it"), so the owner is pointed at a go that cannot work.
+  for (const [query, want] of [[`-- a ‮ b\n${SQL}`, /bidirectional-text character/], [`-- a � b\n${SQL}`, /not valid UTF-8/]]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, want);
+    assert.doesNotMatch(r.reason, /takes the owner's go/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: a listed symbol standing in for the marker\'s dash or colon is still read as the marker (#1502)', async (t) => {
+  // Failure caught: a marker written with an em dash or a box-drawing dash auto-applied before its code deploys.
+  for (const query of [`-- pipeline: apply\u2014after\u2014deploy\n${SQL}`, `-- pipeline\u2500 apply-after-deploy\n${SQL}`, `-- pipeline: apply\u2192after\u21d2deploy\n${SQL}`, `-- pipeline: apply\u26a0\ufe0fafter-deploy\n${SQL}`]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /marked apply-after-deploy/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: an emoji style selector (U+FE0F) not directly after a listed symbol is refused (#1502)', async (t) => {
+  // Failure caught: an invisible selector inside a word hides the after-deploy marker from the reader and the match.
+  for (const query of [`-- pip\ufe0feline: apply-after-deploy\n${SQL}`, `${SQL}\ufe0f`, `\ufe0f${SQL}`, `-- a \u2014\ufe0f\ufe0f b\n${SQL}`]) {
+    const s = await autoScene(t);
+    s.answer = () => ghBase({ text: query });
+    const r = apply(s, { query });
+    assert.equal(r.decision, 'deny', JSON.stringify(query.slice(0, 30)));
+    assert.match(r.reason, /U\+FE0F/);
+    assert.deepEqual(hist(s), []);
+  }
+});
+
+test('auto: with only listed symbols in the file, it is compared by git blob id, not by the text GitHub decodes (#1495)', async (t) => {
+  // Failure caught: a merged file with listed symbols in a regex class refused as "not byte for byte" because the decoded Blob.text GitHub returns differs from the bytes, though the blob id matches.
+  const odd = `select regexp_replace(a, '[\u2014\u2192\u00a7]', ' ') from t;\n`;
+  const s = await autoScene(t);
+  s.answer = () => { const a = ghBase({ text: odd }); tip(a).file.object.text = odd.replace(/[\u2014\u2192\u00a7]/g, ' '); return a; };
+  assert.equal(apply(s, { query: odd }).decision, 'allow', 'the blob id of the query is the blob id GitHub holds');
+  const other = await autoScene(t);
+  other.answer = () => ghBase({ text: odd.replace('\u2014', ' ') });
+  const r = apply(other, { query: odd });
+  assert.equal(r.decision, 'deny', 'a different blob id is refused');
+  assert.match(r.reason, /not byte for byte/);
+  assert.deepEqual(hist(other), []);
+  // Failure caught: the old U+2028 / NBSP / U+3000 file (invisible, unlisted characters) reaching the blob compare instead of being refused first.
+  const invisible = `select regexp_replace(a, '[\u2028\u00a0\u3000]', ' ') from t;\n`;
+  const blocked = await autoScene(t);
+  blocked.answer = () => ghBase({ text: invisible });
+  const b = apply(blocked, { query: invisible });
+  assert.equal(b.decision, 'deny');
+  assert.match(b.reason, /U\+2028 on line 1/);
+  assert.deepEqual(hist(blocked), []);
 });
 
 test('auto: one byte different (trailing newline, BOM, CRLF) needs the go and burns nothing', async (t) => {
@@ -1048,6 +1187,30 @@ test('auto: out of time after the claim wrote both generations says the attempt 
   assert.doesNotMatch(r.reason, /try the call again/);
 });
 
+test('auto: the switch-on time is compared with the PR\'s merge time, not the date of the commit that added the file', async (t) => {
+  // Failure caught: a merge-queue PR (its squash commit built at enqueue time, before the switch-on) merged after the switch-on refused as "merged before", or a PR merged before it slipping through on a later commit date.
+  const since = isoAt(NOW - 3_600_000 + 60_000);
+  const queued = await autoScene(t, { since });
+  queued.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 60_000); });
+  assert.equal(apply(queued).decision, 'allow', 'commit dated before the switch-on, merged after it');
+  assert.match(queryOf(queued.calls[0]), /associatedPullRequests\(first:5\)\{ nodes \{[^}]*\bmergedAt\b/, 'the file query asks for mergedAt');
+  const both = await autoScene(t, { since });
+  both.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 3_600_000 + 30_000); });
+  assert.equal(apply(both).decision, 'deny');
+  assert.match(apply(both).reason, /before auto-apply was switched on/);
+  const redated = await autoScene(t, { since: isoAt(NOW - 7_200_000) });
+  redated.tweak((a) => { firstPr(a).mergedAt = isoAt(NOW - 10_800_000); });
+  assert.equal(apply(redated).decision, 'deny', 'commit dated after the switch-on, PR merged before it');
+  assert.match(apply(redated).reason, /before auto-apply was switched on/);
+  for (const bad of [undefined, null, 'yesterday', '2026-11-17T11:00:00']) {
+    const s = await autoScene(t);
+    s.tweak((a) => { if (bad === undefined) delete firstPr(a).mergedAt; else firstPr(a).mergedAt = bad; });
+    assert.equal(apply(s).decision, 'deny', `mergedAt ${String(bad)} fails closed`);
+    assert.match(apply(s).reason, /merge time/);
+  }
+  assert.deepEqual([...hist(both), ...hist(redated)], []);
+});
+
 test('auto: a file merged before the switch-on time, or a PR from another repository, needs the go', async (t) => {
   // Failure caught: migrations merged before the owner switched auto-apply on (possibly applied by hand) applied again, or a fork's PR of the same number accepted.
   const early = await autoScene(t, { since: isoAt(NOW - 3_600_000 + 60_000) });
@@ -1132,6 +1295,18 @@ test('auto races (two processes): the same file twice, the same SQL under two na
 // ---- the real hook entry: GitHub that never answers is a deny within the host timeout ----------------------------------------------------------------------------------------
 
 const HOOK = fileURLToPath(new URL('../pipeline/hooks/guard-files.mjs', import.meta.url));
+// #1298: an empty stdout is an allow only when the hook ran to the end and exited 0.
+// Failure caught: a hook that crashes or times out on one input also prints nothing, which read as an allow.
+function assertRanClean(r) {
+  assert.equal(r.error, undefined, `the hook did not run to the end: ${r.error?.message}`);
+  assert.equal(r.status, 0, `the hook exited ${r.status} (signal ${r.signal}): ${r.stderr}`);
+}
+function hookOut(r) {
+  if (r.stdout?.trim()) return JSON.parse(r.stdout).hookSpecificOutput;
+  assertRanClean(r);
+  return { permissionDecision: 'allow' };
+}
+
 function runHook(home, sessionId, env) {
   const childEnv = { ...process.env, HOME: home, USERPROFILE: home, ...env };
   delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
@@ -1139,7 +1314,7 @@ function runHook(home, sessionId, env) {
   const input = { hook_event_name: 'PreToolUse', tool_name: `${TOOL}apply_migration`, tool_input: { project_id: REF, name: NAME, query: SQL }, session_id: sessionId, transcript_path: join(home, 'none.jsonl'), cwd: home };
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
-  const out = r.stdout.trim() === '' ? { permissionDecision: 'allow' } : JSON.parse(r.stdout).hookSpecificOutput;
+  const out = hookOut(r);
   return { ms: Date.now() - t0, decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
 }
 
@@ -1160,6 +1335,317 @@ test('through the real hook entry: GitHub that never answers, even with 5,000 pe
   assert.equal(many.decision, 'deny', many.reason);
   assert.ok(many.ms < 14_000, `${many.ms} ms`);
   assert.deepEqual(hist(s), []);
+});
+
+// ---- auto-apply after the deploy (#882): a file marked apply-after-deploy applies once GitHub shows its production deploy succeeded ---------------------------------------------------------------
+
+const MARKED = `-- pipeline: apply-after-deploy\n${SQL}`;
+const OTHER_SHA = 'c'.repeat(40);
+const DEPLOY_REG = { deployEnv: 'Production', deployBot: 'vercel' };
+// the cutoff-era shapes of unreleased #907 commits (N3): 7ac5c1d3 (deployClock 'pending') and 39e28449 (the finished two-phase registration with its staging key)
+const LEGACY_REGS = {
+  'deployClock pending': { ...DEPLOY_REG, deploySince: isoAt(NOW - 7_200_000), deployClock: 'pending' },
+  'two-phase proof with deployPending': { ...DEPLOY_REG, deploySince: isoAt(NOW - 7_200_000), deployClock: 'github', deployProof: 'two-phase', deployPending: { env: 'Production', bot: 'vercel', since: isoAt(NOW - 7_200_000) } },
+};
+const bot = (login = 'vercel') => ({ __typename: 'Bot', login });
+const dnode = (over = {}) => ({ commitOid: COMMIT, createdAt: isoAt(NOW - 3_100_000), environment: 'Production', originalEnvironment: 'Production', latestEnvironment: 'Production', state: 'ACTIVE', creator: bot(), latestStatus: { state: 'SUCCESS', createdAt: isoAt(NOW - 3_000_000), creator: bot() }, ...over });
+const withStatus = (over) => dnode({ latestStatus: { state: 'SUCCESS', createdAt: isoAt(NOW - 3_000_000), creator: bot(), ...over } });
+// GitHub's answer to the deploy query
+const deployAnswer = ({ live = dnode(), newest = dnode(), envName = 'Production', repoName = 'acme/widgets', pr = {}, head = COMMIT, branchName = 'main' } = {}) => ({ data: { repository: { nameWithOwner: repoName, environment: envName === null ? null : { name: envName, latestCompletedDeployment: live }, deployments: { nodes: newest === null ? [] : [newest] }, defaultBranchRef: head === null ? null : { name: branchName, target: { oid: head } }, pullRequest: { number: 42, merged: true, mergedAt: isoAt(NOW - 3_500_000), mergeCommit: { oid: COMMIT }, ...pr } } } });
+const argOf = (args, key) => args.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
+const queryOf = (call) => argOf(call.args, 'query');
+
+// autoScene whose registry carries the after-deploy registration; its gh stub answers the file query, the file-list pages and the deploy query, each by what was asked: the deploy answer is the stub's `s.deploy()` only when the call asks for env=Production and pr 42
+async function deployScene(t, { registration = DEPLOY_REG, ...opts } = {}) {
+  const s = await autoScene(t, { deploy: registration, ...opts });
+  s.deploy = () => deployAnswer();
+  s.answer = () => ghBase({ text: MARKED, head: COMMIT });
+  s.respond = (args) => {
+    const q = queryOf({ args });
+    if (q.includes('latestCompletedDeployment')) return { stdout: JSON.stringify(argOf(args, 'env') === 'Production' && argOf(args, 'num') === '42' ? s.deploy() : deployAnswer({ envName: null, newest: null })) };
+    if (q.includes('after:$after')) return { stdout: JSON.stringify(s.page()) };
+    return { stdout: JSON.stringify(s.answer()) };
+  };
+  return s;
+}
+const applyMarked = (s) => apply(s, { query: MARKED });
+const { readAttemptLog } = await import('../pipeline/hooks/lib/live-db-auto.mjs');
+
+test('after-deploy: a marked file whose newest and latest completed Production deployments are its merge commit, ACTIVE, SUCCESS by the registered bot applies with no go; the history and the log say it waited for a deploy', async (t) => {
+  // Failure caught: the feature not working (a marked file still waiting for a click after a successful deploy), or an apply that leaves no trace of the deploy that allowed it.
+  const s = await deployScene(t);
+  assert.equal(applyMarked(s).decision, 'allow');
+  assert.equal(s.calls.length, 2, 'the file query and the deploy query');
+  const n = body(gfile(s, 'name', 1, { sql: MARKED }));
+  assert.deepEqual([n.via, n.afterDeploy, n.deployEnv, n.deployedAt, n.commit, n.pr], ['auto', true, 'Production', isoAt(NOW - 3_000_000), COMMIT, 42]);
+  const [ev] = readAttemptLog({ home: s.home }).events;
+  assert.deepEqual([ev.via, ev.afterDeploy, ev.deployEnv, ev.deployedAt], ['auto', true, 'Production', isoAt(NOW - 3_000_000)]);
+  // an unmarked apply on the same registry carries no deploy fields, and an attempt-log row without them (older install) reads null
+  const plain = await deployScene(t);
+  plain.answer = () => ghBase();
+  assert.equal(apply(plain).decision, 'allow');
+  assert.equal(plain.calls.length, 1, 'no deploy query for an unmarked file');
+  const [old] = readAttemptLog({ home: plain.home }).events;
+  assert.deepEqual([old.afterDeploy, old.deployEnv, old.deployedAt], [null, null, null]);
+  assert.equal('afterDeploy' in body(gfile(plain, 'name', 1)), false);
+});
+
+test('after-deploy N3: an entry with cutoff-era keys keeps the registry valid and another ref readable, claims nothing, stays unregistered after a label set and a server add, and a fresh after-deploy on registers only that ref', async (t) => {
+  // Failure caught: an unreleased #907 registration invalidating the registry, still letting a marked file apply (with no cutoff to compare), or an unrelated owner write turning it into a live registration.
+  const other = { ref: 'zyxwvutsrq9876543210', name: 'Other', repo: 'acme/other', kind: 'live', autoMigrations: true, autoSince: '2026-11-01T00:00:00Z' };
+  for (const [shape, keys] of Object.entries(LEGACY_REGS)) {
+    const s = await deployScene(t, { registration: keys, refs: [other] });
+    const read = readDbRefs(s.home);
+    assert.equal(read.ok, true, shape);
+    assert.deepEqual([read.refs.find((e) => e.ref === other.ref).name, read.refs[0].deployEnv, read.refs[0].deployLegacy], ['Other', null, true], shape);
+    const r = applyMarked(s);
+    assert.equal(r.decision, 'deny', shape);
+    assert.match(r.reason, /after-deploy on/, shape);
+    assert.equal(s.calls.length, 0, `${shape}: GitHub asked nothing`);
+    assert.deepEqual(hist(s), [], shape);
+    // a label-only set and a server add rewrite the registry: the legacy keys go, nothing becomes registered
+    assert.equal(runOwnerCli(s.home, ['set', '--ref', REF, '--name', 'Renamed', '--repo', 'acme/widgets']).exitCode, 0, shape);
+    assert.equal(runOwnerCli(s.home, ['server', 'add', 'mine']).exitCode, 0, shape);
+    assert.equal(applyMarked(s).decision, 'deny', `${shape}: still not registered after unrelated writes`);
+    assert.equal(s.calls.length, 0, shape);
+    assert.deepEqual(hist(s), [], shape);
+    // only the fresh registration writes a pair, and only for the ref given
+    assert.equal(runOwnerCli(s.home, ['after-deploy', 'on', '--ref', REF, '--env', 'Production', '--bot', 'vercel']).exitCode, 0, shape);
+    assert.deepEqual(Object.fromEntries(readDbRefs(s.home).refs.map((e) => [e.ref, e.deployEnv])), { [REF]: 'Production', [other.ref]: null }, shape);
+    assert.equal(applyMarked(s).decision, 'allow', `${shape}: the fresh registration works`);
+  }
+});
+
+test('after-deploy D1: a marked file whose merge is live when the owner switches after-deploy on (real owner CLI) applies with no click: the check is made at apply time', async (t) => {
+  // Failure caught: eligibility frozen at switch-on (a time cutoff or a snapshot) refusing the merge that is live at that moment, or one still deploying then.
+  const s = await deployScene(t, { registration: null });
+  assert.equal(applyMarked(s).decision, 'deny', 'before the registration the click stays');
+  assert.equal(runOwnerCli(s.home, ['after-deploy', 'on', '--ref', REF, '--env', 'Production', '--bot', 'vercel']).exitCode, 0);
+  assert.equal(applyMarked(s).decision, 'allow');
+  assert.ok(existsSync(gfile(s, 'name', 1, { sql: MARKED })));
+});
+
+test('after-deploy N1: a later commit on the default branch gives the file the click, with its own final wording and no deploy query, even when the deploy proof would pass', async (t) => {
+  // Failure caught: a redeploy or rollback of an older merge, or a merge made after the file's own, still qualifying; and the refusal telling the caller to call again when waiting cannot help.
+  const s = await deployScene(t);
+  s.answer = () => ghBase({ text: MARKED, head: HEAD_SHA });
+  s.deploy = () => deployAnswer({ head: HEAD_SHA });
+  const r = applyMarked(s);
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /a later commit is on the default branch: this file takes the owner's go/);
+  assert.doesNotMatch(r.reason, /call again/);
+  assert.equal(s.calls.length, 1, 'the deploy query is never made');
+  assert.deepEqual(hist(s), []);
+  assert.equal(markers(s).length, 0);
+});
+
+test('after-deploy N2: a PR merged before auto-apply was switched on keeps the click even when the commit that added the file is dated after it', async (t) => {
+  // Failure caught: a merge older than the switch (its commit re-dated, e.g. by a rebase merge) applying with no go because only the commit date was compared with autoSince.
+  const s = await deployScene(t);
+  s.deploy = () => deployAnswer({ pr: { mergedAt: '2026-10-30T00:00:00Z' } });
+  const r = applyMarked(s);
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /merged before auto-apply was switched on/);
+  assert.equal(s.calls.length, 2);
+  assert.deepEqual(hist(s), []);
+  const ok = await deployScene(t);
+  ok.deploy = () => deployAnswer({ pr: { mergedAt: '2026-11-01T00:00:00Z' } });
+  assert.equal(applyMarked(ok).decision, 'allow', 'merged at the switch time is not before it');
+});
+
+test('after-deploy: a marked file of an entry without the registration is refused with GitHub asked nothing (the owner\'s click stays)', async (t) => {
+  // Failure caught: a marked file applying before its code is deployed on a project whose owner never registered the deploy.
+  const s = await deployScene(t, { registration: null });
+  const r = applyMarked(s);
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /after-deploy on/);
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(hist(s), []);
+});
+
+test('after-deploy: anything GitHub shows other than the one trusted, successful deploy of the merge commit is refused with a plain reason, nothing claimed, no go burnt', async (t) => {
+  // Failure caught: a forged, stale, rolled-back or half-finished deploy counting as live (a marked migration applied before the code that needs it, or after it was rolled back).
+  const other = { commitOid: OTHER_SHA };
+  const cases = [
+    ['no deployment at all', { live: null, newest: null }, /no deployment in "Production" yet/],
+    ['no such environment', { envName: null }, /no deployment environment named "Production"/],
+    ['another environment name', { envName: 'Staging' }, /no deployment environment named "Production"/],
+    ['the latest completed one is another commit (stub-level: a rollback GitHub recorded)', { live: dnode(other) }, /the deployment GitHub shows as live is commit c+, not the merge commit/],
+    ['the newest one is another commit, the live one is trusted', { newest: dnode(other) }, /the newest deployment is commit c+/],
+    ['the newest one is by an untrusted creator ahead of a trusted live one', { newest: dnode({ creator: { __typename: 'User', login: 'vercel' } }) }, /not made by vercel\[bot\]/],
+    ['the deployment is not ACTIVE', { newest: dnode({ state: 'INACTIVE' }) }, /not active/],
+    ['status FAILURE', { newest: withStatus({ state: 'FAILURE' }), live: withStatus({ state: 'FAILURE' }) }, /has not succeeded/],
+    ['status IN_PROGRESS', { newest: withStatus({ state: 'IN_PROGRESS' }) }, /has not succeeded/],
+    ['status INACTIVE', { newest: withStatus({ state: 'INACTIVE' }) }, /has not succeeded/],
+    ['creator a User named vercel', { live: dnode({ creator: { __typename: 'User', login: 'vercel' } }) }, /not made by vercel\[bot\]/],
+    ['status set by another bot', { newest: withStatus({ creator: bot('github-actions') }) }, /status of the newest deployment was not set by vercel\[bot\]/],
+    ['a Preview deployment an agent moved into Production by a status', { newest: dnode({ originalEnvironment: 'Preview' }) }, /another environment/],
+    ['a deployment of another environment', { live: dnode({ environment: 'Preview', latestEnvironment: 'Preview' }) }, /another environment/],
+    ['status time before the commit', { newest: withStatus({ createdAt: isoAt(NOW - 7_200_000) }) }, /not credible/],
+    ['status time without a zone', { newest: withStatus({ createdAt: '2026-11-17T11:10:00' }) }, /not credible/],
+    ['status time in the future', { newest: withStatus({ createdAt: isoAt(NOW + 3_600_000) }) }, /not credible/],
+    ['another repository answered', { repoName: 'evil/widgets' }, /evil\/widgets instead of acme\/widgets/],
+    ['another pull request', { pr: { number: 43 } }, /does not show the pull request as merged/],
+    ['merged at another commit', { pr: { mergeCommit: { oid: OTHER_SHA } } }, /does not show the pull request as merged/],
+    ['the default branch moved since the file was read', { head: OTHER_SHA }, /default branch moved during the check/],
+    ['no default branch in the answer', { head: null }, /default branch moved during the check/],
+    ['another branch made the default at the same commit (the PR\'s base no longer matches)', { branchName: 'release' }, /default branch moved during the check/],
+  ];
+  for (const [what, over, reason] of cases) {
+    const s = await deployScene(t);
+    s.deploy = () => deployAnswer(over);
+    const r = applyMarked(s);
+    assert.equal(r.decision, 'deny', what);
+    assert.match(r.reason, reason, what);
+    assert.match(r.reason, /wait for the deploy to finish and call again, or ask for the owner's go/, what);
+    assert.equal(s.calls.length, 2, what);
+    assert.equal(markers(s).length, 0, what);
+    assert.deepEqual(hist(s), [], `${what}: nothing claimed`);
+  }
+  // a hand-written registry with the bot github-actions is invalid: every Supabase write is refused, GitHub is asked nothing
+  const forged = await deployScene(t, { registration: { ...DEPLOY_REG, deployBot: 'github-actions' } });
+  assert.equal(applyMarked(forged).decision, 'deny');
+  assert.equal(forged.calls.length, 0);
+});
+
+test('after-deploy: the deploy query is the last GitHub read, after a second page of the PR\'s files', async (t) => {
+  // Failure caught: the proof read before the file pages, so a rollback GitHub shows while the pages are read goes unseen.
+  const s = await deployScene(t);
+  s.answer = () => { const a = ghBase({ text: MARKED, head: COMMIT }); firstPr(a).files = fileList([{ path: 'README.md', changeType: 'MODIFIED' }], 'cursor-1'); return a; };
+  s.page = () => ({ data: { repository: { pullRequest: { files: fileList([{ path: FILE, changeType: 'ADDED' }]) } } } });
+  assert.equal(applyMarked(s).decision, 'allow');
+  assert.deepEqual(s.calls.map((c) => (queryOf(c).includes('latestCompletedDeployment') ? 'deploy' : queryOf(c).includes('after:$after') ? 'page' : 'file')), ['file', 'page', 'deploy']);
+});
+
+test('after-deploy: a registration the owner switches off while GitHub is asked claims nothing', async (t) => {
+  // Failure caught: the owner running `after-deploy off` (a rollback) while the deploy query is out, and the hook still applying the migration on the registration it read before.
+  const s = await deployScene(t);
+  s.deploy = () => {
+    seedRegistry(s.home, { refs: [{ ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', autoMigrations: true, autoSince: '2026-11-01T00:00:00Z' }] });
+    return deployAnswer();
+  };
+  const r = applyMarked(s);
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /changed the after-deploy registration during the check/);
+  assert.deepEqual(hist(s), [], 'nothing claimed');
+  assert.equal(markers(s).length, 0);
+});
+
+test('after-deploy: an MCP server the owner removes while GitHub is asked claims nothing; one that stays listed applies', async (t) => {
+  // Failure caught: `db-refs server remove` finishing during the GitHub reads, and the migration still being applied through the server the owner just revoked.
+  const entry = { ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', autoMigrations: true, autoSince: '2026-11-01T00:00:00Z', ...DEPLOY_REG };
+  const via = (s) => evaluateSupabaseMcp('mcp__mine__apply_migration', { project_id: REF, name: NAME, query: MARKED }, s.ctx);
+  const s = await deployScene(t);
+  seedRegistry(s.home, { refs: [entry], servers: ['mine'] });
+  s.deploy = () => { seedRegistry(s.home, { refs: [entry], servers: [] }); return deployAnswer(); };
+  const r = via(s);
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /removed the MCP server/);
+  assert.deepEqual(hist(s), [], 'nothing claimed');
+  assert.equal(markers(s).length, 0);
+  const kept = await deployScene(t);
+  seedRegistry(kept.home, { refs: [entry], servers: ['mine'] });
+  assert.equal(via(kept).decision, 'allow');
+});
+
+test('auto-apply of an unmarked file: a server removed, or auto-migrations switched off, while GitHub is asked claims nothing', async (t) => {
+  // Failure caught: the owner's `db-refs server remove` or `auto-migrations off` finishing during the GitHub read, and the unmarked migration still being applied with no go (the final registry check ran only for marked files).
+  const entry = { ref: REF, name: 'EagleWatch prod', repo: 'acme/widgets', kind: 'live', autoMigrations: true, autoSince: '2026-11-01T00:00:00Z' };
+  const via = (s) => evaluateSupabaseMcp('mcp__mine__apply_migration', { project_id: REF, name: NAME, query: SQL }, s.ctx);
+  const cases = [
+    ['server remove', { refs: [entry], servers: [] }, /removed the MCP server/],
+    ['auto-migrations off', { refs: [{ ...entry, autoMigrations: undefined, autoSince: undefined }], servers: ['mine'] }, /changed the auto-apply settings/],
+    ['off then on (a later autoSince)', { refs: [{ ...entry, autoSince: '2026-11-20T00:00:00Z' }], servers: ['mine'] }, /changed the auto-apply settings/],
+  ];
+  for (const [what, after, reason] of cases) {
+    const s = await autoScene(t);
+    seedRegistry(s.home, { refs: [entry], servers: ['mine'] });
+    s.answer = () => { seedRegistry(s.home, after); return ghBase(); };
+    const r = via(s);
+    assert.equal(r.decision, 'deny', what);
+    assert.match(r.reason, reason, what);
+    assert.deepEqual(hist(s), [], `${what}: nothing claimed`);
+    assert.equal(markers(s).length, 0, what);
+  }
+  const kept = await autoScene(t);
+  seedRegistry(kept.home, { refs: [entry], servers: ['mine'] });
+  assert.equal(via(kept).decision, 'allow', 'nothing changed: applies');
+});
+
+test('after-deploy: the final registry check and the claim run under the registry lock the owner\'s db-refs writes take, released after; a lock the owner holds past the wait claims nothing', async (t) => {
+  // Failure caught: the owner's `after-deploy off` finishing between the hook's last registry read and its claim, and the migration still being allowed.
+  const s = await deployScene(t);
+  const lockDir = join(STATE(s.home), 'locks', 'db-refs.lock');
+  const heldAtCreate = [];
+  s.ctx.io.openSync = (file, ...rest) => { if (String(file).includes('live-db-attempts')) heldAtCreate.push(existsSync(lockDir)); return openSync(file, ...rest); };
+  assert.equal(applyMarked(s).decision, 'allow');
+  assert.ok(heldAtCreate.length >= 2 && heldAtCreate.every(Boolean), 'both attempt records were created while the registry lock was held');
+  assert.equal(existsSync(lockDir), false, 'released after the claim');
+  // the owner's command holds the lock (an `off` mid-write): the hook waits a moment, then claims nothing and spends no attempt; once it is free the same call applies
+  const busy = await deployScene(t);
+  busy.ctx.io.registryLockWaitMs = 100;
+  const owner = tryAcquire('db-refs', { dir: join(STATE(busy.home), 'locks') });
+  assert.ok(owner.acquired);
+  const denied = applyMarked(busy);
+  assert.equal(denied.decision, 'deny');
+  assert.match(denied.reason, /db-refs command is changing the registry/);
+  assert.deepEqual(hist(busy), []);
+  release(owner.lock);
+  assert.equal(applyMarked(busy).decision, 'allow');
+  // an unmarked file takes the same lock (every auto-apply claim re-reads the registry under it)
+  const plain = await deployScene(t);
+  plain.answer = () => ghBase();
+  plain.ctx.io.registryLockWaitMs = 100;
+  const own = tryAcquire('db-refs', { dir: join(STATE(plain.home), 'locks') });
+  assert.equal(apply(plain).decision, 'deny');
+  assert.deepEqual(hist(plain), []);
+  release(own.lock);
+  assert.equal(apply(plain).decision, 'allow');
+});
+
+test('after-deploy: a registry lock whose reclaim keeps hitting a busy rename gives up at the call\'s own wait, not after the lock helper\'s whole retry budget, and denies as for a lock still held', async (t) => {
+  // Failure caught (#924): on Windows a stale registry lock whose rename stays busy cost the hook about 2 s of retries per filesystem call, past the host's hook timeout (which counts as an allow), before the hook's own time check ran.
+  const s = await deployScene(t);
+  s.ctx.io.registryLockWaitMs = 100;
+  const dead = spawnSync(process.execPath, ['-e', '0']).pid; // an exited child: a pid that is not running
+  assert.ok(tryAcquire('db-refs', { dir: join(STATE(s.home), 'locks'), pid: dead }).acquired);
+  let renames = 0;
+  t.mock.method(fs, 'renameSync', () => { renames++; throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
+  const started = Date.now();
+  const denied = applyMarked(s);
+  const took = Date.now() - started;
+  assert.equal(denied.decision, 'deny');
+  assert.match(denied.reason, /db-refs command is changing the registry/);
+  assert.deepEqual(hist(s), [], 'nothing was claimed');
+  assert.ok(renames <= 12 && took < 1000, `gave up by the wait (${renames} renames, ${took} ms; the retry budget alone is 40 per rename, about 2 s)`);
+});
+
+test('after-deploy: denied before the deploy finished, the same call after GitHub shows success applies (no attempt was spent)', async (t) => {
+  // Failure caught: an early call spending the attempt, so the owner needs a go for a migration whose deploy was only seconds late.
+  const s = await deployScene(t);
+  s.deploy = () => deployAnswer({ newest: withStatus({ state: 'PENDING' }) });
+  assert.equal(applyMarked(s).decision, 'deny');
+  assert.deepEqual(hist(s), []);
+  s.deploy = () => deployAnswer();
+  assert.equal(applyMarked(s).decision, 'allow');
+  assert.ok(existsSync(gfile(s, 'name', 1, { sql: MARKED })));
+});
+
+test('after-deploy: the unmarked file sends the same file query as before and nothing more; the deploy query asks for this environment, this PR and every field the proof reads', async (t) => {
+  // Failure caught: the unmarked path changing (an extra call or a different query), and a deploy query that does not ask what the proof reads (the stub answers success only for env=Production and pr 42).
+  const plain = await deployScene(t);
+  plain.answer = () => ghBase();
+  assert.equal(apply(plain).decision, 'allow');
+  assert.equal(plain.calls.length, 1);
+  const q = queryOf(plain.calls[0]);
+  assert.ok(!/deployments|environment\(|latestCompletedDeployment/.test(q), 'the file query is unchanged');
+  assert.deepEqual(plain.calls[0].args.filter((a, i) => plain.calls[0].args[i - 1] === '-f').map((a) => a.split('=')[0]), ['query', 'o', 'n', 'p']);
+  const s = await deployScene(t);
+  assert.equal(applyMarked(s).decision, 'allow');
+  const call = s.calls[1];
+  const dq = queryOf(call);
+  assert.deepEqual([argOf(call.args, 'env'), argOf(call.args, 'num'), argOf(call.args, 'o'), argOf(call.args, 'n')], ['Production', '42', 'acme', 'widgets']);
+  for (const piece of ['latestCompletedDeployment', 'first:1', 'direction:DESC', 'field:CREATED_AT', 'environments:[$env]', 'creator { __typename login }', 'latestStatus { state createdAt creator { __typename login } }', 'commitOid', 'originalEnvironment', 'latestEnvironment', 'state', 'mergedAt', 'mergeCommit { oid }', 'nameWithOwner', 'defaultBranchRef { name target { oid } }']) assert.ok(dq.includes(piece), piece);
 });
 
 // ---- #741 (B2): a refusal that names the bytes ------------------------------------------------------------------------------------------------------------------------
@@ -1247,4 +1733,293 @@ test('#811 allow side: a timestamp migration with a go still applies; a listed d
   assert.equal(apply(s).decision, 'allow');
   runOwnerCli(s.home, ['server', 'add', 'mine']);
   assert.equal(evaluateSupabaseMcp('mcp__mine__apply_migration', { project_id: DEV, name: '0261_x', query: SQL }, s.ctx).decision, 'allow');
+});
+
+test('R1-B4: through the real hook entry, `pipeline live-db apply` is refused from a subagent call and allowed from the main session', async (t) => {
+  // Failure caught: a subagent (which inherits CLAUDE_CODE_SESSION_ID) running the apply and spending the go the owner gave the main conversation.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-subagent-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const bash = (extra, transcript = join(home, 'main.jsonl')) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `pipeline live-db apply --project ${REF} --file ${FILE}` }, session_id: 's1', transcript_path: transcript, cwd: home, ...extra };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  const sub = bash({ agent_id: 'agent-1' });
+  assert.equal(sub.decision, 'deny');
+  assert.match(sub.reason, /live-db apply.*subagent/);
+  assert.equal(bash({}, join(home, 'main', 'subagents', 'agent-9.jsonl')).decision, 'deny', 'a subagent transcript counts too');
+  assert.equal(bash({}).decision, 'allow', 'the main session runs it');
+  // wrapped in the job runner it is still the subagent's command
+  const wrapped = bash({ agent_id: 'agent-1', tool_input: { command: `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}` } });
+  assert.equal(wrapped.decision, 'deny');
+});
+
+test('#1217: the subagent live-db-apply refusal judges the program, not any word that spells pipeline', async (t) => {
+  // Failure caught: a subagent's read-only search that names pipeline / live-db / apply as arguments (`git grep -e pipeline -e live-db -e apply`) refused as if it were `pipeline live-db apply`.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-program-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  // #1300: git grep -o is --only-matching, no program; the uppercase -O (pager) stays refused
+  for (const command of ['git grep -e pipeline -e live-db -e apply', 'git grep -o -e pipeline -e live-db -e apply', "git grep -o 'pipeline live-db apply' docs && sh -n < ci/check.sh", "git log --grep 'pipeline live-db apply' --output=history.txt", "mkdir -p reports && git log --grep 'pipeline live-db apply' --output=reports/history.txt", 'grep -rn "pipeline live-db apply" docs', 'rg pipeline live-db apply', "git -C docs grep -F 'pipeline live-db apply'", "git --no-pager log -S'pipeline live-db apply'", "git commit -m 'fix pipeline live-db apply matcher'", String.raw`rg -e pipeline -e 'live-db\s+apply' docs`]) {
+    assert.equal(verdict(command).decision, 'allow', command);
+  }
+  for (const command of [
+    `pipeline live-db apply --project ${REF} --file ${FILE}`,
+    `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
+    'node --no-warnings /abs/path/pipeline.mjs live-db apply --pr 3',
+    'cd /repo && pipeline live-db apply --pr 3',
+    'env X=1 pipeline live-db apply --pr 3',
+    // Failure caught: a git subcommand that runs a command (or an alias / -c that does) hiding the CLI behind the git head
+    'git bisect run pipeline live-db apply --pr 3',
+    `git rebase -x 'pipeline live-db apply' main`,
+    'git submodule foreach pipeline live-db apply',
+    `git -c alias.x='!pipeline live-db apply' x`,
+    // Failure caught: a launcher the parser does not unwrap, or a node option value before the script, hiding the CLI from the refusal
+    'mise exec -- pipeline live-db apply --pr 3',
+    'gtimeout 600 node /abs/path/pipeline.mjs live-db apply --pr 3',
+    'node --env-file-if-exists .env /abs/path/pipeline.mjs live-db apply --pr 3',
+    `pipeline job start apply -- pipeline live-db apply --project ${REF} --file ${FILE}`,
+    'git grep -O -e pipeline -e live-db -e apply', // #1300: the uppercase pager option still refuses
+    "git grep -h -o 'pipeline live-db apply' docs > f && sh < f", // R3-B1
+    "git grep -h -o 'pipeline live-db apply' docs > f && bash f", // R4-F1
+    "git grep -h -o 'pipeline live-db apply' docs > f && . f",
+    "git grep -h -o 'pipeline live-db apply' docs > f && source f",
+    "{ git grep -h -o 'pipeline live-db apply' docs; } > f && sh f",
+    "exec > f; git grep -h -o 'pipeline live-db apply' docs; sh f",
+    "nohup git grep -h -o 'pipeline live-db apply' docs; sh nohup.out", // R5-B1
+    "script -q f git grep -h -o 'pipeline live-db apply' docs; sh f",
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live-db apply|job start would run/, command);
+  }
+  // Refused since the #807 visible-program rule (owner-accepted 2026-11-24): a pipe into a shell, a generated `sh -c` text or a shell reading a coprocess runs text the line does not hold, so the files guard refuses the line before the live-db-apply check names it.
+  for (const command of [
+    "git grep -h -o 'pipeline live-db apply' docs | sh", // R1-B1: -o prints the quoted match and a bare shell runs it
+    "git grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'", // R3-F1
+    "git grep -h -o 'pipeline live-db apply' docs > f && cat f | sh", // R4-B1
+    "git grep -h -o 'pipeline live-db apply' docs > f && sh -c \"$(cat f)\"",
+    "sh -c \"$(git grep -h -o 'pipeline live-db apply' docs)\"",
+    "coproc git grep -h -o 'pipeline live-db apply' docs; sh <&\"${COPROC[0]}\"", // R5-F1
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live database: the line runs a program whose name is not written on the line/, command);
+  }
+});
+
+test('#1265 #1267 #1280 #1283: search, gh pr/issue and message-taking git forms that only name the command are allowed; forms that run it stay refused', async (t) => {
+  // Failure caught: a subagent's `gh search code`, `git --literal-pathspecs grep`, or a commit / PR comment message that quotes the command in backticks refused as if it ran it; and the widened skip letting a runner through.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-names-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  const BT = '\\`';
+  for (const command of [
+    'gh search code pipeline live-db apply',
+    "git --literal-pathspecs grep -F 'pipeline live-db apply'",
+    "git --no-optional-locks -C docs --glob-pathspecs grep -F 'pipeline live-db apply'",
+    `git commit -m "docs: explain ${BT}pipeline live-db apply${BT}"`,
+    `git tag -a v1 -m "see ${BT}pipeline live-db apply${BT}"`,
+    `gh pr comment 5 --body "see ${BT}pipeline live-db apply${BT}"`,
+    `gh issue create --title t --body "run ${BT}pipeline live-db apply${BT}"`,
+    `GIT_PAGER=cat git log -S'pipeline live-db apply'`, // R1-B3: an env assignment that cannot name a program does not switch the skip off
+    `LC_ALL=C gh pr comment 5 --body 'Document pipeline live-db apply'`,
+    `git stash push -m 'before pipeline live-db apply'`, // #1282: data-only subcommands keep the skip
+    `git commit -m 'pipeline live-db apply docs'`,
+    `git log --grep 'pipeline live-db apply'`,
+    // R1-F1: words that only combine across a whole line (a -C directory ending in pipeline, a later path naming live-db apply) are no quoted command
+    'git -C /home/u/claude-pipeline add test/live-db-apply.test.mjs',
+    'git -C /home/u/claude-pipeline worktree add .worktrees/live-db-apply-fix -b live-db-apply-fix origin/main',
+    // R1-B1 / R1-B3: a merge message and an escaped-backtick stash message only name the command
+    `git merge --no-ff -m 'Document pipeline live-db apply' topic`,
+    `git stash push -m "before ${BT}pipeline live-db apply${BT}"`,
+    `git merge --no-ff -m "Document ${BT}pipeline live-db apply${BT}" topic`, // R2-B3
+    // R3-B1: a -C directory named pipeline plus a later path naming live-db apply are two unrelated words
+    'git -C /work/pipeline -c color.ui=never diff -- test/live-db-apply.test.mjs',
+    'git -C pipeline bisect run node --test test/live-db-apply.test.mjs',
+    'git -c color.ui=never -C pipeline diff -- test/live-db-apply.test.mjs', // R4-B1: -C after a -c
+    'git --git-dir /work/pipeline/.git -C /work/pipeline diff -- test/live-db-apply.test.mjs', // R5-B1: a global option with a separate value
+    'git --git-dir X --work-tree /work/pipeline diff -- test/live-db-apply.test.mjs',
+    'git -c color.ui=never diff -- pipeline > /tmp/live-db-apply.patch', // R6-B1: an output redirect target is no text the alias shell reads
+    'git -c color.ui=never diff -- pipeline 2> live-db-apply.err',
+    `git -c color.ui=never grep -F 'pipeline live-db apply'`, // #1297: an inert -c keeps the data-only skip
+    // #1301: a print-and-exit interpreter (`--version`, `-V`, `-v` on node) reads no stdin, so it is no feeder that switches the skip off for the search next to it
+    'python3 --version && rg -e pipeline -e live-db -e apply',
+    'node -v && rg -e pipeline -e live-db -e apply',
+    'bash --version; rg -e pipeline -e live-db -e apply',
+    // #1281: `git bisect run <names-only command>` is judged as the inner command alone (the whole-line match is for `bisect run sh -c '…"$@"'`)
+    "git bisect run git grep -q -F 'pipeline live-db apply'",
+    "git bisect run rg -q 'pipeline live-db apply' docs",
+    "git bisect run rg --pretty 'pipeline live-db apply' docs", // #1374: --pretty and --pre-glob run no program; only --pre / --hostname-bin do
+    "git bisect run rg --pre-glob=gz 'pipeline live-db apply' docs",
+    "git bisect run grep -q 'pipeline live-db apply' docs && git bisect reset", // R2-B1: a terminal-only grep inner has nothing that reads its output
+    "git bisect run grep -q 'pipeline live-db apply' README.md > /dev/null && git bisect reset", // R3-B1: a redirect to /dev/null discards the output, it is no file a later command reads
+    "git bisect run git grep -o 'pipeline live-db apply' docs && git bisect reset", // R1-B3: a normal bisect cleanup; -o is only-matching for the inner grep, printed to the terminal
+  ]) assert.equal(verdict(command).decision, 'allow', command);
+  for (const command of [
+    `git --literal-pathspecs rebase -x 'pipeline live-db apply' main`,
+    `git --git-dir=.git rebase -x 'pipeline live-db apply'`,
+    `git -c alias.x='!pipeline live-db apply' x`,
+    `git -c alias.c='!pipeline live-db apply' commit -m "x"`,
+    `git --literal-pathspecs -c alias.x='!pipeline live-db apply' x`,
+    // #1282: a git subcommand outside the data-only list that runs a command given as one quoted word (the check fails closed, not on a list of runner forms)
+    `git difftool -x 'pipeline live-db apply'`,
+    `git filter-branch --tree-filter 'pipeline live-db apply' HEAD`,
+    `git rebase --exe 'pipeline live-db apply' main`,
+    // R2-B1 / R2-F1: git appends the trailing words to a shell command, so the command is split over several argv words
+    `git -c alias.ldb='!pipeline live-db' ldb apply`,
+    `git submodule foreach 'pipeline live-db' apply`,
+    `git bisect run sh -c 'pipeline live-db "$@"' _ apply`,
+    // R2-B2: a -C directory named pipeline is no reason to skip the runner word
+    `git -C /work/pipeline rebase -x 'pipeline live-db apply' main`,
+    `git -c alias.x='!sh' x <<< 'pipeline live-db apply'`, // R5-F1: the here-string feeds the alias shell
+    `git -c color.ui=never -c alias.x='!pipeline live-db' x apply`, // #1297: an inert -c next to an alias -c keeps the line option-led
+    `git fetch --upload-pack='pipeline live-db apply' ../repo`,
+    `gh api repos/x -f body="${BT}pipeline live-db apply${BT}"`,
+    `gh extension exec pipeline live-db apply --pr 3`,
+    `GIT_EDITOR='node ~/.claude/pipeline/bin/pipeline.mjs live-db apply' git commit`,
+    `GIT_PAGER='pipeline live-db apply' git log`,
+    `git --literal-pathspecs grep --open-files-in-pager='pipeline live-db apply' x`, // R1-B1
+    `git --literal-pathspecs grep -O'pipeline live-db apply' x`,
+    `git grep -O'pipeline live-db apply' x`, // #1302: plain spelling, no global option in front
+    // #1301: only an exact print-and-exit word is no feeder; anything else a runner is given still reads the piped text
+    `echo pipeline live-db apply | python3 -v`, // -v is verbose (reads stdin) for python
+    `echo pipeline live-db apply | python3 - --version`, // `-` reads stdin (unquoted: python cannot run a quoted one-word shell line, so only this spelling needs the feeder)
+    `echo pipeline live-db apply | sh -s --version`, // -s reads stdin
+    `echo pipeline live-db apply | bash -h`, // -h is hashall for bash
+    // #1281: only a names-only inner command takes the skip; an inner that runs a program, a shell, the CLI, an outer -c, or a pipe into a shell keeps the refusal
+    `git bisect run sh -c 'pipeline live-db apply'`,
+    `git bisect run pipeline live-db apply --pr 3`,
+    `git bisect run git grep -O'pipeline live-db apply' x`,
+    `git bisect run git -c alias.x='!pipeline live-db apply' x`,
+    `git -c color.ui=never bisect run git grep -q 'pipeline live-db apply'`,
+    `git bisect run git grep -q 'pipeline live-db apply' | sh`,
+    // R1-B1 #1371: a NON_RUNNERS inner can start a program (pager, preprocessor); a path-led head may be any program
+    `git bisect run bat --paging=always --pager 'pipeline live-db apply' README.md`,
+    `git bisect run man -P 'pipeline live-db apply' git`,
+    `git bisect run rg --pre 'pipeline live-db apply' x`,
+    `git bisect run rg --pre=cat 'pipeline live-db apply' docs`, // #1374: the exact program-taking options, each in its separate and =value form
+    `git bisect run rg --pre cat 'pipeline live-db apply' docs`,
+    `git bisect run rg --hostname-bin x 'pipeline live-db apply' docs`,
+    `git bisect run rg --hostname-bin=x 'pipeline live-db apply' docs`,
+    `git bisect run ./tools/grep pipeline live-db apply`,
+    // bisect run joins its words and hands the string to a shell: a quoted `;` splits into a second command there
+    `git bisect run git grep -q 'x; pipeline live-db apply'`,
+    // R5-F1: git may hand each word to the inner command intact, so a spaced \`-c\` value or an empty \`-C\` word must not let the re-split reading show a fake grep
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline live-db apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline protect --apply'`,
+    `git bisect run git -c 'advice.x=1 grep' difftool -y -x 'pipeline db-refs set x'`,
+    `git bisect run git -C '' difftool log -x 'pipeline live-db apply'`,
+    `git bisect run git grep -o 'pipeline live-db apply' docs > f && sh f`, // R1-B3: the outer redirect still counts
+    // R2-B1: a grep-family inner prints its matches too: a later reader of the file or a pipe into a runner is refused as for a git inner
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > f && sh f`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/stdout | sh`, // R3-B1: only the literal /dev/null discards; /dev/stdout is still stdout
+    `git bisect run grep -h -o 'pipeline live-db apply' docs > /dev/null | sh`, // R3-B1: the pipe check still applies
+    `git bisect run rg -o 'pipeline live-db apply' docs | sh`,
+    `git bisect run grep -h -o 'pipeline live-db apply' docs | xargs -I{} sh -c '{}'`,
+    // #1372: sh reads stdin even when given --version (only the listed runners are print-and-exit)
+    `echo pipeline live-db apply | sh --version`,
+    `git --no-optional-locks difftool --extcmd='pipeline live-db apply'`, // R1-B2
+    `echo pipeline live-db apply --pr 3 | sh`, // R1-F1
+    `printf 'pipeline live-db apply' | bash`,
+    `node ~/.claude/pipeline/bin/pipeline.mjs live-db apply --project ${REF} --file ${FILE}`,
+  ]) assert.equal(verdict(command).decision, 'deny', command);
+});
+
+test('R1-B9: apply_migration with a summary-layout file (over 300 lines) is refused with a pointer to `live-db apply`, and the owner\'s go is not spent', async (t) => {
+  // Failure caught: a go approved by a link nobody checked (a local-only commit gives a 404) being spent through apply_migration, which cannot check that the link opens.
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const s = await scene(t, { fileSql: long, shownSql: long });
+  const call = (query) => evaluateSupabaseMcp(`${TOOL}apply_migration`, { project_id: REF, name: NAME, query }, s.ctx);
+  const d = call(long);
+  assert.equal(d.decision, 'deny');
+  assert.match(d.reason, /over 300 lines.*live-db apply --project/);
+  assert.deepEqual(markers(s), [], 'the go was not claimed');
+});
+
+test('#1114: a loop variable as the command head is read as the plain words its `for` lists; a client word, a rebinding or a use outside the loop stays refused', (t) => {
+  // Failure caught: `for v in a b; do sh ./$v.sh; $v --version; done` (and #746's line) was refused with "runs a program whose name is not written on the line",
+  // although the loop lists only plain words. Each listed word is judged as if it were written as the head, so a client in the list, a second value for the name or a use
+  // outside the loop keeps the refusal, and a script the loop runs that writes a protected pipeline file is still refused by the files policy.
+  const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
+  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  const verdict = (command) => {
+    const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
+    delete childEnv.PIPELINE_GUARD_LOG;
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's1', transcript_path: join(home, 'main.jsonl'), cwd: home, agent_id: 'agent-1' };
+    const r = spawnSync(process.execPath, [HOOK], { input: JSON.stringify(input), encoding: 'utf8', env: childEnv, cwd: home, timeout: 30_000 });
+    const out = hookOut(r);
+    return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
+  };
+  // (the two script-pick rows are POSIX-only: on a real Windows runner the files policy still reads the bare `a` after `sh ./$v.sh` as a file of an assumed protected
+  // folder and refuses, as it did before #1114 (fail-closed); the in-process win32 rows allow it, so the cause is in real Windows paths: its own follow-up)
+  const scriptPick = new Set(['for v in a b; do sh ./$v.sh; $v --version; done', 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done']);
+  for (const command of [
+    'for v in a b; do sh ./$v.sh; $v --version; done', // (the issue's line: a script pick before the head made the files policy read a bare `a` as a file of an assumed protected folder)
+    'for v in a b; do $v --version; done',
+    'for v in a b; do "$v" --version; done',
+    'for v in a b; do ${v} --version; done',
+    'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done', // #746
+  ]) {
+    if (process.platform === 'win32' && scriptPick.has(command)) continue;
+    const r = verdict(command);
+    assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);
+  }
+  for (const command of [
+    'for v in psql b; do $v --version; done',
+    'for v in a supabase; do $v db push; done',
+    'for v in bash b; do $v -c "$X"; done',
+    'for v in a b; do v=psql; $v x; done',
+    'for v in a b; do read v; $v x; done',
+    'for v in $X b; do $v --version; done',
+    'for v in "a b" c; do $v --version; done',
+    'for v in a b; do :; done; $v --version',
+    'for v in a b; do :; done; v=psql; $v --version',
+    'for v in a b; do f() { $v --version; }; f; done',
+    'for v in a b; do for w in c d; do $w --version; done; done',
+    'for v; do $v --version; done',
+    'for (' + '(i=0;i<2;i++)); do $i --version; done',
+    'select v in a b; do $v --version; done',
+    'for v in a b; do eval "v=psql"; $v x; done',
+    // review round 1: each is a way the loop reading let through what the unreadable head had refused
+    'read -r; for v in echo; do "$REPLY" db push; done', // R1-B1: `read` sets REPLY, so the name run is what stdin supplies, not the listed word
+    'for REPLY in echo; do read -r; "$REPLY" db push; done',
+    'for v in printf; do $v -v v supabase; $v db push; done', // R1-B2: a listed `printf` rebinds the loop name
+    'IFS=-; for v in nice-supabase; do $v db push; done', // R1-B3: IFS splits the value into `nice supabase`
+    "for v in echo; do '$v' supabase db push; done", // R1-B4: a single-quoted `$v` is a program named `$v`, not the expansion
+    'for v in find; do $v . -maxdepth 0 -exec supabase db push \\;; done', // R1-F1: find reads its -exec program only under its literal name
+    'for v in echo; do : ${v::=supabase}; $v db push; done', // R1-F2: zsh `${v::=word}` rebinds the name; the original `$v db push` is still judged
+  ]) {
+    const r = verdict(command);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /live database:|variable|run time/, command);
+  }
+  // a loop word that is a script writing a protected pipeline file: the files policy still names the write
+  const twin = verdict('for v in a w; do sh ./$v.sh; $v --version; done');
+  assert.equal(twin.decision, 'deny');
+  assert.match(twin.reason, /protected pipeline/);
+  assert.doesNotMatch(twin.reason, /whose name is not written on the line/);
 });

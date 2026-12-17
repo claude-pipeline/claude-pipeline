@@ -1,9 +1,10 @@
 // The renewable observer of queue mode: carries every live merge-queue record to its end, whoever is (or is not) running a `P merge`.
 // `sweepRepo` runs lib/merge-queue.mjs settleRecord over the live records of ONE repo (per record, under the same per-repo-and-PR merge lock a
 // `P merge` of that PR takes, so a running merge is never raced: Fable F1). `sweepAll` does it for one repo or for every repo the machine knows.
-// A record with nothing live is found by reading a directory: no GitHub call at all.
+// A record with nothing live is found by reading a directory: no GitHub call at all (except the 6-hourly in-progress claim sweep, see below).
 // Re-queueing is the one thing here that is not a plain settle, and it only ever happens from the worktree the owner approved (Fable F11).
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,12 +12,14 @@ import { loadConfig } from './config.mjs';
 import { headSha } from './git.mjs';
 import { createGitHub } from './github.mjs';
 import { withMergeLock } from './hold.mjs';
+import { sweepClaims } from './issue-claim.mjs';
 import { defaultLockDir } from './locks.mjs';
 import { liveRecords, recordIsFor, recordedHold, settleRecord } from './merge-queue.mjs';
 import { canon, createQueueRoute, isDir, recheckGatedRecorded, recheckOwnerGo, recordedWorktreeProblem, restoreHoldOnTerminal } from './queue-route.mjs';
 import { gitCommonDir } from './repo.mjs';
 import { loadMachineConfig } from './stacks/config.mjs';
 import { stackFiles, stacksRoot } from './stacks/paths.mjs';
+import { kickAutoUpdate } from './update-schedule.mjs';
 import { pruneLogDir } from './worktree-prune/run.mjs';
 
 const msg = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 300);
@@ -40,7 +43,7 @@ export function defaultNotify({ env = process.env, platform = process.platform, 
     const given = input !== null && typeof input === 'object';
     const text = given ? String(input.text ?? '') : input;
     const banner = (given ? input.banner : extra?.banner) ?? text;
-    stderr.write(`${event}: ${text}\n`);
+    stderr.write(`${event}: ${String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ')}\n`); // (one line: a job's stderr is its log, which `job wait --until-done` reads line by line)
     try {
       const dir = pruneLogDir(env);
       mkdirSync(dir, { recursive: true });
@@ -160,12 +163,23 @@ export function makeRequeue({ gh, root, env, say, now, sleep, log, loadCfg = loa
   };
 }
 
+// The auto-update kick of a PR that merged through the queue. upstream.mjs is imported here, on demand, never at the top: this module is in the installer's
+// import graph (live-work-scan.mjs imports knownRepos), and an older installer must still run against a newer checkout whose upstream.mjs it cannot load.
+async function kickMerged(ident, seams) {
+  try {
+    const { isUpstreamRepo } = await import('./upstream.mjs');
+    return kickAutoUpdate({ upstream: isUpstreamRepo(ident.repo, ident.host), ...seams });
+  } catch {
+    return 'failed';
+  }
+}
+
 // ---- one repo -------------------------------------------------------------------------------------------------------------------------------------------
 // Options: `requeue: false` settles only (P final-gate's best-effort sweep never enqueues); `exceptPr` leaves one PR alone (the PR a `P merge` is about to handle itself).
 // -> { root, settled: [{ pr, outcome, ... }], skipped: [{ pr, why }], errors: [text] }. Never throws.
 export async function sweepRepo({
   root, env = process.env, requeue = true, exceptPr = null, notify = null, makeGh = (r) => createGitHub({ cwd: r, env }), now = Date.now,
-  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = 2000, log = () => {}, alive, loadCfg, headOf, recheckFn, recheckGatedFn,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = 2000, log = () => {}, alive, loadCfg, headOf, recheckFn, recheckGatedFn, updateKick = {},
 }) {
   const out = { root, settled: [], skipped: [], errors: [] };
   let records;
@@ -181,7 +195,7 @@ export async function sweepRepo({
   let ident;
   try {
     gh = makeGh(root);
-    ident = { repo: gh.repo().slug, repoId: typeof gh.repoId === 'function' ? gh.repoId() : null };
+    ident = { repo: gh.repo().slug, host: gh.repo().host ?? null, repoId: typeof gh.repoId === 'function' ? gh.repoId() : null };
   } catch (err) {
     out.errors.push(`could not read the GitHub repository of ${root} (${msg(err)})`);
     return out;
@@ -204,11 +218,16 @@ export async function sweepRepo({
         out.skipped.push({ pr: rec.pr, why: 'a `P merge` for this PR is running (merge-in-progress)' });
         continue;
       }
-      const { outcome, terminal, hold, position, message, why, removal } = res;
+      const { outcome, terminal, hold, position, message, why, removal, rec: settled } = res;
+      // A PR of the pipeline's own repo that merged through the queue starts this Mac's auto-update now (lib/update-schedule.mjs, the kick section); never throws, never changes the result.
+      // (a re-queue whose confirm read found the PR merged ends the record merged, but settleRecord still calls it `requeued`)
+      const mergedNow = outcome === 'merged' || (outcome === 'requeued' && settled?.terminal === 'merged');
+      const updateKickResult = mergedNow ? await kickMerged(ident, updateKick) : undefined;
       out.settled.push({
         pr: rec.pr, outcome,
         ...(terminal ? { terminal } : {}), ...(hold ? { hold } : {}), ...(position !== undefined && position !== null ? { position } : {}),
         ...(removal?.reason ? { removalReason: removal.reason } : {}), ...(message ? { message } : {}), ...(why ? { why } : {}),
+        ...(updateKickResult ? { updateKick: updateKickResult } : {}),
       });
     } catch (err) {
       out.settled.push({ pr: rec.pr, outcome: 'error', why: msg(err) });
@@ -217,9 +236,35 @@ export async function sweepRepo({
   return out;
 }
 
+// ---- stranded in-progress marks (#1229) ------------------------------------------------------------------------------------------------------
+// The LaunchAgent is the one periodic run the machine already has, so it also releases `in-progress` marks whose PR closed unmerged
+// (lib/issue-claim.mjs sweepClaims). Trade-off: it costs a GitHub call even when no merge-queue record is live, so it is throttled to once per
+// CLAIM_SWEEP_MS per repo with a stamp file beside the repo registry; every other 10-minute run still makes no GitHub call. The stamp is written
+// BEFORE the attempt: a repo whose GitHub read keeps failing is retried in 6 h, not every 10 minutes. Best effort: nothing here throws or
+// changes the queue result; what it did or could not do is reported as `claims`.
+export const CLAIM_SWEEP_MS = 6 * 60 * 60 * 1000;
+const claimStampFile = (root, env) => path.join(env?.PIPELINE_LOCK_DIR || defaultLockDir(), `claim-sweep-${createHash('sha1').update(stableRoot(root)).digest('hex').slice(0, 16)}.stamp`);
+
+// -> null (throttled) or { released, kept, warnings }. Never throws.
+export function throttledClaimSweep({ root, env = process.env, now = Date.now, makeGh = (r) => createGitHub({ cwd: r, env }), sweep = sweepClaims }) {
+  try {
+    const file = claimStampFile(root, env);
+    let last = 0;
+    try { last = Number(readFileSync(file, 'utf8').trim()) || 0; } catch { /* no stamp: never swept */ }
+    const t = now();
+    if (last > 0 && t >= last && t - last < CLAIM_SWEEP_MS) return null;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${t}\n`);
+    return sweep(makeGh(root));
+  } catch (err) {
+    return { released: [], kept: [], warnings: [`in-progress sweep: ${msg(err)}`] };
+  }
+}
+
 // ---- one repo or all of them ----------------------------------------------------------------------------------------------------------------------
-// `repo` (a root) sweeps that repo only and remembers it; null sweeps every known repo.
-export async function sweepAll({ repo = null, env = process.env, home = os.homedir(), ...rest }) {
+// `repo` (a root) sweeps that repo only and remembers it; null sweeps every known repo. `claimSweep: true` (the `P queue-sweep` command only,
+// never the `P merge` / `P final-gate` sweep) adds the throttled in-progress sweep as `claims` on a repo's result, when it ran.
+export async function sweepAll({ repo = null, env = process.env, home = os.homedir(), claimSweep = false, claimSweepFn, ...rest }) {
   let roots;
   if (repo !== null) {
     registerRepo({ root: repo, env });
@@ -229,6 +274,13 @@ export async function sweepAll({ repo = null, env = process.env, home = os.homed
   }
   const repos = [];
   for (const root of roots) repos.push(await sweepRepo({ root, env, ...rest }));
+  // The label sweep runs AFTER every repo's queue records are settled: it can wait on slow GitHub edits, and no repo's record may queue behind it.
+  if (claimSweep) {
+    for (const res of repos) {
+      const claims = throttledClaimSweep({ root: res.root, env, ...(rest.now ? { now: rest.now } : {}), ...(rest.makeGh ? { makeGh: rest.makeGh } : {}), ...(claimSweepFn ? { sweep: claimSweepFn } : {}) });
+      if (claims) res.claims = claims;
+    }
+  }
   return { repos };
 }
 

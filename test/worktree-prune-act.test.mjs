@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +63,37 @@ test('purge: only batches whose every item is > 30 days old; bad/future timestam
   assert.deepEqual(r.purged, ['2026-09-01']);
   assert.deepEqual(r.kept.map((k) => k.batch).sort(), ['2026-10-01', 'bad', 'future']);
   assert.equal(existsSync(join(h, '2026-09-01')), false);
+});
+
+test('purge: an expired batch with a retain:true item (older revision manifest) whose file exists is not purged and the file survives', () => {
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const stored = join(h, 'old', 's', '.env.local');
+  mkdirSync(dirname(stored), { recursive: true }); writeFileSync(stored, 'SECRET=old\n');
+  const archivedAt = new Date(T - 40 * day).toISOString();
+  writeFileSync(join(h, 'old', 'MANIFEST.json'), JSON.stringify({ version: 1, items: [{ original: '/x/.env.local', stored, size: 11, sha256: '', archivedAt, retain: true }] }));
+  const r = purgeHolding(h, { nowMs: T });
+  assert.deepEqual(r.purged, []);
+  assert.match(r.kept.find((k) => k.batch === 'old').reason, /retained copy \(\.env\.local\)/);
+  assert.equal(readFileSync(stored, 'utf8'), 'SECRET=old\n');
+});
+
+test('purge: a retain:true item whose stored copy cannot be inspected keeps the batch; one whose file is gone does not', { skip: process.getuid?.() === 0 }, () => {
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const archivedAt = new Date(T - 40 * day).toISOString();
+  const mk = (name, stored) => { mkdirSync(join(h, name)); writeFileSync(join(h, name, 'MANIFEST.json'), JSON.stringify({ version: 1, items: [{ original: '/x/.env.local', stored, size: 11, sha256: '', archivedAt, retain: true }] })); };
+  const sealed = join(h, 'sealed-dir');
+  mkdirSync(sealed); writeFileSync(join(sealed, '.env.local'), 'SECRET=old\n');
+  mk('unreadable', join(sealed, '.env.local'));
+  mk('gone', join(h, 'gone', 'missing'));
+  chmodSync(sealed, 0o000); // lstat of a path below it fails with EACCES, not ENOENT
+  try {
+    const r = purgeHolding(h, { nowMs: T });
+    assert.deepEqual(r.purged, ['gone']);
+    assert.deepEqual(r.kept.map((k) => k.batch), ['sealed-dir', 'unreadable']);
+  } finally {
+    chmodSync(sealed, 0o755);
+  }
+  assert.equal(readFileSync(join(sealed, '.env.local'), 'utf8'), 'SECRET=old\n');
 });
 
 test('archive: records size + sha256, handles nested rels, prunes emptied dirs but never the worktree root', () => {
@@ -494,4 +525,22 @@ test('holdingLockName: a holding folder not created yet, under a symlinked paren
   const aliasParent = join(base, 'parent-alias'); symlinkSync(realParent, aliasParent);
   assert.equal(holdingLockName(join(aliasParent, 'not', 'yet')), holdingLockName(join(realParent, 'not', 'yet')));
   assert.notEqual(holdingLockName(join(realParent, 'a')), holdingLockName(join(realParent, 'b')));
+});
+
+// #1157: an identical root env copy must not stop `git worktree remove` (it is ignored, so git deletes it without --force).
+test('removeWorktree: an identical ignored root .env.local goes with the worktree; a differing one moves it back intact', async () => {
+  const { repo, add } = world();
+  writeFileSync(join(repo.dir, '.env.local'), 'KEY=1\n');
+  const same = add('agent-same', 'agent/same'); writeFileSync(join(same, '.env.local'), 'KEY=1\n');
+  const diff = add('agent-diff', 'agent/diff'); writeFileSync(join(diff, '.env.local'), 'KEY=2\n');
+  const h = mkdtempSync(join(tmpdir(), 'hold-'));
+  const run = (wt, slug, runId) => removeWorktree({ root: repo.dir, wt: { slug, path: wt }, cfg: { delete: [], archive: [] }, pr: 9, holdingDir: h, runId, runStartMs: Date.now() + 5000, settleMs: 0, procOpts: noProcs() });
+  const a = await run(same, 'agent-same', 'r1');
+  assert.equal(a.removed, true, a.reason);
+  assert.equal(existsSync(same), false);
+  assert.equal(readFileSync(join(repo.dir, '.env.local'), 'utf8'), 'KEY=1\n', 'main copy untouched');
+  const b = await run(diff, 'agent-diff', 'r2');
+  assert.equal(b.removed, false);
+  assert.match(b.reason, /\.env\.local/);
+  assert.equal(readFileSync(join(diff, '.env.local'), 'utf8'), 'KEY=2\n');
 });

@@ -269,12 +269,32 @@ function checkHandback({ closingEntry, closing, group, parsed, errors }) {
   return ok ? input.message : null;
 }
 
-export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel = null, expectAgentType = null }) {
+// A temporary API failure as Claude Code logs it: an assistant line Claude Code wrote itself (model `<synthetic>`) with
+// isApiErrorMessage true and an error the provider recovers from (`server_error` incl. connection_failed / stream_idle_timeout,
+// `rate_limit`, `overloaded`) or, with no error string, a 429 / 5xx apiErrorStatus. Anything else (authentication_failed,
+// invalid_request, model_not_found, a 4xx status, an unknown shape) is NOT transient: it stays a model-proof failure.
+const TRANSIENT_API_ERRORS = ['server_error', 'rate_limit', 'overloaded'];
+const transientStatus = (s) => Number.isInteger(s) && (s === 429 || (s >= 500 && s <= 599));
+function isTransientApiErrorLine(line) {
+  if (!isPlainObject(line.message) || line.message.model !== '<synthetic>' || line.isApiErrorMessage !== true) return false;
+  if (has(line, 'apiErrorStatus') && !transientStatus(line.apiErrorStatus)) return false;
+  if (has(line, 'error')) return typeof line.error === 'string' && TRANSIENT_API_ERRORS.includes(line.error);
+  return transientStatus(line.apiErrorStatus);
+}
+
+// `ignoreTransientApiErrors` (arbiter apply and `model-proof` only): a transient API-error line in the MIDDLE of the run (Claude Code hit a temporary failure, then
+// the agent went on) is left out of the proof: its model, error and effort are not judged, and every other line must still prove. The LAST assistant line
+// must then be a real proven line: a run that ends in such a line is refused (and reported as transientApiError). Off by default (judge and substitute proofs keep it strict).
+export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel = null, expectAgentType = null, ignoreTransientApiErrors = false }) {
   const errors = [];
   const models = new Map();
   const efforts = new Map();
   const claudeCodeVersions = []; // distinct `version` fields (the Claude Code build that wrote each line), in order of first appearance
   const asst = []; // { line, n } for every assistant line, in file order
+  const ignoredApiErrorLines = []; // line numbers of the transient API-error lines left out (ignoreTransientApiErrors)
+  let lastAsstN = 0; // line number of the last assistant line of any kind
+  let lastAsstTransient = false;
+  let otherBad = false; // an assistant line, not a transient API error, that departs from the model or carries an API-error marker
   const parsed = []; // { line, n } for every non-blank line (line is null when unparseable), in file order
   let lastLineN = 0; // 1-based number of the last non-blank line of the transcript
   let firstUserText = null;
@@ -319,10 +339,19 @@ export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffor
       }
       if (line.type !== 'assistant') continue;
 
+      const transient = isTransientApiErrorLine(line);
+      lastAsstN = n;
+      lastAsstTransient = transient;
+      if (transient && ignoreTransientApiErrors) {
+        ignoredApiErrorLines.push(n);
+        continue;
+      }
       asst.push({ line, n });
       const model = isPlainObject(line.message) ? line.message.model : undefined;
+      if (!transient && prefixOk && (!(typeof model === 'string' && model.startsWith(expectModelPrefix)) || has(line, 'error') || has(line, 'apiErrorStatus') || (has(line, 'isApiErrorMessage') && line.isApiErrorMessage !== false))) otherBad = true;
       bump(models, String(model));
-      bump(efforts, String(line.effort));
+      // The effort that ran is the per-turn one when a turn overrides the pinned effort.
+      bump(efforts, String(has(line, 'perTurnEffort') && line.perTurnEffort !== null ? line.perTurnEffort : line.effort));
 
       if (prefixOk && !(typeof model === 'string' && model.startsWith(expectModelPrefix))) {
         errors.push(`unexpected model ${String(model)} on line ${n}`);
@@ -444,9 +473,20 @@ export function proveModel({ jsonlText, metaText, expectModelPrefix, expectEffor
     }
   }
 
+  // The transcript ENDS in a temporary API failure: its last assistant line is one, and no other line departs from the expected model or carries an API-error marker
+  // (a real wrong model anywhere, or any other error, means no). Such a run is also refused as a proof when its transient lines are being ignored.
+  let transientApiError = null;
+  if (prefixOk && lastAsstN > 0 && lastAsstTransient && !otherBad) {
+    const l = parsed.find((p) => p.n === lastAsstN).line;
+    transientApiError = { line: lastAsstN, error: has(l, 'error') ? l.error : null, apiErrorStatus: has(l, 'apiErrorStatus') ? l.apiErrorStatus : null };
+  }
+  if (ignoreTransientApiErrors && lastAsstTransient) errors.push(`transcript ends in a temporary API error on line ${lastAsstN}`);
+
   return {
     ok: errors.length === 0,
     errors,
+    transientApiError,
+    ignoredApiErrorLines,
     assistantLines: asst.length,
     models: Object.fromEntries(models),
     efforts: Object.fromEntries(efforts),

@@ -17,6 +17,42 @@ import { ownerGoDir, realDirChain } from './owner-go.mjs';
 import { readFrontmatter } from './frontmatter.mjs';
 
 export const DIALOG_HOOKS_FILE = 'dialog-hooks.json';
+// The owner step that re-approves the dialog hooks, worded once for every message that names it (click-ask askSkipped, preflight warning, the owner-go refusal). The launcher comes first because a
+// terminal opened from VS Code or Claude counts as inside Claude Code, where the command refuses; a double-click starts a fresh Terminal window outside it (#1219). Finder hides the .claude folder, so the
+// step says how to reach the file; the command in brackets is the route on any system. The launcher and the command both list the hooks first and write only after the owner types `approve`.
+export const APPROVE_LAUNCHER_REL = '~/.claude/pipeline/bin/approve-dialog-hooks.command';
+const APPROVE_COMMAND = 'node ~/.claude/pipeline/bin/pipeline.mjs owner-go approve-dialog-hooks';
+export const APPROVE_DIALOG_HOOKS_STEP = `on a Mac, double-click ${APPROVE_LAUNCHER_REL} (Finder hides .claude: choose Go > Go to Folder and paste ~/.claude/pipeline/bin), read the hooks it lists and type approve; or run \`${APPROVE_COMMAND}\` in a Terminal window not opened from VS Code or Claude`;
+
+// The step that can actually repair these offenders (checkDialogHooks().offenders; `handlers` = its full inventory). A hook the approval refuses (not one script) or a source it cannot read cannot be repaired
+// by approving again. Approving replaces the whole list with what the folder it runs in can see, and the launcher runs from the home folder (account-wide hooks only): so when any project-layer hook
+// that needs the list exists (an offender, or one already approved that must stay listed), the command is run from that project folder instead; everything else is the launcher step above.
+export function approveStepFor(offenders, { handlers = [] } = {}) {
+  const list = Array.isArray(offenders) ? offenders : [];
+  const unreadable = list.some((o) => o.kind === 'unreadable');
+  const unresolvable = list.some((o) => o.kind === 'unresolvable');
+  const hidden = list.some((o) => o.kind === 'hidden');
+  if (unreadable || unresolvable || hidden) {
+    const fixes = [];
+    if (unreadable) fixes.push('fix or restore the settings or plugin file named above (invalid JSON, or no read access)');
+    if (unresolvable) fixes.push('a hook that is not one script (sh -c, npx, inline code, pipes): replace it with one plain script');
+    if (hidden) fixes.push('a hook whose command, path or arguments hold a hidden or non-printing character: remove that hook or character');
+    return `approving cannot list a hook that is not one script, holds a hidden character, or a file that cannot be read: ${fixes.join(' and ')}, or keep typing the closing words`;
+  }
+  const needsList = (h) => h?.layer === 'project' && h.trusted !== true && h.scriptPath !== null && h.scriptPath !== undefined;
+  if (list.some((o) => o.layer === 'project') || (Array.isArray(handlers) && handlers.some(needsList))) {
+    return `a hook that lives in a project folder needs the list, which the launcher cannot see: in a Terminal window not opened from VS Code or Claude, cd to that project folder, run \`${APPROVE_COMMAND}\`, read the hooks it lists and type approve`;
+  }
+  return APPROVE_DIALOG_HOOKS_STEP;
+}
+// Characters that hide or reorder text on screen: control, bidirectional-text and zero-width (format) characters, line and paragraph separators (the class live-db-guard's ODD_SPACE uses),
+// and the default-ignorable ones that draw nothing (variation selectors, combining grapheme joiner, Mongolian free variation selectors).
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+export const hasHiddenChars = (v) => HIDDEN_CHARS.test(typeof v === 'string' ? v : JSON.stringify(v ?? ''));
+// What the owner is shown for a hook field: the hidden characters spelled out as \u{...} so they cannot hide or reorder anything.
+export const showSafe = (text) => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+// A listable hook whose command, script path or arguments hold a hidden character: the check and the approval both refuse it (one predicate), and only removing it repairs it.
+const holdsHiddenChars = (h) => h.scriptPath !== null && [h.command, h.scriptPath, ...(h.args ?? [])].some((v) => hasHiddenChars(v));
 export const OWNER_GO_STATE_REL = '.claude/pipeline-state/owner-go';
 const DIALOG_TOOL = 'AskUserQuestion';
 const DIALOG_EVENTS = Object.freeze(['PreToolUse', 'PermissionRequest']);
@@ -223,7 +259,7 @@ function fromHooksObject(hooksObj, source, ctx, errors, pluginRoot = null) {
         }
         if (typeof h.command !== 'string') { errors.push({ source, why: `a "hooks.${event}" handler has no command` }); continue; }
         const noArgs = h.args === undefined || h.args === null || (Array.isArray(h.args) && h.args.length === 0);
-        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => String(a)) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
+        const args = noArgs ? null : Array.isArray(h.args) ? h.args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))) : [`(unusable args: ${JSON.stringify(h.args).slice(0, 80)})`];
         const scriptPath = resolveHandler(h, { home: ctx.home, pluginRoot });
         let scriptSha256 = null;
         let real = null;
@@ -336,19 +372,24 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
   ];
   const enabled = new Set();
   const enabledByAccount = new Set();
+  const enabledByProject = new Map(); // plugin name -> the project .claude folders whose settings enable it (#1247)
   for (const { file, layer } of settingsFiles) {
     const r = readJson(file);
     if (r.state === 'none') continue;
     if (r.state === 'bad') { errors.push({ source: file, why: r.why }); continue; }
     if (!isObj(r.value)) { errors.push({ source: file, why: 'is not a JSON object' }); continue; }
     handlers.push(...tag(fromHooksObject(r.value.hooks, file, ctx, errors), layer));
-    if (isObj(r.value.enabledPlugins)) for (const [name, on] of Object.entries(r.value.enabledPlugins)) if (on === true) { enabled.add(name); if (layer === 'account') enabledByAccount.add(name); }
+    if (isObj(r.value.enabledPlugins)) for (const [name, on] of Object.entries(r.value.enabledPlugins)) if (on === true) {
+      enabled.add(name);
+      if (layer === 'account') enabledByAccount.add(name);
+      else enabledByProject.set(name, new Set([...(enabledByProject.get(name) ?? []), path.dirname(file)]));
+    }
   }
 
   // enabled plugins (enabled in ANY layer counts: a layer that switches one off cannot be trusted to be the one Claude Code obeys) -> their install paths -> hooks/hooks.json, the manifest, and (R1-B3) the
   // front matter of their skills, agents and commands
   if (enabled.size > 0) {
-    const installs = new Map(); // install path -> 'account' (an account-wide layer enables the plugin) | 'project' (only a project layer does)
+    const installs = new Map(); // install path -> { layer: 'account' (an account-wide layer enables the plugin) | 'project' (only a project layer does), dirs: the project .claude folders enabling it }
     for (const d of configDirs) {
       const file = path.join(d, 'plugins', 'installed_plugins.json');
       const r = readJson(file);
@@ -359,25 +400,35 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
         const entries = r.value.plugins[name];
         if (entries === undefined) continue;
         if (!Array.isArray(entries)) { errors.push({ source: file, why: `the entry for ${name} is not a list` }); continue; }
-        for (const e of entries) if (isObj(e) && typeof e.installPath === 'string' && path.isAbsolute(e.installPath) && installs.get(e.installPath) !== 'account') installs.set(e.installPath, enabledByAccount.has(name) ? 'account' : 'project');
+        for (const e of entries) {
+          if (!isObj(e) || typeof e.installPath !== 'string' || !path.isAbsolute(e.installPath)) continue;
+          const cur = installs.get(e.installPath) ?? { layer: 'project', dirs: new Set() };
+          if (enabledByAccount.has(name)) cur.layer = 'account';
+          // an install is tagged with an enabling folder only when its entry unambiguously belongs there: its projectPath is that project's root, or it is an explicitly user-scoped entry with no projectPath (an omitted scope proves nothing; every install is still inventoried; any other entry with no usable projectPath is tagged with no folder, so no project keeps it)
+          const userScoped = e.scope === 'user' && (e.projectPath === undefined || e.projectPath === null);
+          for (const d of enabledByProject.get(name) ?? []) if (userScoped || (typeof e.projectPath === 'string' && path.isAbsolute(e.projectPath) && sameFolder(path.dirname(d), e.projectPath))) cur.dirs.add(d);
+          installs.set(e.installPath, cur);
+        }
       }
     }
     for (const installPath of [...installs.keys()].sort()) {
-      const layer = installs.get(installPath);
+      const { layer, dirs } = installs.get(installPath);
+      // a plugin only projects enable records which folders (#1247), so an approval made from one project can be kept from another
+      const tagPlugin = (list) => list.map((h) => ({ ...h, plugin: true, layer, ...(layer === 'project' ? { enabledIn: [...dirs].sort() } : {}) }));
       const hooksFile = path.join(installPath, 'hooks', 'hooks.json');
       const r = readJson(hooksFile);
       if (r.state === 'bad') errors.push({ source: hooksFile, why: r.why });
       else if (r.state === 'ok') {
         if (!isObj(r.value)) errors.push({ source: hooksFile, why: 'is not a JSON object' });
-        else handlers.push(...tag(fromHooksObject(r.value.hooks ?? r.value, hooksFile, ctx, errors, installPath), layer));
+        else handlers.push(...tagPlugin(fromHooksObject(r.value.hooks ?? r.value, hooksFile, ctx, errors, installPath)));
       }
       const manifest = path.join(installPath, '.claude-plugin', 'plugin.json');
       const m = readJson(manifest);
       if (m.state === 'bad') errors.push({ source: manifest, why: m.why });
       else if (m.state === 'ok' && isObj(m.value) && m.value.hooks !== undefined && m.value.hooks !== null) {
         // a manifest that names hooks by path or list is not followed here: fail closed
-        if (isObj(m.value.hooks)) handlers.push(...tag(fromHooksObject(m.value.hooks, manifest, ctx, errors, installPath), layer));
-        else handlers.push({ source: manifest, event: 'PreToolUse', matcher: '', command: '(plugin manifest hooks)', args: null, scriptPath: null, scriptSha256: null, trusted: false, layer });
+        if (isObj(m.value.hooks)) handlers.push(...tagPlugin(fromHooksObject(m.value.hooks, manifest, ctx, errors, installPath)));
+        else handlers.push(...tagPlugin([{ source: manifest, event: 'PreToolUse', matcher: '', command: '(plugin manifest hooks)', args: null, scriptPath: null, scriptSha256: null, trusted: false }]));
       }
       const components = new Set(componentFiles(installPath, errors));
       if (m.state === 'ok' && isObj(m.value)) {
@@ -385,7 +436,7 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
         for (const x of named.files) components.add(x);
         if (named.odd) errors.push({ source: manifest, why: named.odd });
       }
-      for (const file of [...components].sort()) handlers.push(...tag(fromFrontmatter(file, errors), layer));
+      for (const file of [...components].sort()) handlers.push(...tagPlugin(fromFrontmatter(file, errors)));
     }
   }
 
@@ -393,7 +444,7 @@ export function dialogHandlers({ home = accountHome(), cwd = null, projectDirs =
     for (const file of componentFiles(dir, errors)) handlers.push(...tag(fromFrontmatter(file, errors), layer));
   }
 
-  return { ok: errors.length === 0, handlers, errors };
+  return { ok: errors.length === 0, handlers, errors, projectClaudeDirs: projectDirList };
 }
 
 // ---- the approved list ------------------------------------------------------------------------------------------------------------------
@@ -425,7 +476,8 @@ export function readApprovedList({ home = accountHome() } = {}) {
   const hooks = [];
   for (const h of v.hooks) {
     if (!isObj(h) || typeof h.command !== 'string' || typeof h.scriptPath !== 'string' || !/^[0-9a-f]{64}$/.test(h.sha256 ?? '') || (h.args !== undefined && !(Array.isArray(h.args) && h.args.every((a) => typeof a === 'string')))) return { ok: false, why: `${file} has a malformed entry` };
-    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.sha256, ...(h.args === undefined ? {} : { args: h.args }) });
+    // layer / source (#1223: where an entry came from, so approving in another project folder can keep it) and enabledIn (#1247: the project folder that enables a plugin) are optional strings; an older list has none
+    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.sha256, ...(h.args === undefined ? {} : { args: h.args }), ...(typeof h.layer === 'string' ? { layer: h.layer } : {}), ...(typeof h.source === 'string' ? { source: h.source } : {}), ...(typeof h.enabledIn === 'string' ? { enabledIn: h.enabledIn } : {}) });
   }
   return { ok: true, hooks, approvedAt: typeof v.approvedAt === 'string' ? v.approvedAt : null };
 }
@@ -467,6 +519,10 @@ export function checkDialogHooks({ home = accountHome(), cwd = null, projectDirs
       offenders.push({ kind: 'unresolvable', ...h, text: `unresolvable dialog hook ${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)}` });
       continue;
     }
+    if (holdsHiddenChars(h)) {
+      offenders.push({ kind: 'hidden', ...h, text: `${showSafe(h.command)} in ${showSafe(tilde(h.source, home))} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+      continue;
+    }
     const listed = list.ok ? list.hooks.filter((x) => x.command === h.command && x.scriptPath === h.scriptPath && sameArgs(x.args, h.args)) : [];
     if (listed.length === 0) offenders.push({ kind: 'unlisted', ...h, text: `unlisted dialog hook ${describe(h, home)}` });
     else if (!listed.some((x) => x.sha256 === h.scriptSha256)) offenders.push({ kind: 'changed', ...h, text: `changed dialog hook ${describe(h, home)}: its bytes differ from the approved list` });
@@ -483,37 +539,93 @@ export const hookCheck = ({ home, input, env = process.env } = {}) => {
 
 // ---- approving --------------------------------------------------------------------------------------------------------------------------
 
+// The project .claude folder a handler's source file sits in (its settings file, or a skill / agent / command file directly under it); null for anything else (a plugin's own files, an account folder).
+const projectClaudeDirOf = (source) => {
+  if (typeof source !== 'string') return null;
+  const fwd = source.replaceAll('\\', '/');
+  const m = /^(.*\/\.claude)\/(?:settings(?:\.local)?\.json$|(?:skills|agents|commands)\/)/.exec(fwd);
+  return m ? source.slice(0, m[1].length) : null;
+};
+// #1247: the folder of an entry that came from a plugin's own files: the recorded enabling project .claude folder, only when it is an absolute path ending in .claude; null otherwise.
+const enabledInOf = (e) => {
+  const d = e.enabledIn;
+  return typeof d === 'string' && path.isAbsolute(d) && /(^|[\\/])\.claude$/.test(d) ? d : null;
+};
+const entryDirOf = (e) => enabledInOf(e) ?? projectClaudeDirOf(e.source); // a plugin entry is bucketed by its enabling folder, never by where the plugin is installed
+// The same folder: by device and inode where both exist (a case-only rename or another spelling of one folder counts), else by spelling.
+const sameFolder = (a, b, platform = process.platform) => {
+  try {
+    const x = statSync(a, { bigint: true });
+    const y = statSync(b, { bigint: true });
+    if (x.ino !== 0n && y.ino !== 0n) return x.dev === y.dev && x.ino === y.ino;
+  } catch { /* one of them is gone: compare the spelling */ }
+  return isWin(platform) ? a.replaceAll('\\', '/').toLowerCase() === b.replaceAll('\\', '/').toLowerCase() : a === b;
+};
+
 // Writes the list from what is installed now. Refuses (nothing written) when any source cannot be read or any untrusted handler does not resolve to one script.
 // Also refuses (nothing written, `refused: true`) inside Claude Code: an agent must not approve its own hooks (#273; the owner's admin switch lifts it). `ctx.hasClaudeCodeAncestor` is the process-tree test seam.
-// -> { ok: true, file, hooks, approvedAt } | { ok: false, reason, offenders, refused? }
-export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {} } = {}) {
+// #1223: entries an earlier approval wrote from ANOTHER project folder (#1247: or for a plugin only that folder enables) stay listed while that folder, scanned now, still declares the same hook with today's bytes (a removed or changed hook is not kept,
+// a folder that cannot be read keeps nothing); everything else is rebuilt from what is installed now. An unreadable old list keeps nothing.
+// A list that changed while the owner was confirming is refused (nothing written): another approval would otherwise be overwritten.
+// -> { ok: true, file, hooks, kept, approvedAt } | { ok: false, reason, offenders, refused? }
+// `confirm(hooks, kept)` (the command passes it; a library caller may omit it): called with the entries rebuilt now and the kept ones from other project folders, after every refusal and before the write; anything but `true` writes nothing
+// and returns { ok: false, declined: true } (#1219: a launch the owner did not start must not approve blind).
+export function approveDialogHooks({ home = accountHome(), cwd = null, projectDirs = [], now = Date.now, managedPaths, env = process.env, ctx = {}, confirm = null } = {}) {
   const inside = insideClaudeCode(env, ctx);
-  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); run it in your own terminal`, offenders: [], refused: true };
+  if (inside) return { ok: false, reason: `refused: approving the dialog hooks decides which hooks may sit on the approval dialog, so it does not run inside a Claude Code session (${inside}); a terminal opened from VS Code or Claude counts as inside, so instead: ${APPROVE_DIALOG_HOOKS_STEP}`, offenders: [], refused: true };
   const found = dialogHandlers({ home, cwd, projectDirs, ...(managedPaths ? { managedPaths } : {}) });
   const bad = [
     ...found.errors.map((e) => ({ kind: 'unreadable', text: `dialog hook source ${tilde(e.source, home)} ${e.why}` })),
     ...found.handlers.filter((h) => !h.trusted && h.scriptPath === null)
       .map((h) => ({ kind: 'unresolvable', text: `${h.command} (${h.event} ${matcherText(h)}) in ${tilde(h.source, home)} does not resolve to one script` })),
   ];
+  for (const h of found.handlers) {
+    if (!h.trusted && holdsHiddenChars(h)) bad.push({ kind: 'hidden', text: `${showSafe(h.command)} in ${showSafe(tilde(h.source, home))} holds a hidden or non-printing character in its command, path or arguments: remove it` });
+  }
   if (bad.length > 0) return { ok: false, reason: `not listed: ${bad.map((b) => b.text).join('; ')}`, offenders: bad };
   const hooks = [];
   const seen = new Set();
   for (const h of found.handlers) {
     if (h.trusted) continue;
-    const key = `${h.command}\n${h.scriptPath}\n${h.scriptSha256}\n${JSON.stringify(h.args ?? null)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.scriptSha256, ...(h.args ? { args: h.args } : {}) });
+    for (const enabledIn of h.enabledIn?.length ? h.enabledIn : [null]) { // a plugin only projects enable: one entry per enabling folder
+      const key = `${h.command}\n${h.scriptPath}\n${h.scriptSha256}\n${JSON.stringify(h.args ?? null)}\n${h.layer}\n${h.source}\n${enabledIn}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hooks.push({ command: h.command, scriptPath: h.scriptPath, sha256: h.scriptSha256, ...(h.args ? { args: h.args } : {}), layer: h.layer, source: h.source, ...(enabledIn === null ? {} : { enabledIn }) });
+    }
+  }
+  const previous = readApprovedList({ home });
+  const oldProject = (previous.ok ? previous.hooks : []).filter((e) => e.layer === 'project' && entryDirOf(e) !== null);
+  const kept = [];
+  for (const dir of new Set(oldProject.map(entryDirOf))) {
+    if (found.projectClaudeDirs.some((d) => sameFolder(d, dir))) continue;
+    let there;
+    try { there = dialogHandlers({ home, cwd: path.dirname(dir), ...(managedPaths ? { managedPaths } : {}) }); } catch { continue; } // another folder's trouble never aborts this approval: it keeps nothing
+    if (!there.ok) continue;
+    for (const e of oldProject) {
+      if (entryDirOf(e) !== dir) continue;
+      // a plugin-sourced hook (marked by the scan, never inferred from its path) is kept only through its validated enabledIn, and the rescanned plugin must be enabled in that same folder; an untagged plugin entry is kept by no folder, and a plugin hook never stands in for a project's own hook
+      const enabledThere = (h) => (h.plugin === true ? enabledInOf(e) !== null && Array.isArray(h.enabledIn) && h.enabledIn.some((x) => sameFolder(x, dir)) : enabledInOf(e) === null);
+      const stillThere = there.handlers.some((h) => !h.trusted && h.layer === 'project' && enabledThere(h) && h.source === e.source && h.command === e.command && h.scriptPath === e.scriptPath && sameArgs(h.args, e.args) && h.scriptSha256 === e.sha256);
+      // one digest per hook: an entry rebuilt now for the same command, script and arguments outranks a kept one with other bytes
+      if (stillThere && !hooks.some((x) => x.command === e.command && x.scriptPath === e.scriptPath && sameArgs(x.args, e.args) && x.sha256 !== e.sha256)) kept.push(e);
+    }
   }
   hooks.sort(byJson);
+  kept.sort(byJson);
+  const all = [...hooks, ...kept].sort(byJson);
   if (!realDirChain(home, OWNER_GO_STATE_REL)) return { ok: false, reason: `${path.join(home, ...OWNER_GO_STATE_REL.split('/'))} is not a real folder`, offenders: [] };
+  if (confirm !== null) {
+    if (confirm(hooks, kept) !== true) return { ok: false, reason: 'not confirmed: nothing was written', offenders: [], declined: true };
+    if (JSON.stringify(readApprovedList({ home })) !== JSON.stringify(previous)) return { ok: false, reason: 'the approved list changed while you were confirming: nothing was written, run the approval again', offenders: [] };
+  }
   const file = dialogHooksFile(home);
   const approvedAt = new Date(now()).toISOString();
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     const fd = openSync(tmp, OPEN_EXCL, 0o600);
     try {
-      writeSync(fd, `${JSON.stringify({ v: 1, approvedAt, hooks }, null, 2)}\n`);
+      writeSync(fd, `${JSON.stringify({ v: 1, approvedAt, hooks: all }, null, 2)}\n`);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -523,5 +635,5 @@ export function approveDialogHooks({ home = accountHome(), cwd = null, projectDi
     try { unlinkSync(tmp); } catch { /* not created or already gone */ }
     return { ok: false, reason: `could not write ${file} (${err?.code ?? 'error'})`, offenders: [] };
   }
-  return { ok: true, file, hooks, approvedAt };
+  return { ok: true, file, hooks: all, kept: kept.length, approvedAt };
 }

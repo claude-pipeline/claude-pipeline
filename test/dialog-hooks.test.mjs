@@ -1,10 +1,10 @@
 // hooks/lib/dialog-hooks.mjs + `pipeline owner-go` (#261, plan Rev 6 B5): which hooks could answer the choice dialog, and the owner's list of approved ones. Temp homes and project folders only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { approveDialogHooks, checkDialogHooks, commandTarget, dialogHandlers, dialogHooksFile, hookCheck, matcherMatchesDialog, resolveCommand, scriptTarget, tilde } from '../pipeline/hooks/lib/dialog-hooks.mjs';
+import { approveDialogHooks, approveStepFor, checkDialogHooks, commandTarget, dialogHandlers, dialogHooksFile, hookCheck, matcherMatchesDialog, resolveCommand, scriptTarget, tilde } from '../pipeline/hooks/lib/dialog-hooks.mjs';
 import { run } from '../pipeline/commands/owner-go.mjs';
 import { toPosix as posix } from '../pipeline/lib/paths.mjs';
 
@@ -382,8 +382,9 @@ test('R2-B1 / R2-F4: the inventory reads an indented root mapping, a bare-CR hoo
 
 // ---- the command ------------------------------------------------------------------------------------------------------------------
 
-const go = (argv, w, { env = {}, ancestor = false } = {}) =>
-  run(argv, { env, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => ancestor });
+// confirmAnswer is the typed-answer seam (#1219): by default the owner "types approve"; a test passes another answer (or null = no terminal) to see nothing written.
+const go = (argv, w, { env = {}, ancestor = false, answer = 'approve' } = {}) =>
+  run(argv, { env, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => ancestor, confirmAnswer: () => answer });
 
 test('owner-go dialog-hooks: read-only status, allowed anywhere', async () => {
   const w = world();
@@ -411,6 +412,8 @@ test('owner-go approve-dialog-hooks: refused inside Claude Code without the admi
     const r = await go(['approve-dialog-hooks'], w, { env, ancestor });
     assert.equal(r.exitCode, 2);
     assert.equal(r.output.error, 'refused');
+    // #1219: the owner runs this from a VS Code / Claude terminal, which counts as inside; the refusal must say so and point at the launcher.
+    assert.match(r.output.message, /terminal opened from VS Code or from Claude counts as inside Claude Code[\s\S]*double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command/);
     assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/, 'nothing written');
   }
   const ok = await go(['approve-dialog-hooks'], w, { env: { CLAUDECODE: '1', ...ADMIN }, ancestor: true });
@@ -442,7 +445,7 @@ test('approveDialogHooks refuses inside Claude Code in the function itself (#273
   const a = w.approve({ env: { CLAUDECODE: '1' }, ctx: outside });
   assert.equal(a.ok, false);
   assert.equal(a.refused, true);
-  assert.match(a.reason, /^refused: .*CLAUDECODE=1.*own terminal/);
+  assert.match(a.reason, /^refused: .*CLAUDECODE=1.*counts as inside[\s\S]*approve-dialog-hooks\.command/);
   assert.deepEqual(a.offenders, []);
   const b = w.approve({ env: {}, ctx: { hasClaudeCodeAncestor: () => true } });
   assert.equal(b.refused, true);
@@ -575,4 +578,423 @@ test('#269 R31-B1 (parser defect): a quoted `~/` or a single-quoted $HOME / ${HO
   assert.equal(commandTarget('~/.claude/hooks/x.mjs --flag', o), '/h/.claude/hooks/x.mjs');
   assert.equal(commandTarget('node "$HOME/.claude/hooks/x.mjs"', o), '/h/.claude/hooks/x.mjs');
   assert.equal(commandTarget('node "${HOME}/.claude/hooks/x.mjs"', o), '/h/.claude/hooks/x.mjs');
+});
+
+// #1219: a launch the owner did not start (an agent opening the launcher through the OS) reaches this command with a terminal nobody types in.
+test('owner-go approve-dialog-hooks: only a typed `approve` writes; no terminal, an empty answer or anything else leaves the list untouched', async () => {
+  const w = world();
+  w.settings(hookEntry(`node ${posix(w.script('.claude/hooks/a.mjs'))}`));
+  for (const answer of [null, '', '   ', 'yes', 'y', 'Approve!', 'no']) {
+    const r = await go(['approve-dialog-hooks'], w, { answer });
+    assert.equal(r.exitCode, 1, String(answer));
+    assert.equal(r.output.error, 'not-confirmed');
+    assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/, `nothing written for ${JSON.stringify(answer)}`);
+  }
+  let shown = null;
+  const ok = await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: (hooks) => { shown = hooks; return ' approve\n'; } });
+  assert.equal(ok.exitCode, 0);
+  assert.equal(shown.length, 1, 'the typed answer is asked for with the hooks that would be listed');
+  assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1);
+});
+
+test('approveStepFor: a hook approval refuses is not sent to the launcher; a project-folder hook is approved from that folder; an account hook gets the launcher (#1219)', () => {
+  const w = world();
+  const offendersOf = (file, value) => { w.json(file, value); return w.check().offenders; };
+  const here = { home: w.home, cwd: w.cwd };
+  const userSettings = join(w.home, '.claude', 'settings.json');
+  const inline = offendersOf(userSettings, hookEntry(`sh -c 'true'`));
+  assert.match(approveStepFor(inline, here), /replace it with one plain script/);
+  assert.doesNotMatch(approveStepFor(inline, here), /double-click/);
+  const script = w.script('.claude/hooks/a.mjs');
+  const account = offendersOf(userSettings, hookEntry(`node ${posix(script)}`));
+  assert.match(approveStepFor(account, here), /double-click ~\/\.claude\/pipeline\/bin\/approve-dialog-hooks\.command[\s\S]*Go to Folder/);
+  w.json(userSettings, {});
+  const project = offendersOf(join(w.cwd, '.claude', 'settings.json'), hookEntry(`node ${posix(script)}`));
+  assert.equal(project.length, 1);
+  assert.match(approveStepFor(project, here), /lives in a project folder[\s\S]*cd to that project folder/);
+  assert.doesNotMatch(approveStepFor(project, here), /double-click/);
+});
+
+test('approve: the confirmation shows command and arguments (R2-B1); a hidden or bidirectional character in them refuses the approval', async () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  w.settings(hookEntry(`node ${posix(f)} --mode respond`));
+  let shown = null;
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: (hooks) => { shown = hooks; return 'no'; } });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /command: node [^\n]*a\.mjs --mode respond/, 'the command the owner approves is on screen');
+  assert.equal(shown.length, 1);
+  w.settings(hookEntry(`node ${posix(f)} --mode\u202e respond`));
+  const bad = w.approve({ confirm: () => assert.fail('must be refused before asking') });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /hidden or non-printing character/);
+  assert.match(bad.reason, /\\u\{202e\}/, 'the character is spelled out, not rendered');
+  assert.throws(() => readFileSync(dialogHooksFile(w.home)), /ENOENT/);
+});
+
+// R3-S1: the vector form ({ command: 'node', args: [script, ...] }) keeps its trailing arguments off the command string, so dropping the args line from the confirmation would hide them.
+test('approve: the confirmation shows the argument vector of an args-form hook (R3-S1)', async () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  w.settings({ hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'node', args: [f, '--mode', 'respond'] }] }] } });
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: w.cwd, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'no' });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /command: node\n\s+args: \["[^"\n]*a\.mjs","--mode","respond"\]/);
+});
+
+// R3-B1 / R3-B2: a hook approved before the hidden-character rule must not keep the clicks on, and a character that draws nothing (variation selector) is as hidden as a bidi override.
+test('hidden characters (R3-B1, R3-B2): the check refuses a saved entry that holds one, names the removal step, and invisible variation selectors count', () => {
+  const w = world();
+  const f = w.script('.claude/hooks/a.mjs');
+  const clean = `node ${posix(f)} --mode respond`;
+  w.settings(hookEntry(clean));
+  assert.equal(w.approve().ok, true);
+  const listFile = dialogHooksFile(w.home);
+  const saved = JSON.parse(readFileSync(listFile, 'utf8'));
+  for (const [name, ch] of [['bidi override', '\u202e'], ['variation selector', '\ufe0f'], ['Mongolian free variation selector', '\u180b'], ['combining grapheme joiner', '\u034f']]) {
+    const dirty = `node ${posix(f)} --mode${ch} respond`;
+    w.settings(hookEntry(dirty));
+    writeFileSync(listFile, JSON.stringify({ ...saved, hooks: [{ ...saved.hooks[0], command: dirty }] }));
+    const r = w.check();
+    assert.equal(r.ok, false, name + ': a saved entry does not excuse a hidden character');
+    assert.deepEqual(r.offenders.map((o) => o.kind), ['hidden'], name);
+    assert.match(approveStepFor(r.offenders, { handlers: r.handlers }), /hidden or non-printing character[\s\S]*remove/, name);
+    assert.doesNotMatch(approveStepFor(r.offenders, { handlers: r.handlers }), /double-click/, name);
+    const refused = w.approve({ confirm: () => assert.fail('must be refused before asking') });
+    assert.equal(refused.ok, false, name);
+    assert.match(refused.reason, new RegExp('\\\\u\\{' + ch.codePointAt(0).toString(16) + '\\}'), name + ': spelled out, not rendered');
+  }
+  w.settings(hookEntry(clean));
+  writeFileSync(listFile, JSON.stringify(saved));
+  assert.equal(w.check().ok, true, 'the clean command is still accepted');
+});
+
+test('approveStepFor (R2-B2/B3/B4): a plugin only a project enables goes to the project folder; an approved project hook stays in the list; an unreadable file is told to be fixed', () => {
+  const w = world();
+  const userSettings = join(w.home, '.claude', 'settings.json');
+  const projectSettings = join(w.cwd, '.claude', 'settings.json');
+  const step = (r) => approveStepFor(r.offenders, { handlers: r.handlers });
+  // R2-B2: installed under the account's plugin folder but enabled only by the project layer
+  const root = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  w.script('.claude/plugins/cache/mk/pl/1.0.0/hooks/ask.mjs');
+  w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  const installed = join(w.home, '.claude', 'plugins', 'installed_plugins.json');
+  w.json(installed, { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0' }] } });
+  w.json(projectSettings, { enabledPlugins: { 'pl@mk': true } });
+  const plugin = w.check();
+  assert.equal(plugin.offenders.length, 1);
+  assert.match(step(plugin), /lives in a project folder[\s\S]*cd to that project folder/);
+  assert.doesNotMatch(step(plugin), /double-click/);
+  // R2-B3: a project hook is approved, then only an account hook changes: the launcher (home folder) would drop the project hook from the list
+  w.json(installed, { version: 2, plugins: {} });
+  const projScript = w.script('.claude/hooks/proj.mjs');
+  const acctScript = w.script('.claude/hooks/acct.mjs');
+  w.json(projectSettings, hookEntry(`node ${posix(projScript)}`));
+  w.json(userSettings, hookEntry(`node ${posix(acctScript)}`));
+  assert.equal(w.approve().ok, true);
+  writeFileSync(acctScript, 'process.exit(1)\n');
+  const both = w.check();
+  assert.deepEqual(both.offenders.map((o) => o.kind), ['changed']);
+  assert.match(step(both), /lives in a project folder[\s\S]*cd to that project folder/);
+  // R2-B4: a settings file that is not valid JSON cannot be repaired by "one plain script"
+  w.json(userSettings, '{ broken');
+  const broken = w.check();
+  assert.match(step(broken), /fix or restore the settings or plugin file/);
+  assert.doesNotMatch(step(broken), /replace it with one plain script/);
+});
+
+// #1223: approving from project B used to rebuild the list from B's folder only, so A's approved project hooks dropped out and A's clicks went off.
+function twoProjects() {
+  const w = world();
+  const projectB = join(w.home, 'projectB');
+  mkdirSync(join(projectB, '.claude'), { recursive: true });
+  const fileA = w.settings(hookEntry(`node ${posix(w.script('hooks-a/a.mjs'))}`), join(w.cwd, '.claude'));
+  const scriptB = w.script('hooks-b/b.mjs');
+  const fileB = w.settings(hookEntry(`node ${posix(scriptB)}`), join(projectB, '.claude'));
+  return { w, projectB, fileA, fileB, scriptB, approveIn: (cwd, over = {}) => w.approve({ cwd, ...over }), checkIn: (cwd) => w.check({ cwd }) };
+}
+
+test('approving from project B keeps project A\'s approved hooks: both folders stay ok (#1223)', () => {
+  const { w, projectB, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1);
+  assert.equal(second.hooks.length, 2);
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('a kept entry never covers new bytes, and only project entries of other folders whose file still exists are kept (#1223)', () => {
+  const { w, projectB, fileA, scriptB, approveIn, checkIn } = twoProjects();
+  const accountScript = w.script('.claude/hooks/acct.mjs');
+  const userSettings = w.settings(hookEntry(`node ${posix(accountScript)}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  assert.equal(approveIn(projectB).ok, true);
+  // new bytes in B's script: B is `changed`, no entry vouches for them
+  writeFileSync(scriptB, 'process.exit(1)\n');
+  assert.equal(checkIn(projectB).offenders[0].kind, 'changed');
+  // an account-layer hook removed from settings is rebuilt away on the next approval, even from another folder
+  w.json(userSettings, {});
+  writeFileSync(scriptB, '// changed bytes\n');
+  const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
+  assert.equal(approveIn(projectB).ok, true);
+  assert.deepEqual(listed().map((h) => h.layer).sort(), ['project', 'project'], 'account entry gone, A kept, B rebuilt');
+  assert.equal(listed().some((h) => h.scriptPath === accountScript), false);
+  // A's settings file deleted: A's entry is not kept
+  rmSync(fileA);
+  assert.equal(approveIn(projectB).ok, true);
+  assert.deepEqual(listed().map((h) => h.scriptPath), [scriptB]);
+});
+
+test('an old-format entry (no layer / source) is not kept, and an unreadable old list keeps nothing but does not fail the approval (#1223)', () => {
+  const { w, projectB, approveIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const file = dialogHooksFile(w.home);
+  const stripped = JSON.parse(readFileSync(file, 'utf8'));
+  for (const h of stripped.hooks) { delete h.layer; delete h.source; }
+  writeFileSync(file, JSON.stringify(stripped));
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  assert.equal(r.hooks.length, 1);
+  writeFileSync(file, 'not json');
+  const again = approveIn(w.cwd);
+  assert.equal(again.ok, true);
+  assert.equal(again.kept, 0);
+});
+
+test('the approval preview names the hooks kept from other project folders (#1223)', async () => {
+  const { w, projectB } = twoProjects();
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: projectB, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'approve' });
+  } finally { process.stderr.write = realWrite; }
+  const text = lines.join('');
+  assert.match(text, /Still listed from other project folders:\n[^\n]*hooks-a[\\/]a\.mjs[\s\S]*from: ~\/project\/\.claude\/settings\.json/);
+  assert.match(text, /Approvals you made from other project folders are kept/);
+});
+
+test('the approval preview names the enabling folder of a kept plugin hook (#1247 R1-F1)', async () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  assert.equal(approveIn(w.cwd).ok, true);
+  const lines = [];
+  const realWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
+  try {
+    await run(['approve-dialog-hooks'], { env: {}, home: w.home, cwd: projectB, managedPaths: [], hasClaudeCodeAncestor: () => false, confirmAnswer: () => 'approve' });
+  } finally { process.stderr.write = realWrite; }
+  assert.match(lines.join(''), /Still listed from other project folders:[\s\S]*enabled in: ~\/project\/\.claude\n/);
+});
+
+// #1223 round 1: a kept entry is re-checked against its own folder today, so it never outlives the hook or the bytes the owner approved there.
+test('a shared script: v1 approved in A, v2 approved in B, v1 restored is NOT ok in B or A (R1-B2)', () => {
+  const w = world();
+  const projectB = join(w.home, 'projectB');
+  mkdirSync(join(projectB, '.claude'), { recursive: true });
+  const shared = w.script('shared/hook.mjs', '// v1\n');
+  for (const dir of [w.cwd, projectB]) w.settings(hookEntry(`node ${posix(shared)}`), join(dir, '.claude'));
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(shared, '// v2\n');
+  assert.equal(w.approve({ cwd: projectB }).ok, true);
+  writeFileSync(shared, '// v1\n');
+  assert.equal(w.check({ cwd: projectB }).offenders[0]?.kind, 'changed');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a hook removed from project A is not kept when approving from B (R1-B2 follow-up)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, {});
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  assert.equal(r.hooks.length, 1);
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('the same hook in the account settings and in project A: A stays listed after the account copy goes (R1-B3)', () => {
+  const { w, projectB, approveIn, checkIn } = twoProjects();
+  const script = w.script('hooks-a/a.mjs');
+  const userSettings = w.settings(hookEntry(`node ${posix(script)}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(userSettings, {});
+  assert.equal(approveIn(projectB).ok, true);
+  assert.equal(checkIn(w.cwd).ok, true);
+});
+
+test('another spelling of the scanned folder is the same folder: no old digest is kept beside the new one (R1-B4)', () => {
+  const w = world();
+  const script = w.script('hooks-a/a.mjs', '// v1\n');
+  w.settings(hookEntry(`node ${posix(script)}`), join(w.cwd, '.claude'));
+  const alias = join(w.home, 'alias');
+  symlinkSync(w.cwd, alias);
+  assert.equal(w.approve({ cwd: w.cwd }).ok, true);
+  writeFileSync(script, '// v2\n');
+  const r = w.approve({ cwd: alias });
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  writeFileSync(script, '// v1\n');
+  assert.equal(w.check({ cwd: w.cwd }).offenders[0]?.kind, 'changed');
+});
+
+test('a list that changed while the owner was confirming is refused and left as the other approval wrote it (R1-B1)', () => {
+  const { w, projectB, approveIn } = twoProjects();
+  let inner = null;
+  const r = approveIn(w.cwd, { confirm: () => { inner = approveIn(projectB); return true; } });
+  assert.equal(inner.ok, true);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /changed while you were confirming/);
+  assert.equal(JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks.length, 1, "B's approval is still the list");
+});
+
+test('a malformed argument in another project\'s hook never aborts an approval: nothing is kept from it and A\'s own scan does not throw (R2-B2)', () => {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":[{"toString":null}]}]}]}}');
+  assert.doesNotThrow(() => w.handlers());
+  assert.doesNotThrow(() => checkIn(w.cwd));
+  assert.equal(checkIn(w.cwd).ok, false);
+  const r = approveIn(projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0);
+  // a hook type whose conversion to text throws makes A's own scan throw: B's approval still goes through and keeps nothing from A
+  w.json(fileA, hookEntry(`node ${posix(w.script('hooks-a/a.mjs'))}`));
+  assert.equal(approveIn(w.cwd).ok, true);
+  w.json(fileA, '{"hooks":{"PreToolUse":[{"hooks":[{"type":{"toString":null},"command":"node"}]}]}}');
+  assert.throws(() => w.handlers(), TypeError);
+  const again = approveIn(projectB);
+  assert.equal(again.ok, true);
+  assert.equal(again.kept, 0);
+});
+
+// #1247: a plugin that only project A enables has its approval entry source in the plugin's own files, so it records the enabling folder (`enabledIn`) to be kept when approving from B.
+function projectPlugin(installRel = '.claude/plugins/cache/mk/pl/1.0.0') {
+  const { w, projectB, fileA, approveIn, checkIn } = twoProjects();
+  const root = join(w.home, ...installRel.split('/'));
+  const script = w.script(`${installRel}/hooks/ask.mjs`, '// v1\n');
+  w.json(join(root, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0', projectPath: w.cwd }] } });
+  w.json(fileA, { enabledPlugins: { 'pl@mk': true } });
+  const listed = () => JSON.parse(readFileSync(dialogHooksFile(w.home), 'utf8')).hooks;
+  return { w, projectB, fileA, script, approveIn, checkIn, listed };
+}
+
+test('approving from project B keeps the approval of a plugin only project A enables (#1247)', () => {
+  const { w, projectB, script, approveIn, checkIn, listed } = projectPlugin();
+  assert.equal(approveIn(w.cwd).ok, true);
+  assert.equal(listed().find((h) => h.scriptPath === script).enabledIn, join(w.cwd, '.claude'));
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1);
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
+  assert.equal(checkIn(projectB).ok, true);
+});
+
+test('a plugin installed under a .claude/skills folder is kept by the project that enables it, not by where it sits (#1247 R1-B1)', () => {
+  const { w, projectB, approveIn, checkIn } = projectPlugin('shared/.claude/skills/pl');
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 1, 'the install location must not decide whose approval it is');
+  assert.equal(checkIn(w.cwd).ok, true, 'project A is still approved');
+});
+
+test('another project\'s install of the same plugin is not kept through project A (#1247 R1-B2)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  const v1Script = join(v1, 'hooks', 'ask.mjs');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  const projectC = join(w.home, 'projectC');
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { scope: 'project', installPath: v1, version: '1.0.0', projectPath: projectC },
+    { scope: 'project', installPath: v2, version: '2.0.0', projectPath: w.cwd },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.hooks.some((h) => h.scriptPath === v1Script && h.enabledIn !== undefined), false, 'C\'s v1 is not tied to A');
+  assert.equal(second.kept, 1, 'only A\'s v2 install is kept');
+});
+
+test('a plugin project A no longer enables, or whose script changed, is not kept when approving from B (#1247)', () => {
+  const t = projectPlugin();
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  writeFileSync(t.script, '// v2\n');
+  assert.equal(t.approveIn(t.projectB).kept, 0, 'new bytes: not kept');
+  writeFileSync(t.script, '// v1\n');
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  t.w.json(t.fileA, {});
+  const r = t.approveIn(t.projectB);
+  assert.equal(r.ok, true);
+  assert.equal(r.kept, 0, 'plugin no longer enabled in A: not kept');
+  assert.equal(t.listed().some((h) => h.scriptPath === t.script), false);
+});
+
+test('an entry whose enabledIn is not an absolute .claude folder keeps nothing, and an old plugin entry without it is not kept (#1247)', () => {
+  const t = projectPlugin();
+  assert.equal(t.approveIn(t.w.cwd).ok, true);
+  const file = dialogHooksFile(t.w.home);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  for (const bad of [undefined, 'relative/.claude', join(t.w.cwd, 'elsewhere'), 7]) {
+    const copy = structuredClone(saved);
+    for (const h of copy.hooks) if (h.scriptPath === t.script) { if (bad === undefined) delete h.enabledIn; else h.enabledIn = bad; }
+    writeFileSync(file, JSON.stringify(copy));
+    assert.equal(t.approveIn(t.projectB).kept, 0, String(bad));
+  }
+});
+
+test('two project-scoped installs with no projectPath belong to no project: approving A then B keeps neither (#1247 R2-B3)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { scope: 'project', installPath: v1, version: '1.0.0' },
+    { scope: 'project', installPath: v2, version: '2.0.0', projectPath: null },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'an install that names no project is not A\'s: B keeps none of it');
+});
+
+test('two installs with no scope and no projectPath are not proven user-wide: approving A then B keeps neither (#1247 R3-B1)', () => {
+  const { w, projectB, approveIn } = projectPlugin();
+  const v1 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '1.0.0');
+  const v2 = join(w.home, '.claude', 'plugins', 'cache', 'mk', 'pl', '2.0.0');
+  w.script('.claude/plugins/cache/mk/pl/2.0.0/hooks/ask.mjs', '// v2\n');
+  w.json(join(v2, 'hooks', 'hooks.json'), { hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ${CLAUDE_PLUGIN_ROOT}/hooks/ask.mjs' }] }] } });
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [
+    { installPath: v1, version: '1.0.0' },
+    { installPath: v2, version: '2.0.0' },
+  ] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'an omitted scope is not proof of a user-wide install: B keeps none of it');
+});
+
+test('a plugin of another project installed under A/.claude/skills is not kept through A (#1247 R2-B2)', () => {
+  const { w, projectB, approveIn } = projectPlugin('project/.claude/skills/pl');
+  const root = join(w.home, 'project', '.claude', 'skills', 'pl');
+  w.json(join(w.home, '.claude', 'plugins', 'installed_plugins.json'), { version: 2, plugins: { 'pl@mk': [{ scope: 'project', installPath: root, version: '1.0.0', projectPath: join(w.home, 'projectC') }] } });
+  assert.equal(approveIn(w.cwd).ok, true);
+  const second = approveIn(projectB);
+  assert.equal(second.ok, true);
+  assert.equal(second.kept, 0, 'the install location must not make the hook A\'s');
 });

@@ -185,6 +185,19 @@ export function reviewLane({ level, files, config, sizeOnly = false }) {
   return { reviewer: reasons.length > 0 ? 'fable' : 'judge', reasons, sensitivePaths };
 }
 
+// The sorted, de-duplicated paths of `files` (diffFiles entries) that match risk.high_risk_paths or review.arbiter_always_paths under ANY of `configs`, judged on BOTH sides of every entry (a deletion
+// contributes its old path, a rename its old and new): what the later-rounds reviewer rule (arbiter.mjs) must find Fable coverage for. Throws a TypeError on a malformed config list, like reviewLane.
+export function sensitiveSidePaths(files, configs) {
+  if (!Array.isArray(files)) throw new TypeError('sensitiveSidePaths: files must be an array');
+  const out = new Set();
+  for (const config of configs) {
+    const { high_risk_paths: highRisk } = thresholds(config);
+    const always = globList(config?.review?.arbiter_always_paths, 'review.arbiter_always_paths', DEFAULTS.review.arbiter_always_paths);
+    for (const f of files) for (const p of pathsOf(f)) if (matches(p, highRisk) || matches(p, always)) out.add(p);
+  }
+  return [...out].sort();
+}
+
 // The default branch every review-path decision measures "is this the default branch" against (#398, #377): what the remote calls its default, from a source a PR cannot edit
 // (anchor 'origin-head': refs/remotes/origin/HEAD; 'ls-remote': `git ls-remote --symref origin HEAD`, asked once per process, read-only, best effort, only when origin/HEAD is
 // absent). Only a clone with no origin remote at all (a local-only repo, a fixture) takes the working-tree config's default_branch, anchor 'config', trusted as before. A clone WITH

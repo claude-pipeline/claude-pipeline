@@ -7,7 +7,8 @@
 // replaces that folder is what the job runs next time.
 // --install arranges for the guard hooks to be replaced unattended: owner only, once per machine, so it refuses inside Claude Code exactly like
 // `pipeline update`. --status and --remove (which only take the job away) run anywhere.
-import { existsSync, mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EXIT, UsageError, parseCommandArgs } from './cli.mjs';
@@ -37,7 +38,7 @@ export function parseEvery(raw) {
 
 export const cronExpression = (every) => (every === 60 ? `${ONCE_AN_HOUR_MINUTE} * * * *` : `*/${every} * * * *`);
 
-const NOTE = (every) => `runs every ${every} minutes: installs main when this machine is behind it and no review is running, does nothing when current, and tells you only when it needs you. Check with \`pipeline update schedule --status\`; remove with \`--remove\`.`;
+const NOTE = (every) => `runs every ${every} minutes: installs main when this machine is behind it and no pipeline command or job is running at that moment (a session between steps does not hold it back), does nothing when current, and tells you only when it needs you. Check with \`pipeline update schedule --status\`; remove with \`--remove\`.`;
 
 // Every path built here is for cron or launchd (Linux/macOS), so it is POSIX-joined whatever host runs it.
 export const installedBin = (userHome = os.homedir()) => path.posix.join(userHome, '.claude', 'pipeline', 'bin', 'pipeline.mjs');
@@ -135,3 +136,91 @@ export const runSchedule = guarded(async (rest, ctx = {}) => {
   const result = action === 'install' ? { ...applied.result, ...(darwin ? {} : { changed: applied.wrote }), every, note: NOTE(every) } : applied.result;
   return { exitCode: EXIT.OK, output: { ok: true, ...result } };
 });
+
+// ---- the kick: a merged pipeline-repo PR starts the installed job right away (called by commands/merge.mjs and lib/queue-sweep.mjs) ----
+// The scheduled auto-update (the LaunchAgent above) runs every 15 minutes, so a PR of the pipeline's
+// own repo that has just merged would wait up to 15 minutes to reach this Mac. This starts that same job right after the merge instead.
+//  - only for a merged PR of UPSTREAM_REPO (the CALLER decides, `upstream`: lib/upstream.mjs isUpstreamRepo; this module must not import upstream.mjs, because
+//    the installer's import graph reaches it and an older installer is run against a newer checkout by `update`), on macOS, when the owner already installed the LaunchAgent (its plist exists); anything else does nothing.
+//    Linux/WSL (cron) has no job to start on demand: out of scope, it waits for its next scheduled run as before. Native Windows has no scheduled job at all
+//    (`update schedule --install` is unsupported-platform there): its update stays a manual `pipeline update`.
+//  - it only STARTS the owner-installed job (`launchctl kickstart`, without -k, so a run in progress is never killed). It never runs `pipeline update`
+//    itself, and `update schedule --install` stays owner-only.
+//  - the race: the merge command (and the `pipeline job` wrapper that usually runs it) holds a process lease, and the auto-update defers while any
+//    pipeline command runs, so kicking at once would just defer. One detached waiter waits until this process has exited (poll `kill -0` every 2 s,
+//    give up after 10 minutes), then 15 s more for a job wrapper to record "done", then kicks. pid / uid / label / log file are positional arguments
+//    of the script, never part of its text.
+//  - the waiter outlives this process with no terminal, so it appends one line to the job's own log (<log dir>/cron-auto-update.log, the plist's
+//    StandardOutPath, read back from the installed plist): when it kicked, the pid it waited for, launchctl's exit status and stderr. A refused kick is visible there, not silent.
+//  - it never blocks or fails the caller: nothing is awaited and every failure is the answer 'failed'.
+
+export const KICK_POLL_SECONDS = 2;
+export const KICK_GIVE_UP_POLLS = 300; // 300 x 2 s = 10 minutes
+export const KICK_GRACE_SECONDS = 15;
+
+// $1 pid, $2 uid, $3 label, $4 log file (see the header: never interpolated).
+export const WAITER_SCRIPT = [
+  'i=0',
+  'while kill -0 "$1" 2>/dev/null; do',
+  '  i=$((i + 1))',
+  `  [ "$i" -gt ${KICK_GIVE_UP_POLLS} ] && exit 0`,
+  `  /bin/sleep ${KICK_POLL_SECONDS}`,
+  'done',
+  `/bin/sleep ${KICK_GRACE_SECONDS}`,
+  'err=$(/bin/launchctl kickstart "gui/$2/$3" 2>&1)',
+  'st=$?',
+  `err=$(printf '%s' "$err" | /usr/bin/tr '\\n' ' ')`,
+  `printf '%s update-kick: waited for pid %s; launchctl kickstart exit %s%s\\n' "$(/bin/date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$st" "\${err:+: $err}" >> "$4" 2>/dev/null`,
+  'exit "$st"',
+].join('\n');
+
+const detachedSpawn = (file, args) => {
+  const child = spawn(file, args, { detached: true, stdio: 'ignore' });
+  child.on('error', () => {}); // a missing /bin/sh must not become an unhandled 'error' event
+  child.unref();
+  return child;
+};
+
+// The log file the installed LaunchAgent really writes to: the <string> after <key>StandardOutPath</key> in its plist (schedulePlist writes it, XML-escaped, from the
+// installer's PIPELINE_PRUNE_LOG_DIR; the merging process's env may differ). null when the plist cannot be read or holds no usable absolute path.
+export function plistLogFile(plistPath, readFn = (f) => readFileSync(f, 'utf8')) {
+  try {
+    const m = /<key>StandardOutPath<\/key>\s*<string>([^<]*)<\/string>/.exec(readFn(plistPath));
+    if (!m) return null;
+    const file = m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    return path.posix.isAbsolute(file) && !/[\x00-\x1f]/.test(file) ? file : null;
+  } catch {
+    return null;
+  }
+}
+
+// -> 'scheduled' | 'skipped:not-upstream' | 'skipped:not-darwin' | 'skipped:not-installed' | 'failed'. Never throws.
+export function kickAutoUpdate({
+  upstream, pid = process.pid, platform = process.platform, uid = process.getuid?.(), userHome = os.homedir(), env = process.env, existsFn = existsSync,
+  spawnFn = detachedSpawn, readFn = undefined,
+}) {
+  try {
+    if (upstream !== true) return 'skipped:not-upstream';
+    if (platform !== 'darwin') return 'skipped:not-darwin';
+    if (!existsFn(autoUpdatePlistPath(userHome))) return 'skipped:not-installed';
+    if (!Number.isInteger(pid) || pid < 1 || !Number.isInteger(uid) || uid < 0) return 'failed';
+    // The installed plist's own StandardOutPath wins (the installer's env may differ from this process's); else where `update schedule --install` would point it (POSIX: the waiter only runs on darwin).
+    const logFile = plistLogFile(autoUpdatePlistPath(userHome), readFn) ?? path.posix.join(pruneLogDir(env), `cron-${AUTO_UPDATE_NAME}.log`);
+    spawnFn('/bin/sh', ['-c', WAITER_SCRIPT, 'sh', String(pid), String(uid), AUTO_UPDATE_LABEL, logFile]);
+    return 'scheduled';
+  } catch {
+    return 'failed';
+  }
+}
+
+// A command result ({ exitCode, output }) that says the PR merged gets ONE added field, `updateKick`; any other result is returned as it is. `upstream` says whether the PR's
+// repository is the pipeline's own (isUpstreamRepo of lib/upstream.mjs, true only for a boolean true), or is a function returning that (read inside the try so a failing gh lookup cannot touch the result). Never throws; the exit code and every other field stay.
+export function withUpdateKick(result, { upstream, ...seams } = {}) {
+  try {
+    if (result?.output?.merged !== true || result.output.dryRun === true) return result; // (a dry run never merges, so never kicks)
+    const isUpstream = typeof upstream === 'function' ? upstream() : upstream;
+    return { ...result, output: { ...result.output, updateKick: kickAutoUpdate({ upstream: isUpstream, ...seams }) } };
+  } catch {
+    return result?.output?.merged === true ? { ...result, output: { ...result.output, updateKick: 'failed' } } : result;
+  }
+}

@@ -24,13 +24,14 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
-import { newerFormatText, readPublished, reviewContentHash as stateContentHash } from './review-publish.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
+import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
 import { docsExemptFrom } from './docs-exempt.mjs';
 import { readReviewGate } from './model-floor.mjs';
 import { skipOf } from './verify-steps.mjs';
-import { NETWORK_TIMEOUT_MS, commitTime, diffFiles, displayRef, git, headSha, isAncestor, mergeBase, revParse, reviewBaseRef, reviewContentHash, showFile, treeFingerprint } from './git.mjs';
+import { NETWORK_TIMEOUT_MS, commitTime, diffFiles, displayRef, git, headHoldsCommit, headSha, isAncestor, mergeBase, revParse, reviewBaseRef, reviewContentHash, showFile, treeFingerprint } from './git.mjs';
 import { ownerItemsDigest, rulingsBlockDigest } from '../hooks/lib/owner-go.mjs';
 import { QueueUnreadable, queueModeFor } from './merge-queue.mjs';
 
@@ -695,10 +696,10 @@ export function reviewCheck({ root, config, pr, repo, diff, hash, hashError, own
     exempt = ex;
   }
   // What keeps a review from completing although its items read as resolved (a Claude-ruled follow-up with no issue, a fix made outside the named file nobody confirmed).
-  const eligibility = reviewEligibilityProblems(state);
+  const fableGate = readReviewGate(floorOpts);
+  const eligibility = reviewEligibilityProblems(state, fableGate, { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return check('review', false, eligibility.join('; '));
   // A Fable pass proven below MIN_FABLE is re-reviewed, not grandfathered: the same refusal as review-complete (plan 2026-11-10 A4b).
-  const fableGate = readReviewGate(floorOpts);
   const staleFable = staleFableRounds(state, fableGate);
   if (staleFable.length > 0) return check('review', false, staleFableReason(staleFable, pr, fableGate.threshold));
   const bypassText = fableBypassNote(fableBypassRounds(state, fableGate), fableGate);
@@ -1063,9 +1064,27 @@ const stripRulings = ({ rulings, substitute, ...rest }) => rest;
 // The substitute reviews of a state (triage.mjs#substituteInventory), as the owner-go scan needs them: the digest the marker must carry and the owner-merge item line (null = none).
 const NO_SUBSTITUTE = Object.freeze({ digest: 'none', line: null, count: 0, refusal: null });
 const substituteOf = (state, gate) => ({ digest: substituteDigest(state), line: substituteItemLine(state), count: substituteInventory(state).length, refusal: substituteRefusal(state, gate) });
+// #1458: items of `local` that differ from the published item (same round and id) in what a Rulings row shows. Where the PR holds the item WITH its text, any difference in that text (a stand-in, a kept file
+// path beside a replaced title, any rewritten text) is listed; where the PR holds it without text, a different stamp is, and so is local text that does not hash to the published stamp (no stamp: that is not the full state the copy was made from). A restored redacted copy holds exactly the published stand-in items, so it is never listed.
+const rowTextOf = (i) => JSON.stringify([i.title, i.file, i.detail, i.codexReasoning, i.arbiter?.reasoning, i.final?.reason]);
+const shortenedAgainst = (local, published) => {
+  const sameAsFull = sha256(canonicalJson(local.rounds ?? [])) === published?.fullHash; // the local rounds are the full state the copy was made from
+  const held = new Map();
+  for (const r of published?.rounds ?? []) for (const i of r.items ?? []) held.set(`${r.n}:${i.id}`, i);
+  return (local.rounds ?? []).flatMap((r) => (r.items ?? []).filter((i) => {
+    const h = held.get(`${r.n}:${i.id}`);
+    if (h === undefined) return false;
+    if (!textGone(h)) return rowTextOf(i) !== rowTextOf(h);
+    // The PR holds the item as stand-ins: a local item without text must carry its stamp; one WITH text (the genuine full checkout) must hash to it, or its title / reason was rewritten.
+    if (textGone(i)) return h[RULING_TEXT_KEY] !== i[RULING_TEXT_KEY];
+    if (/^[0-9a-f]{64}$/.test(String(h[RULING_TEXT_KEY]))) return rulingTextStamp(i) !== h[RULING_TEXT_KEY];
+    // No stamp (a copy published before stamps existed): the text of a ruling item can only be vouched for by the full state's own hash.
+    return rulingTextStamp(i) !== undefined && !sameAsFull;
+  }).map((i) => i.id));
+};
 const rulingsOf = (state) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1108,9 +1127,16 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     if (m.record === null) return `${m.reason}: ${RUN}`;
     if (m.record.contentHash !== liveHash) return `the review-complete comment is for other content (${short(m.record.contentHash)}, now ${short(liveHash)}): ${RUN}`;
     if (m.record.stateHash === 'none') return `the review-complete comment carries no review-state hash (written by an older pipeline), so it cannot show it covers this state: ${RUN}`;
-    if (p.hash === null || p.hash !== mine) return `the review state on this machine differs from the one published on the PR: ${RUN} (it publishes this copy first), or restore the published one with \`pipeline state show --pr ${pr}\``;
+    if (!sameAsPublished(p, local)) return `the review state on this machine differs from the one published on the PR: ${RUN} (it publishes this copy first), or restore the published one with \`pipeline state show --pr ${pr}\``;
     if (m.record.stateHash !== mine || m.record.rounds !== local.rounds.length) return `the review-complete comment was issued for another review state (${short(m.record.stateHash)} with ${m.record.rounds} round(s) there, ${short(mine)} with ${local.rounds.length} now: the state was republished or changed after it): ${RUN}`;
-    if (m.record.rulingsDigest !== rulings.digest) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
+    // #1458: the local copy may differ from the PR in an item's text never: it holds the item the way the PR does (same text, or text gone with the same stamp), checked before any rulings digest is compared:
+    // the rows of a copy shortened or rewritten by hand would show a title and reason the PR does not hold, on either digest.
+    const shortened = shortenedAgainst(local, p.state);
+    if (shortened.length > 0) return `the review state on this machine holds a different text or stamp than the PR for ${shortened.slice(0, 5).join(', ')}${shortened.length > 5 ? ' and more' : ''}: restore the published state with \`pipeline state show --pr ${pr}\``;
+    // #1458: a restored REDACTED copy (its rows stand on stamps) cannot rebuild the rows rulingsDigest hashes; there, and only there, a marker that carries rulingsRowDigest is compared on that. A full state
+    // never passes on it: its own rulingsDigest must match. A marker without the field (written before it) fails closed on a restored copy exactly as before.
+    const rowsMatch = rulings.onStamps && m.record.rulingsRowDigest !== undefined && m.record.rulingsRowDigest === rulings.rowDigest;
+    if (m.record.rulingsDigest !== rulings.digest && !rowsMatch) return `the review-complete comment does not carry the current rulings (${m.record.rulingsDigest === 'none' ? 'none' : short(m.record.rulingsDigest)} there, ${rulings.digest === 'none' ? 'none' : short(rulings.digest)} now): ${RUN}`;
     // The substitute reviews (a Claude stand-in for Codex) the marker vouches for are the ones the state holds now: a substitute round or second review added at the same head changes the digest.
     if ((m.record.substituteDigest ?? 'none') !== sub.digest) return `the review-complete comment does not carry the current substitute reviews (${(m.record.substituteDigest ?? 'none') === 'none' ? 'none' : short(m.record.substituteDigest)} there, ${sub.digest === 'none' ? 'none' : short(sub.digest)} now): ${RUN}`;
     return null;
@@ -1122,7 +1148,7 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
     problem = problemWith(published);
   }
   if (problem !== null) return fail(problem, rulings);
-  const eligibility = reviewEligibilityProblems(local);
+  const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }), { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
   return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings, substitute: sub };
@@ -1321,7 +1347,8 @@ export function ownerGoBaseProblem(live, { queueMode = false } = {}) {
 
 // --owner-go, outside queue mode: the base branch's tip now, held against the one the live check evaluated (`evaluated`, see evaluateOwnerGo). -> the problem, or null.
 // `branch` is the PR's base branch as GitHub reports it NOW (a retarget at the same sha is a different base). An unreadable compare is a problem: no answer is no all-clear.
-function baseTipProblem({ gh, evaluated, head, branch }) {
+// `flags` (optional): `flags.moved` is set only when the compare succeeded on the evaluated branch and named a different tip (the one problem the PR's own merge can cause).
+function baseTipProblem({ gh, evaluated, head, branch, flags = {} }) {
   let cmp;
   try {
     if (typeof branch !== 'string' || branch === '') throw new Error("GitHub did not name the PR's base branch");
@@ -1330,7 +1357,10 @@ function baseTipProblem({ gh, evaluated, head, branch }) {
     return `could not re-read ${evaluated.branch}'s tip to hold it against the check (${firstLine(err).slice(0, 200)})`;
   }
   if (branch !== evaluated.branch) return `the PR's base is now ${branch} at ${short(cmp.baseSha)}, the check was of ${evaluated.branch} at ${short(evaluated.tip)}: scan again`;
-  if (cmp.baseSha !== evaluated.tip) return `${branch} moved since the check (${short(evaluated.tip)} → ${short(cmp.baseSha)}): scan again`;
+  if (cmp.baseSha !== evaluated.tip) {
+    flags.moved = true;
+    return `${branch} moved since the check (${short(evaluated.tip)} → ${short(cmp.baseSha)}): scan again`;
+  }
   return null;
 }
 
@@ -1406,8 +1436,12 @@ export function waitBlockers(gh, { base = null, exemptHold = false, evaluated = 
     const problems = [];
     if (base !== null && view?.baseRefOid !== base) problems.push(`PR base is now ${short(view?.baseRefOid)}, the merge was evaluated on ${short(base)}`);
     if (evaluated !== null && head !== null) {
-      const moved = baseTipProblem({ gh, evaluated, head, branch: view?.baseRefName });
-      if (moved !== null) problems.push(moved);
+      const flags = {};
+      const moved = baseTipProblem({ gh, evaluated, head, branch: view?.baseRefName, flags });
+      if (moved !== null) {
+        problems.push(moved);
+        if (flags.moved === true) problems.tipMoved = true;
+      }
     }
     const blocking = validLabels(view?.labels) ? withoutHold(blockingLabelsOf(view.labels), exemptHold) : [];
     if (!validLabels(view?.labels)) problems.push('PR labels could not be read (labels is missing or malformed)');
@@ -1458,7 +1492,22 @@ export async function waitForMerge({ gh, pr, waitMs, pollMs, now = Date.now, sle
         } catch (err) {
           problems = [`could not check for blockers: ${String(err?.message ?? err)}`];
         }
-        if (problems.length > 0) return { state: 'blocked', problems };
+        if (problems.length > 0) {
+          // The PR's own auto-merge can land between the state read above and the blockers' base-tip read (which then sees the PR's own merge commit as a moved tip): for that
+          // problem alone (`problems.tipMoved`, set by waitBlockers for a successful compare that named a different tip, and the only problem of the poll), look again before calling it blocked.
+          // Every other blocker, or any other problem beside it, returns at once (the caller disarms auto-merge, then reads the PR). A failed re-read keeps 'blocked'.
+          if (problems.tipMoved === true && problems.length === 1) {
+            let again = null;
+            try {
+              again = gh.prView(pr, ['state', 'mergeCommit']);
+            } catch {
+              again = null;
+            }
+            if (again?.state === 'MERGED') return { state: 'merged', mergeSha: await readMergeSha({ gh, pr, first: again.mergeCommit?.oid, sleep, pollMs }) };
+            if (again?.state === 'CLOSED') return { state: 'closed' };
+          }
+          return { state: 'blocked', problems };
+        }
       }
     } catch (err) {
       errors += 1;

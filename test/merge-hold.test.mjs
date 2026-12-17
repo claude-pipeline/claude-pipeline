@@ -659,6 +659,17 @@ test('successor record: it survives quarantineReviewDir (state recovery moves th
   assert.ok(readSuccessor(repo.dir, 12, triple.to), 'the record is still there');
 });
 
+// R1-S1: .review/archive/ (pipeline state set-aside) is a keep-forever folder like stale-*: a later quarantine must not move it, or the movedTo path set-aside printed stops existing.
+test('quarantineReviewDir leaves .review/archive/ where it is', () => {
+  const repo = repoWithCommit();
+  repo.write('.review/archive/pr7-20261207T000000Z/state.json', '{}');
+  repo.write('.review/scratch.txt', 'x');
+  const dir = quarantineReviewDir(repo.dir);
+  assert.equal(existsSync(join(repo.dir, '.review', 'scratch.txt')), false);
+  assert.ok(existsSync(join(repo.dir, '.review', 'archive', 'pr7-20261207T000000Z', 'state.json')));
+  assert.equal(existsSync(join(dir, 'archive')), false);
+});
+
 test("ownSuccessor: true only when recorded AND the head's parents are exactly [from, baseSha] on GitHub; every failure is false", () => {
   const repo = repoWithCommit();
   recordSuccessor(repo.dir, 12, triple);

@@ -6,7 +6,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -149,7 +149,7 @@ function world() {
     refs: repo.git(['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads']),
   });
   const keptReason = (json, slug) => json.kept.find((k) => k.slug === slug)?.reason;
-  return { repo, dirs, env, wtPath, cli, setMode, snapshot, fake, script, keptReason, holdingRepo };
+  return { repo, dirs, env, wtPath, cli, setMode, snapshot, fake, script, keptReason, holdingRepo, prs };
 }
 
 const slugs = (list) => list.map((x) => x.slug).sort();
@@ -327,6 +327,21 @@ test('keep / unkeep: a pipeline-keep lock keeps the worktree; unkeep releases on
 
   const missing = w.cli(['keep', 'nope']);
   assert.equal(missing.code, 2);
+});
+
+// cp #353 (review R1-B2): `pipeline config` prints an absolute worktree_dir as it is, so a worktree created there must be
+// found by keep and prune the same way (path.join(root, '/abs') looked under <root>/abs and never saw it).
+test('an absolute worktree_dir outside the repo: keep finds the worktree there and prune lists it', () => {
+  const w = world();
+  const outside = tmp('cp-wtabs-');
+  w.repo.write('.claude/pipeline.yml', `${pipelineYml()}worktree_dir: ${JSON.stringify(outside)}\nworktrees:\n  mode: report\n`);
+  w.repo.git(['worktree', 'add', '-q', '-b', 'feat/abs', join(outside, 'abs'), 'main']);
+  const kept = w.cli(['keep', 'abs', '--reason', 'ship run 3']);
+  assert.equal(kept.code, 0, kept.stdout + kept.stderr);
+  assert.deepEqual([kept.json.slug, kept.json.locked], ['abs', true]);
+  const r = w.cli(['prune', '--dry-run']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(w.keptReason(r.json, 'abs'), 'locked (pipeline-keep: ship run 3)');
 });
 
 test('keep never takes over a ship run\'s keep lock: not by hand, not for another run; the owning run still releases it', () => {
@@ -601,6 +616,149 @@ test('a quarantine left by a killed run is moved back, even in off mode', () => 
   assert.equal(existsSync(join(qDir, 'open.deadrun')), false);
 });
 
+// ---- --only NAME --just-merged: the post-merge removal of ONE worktree ---------------------------------------------------------
+const merged = (w, { minutes = 5, patch = {} } = {}) => {
+  Object.assign(w.prs[0], { mergedAt: iso(Date.now() - minutes * 60e3) }, patch);
+  w.fake.setScript(w.script());
+  utimesSync(join(w.wtPath('done'), 'a.txt'), new Date(), new Date()); // just pulled: a "changed recently" file
+};
+const JM = ['prune', '--only', 'done', '--just-merged'];
+
+test('--just-merged: a PR merged minutes ago with HEAD = its head removes that worktree and only that one; the plain 24h rule is unchanged', { skip: !LINUX && 'process inspection needs /proc' }, () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  const plain = w.cli(['prune', '--only', 'done']);
+  assert.match(w.keptReason(plain.json, 'done'), /^PR #1 merged less than 24h ago$/, 'without --just-merged the wait stays');
+  const all = w.cli(['prune']);
+  assert.match(w.keptReason(all.json, 'done'), /merged less than 24h ago/);
+  assert.ok(existsSync(w.wtPath('done')));
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(slugs(r.json.removed), ['done'], JSON.stringify(r.json.kept));
+  assert.match(r.json.summary, /^worktrees prune --only done --just-merged \(demo, on mode\): removed done #1/);
+  assert.deepEqual(r.json.outside, [], 'no report on the rest');
+  assert.equal(existsSync(w.wtPath('done')), false);
+  for (const slug of ['open', 'nopr', 'local', 'dirty']) assert.ok(existsSync(w.wtPath(slug)), slug);
+  assert.match(w.repo.git(['branch', '--list', 'feat/done']), /feat\/done/, 'branch kept');
+});
+
+test('--just-merged keeps it: closed unmerged, an open PR, no PR, another head, files only here; a missing name is a kept entry, never an error', () => {
+  const w = world();
+  w.setMode('on');
+  merged(w, { patch: { state: 'CLOSED', mergedAt: null } });
+  assert.match(w.keptReason(w.cli(JM).json, 'done'), /closed without merging/);
+  merged(w, { patch: { state: 'MERGED', headRefOid: 'f'.repeat(40) } });
+  assert.match(w.keptReason(w.cli(JM).json, 'done'), /merged less than 24h ago; HEAD is not in the merged PR #1/);
+  for (const [slug, re] of [['open', /^open PR #2/], ['nopr', /^no PR$/], ['dirty', /scratch\.txt/], ['ghost', /no worktree named or at ghost/]]) {
+    const r = w.cli(['prune', '--only', slug, '--just-merged']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(w.keptReason(r.json, slug), re);
+    assert.deepEqual(r.json.removed, []);
+  }
+  assert.equal(w.cli(['prune', '--just-merged']).code, 2, '--just-merged needs --only');
+  for (const slug of ['done', 'dirty', 'open']) assert.ok(existsSync(w.wtPath(slug)), slug);
+});
+
+// A name that is one worktree and, from the caller's folder, a path that is ANOTHER one would be two selections (and two waivers).
+test('--only: a name and a path that point at two different worktrees is ambiguous: nothing is removed, one kept entry says so', { skip: process.platform === 'win32' }, () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  symlinkSync(w.wtPath('local'), join(w.repo.dir, 'done')); // ./done is the worktree 'local'; 'done' is also a worktree name
+  const r = w.cli(JM);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.removed, []);
+  assert.deepEqual(r.json.kept.map((k) => k.slug), ['done']);
+  assert.match(w.keptReason(r.json, 'done'), /^ambiguous: done names more than one worktree \(/);
+  assert.ok(existsSync(w.wtPath('done')) && existsSync(w.wtPath('local')));
+});
+
+test('--just-merged: the calling process standing inside the worktree refuses ("cd out first"); report and off mode remove nothing and say so', () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  const inside = w.cli(JM, { cwd: w.wtPath('done') });
+  assert.equal(inside.code, 0, inside.stderr);
+  assert.match(w.keptReason(inside.json, 'done'), /cd out of the worktree first/);
+  assert.ok(existsSync(w.wtPath('done')));
+  w.setMode('report');
+  const before = w.snapshot();
+  const rep = w.cli(JM);
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.deepEqual(rep.json.removed, []);
+  if (INSPECTS) assert.match(rep.json.summary, /done #1 could be removed, nothing removed \(report mode\)/);
+  assert.deepEqual(w.snapshot(), before);
+  w.setMode('off');
+  const off = w.cli(JM);
+  assert.deepEqual([off.code, off.json.disabled, off.json.kept[0].slug], [0, true, 'done']);
+  assert.ok(existsSync(w.wtPath('done')));
+});
+
+// The test process plays the session (see openSession). The calling session is the one whose env names it.
+const CALLER_ENV = { CLAUDE_CODE_SESSION_ID: SESSION_ID, CLAUDE_PID: String(process.pid) };
+
+test('--just-merged: a session of ANOTHER party open there, or another session\'s recent transcript, keeps it; the caller\'s own session and transcript do not', { skip: !LINUX && 'process inspection needs /proc' }, () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  const { record, transcript } = openSession(w, { cwd: w.wtPath('done'), ageHours: 0.1 }); // recent transcript, session open in the worktree
+  const other = w.cli(JM);
+  assert.match(w.keptReason(other.json, 'done'), /a Claude session is open there now/, 'not the caller: it keeps the worktree');
+  const caller = w.cli(JM, { extraEnv: CALLER_ENV });
+  assert.deepEqual(slugs(caller.json.removed), ['done'], JSON.stringify(caller.json.kept)); // its session record and its recent transcript are left out, here and at the re-inspection
+  const w2 = world();
+  w2.setMode('on');
+  merged(w2);
+  const dir = join(w2.dirs.home, '.claude', 'projects', '-p');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ffffffff-0000-4000-8000-000000000000.jsonl'), `${JSON.stringify({ type: 'user', cwd: w2.wtPath('done') })}\n`);
+  assert.match(w2.keptReason(w2.cli(JM, { extraEnv: CALLER_ENV }).json, 'done'), /a Claude session mentioned it recently/);
+  void record; void transcript;
+});
+
+// Two running processes with one resumed session id share its transcript: the other one may have worked here and moved on.
+test('--just-merged: another live process with the caller\'s session id keeps the shared transcript counting (fail closed)', async () => {
+  const w = world();
+  w.setMode('on');
+  merged(w);
+  const dir = join(w.dirs.home, '.claude', 'projects', '-p');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${SESSION_ID}.jsonl`), [w.wtPath('done'), w.dirs.home].map((cwd) => JSON.stringify({ type: 'user', cwd })).join('\n') + '\n'); // worked in the worktree, then moved back out
+  const { run: runCli } = await import('../pipeline/commands/worktrees.mjs');
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = w.dirs.home; // in-process: transcript and memory lookups must not read the real home (os.homedir() reads USERPROFILE on Windows)
+  process.env.USERPROFILE = w.dirs.home;
+  let r;
+  try {
+    r = await runCli(JM, {
+      cwd: w.repo.dir, env: { ...w.env, CLAUDE_CODE_SESSION_ID: SESSION_ID, CLAUDE_PID: '111' },
+      pruneDeps: {
+        processesInside: () => ({ available: true, pids: [], hidden: 0 }), ancestors: () => [111],
+        liveSessions: () => ({ available: true, sessions: [], unplaced: [], live: [{ pid: 111, sessionId: SESSION_ID }, { pid: 222, sessionId: SESSION_ID }] }),
+      },
+    });
+  } finally {
+    for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  assert.deepEqual(r.output.removed, []);
+  assert.match(w.keptReason(r.output, 'done'), /a Claude session mentioned it recently/);
+  assert.ok(existsSync(w.wtPath('done')));
+});
+
+test('--just-merged: HEAD behind the merged PR head (update-branch / catch-up left it) is removable; HEAD with a local commit the PR lacks is kept', () => {
+  const w = world();
+  w.repo.git(['-C', w.wtPath('done'), 'reset', '-q', '--hard', 'HEAD~1']); // the PR head (done) is now a child of this worktree's HEAD
+  merged(w);
+  const behind = w.cli(JM);
+  assert.equal(behind.code, 0, behind.stderr);
+  if (INSPECTS) assert.deepEqual(slugs(behind.json.wouldRemove), ['done'], JSON.stringify(behind.json.kept));
+  Object.assign(w.prs[2], { mergedAt: iso(Date.now() - 5 * 60e3) }); // feat/local: HEAD is one commit ahead of PR #3
+  w.fake.setScript(w.script());
+  const ahead = w.cli(['prune', '--only', 'local', '--just-merged']);
+  assert.match(w.keptReason(ahead.json, 'local'), /merged less than 24h ago; HEAD is not in the merged PR #3/);
+});
+
 test('holding: lists batches; --purge needs mode: on', () => {
   const w = world();
   const listed = w.cli(['holding']);
@@ -619,6 +777,8 @@ test('holding: lists batches; --purge needs mode: on', () => {
 test('usage errors exit 2', () => {
   const w = world();
   assert.equal(w.cli(['bogus']).code, 2);
+  const newline = w.cli(['prune', '--only', 'a\nb']);
+  assert.equal(newline.code, 2, 'a control character in --only would write two lines of the one-line prune log');
   assert.equal(w.cli(['keep']).code, 2);
   assert.equal(w.cli(['keep', '../x']).code, 2);
 });

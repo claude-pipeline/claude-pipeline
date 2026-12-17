@@ -193,10 +193,12 @@ PR is merged. Asks the user only about hard-stops it cannot infer.
 
 | Agent | model | effort | tools | Role |
 |---|---|---|---|---|
-| implementer | sonnet | (inherit) | Read, Edit, Write, Grep, Glob, Bash | Code + tests, small commits, quick verify; returns summary + `git diff --stat`. No MCP tools (no prod DB). |
+| implementer | sonnet | high | Read, Edit, Write, Grep, Glob, Bash | Code + tests, small commits, quick verify; returns summary + `git diff --stat`. No MCP tools (no prod DB). |
 | verifier | sonnet | (inherit) | Bash, Read, Grep, Glob | Runs verify / smoke; returns per-step pass/fail + error excerpts only. |
 | judge | opus | high | Read, Grep, Glob | Triage every Codex item → ACCEPT / FOLLOW-UP / REJECT + confidence; outputs JSON per schema. |
 | arbiter | fable | high | Read, Grep, Glob | Rules on batched disputes; outputs JSON per schema. |
+
+A subagent on another model than the session does not inherit the session's effort (Claude Code model-config docs), so the implementer (Sonnet, session usually Opus) pins `high` (2026-12-01).
 
 Ship invokes judge/arbiter **without** a `model` parameter. Proof switch for test 6 only
 (`PIPELINE_ARBITER_MODEL_OVERRIDE`) passes an explicit model — documented as a test-only switch.

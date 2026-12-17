@@ -45,6 +45,9 @@ const run = (guard, cmd, files, o = {}) => {
     : evaluateBashForFiles(cmd, { home: '/home/u', env: {}, platform: PLATFORM, realpath: (p) => p, cwd, ...fs, existsSync: fs.pathExists, ...o });
 };
 const GUARDS = ['git', 'files'];
+// A clock that stands still (#1039): the ALLOW tests below judge the reading, not the machine's speed; on a busy machine the real clock passes the 10 s hard wall cap and the guard fails closed. The cap's
+// own fail-closed path is tested with an injected clock in guard-budget.test.mjs.
+const STILL = () => ({ now: () => 5 });
 
 // the shapes of next's own text that read as shell redirections: `>=` inside a string, arrow functions, a template literal
 const NEXT_JS = () => `#!/usr/bin/env node
@@ -87,7 +90,7 @@ test('#352: `false && serve.sh` (exec npm start -> next start, next a node progr
     for (const g of GUARDS) {
       const files = { ...project(g, scripts, NEXT_JS), 'scripts/serve.sh': sh };
       const root = g === 'git' ? GIT_ROOT : PROJ;
-      const r = run(g, `false && ${root}/scripts/serve.sh`, files);
+      const r = run(g, `false && ${root}/scripts/serve.sh`, files, STILL());
       assert.equal(r.decision, 'allow', `${g} ${JSON.stringify(scripts)}: ${r.reason}`);
     }
   }
@@ -148,7 +151,7 @@ test('#352 follow-up: the clean next chain behind the same cd is still allowed b
     for (const g of GUARDS) {
       const root = g === 'git' ? GIT_ROOT : PROJ;
       const files = { ...project(g, { start: 'next start' }, NEXT_JS), 'scripts/serve.sh': `#!/bin/zsh\n${cd}\nexec npm start\n` };
-      const r = run(g, `false && ${root}/scripts/serve.sh`, files);
+      const r = run(g, `false && ${root}/scripts/serve.sh`, files, STILL());
       assert.equal(r.decision, 'allow', `${g}: ${cd} -> ${r.reason}`);
     }
   }

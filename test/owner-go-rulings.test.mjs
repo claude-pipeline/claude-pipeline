@@ -15,10 +15,10 @@ import { assertExit } from './helpers/assert-exit.mjs';
 import { arbiterItem, claudeItem, comment, markerBody, publishedComments, rulingState } from './helpers/rulings-world.mjs';
 import { loadConfig } from '../pipeline/lib/config.mjs';
 import { evaluateOwnerGo, localContentHash, reviewCheck, reviewCompletionCheck } from '../pipeline/lib/finalgate.mjs';
-import { rulingsBlock } from '../pipeline/lib/triage.mjs';
+import { rulingsBlock, rulingsDigest, rulingsRowDigest } from '../pipeline/lib/triage.mjs';
 import { SUPPORTED_STATE_VERSION, addRound, decodeFromComment, emptyState, loadState, saveState } from '../pipeline/lib/state.mjs';
 import { MARKERS, triageComment } from '../pipeline/lib/render.mjs';
-import { withReviewLock } from '../pipeline/lib/review-context.mjs';
+import { canonicalJson, redactRound, sha256, withReviewLock } from '../pipeline/lib/review-context.mjs';
 import { assertPublishedHistory, pastRoundHistoryProblem, readPublished, reviewContentHash } from '../pipeline/lib/review-publish.mjs';
 
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
@@ -226,6 +226,102 @@ const refusal = (r, pattern) => {
   assert.match(r.detail, pattern);
   return r;
 };
+
+// Failure caught: the owner-go path (which re-runs the review-complete check) accepts an Opus round no Fable whole-PR round precedes.
+test('review-complete (owner-go site): a proven Opus round with no earlier Fable whole-PR round is refused', async () => {
+  const w = await checkWorld();
+  Object.assign(w.st.rounds[0], { fableRequired: true, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { 'claude-opus-5-5': 1 } } });
+  saveState(w.repo.dir, w.st);
+  refusal(await w.check(), /Opus review before any Fable whole-PR review/);
+});
+
+// #1458: a fresh checkout restores the REDACTED copy of the review (the outbound scan refused the findings' text). Its rows are stand-ins, so only the row digest review-complete records beside
+// rulingsDigest can show the marker covers it. Catches: the owner's merge refused on such a checkout although nothing changed; and, the other way, a full state passing on the new field.
+const restoredOf = (full) => {
+  const rounds = full.rounds.map((r) => redactRound(r));
+  return { ...full, redacted: true, fullHash: reviewContentHash(full), redactedHash: sha256(canonicalJson(rounds)), rounds };
+};
+const covers = (w, over = {}) => w.published({ state: over.state ?? w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...over.marker } });
+test('review-complete: a full state passes on rulingsDigest, with or without the row digest in the marker; the row digest never lets a mismatching full state pass', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const ok = await w.check(gh(covers(w, { marker: { rowDigest: 'none' } })));
+  assert.equal(ok.ok, true, ok.detail);
+  assert.equal((await w.check(gh(covers(w)))).ok, true, 'a marker that carries both');
+  refusal(await w.check(gh(covers(w, { marker: { digest: 'f'.repeat(64) } }))), /does not carry the current rulings/);
+});
+
+test('review-complete: a restored redacted copy passes on the row digest of a new marker, and is refused as before by a marker without it or with another one', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  saveState(w.repo.dir, restored);
+  const ok = await w.check(gh(covers(w, { state: restored })));
+  assert.equal(ok.ok, true, ok.detail);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { rowDigest: 'none' } }))), /does not carry the current rulings/);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { rowDigest: 'e'.repeat(64) } }))), /does not carry the current rulings/);
+});
+
+// Catches: a checkout that shortens a dismissed item by hand (stand-ins, claimed fullHash) against a PR that holds it in full passing with a Rulings block that shows "(left out)" for text the PR holds,
+// whether the marker is the original one (row digest) or one re-issued from the shortened copy (review-complete then finds the copy "unchanged").
+test('review-complete: a local copy shortened against a state the PR holds in full is refused, on the row digest and on a re-issued marker alike', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const shortened = restoredOf(w.st);
+  saveState(w.repo.dir, shortened);
+  const bound = { stateHash: reviewContentHash(shortened) };
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(w.st), rowDigest: rulingsRowDigest(w.st), ...bound } }))), /holds a different text or stamp than the PR for R1-B1/);
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(shortened), rowDigest: rulingsRowDigest(shortened), ...bound } }))), /holds a different text or stamp than the PR for R1-B1/);
+});
+
+test('review-complete: a restored copy whose stamp differs from the one the PR holds is refused', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  const other = structuredClone(restored);
+  other.rounds[0].items[0].rulingText = 'e'.repeat(64);
+  other.redactedHash = sha256(canonicalJson(other.rounds));
+  saveState(w.repo.dir, other);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { stateHash: reviewContentHash(other) } }))), /holds a different text or stamp than the PR for R1-B1/);
+});
+
+// Catches: `file` is a free-text key, so a copy that keeps the file path but replaces the title and reason projects like the published item, and a re-issued marker then shows rows the PR does not hold.
+test('review-complete: a local item that keeps its file path but has another title and reason than the PR holds is refused', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const edited = structuredClone(w.st);
+  Object.assign(edited.rounds[0].items[0], { title: '(left out)' });
+  edited.rounds[0].items[0].final.reason = '(left out)';
+  Object.assign(edited, { redacted: true, fullHash: reviewContentHash(w.st), redactedHash: sha256(canonicalJson(edited.rounds)) });
+  saveState(w.repo.dir, edited);
+  assert.notEqual(edited.rounds[0].items[0].file, '(left out)', 'the file path is kept');
+  refusal(await w.check(gh(w.published({ state: w.st, marker: { digest: rulingsDigest(edited), rowDigest: rulingsRowDigest(edited), stateHash: reviewContentHash(edited) } }))), /holds a different text or stamp than the PR for R1-B1/);
+});
+
+// Catches: a restored stamped copy whose stand-in title was rewritten (redactedHash recomputed, fullHash kept) passing with a re-issued marker that shows the rewritten rows; the genuine full-text checkout must still pass.
+test('review-complete: a local item with text that does not hash to the stamp the PR holds is refused; the genuine full checkout passes', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const restored = restoredOf(w.st);
+  const rewritten = structuredClone(restored);
+  rewritten.rounds[0].items[0].title = 'a rewritten title';
+  rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
+  saveState(w.repo.dir, rewritten);
+  refusal(await w.check(gh(covers(w, { state: restored, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), /holds a different text or stamp than the PR for R1-B1/);
+  saveState(w.repo.dir, w.st);
+  const ok = await w.check(gh(covers(w, { state: restored })));
+  assert.equal(ok.ok, true, ok.detail);
+});
+
+// Catches: a copy published before stamps existed (stand-ins, no stamp) whose stand-in title was rewritten locally (redactedHash recomputed, fullHash kept) passing with a re-issued marker; the genuine full checkout passes.
+test('review-complete: a local item with text against an unstamped redacted copy passes only when the local rounds are the full state it was made from', async () => {
+  const w = await checkWorld({ items: [claudeItem()] });
+  const legacy = restoredOf(w.st);
+  delete legacy.rounds[0].items[0].rulingText;
+  legacy.redactedHash = sha256(canonicalJson(legacy.rounds));
+  const rewritten = structuredClone(legacy);
+  rewritten.rounds[0].items[0].title = 'a rewritten title';
+  rewritten.redactedHash = sha256(canonicalJson(rewritten.rounds));
+  saveState(w.repo.dir, rewritten);
+  refusal(await w.check(gh(covers(w, { state: legacy, marker: { digest: rulingsDigest(rewritten), rowDigest: rulingsRowDigest(rewritten), stateHash: reviewContentHash(rewritten) } }))), /holds a different text or stamp than the PR for R1-B1/);
+  saveState(w.repo.dir, w.st);
+  const ok = await w.check(gh(covers(w, { state: legacy })));
+  assert.equal(ok.ok, true, ok.detail);
+});
 
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });

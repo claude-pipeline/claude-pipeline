@@ -28,9 +28,9 @@ export function rulingState({ hash, items = [], pr = 12, repo = 'acme/widgets', 
 }
 
 export const comment = (id, body, { login = 'me', at = '2026-11-05T10:00:00Z', updated = at } = {}) => ({ id, body, user: { login }, created_at: at, updated_at: updated });
-export const markerBody = ({ contentHash, head, base: b = '9'.repeat(40), digest = 'none', rounds = 1, stateHash = 'none', substituteDigest: subDigest = 'none', substitute = null, codexModel = 'gpt-x' }) => {
+export const markerBody = ({ contentHash, head, base: b = '9'.repeat(40), digest = 'none', rowDigest = 'none', rounds = 1, stateHash = 'none', substituteDigest: subDigest = 'none', substitute = null, codexModel = 'gpt-x' }) => {
   // stateHash: the review state the marker was issued for (review-complete writes it); 'none' = a marker from before the field (omitted).
-  const rec = { contentHash, base: b, head, rounds, codexModel, modelProofDigest: null, ...(digest !== 'none' ? { rulingsDigest: digest } : {}), ...(stateHash !== 'none' ? { stateHash } : {}), ...(subDigest !== 'none' ? { substitute, substituteDigest: subDigest } : {}) };
+  const rec = { contentHash, base: b, head, rounds, codexModel, modelProofDigest: null, ...(digest !== 'none' ? { rulingsDigest: digest } : {}), ...(rowDigest !== 'none' ? { rulingsRowDigest: rowDigest } : {}), ...(stateHash !== 'none' ? { stateHash } : {}), ...(subDigest !== 'none' ? { substitute, substituteDigest: subDigest } : {}) };
   return `${REVIEW_COMPLETE_MARKER}\nReview complete.\n\`\`\`json\n${JSON.stringify(rec)}\n\`\`\`\n`;
 };
 // What a finished review leaves on the PR: the triage comment with `state` and the marker for `hash` carrying the state's rulings digest (override with `marker`).

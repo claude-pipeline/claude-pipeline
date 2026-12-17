@@ -35,7 +35,8 @@ export const meta = {
     '  Refuses inside Claude Code (run it in your own terminal) unless --check or PIPELINE_ADMIN=1.',
     'pipeline update --scheduled [--claude-home DIR] [--json]',
     '  What the unattended auto-update job runs (also refused inside Claude Code): nothing when current (silent); when behind, downloads',
-    '  main and installs it only if no review is live (the installer decides under its lock: --require-no-live-reviews) and the',
+    '  main and installs it only if no pipeline command or detached job is running right then (a session between steps does not wait the update;',
+    '  the installer decides under its lock: --require-no-live-reviews) and the',
     '  install is still the one it looked at (--expect-installed). A modified, incomplete, ahead or diverged install is never touched:',
     '  the owner is told once per (reason, main sha) with the exact command. Also writes <home>/.claude/pipeline-state/update-status.json.',
     '  One compact JSON line per run; exit 0 current / updated / deferred by a live review / paused, 1 failed.',
@@ -283,7 +284,7 @@ async function performUpdate({ home, main, before, relation, env, say, expectIns
       // Only 'live' is about a review; the others keep the installer's own message.
       const deferReason = ['live', 'deadline', 'admission-busy'].includes(install.json.reason) ? install.json.reason : 'live';
       const why = typeof install.json.message === 'string' ? install.json.message.slice(0, 300) : '';
-      const message = deferReason === 'live' ? `a review is live, so the update waits (${live.length} live)`
+      const message = deferReason === 'live' ? `a pipeline step or job is running, so the update waits (${live.length} running)`
         : `${why || (deferReason === 'deadline' ? 'the live-work scan did not finish before its deadline' : 'another update or a review start holds admission')}, so the update waits (${deferReason})`;
       return fail('deferred', message, { deferred: true, live, deferReason });
     }

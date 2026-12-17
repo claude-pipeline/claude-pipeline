@@ -2,7 +2,7 @@
 // would put it in a PR or issue text is refused, including text built at run time and body files written on the same line.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateGitCommand, RUN_MARKER_TEXTS, STATE_MARKER_TEXT, TRIAGE_MARKER_TEXT } from '../pipeline/hooks/lib/git-policy.mjs';
@@ -119,6 +119,8 @@ test('Codex review of 4c595df: gh api writes with escaped markers, run-time fiel
 test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replaced GraphQL input, run-time endpoint, \\u{..} escapes', () => {
   writeFileSync(join(dir, 'request.json'), '{"query":"query { viewer { login } }"}');
   writeFileSync(join(dir, 'forged.json'), '{"query":"mutation { addComment(input: {subjectId: \\"X\\", body: \\"hi\\"}) { clientMutationId } }"}');
+  // (#663: an input file the line replaces is judged on the text it will hold: a copy holding the marker is refused, a clean copy passes like the file itself)
+  writeFileSync(join(dir, 'forged-marker.json'), `{"query":"mutation { addComment(input: {subjectId: \\"X\\", body: \\"${MARKER}\\"}) { clientMutationId } }"}`);
   for (const command of [
     'gh api graphql -f query="mutation { addComment(input:{subjectId:\\"X\\",body:\\"$BODY\\"}) { clientMutationId } }"',
     'gh api graphql -f query="mutation($b: String!) { addComment(input:{subjectId:\\"X\\",body:$b}) { clientMutationId } }" -f b=hi',
@@ -132,7 +134,7 @@ test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replace
     // (security review of 27f228c: a spelling outside an exact list (-f=V) next to a literal decoy; a word the guard expanded)
     "gh api graphql -f=query=query{viewer{login}}$X --raw-field='query=query{viewer{login}}$X'",
     "Y=1; gh api graphql -f query='query($o: String!) { repository(owner:$o, name:\"x\") { id } }' -f o=$Y",
-    'cp forged.json request.json && gh api graphql --input request.json',
+    'cp forged-marker.json request.json && gh api graphql --input request.json',
     'gh api "$EP" -f body="$B"',
     'gh api "$EP" --input -',
     "gh api graphql -f query='mutation { addComment(input: {subjectId: \"X\", body: \"claude-pipeline\\u{3a}review-complete\"}) { clientMutationId } }'",
@@ -144,6 +146,7 @@ test('Codex recheck + security review of ee9899f: double-quoted GraphQL, replace
     "gh api graphql -f 'query=query($o: String!) { repository(owner:$o, name:\"x\") { id } }' -f o=acme",
     'gh api graphql --input request.json',
     'gh api "$EP" -F body=@plain.md',
+    'cp forged.json request.json && gh api graphql --input request.json',
   ]) assert.equal(decide(command), 'allow', command);
 });
 
@@ -216,4 +219,173 @@ test('Phase 3b: editing or deleting an existing comment by hand is refused', () 
     'gh api repos/acme/app/issues/7/comments -f body=x']) {
     assert.equal(decide(cmd), 'allow', cmd);
   }
+});
+
+// #663: a body file the line writes itself (a quoted heredoc, `cat > F <<'EOF'`) before the gh command that posts it. The text is known
+// from the line, so it is judged; the old refusal ("may be written earlier on this line") stopped the plain, safe way to write a body.
+// (a relative name, judged against the test's cwd `dir` on every platform: a POSIX absolute path such as /tmp/x is not provably one file for
+// Git Bash and for path.resolve on Windows, so the guard rightly refuses it there)
+const BF = 'ew-663-body.md';
+const heredoc = (text, q = "'") => `cat > ${BF} <<${q}EOF${q}\n${text}\nEOF\n`;
+const GH_SITES = [
+  (f) => `gh issue create -R o/r --title t --body-file ${f}`,
+  (f) => `gh pr comment 5 --body-file ${f}`,
+  (f) => `gh pr create -R o/r --title t -F ${f}`,
+  (f) => `gh api repos/o/r/issues/5/comments --input ${f}`,
+  (f) => `gh api repos/o/r/issues/5/comments -F body=@${f}`,
+];
+
+test('#663: a body file written by a quoted heredoc earlier on the line is allowed when its text is clean', () => {
+  // catches: the guard refusing every `cat > F <<'EOF' ... EOF` then `gh ... --body-file F`, so agents cannot post a multi-line body
+  for (const site of GH_SITES) assert.equal(decide(heredoc('some text\nmore text') + site(BF)), 'allow', site(BF));
+  // (also when the file is written by printf, and chained with &&)
+  assert.equal(decide(`printf 'plain body' > ${BF} && gh pr comment 5 --body-file ${BF}`), 'allow');
+});
+
+test('#1335: a body file written by an unquoted heredoc with nothing to expand is read as written', () => {
+  // catches: refusing `cat > F <<EOF ... EOF` then `gh ... --body-file F` only because the delimiter is not quoted, though a body without
+  // `$`, a backtick or a backslash reaches the file exactly as typed (so the agent had to rewrite an ordinary body with a quoted delimiter)
+  for (const site of GH_SITES) assert.equal(decide(heredoc('some text\nmore text - a (list), 50% done', '') + site(BF)), 'allow', site(BF));
+  // (and it is READ, not waved through: a refused pipeline marker in the plain unquoted body still refuses)
+  for (const body of [MARKER, '<!-- claude-pipeline:triage v1 -->', `intro\n${MARKER}\nend`]) {
+    for (const site of GH_SITES) assert.equal(decide(heredoc(body, '') + site(BF)), 'deny', `${body} | ${site(BF)}`);
+  }
+});
+
+test('#1335: a marker split between a printf prefix and a plain unquoted heredoc append is found only by reading the reconstructed file', () => {
+  // catches: the unquoted-heredoc append being skipped when the body file is rebuilt (the whole marker is on no line of the command, so only the
+  // reconstructed file text holds it): a marker posted unseen. The harmless suffix is the allow control: the same shape is not refused for itself
+  const split = (suffix) => `printf 'claude-pipeline:review-' > ${BF}\ncat >> ${BF} <<EOF\n${suffix}\nEOF\n`;
+  for (const site of GH_SITES) {
+    assert.equal(decide(split('complete') + site(BF)), 'deny', `marker split | ${site(BF)}`);
+    assert.equal(decide(split('finished') + site(BF)), 'allow', `harmless suffix | ${site(BF)}`);
+  }
+});
+
+test('#1335: an unquoted heredoc body that the shell would expand keeps the body file unreadable', () => {
+  // catches: the relaxed rule reading a body whose `$(...)`, `$VAR`, backtick or backslash makes the shell write other text than the guard sees
+  // (a marker built by the expansion would then be posted unseen)
+  for (const body of ['hi $(date)', 'hi $USER', 'hi ${USER}', 'hi `date`', 'a \\$b', 'tail \\', 'plain\nsecond line $X\nthird']) {
+    for (const site of GH_SITES) assert.equal(decide(heredoc(body, '') + site(BF)), 'deny', `${body} | ${site(BF)}`);
+  }
+  // (one plain and one expanding unquoted heredoc on the line: the expanding one decides)
+  assert.equal(decide(`cat > other.md <<EOF\nhi $USER\nEOF\n${heredoc('plain', '')}gh pr comment 5 --body-file ${BF}`), 'deny');
+});
+
+test('#1421: an expanding heredoc that runs only AFTER the gh read does not make the body file unreadable', () => {
+  // catches: a later diagnostic `cat <<END ... $USER ... END` (stdout only, after the post) refusing an ordinary body file written by a plain heredoc and posted
+  // before it, so the agent had to drop the diagnostic or rewrite the body for nothing
+  const gh = 'gh pr comment 5 --body-file ' + BF;
+  const later = 'cat <<END\nPosted by $USER\nEND\n';
+  assert.equal(decide(heredoc('notes', '') + gh + '\n' + later), 'allow', 'newline');
+  assert.equal(decide(heredoc('notes', '') + gh + '; ' + later), 'allow', ';');
+  assert.equal(decide(heredoc('notes', '') + gh + ' && ' + later), 'allow', '&&');
+  // (#1421 R2: a diagnostic on the right of `||` starts only after gh has exited, so it cannot change the body gh read)
+  assert.equal(decide(heredoc('notes', '') + gh + ' || cat >&2 <<END\nComment failed for $USER\nEND\n'), 'allow', '||');
+  // catches: skipping the body-file read whenever a later heredoc is present: a marker split over a printf and a plain heredoc append is on no line of the command,
+  // so only the rebuilt file holds it (the harmless suffix is the allow control)
+  const split = (suffix) => `printf 'claude-pipeline:review-' > ${BF}\ncat >> ${BF} <<EOF\n${suffix}\nEOF\n`;
+  assert.equal(decide(split('complete') + gh + '\n' + later), 'deny', 'split marker, later heredoc');
+  assert.equal(decide(split('finished') + gh + '\n' + later), 'allow', 'harmless suffix, later heredoc');
+});
+
+test('#1421: an expanding heredoc that can run BEFORE the gh read keeps the body file unreadable', () => {
+  const gh = 'gh pr comment 5 --body-file ' + BF;
+  const expanding = 'cat > ' + BF + ' <<END\nhi $USER\nEND\n';
+  // catches: only the heredocs after gh being skipped by position text: one before it (alone, or after a plain write) writes text the shell expands
+  assert.equal(decide(expanding + gh), 'deny', 'before gh');
+  assert.equal(decide(heredoc('plain', '') + expanding + gh), 'deny', 'plain write, then an expanding rewrite, then gh');
+  // catches: the same command order read as straight-line inside a loop, where the later write of one pass is read by the next pass's gh
+  assert.equal(decide(heredoc('plain') + 'for i in 1 2; do ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\ndone\n'), 'deny', 'loop');
+  assert.equal(decide(heredoc('plain') + 'while true; do ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\ndone\n'), 'deny', 'while loop');
+  // catches: a later expanding rewrite that is a background job, a pipeline stage with gh, or in a group with it (their order is not provable)
+  assert.equal(decide(heredoc('plain') + gh + ' &\ncat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'gh in the background');
+  assert.equal(decide(heredoc('plain') + gh + ' | cat <<END\n$USER\nEND\n'), 'deny', 'pipeline with gh');
+  assert.equal(decide(heredoc('plain') + '{ ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n} &\n'), 'deny', 'backgrounded group');
+  assert.equal(decide(heredoc('plain') + '( ' + gh + '; cat > ' + BF + ' <<END\n$USER\nEND\n)\n'), 'deny', 'subshell');
+  // catches: reading `||` as proof of order in both directions: an expanding rewrite on the left of `||` runs before gh, so it still refuses
+  assert.equal(decide(heredoc('plain', '') + 'cat > ' + BF + ' <<END || true\nhi $USER\nEND\n' + gh), 'deny', 'expanding write with || true, then gh');
+  assert.equal(decide(heredoc('plain', '') + 'false || cat > ' + BF + ' <<END\n$USER\nEND\n' + gh), 'deny', '|| write before gh');
+  // catches: a heredoc on a group closer or on `fi` / `esac` (the shell feeds it to the whole group before its commands run, but the parser lists it after gh)
+  assert.equal(decide('{ cat > ' + BF + '; ' + gh + '; } <<END\n$USER\nEND\n'), 'deny', 'heredoc on a group closer');
+  assert.equal(decide('if true; then cat > ' + BF + '; ' + gh + '; fi <<END\n$USER\nEND\n'), 'deny', 'heredoc on fi');
+  // catches: a multi-command group in the stage after gh (its `;` hides the shared pipeline), and gh in a group that is an earlier stage
+  assert.equal(decide(heredoc('plain') + gh + ' | { true; cat > ' + BF + ' <<END\n$USER\nEND\n}\n'), 'deny', 'later pipe stage group');
+  assert.equal(decide(heredoc('plain') + '{ ' + gh + '; true; } | cat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'gh in an earlier pipe stage group');
+  // catches: a function that rewrites the file and is called before gh (its body sits after the call in the text, or before it: both refused)
+  assert.equal(decide(heredoc('plain') + 'f() {\ncat > ' + BF + ' <<END\n$USER\nEND\n}\nf\n' + gh + '\n'), 'deny', 'function called before gh');
+  // catches: gh judged inside a nested frame (sh -c / eval), where the line's later heredocs are not ordered against it
+  assert.equal(decide(heredoc('plain') + 'sh -c "' + gh + '"\ncat > ' + BF + ' <<END\n$USER\nEND\n'), 'deny', 'sh -c');
+});
+
+test('#663: a body file written earlier on the line is still refused when its text may hold a marker or cannot be known', () => {
+  const marked = [
+    heredoc(MARKER), // (the text holds the review-complete marker)
+    heredoc('<!-- claude-pipeline:triage v1 -->'), // (the triage marker)
+    `printf '${MARKER}' > ${BF}\n`, // (printf before it)
+    `printf 'claude-pipeline:review-' > ${BF}\nprintf 'complete' >> ${BF}\n`, // (a marker split over an append)
+    heredoc('plain') + `printf '${MARKER}' >> ${BF} &\n`, // (a backgrounded append with a marker)
+    heredoc('plain') + `printf '${MARKER}' >> ${BF}\n`, // (an appending write with a marker)
+  ];
+  const unknown = [
+    heredoc('hi $(date)', ''), // (an unquoted heredoc: the shell fills in the text)
+    heredoc('hi $USER', ''),
+    `eval "$BUILD"\n${heredoc('plain')}`.replace(`cat > ${BF}`, `cat > ${BF}.other`), // (an eval that may write the file; the heredoc names another file)
+    `somecmd --out ${BF}\n`, // (a program the guard does not model, handed the file name)
+    `${heredoc('plain')}eval "$BUILD"\n`, // (an eval between the write and the post may rewrite the file)
+  ];
+  for (const w of [...marked, ...unknown]) {
+    for (const site of GH_SITES) assert.equal(decide(w + site(BF)), 'deny', `${w} | ${site(BF)}`);
+  }
+});
+
+test('#663: a marker written to the body file AFTER the gh command is not what is posted', () => {
+  // catches: over-refusing a later write (the body is read before it exists), which would keep the old refusal for ordinary chains
+  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\nprintf '${MARKER}' >> ${BF}`), 'deny'); // (the marker is on the line itself: refused as any marker text)
+  // (a marker-free command line that copies a marked file over the body AFTER the post: only a later write counted among the body's candidates would refuse it)
+  assert.equal(decide(`${heredoc('plain')}gh pr comment 5 --body-file ${BF}\ncp marked.md ${BF}`), 'allow');
+});
+
+test('#663: an existing clean body file is still posted after an unrelated command or a write that may be skipped', () => {
+  // catches: refusing a file that is on disk because an unmodelled command (`git push`) or an optional (&&) write precedes the post
+  mkdirSync(join(dir, 'out'), { recursive: true });
+  writeFileSync(join(dir, 'out', 'body.md'), 'earlier post\n');
+  assert.equal(decide('git push -u origin agent/x && gh pr create --title t --body-file plain.md'), 'allow');
+  assert.equal(decide('uname -s && gh pr comment 5 --body-file plain.md'), 'allow');
+  assert.equal(decide("mkdir -p out && cat > out/body.md <<'EOF'\nfresh text\nEOF\ngh pr comment 5 --body-file out/body.md"), 'allow');
+  assert.equal(decide("mkdir -p out && cat > out/body.md <<'EOF'\nfresh text\nEOF\ngh api repos/o/r/issues/5/comments --input out/body.md"), 'allow');
+  // (and a marker in that optional write is still refused)
+  assert.equal(decide(`mkdir -p out && cat > out/body.md <<'EOF'\n${MARKER}\nEOF\ngh pr comment 5 --body-file out/body.md`), 'deny');
+});
+
+test('#663: each text a request file may hold must name a non-main branch for a contents write', () => {
+  // catches: a branch named by one possible payload of a file written twice authorizing the other (which has none, so GitHub commits to the default branch)
+  const put = (f) => `gh api -X PUT repos/o/r/contents/x --input ${f}`;
+  const write = (body) => `cat > req663.json <<'EOF'\n${body}\nEOF\n`;
+  const withBranch = '{"message":"m","content":"eA==","branch":"feature"}';
+  const without = '{"message":"m","content":"eA=="}';
+  assert.equal(decide(write(withBranch) + write(without) + put('req663.json')), 'deny');
+  assert.equal(decide(write(without) + write(withBranch) + put('req663.json')), 'deny');
+  assert.equal(decide(write(withBranch) + put('req663.json')), 'allow');
+});
+
+test('#663: with --input a -f branch field is only a query parameter, the body decides the branch', () => {
+  // catches: `--input req.json -f branch=feature` allowed while the file body says "branch":"main" (gh sends the body, the field goes to the query string)
+  const write = (body) => `cat > req663.json <<'EOF'\n${body}\nEOF\n`;
+  const put = (extra) => `gh api -X PUT repos/o/r/contents/x --input req663.json ${extra}`;
+  const toMain = '{"message":"m","content":"eA==","branch":"main"}';
+  const without = '{"message":"m","content":"eA=="}';
+  const toFeature = '{"message":"m","content":"eA==","branch":"feature"}';
+  assert.equal(decide(write(toMain) + put('-f branch=feature')), 'deny');
+  assert.equal(decide(write(toMain) + put('-F branch=feature')), 'deny');
+  assert.equal(decide(write(without) + put('-f branch=feature')), 'deny');
+  assert.equal(decide(write(toFeature) + put('-f branch=feature')), 'allow');
+});
+
+test('#663: with --input from stdin or an unreadable file, a -f branch field cannot name the branch', () => {
+  // catches: `--input - -f branch=feature` (or a missing input file) allowed while the hidden body picks the default branch (the field is only a query parameter)
+  const put = (input) => `gh api -X PUT repos/o/r/contents/x --input ${input} -f branch=feature`;
+  assert.equal(decide(put('-')), 'deny');
+  assert.equal(decide(put('/tmp/ew-663-missing/none.json')), 'deny');
+  assert.equal(decide(`gh api -X PUT repos/o/r/contents/x --input - -F branch=feature`), 'deny');
 });

@@ -17,6 +17,7 @@ import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { simpleCommands, startupFilesOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
 
 function fakeFs(root, files, dirs = []) {
   const abs = (p) => resolve(root, p);
@@ -65,6 +66,14 @@ const allowBoth = (command, spec, o) => {
   const r = both(command, spec, o);
   assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
   assert.equal(r.files.decision, 'allow', `files: ${command} -> ${r.files.reason}`);
+};
+
+// refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): the files guard refuses a line whose eval / source text comes from a command that is no known env tool; guard-git still allows it.
+const refusedBy807 = (command, spec, o) => {
+  const r = both(command, spec, o);
+  assert.equal(r.git.decision, 'allow', `git: ${command} -> ${r.git.reason}`);
+  assert.equal(r.files.decision, 'deny', `files: ${command}`);
+  assert.match(r.files.reason ?? '', /live database:/, command);
 };
 
 const SPEC = { 'f.sh': 'bad', 'ok.sh': 'ok', 'x.sh': 'ok', 'f.txt': 'bad' };
@@ -183,11 +192,13 @@ test('C: the real-home verdict is computed once per evaluation (many shells, one
 test('D: regex and sed programs quoted in a producer are not candidate scripts', () => {
   for (const c of [
     'eval "$(supabase status -o env | grep -E \'^(API_URL|SERVICE_ROLE_KEY)=\')"',
+  ]) allowBoth(c, SPEC);
+  for (const c of [
     "source <(grep -E '^(A|B)=' .env.local | head -1)",
     "source <(grep X .env | sed 's/^/export /')",
     'source <(sed -n "/^DIR=/,/^}/p" ok.sh | sed "s|a|b|")',
     "eval $(grep '^[A-Z_]*=' .env | cut -d: -f2-)",
-  ]) allowBoth(c, SPEC);
+  ]) refusedBy807(c, SPEC);
 });
 
 test('D: a file operand of a computed producer is still judged; an unquoted unresolvable pattern is still refused', () => {
@@ -220,7 +231,7 @@ test('D: producers that read files nobody names are unknown; quoted patterns of 
   denyBoth("sed -e p 'f*.sh' | sh", SPEC);
   denyBoth("eval \"$(grep -h '' --include='*.sh' f.sh)\"", SPEC);
   // without a guarded word on the line an unbounded producer alone is fine
-  allowBoth("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
+  refusedBy807("eval \"$(find . -name '*.sh' | head -1)\"", { 'ok.sh': 'ok' });
 });
 
 // ---- E: arithmetic expansion ----------------------------------------------------------------------------------------------------
@@ -377,18 +388,11 @@ test('I: a helper named from the script\'s own directory (or by names the line s
 test('J: an unknown psql line is refused only with protected text around, also when a startup file cannot be followed', () => {
   const env = { env: { HOME: '/home/u', ZDOTDIR: '/home/u' } };
   const spec = { '/home/u/.zshenv': 'source "$(echo x)"\n' }; // (a sourced file that cannot be followed: every name is unknown)
-  const run = (cmd) => files(cmd, fakeFs(PROJ, spec, DIRS), env);
-  for (const sql of ["select ':x'", 'select \'{"a":null}\'::jsonb', "insert into t values ('{\"k\":\"v\"}')"]) {
-    assert.equal(run(`psql -c "${sql.replaceAll('"', '\\"')}"`).decision, 'allow', sql);
-    assert.equal(run(`psql -c "${sql.replaceAll('"', '\\"')}; select '/home/u/.claude/settings.json'"`).decision, 'deny', `${sql} + protected`);
-  }
-  // (R5 regression: the protected set grew by pipeline-state/codex, .codex/sessions and .codex, and the reruns per assumed directory went past the allowance, refusing the harmless line;
-  // text naming the Codex session logs is still refused, for that text and not for the allowance)
-  const harmless = run('psql -c "select \':x\'"');
-  assert.equal(harmless.decision, 'allow', harmless.reason);
-  const codexLog = run('psql -c "select \':x\'; select \'/home/u/.codex/sessions/x.jsonl\'"');
-  assert.equal(codexLog.decision, 'deny');
-  assert.doesNotMatch(codexLog.reason, /too many commands run/);
+  const run = (cmd) => files(cmd, fakeFs(PROJ, spec, DIRS), { ...env, now: () => 5 });
+  // (#262 B1b: the psql line itself is refused by the live-database guard now, so the unknown line is read from a sqlite3 meta-command; the psql scanner's unknown line is asserted at the scanner entry point)
+  assert.match(sqlShellEscapes("select ':x'", { family: 'psql' }).join('\n'), /SQL_UNKNOWN_SHELL_LINE/);
+  assert.match(run(`psql -c "select ':x'"`).reason ?? '', /live database:/);
+  // (the end-to-end half of this test, the unknown line refused only with protected text around, needed a psql line: a psql line is now refused by the live-database guard whatever it holds, #262)
 });
 
 // Why (commit review of I and J): the value a word has when the shell runs is the one assigned before it, once; and the SQL placeholder must not be a name a command can set.
@@ -463,6 +467,26 @@ test('7a: a per-command `PATH=x cmd` prefix is not a second assignment of $PATH 
     'cd /work/repo && mkdir -p .codex && printf x | PATH="$HOME/.local/bin:$PATH" codex exec hi']) {
     assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   }
+  // #678: each prefix reads the outer $PATH, so two of them on one line (`&&` or `;`) are no second assignment either (refused as "$PATH is assigned more than once")
+  for (const sep of ['&&', ';']) {
+    const cmd = `PATH=/opt/homebrew/bin:$PATH gh pr view 1 ${sep} PATH=/opt/homebrew/bin:$PATH gh pr checks 1`;
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
+  // R1-B2: one command with two prefixes of the same name reads the earlier one in zsh (`PATH=./tools:$PATH PATH=$PATH gh …` runs ./tools/gh): the name is unsure, alone or next to the allowed single prefix
+  for (const cmd of ['PATH=./tools:$PATH PATH=$PATH gh pr checks 1', 'PATH=$PATH gh pr view 1 && PATH=./tools:$PATH PATH=$PATH gh pr checks 1']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  // #1503: the same two assignments as a line of their own run left to right too (`./tools` stays first on PATH, so `gh` is ./tools/gh): the lookup was given only the last value, `$PATH`, and allowed it;
+  // it now reads the earlier one as `PATH=./tools:$PATH; PATH=$PATH; gh …` is read (refused when tools/gh exists, as a single bare `PATH=./tools:$PATH; gh …` is)
+  const withTool = fakeFs(GIT_ROOT, { 'tools/gh': '#!/bin/sh\n' }, [...DIRS, 'tools']);
+  for (const cmd of ['PATH=./tools:$PATH PATH=$PATH; gh pr checks 1', 'PATH=./tools:$PATH; PATH=$PATH; gh pr checks 1']) assert.equal(gitOf(cmd, withTool).decision, 'deny', cmd);
+  assert.equal(gitOf('PATH=/opt/homebrew/bin:$PATH; gh pr checks 1', withTool).decision, 'allow');
+  // R1-B3 (failure caught: the earlier values were kept on a plain object, so a repeated name that is an Object.prototype key threw and the line was "too complex to verify")
+  for (const cmd of ['constructor=a constructor=b; echo ok', 'toString=a toString=b', '__proto__=a __proto__=b; echo ok']) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  // (a prefix that persists, a bare assignment and an argv read still count next to a second prefix)
+  for (const cmd of ['PATH=/x:$PATH export Y; PATH=/y:$PATH gh pr view 1', 'PATH=/x:$PATH; PATH=/y:$PATH gh pr view 1 && echo $PATH | sh', 'PATH=/y:$PATH gh pr view 1 && PATH=/z:$PATH eval "$PATH"']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
   // deny controls: two real assignments still make it unknown where it is read, a prefix on a command that evaluates words here (or on a line that
   // defines a function) still counts, and a prefix PATH does not hide a push
   for (const cmd of ['PATH=/x; PATH=/y; echo $PATH | sh', 'F=a; F=b; bash $F', 'cd /work/repo && F=run.sh eval "bash $F"', 'f() { echo; }; cd /work/repo && PATH=/x:$PATH gh pr view 1']) {
@@ -499,6 +523,28 @@ test('11: `while read p` in a pipe stage binds p once, like `while read pid a b`
   for (const cmd of ['read f; echo hi | sh -c $f', 'f=a; ls | while read f; do ps -p $f; done; bash $f', 'ls | while read -p x f; do ps -p $f; done']) assert.equal(gitOf(cmd).decision, 'deny', cmd);
 });
 
+// #682 / #677: failure caught = everyday loop lines refused as "$p is unsure" because ANY non-reader command on the line (cd, true, awk before the loop, sleep, sort, a read-only gh) kept the loop read at count two.
+test('#682: a loop read stays data beside commands that cannot receive or run what a reader prints; a later stage, a substitution or a shell still keeps it unknown', () => {
+  for (const cmd of [
+    'cd /work/repo && pgrep -f next | while read p; do ps -p $p; done',
+    'lsof -ti :4000 | while read p; do kill $p 2>/dev/null || true; done',
+    "ps aux | grep next | awk '{print $2}' | while read p; do kill $p; done",
+    'pgrep -f next | sort -u | while read p; do ps -p $p; done',
+    'pgrep -f next | while read p; do kill $p; sleep 1; done',
+    // #677: a literal read-only gh pair takes the value as a later argument only
+    'while read -r pr; do gh pr view "$pr" --json title; done < prs.txt',
+    'while read -r n; do gh issue view "$n" --json state; gh run list --limit 3; done < ids.txt',
+  ]) assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  // deny twins: a stage after a reader, a substitution, a shell / xargs / eval, a program by path, and a gh command that picks its own command from the value
+  for (const body of ['echo "$f" | sh', 'echo $(sh -c "$f")', './ps -p $f', 'ps -p $f | awk "{system(1)}"', 'gh api "$f"', 'gh "$f" view', 'gh alias set x "$f"', 'gh pr checkout "$f"', 'gh pr view $f | sh']) {
+    const cmd = `while read f; do ${body}; done < list`;
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  for (const cmd of ['while read f; do ps -p $f; done < list | sh', 'while read f; do ps -p $f; done < list | sort | sh', 'while read f; do ps -p $f; done < list | sort | xargs rm', 'ls | while read -p x f; do ps -p $f; done', 'echo x | sh; pgrep a | while read f; do ps -p $f; done']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+});
+
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {
   const opts = fakeFs(GIT_ROOT, { '/lit/x.md': 'plain\n' }, DIRS);
   for (const cmd of ['gh issue create -R o/r --title "cost +\\$0.29" --body-file /lit/x.md', 'gh issue comment 1 -R o/r --body "saw \\`sh x.sh\\` refused"']) {
@@ -510,4 +556,32 @@ test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal t
     "gh issue comment 1 -R o/r --body '$X' --title \"$X\"", 'gh issue create -R o/r --title "t" --body-file "/lit/$X.md"']) {
     assert.equal(gitOf(cmd, opts).decision, 'deny', cmd);
   }
+});
+
+// #860: a log-file redirect before and after an xargs that reads a file list and runs a literal program is not a program the line hides (a false refusal would stop the owner's `xargs -n1 node --check` syntax sweep)
+test('#860: echo >> log; xargs -n1 node --check < files.txt; echo >> log is allowed', () => {
+  allowBoth('echo checking >> run.log; xargs -n1 node --check < files.txt; echo done >> run.log', SPEC);
+});
+
+// #746: five harmless shapes the owner had to run by hand (2026-11-17 / 11-20). They are allowed on main today; this pins them, each with a deny twin of the same shape aimed at a protected path (the
+// files guard: a write under the config folder). Failure caught: a rule that refuses a script because it holds `cd` + `perl -e 'alarm N; exec ...'`, a `-m venv`, `make -C`, or a `requirements.txt` word, instead of
+// judging what they write, would stop these everyday commands again; and a lift that let the same shape through to a protected path would be a bypass.
+test('#746: zsh script with cd + perl alarm/exec, python3.11 -m venv, make -C, requirements.txt, a plain `for v in` loop are allowed; the same shapes aimed at a protected path are refused', () => {
+  const perl = "perl -e 'alarm 30; exec @ARGV' --";
+  const prot = ['~', '.cl' + 'aude'].join('/');
+  for (const [line, spec] of [
+    ['zsh run.sh', { 'run.sh': `cd sub\n${perl} sleep 1\n` }],
+    ['python3.11 -m venv .venv', {}],
+    ['make -C sub', { 'sub/Makefile': 'all:\n\techo hi\n' }],
+    ['.venv/bin/pip install -r requirements.txt', { 'requirements.txt': 'requests==2.0\n' }],
+    ['cat requirements.txt', { 'requirements.txt': 'requests==2.0\n' }],
+    ['bash s.sh', { 's.sh': 'for v in 3.11 3.12; do echo $v; done\n' }],
+  ]) allowBoth(line, spec);
+  const refused = (line, spec = {}) => assert.equal(files(line, fakeFs(PROJ, spec, DIRS)).decision, 'deny', line);
+  refused('zsh run.sh', { 'run.sh': `cd sub\n${perl} cp f ${prot}/settings.json\n` });
+  refused(`python3.11 -m venv ${prot}/pipeline/venv`);
+  refused(`make -C ${prot}/pipeline`);
+  refused(`pip install -r requirements.txt --target ${prot}/pipeline`, { 'requirements.txt': 'requests==2.0\n' });
+  refused(`cp requirements.txt ${prot}/settings.json`, { 'requirements.txt': 'requests==2.0\n' });
+  refused('bash s.sh', { 's.sh': `for v in 3.11 3.12; do echo $v > ${prot}/settings.json; done\n` });
 });

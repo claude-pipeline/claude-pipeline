@@ -4,9 +4,11 @@
 //
 // WHICH COMMANDS. Every command that reads or writes a worktree's review state or the run that goes with it: the review loop (codex-review, triage,
 // arbiter, state, comment, followups, review-complete, verify), the gate and merge steps (final-gate, merge, merge-hold, redraft, update-branch, ci-wait, smoke),
-// the run record (checkpoint, cost, summary, agent-log) and the detached jobs (job). A lease is opened-or-renewed by each of them (renew opens when
+// the run record (checkpoint, cost, summary, agent-log), the detached jobs (job) and `vendor`, which stamps the install's identity and then copies its files into a
+// project: an install swapped in between the two would leave a stamp that does not describe the copied files (`vendor --check` is leased too: the lease is by
+// command name, and a swap mid-check would report drift that is not there). A lease is opened-or-renewed by each of them (renew opens when
 // absent, so a review begun on an older install gets one at its next command). NOT leased: commands that only compute or only talk to the machine
-// (preflight, config, labels, update, version, vendor, model-floor, model-proof, risk, hardstops, integrity, queue-sweep, stacks, worktrees, protect,
+// (preflight, config, labels, update, version, model-floor, model-proof, risk, hardstops, integrity, queue-sweep, stacks, worktrees, protect,
 // repo-move, guard-log, artifacts): they never read a worktree's review state, so they neither keep an update away nor wait for one.
 //
 // ORDER (the lock order of B1): admission (taken briefly INSIDE openOrRenewLease and released before it returns) -> the per-PR state lock -> model-floor.
@@ -29,6 +31,13 @@
 // leaves the file; the judge reads it dead once its pid is gone and the next terminal command's cleanup (or the installer's sweep) removes it. A detached
 // `P job` still running at the close keeps the worktree covered through the shared job-<hash> file (review-lease.mjs closeLease).
 //
+// SESSION COMMANDS (owner decision 2026-12-13). A command that runs under a session or TTL-only holder (or inside a `P job` of one) also takes a PROCESS lease for its own
+// process, the same open / close path a plain terminal uses (admission included): its own proc-<pid>-<8 hex> file, opened BEFORE the session's lease, closed after EVERY
+// command by the same finally / exit / signal handlers (the "marker"). The unattended installer waits for the markers (and a running detached job), not for a session that
+// sits between commands: the session's entry is stamped `markersAt` and does not block by itself (review-lease.mjs, IN-FLIGHT ONLY). Two commands of one session are two
+// markers, so the one that ends first never hides the other, and a `summary` that closes the review never hides a `vendor` still copying. A plain terminal is
+// already a process holder and takes no second file.
+//
 // CLOSING (a session's lease). `P summary` (the stop ritual) closes the lease after it succeeds; `P checkpoint` does when the run record it wrote says step `ended` (the only
 // two writers of an ended run, run-record.mjs). The close names the generation this very invocation just opened or renewed, so a lease that was reopened
 // for other work since is left alone. A failed close is a stderr warning, never a changed result: ending a review must not fail because of a lease.
@@ -44,7 +53,7 @@ import { claudeCodeAncestorPid } from './claude-ancestry.mjs';
 
 export const LEASED_COMMANDS = new Set([
   'agent-log', 'arbiter', 'checkpoint', 'ci-wait', 'codex-review', 'comment', 'cost', 'final-gate', 'followups', 'job', 'merge', 'merge-hold',
-  'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'verify',
+  'redraft', 'review-complete', 'round', 'smoke', 'state', 'substitute', 'summary', 'triage', 'update-branch', 'vendor', 'verify',
 ]);
 export const ADMISSION_WAIT_ENV = 'PIPELINE_ADMISSION_WAIT_MS';
 
@@ -140,19 +149,37 @@ export async function holdReviewLease(name, argv, ctx = {}) {
     const leaseOpts = withSharedAncestor(ctx.leaseOpts ?? {}, ctx); // in-process seams of the tests (an injected holder, ps ...); never from the environment
     // A plain terminal's exit / signal close is registered BEFORE the file is written (a signal between the write and a later registration would leave the file
     // behind). The generation is not known yet: until it is, the close takes this process's lease whatever its generation (the file is this process's own).
-    const held = { worktree: root, generation: undefined, action: undefined, sessionId: undefined, process: false, leaseOpts, undo: () => {} };
+    const held = { worktree: root, generation: undefined, action: undefined, sessionId: undefined, process: false, leaseOpts, undo: () => {}, marker: null };
     const { isProcessHolderCase } = await import('./review-lease.mjs');
-    const early = isProcessHolderCase({ env, ...leaseOpts }) ? await registerExitClose(held, env) : null;
+    const plain = isProcessHolderCase({ env, ...leaseOpts });
+    const early = plain ? await registerExitClose(held, env) : null;
+    const args = { worktree: root, repoId: repoLockKey(root), command: name, ...(pr !== undefined ? { pr } : { branch }), env, ...(waitMs >= 0 ? { waitMs } : {}) };
+    // A session's (or TTL-only holder's) command first takes its own process lease, then the session's: until the marker exists the command is not in flight, and the
+    // marker must never be missing while the session's lease says "my commands have markers". Its exit / signal close is registered before the file is written.
+    let marker = null;
+    if (!plain) {
+      marker = { worktree: root, generation: undefined, sessionId: undefined, process: true, leaseOpts: { ...leaseOpts, asProcess: true }, undo: () => {} };
+      marker.undo = await registerExitClose(marker, env);
+      let opened;
+      try {
+        opened = await openOrRenewLease({ ...args, ...marker.leaseOpts });
+      } catch (err) {
+        marker.undo();
+        throw err;
+      }
+      if (opened.skipped) { marker.undo(); marker = null; } else Object.assign(marker, { generation: opened.generation, sessionId: opened.sessionId });
+    }
     let result;
     try {
-      result = await openOrRenewLease({ worktree: root, repoId: repoLockKey(root), command: name, ...(pr !== undefined ? { pr } : { branch }), env, ...(waitMs >= 0 ? { waitMs } : {}), ...leaseOpts });
+      result = await openOrRenewLease({ ...args, ...leaseOpts });
     } catch (err) {
       early?.();
+      if (marker) await closeProcessLease(marker, env);
       throw err;
     }
     if (result.skipped || !PROCESS_ID.test(result.sessionId)) early?.(); // no lease, or not a process lease after all: nothing to close on exit
-    if (result.skipped) return { held: null };
-    Object.assign(held, { generation: result.generation, action: result.action, sessionId: result.sessionId, process: PROCESS_ID.test(result.sessionId) });
+    if (result.skipped) { if (marker) await closeProcessLease(marker, env); return { held: null }; }
+    Object.assign(held, { generation: result.generation, action: result.action, sessionId: result.sessionId, process: PROCESS_ID.test(result.sessionId), marker });
     if (held.process) held.undo = early ?? (await registerExitClose(held, env));
     return { held };
   } catch (err) {
@@ -196,8 +223,10 @@ async function registerExitClose(held, env) {
 // unregistered (only after a close that did not throw) and the dead proc- / job- files of earlier commands are swept, best effort. A session's lease is closed when
 // this command's result ended the review (CLOSES). A failure is a stderr warning, never a changed result. Safe to call twice.
 export async function settleReviewLease(name, result, held, ctx = {}) {
-  if (!held || held.settled) return;
+  if (!held) return;
   const env = ctx.env ?? process.env;
+  if (held.marker) await closeProcessLease(held.marker, env); // the command is over, whatever it returned (a no-op the second time)
+  if (held.settled) return;
   if (!held.process) {
     if (!result || !CLOSES[name]?.(result)) return;
     held.settled = true;
@@ -209,13 +238,20 @@ export async function settleReviewLease(name, result, held, ctx = {}) {
     }
     return;
   }
+  await closeProcessLease(held, env);
+}
+
+// Close a process lease (a plain terminal's own, or a session command's marker `h`) and unregister its exit / signal handlers, only after a close that did not throw;
+// then sweep the dead proc- / job- files of earlier commands, best effort. A warning on stderr, never a changed result. A no-op once settled.
+async function closeProcessLease(h, env) {
+  if (h.settled) return;
   try {
     const { closeLease, sweepDeadLeases } = await import('./review-lease.mjs');
-    await closeLease({ worktree: held.worktree, generation: held.generation, env, ...held.leaseOpts });
-    held.settled = true;
-    held.undo();
+    await closeLease({ worktree: h.worktree, generation: h.generation, env, ...h.leaseOpts });
+    h.settled = true;
+    h.undo();
     try {
-      await sweepDeadLeases({ env, ...held.leaseOpts, only: ['proc-', 'job-'] });
+      await sweepDeadLeases({ env, ...h.leaseOpts, only: ['proc-', 'job-'] });
     } catch (err) {
       process.stderr.write(`pipeline: could not clean up finished review leases (${err?.message ?? err}); the next update does\n`);
     }
@@ -227,7 +263,9 @@ export async function settleReviewLease(name, result, held, ctx = {}) {
 // The command must not run (the install changed while it started): give back the lease just taken. A process lease always; a session's only when this very
 // call opened it (a renewal belongs to the session's review and stays).
 export async function releaseHeldLease(held, ctx = {}) {
-  if (!held || held.settled) return;
+  if (!held) return;
+  if (held.marker) await closeProcessLease(held.marker, ctx.env ?? process.env);
+  if (held.settled) return;
   if (!held.process && held.action !== 'opened') { held.settled = true; return; }
   try {
     const { closeLease } = await import('./review-lease.mjs');
@@ -244,8 +282,8 @@ export async function releaseHeldLease(held, ctx = {}) {
 export async function readInstalledStamp() {
   if (!isInstalledCopy()) return null;
   try {
-    const [{ readManifest }, { pipelineRoot }] = await Promise.all([import('./installer.mjs'), import('./seams.mjs')]);
-    const { manifest } = readManifest(path.dirname(pipelineRoot()));
+    const [{ readManifest }, { claudeHomeOf }] = await Promise.all([import('./installer.mjs'), import('./seams.mjs')]);
+    const { manifest } = readManifest(claudeHomeOf());
     return manifest ? JSON.stringify(manifest) : 'unreadable';
   } catch { return 'unreadable'; }
 }

@@ -120,6 +120,8 @@ export function installedIdentity(home) {
     try { actual = I.sha256File(file); } catch { /* unreadable counts as modified */ }
     if (actual !== expected) modified.push(rel);
   }
+  // <home>/pipeline is the installer's own link into pipeline-versions/ or a real directory (the old layout); any other link is the owner's, so what runs is not what the manifest vouches for.
+  if (I.pipelineLayout(home).kind === 'foreign') modified.push('pipeline');
   // Extras are only listed, never hashed, so an unreadable file cannot hide the rest. A directory that cannot be listed,
   // or a scan that throws, leaves what is in it unknown: reported as `scanError` and the stamp is .modified.
   let extra = [];

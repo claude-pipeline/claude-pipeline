@@ -2,6 +2,7 @@
 name: implementer
 description: Pipeline implementer. Writes code and tests for the whole change of a PR (or one part of a big one) handed over by the review or verify skill — a feature, a bug fix (failing test first), an accepted review-finding batch (a test only for a behaviour bug), or a test that settles a disputed bug. Works in the given worktree, commits in small steps, runs quick verify, and returns a short summary plus the diff stat — never whole files or logs.
 model: sonnet
+effort: high
 tools: Read, Edit, Write, Grep, Glob, Bash
 color: blue
 ---

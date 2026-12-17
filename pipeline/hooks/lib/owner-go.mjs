@@ -308,7 +308,7 @@ const visibleSynthetic = (e) => entrySource(e) === 'synthetic' && e.promptSource
 // An INVISIBLE turn: a prompt entry that is not the owner's and not visibleSynthetic, with provenance to say so. F1: an entry carrying a provenance field whose source entrySource
 // cannot place ('unknown': a value Claude Code adds later) counts as invisible too (fail closed); a 'unknown' entry with no such provenance (an interrupt marker, a harness note of the interactive
 // process, a legacy transcript; unplacedProvenance below says what counts) is a plain boundary as before. Only prompt entries are turns: a tool_result user entry is never one (F7). A compaction-summary entry (it carries isCompactSummary or isVisibleInTranscriptOnly; only the
-// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source stays the plain boundary #189 pinned, in every mode.
+// fully flagged one is hidden, isHiddenSummary) is no turn the agent started: a half-flagged one of unknown source with no unplaced provenance stays the plain boundary #189 pinned, in every mode; one that DOES carry unplaced provenance is an invisible turn (#947).
 // R4-F1: does an entry of unknown source carry provenance that says "not the owner's"? Claude Code writes `entrypoint: "cli"` (and userType) on EVERY line of an interactive transcript, and a
 // harness line inside the owner's own visible turn (an isMeta skill body or system-reminder note, a `!` block's output, an interrupt marker) has promptSource / origin / turnOrigin null or
 // absent: none of that is provenance, so such a line is a plain boundary as before #191 and the request printed after it still binds. What counts: a promptSource, origin or turnOrigin that is
@@ -329,10 +329,13 @@ const unplacedTurnProvenance = (e) => unplacedProvenance(e) && !bangStdout(e);
 // (a hidden headless run is the case it would let through), and no machine here runs such a client. The readers do not exempt such a file; the owner is asked again after upgrading
 // (promptProvenance's legacy branch for a stored record predates this and is unchanged). Pinned by test/owner-go-visible-turns.test.mjs (#253).
 const unplacedNote = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && !unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined;
+// #905: a non-owner PLAIN boundary: a prompt entry of unknown source that is neither an unplaced note nor an invisible turn (a half-flagged compaction summary, the #189 boundary). R2-F1: whatever its
+// provenance fields (#947: a flagged summary whose promptSource / turnOrigin is set but unknown IS an invisible turn, invisibleTurn below exempts only the fully flagged summary; plainBoundary only decides that it stays a slot, a blank one).
+const plainBoundary = (e) => isPromptEntry(e) && entrySource(e) === 'unknown' && (e.isCompactSummary !== undefined || e.isVisibleInTranscriptOnly !== undefined);
 const invisibleTurn = (e) => {
   if (!isPromptEntry(e) || visibleSynthetic(e)) return false;
   const source = entrySource(e);
-  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && e.isCompactSummary === undefined && e.isVisibleInTranscriptOnly === undefined);
+  return source === 'synthetic' || (source === 'unknown' && unplacedTurnProvenance(e) && !isHiddenSummary(e)); // #947: a summary flag exempts only the fully flagged compaction summary, never an entry with unplaced provenance
 };
 // R5-F1 (Fable): a note of unknown source WITHOUT unplaced provenance (unplacedNote) is visible or not as the turn it ORIGINATES from, the principle of R1-B1 below: a headless run (top prompt
 // promptSource sdk, invisible) can write a skill body or system-reminder note whose own fields look interactive (isMeta, null provenance, entrypoint cli), and what it prints after it must not bind.
@@ -351,6 +354,10 @@ const invisibleTurn = (e) => {
 // verdict, shared across the calls of one lastReply), so n chained notes cost O(n), not O(n^2).
 // R2-B1 / R3-B1 (#898): a chain that passes through a `!` stdout entry (bangStdout: it carries turnOrigin) must end at a known turn (the owner's typed prompt: entrySource 'owner'), never at the parentless fallback
 // or a plain boundary: the memo keeps { hidden, bare } (bare: the verdict is visible, but the walk did not end at an owner prompt), and every entry of a walk from the stdout entry down to it is hidden when its end is bare. The bare note itself (an ancestor) keeps its verdict.
+// #905: a NON-owner plain boundary (a prompt entry of unknown source that is no unplaced note: e.g. a half-flagged compaction summary, the #189 boundary) is no known turn either, so it no longer ends the walk visible
+// on its own fields: it walks its parentUuid chain like an unplaced note. A string parentUuid that resolves continues to the parent; no string parentUuid, a parent outside the window / unresolved, or a cycle is
+// hidden (fail closed), and so is a parent that does not precede the entry (R1-B3). Only the owner's own prompt (entrySource 'owner') ends the walk as a known turn, so a request under a parentless half-flagged summary binds nothing; the #189 rule that such a summary stays a
+// boundary (a request ABOVE it never survives it) is unchanged: replyOf keeps such a boundary a reply slot in every mode, blank when hidden (nothing under it binds), and a walk that ends bare cuts it like a `!` stdout entry (it is no known turn).
 function invisibleNote(entries, parent, first, memo = new Map()) {
   const path = [];
   const seen = new Set();
@@ -362,13 +369,13 @@ function invisibleNote(entries, parent, first, memo = new Map()) {
     path.push(i);
     seen.add(i);
     if (invisibleTurn(e)) verdict = true;
-    else if (!unplacedNote(e) && !visibleSynthetic(e)) { verdict = false; bare = entrySource(e) !== 'owner'; } // the owner's prompt, or a plain boundary of its own: its own fields said so (R3-B1: only the owner's is a known turn)
-    else if (typeof e.parentUuid !== 'string') { verdict = false; bare = true; }
-    else if (parent[i] < 0 || seen.has(parent[i])) verdict = true; // a parent outside the window / unresolved, or a cycle
+    else if (entrySource(e) === 'owner') verdict = false; // the owner's own prompt: the one known turn (R3-B1)
+    else if (typeof e.parentUuid !== 'string') { if (unplacedNote(e) || visibleSynthetic(e)) { verdict = false; bare = true; } else verdict = true; } // no chain: only an unplaced note / visibleSynthetic turn keeps the legacy parentless rule; a plain boundary fails closed (#905)
+    else if (parent[i] < 0 || parent[i] >= i || seen.has(parent[i])) verdict = true; // a parent outside the window / unresolved, one that does not PRECEDE the entry (R1-B3: the owner's later answer is no ancestor), or a cycle
     else i = parent[i];
   }
   let cut = -1; // the deepest `!` stdout entry on the path: it and everything chained through it is hidden when the walk ended bare
-  if (bare) path.forEach((i, k) => { if (bangStdout(entries[i])) cut = k; });
+  if (bare) path.forEach((i, k) => { if (bangStdout(entries[i]) || plainBoundary(entries[i])) cut = k; });
   path.forEach((i, k) => memo.set(i, k <= cut ? { hidden: true, bare: false } : { hidden: verdict, bare }));
   return cut >= 0 ? true : verdict;
 }
@@ -526,29 +533,37 @@ function currentPromptEntry(transcriptPath, prompt) {
 // Residual: a process that chains its entries to the owner's prompt on purpose would still be attributed to it; that takes writing the transcript file itself (guard-files refuses a tool write).
 function originsOf(entries) {
   const origin = new Array(entries.length).fill(-1); // entry index -> index of its originating prompt entry (-1: none)
+  const forward = new Array(entries.length).fill(false); // R3-B1: entry index -> its chain was rejected by the order rule (a forward link): unbindable, but what it shows still counts as shown
   const parent = new Array(entries.length).fill(-1); // prompt entry index -> index of the prompt its parentUuid chain resolves to (-1: none; R5-F1)
   const isPrompt = (e) => isPromptEntry(e) && !isHiddenSummary(e);
   if (!entries.some((e) => typeof e?.uuid === 'string')) {
     let latest = -1;
     entries.forEach((e, i) => { if (isPrompt(e)) latest = i; origin[i] = latest; });
-    return { origin, parent };
+    return { origin, parent, forward };
   }
   const at = new Map(); // uuid -> entry index
   const twice = new Set(); // a uuid two entries claim: any chain through it is ambiguous
   entries.forEach((e, i) => { if (typeof e?.uuid === 'string') { if (at.has(e.uuid)) twice.add(e.uuid); else at.set(e.uuid, i); } });
-  const memo = new Map(); // uuid -> origin found from there (-1: none)
-  const resolve = (first) => {
+  const memo = new Map(); // uuid -> origin found from there (-1: none, FORWARD: rejected by the order rule)
+  const FORWARD = -2;
+  // R2-B2: the order rule holds at every hop: a parent must PRECEDE the entry that names it (a transcript never links forward), through non-prompt entries too; a forward link fails closed (-1).
+  // R3-B1: it denies ANCESTRY only: the walk reports FORWARD (-2) for that class (memoised along the path, so an entry chained through a forward-linked one is in it too), which the caller keeps unbindable (-1)
+  // and flags in `forward`; the other unplaceable kinds (no parent, outside the window, a cycle, a duplicate uuid) stay -1 and flagged nowhere.
+  const resolve = (first, child) => {
     const path = [];
     const seen = new Set();
     let id = first;
     let found = -1;
+    let from = child;
     while (typeof id === 'string') {
+      if (at.has(id) && at.get(id) >= from) { if (at.get(id) > from) found = FORWARD; break; } // (an entry naming itself is a cycle, not a forward link)
       if (memo.has(id)) { found = memo.get(id); break; }
       if (seen.has(id) || twice.has(id) || !at.has(id)) break;
       seen.add(id);
       path.push(id);
       const j = at.get(id);
       const n = entries[j];
+      from = j;
       if (isPrompt(n)) { found = j; break; }
       const compaction = isHiddenSummary(n) || (n?.type === 'system' && n.subtype === 'compact_boundary');
       id = typeof n?.parentUuid === 'string' ? n.parentUuid : compaction && typeof n?.logicalParentUuid === 'string' ? n.logicalParentUuid : null;
@@ -557,9 +572,11 @@ function originsOf(entries) {
     return found;
   };
   entries.forEach((e, i) => {
-    if (isPrompt(e)) { origin[i] = i; parent[i] = resolve(e?.parentUuid); } else origin[i] = resolve(e?.parentUuid);
+    const found = resolve(e?.parentUuid, i);
+    const placed = found === FORWARD ? -1 : found;
+    if (isPrompt(e)) { origin[i] = i; parent[i] = placed; } else { origin[i] = placed; forward[i] = found === FORWARD; }
   });
-  return { origin, parent };
+  return { origin, parent, forward };
 }
 
 // #741 (B1b) `liveDb` (the live-database readers only; the ruling reader and every other caller are unchanged): a tool input or result of any OTHER visible turn that shows a live-database block, its binding or apply
@@ -568,23 +585,31 @@ export function lastReply(transcriptPath, { tailBytes = TRANSCRIPT_TAIL_BYTES, p
   return replyOf(tailEntries(transcriptPath, tailBytes).entries, { prompt, skipSynthetic, liveDb });
 }
 function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}) {
-  const { origin, parent } = originsOf(entries);
+  const { origin, parent, forward } = originsOf(entries);
   const verdicts = new Map(); // memoised hidden(i), shared by every chain walk (#246)
   const hidden = (i) => invisibleNote(entries, parent, i, verdicts);
   // The turns, one per prompt entry (a hidden compaction summary is none), each with the entries attributed to it, in transcript order. pos / lastPos: the entry index of its prompt / of its last entry.
   const turns = [];
   const turnAt = new Map(); // prompt entry index -> turn
+  const strays = []; // R3-B1: positions of forward-linked entries (order rule) that show text or an ask: never bound to a turn, but shown to the owner
   entries.forEach((e, i) => {
     const content = e?.message?.content;
     if (e?.type === 'user' && isHiddenSummary(e)) return;
     if (e?.type === 'user' && isPromptEntry(e)) {
       // skip (ruling reader): a turn whose prompt the owner did not type; mute (every other reader): an invisible turn, a boundary whose text is never added (#191 A2); slot: everything else
-      const kind = skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
-      const t = { pos: i, e, kind, content: [], lastPos: i, textPos: -1, shownPos: -1 };
+      // #905: a hidden plain boundary stays a slot (it ends the slot before it, as on the base) but a blank one: nothing printed under it is a request
+      const blank = plainBoundary(e) && hidden(i);
+      // #552: the harness notes of a slash command the owner ran (`/model`, `/clear`: the isMeta caveat and the command line) are no turn of their own while EMPTY: they open no reply slot, so the request printed before
+      // them is still the one the owner answers. One with entries under it (text, a request) is an ordinary turn again (settled once the entries are attributed, below), as on the base: a newer request shown under it wins.
+      const baseKind = plainBoundary(e) ? 'slot' : skipSynthetic ? (entrySource(e) === 'synthetic' || hidden(i) ? 'skip' : 'slot') : hidden(i) ? 'mute' : 'slot';
+      const slash = !plainBoundary(e) && isSlashCommandNote(e) && !hidden(i);
+      const kind = slash ? 'skip' : baseKind;
+      const t = { pos: i, e, kind, baseKind, slash, blank, content: [], lastPos: i, textPos: -1, shownPos: -1 };
       turns.push(t);
       turnAt.set(i, t);
     } else if ((e?.type === 'user' || e?.type === 'assistant') && Array.isArray(content)) {
       const t = turnAt.get(origin[i]);
+      if (!t && forward[i] && content.some((b) => (e.type === 'assistant' && b?.type === 'text' && typeof b.text === 'string' && showsText(b.text)) || (b?.type === 'tool_use' && inputSurfacesAsk(b.input)) || (b?.type === 'tool_result' && surfacesAsk(toolResultText(b.content))) || (liveDb && blockSurfaces(b)))) strays.push(i);
       if (t) { // (no turn: an unresolved chain, or text before the window's first prompt: dropped)
         t.content.push(e);
         t.lastPos = i;
@@ -595,6 +620,7 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
       }
     }
   });
+  for (const t of turns) if (t.slash && t.content.length > 0) t.kind = t.baseKind; // (#552: a slash note with entries under it is a normal turn)
   // The reply slots: what the owner's "merge" / "extra round" / ruling can answer, in prompt order. A skipped turn (ruling reader) is promoted into one (#189) or voids the slot before it (R1-F3..R5-B2, below).
   const slots = [];
   const mutes = []; // positions of the invisible prompts (merge / round readers)
@@ -603,7 +629,7 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
     if (t.kind === 'mute') { mutes.push(t.pos); continue; }
     if (t.kind === 'slot') {
       let text = '';
-      for (const e of t.content) if (e.type === 'assistant') for (const b of e.message.content) if (b?.type === 'text' && typeof b.text === 'string') text += `${b.text}\n`;
+      if (!t.blank) for (const e of t.content) if (e.type === 'assistant') for (const b of e.message.content) if (b?.type === 'text' && typeof b.text === 'string') text += `${b.text}\n`;
       slots.push({ turn: t, lastPos: t.lastPos, text, promoted: false, voided: false });
       continue;
     }
@@ -634,13 +660,14 @@ function replyOf(entries, { prompt, skipSynthetic = false, liveDb = false } = {}
   // Only the reply slot right before the owner's prompt: when the newest prompt IS that prompt (and nothing answered it yet), its own (empty) slot is skipped, and that is the ONLY slot that
   // may be. A later prompt plus a text-less assistant turn (tool calls only) leaves the old request stale, and an older request is never revived by a later "merge": the agent shows it again.
   const newest = [...turns].reverse().find((t) => t.kind !== 'skip');
-  const current = newest?.kind === 'slot' && newest.content.length === 0 && (prompt === undefined || plain(prompt) === promptTextOf(newest.e));
+  // R2-B1: a flagged summary (plainBoundary) is never the current submission, whatever its text: a hidden one whose text equals the answer must not hide the request above it. (A legacy typed prompt of unknown source still is one.)
+  const current = newest?.kind === 'slot' && !plainBoundary(newest.e) && newest.content.length === 0 && (prompt === undefined || plain(prompt) === promptTextOf(newest.e));
   const candidates = current ? slots.filter((x) => x.turn !== newest) : slots;
   const last = candidates[candidates.length - 1]; // (none: only text before the window's first prompt, which has no known origin, A3)
   // R2-B1: assistant text of ANY other visible slot after the selected slot's last SHOWN entry was the last thing the owner was shown: the selected request is stale, exactly like a mute.
   // R3-B1: the selected slot's last shown entry is its last assistant text (textPos), not lastPos: a tool-only entry or a tool result of the selected slot shows nothing and must not hide
   // a later request of another slot. #241: a tool block of another visible slot that surfaces an ask (shownPos) counts as shown too, not the selected slot's own. R3-F1: so does a visibleSynthetic skip turn's.
-  const shownAfter = !last || candidates.some((x) => x !== last && x.turn.shownPos > last.turn.textPos) || shownSkips.some((pos) => pos > last.turn.textPos);
+  const shownAfter = !last || candidates.some((x) => x !== last && x.turn.shownPos > last.turn.textPos) || shownSkips.some((pos) => pos > last.turn.textPos) || strays.some((pos) => pos > last.turn.textPos);
   if (!last || last.voided || shownAfter || mutes.some((pos) => pos > last.lastPos)) return { text: '', promoted: false };
   return { text: last.text, promoted: last.promoted };
 }
@@ -689,6 +716,8 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
   let text = '';
   let lastTextAt = -1;
   let progressNote = false;
+  let ownText = false; // the dialog's turn printed visible text at any point in the window, even if another turn's text later cleared `text` (never reset)
+  let noteAt = -1; // where the last qualifying progress note sits: with no own text, it is where the reply the owner saw begins (#988)
   for (let i = resultAt + 1; i <= useAt; i++) {
     const e = entries[i];
     if (origin[i] !== origin[useAt]) {
@@ -699,18 +728,22 @@ export function replyBeforeToolUse(transcriptPath, toolUseId, { tailBytes = REPL
     }
     if (e?.type !== 'assistant') continue;
     const t = i === useAt ? textOf(e, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : textOf(e);
-    if (showsText(t)) lastTextAt = i;
-    if (blocksOf(e).some((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking')) progressNote = true;
+    if (showsText(t)) { lastTextAt = i; ownText = true; }
+    // R1-B1 / R2-F1: a real progress note is a NON-EMPTY `thinking` block, before the target call, on an entry Claude Code marks staysIfReplyIsCut. (`thinkingDisplay: "updates"` is also on ordinary hidden
+    // reasoning, whose `thinking` is empty, so it proves nothing.) Hidden or redacted reasoning is not a note.
+    const before = i === useAt ? blocksOf(e).slice(0, blocksOf(e).findIndex((b) => b?.type === 'tool_use' && b.id === toolUseId)) : blocksOf(e);
+    if (e.staysIfReplyIsCut === true && before.some((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim() !== '')) { progressNote = true; noteAt = i; }
     text += t;
   }
-  for (let i = Math.max(lastTextAt, origin[useAt]) + 1; i < useAt; i++) {
+  for (let i = Math.max(lastTextAt, ownText ? -1 : noteAt, origin[useAt]) + 1; i < useAt; i++) {
     const e = entries[i];
     if (origin[i] === origin[useAt]) continue;
     if (e?.type === 'assistant' && showsText(textOf(e))) return { reason: 'another turn printed text between the reply and the dialog' };
     const visible = origin[i] < 0 || !invisibleNote(entries, parent, origin[i], verdicts); // (an entry that chains to no prompt fails closed: it counts)
     if (visible && blocksOf(e).some(blockSurfaces)) return { reason: 'another turn showed a live-database block between the reply and the dialog' };
   }
-  if (!showsText(text)) return { reason: progressNote ? 'no reply text before the dialog (Claude Code recorded only a progress note)' : 'no reply text before the dialog' };
+  // (#983: `progressNote` lets the live-database claim accept the click on the dialog's own block when only a progress note was recorded before the call; every other caller treats it as a refusal)
+  if (!showsText(text)) return progressNote ? { reason: 'no reply text before the dialog (Claude Code recorded only a progress note)', progressNote: true } : { reason: 'no reply text before the dialog' };
   return { text };
 }
 
@@ -732,6 +765,21 @@ function onlyShellBlocks(text) {
   }
   return true;
 }
+// #552: a prompt entry that is only the blocks Claude Code writes for a slash command (`<local-command-caveat>`, `<command-name>` / `-message` / `-args`, `<local-command-stdout>` / `-stderr`), with no provenance
+// field (entrySource 'unknown', nothing unplaced): what `/model` and `/clear` leave in the transcript between the agent's reply and the owner's next prompt. Never the `!` blocks (bash-*).
+const SLASH_BLOCK_OPEN = /^<(local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>/;
+const isSlashCommandNote = (e) => {
+  if (!isPromptEntry(e) || entrySource(e) !== 'unknown' || unplacedTurnProvenance(e)) return false;
+  let rest = promptTextOf(e).trim();
+  if (rest === '') return false;
+  while (rest !== '') {
+    const m = SLASH_BLOCK_OPEN.exec(rest);
+    const end = m ? rest.indexOf(`</${m[1]}>`, m[0].length) : -1;
+    if (end < 0) return false;
+    rest = rest.slice(end + m[1].length + 3).trimStart();
+  }
+  return true;
+};
 const textEnvelope = (prompt) => {
   const t = String(prompt ?? '').trim();
   return ENVELOPE_START.test(t) || onlyShellBlocks(t);
@@ -912,9 +960,14 @@ export function rulingNudge(input) {
 export const QUEUED_NUDGE = '[claude-pipeline owner-go] the owner\'s answer was typed while the agent was still working, so it was not recorded: re-run the dry run (`P merge --pr N --dry-run --owner-go`), `P triage round-request` or `P triage ruling-request`, show the FRESH closing lines, and ask the owner once more after the reply ends.';
 // #262: the owner's typed go for a live-database change: `go migration <name>` or `go data <sha12>` and nothing else. (Here, not in live-db-go.mjs, so queuedNudge can read it without an import cycle.)
 export const GO_PROMPT_MAX = 300;
+// #681 (extend): a prompt copied out of a terminal can arrive wrapped in ONE pair of double quotes (straight or curly) or backticks, and line-wrapped between the op and the name
+// ("go migration\n  <name>"). Both are read; the words, the charset and the length cap are unchanged, and nothing else may share the prompt. (A newline is read after the op, never between "go" and the op.)
+const GO_QUOTES = { '"': '"', '“': '”', '`': '`' };
 export function parseGo(prompt) {
   if (typeof prompt !== 'string' || prompt.length > GO_PROMPT_MAX) return null;
-  const m = /^\s*go (migration|data) ([A-Za-z0-9_.-]{0,119}[A-Za-z0-9_-])[.!]?\s*$/i.exec(prompt);
+  let t = prompt.trim();
+  if (t.length >= 2 && GO_QUOTES[t[0]] === t[t.length - 1]) t = t.slice(1, -1);
+  const m = /^\s*go[ \t]+(migration|data)\s+([A-Za-z0-9_.-]{0,119}[A-Za-z0-9_-])[.!]?\s*$/i.exec(t);
   return m ? { op: m[1].toLowerCase(), arg: m[2] } : null;
 }
 export function queuedNudge(input) {
@@ -929,6 +982,45 @@ export function queuedNudge(input) {
       || (body.length <= RULING_PROMPT_MAX && PAIRS_ONLY.test(body.replace(/\s+/g, ' ').trim()));
     if (!readsAsAnswer || notOwnerWords(input, String(input?.transcript_path ?? ''))) return null;
     return queuedAnswer(input) ? QUEUED_NUDGE : null;
+  } catch {
+    return null;
+  }
+}
+
+// #402: the owner's prompt reads as an "extra round" / past-round approval but neither recorder wrote anything: the reply before it did not end with the matching request line (a typed message in
+// between that was answered, a notice, a tool-only turn, or the agent never asked). Said to the agent, never blocking, so the owner is not left typing the words again with no word back.
+// The `merge` case already says so ("binds nothing"); the ruling case has RULING_NUDGE. Not said for a prompt that is evidently not the owner's.
+export const ROUND_UNRECORDED_NUDGE = '[claude-pipeline owner-go] this reads as an extra-round or past-round approval, but nothing was recorded for it. A round approval is recorded only when the reply right before it ENDS with the matching request line: "extra round" (or "grant round") goes with the 🔁 "Extra review round needed" line, "approve past round" with the 🔂 "Approve past review round" line, and any PR or round number the owner names must be that line\'s own. Run `P triage round-request` (or `P triage round-request --past`) again, show its line as the reply\'s last line, and ask the owner once more with the words that go with it.';
+export function roundUnrecordedNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const answer = input?.prompt;
+    if (typeof answer !== 'string' || answerBody(answer).length > ROUND_GRANT_PROMPT_MAX) return null;
+    if (parseRoundGrant(answer) === null && parsePastRoundGrant(answer) === null) return null;
+    return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : ROUND_UNRECORDED_NUDGE;
+  } catch {
+    return null;
+  }
+}
+
+// #497, the hook's third nudge: the owner's prompt CONTAINS a merge request block (a `🔀 Ready to merge` line or a `Head <sha12> · items … · repo …` line) AND an approval ("merge", no copied prompt glyph) as its last line or as its first line above nothing but the request block's lines (Rulings, Areas, Hold, Head, Ready),
+// typed together. That records nothing, whoever printed the block (recordApproval binds only a bare "merge" typed right after a reply that ENDS with the request lines: that binding is the safety property and is
+// untouched); the agent is told at once, instead of the owner finding out when `P merge` refuses. The wording does not say where the text came from. A block quoted with no approval word (a question, a hand-off) is no answer: no line.
+// The caller prints it only when no usable record was written. Never for a prompt that is not the owner's. Never throws.
+export const PASTED_NUDGE = '[claude-pipeline owner-go] a "merge" typed together with a pasted request block records nothing (only a bare "merge" right after the reply that ENDS with the request lines is recorded). If the block\'s repo and PR are this session\'s, re-run `P merge --pr <that PR> --dry-run --owner-go`, end the reply with its closing lines and ask the owner to type "merge" alone; otherwise tell the owner the request belongs to another session/repo and do not stage it here.';
+export function pastedRequestNudge(input) {
+  try {
+    if (notOwnerPrompt(input) || !SESSION_RE.test(String(input?.session_id ?? ''))) return null;
+    const prompt = input?.prompt;
+    if (typeof prompt !== 'string') return null;
+    const lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
+    const isRequest = (l) => READY_FULL_LINE.test(l) || HEAD_LINE.test(l);
+    // (the approval is typed without a copied prompt glyph and is either the prompt's LAST line, or its FIRST line with only request lines after it: a pasted transcript line `❯ merge` followed by more text is no answer, R2-B2, R3-B1)
+    // (R4-B1: the closing block P merge --dry-run --owner-go prints is [rulings, areas, hold, line, ready]: those lines belong to the block, but the block must still hold a Head or Ready line)
+    const inBlock = (l) => isRequest(l) || AREAS_LINE.test(l) || HOLD_LINE.test(l) || RULINGS_HEADER.test(l) || RULINGS_ROW.test(l);
+    const approves = (l) => !inBlock(l) && answerBody(l) === l && parseApproval(l) !== null;
+    if (!lines.some(isRequest) || !(approves(lines[lines.length - 1]) || (approves(lines[0]) && lines.slice(1).every(inBlock)))) return null;
+    return notOwnerWords(input, String(input?.transcript_path ?? '')) ? null : PASTED_NUDGE;
   } catch {
     return null;
   }
@@ -1735,9 +1827,10 @@ export function ownerGrantGap(q = {}) {
 // unreadable or not a real folder, a session file that cannot be read, is not a regular file or is over the size limit, a repo-moves file that is present but unreadable, and a
 // consumed-grants folder that is not a real folder (readGrantMarker would call every grant spent), and a marker whose lookup fails for any reason but "not there" (a consumed folder that cannot be searched). An absent folder (nothing was ever recorded) is no grant, as before.
 // Returns { grants(k), grantGap(k) } for the repository and PR at counted round k and ANY head: grants -> the records the owner typed (provenance confirmed), grantGap -> 'none' | 'provenance' | 'ok'.
-export function ownerGrantLookups({ repo, pr, home = accountHome(), now = Date.now } = {}) {
+// `movesRead` (optional): an already made readRepoMoves answer, so a caller that also reads the moves elsewhere (defer-fixes' click lookup) uses ONE read for both.
+export function ownerGrantLookups({ repo, pr, home = accountHome(), now = Date.now, movesRead } = {}) {
   const base = [];
-  const moves = readRepoMoves({ home });
+  const moves = movesRead ?? readRepoMoves({ home });
   if (moves.error) base.push(`the recorded repository moves cannot be read (${moves.error})`);
   if (chainState(home, CONSUMED_REL) === 'unsafe') base.push('the consumed-grants folder is not a real folder');
   const read = (k) => {

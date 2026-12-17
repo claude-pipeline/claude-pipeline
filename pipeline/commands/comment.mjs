@@ -7,7 +7,7 @@ import { EXIT, UsageError, parseCommandArgs, intOption, requireOption } from '..
 import { guarded } from '../lib/cmd-common.mjs';
 import { loadConfig, DEFAULTS } from '../lib/config.mjs';
 import { loadState } from '../lib/state.mjs';
-import { MARKERS, summarySections, needsHumanComment, blockedComment, blockedReasonComment, awaitingReviewComment } from '../lib/render.mjs';
+import { MARKERS, summarySections, carriedLine, needsHumanComment, blockedComment, blockedReasonComment, awaitingReviewComment } from '../lib/render.mjs';
 import { recordForOutcome } from '../lib/run-record.mjs';
 import { writeRunRecord } from '../lib/run-progress.mjs';
 import { readSummaryComment } from '../lib/summary-comment.mjs';
@@ -26,6 +26,7 @@ export const meta = {
     '  --kind blocked renders the verify report\'s failure; with --reason TEXT it renders a "the review stopped: TEXT" comment instead (no report needed), e.g. the advice of a stop that waits for a terminal restart.',
     '  --kind needs-human adds, when a review state with at least one round exists for this PR, a short status block under the paragraph: rounds, booked cost (with the last round\'s share),',
     '  open items with their severity and why the review is not clean (the extra-round ask\'s text without its recommendation). Display only: a part that cannot be read becomes a "not available" line; the comment is always written.',
+    '  --kind triage also adds {findingsOmitted:true, warnings:[...]} when the repository\'s outbound scan refused the rendered comment or the review state its marker embeds: both are then published without the reviewers\' free text (titles, files, reasoning; ids, rounds, decisions, confidences and owner grants stay; the embedded state is marked redacted with the hash of the full state), and still refused after that (outbound-scan-blocked) fails as before',
     '  --kind triage also adds {redraftAdvice:true, warnings:[...]}: run `pipeline redraft --pr N` before the first fix push, when the repo has ci.draft_while_iterating, the state holds',
     '  an ACCEPT item not yet implemented (a fix is coming) and the PR is READY. Advice only, never a failure: no such item, a draft PR or a PR that cannot be read gets none.',
   ].join('\n'),
@@ -70,14 +71,16 @@ async function reportPath(root) {
 // The summary comment also carries the run record: write the sections through the one writer, which keeps an existing
 // record (and sets how the run ended on it).
 function summaryKind(gh, pr, sections, outcome) {
-  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid']);
-  const existing = readSummaryComment(gh, pr);
+  const view = gh.prView(pr, ['headRefName', 'baseRefName', 'headRefOid', 'id']);
+  const existing = readSummaryComment(gh, pr, { prNode: view.id });
   if (existing.status === 'unsupported') throw new UsageError('the summary comment carries a run record from a newer pipeline version: update the pipeline CLI first');
-  const { record, warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, {
+  const outcomeOpts = {
     repo: gh.repo().slug, pr, branch: view.headRefName, baseRef: view.baseRefName, head: view.headRefOid,
-    outcome, host: hostname(), now: Date.now(),
-  });
-  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true });
+    outcome, host: hostname(), now: Date.now(), repoName: (old) => gh.apiText(`repos/${old}`, '.full_name'),
+  };
+  const { warnings } = recordForOutcome(existing.status === 'ok' ? existing.record : null, outcomeOpts);
+  const record = (fresh) => recordForOutcome(fresh.status === 'ok' ? fresh.record : null, outcomeOpts).record;
+  const r = writeRunRecord(gh, pr, { record, sections, firstRead: existing, retry: true, prNode: view.id });
   for (const w of r.warnings) if (!warnings.includes(w)) warnings.push(w);
   return { exitCode: EXIT.OK, output: { ok: true, kind: 'summary', pr, action: r.action, url: r.url, id: r.id, step: r.record.step, warnings } };
 }
@@ -127,7 +130,8 @@ export const run = guarded(async (argv, ctx) => {
   } else if (kind === 'summary') {
     const outcome = requireOption(values, 'outcome');
     const state = requireState(root, kind);
-    body = summarySections(state, { outcome, built: values.built, modelProofs: readModelProofs(root, state) });
+    const modelProofs = readModelProofs(root, state);
+    body = (fresh) => (room) => summarySections(state, { outcome, built: values.built, modelProofs, ciNote: carriedLine(fresh.sections), room }); // from the fresh read: keep its ready-PR push line (#1259), return a function of the room beside the status block and the record (#1202)
   } else if (kind === 'blocked' && values.reason !== undefined) {
     body = blockedReasonComment(values.reason);
   } else if (kind === 'blocked') {
@@ -166,7 +170,10 @@ export const run = guarded(async (argv, ctx) => {
     return guardGh(() => withReviewLock(root, pr, ctx, () => {
       const state = requireState(root, kind);
       const r = publishTriage({ gh, root, pr, state });
-      return { exitCode: EXIT.OK, output: { ok: true, kind, pr, action: r.action, url: r.url, id: r.id, ...redraftAdvice({ config: cfg.ok ? cfg.config : null, state, gh, pr }) } };
+      const advice = redraftAdvice({ config: cfg.ok ? cfg.config : null, state, gh, pr });
+      // The outbound scan refused the quoted review-finding text: the comment was published without it (#1424).
+      const warnings = [...(advice.warnings ?? []), ...(r.findingsOmitted ? ['the outbound scan refused the review-finding text of the triage comment or of the review state it embeds: the comment was published redacted (finding titles, files and reasoning replaced by a stand-in, in the rows and in the embedded state); the ids, decisions and hashes are unchanged, and the full text stays in the local review state (`pipeline state show`)'] : [])];
+      return { exitCode: EXIT.OK, output: { ok: true, kind, pr, action: r.action, url: r.url, id: r.id, ...advice, ...(r.findingsOmitted ? { findingsOmitted: true } : {}), ...(warnings.length > 0 ? { warnings } : {}) } };
     }));
   }
   return guardGh(() => {

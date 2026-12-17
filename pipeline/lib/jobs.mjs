@@ -210,8 +210,8 @@ export function startJob(name, command, { cwd, dir, policy, env, tag } = {}) {
   }
 }
 
-// Last TAIL_LINES lines of the log, '' when there is none yet.
-function tailOf(jobDir) {
+// The last TAIL_BYTES of the log as { start (its byte offset in the log), buf }, null when there is none yet.
+function readTail(jobDir) {
   let fd;
   try {
     fd = openSync(path.join(jobDir, 'log'), 'r');
@@ -224,15 +224,56 @@ function tailOf(jobDir) {
       if (n === 0) break;
       got += n;
     }
-    const lines = buf.subarray(0, got).toString('utf8').split(/\r?\n/);
-    if (lines[lines.length - 1] === '') lines.pop(); // the final newline
-    if (start > 0 && lines.length > 1) lines.shift(); // we began mid-line
-    return lines.slice(-TAIL_LINES).join('\n');
+    return { start, buf: buf.subarray(0, got) };
   } catch {
-    return '';
+    return null;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+// The lines of the last TAIL_BYTES of the log ([] when there is none yet).
+function logLines(jobDir) {
+  const tail = readTail(jobDir);
+  if (tail === null) return [];
+  const lines = tail.buf.toString('utf8').split(/\r?\n/);
+  if (lines[lines.length - 1] === '') lines.pop(); // the final newline
+  if (tail.start > 0 && lines.length > 1) lines.shift(); // we began mid-line
+  return lines;
+}
+
+// Last TAIL_LINES lines of the log, '' when there is none yet.
+const tailOf = (jobDir) => logLines(jobDir).slice(-TAIL_LINES).join('\n');
+
+// A command announces something worth waking a waiter for with one log line: `pipeline-event <ISO time> <name> [<json>]` (the merge job's first queue removal).
+// A wait of a run answers each such line once: EVENT_CURSOR in the job directory holds { end: the byte offset just past the last event line a wait returned, runId: the run that wait was of }, so an event printed before
+// the wait began still wakes it, a later wait of the same run does not get it again, and a stamp in the far future hides nothing (the offset, not the time, decides). The next run
+// of the job clears the directory, and the cursor with it; a cursor of another run (a stale waiter wrote it after the directory was recreated) counts as absent (a run whose meta.json has no runId is waited on as runId null, and its cursor matches it).
+// `s`: the payload is the rest of a line already split on LF, and JSON.stringify leaves U+2028 / U+2029 raw in it.
+const EVENT_LINE = /^pipeline-event (\S+) (\S+)(?: (.*))?$/s;
+const EVENT_CURSOR = 'event-cursor.json';
+// -> the first complete event line past the cursor as { name, time, data, end } (data: the parsed JSON, or null when the line has none or it is not JSON), else null.
+function eventAfterCursor(jobDir, runId) {
+  const tail = readTail(jobDir);
+  if (tail === null) return null;
+  const cursor = readJson(path.join(jobDir, EVENT_CURSOR));
+  const after = (cursor?.runId ?? null) === runId && Number.isSafeInteger(cursor?.end) ? cursor.end : 0;
+  let from = 0;
+  if (tail.start > 0) { // we began mid-line: skip to the first line start
+    const nl = tail.buf.indexOf(10);
+    if (nl === -1) return null;
+    from = nl + 1;
+  }
+  for (let nl = tail.buf.indexOf(10, from); nl !== -1; from = nl + 1, nl = tail.buf.indexOf(10, from)) {
+    const end = tail.start + nl + 1;
+    if (end <= after) continue;
+    const m = EVENT_LINE.exec(tail.buf.toString('utf8', from, nl).replace(/\r$/, ''));
+    if (m === null) continue;
+    let data = null;
+    try { data = m[3] === undefined ? null : JSON.parse(m[3]); } catch { /* the line carries no JSON */ }
+    return { name: m[2], time: m[1], data, end };
+  }
+  return null;
 }
 
 function exitCodeOf({ code, signal }) {
@@ -336,13 +377,25 @@ export function jobMayBeRunning(name, opts = {}) {
 // timeoutMs under the 10-minute tool limit (default 9 minutes). With expectRunId, a job directory that
 // now belongs to another run (checked on every poll) resolves as 'replaced'.
 // shouldStop() (optional) is polled with the snapshot: true ends the wait with the job still running (the caller's parent is gone).
-export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 1000, expectRunId, full = false, shouldStop } = {}) {
+// wakeOnEvent: a `pipeline-event` line in the log that no wait of this run has returned yet ends it with the job still running, as { ...snapshot, event }, even when the line
+// was printed before this wait began; the line is then marked returned, so a caller that loops on waits is woken once per event. A wait without wakeOnEvent never marks one.
+export async function waitJob(name, { cwd, dir, timeoutMs = 540_000, pollMs = 1000, expectRunId, full = false, shouldStop, wakeOnEvent = false } = {}) {
   const { jobDir } = locate(name, { cwd, dir });
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   for (;;) {
     const s = snapshot(jobDir, expectRunId, { full });
     if (s.state !== 'running') return s;
     if (shouldStop?.()) return { ...s, stopped: true };
+    const found = wakeOnEvent ? eventAfterCursor(jobDir, s.runId) : null;
+    if (found !== null) {
+      // (the log was read by pathname: a run that replaced this one in between owns that event, not s.runId; a missing runId reads as null, like in snapshot)
+      const again = readJson(path.join(jobDir, 'meta.json'));
+      if (!again || (again.runId ?? null) !== s.runId) return { state: 'replaced' };
+      const { end, ...event } = found;
+      try { writeJsonAtomic(path.join(jobDir, EVENT_CURSOR), { end, runId: s.runId }); } catch { /* a cursor that cannot be kept: this wait still answers */ }
+      return { ...s, event };
+    }
     const left = deadline - Date.now();
     if (left <= 0) return s;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, left)));

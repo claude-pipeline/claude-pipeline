@@ -2,13 +2,13 @@
 // The gh calls run against the scripted fake gh (the queue is only read live, never from config).
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { GhError } from '../pipeline/lib/proc.mjs';
 import { createGitHub } from '../pipeline/lib/github.mjs';
-import { QueueUnreadable, queueModeFor, queueRulesOf, queueWaitMs, beginAttempt, confirmAttempt, endRecord, liveRecords, mayRequeue, noteRemoval, openRecord, readQueueRecord, reconcile, recordIsFor, setHold, watchQueue, queueRecordPath, REASON_GROUP_CHECKS, REASON_MANUAL, REASON_MERGED, REQUEUE_REASONS } from '../pipeline/lib/merge-queue.mjs';
+import { QueueUnreadable, queueModeFor, queueRulesOf, queueWaitMs, beginAttempt, confirmAttempt, endRecord, liveRecords, mayRequeue, noteRemoval, openRecord, readQueueRecord, reconcile, recordIsFor, setHold, watchQueue, queueRecordPath, REASON_GROUP_CHECKS, REASON_MANUAL, REASON_MERGED, REQUEUE_REASONS, failureSignature, repeatedFailure } from '../pipeline/lib/merge-queue.mjs';
 import { createFakeGh, REPO_VIEW } from './helpers/fakegh-env.mjs';
 
 const REPO = { match: '^repo view', stdoutJson: REPO_VIEW };
@@ -376,6 +376,64 @@ test('mayRequeue: once per head, across restarts (record on disk); a repeated no
   assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), false, 'a second confirmed removal ends the budget');
 });
 
+// #1148 review round 1. R1-B1: the removals of a head carry into the head's next record, each counted once by its identity: GitHub still shows the previous record's
+// last removal as the newest one, and noting it again on the new record (a retry after enqueue-failed) must not read as a second failure of the same kind.
+test('#1148 R1-B1: a removal the new record notes again (GitHub still shows it) is the SAME removal: no repeated failure, the one re-queue stays', () => {
+  const root = repoDir();
+  const rem = (id, at, signature) => ({ entryId: id, reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at, signature });
+  beginAttempt(root, 7, HEAD, APPROVAL, IDENT);
+  noteRemoval(root, 7, rem('MQE_1', '2026-11-09T08:30:00Z', 'ci :: unit'));
+  noteRemoval(root, 7, rem('MQE_2', '2026-11-09T09:30:00Z', 'ci :: pgTAP'));
+  endRecord(root, 7, 'removed');
+  openRecord(root, 7, HEAD, APPROVAL, IDENT); // the owner's fresh word
+  assert.deepEqual(readQueueRecord(root, 7).failures.map((f) => f.signature), ['ci :: unit', 'ci :: pgTAP']);
+  noteRemoval(root, 7, rem('MQE_2', '2026-11-09T09:30:00Z', 'ci :: pgTAP')); // read again from GitHub's timeline
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), null, 'one real failure of each kind so far');
+  assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), true);
+  noteRemoval(root, 7, rem('MQE_3', '2026-11-09T10:30:00Z', 'ci :: unit')); // a real new one that repeats the first
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit');
+  noteRemoval(root, 7, rem('MQE_4', '2026-11-09T11:30:00Z', null));
+  assert.equal(readQueueRecord(root, 7).removals.length, 3);
+});
+
+// R2-B2: revision 50c32570 wrote `failures` as bare signature strings; such a record must still count them (and keep them when the head's record is reopened).
+test('#1148 R2-B2: a record whose `failures` holds a bare signature string counts it: a matching new removal is a repeated failure, and the string survives a reopen', () => {
+  const root = repoDir();
+  openRecord(root, 7, HEAD, APPROVAL, IDENT);
+  const file = queueRecordPath(root, 7);
+  const rec = { ...readQueueRecord(root, 7), failures: ['ci :: unit'] };
+  writeFileSync(file, JSON.stringify(rec));
+  noteRemoval(root, 7, { entryId: 'MQE_1', reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at: '2026-11-09T08:30:00Z', signature: 'ci :: unit' });
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit');
+  assert.equal(mayRequeue(readQueueRecord(root, 7), HEAD, REASON_GROUP_CHECKS), false);
+  endRecord(root, 7, 'removed');
+  openRecord(root, 7, HEAD, APPROVAL, IDENT);
+  assert.equal(repeatedFailure(readQueueRecord(root, 7)), 'ci :: unit', 'the history is carried into the reopened record');
+});
+
+// R1-B2: an ended record of another head keeps its own history: a watch of a head queued elsewhere does not write that head's removal onto it.
+test('#1148 R1-B2: watching an externally queued head J never notes its removal on the ended record of head H', async () => {
+  const OTHER = 'd'.repeat(40);
+  const c = clock();
+  const root = repoDir();
+  beginAttempt(root, 7, HEAD, APPROVAL, IDENT);
+  noteRemoval(root, 7, { entryId: 'MQE_1', reason: REASON_GROUP_CHECKS, beforeCommit: QUEUE_COMMIT, at: '2026-11-09T07:30:00Z', signature: 'ci :: unit' });
+  endRecord(root, 7, 'removed');
+  const gh = stubGh({ states: [{ ...inQ(), head: OTHER }, st({ head: OTHER })], events: [[added(), removed(REASON_GROUP_CHECKS)]] });
+  const r = await watchQueue({ gh, root, pr: 7, head: OTHER, budgetMs: 3_600_000, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'removed');
+  assert.equal(readQueueRecord(root, 7).removals.length, 1, "H's record is untouched");
+});
+
+// R1-B3: the status list is every status ever posted: only the newest of a context counts, or two different failures could share a signature.
+test('#1148 R1-B3: a status that failed and then recovered is not part of the failure signature', () => {
+  const run = (statuses) => ({ checkRunsOf: () => [], statusesOf: () => statuses });
+  const lintFailing = run([{ context: 'unit', state: 'failure' }, { context: 'lint', state: 'success' }, { context: 'lint', state: 'failure' }]); // newest first
+  const unitFailing = run([{ context: 'lint', state: 'failure' }, { context: 'unit', state: 'success' }, { context: 'unit', state: 'failure' }]);
+  assert.equal(failureSignature(lintFailing, QUEUE_COMMIT), 'unit');
+  assert.equal(failureSignature(unitFailing, QUEUE_COMMIT), 'lint');
+});
+
 test('manual removal never re-queues; unknown reasons never re-queue', () => {
   const root = repoDir();
   beginAttempt(root, 7, HEAD, APPROVAL, IDENT);
@@ -718,6 +776,92 @@ test('watchQueue progress: one stall warning per window while nothing moves, and
   assert.equal(stalls.length, 2);
   assert.ok(stalls[0].at < 45 * MIN, 'the first warning comes before the position moved');
   assert.ok(stalls[1].at >= 45 * MIN + 30 * MIN, 'the second needs a whole new window after the move');
+});
+
+// #1154: the budget fits the entry's own build; an entry behind others is still waiting when it ends. eaglewatch #2993 sat at position 5, `P merge` returned
+// `still-queued` after ~40 min and the PR merged by itself 2.5 h later with no wait running.
+const movingQueue = (c, { everyMin = 10, stopMovingAtMin = Infinity, mergedAtMin = Infinity } = {}) => withChecks(stubGh({ states: [() => {
+  const min = (c.t - Date.parse(T0)) / MIN;
+  if (min >= mergedAtMin) return merged;
+  return queuedAt()(100 - Math.floor(Math.min(min, stopMovingAtMin) / everyMin));
+}] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+
+test('#1154 watchQueue: an entry whose position keeps changing past the budget is watched on and ends merged, not still-queued', async () => {
+  const c = clock();
+  const gh = movingQueue(c, { mergedAtMin: 150 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'merged');
+  assert.deepEqual(gh.calls, [], 'watching on never dequeues');
+});
+
+test('#1154 watchQueue: past the budget with nothing changed for stallMs the watch stops still-queued, and says why', async () => {
+  const c = clock();
+  const { lines, log } = logger(c);
+  const gh = movingQueue(c, { stopMovingAtMin: 45, mergedAtMin: 500 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep, log });
+  assert.equal(r.state, 'still-queued');
+  const at = (c.t - Date.parse(T0)) / MIN;
+  assert.ok(at >= 70 && at <= 85, `stops about 30 min after the last change (45 min), got ${at}`);
+  assert.match(lines.at(-1).l, /^PR #7 still queued after \d+ min \(stopped waiting: the queue showed no change for \d+ min\) — re-run P merge to keep watching$/);
+  assert.deepEqual(gh.calls, []);
+});
+
+test('#1154 watchQueue: an entry that keeps moving stops at the 6 h ceiling, still-queued and not dequeued', async () => {
+  const c = clock();
+  const { lines, log } = logger(c);
+  const gh = movingQueue(c, { mergedAtMin: 10_000 });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep, log });
+  assert.equal(r.state, 'still-queued');
+  const at = (c.t - Date.parse(T0)) / MIN;
+  assert.ok(at >= 360 && at <= 362, `stops at the ceiling, got ${at}`);
+  assert.match(lines.at(-1).l, /\(stopped waiting: the 6 h ceiling\)/);
+  assert.deepEqual(gh.calls, []);
+});
+
+test('#1154 R1-B1 watchQueue: a position change first seen by the deadline poll (between two heartbeats) keeps the watch going', async () => {
+  const c = clock();
+  // budget 42 min with 90 s polls and 4 min beats: the poll at minute 42 is not a heartbeat poll; it is the first to see position 4
+  const gh = withChecks(stubGh({ states: [() => {
+    const min = (c.t - Date.parse(T0)) / MIN;
+    return min >= 60 ? merged : queuedAt()(min >= 42 ? 4 : 5);
+  }] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 42 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'merged');
+});
+
+test('#1154 R1-B2 watchQueue: checks that are unreadable every other beat on a stationary entry do not count as movement', async () => {
+  const c = clock();
+  const gh = withChecks(stubGh({ states: [() => queuedAt()((c.t - Date.parse(T0)) / MIN < 35 ? 2 : 1)] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+  let reads = 0;
+  gh.checkRunsOf = () => { reads += 1; if (reads % 2 === 0) throw new Error('rate limited'); return [{ id: 1, name: 'ci', status: 'in_progress' }]; };
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'still-queued');
+  const at = (c.t - Date.parse(T0)) / MIN;
+  assert.ok(at >= 60 && at <= 75, `stops about 30 min after the position change (35 min), got ${at}`);
+});
+
+test('#1154 R2-B1 watchQueue: check reads that fail until after the budget, then succeed unchanged on a stationary entry, are not a change', async () => {
+  const c = clock();
+  const gh = withChecks(stubGh({ states: [() => queuedAt()(2)] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+  gh.checkRunsOf = () => {
+    if ((c.t - Date.parse(T0)) / MIN < 36) throw new Error('rate limited');
+    return [{ id: 1, name: 'ci', status: 'in_progress' }];
+  };
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 40 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep });
+  assert.equal(r.state, 'still-queued');
+  assert.ok((c.t - Date.parse(T0)) / MIN <= 41, 'nothing moved, so the watch ends at the budget, not 30 min later');
+});
+
+test('#1154 R2-S1 watchQueue: the entry moves shortly before the budget and is then not visible: the stop reason says so', async () => {
+  const c = clock();
+  const { lines, log } = logger(c);
+  const gh = withChecks(stubGh({ states: [() => {
+    const min = (c.t - Date.parse(T0)) / MIN;
+    return min >= 41 ? st() : queuedAt()(min >= 38 ? 4 : 5);
+  }] }), { runs: [{ id: 1, name: 'ci', status: 'in_progress' }] });
+  const r = await watchQueue({ gh, root: repoDir(), pr: 7, head: HEAD, budgetMs: 42 * MIN, blockers: noBlockers, now: c.now, sleep: c.sleep, log });
+  assert.equal(r.state, 'still-queued');
+  assert.match(lines.at(-1).l, /^PR #7 still queued after \d+ min \(stopped waiting: the entry is not visible in the merge queue\) — re-run P merge to keep watching$/);
 });
 
 test('watchQueue progress: a check read that fails says "checks unreadable", keeps the signature stable and the wait goes on to the merge', async () => {

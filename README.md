@@ -17,7 +17,7 @@ Into `~/.claude` (or `$CLAUDE_CONFIG_DIR`):
 | Piece | What it does |
 |---|---|
 | skills `review`, `verify`, `pipeline-setup` | the process: review builds the change and runs the cross-model review, then asks you to merge; verify runs the quick check; pipeline-setup onboards a repo |
-| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
+| agents `implementer`, `verifier` (Sonnet), `judge` (Opus), `substitute-opus` / `substitute-fable` (read-only stand-ins for Codex on a round it could not review: `pipeline substitute`), `arbiter-opus` and `arbiter-opus-fix` (Opus: the arbiter on ordinary later rounds, `review.later_rounds_reviewer`), `arbiter` and `arbiter-fix` (Fable; `arbiter-fix` is the lower-effort variant `arbiter needed` picks for a fix round) | the judgment; models are pinned in the agent files and proven from transcripts |
 | `pipeline/bin/pipeline.mjs` | one zero-dependency Node CLI that makes every deterministic decision (hard-stops, final gate, merge) |
 | hook `guard-git` (matcher `Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks pushes/force-pushes to `main`, admin merges, protection edits, approval-label changes, whether typed in a shell, a `Monitor` command, a script file or an MCP tool call |
 | hook `guard-files` (matcher `Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell\|Monitor\|mcp__.*`) | blocks agents editing the pipeline's own files and settings — **installed last**, after the proofs |
@@ -124,7 +124,7 @@ Two things tell you where an install stands:
 ### Automatic updates
 
 Optional. A small job on your machine checks `main` every few minutes and installs it for you, but
-only when no review is running, so a review is never cut off halfway. The manual `update` keeps
+only when no pipeline command or job is running at that moment, so a command is never cut off halfway. A review you have open but are not running a command in (you are reading, or Claude is thinking) does not hold it back: your next command simply runs on the new version. The manual `update` keeps
 working exactly as before.
 
 - **The `pupdate` shortcut.** Put this in your own `~/.zshrc` (the installer never edits your
@@ -151,7 +151,7 @@ working exactly as before.
   be on your `PATH` when you install it, and its log is `~/.local/state/pipeline/cron-auto-update.log`.
 - **What one run does.**
   - Up to date: nothing, and no message.
-  - Behind `main`: downloads it, then installs it **only if no review is running**. If one is, it
+  - Behind `main`: downloads it, then installs it **only if nothing is in flight** (no pipeline command or job running right then). If something is, it
     writes nothing, logs one line saying what is live, and tries again next run.
   - If the installed copy changed while the download ran (an edit of yours, a manual update), it
     installs nothing and looks again next run.
@@ -166,17 +166,16 @@ working exactly as before.
     update or a review start holds the admission lock) the update waits and retries; the session
     line and the log say so, never "a review is running". You get one message if that happens three
     runs in a row.
-- **What counts as "a review is running".** The installer looks, under a lock, for any of these:
+- **What counts as "in flight".** The installer looks, under a lock, for any of these:
   - a *review lease*: while you are in a Claude session, every pipeline command that touches a
     worktree's review (`codex-review`, `merge`, `verify`, `summary` and so on; the list is in
     `docs/cli.md`) records that the session is working on it. `summary` (the stop ritual) or an
-    ended run closes it. A lease stops counting when the session is gone, after `/clear` or a
-    resume (same process, new session id), or after 6 hours with no pipeline command; a detached
-    `P job` still running in the worktree keeps it alive (whatever its age), and a lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
+    ended run closes it. For the installer a session's lease does not count by itself (since 2026-12-13): every pipeline command running in the session takes a small `proc-<pid>-…` lease of its own for as long as it runs, and those count, as does a detached
+    `P job` still running in the worktree (whatever its age); a session sitting between commands counts for nothing. A lease written or renewed by an older install has no such marker, so it counts until it is gone or 6 hours old, as before. A lease closed while a job still runs ends with that job. A pipeline command typed in a plain terminal takes a lease too, for exactly as long as it runs: a small
     `proc-<pid>-…` file that is removed when the command ends, fails, is interrupted (Ctrl-C) or is terminated. Such a lease counts as dead only when the process is
     proven gone (`ps` shows no such pid, or another process started under it, or the pid no longer exists); if that cannot be checked (no `ps`, a lease from
     another machine) it counts as live, never as "old", so a stuck one needs you: the 24-hour message names the file to delete once you know no pipeline command is running
-    in a terminal, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
+    in a terminal or a session, or points at the `leases` command (read only: lists what is live, unreadable and, with `--all`, dead). A command typed in a terminal while an update is
     swapping waits up to 20 seconds, then stops with "retry in a minute"; one that started across the swap stops with `updated-while-starting`; a read-only home stops
     leased commands with `review-lease-unwritable`. Rolling back to an older pipeline makes these files unreadable to it, which counts as live (it waits until the
     command ends or you delete the file). Programs a command started (Codex, a verify step) are not tracked: they load nothing from the install;
@@ -208,8 +207,8 @@ working exactly as before.
   `blocked-modified` or `failed`; when it last checked; the installed and `main` shas; the command
   to run). The `update-notice` hook reads only that file when a session starts and prints one line,
   nothing when you are current:
-  - `pipeline update available — installs automatically when no review is running`
-  - `pipeline update waiting on a review in <repo> #N` (or just the repo, or `a running review`)
+  - `pipeline update available — installs automatically when no pipeline step or job is running`
+  - `pipeline update waiting on a running pipeline step in <repo> #N` (or just the repo, or `a running pipeline step or job`; `an unfinished merge` / `a running job` when that is what holds it)
   - `pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why` (every blocker is a scan error, not a review)
   - `pipeline update needs you: run pupdate` (blocked or failed)
 - **A stated limit.** The swap replaces the guard hooks one by one. A guard hook that Claude Code
@@ -373,7 +372,7 @@ head you did not review (the receipt names the head the event carried).
   `extra round` alike; no guard names the `claude` CLI yet (see #132 / PR #133).
 - **Branch protection needs GitHub Pro** for private repos. Without it a repo runs in `gate`
   mode (skills and CLI only) and preflight says so.
-- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`); CI runs the full verify, the
+- **Quick check locally, CI is the full proof.** The agent runs only `verify.quick` on the changed area (in this repo: six fixed test files plus the tests related to the branch's changes, within a time budget, `CP_QUICK_RELATED_BUDGET_MS`; a changed test file too heavy for its own cap, `CP_QUICK_CHANGED_CAP_MS`, is deferred to CI and named in the quick log); CI runs the full verify, the
   repo's existing checks and the cheap guard jobs (E2E only for high-risk PRs). The owner merges, never the agent.
 - **Verify slots are per machine.** `verify.max_parallel_full` limits full verifies on one computer, not across your machines, and the
   `verify.max_load` check is skipped on Windows (with a warning).
@@ -389,7 +388,7 @@ head you did not review (the receipt names the head the event carried).
 mention: `owner_approval` (`label` by default; `chat` drops the approval labels: blocking hard-stops and test-integrity
 violations no longer fail CI, the review skill stops before the merge, lists them in a PR comment and merges when you say
 "merge" in chat; the PR ends as `awaiting-owner-merge`), `ci.guard_checks` (default `true`: the `Test integrity` and `Hard-stop scan` statuses are always
-required on top of `ci.required_checks`; `false` only for a repo that does not run `pipeline-guards.yml`), `ci.merge_checks` (optional list: checks your own merge command also requires although branch protection does not; `pipeline ci-wait` waits for them when they report, like required checks, and reports one that never reports as `notOwed`; `protect` ignores them), `ci.review_check`
+required on top of `ci.required_checks`; `false` only for a repo that does not run `pipeline-guards.yml`), `ci.merge_checks` (optional list: checks your own merge command also requires although branch protection does not; `pipeline ci-wait` waits for them when they report, like required checks, and reports one that never reports as `notOwed`; `protect` ignores them), `ci.advisory_checks` (optional list: checks your own merge command deliberately ignores; a red one does not fail `pipeline ci-wait`, which lists it as `advisory`; read from the default branch's config; may not overlap the required or merge checks), `ci.review_check`
 (default `false`; `true` makes the guards also post `Cross-model review`, green only when the newest review-complete comment
 names the head's content hash, and every required-check list includes it; turn it on together with branch protection), `ci.draft_while_iterating` (default `false`; `true` makes `pipeline redraft` turn a ready PR back to draft before a fix push, so
 the heavy CI runs once when it is marked ready again; set it only when every heavy required workflow skips drafts, lists
@@ -414,7 +413,7 @@ Six `review` keys. The first three are inert until you set them; `review.post_ma
 | `review.trip_wire_extra_rounds` | `3` | `1..10`: once a PR has reviewed `review.max_rounds` + this many counted rounds, `triage round-request` stops with `trip-wire` and a process review (status, new accepts per round, past-limit share) instead of printing another round line. |
 | `review.trip_wire_not_falling` | `2` | `1..5`: past-limit rounds whose new-ACCEPT count did not fall below the round before (and was above zero) that trip the same stop. The smaller value of the two configs applies. |
 
-Every ask for one more round also carries display-only text: a `nextRound` prediction (what the round would be: base-only, resolution-only, a counted conflict round on the PR's own changes or a counted whole-PR round, why the free resolution round was refused, and the no-round alternative of reverting own commits after a clean review), a worded `Recommended: follow up | one more round | stop and park or split` line, and from counted round 6 a `longReview` (the last three rounds' findings and a blocking-loop flag). `codex-review --plan` and `round codex` show `reviewKind` and `resolutionIneligible`; `stats rounds` totals them by kind and by reason; `pipeline summary` adds a soft "Tests added" line. None of it decides anything.
+Every ask for one more round also carries display-only text: a `nextRound` prediction (what the round would be: base-only, resolution-only, a counted conflict round on the PR's own changes or a counted whole-PR round, why the free resolution round was refused, and the no-round alternative of reverting own commits after a clean review), a worded `Recommended: follow up | one more round | stop and park or split | stop and park` line (the last when every open fix is already built, so no split is offered), and from counted round 6 a `longReview` (the last three rounds' findings and a blocking-loop flag). `codex-review --plan` and `round codex` show `reviewKind` and `resolutionIneligible`; `stats rounds` totals them by kind and by reason; `pipeline summary` adds a soft "Tests added" line. None of it decides anything.
 
 The trip-wire is a prompt, not a gate: it is ON by default in chat mode (every installation gets it on update), the owner answers it, and `triage round-request --after-process-review` prints the usual round line afterwards (still returning `tripWire`); the owner still has to type "extra round". Past-limit rounds have always needed that word, so the wire only adds a look at the whole process first. It uses the existing run-record outcome `blocked` with `detail: process-review`, no new outcome. `review.post_max_suggestions` and a state that carries a post-limit FOLLOW-UP raise the state format to version 6: an older CLI refuses such a state ("update the pipeline") instead of treating the unfiled follow-up as complete. Rollback: finish or re-run review of affected PRs on the new CLI (or `pipeline state discard-round` the rounds) before downgrading, then remove the keys.
 
@@ -440,7 +439,7 @@ back of the queue; your exits are merging the PR ahead, releasing its hold, or t
 
 No setting: when GitHub reports a merge queue on a PR's base branch, `pipeline merge` enqueues the exact head you approved ("merge" once, no catch-up CI, no merge hold,
 no `pipeline update-branch`) and GitHub merges it after testing it on top of main and everything ahead of it. The pipeline keeps watching the usual stop conditions
-(`needs-human` / `pipeline-blocked`, pause and rollback issues) and re-queues the same head once if the group's checks removed it; a second removal is red CI. Sessions cannot
+(`needs-human` / `pipeline-blocked`, pause and rollback issues) and re-queues the same head once if the group's checks removed it; a second removal is red CI, and a head removed twice for the same failed job and step is never re-queued until it changes. Sessions cannot
 enqueue, dequeue or enable auto-merge by hand (the guard points them to `P merge --pr N`). If the session ends, `pipeline queue-sweep` carries every queued PR to its end: on macOS the
 installer writes the LaunchAgent `com.claude-pipeline.queue-sweep` (every 10 minutes, exits at once when nothing is queued) and removes it on uninstall. Queue off: nothing changes.
 One gap stays: a stop condition set after the queue's last check but before GitHub merges the group is caught only while a `merge` job polls; otherwise the sweep reports it afterwards.

@@ -13,10 +13,12 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { planSpawn, run } from './proc.mjs';
 import { parseUnifiedDiff } from './diff.mjs';
-import { MAX_BLOCKS, SearchCap, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
+import { MAX_BLOCKS, SearchCap, blockSpans, checkSelection, committedBlock, isMarkerLine, makeBudget, parseConflictBlocks, splitLines } from './resolution.mjs';
 
 // Upper bound for a git call that talks to a remote (fetch, push, ls-remote): a hung one inside a lock cannot be reclaimed.
 export const NETWORK_TIMEOUT_MS = 120_000;
+// Upper bound for a local plumbing call that runs while a lock is held (hash-object, write-tree, rev-parse, ...): a stuck child must not hold the lock forever (#964).
+export const LOCAL_TIMEOUT_MS = 30_000;
 
 // `abnormal: true` = the child did not finish on its own (timed out, killed by a signal, or its output went past the buffer limit): its
 // `code` is not git's answer (a SIGKILLed git reports 1, git's own "no match"), so a catch that maps a code to an answer must test it.
@@ -109,6 +111,15 @@ export function mergeBase(a, b, o) {
 // Is `a` an ancestor of (or equal to) `b`? git's exit 1 (with nothing on stderr) is the answer "no"; a commit git does
 // not know (exit 128) still throws, so a missing object can never read as "no".
 export const isAncestor = (a, b, o) => gitOrNull(['merge-base', '--is-ancestor', assertRef(a, ['merge-base', a, b]), assertRef(b, ['merge-base', a, b])], 1, o) !== null;
+
+// Does `target` (default HEAD) contain commit `sha`? A commit git does not know, or a missing sha, reads as "no" (the completion gates ask it of a merge a rewritten branch may have lost).
+export function headHoldsCommit(sha, o, target = 'HEAD') {
+  try {
+    return isAncestor(sha, target, o);
+  } catch {
+    return false;
+  }
+}
 
 // The installed git as [major, minor], or null when it prints something else. `merge-tree --write-tree` needs 2.38.
 export function gitVersion(o) {
@@ -494,8 +505,9 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
   assertRef(baseRef, ['rev-list', baseRef]);
   const [fromSha, forkSha, headFull] = [from, forkPoint, head].map((x) => revParse(`${assertRef(x, ['rev-parse', x])}^{commit}`, o));
 
-  const { merges } = walkOwnHistory({ from: fromSha, head: headFull, baseRef }, o);
+  const { commits, merges } = walkOwnHistory({ from: fromSha, head: headFull, baseRef }, o);
   if (merges.length === 0) throw fail('history', 'no merge of the base branch since the last reviewed head');
+  const ownCommits = commits - merges.length; // one-parent commits of the PR's own since the last reviewed head (0: only merges of the base branch)
 
   const merged = mergeTreeDetailed(fromSha, forkSha, o);
   if (merged.clean || merged.conflicts.length === 0) throw fail('no-conflict', merged.clean ? 'the trial merge is clean' : 'merge-tree reported a conflict but listed no conflicted file');
@@ -569,6 +581,7 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
   const tick = makeBudget(o?.resolutionSearchBudget);
   const labels = { ours: fromSha, theirs: forkSha };
   const records = [];
+  const spans = new Map(); // path -> the [first, last] marker-blob line spans of its parsed conflict blocks (#716: what a catch-up merge may remove for free)
   for (const c of merged.conflicts) {
     const types = c.types.filter((t) => t !== 'Auto-merging');
     if (types.length === 0) throw fail('evidence', `no message names the conflict at ${c.path}`);
@@ -594,7 +607,11 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
         if (![marker, t2, t3].some((t) => t.includes('\0') || t.includes('\uFFFD'))) {
           const parsed = parseConflictBlocks(splitLines(marker), splitLines(t2), splitLines(t3), tick, labels);
           if (parsed.reason === 'too-many-blocks') throw fail('evidence', `${c.path} has more than ${MAX_BLOCKS} conflict blocks`);
-          if (!parsed.reason) blocks = parsed.blocks;
+          if (!parsed.reason) {
+            blocks = parsed.blocks;
+            const found = blockSpans(parsed, splitLines(marker).length);
+            if (found !== null) spans.set(c.path, found);
+          }
         }
       }
     }
@@ -647,14 +664,14 @@ function conflictChecks({ from, forkPoint, head, baseRef }, o) {
     records.push({ path: c.path, types, messages, stages, head: entryOf(headEntry), headEquals, heads });
   }
   if (revParse(`${headFull}^{tree}`, o) === merged.tree) throw fail('evidence', 'records-only: head equals the marker tree, so there is no patch to review');
-  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records };
+  return { base: merged.tree, conflicted, conflictedCount: conflicted.length, records, ownCommits, spans };
 }
 
 // The base for a counted 'conflict' round (the free resolution proof refused): the marker tree of a trial merge of the last reviewed
 // head `from` with the base branch `forkPoint`, which `head` differs from by the PR's own changes plus how each text conflict was
 // resolved. Admitted only where the evidence is complete (rules H, A, E, X in docs/plans/2026-11-20-round-diff-after-conflicting-merge.md):
 // every conflicted text file's resolution is in the patch, every other conflict has a record of what git staged and what head kept.
-// -> { base: <marker tree id>, conflicted: [<= 50 paths], conflictedCount, records: [{ path, types, messages, stages, head, headEquals, heads }] }
+// -> { base: <marker tree id>, conflicted: [<= 50 paths], conflictedCount, records: [{ path, types, messages, stages, head, headEquals, heads }], ownCommits }
 //  | { unavailable: 'git-too-old' | 'no-conflict' | 'too-many-conflicts: …' | 'history: …' | 'attribute: …' | 'evidence: …' | 'export: …' | 'git-error: …' }
 // The caller falls back to the whole-PR range on `unavailable`.
 export function conflictReviewBase({ from, forkPoint, head, baseRef }, o) {
@@ -729,7 +746,17 @@ export function currentBranch(o) {
   return ref === null ? 'HEAD' : ref.trim().replace(/^refs\/heads\//, '');
 }
 
-export const isClean = (o) => git(['status', '--porcelain=v1', '-uall'], o) === '';
+// With `ref`, HEAD must also BE that commit: HEAD and the cleanliness are read in ONE status call (`# branch.oid` plus any change or untracked
+// entry), so a reset to another commit and back around the check cannot pass (a status check alone does, when the staged changes equal that
+// commit's tree; and a separate `git diff <ref>` never lists untracked files).
+export function isClean(o, ref) {
+  if (ref === undefined) return git(['status', '--porcelain=v1', '-uall'], o) === '';
+  assertRef(ref, ['status', '--porcelain=v2', '--branch', ref]);
+  const lines = git(['status', '--porcelain=v2', '--branch', '-uall'], o).split('\n').filter((l) => l !== '');
+  if (!(lines.some((l) => l === `# branch.oid ${ref}`) && lines.every((l) => l.startsWith('# ')))) return false;
+  // R4-B1: one status call resolves HEAD twice, so a branch that moved during its scan can show `ref` with no entries for another tree: the index and the working tree are also compared with the fixed commit (exit 1 = differs; anything else throws)
+  return gitOrNull(['diff', '--quiet', ref, '--'], 1, o) !== null && gitOrNull(['diff', '--cached', '--quiet', ref, '--'], 1, o) !== null;
+}
 
 export const revParse = (ref, o) => git(['rev-parse', '--verify', assertRef(ref, ['rev-parse', '--verify', ref])], o).trim();
 

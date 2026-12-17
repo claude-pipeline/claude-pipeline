@@ -1,8 +1,8 @@
 ---
 name: substitute-opus
-description: Pipeline substitute reviewer (Opus, effort high). Stands in for Codex on a round Codex could not review (its quota is spent, or the round is a small fix-check the Codex budget withheld) when the PR's highest risk so far is low or medium. Its input file is the Codex review prompt plus an evidence map; it answers with Codex's findings JSON. Read-only. Called at most once per attempt.
+description: Pipeline substitute reviewer (Opus, effort medium). Stands in for Codex on a round Codex could not review (its quota is spent, or the round is a small fix-check the Codex budget withheld) when the PR's highest risk so far is low or medium. Its input file is the Codex review prompt plus an evidence map; it answers with Codex's findings JSON. Read-only. Called at most once per attempt.
 model: opus
-effort: high
+effort: medium
 tools: Read, Grep, Glob
 color: orange
 ---

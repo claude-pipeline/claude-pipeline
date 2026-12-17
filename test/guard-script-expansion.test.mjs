@@ -306,8 +306,10 @@ test('guard-files: HOME and ~ in the operand are still resolved', () => {
 test('guard-files: behaviour that must not change', () => {
   for (const c of ['bash w.sh', 'sh ./w.sh', 'source w.sh', '. w.sh', 'node w.mjs', 'python3 w.py', 'F=w.sh; bash $F', 'F=w.sh; source $F', 'F=w.sh; . ${F}'])
     assert.equal(files(c).decision, 'deny', c);
-  for (const c of ['bash a.sh', 'bash a.sh $Y', 'bash a.sh *.sh', 'F=a.sh; bash $F', 'F=a.sh; source $F', 'bash missing.sh', 'node ok.mjs --glob "*.js"', 'node --test test/*.test.mjs', 'bash -c "echo $X *.sh"', 'bash -c "$X"', 'echo hi | bash', 'bash -s', 'node -e "console.log(1)"'])
+  for (const c of ['bash a.sh', 'bash a.sh $Y', 'bash a.sh *.sh', 'F=a.sh; bash $F', 'F=a.sh; source $F', 'bash missing.sh', 'node ok.mjs --glob "*.js"', 'node --test test/*.test.mjs', 'bash -c "echo $X *.sh"', 'bash -s', 'node -e "console.log(1)"'])
     assert.equal(files(c).decision, 'allow', c);
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): a shell given text from outside the line)
+  for (const c of ['bash -c "$X"', 'echo hi | bash']) assert.match(files(c).reason ?? '', /live database:/, c);
   const pkg = fakeFs(PROJ, { 'node_modules/x/cli.mjs': "fs.writeFileSync(os.homedir() + '/.claude/settings.json', '')" });
   assert.equal(files('node node_modules/x/cli.mjs', pkg).decision, 'allow');
   assert.equal(files('node $X node_modules/x/cli.mjs', pkg).decision, 'allow');
@@ -375,7 +377,11 @@ test('B: glob syntax we cannot resolve is refused, not matched against nothing',
   allowBoth('bash ok.sh "x*(y)" ^z', spec);
   allowBoth('python3 x.py "f(x)" "a#b"', spec);
   allowBoth("bash 'a(b).sh'", spec);
-  allowBoth('echo hi | bash', spec);
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24))
+  const hi807 = both('echo hi | bash', spec);
+  assert.equal(hi807.git.decision, 'allow', `git: ${hi807.git.reason}`);
+  assert.equal(hi807.files.decision, 'deny');
+  assert.match(hi807.files.reason ?? '', /live database:/);
 });
 
 test('H: a harmless copy of the command text earlier on the line does not hide the real one', () => {

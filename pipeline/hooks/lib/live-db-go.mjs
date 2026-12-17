@@ -5,7 +5,7 @@
 //   🗄️ LIVE database change — <label> (<ref>)
 //   Migration <name> · <file> @ <head12>        |   Data fix
 //   Statements: <kinds>   ⚠ <destructive>        (the ⚠ part only when there is one)
-//   ```sql  <the WHOLE sql, always: no hidden lines>  ```
+//   ```sql  <the WHOLE sql: no hidden lines>  ```      (a migration over 300 lines, or one holding a character a model cannot re-type: ONE line `SQL not shown (<N> lines, <B> bytes; over 300 lines | holds characters that cannot be re-typed): <GitHub link to the file at the bound head>`, no fence; the 'summary' layout)
 //   Claude's summary: <one line>
 //   Live-DB <migration|data> · project <ref> · sql <sha256> · head <head40|-> · file <path|-> · repo <owner/name|-> · dir <abs top-level|->
 //   🗄️ Apply to LIVE <label> — say "go migration <name>"      (data: say "go data <sha12>")
@@ -23,7 +23,7 @@ import path from 'node:path';
 import { git } from '../../lib/git.mjs';
 import { parseRemote } from '../../lib/remote-url.mjs';
 import { REF_RE, isDevRef, readDbRefs } from './db-refs.mjs';
-import { describeSql } from './sql-classify.mjs';
+import { describeSql, tokenizeSql } from './sql-classify.mjs';
 import {
   GO_PROMPT_MAX, SESSION_RE, accountHome, appendRecord, lastReply, notOwnerPrompt, notOwnerWords, parseGo, queuedAnswer, readRecords,
 } from './owner-go.mjs';
@@ -32,7 +32,8 @@ export { parseGo };
 
 export const LIVE_DB_KIND = 'live-db-go';
 export const LIVE_DB_MAX_AGE_MS = 2 * 60 * 60 * 1000; // a go is used right after it is typed; a day-old one is more likely a mistake
-export const MIGRATION_MAX_LINES = 300;
+export const MIGRATION_MAX_LINES = 300; // the most lines a migration block shows in full; a longer file gets the summary layout (#1190), and so does a file with a character a model cannot re-type (#1495)
+export const MIGRATION_MAX_BYTES = 1024 * 1024; // a bigger file is refused: bounds the hook's work (hashing, statement classification)
 export const DATA_MAX_LINES = 60;
 export const DATA_MAX_CHARS = 4000;
 export const SUMMARY_MAX = 300;
@@ -77,17 +78,117 @@ export function sqlCharProblem(sql) {
   return null;
 }
 
-// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, has a line starting
-// with three backticks, indented or not (it would close the block's fence early), is empty or is longer than MIGRATION_MAX_LINES lines (the owner sees every line).
-export function migrationSqlProblem(sql) {
+// The rules of a migration file's bytes whatever the layout (`pipeline live-db apply` checks these and nothing about display): the character rules and the size cap. -> a reason | null
+export function migrationBytesProblem(sql) {
   const chars = sqlCharProblem(sql);
   if (chars !== null) return chars;
-  if (sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
-  if (displayLines(sql).length > MIGRATION_MAX_LINES) return `the file is over ${MIGRATION_MAX_LINES} lines: too long to show in full; the owner applies it`;
+  if (Buffer.byteLength(sql, 'utf8') > MIGRATION_MAX_BYTES) return `the file is over ${MIGRATION_MAX_BYTES} bytes (1 MiB): too big to approve here; the owner applies it`;
   return null;
 }
 
-// Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped. Returns { sql } or { problem }.
+// The SQL of a migration file as the guard hashes it: the text unchanged. Refused (a reason) when it is not valid UTF-8 (U+FFFD from the decode), holds \r or NUL, is empty, or is over MIGRATION_MAX_BYTES,
+// and, for a file shown in full (at most MIGRATION_MAX_LINES lines), has a line starting with three backticks, indented or not (it would close the block's fence early). A longer file (or one with a character a model cannot re-type)
+// is shown as a summary block (no SQL, so no fence to close): `migrationLayout` says which.
+export function migrationSqlProblem(sql) {
+  const bytes = migrationBytesProblem(sql);
+  if (bytes !== null) return bytes;
+  if (migrationLayout(sql) === 'full' && sql.split('\n').some((l) => /^\s*```/.test(l))) return 'a line of the file starts with three backticks (indented or not)';
+  return null;
+}
+
+// R1-B5: `live-db apply` wraps the file in its own BEGIN … COMMIT, so a transaction statement inside the file could commit earlier writes before a later error, or roll everything back and still reach the wrapper's COMMIT.
+// Allowed: BEGIN / START TRANSACTION as the file's first statement and COMMIT / END as its last (a self-wrapped file), and savepoints (`ROLLBACK TO` included). Anything else that controls the transaction is refused
+// (ROLLBACK, ABORT anywhere; COMMIT / END before the last statement; BEGIN after the first; PREPARE TRANSACTION, COMMIT / ROLLBACK PREPARED); text the tokenizer does not understand cannot be shown free of them. -> a reason | null
+// A `BEGIN ATOMIC` function body ends with its own `END` statement: that END closes the body, it is not a COMMIT.
+export function migrationTxControlProblem(sql) {
+  const tok = tokenizeSql(sql);
+  if (!tok.ok) return 'the file could not be read as SQL statements, so it cannot be shown to hold no transaction control (BEGIN / COMMIT / ROLLBACK) in the middle: the owner applies it';
+  const stmts = tok.statements;
+  const last = stmts.length - 1;
+  let atomic = 0;
+  for (const [i, st] of stmts.entries()) {
+    const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
+    const [w0, w1] = words;
+    const shown = words.slice(0, 3).filter((w) => w !== '\u0000').join(' ');
+    const bad = (why) => `statement ${i + 1} of ${last + 1} (${shown}) ${why}: the wrapper already runs the file in one transaction; remove it or the owner applies the file`;
+    if (w0 === 'END' && words.length === 1 && atomic > 0) { atomic -= 1; continue; }
+    if (words.some((w, j) => w === 'BEGIN' && words[j + 1] === 'ATOMIC')) atomic += 1;
+    if (w0 === 'BEGIN' || (w0 === 'START' && w1 === 'TRANSACTION')) { if (i !== 0) return bad('starts a transaction that is not the first statement'); continue; }
+    if (w0 === 'COMMIT' || w0 === 'END') { if (w1 === 'PREPARED') return bad('commits a prepared transaction'); if (i !== last) return bad('ends the transaction before the last statement'); continue; }
+    if (w0 === 'ROLLBACK' && (w1 === 'TO' || ((w1 === 'WORK' || w1 === 'TRANSACTION') && words[2] === 'TO'))) continue; // a savepoint (ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name)
+    if (w0 === 'ROLLBACK' || w0 === 'ABORT') return bad('rolls the transaction back');
+    if (w0 === 'PREPARE' && w1 === 'TRANSACTION') return bad('prepares the transaction');
+  }
+  return null;
+}
+
+// #1199: `live-db apply` runs the file inside its own BEGIN … COMMIT, and Postgres always rejects some statements in a transaction block: CREATE / DROP INDEX CONCURRENTLY, REINDEX … CONCURRENTLY, REINDEX SCHEMA /
+// DATABASE / SYSTEM, ALTER TABLE … DETACH PARTITION … CONCURRENTLY, VACUUM, ALTER SYSTEM, ALTER DATABASE … SET TABLESPACE, CREATE / DROP DATABASE, CREATE / DROP TABLESPACE, DISCARD ALL and a CLUSTER without a table.
+// Such a file would fail only after the owner's go was claimed, so it is refused before. Matched on the tokenizer's words at fixed positions of a statement, so the text in a comment, a string or a dollar-quoted body never
+// counts. Forms Postgres refuses only under some conditions (a subscription's slot options, a COMMIT inside a DO block) are not checked. (REFRESH MATERIALIZED VIEW CONCURRENTLY, ALTER TYPE … ADD VALUE and CLUSTER <table>
+// are fine in a transaction.) Text the tokenizer does not understand is left to migrationTxControlProblem, which refuses it. The only route named is the owner applying the file. -> a reason | null
+export function migrationNoTxProblem(sql) {
+  const tok = tokenizeSql(sql);
+  if (!tok.ok) return null;
+  const stmts = tok.statements;
+  for (const [i, st] of stmts.entries()) {
+    const words = st.map((t) => (t.t === 'word' ? t.v.toUpperCase() : '\u0000'));
+    const [w0, w1, w2] = words;
+    // an optional `( option [value], … )` list right after the first word: its tokens, and the index of the first token after it
+    let opts = [];
+    let after = 1;
+    if (st[1]?.v === '(' && st[1].t === 'punct') {
+      let close = 2;
+      while (close < st.length && st[close].v !== ')') close += 1;
+      opts = st.slice(2, close);
+      after = close + 1;
+    }
+    // is the boolean option NAME turned on in the list? (no value, or anything but false / off / 0)
+    const optionOn = (name) => {
+      const at = opts.findIndex((t, j) => ((t.t === 'word' && t.v.toUpperCase() === name) || (t.t === 'ident' && t.v === `"${name.toLowerCase()}"`)) && (j === 0 || opts[j - 1].v === ','));
+      if (at < 0) return false;
+      const v = opts[at + 1];
+      if (!v || v.v === ',') return true;
+      return !['FALSE', 'OFF', '0', "'FALSE'", "'OFF'", "'0'"].includes(v.v.toUpperCase());
+    };
+    let kind = null;
+    if (w0 === 'CREATE' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'CREATE INDEX CONCURRENTLY';
+    else if (w0 === 'CREATE' && w1 === 'UNIQUE' && w2 === 'INDEX' && words[3] === 'CONCURRENTLY') kind = 'CREATE UNIQUE INDEX CONCURRENTLY';
+    else if (w0 === 'DROP' && w1 === 'INDEX' && w2 === 'CONCURRENTLY') kind = 'DROP INDEX CONCURRENTLY';
+    else if (w0 === 'REINDEX') {
+      // REINDEX [( options )] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] name: SCHEMA / DATABASE / SYSTEM are refused in a transaction block with or without CONCURRENTLY
+      const target = words[after];
+      if (['SCHEMA', 'DATABASE', 'SYSTEM'].includes(target)) kind = `REINDEX ${target}`;
+      else if (words[after + 1] === 'CONCURRENTLY' || optionOn('CONCURRENTLY')) kind = 'REINDEX … CONCURRENTLY';
+    } else if (w0 === 'ALTER' && w1 === 'TABLE') {
+      // … DETACH PARTITION <name> CONCURRENTLY: the keyword is the statement's last word and is not the name's last part (`app.concurrently`)
+      const d = words.findIndex((w, j) => w === 'DETACH' && words[j + 1] === 'PARTITION');
+      const last = st.length - 1;
+      if (d >= 0 && last >= d + 3 && words[last] === 'CONCURRENTLY' && st[last - 1].v !== '.') kind = 'ALTER TABLE … DETACH PARTITION … CONCURRENTLY';
+    } else if (w0 === 'VACUUM') kind = 'VACUUM';
+    else if (w0 === 'ALTER' && w1 === 'SYSTEM') kind = 'ALTER SYSTEM';
+    else if (w0 === 'ALTER' && w1 === 'DATABASE' && words.some((w, j) => w === 'SET' && words[j + 1] === 'TABLESPACE')) kind = 'ALTER DATABASE … SET TABLESPACE';
+    else if (w0 === 'DISCARD' && w1 === 'ALL') kind = 'DISCARD ALL';
+    else if ((w0 === 'CREATE' || w0 === 'DROP') && (w1 === 'DATABASE' || w1 === 'TABLESPACE')) kind = `${w0} ${w1}`;
+    else if (w0 === 'CLUSTER') {
+      // CLUSTER [VERBOSE | ( options )] [table [USING index]]: nothing after the options is the database-wide form
+      const rest = words[after] === 'VERBOSE' && after === 1 ? 2 : after;
+      if (st.length === rest) kind = 'CLUSTER (without a table)';
+    }
+    if (kind !== null) return `statement ${i + 1} of ${stmts.length} (${kind}) cannot run inside a transaction block, and the apply wrapper runs the file in one: the owner applies this file`;
+  }
+  return null;
+}
+
+// #1495: a character a model cannot reliably re-type: Unicode white space other than space, tab and newline (NBSP and the other \p{Zs} come back as a plain space, U+2028/U+2029 as a newline) and the
+// zero-width and other invisible format characters (soft hyphen, direction marks, invisible operators, variation selectors: they come back dropped). A block that showed such a line could never be re-typed byte for byte, by the click or by the typed go.
+const UNTYPABLE_CHARS = /(?! )[\p{Zs}\p{Zl}\p{Zp}]|[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
+
+// How a migration's block shows its SQL: 'full' (every line, in a fence) up to MIGRATION_MAX_LINES lines and with no character a model cannot re-type, else 'summary' (one "SQL not shown" line with a link).
+// Decided by the file alone.
+export const migrationLayout = (sql) => (displayLines(sql).length > MIGRATION_MAX_LINES || UNTYPABLE_CHARS.test(sql) ? 'summary' : 'full');
+
+// Data SQL as `present` canonicalises it: one BOM stripped, trailing whitespace and newlines stripped (#1499: an interior character a model cannot re-type is refused, as the migration block does by hiding it). Returns { sql } or { problem }.
 export function canonicalDataSql(text) {
   if (typeof text !== 'string') return { problem: 'the SQL is not text' };
   if (text.includes('�')) return { problem: 'the SQL is not valid UTF-8' };
@@ -99,6 +200,12 @@ export function canonicalDataSql(text) {
   if (lines.some((l) => /^\s*```/.test(l))) return { problem: 'a line of the SQL starts with three backticks (indented or not)' };
   if (HIDING_CHARS.test(sql)) return { problem: 'the SQL holds a control or bidirectional-text character (it could hide lines on screen)' };
   if (lines.some((l) => /\s$/.test(l))) return { problem: 'a line of the SQL ends with whitespace (it could not be copied byte for byte): remove it' };
+  const odd = UNTYPABLE_CHARS.exec(sql);
+  if (odd) {
+    const cp = odd[0].codePointAt(0);
+    const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+    return { problem: `line ${sql.slice(0, odd.index).split('\n').length} of the SQL holds U+${hex}, a character that cannot be re-typed (a non-breaking or other special space, a line/paragraph separator, a zero-width character, or another invisible format character such as a soft hyphen, direction mark or variation selector): if it is meant as a space, use an ordinary space (Postgres does not treat it as white space); if it is data, write it with an escape such as E'${cp > 0xffff ? `\\U${cp.toString(16).padStart(8, '0')}` : `\\u${hex.toLowerCase()}`}' or chr(${cp}); or make it a migration` };
+  }
   if (lines.length > DATA_MAX_LINES || sql.length > DATA_MAX_CHARS) return { problem: `a data fix is at most ${DATA_MAX_LINES} lines and ${DATA_MAX_CHARS} characters: make it a migration` };
   return { sql };
 }
@@ -133,22 +240,36 @@ export const numberedMigrationReason = (what) => `${what} is a numbered migratio
 
 // ---- the block --------------------------------------------------------------------------------------------------------------------
 
-export function statementsLine(sql) {
+// `counts` (the summary layout only): one entry per kind with its count (`INSERT x120`), in order of first appearance, so a file of thousands of statements still gives a short line; the ⚠ flags are the same.
+export function statementsLine(sql, { counts = false } = {}) {
   const d = describeSql(sql);
   if (d.unparsed) return 'Statements: (not understood)   ⚠ UNPARSED';
-  return `Statements: ${d.kinds.join(', ')}${d.destructive.length ? `   ⚠ ${d.destructive.join(', ')}` : ''}`;
+  let kinds = d.kinds;
+  if (counts) {
+    const n = new Map();
+    for (const k of kinds) n.set(k, (n.get(k) ?? 0) + 1);
+    kinds = [...n].map(([k, c]) => (c === 1 ? k : `${k} x${c}`));
+  }
+  return `Statements: ${kinds.join(', ')}${d.destructive.length ? `   ⚠ ${d.destructive.join(', ')}` : ''}`;
 }
 
-// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines.
+// The line a summary block shows in place of the SQL: its size and a link to the exact file at the bound head (the owner can open it; the hash binds the bytes).
+export const SQL_NOT_SHOWN = 'SQL not shown (';
+export function sqlNotShownLine({ sql, repo, head, file }) {
+  return `${SQL_NOT_SHOWN}${displayLines(sql).length} lines, ${Buffer.byteLength(sql, 'utf8')} bytes; ${displayLines(sql).length > MIGRATION_MAX_LINES ? `over ${MIGRATION_MAX_LINES} lines` : 'holds characters that cannot be re-typed'}): https://github.com/${repo}/blob/${head}/${file.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+// The single builder `present` and the recorder (and the claim) share. Returns the block as an array of lines. A migration over MIGRATION_MAX_LINES lines (or with a character a model cannot re-type) is built in the summary layout, which needs a repo
+// (the link); callers check `migrationLayout` and the repo first, so a missing one here is a programming error.
 export function buildBlock({ op, ref, label, name = null, file = null, head = null, repo = null, dir = null, sql, summary }) {
   const sha = sha256Of(sql);
+  const long = op === 'migration' && migrationLayout(sql) === 'summary';
+  if (long && repo === null) throw new Error('a migration over the display limit needs the repository (origin remote) for its link');
   return [
     `${MARK} LIVE database change — ${label} (${ref})`,
     op === 'migration' ? `Migration ${name} · ${file} @ ${head.slice(0, 12)}` : 'Data fix',
-    statementsLine(sql),
-    '```sql',
-    ...displayLines(sql),
-    '```',
+    statementsLine(sql, { counts: long }),
+    ...(long ? [sqlNotShownLine({ sql, repo, head, file })] : ['```sql', ...displayLines(sql), '```']),
     `Claude's summary: ${summary}`,
     `Live-DB ${op} · project ${ref} · sql ${sha} · head ${head ?? '-'} · file ${file ?? '-'} · repo ${repo ?? '-'} · dir ${dir ?? '-'}`,
     op === 'migration' ? `${MARK} Apply to LIVE ${label} — say "go migration ${name}"` : `${MARK} Apply to LIVE ${label} — say "go data ${sha.slice(0, 12)}"`,
@@ -208,13 +329,19 @@ export function blobAt(dir, head, file, io = {}) {
 
 // ---- the shared rebuild ---------------------------------------------------------------------------------------------------------------
 
+const NO_BLOCK_REASON = 'the reply does not end with a live-database block';
+// What the typed go's reader says when it found no block (#916): the reply it reads is Claude's reply to the owner's OWN message; a block shown in a turn a background notice started is skipped.
+const NO_BLOCK_GO_REASON = `${NO_BLOCK_REASON}: only a block in Claude's reply to the owner's own message is read, and a block shown in a turn started by a background notice, a task notification or a subagent hand-back does not count, so present it again at the end of this reply (the reply to the owner's go)`;
+
 // Reads the block at the END of a reply and rebuilds it. { ok:true, fields } | { ok:false, reason }. `fields`: op, ref, label, name, sqlSha256, head, file, repo, dir, summary, sql.
 // `home` is where the registry lives. `io.git` is a test seam.
 export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   const fail = (reason) => ({ ok: false, reason });
   const lines = String(replyText ?? '').replace(/\r\n/g, '\n').split('\n');
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  if (lines.length < 9) return fail('the reply does not end with a live-database block');
+  // two layouts: the full one (the SQL in a fence, at least 9 lines) and the summary one (a migration over MIGRATION_MAX_LINES lines or with a character a model cannot re-type: one "SQL not shown" line instead of the fence, 7 lines)
+  const summaryLayout = lines.length >= 7 && lines[lines.length - 4].startsWith(SQL_NOT_SHOWN);
+  if (lines.length < (summaryLayout ? 7 : 9)) return fail(NO_BLOCK_REASON);
   const n = lines.length;
   const bind = BINDING.exec(right(lines[n - 2]));
   if (!bind) return fail('the line before the closing line is not a Live-DB binding line');
@@ -222,11 +349,14 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   if (!sm) return fail('the line before the binding line is not "Claude\'s summary: …"');
   const summary = sm[1];
   if (summaryProblem(summary)) return fail(summaryProblem(summary));
-  if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
   let open = -1;
-  for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
-  if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
-  const shown = lines.slice(open + 1, n - 4);
+  let shown = [];
+  if (!summaryLayout) {
+    if (right(lines[n - 4]) !== '```') return fail('the SQL fence is not closed right above the summary');
+    for (let i = n - 5; i >= 0; i--) if (lines[i].startsWith('```')) { open = i; break; }
+    if (open < 3 || right(lines[open]) !== '```sql') return fail('no ```sql fence opens the SQL');
+    shown = lines.slice(open + 1, n - 4);
+  }
   const [, op, ref, sha, headRaw, fileRaw, repoRaw, dirRaw] = bind;
 
   const state = readDbRefs(home);
@@ -257,7 +387,9 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
     const problem = migrationSqlProblem(sql);
     if (problem) return fail(problem);
     if (sha256Of(sql) !== sha) return fail('the bound hash is not the hash of the file at that commit');
+    if (migrationLayout(sql) === 'summary' && repo === null) return fail('the file is over the display limit or holds characters that cannot be re-typed, and the checkout has no origin remote, so the owner could not open it from a link');
   } else {
+    if (summaryLayout) return fail('a data block shows its SQL in full');
     if (headRaw !== '-' || fileRaw !== '-') return fail('a data block names no head and no file');
     sql = shown.join('\n');
     const canon = canonicalDataSql(sql);
@@ -267,12 +399,14 @@ export function verifyBlock(replyText, { home = accountHome(), io = {} } = {}) {
   }
 
   const built = buildBlock({ op, ref, label, name, file, head, repo, dir, sql, summary });
-  const got = lines.slice(open - 3);
+  const start = summaryLayout ? n - 7 : open - 3; // (the layout the text claims; the rebuild below decides whether the file at that head really has it)
+  const got = lines.slice(start);
   if (got.length !== built.length) return fail('the block is not the block the pipeline builds (a different number of lines)');
   for (let i = 0; i < built.length; i++) {
     if (right(got[i]) !== right(built[i])) return fail(`block line ${i + 1} is not what the pipeline builds ("${right(got[i]).slice(0, 80)}")`);
   }
-  return { ok: true, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
+  // `leading`: the lines before the block (a reply may open with prose); `blockLines`: the block's own line count. A caller that needs the text to BE the block (a dialog's question body) requires leading 0.
+  return { ok: true, leading: start, blockLines: got.length, fields: { op, ref, label, name, sqlSha256: sha, head, file, repo, dir, summary, sql } };
 }
 
 // ---- the recorder -------------------------------------------------------------------------------------------------------------------
@@ -292,7 +426,7 @@ export function liveDbGoOutcome(input, { home = accountHome(), now = Date.now, i
     if (prompt.length > GO_PROMPT_MAX) return { reason: 'the prompt is too long for a go' };
     const reply = lastReply(transcript, { prompt, skipSynthetic: true, liveDb: true }).text;
     const v = verifyBlock(reply, { home, io });
-    if (!v.ok) return { reason: v.reason };
+    if (!v.ok) return { reason: v.reason === NO_BLOCK_REASON ? NO_BLOCK_GO_REASON : v.reason };
     const f = v.fields;
     if (go.op !== f.op) return { reason: `the owner typed a ${go.op} go but the block asks for a ${f.op}` };
     const want = f.op === 'migration' ? f.name : f.sqlSha256.slice(0, 12);
@@ -325,11 +459,11 @@ export function liveDbGoOutcome(input, { home = accountHome(), now = Date.now, i
 export const recordLiveDbGo = (input, opts) => liveDbGoOutcome(input, opts)?.record ?? null;
 
 // The session's recorded go records the guard may claim from: kind live-db-go, whose prompt_sha256 matches its prompt, deduplicated by prompt_id (a re-delivered hook writes the same
-// prompt twice: first wins). `settle: false`: the guard must not write anything while reading. The 2 h age is judged by the claim from the transcript entry's own timestamp, not here.
-export function liveDbRecords({ home = accountHome(), session, now = Date.now } = {}) {
+// prompt twice: first wins). `settle` (default false): the guard must not write anything while reading; the apply command passes true so a click still pending is a record before its link is checked (R4-B2). The 2 h age is judged by the claim from the transcript entry's own timestamp, not here.
+export function liveDbRecords({ home = accountHome(), session, now = Date.now, settle = false } = {}) {
   const seen = new Set();
   const out = [];
-  for (const r of readRecords({ home, session, now, maxAgeMs: READ_WINDOW_MS, settle: false })) {
+  for (const r of readRecords({ home, session, now, maxAgeMs: READ_WINDOW_MS, settle })) {
     if (r.kind !== LIVE_DB_KIND || typeof r.prompt !== 'string') continue;
     if (createHash('sha256').update(r.prompt).digest('hex') !== r.prompt_sha256) continue;
     if (typeof r.prompt_id === 'string' && r.prompt_id !== '') { if (seen.has(r.prompt_id)) continue; seen.add(r.prompt_id); }

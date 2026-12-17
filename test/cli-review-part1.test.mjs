@@ -388,6 +388,17 @@ test('codex-review: a counted round needs the local history to match the publish
   assert.equal(w.state().rounds.length, 3);
 });
 
+test('codex-review: a rate limit on the history read after Codex answered is waited out, not a lost paid answer (exit 3, no codex.json)', (t) => {
+  // The read of the PR's triage comment before Codex runs (admission) answers; the first read after Codex answered is rate limited, the next answers.
+  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' }, { stdoutJson: [] }] };
+  const w = world(t, { gh: [...GH, comments] });
+  const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '200' } });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(w.state().rounds.length, 1, 'the round is recorded');
+  assert.ok(existsSync(w.roundFile(1, 'codex.json')), 'the paid answer is kept');
+  assert.match(r.stderr, /rate limit; retrying in/);
+});
+
 test('codex-review: a fresh worktree (no local state) cannot start round 1 over a published history', (t) => {
   const donor = worldIgnoringReview(t);
   assertExit(donor.codex(1, findingsOf()), 0);
@@ -828,8 +839,22 @@ test('arbiter needed on a dispute round whose recorded toHead this clone lacks: 
   const r = w.cli(['arbiter', 'needed', '--round', '1']);
   assertExit(r, 2, r.stderr + r.stdout);
   assert.equal(r.json.error, 'head-unavailable');
+  assert.equal(r.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}'`);
   assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
   assert.equal(w.stateText(), before);
+
+  // A forced review refused here saves nothing (the refusal is write-free), so the retry it names must carry --force: a plain retry has no forced selection and silently skips the forced arbiter review.
+  const rf = w.cli(['arbiter', 'needed', '--round', '1', '--force']);
+  assertExit(rf, 2, rf.stderr + rf.stdout);
+  assert.equal(rf.json.error, 'head-unavailable');
+  assert.equal(rf.json.retry, `arbiter needed --round 1 --repo='${w.repo.dir}' --force`);
+  assert.ok(rf.json.message.includes('--force'), rf.json.message);
+  // --pr travels with the retry and --repo is the resolved absolute root, even for a relative --repo: a retry from another directory would otherwise run against that cwd and lose the wrong-PR guard.
+  const rp = w.cli(['arbiter', 'needed', '--round', '1', '--pr', '7', '--repo', '.', '--force']);
+  assertExit(rp, 2, rp.stderr + rp.stdout);
+  assert.equal(rp.json.retry, `arbiter needed --round 1 --pr 7 --repo='${w.repo.dir}' --force`);
+  assert.ok(!existsSync(w.roundFile(1, 'arbiter-input.md')), 'no input without evidence');
+  assert.equal(w.stateText(), before, 'the forced refusal writes nothing');
 
   // A retry after a failed model proof clears that ruling only once the commit is there: a refused retry must not lose the recorded failure.
   const w2 = world(t);
@@ -952,6 +977,147 @@ test('arbiter apply: a <synthetic> (API error) transcript is exit 1 and every ar
   const r = arbiterRun(w, { jsonl });
   assertAllNeedHuman(w, r, /unexpected model <synthetic>/);
   assert.ok(r.json.errors.some((e) => /API error/.test(e)));
+});
+
+// A transcript as Claude Code writes it when the provider's API fails mid-run: the prompt, then a line Claude Code made itself (model <synthetic>).
+function apiErrorTranscript(digest, over = {}, { before = [] } = {}) {
+  const lines = [
+    { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: promptFor(digest) }, uuid: 'u-1', timestamp: '2026-10-01T09:00:00.000Z' },
+    ...before,
+    {
+      type: 'assistant', isSidechain: true, agentId: 'a1', uuid: 'a-9', timestamp: '2026-10-01T09:00:09.000Z', error: 'server_error', isApiErrorMessage: true, apiError: 'stream_idle_timeout',
+      message: { model: '<synthetic>', id: 'msg_err', role: 'assistant', stop_reason: 'stop_sequence', content: [{ type: 'text', text: 'API Error: The response stopped arriving. The response above may be incomplete.' }] },
+      ...over,
+    },
+  ];
+  return `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`;
+}
+
+// Failure caught: a temporary server_error of the model provider read as "unexpected model <synthetic>" and, after two of them, parked the PR needs-human for the owner (#1425).
+test('arbiter apply: a transcript ending in a temporary API error is transient-api-error: nothing ruled or parked, and a retry proves', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const before = w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter }));
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.ok, false);
+  assert.equal(r.json.error, 'transient-api-error');
+  assert.deepEqual(r.json.retry.backoffSeconds, [120, 300, 600]);
+  assert.deepEqual(w.state().rounds[0].items.map((i) => ({ id: i.id, final: i.final, arbiter: i.arbiter })), before, 'no item is ruled, parked or marked unverified');
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'transient-api-error');
+  assert.equal(existsSync(w.roundFile(1, 'model-proof.json')), false, 'no failed-proof record is written');
+  // The retry: a plain `needed`, a new arbiter call, apply again.
+  const again = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  assert.equal(again.needed, true);
+  const ok = arbiterRun(w, { agentId: 'a2', jsonl: transcript({ prompt: promptFor(again.digest), text: fenced(SORT_RULINGS) }) });
+  assertExit(ok, 0, ok.stderr + JSON.stringify(ok.json));
+  assert.equal(w.state().rounds[0].arbiter.proofOk, true);
+});
+
+// Failure caught (#1449): `needed --force` was not stored, so the retry the transient-api-error advice prescribes (a plain `needed`) dropped the items only --force selects and the forced dispute review was silently skipped.
+test('arbiter needed --force sticks: after a transient-api-error the plain retry still selects the items only --force selects', (t) => {
+  // No judge ran: only --force selects these items (a plain `needed` says needed:false).
+  const w = world(t);
+  assertExit(w.codex(1, standardFindings()), 0);
+  assert.equal(w.cli(['arbiter', 'needed', '--round', '1']).json.needed, false);
+  const forced = w.cli(['arbiter', 'needed', '--round', '1', '--force']).json;
+  assert.deepEqual(forced.items, ['R1-B1', 'R1-S1', 'R1-S2', 'R1-W1']);
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(forced.digest) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.error, 'transient-api-error');
+  const again = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  assert.equal(again.needed, true);
+  assert.deepEqual(again.items, forced.items);
+});
+
+// A mid-run transient API error followed by the arbiter's own answer: the transcript the pipeline used to refuse as "unexpected model <synthetic>" (and park for) although the arbiter did answer.
+function midRunErrorTranscript(digest, over = {}, { wrongModel = false } = {}) {
+  const api = JSON.parse(apiErrorTranscript(digest, over).split('\n')[1]);
+  const answer = (id, model, text) => ({ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', uuid: `a-${id}`, message: { model, id, role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+  const lines = [
+    { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: promptFor(digest) }, uuid: 'u-1', timestamp: '2026-10-01T09:00:00.000Z' },
+    api,
+    ...(wrongModel ? [{ ...answer('msg_w', 'claude-opus-5-1', 'working'), message: { model: 'claude-opus-5-1', id: 'msg_w', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } }] : []),
+    answer('msg_ok', 'claude-fable-5-2', fenced(SORT_RULINGS)),
+  ];
+  return `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`;
+}
+
+// Failure caught: the arbiter went on after a temporary API error and answered, yet the pass was refused and the PR parked needs-human (#1425).
+test('arbiter apply: a temporary API error mid-run, then a real Fable answer, proves', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const r = arbiterRun(w, { jsonl: midRunErrorTranscript(needed.digest) });
+  assertExit(r, 0, r.stderr + JSON.stringify(r.json));
+  assert.equal(w.state().rounds[0].arbiter.proofOk, true);
+  assert.deepEqual(r.json.errors, []);
+});
+
+// Failure caught: the mid-run allowance widening into "any synthetic line is fine" (a wrong model, or an error that is not temporary, passing as proven).
+test('arbiter apply: a mid-run API error that is not temporary, or a wrong model beside a temporary one, is still refused', (t) => {
+  const cases = [
+    ['an authentication error mid-run', { error: 'authentication_failed', apiError: undefined }, {}, /unexpected model <synthetic>/],
+    ['a 403 status mid-run', { apiErrorStatus: 403 }, {}, /unexpected model <synthetic>/],
+    ['a synthetic line with no marker mid-run', { error: undefined, isApiErrorMessage: undefined, apiError: undefined }, {}, /unexpected model <synthetic>/],
+    ['a temporary error plus a wrong model', {}, { wrongModel: true }, /unexpected model claude-opus-5-1/],
+  ];
+  for (const [name, over, opts, pattern] of cases) {
+    const w = readyForArbiter(t);
+    const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+    const r = arbiterRun(w, { jsonl: midRunErrorTranscript(needed.digest, over, opts) });
+    assert.notEqual(r.json?.error, 'transient-api-error', name);
+    assertAllNeedHuman(w, r, pattern);
+  }
+});
+
+// Failure caught: a trailing outage on a transcript whose real turns ran on a Fable below the floor answered transient-api-error, so the review retried in the same stale terminal three times instead of being told to restart.
+test('arbiter apply: a temporary API error after a turn on a Fable below the floor is stale-model (restartRequired), not transient-api-error', (t) => {
+  const w = readyForArbiter(t);
+  const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+  const old = { type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: OLD_FABLE, id: 'msg_old', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } };
+  const r = arbiterRun(w, { jsonl: apiErrorTranscript(needed.digest, {}, { before: [old] }) });
+  assertExit(r, 1, r.stderr + JSON.stringify(r.json));
+  assert.equal(r.json.error, 'stale-model');
+  assert.equal(r.json.restartRequired, true);
+  assert.equal(r.json.retry, undefined);
+  // The saved items wait with the round's own cause, not model-proof (the trailing outage is no reason to hide the restart).
+  assert.equal(w.state().rounds[0].arbiter.failure.cause, 'stale-model');
+  for (const id of ['R1-S1', 'R1-S2']) assert.equal(w.item(id).final.cause, 'stale-model', id);
+});
+
+// Failure caught: `--agent-id` skips the round's stored tag, so another round's transcript ending in an outage was recorded as transient-api-error on the selected round.
+test('arbiter apply: another round\'s transcript ending in a temporary API error is refused by the prompt check, never recorded as an outage on this round', (t) => {
+  const { w } = twoFableRounds(t);
+  const digest1 = w.state().rounds[0].arbiter.inputDigest;
+  const projects = installTranscript(w, { agentId: 'a9', jsonl: apiErrorTranscript(digest1), meta: { agentType: 'arbiter', description: 'x' } });
+  const itemsBefore = JSON.stringify(w.state().rounds[1].items);
+  const proofFiles = ['rulings.json', 'model-proof.json'];
+  const filesBefore = proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null));
+  const r = w.cli(['arbiter', 'apply', '--round', '2', '--agent-id', 'a9', '--projects-dir', projects]);
+  assert.notEqual(r.json?.error, 'transient-api-error');
+  assert.ok(r.json.errors.some((e) => /does not carry ROUND: 2/.test(e)), JSON.stringify(r.json));
+  assert.notEqual(w.state().rounds[1].arbiter.failure?.cause, 'transient-api-error');
+  // Failure caught: the other round's transcript was still published, rewriting this round's items and proof files with a transcript that says nothing about it.
+  assert.equal(JSON.stringify(w.state().rounds[1].items), itemsBefore);
+  assert.deepEqual(proofFiles.map((f) => (existsSync(w.roundFile(2, f)) ? readFileSync(w.roundFile(2, f), 'utf8') : null)), filesBefore);
+});
+
+// Failure caught: the new code swallowing a real model-proof failure (a wrong model, an unmarked synthetic line, a non-temporary API error) and so retrying a transcript that can never prove.
+test('arbiter apply: only a temporary API error is transient-api-error; a wrong model or any other synthetic line keeps the model-proof refusal', (t) => {
+  const cases = [
+    ['a real wrong model before the error', (d) => apiErrorTranscript(d, {}, { before: [{ type: 'assistant', isSidechain: true, effort: 'high', perTurnEffort: 'high', message: { model: 'claude-opus-5-1', id: 'msg_0', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'text', text: 'working' }] } }] }), /unexpected model claude-opus-5-1/],
+    ['a synthetic line with no API-error marker', (d) => apiErrorTranscript(d, { error: undefined, isApiErrorMessage: undefined, apiError: undefined }), /unexpected model <synthetic>/],
+    ['a synthetic line flagged false', (d) => apiErrorTranscript(d, { isApiErrorMessage: false }), /unexpected model <synthetic>/],
+    ['an authentication error', (d) => apiErrorTranscript(d, { error: 'authentication_failed', apiError: undefined }), /unexpected model <synthetic>/],
+    ['a server_error with a 4xx status', (d) => apiErrorTranscript(d, { apiErrorStatus: 403 }), /unexpected model <synthetic>/],
+  ];
+  for (const [name, build, pattern] of cases) {
+    const w = readyForArbiter(t);
+    const needed = w.cli(['arbiter', 'needed', '--round', '1']).json;
+    const r = arbiterRun(w, { jsonl: build(needed.digest) });
+    assert.notEqual(r.json?.error, 'transient-api-error', name);
+    assertAllNeedHuman(w, r, pattern);
+  }
 });
 
 test('arbiter apply: a non-Fable model, or the wrong effort, is exit 1 needsHuman', (t) => {
@@ -1125,6 +1291,80 @@ test('state mark-implemented: files that came in from merging the base branch do
   assertExit(w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']), 0);
 });
 
+// #1155: an accepted item whose correct fix is a clean merge of the default branch (the arbiter named it: the drift baseline matched main, not the branch).
+// Catches: the mark refused with no-code-change although the merge IS the fix, so the PR could only park needs-human.
+test('state mark-implemented --fixed-by-base-merge (#1155): a clean default-branch merge after the round is accepted, marked implementedVia base-merge; without the flag it is still no-code-change', (t) => {
+  const w = acceptedWorld(t);
+  mergeMainInto(w, { 'src/from-main.js': 'export const other = 1;\n' });
+  const plain = markA(w);
+  assertExit(plain, 2, plain.stderr + plain.stdout);
+  assert.equal(plain.json.error, 'no-code-change');
+  assert.match(plain.json.message, /--fixed-by-base-merge/, 'the refusal names the way out');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.item('R1-B1').implemented, true);
+  assert.equal(w.item('R1-B1').implementedVia, 'base-merge');
+  assert.equal(w.item('R1-B1').implementedAfterRound, 1);
+});
+
+// Catches: the flag becoming a way to clear a BLOCKING finding with no fix at all (own commit, no default-branch merge).
+test('state mark-implemented --fixed-by-base-merge (#1155): refused with no-base-merge when no default-branch merge came in after the round, even with an own fix', (t) => {
+  const w = acceptedWorld(t);
+  fixA(w);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'no-base-merge');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
+// Catches: a merge that conflicted (its resolution is the PR's own work) being counted as "the default branch brought the fix in".
+test('state mark-implemented --fixed-by-base-merge (#1155): a conflicting default-branch merge is refused', (t) => {
+  const w = acceptedWorld(t);
+  conflictMerge(w);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-merge-conflicted');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
+// Catches (#1155 B1): the conflict check trial-merged the ROUND's head with main, not the parents of the merge actually committed. A PR commit made after the round that edits the same line as main,
+// resolved by hand in the merge, read as clean, so a typed resolution passed for "the default branch brought the fix in".
+test('state mark-implemented --fixed-by-base-merge (#1155): a merge whose conflict was resolved by hand after a later own commit is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/a.js', aFile(true).replace('v20 = 20', 'v20 = 2000'));
+  w.repo.commit('own change after the round');
+  mergeMainInto(w, { 'src/a.js': aFile(false).replace('v20 = 20', 'v20 = 20000') }, { resolve: { 'src/a.js': aFile(true).replace('v20 = 20', 'v20 = 20001') } });
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-merge-conflicted');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
+// Catches (#1155 B8): the reviewed head only reachable through a second parent made isAncestor pass, and the first-parent walk then picked a sibling line's earlier merge of main as "the merge after the round".
+test('state mark-implemented --fixed-by-base-merge (#1155): a merge of main that lies on a sibling line the reviewed head was merged into does not count', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.checkout('main');
+  w.repo.write('src/from-main.js', 'export const other = 1;\n');
+  w.repo.commit('main moves');
+  w.repo.git(['checkout', '-q', '-b', 'sib', w.base]);
+  w.repo.write('src/sib.js', 'export const sib = 1;\n');
+  w.repo.commit('sibling work');
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'sibling takes main', 'main']);
+  w.repo.git(['merge', '--no-ff', '-q', '-m', 'sibling takes the PR', w.head]);
+  w.repo.checkout('feat/x');
+  w.repo.git(['reset', '--hard', '-q', 'sib']);
+  const before = w.stateText();
+  const r = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1', '--fixed-by-base-merge']);
+  assertExit(r, 2, r.stderr + r.stdout);
+  assert.equal(r.json.error, 'base-unresolved');
+  assert.equal(w.stateText(), before, 'nothing was marked');
+});
+
 test('state mark-implemented (#151): a changed path that is not valid UTF-8 refuses the mark (base-unresolved), whatever else was fixed', (t) => {
   const w = worldIgnoringReview(t);
   assertExit(w.codex(1, findingsOf([finding()])), 0);
@@ -1243,6 +1483,84 @@ test('state mark-implemented: a resolved conflicting merge with no later commit 
   const w = acceptedWorld(t);
   conflictMerge(w);
   const refused = w.cli(['state', 'mark-implemented', '--ids', 'R1-B1']);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// #158. A fix committed BEFORE the conflict-resolving merge sits on the first-parent line between the reviewed head and the merge (toHead..m^1).
+// Failure caught (a): the mark was refused "only test files changed (nothing)" because the base was the merge commit, so a fix the merge left untouched was never looked at.
+test('state mark-implemented (#158): a non-test fix committed before a conflicting main merge, in a file the merge did not touch, counts', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w); // main edits src/a.js: the conflict is in a different file
+  const r = markA(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(w.item('R1-B1').implemented, true);
+});
+
+// Failure caught (b): crediting the pre-merge segment must go through the same test-file rule, or a settle-by-test commit made before the merge clears a blocking finding.
+test('state mark-implemented (#158): a test-only fix committed before a conflicting main merge is still refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/a.test.js', 'console.log("test");\n');
+  w.repo.commit('add a test');
+  conflictMerge(w);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.match(refused.json.message, /only test files changed \(src\/a\.test\.js\)/);
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// Failure caught (c): a fix that a later merge deleted again (a hand edit typed into the merge, which ownAuthored drops) was still credited from the pre-merge segment,
+// so a finding whose fix is gone was cleared. (An ordinary commit that reverts the fix is itself counted as a change since the merge: that is the existing rule, not this one.)
+test('state mark-implemented (#158): a pre-merge fix that a later merge deleted again is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w);
+  w.repo.checkout('main');
+  w.repo.write('src/more-from-main.js', 'export const more = 1;\n');
+  w.repo.commit('main moves on again');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '--no-commit', '-m', 'Merge main into feat/x', 'main']);
+  w.repo.rm('src/fix.js');
+  w.repo.git(['add', '-A']);
+  w.repo.git(['commit', '-q', '--no-edit']);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// Failure caught (c2, R1-B1): a later merge that REPLACES the pre-merge fix (a hand edit typed into it) kept the credit, because HEAD still differed from the reviewed head
+// there; the credit now needs HEAD to hold the entry the fix left at the conflicting merge's first parent.
+test('state mark-implemented (#158): a pre-merge fix whose content a later merge replaced is refused', (t) => {
+  const w = acceptedWorld(t);
+  w.repo.write('src/fix.js', 'export const fix = 1;\n');
+  w.repo.commit('fix in another file');
+  conflictMerge(w);
+  w.repo.checkout('main');
+  w.repo.write('src/more-from-main.js', 'export const more = 1;\n');
+  w.repo.commit('main moves on again');
+  w.repo.checkout('feat/x');
+  w.repo.git(['merge', '--no-ff', '--no-commit', '-m', 'Merge main into feat/x', 'main']);
+  w.repo.write('src/fix.js', 'export const fix = 2;\n'); // typed into the merge: no ordinary commit wrote it
+  w.repo.git(['add', '-A']);
+  w.repo.git(['commit', '-q', '--no-edit']);
+  const refused = markA(w);
+  assertExit(refused, 2, refused.stderr + refused.stdout);
+  assert.equal(refused.json.error, 'no-code-change');
+  assert.equal(w.item('R1-B1').implemented, undefined);
+});
+
+// Failure caught (d): a fix in the very file the conflicting merge resolved was credited although the merge replaced it (the resolution is not the PR's fix).
+test('state mark-implemented (#158): a pre-merge fix in a file the conflicting merge itself changed is not credited', (t) => {
+  const w = acceptedWorld(t);
+  fixA(w); // src/a.js, which main also edits: the merge resolves it back to the round-1 content
+  conflictMerge(w);
+  const refused = markA(w);
   assertExit(refused, 2, refused.stderr + refused.stdout);
   assert.equal(refused.json.error, 'no-code-change');
   assert.equal(w.item('R1-B1').implemented, undefined);

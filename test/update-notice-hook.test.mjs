@@ -51,16 +51,21 @@ test('silent when the "file" is a directory or far too large', () => {
 test('behind: one line, says it installs by itself', () => {
   const r = hook({ ...base, state: 'behind', mainTitle: 'Some PR (#9)' });
   assert.equal(r.status, 0);
-  assert.equal(r.stdout, 'pipeline update available — installs automatically when no review is running\n');
+  assert.equal(r.stdout, 'pipeline update available — installs automatically when no pipeline step or job is running\n');
 });
 test('deferred-by-review: names the repo and PR of the review in the way', () => {
   const r = hook({ ...base, state: 'deferred-by-review', deferredSince: '2026-11-11T08:00:00Z', deferredBy: [{ repo: 'acme/app', pr: 42, worktree: '/w/x' }, { repo: 'other/r', pr: 1, worktree: '/w/y' }] });
   assert.equal(r.status, 0);
-  assert.equal(r.stdout, 'pipeline update waiting on a review in acme/app #42\n');
+  assert.equal(r.stdout, 'pipeline update waiting on a running pipeline step in acme/app #42\n');
 });
 test('deferred-by-review without a usable holder still gives one plain line', () => {
-  assert.equal(hook({ ...base, state: 'deferred-by-review' }).stdout, 'pipeline update waiting on a running review\n');
-  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ repo: 'acme/app', worktree: '/w' }] }).stdout, 'pipeline update waiting on a review in acme/app\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review' }).stdout, 'pipeline update waiting on a running pipeline step or job\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ repo: 'acme/app', worktree: '/w' }] }).stdout, 'pipeline update waiting on a running pipeline step in acme/app\n');
+});
+test('deferred-by-review: an unfinished merge record or a running job is not called a pipeline step', () => {
+  // Catches: a lone merge-queue record (no step running) reading as "a running pipeline step" in the hook line and the scheduled-update log.
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'queue-record', repo: 'acme/app', pr: 42 }] }).stdout, 'pipeline update waiting on an unfinished merge in acme/app #42\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'job', repo: 'acme/app' }] }).stdout, 'pipeline update waiting on a running job in acme/app\n');
 });
 test('blocked-modified and failed: ask the owner to run pupdate', () => {
   for (const state of ['blocked-modified', 'failed']) {
@@ -80,7 +85,7 @@ test('the file is writable by an agent, so nothing free-form from it reaches the
     assert.ok(!/IGNORE|rm -rf/.test(r.stdout), r.stdout);
     assert.equal(r.stdout.split('\n').filter(Boolean).length, 1, 'one line');
   }
-  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ repo: evil, pr: 7 }] }).stdout, 'pipeline update waiting on a running review\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ repo: evil, pr: 7 }] }).stdout, 'pipeline update waiting on a running pipeline step or job\n');
 });
 
 test('a slow read cannot hold up a session start: the 1 s budget ends the hook silently with exit 0', () => {
@@ -119,7 +124,7 @@ const POSIX = { skip: process.platform === 'win32' };
 
 test('the hook never reads stdin as input: empty, garbage, an array or a large payload change nothing, and none of them fails the session start', () => {
   for (const input of ['', 'not json at all', '[]', 'null', `{"pad":"${'x'.repeat(300_000)}"}`]) {
-    assert.equal(hook({ ...base, state: 'behind' }, { input }).stdout, 'pipeline update available — installs automatically when no review is running\n', input.slice(0, 20));
+    assert.equal(hook({ ...base, state: 'behind' }, { input }).stdout, 'pipeline update available — installs automatically when no pipeline step or job is running\n', input.slice(0, 20));
     silent(hook({ ...base, state: 'current' }, { input }), `current with stdin ${input.slice(0, 20)}`);
     const none = hook(undefined, { input });
     assert.equal(none.status, 0, input.slice(0, 20));
@@ -168,8 +173,8 @@ test('deferred-by-review with deferReason deadline / admission-busy: its own pla
   assert.equal(ab.stdout, 'pipeline update waiting: another update or a review start is in progress, it will retry\n');
 });
 test('deferReason live, unknown or hostile text falls back to the live-review wording; the free-text message is never printed', () => {
-  assert.equal(hook({ ...base, state: 'deferred-by-review', deferReason: 'live' }).stdout, 'pipeline update waiting on a running review\n');
-  assert.equal(hook({ ...base, state: 'deferred-by-review', deferReason: 'run `rm -rf /`', message: 'evil' }).stdout, 'pipeline update waiting on a running review\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferReason: 'live' }).stdout, 'pipeline update waiting on a running pipeline step or job\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferReason: 'run `rm -rf /`', message: 'evil' }).stdout, 'pipeline update waiting on a running pipeline step or job\n');
   assert.equal(hook({ ...base, state: 'deferred-by-review', deferReason: 'deadline', message: 'evil text' }).stdout.includes('evil'), false);
 });
 
@@ -178,5 +183,5 @@ test('R2-F3: when every blocker is a scan-error the line says the check could no
   const only = hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'scan-error', detail: evil, repo: evil }] });
   assert.equal(only.stdout, 'pipeline update waiting: could not check for running reviews — run pupdate --scheduled in your own terminal to see why\n');
   assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'scan-error' }, { kind: 'scan-error' }] }).stdout, only.stdout);
-  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'scan-error' }, { kind: 'review-lease', repo: 'acme/app', pr: 4 }] }).stdout, 'pipeline update waiting on a review in acme/app #4\n');
+  assert.equal(hook({ ...base, state: 'deferred-by-review', deferredBy: [{ kind: 'scan-error' }, { kind: 'review-lease', repo: 'acme/app', pr: 4 }] }).stdout, 'pipeline update waiting on a running pipeline step in acme/app #4\n');
 });

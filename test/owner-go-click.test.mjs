@@ -11,10 +11,10 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, readApprovals, verifyOwnerGrant,
+  OWNER_GO_REL, approvalGap, approvedPr, claimGrantMarkers, grantIdOf, ownerGoDir, ownerGrantedRounds, ownerRuled, presentedRequests, readApprovals, verifyOwnerGrant,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import {
-  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingWhyRow,
+  ASKS_REL, CLICK_BUILDS, HUMAN_DECISION, MIN_ANSWER_MS, asksDir, canonicalDialog, clickEvidence, clickProvenance, dialogSha256, issueAsk, mergeAsk, mergeManyAsk, readAsk, recordClick, roundAsk, rulingAsk, rulingPickRow, rulingWhyRow, RULING_WARNINGS, RULING_WHY,
 } from '../pipeline/hooks/lib/owner-go-click.mjs';
 import { mergeRequest, roundRequest, rulingRequest, rulingRequestWithRow } from './helpers/owner-go.mjs';
 import { HEAD, ITEMS, OK, OLDEST, REPO, forgeAsk, loadFixture, mergeParts, noSleep, world } from './helpers/click-world.mjs';
@@ -119,6 +119,30 @@ test('merge-many: ticked labels become one approval per PR; a partial or foreign
   const odd = world(t, { parts: manyParts(), answer: 'Merge #58, merge everything', fixture: 'multiselect-click' });
   assert.deepEqual(await odd.click(), { refused: 'answer-not-a-label' });
   assert.equal(odd.records().length, 0);
+});
+
+test('merge-many: a "#N What was done" row per PR is installed text (one group above the Areas / Head lines, one per PR, in the 🔀 order, one ASCII line); the hook still reads both requests, and a forged row refuses the ask', (t) => {
+  // failure caught: a row between two PRs' lines cutting the block the hook reads (one PR's "merge" bound to nothing), or a row (untrusted PR text) with a second line, non-ASCII, doubled, misplaced or for a PR that is not asked
+  const lines = (pr) => [`#${pr} head ${HEAD.slice(0, 12)} · items ${ITEMS} · repo ${REPO}`];
+  const done = (pr) => `What was done: PR ${pr} lets guards see their own shift list.`;
+  const ready = '🔀 Ready to merge #58, #59 — say "merge"';
+  const build = (over = (e) => e) => mergeManyAsk({ repo: REPO, entries: over([58, 59].map((pr) => ({ pr, lines: lines(pr), done: done(pr) }))), ready });
+  const good = build();
+  assert.equal(good.block, [`#58 ${done(58)}`, `#59 ${done(59)}`, ...lines(58), ...lines(59), ready].join('\n'));
+  assert.deepEqual(presentedRequests(good.block).requests.map((x) => x.pr), [58, 59], 'the hook binds both PRs');
+  const ok = (block) => { const w = world(t, { parts: { ...good, block }, forge: true }); return readAsk(w.askId, { home: w.home }).ok; };
+  assert.equal(ok(good.block), true);
+  assert.equal(ok([...lines(58), ...lines(59), ready].join('\n')), true, 'no row stays as before');
+  assert.equal(ok([`#59 ${done(59)}`, ...lines(58), ...lines(59), ready].join('\n')), true, 'one PR with a row');
+  const bad = (rows) => ok([...rows, ...lines(58), ...lines(59), ready].join('\n'));
+  assert.equal(bad([`#58 ${done(58)}`, '#58 and a second line']), false, 'a row with a second line');
+  assert.equal(bad([`#58 What was done: café`]), false, 'non-ASCII');
+  assert.equal(bad([`#58 What was done: ${'x'.repeat(601)}`]), false, 'over-long');
+  assert.equal(bad([`#58 ${done(58)}`, `#58 ${done(58)}`]), false, 'two rows for one PR');
+  assert.equal(bad([`#59 ${done(59)}`, `#58 ${done(58)}`]), false, 'out of the 🔀 order');
+  assert.equal(bad([`#60 ${done(60)}`]), false, 'a PR that is not asked');
+  assert.equal(ok([...lines(58), `#58 ${done(58)}`, ...lines(59), ready].join('\n')), false, 'a row between the entries');
+  assert.equal(mergeManyAsk({ repo: REPO, entries: [{ pr: 58, lines: lines(58), done: 'What was done: a\nb' }, { pr: 59, lines: lines(59) }], ready }), null, 'the builder refuses a two-line row too');
 });
 
 test('every build in CLICK_BUILDS: a genuine click and a multiselect click are recorded (the build allowlist admits the recorded builds)', async (t) => {
@@ -402,6 +426,31 @@ test('a superseded ask cannot be answered; a newer ask of the same kind, repo an
   assert.equal(existsSync(join(asksDir(w.home), `${newer.askId}.superseded`)), false, 'another PR leaves it alone');
 });
 
+test('#275 pruning: a superseded, never-answered ask older than twice the click age goes with its marker; a spent one, one with a click pointer, a recent one and a live one stay', () => {
+  // failure caught: the asks folder only grows (every dry run re-reads and re-hashes all of it), or a prune removes an ask a record or a refused click still needs (clickProvenance / clickNotes read it for as long as the record is read)
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const DAY = 24 * 3600 * 1000;
+  const T0 = Date.parse('2026-12-01T00:00:00Z');
+  const issue = (pr, at) => issueAsk({ ...mergeParts(pr), home, now: () => at }).askId;
+  const files = (id) => readdirSync(asksDir(home)).filter((n) => n.startsWith(`${id}.`)).sort();
+  // each PR: an old ask superseded at once by a newer one of the same PR; the old one then gets the files the case names
+  const make = (pr) => ({ old: issue(pr, T0), fresh: issue(pr, T0 + 1000) });
+  const plain = make(61);
+  const spent = make(62);
+  writeFileSync(join(asksDir(home), `${spent.old}.spent`), `${JSON.stringify({ v: 1, askId: spent.old, clickId: 'c0ffee0000000000', toolUseId: 'toolu_x', answeredAt: new Date(T0 + 5000).toISOString(), dialogSha256: 'a'.repeat(64) })}\n`);
+  const pointer = make(63);
+  writeFileSync(join(asksDir(home), `${pointer.old}.c0ffee0000000000.settled`), '{}\n');
+  const HOUR = 3600 * 1000;
+  const youngOld = issue(64, T0 + 3 * DAY - HOUR);
+  const youngFresh = issue(64, T0 + 3 * DAY - HOUR + 1000); // supersedes youngOld an hour before the scans below
+  for (const pr of [61, 62, 63]) issue(pr, T0 + 3 * DAY);
+  assert.deepEqual(files(plain.old), [], 'the superseded, unanswered ask and its marker are gone');
+  assert.equal(files(spent.old).length, 3, 'a spent (answered) ask is kept whole: json, spent, superseded');
+  assert.equal(files(pointer.old).length, 3, 'an ask with a click pointer is kept whole');
+  assert.equal(files(youngOld).length, 2, 'an ask superseded an hour ago stays');
+  assert.equal(files(youngFresh).includes(`${youngFresh}.json`), true, 'a live ask is never pruned');
+});
+
 test('an ask older than 24 h at answer time, or answered before it was issued, is refused', async (t) => {
   const old = world(t, { issueBeforeUseMs: 25 * 3600 * 1000 });
   assert.deepEqual(await old.click(), { refused: 'expired' });
@@ -588,8 +637,14 @@ test('clickProvenance: a record whose kind differs from the clicked ask is not t
 const RULING_IDS = ['R1-B1', 'R2-S3'];
 const ROW_ACCEPT = rulingWhyRow('accept', 'real-problem');
 const ROW_FOLLOW = rulingWhyRow('follow-up', 'minor-later');
-const rulingV2 = (variant, row = variant === 'ruling-v2-accept' ? ROW_ACCEPT : ROW_FOLLOW) => rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: rulingRequestWithRow(row, 58, RULING_IDS, REPO, 'c0ffee000000'), variant });
-const V2_LABELS = { 'ruling-v2-accept': ['Accept all (Recommended)', 'Follow-up all', 'Reject all'], 'ruling-v2-follow-up': ['Follow-up all (Recommended)', 'Accept all', 'Reject all'] };
+const ROW_ANY = rulingWhyRow('follow-up', 'fix-separately');
+const ROW_REJECT = rulingWhyRow('reject', 'not-a-bug');
+const DEFAULT_ROW = { 'ruling-v2-accept': ROW_ACCEPT, 'ruling-v2-follow-up': ROW_FOLLOW, 'ruling-v2-follow-up-any': ROW_ANY, 'ruling-v2-reject': ROW_REJECT };
+const rulingV2 = (variant, row = DEFAULT_ROW[variant]) => rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: rulingRequestWithRow(row, 58, RULING_IDS, REPO, 'c0ffee000000'), variant });
+const V2_LABELS = {
+  'ruling-v2-accept': ['Accept all (Recommended)', 'Follow-up all', 'Reject all'], 'ruling-v2-follow-up': ['Follow-up all (Recommended)', 'Accept all', 'Reject all'],
+  'ruling-v2-follow-up-any': ['Follow-up all (Recommended)', 'Accept all', 'Reject all'], 'ruling-v2-reject': ['Reject all (Recommended)', 'Accept all', 'Follow-up all'],
+};
 const legacyLabel = (l) => l.replace(' (Recommended)', '');
 
 test('a click on each deciding label of a v2 ruling ask records the same ruling as the same choice in a v1 ask (the v2 record only adds ask.variant); Not now declines', async (t) => {
@@ -629,6 +684,14 @@ test('a forged v2 ruling ask is refused: a tampered action map, another variant\
   assert.equal(invalid(acc, { v: 2, variant: 'ruling-v2-follow-up' }).ok, false, 'accept dialog under the follow-up id');
   assert.equal(invalid(rulingV2('ruling-v2-follow-up'), { v: 2, variant: 'ruling-v2-accept' }).ok, false, 'follow-up dialog under the accept id');
   assert.equal(invalid(acc, { v: 1 }).ok, false, 'a v2 dialog as a legacy ask');
+  const rej = rulingV2('ruling-v2-reject');
+  assert.equal(invalid(rej, { v: 2, variant: 'ruling-v2-reject' }).ok, true, 'the recommended-Reject ask reads');
+  assert.equal(invalid(rej, { v: 2, variant: 'ruling-v2-accept' }).ok, false, 'a reject dialog under the accept id');
+  assert.equal(invalid(rej, { v: 2, variant: 'ruling-v2-follow-up-any' }).ok, false, 'a reject dialog under the any-severity follow-up id');
+  assert.equal(invalid(acc, { v: 2, variant: 'ruling-v2-reject' }).ok, false, 'an accept dialog under the reject id');
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up-any'), { v: 2, variant: 'ruling-v2-follow-up-any' }).ok, true, 'the any-severity follow-up ask reads');
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up-any'), { v: 2, variant: 'ruling-v2-follow-up' }).ok, false, 'a fix-separately dialog under the low-severity follow-up id');
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up'), { v: 2, variant: 'ruling-v2-follow-up-any' }).ok, false, 'a minor-later dialog under the any-severity follow-up id');
   assert.equal(invalid(rulingParts(), { v: 2, variant: 'ruling-v2-accept' }).ok, false, 'the legacy dialog under a v2 id');
   assert.equal(invalid(rulingParts(), { v: 1, variant: 'ruling-v2-accept' }).ok, false, 'v 1 carries no variant key');
   assert.equal(invalid(rulingParts(), { v: 2, variant: 'ruling-v1' }).ok, false, 'the legacy id is never written');
@@ -654,4 +717,95 @@ test('a v2 ruling ask whose recommendation row is not installed text is invalid;
   assert.equal(invalid(rulingV2('ruling-v2-accept', 'R1-B1 · SUGGESTION · a note'), 'ruling-v2-accept'), false, 'a v2 ask with no row');
   const v1 = rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: rulingRequestWithRow(ROW_ACCEPT, 58, RULING_IDS, REPO, 'c0ffee000000') });
   assert.equal(invalid(v1), false, 'a v1 ask carrying a row');
+  // cp #944: the row is checked per VARIANT. A claim made under another variant's id is an unknown dialog (the owner-ruling recheck keys on the id, so a row under the wrong id would dodge it)
+  assert.equal(invalid(rulingV2('ruling-v2-reject'), 'ruling-v2-reject'), true);
+  for (const code of ['already-handled', 'no-user-impact']) assert.equal(invalid(rulingV2('ruling-v2-reject', rulingWhyRow('reject', code)), 'ruling-v2-reject'), true, `any installed reject code reads: ${code}`);
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up-any'), 'ruling-v2-follow-up-any'), true);
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up-any', ROW_FOLLOW), 'ruling-v2-follow-up-any'), false, 'a minor-later row (the pipeline rates it low) under the any-severity id');
+  assert.equal(invalid(rulingV2('ruling-v2-follow-up', ROW_ANY), 'ruling-v2-follow-up'), false, 'a fix-separately row under the low-severity follow-up id');
+  assert.equal(invalid(rulingV2('ruling-v2-reject', ROW_ACCEPT), 'ruling-v2-reject'), false, 'an accept row under the reject id');
+  assert.equal(invalid(rulingV2('ruling-v2-reject', ROW_ANY), 'ruling-v2-reject'), false, 'a follow-up row under the reject id');
+  assert.equal(invalid(rulingV2('ruling-v2-reject', ROW_FOLLOW), 'ruling-v2-reject'), false, 'a minor-later row under the reject id');
+  assert.equal(invalid(rulingV2('ruling-v2-accept', ROW_REJECT), 'ruling-v2-accept'), false, 'a reject row under the accept id');
+  assert.equal(invalid(rulingV2('ruling-v2-reject', 'Claude recommends Reject all (when asked): trust me.'), 'ruling-v2-reject'), false, 'free prose under the reject id');
+  assert.equal(invalid(rulingV2('ruling-v2-reject', `${ROW_REJECT}!`), 'ruling-v2-reject'), false, 'an edited reject row');
+});
+
+// ---- cp #1453: the v3 ruling dialogs (the reason on the picked button; Claude's pick with a fixed warning) ---------------------------------------------------
+const lineWith = (...rows) => { const [first, last] = rulingRequest(58, RULING_IDS, REPO, 'c0ffee000000').split('\n'); return [first, ...rows, last].join('\n'); };
+// id -> { code, cause } (cause only for a warned dialog); the dialog the CLI builds for it
+const V3 = {
+  'ruling-v3-accept': { decision: 'accept', code: 'real-problem' }, 'ruling-v3-follow-up': { decision: 'follow-up', code: 'minor-later' },
+  'ruling-v3-follow-up-any': { decision: 'follow-up', code: 'fix-separately' }, 'ruling-v3-reject': { decision: 'reject', code: 'not-a-bug' },
+  'ruling-v3-follow-up-warned': { decision: 'follow-up', code: 'minor-later', cause: 'not-low-severity' },
+  'ruling-v3-follow-up-any-warned': { decision: 'follow-up', code: 'fix-separately', cause: 'second-review-accept' },
+  'ruling-v3-reject-warned': { decision: 'reject', code: 'not-a-bug', cause: 'scope-contradicted' },
+};
+const rulingV3 = (variant, over = {}) => {
+  const { decision, code, cause } = { ...V3[variant], ...over };
+  const rows = cause === undefined ? [rulingWhyRow(decision, code)] : [rulingPickRow(decision, code), RULING_WARNINGS[cause]];
+  return rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: over.line ?? lineWith(...(over.rows ?? rows)), variant, code, ...(cause === undefined ? {} : { warning: cause }) });
+};
+const picked = (p) => p.options[0];
+
+test('v3 ruling dialogs: the fixed reason (and for a warned pick the fixed warning) OPENS the picked option\'s description; a warned pick is labelled "(Claude\'s pick)", the others follow unchanged', () => {
+  // failure caught: the owner has to read text above the dialog to see why Claude picked an option (or that the safety rule refused the pick), because the buttons show nothing
+  for (const [variant, { decision, code, cause }] of Object.entries(V3)) {
+    const p = rulingV3(variant);
+    const why = RULING_WHY[decision][code];
+    const plain = decision === 'accept' ? 'Accept all' : decision === 'follow-up' ? 'Follow-up all' : 'Reject all';
+    assert.equal(picked(p).label, cause === undefined ? `${plain} (Recommended)` : `${plain} (Claude's pick)`, variant);
+    assert.equal(picked(p).description.startsWith(`${why} `), true, `${variant}: the description opens with the fixed why`);
+    if (cause !== undefined) assert.equal(picked(p).description.startsWith(`${why} ${RULING_WARNINGS[cause]} `), true, `${variant}: then the fixed warning`);
+    assert.equal(p.options.at(-1).label, 'Not now');
+    assert.equal(p.options.slice(1).every((o) => !/Recommended|pick/.test(o.label) && !o.description.includes(why)), true, `${variant}: the other options are unchanged`);
+    // a click on the pick records what the plain label of the legacy dialog records
+    assert.equal(p.actions[picked(p).label], rulingParts().actions[plain], variant);
+  }
+});
+
+test('v3 ruling asks: a click records the same ruling as the plain label, the installed verifier reads each dialog, and it refuses an edited description, a foreign warning or row, and a variant id of another family', async (t) => {
+  // failure caught: a v3 dialog whose click is refused (nothing recorded, the owner types), or a verifier that trusts the file's own description / warning (a forged ask whose warning was edited away, or whose pick row argues for the other button)
+  for (const variant of Object.keys(V3)) {
+    const plain = picked(rulingV3(variant)).label.replace(/ \((Recommended|Claude's pick)\)$/, '');
+    const want = (await world(t, { parts: rulingParts(), answer: plain }).click()).recorded;
+    const w = world(t, { parts: rulingV3(variant), answer: picked(rulingV3(variant)).label });
+    const got = (await w.click()).recorded;
+    assert.equal(got?.kind, 'ruling', `${variant}: ${JSON.stringify(got)}`);
+    assert.deepEqual([got.prompt, got.ids, got.content], [want.prompt, want.ids, want.content], variant);
+    assert.equal(JSON.parse(readFileSync(join(asksDir(w.home), `${w.askId}.json`), 'utf8')).variant, variant);
+    assert.equal(clickProvenance(got, { home: w.home }), 'owner');
+  }
+  const ok = (parts, variant) => { const x = world(t, { parts, forge: { v: 2, variant } }); return readAsk(x.askId, { home: x.home }).ok; };
+  const warned = rulingV3('ruling-v3-reject-warned');
+  assert.equal(ok(warned, 'ruling-v3-reject-warned'), true);
+  const edited = (p, f) => ({ ...p, options: p.options.map((o, i) => (i === 0 ? { ...o, description: f(o.description) } : o)) });
+  assert.equal(ok(edited(warned, (d) => d.replace(RULING_WARNINGS['scope-contradicted'], '')), 'ruling-v3-reject-warned'), false, 'the warning edited out of the description');
+  assert.equal(ok(edited(warned, (d) => d.replace(RULING_WARNINGS['scope-contradicted'], RULING_WARNINGS['second-review-accept'])), 'ruling-v3-reject-warned'), false, 'another cause\'s warning in the description');
+  assert.equal(ok(edited(rulingV3('ruling-v3-reject'), (d) => d.replace(RULING_WHY.reject['not-a-bug'], 'Trust me.')), 'ruling-v3-reject'), false, 'a free-prose reason');
+  assert.equal(ok(rulingV3('ruling-v3-reject', { code: 'already-handled' }), 'ruling-v3-reject'), true, 'any installed code of the decision reads, with its own reason on the button');
+  // the question's rows must be the installed ones, in order: pick row, warning row, binding line
+  assert.equal(ok(rulingV3('ruling-v3-reject-warned', { rows: [rulingPickRow('reject', 'not-a-bug'), 'Warning: all is well.'] }), 'ruling-v3-reject-warned'), false, 'a warning row that is not in the table');
+  assert.equal(ok(rulingV3('ruling-v3-reject-warned', { rows: [RULING_WARNINGS['scope-contradicted'], rulingPickRow('reject', 'not-a-bug')] }), 'ruling-v3-reject-warned'), false, 'rows in the wrong order');
+  assert.equal(ok(rulingV3('ruling-v3-reject-warned', { rows: [rulingPickRow('reject', 'not-a-bug')] }), 'ruling-v3-reject-warned'), false, 'a warned dialog with no warning row');
+  assert.equal(ok(rulingV3('ruling-v3-reject-warned', { rows: [rulingWhyRow('reject', 'not-a-bug'), RULING_WARNINGS['scope-contradicted']] }), 'ruling-v3-reject-warned'), false, 'a recommendation row on a warned dialog');
+  assert.equal(ok(rulingV3('ruling-v3-reject-warned', { rows: [rulingPickRow('follow-up', 'fix-separately'), RULING_WARNINGS['scope-contradicted']] }), 'ruling-v3-reject-warned'), false, 'another decision\'s pick row');
+  assert.equal(ok(rulingV3('ruling-v3-reject', { rows: [rulingPickRow('reject', 'not-a-bug'), RULING_WARNINGS['scope-contradicted']] }), 'ruling-v3-reject'), false, 'a recommended (unwarned) dialog carrying a pick row');
+  // the same dialog under another id (the owner-ruling recheck keys on the id, so a wrong id would dodge it), and the shipped v2 dialog under a v3 id
+  assert.equal(ok(warned, 'ruling-v3-reject'), false, 'a warned dialog under the unwarned id');
+  assert.equal(ok(rulingV3('ruling-v3-reject'), 'ruling-v3-reject-warned'), false, 'an unwarned dialog under the warned id');
+  assert.equal(ok(rulingV2('ruling-v2-reject'), 'ruling-v3-reject'), false, 'the v2 dialog (reason not on the button) under its v3 twin');
+  assert.equal(ok(rulingV3('ruling-v3-follow-up'), 'ruling-v3-follow-up-any'), false, 'a minor-later dialog under the any-severity id');
+  // building needs the code (and the cause): a missing or foreign one builds nothing
+  for (const [variant, extra] of [['ruling-v3-reject', { code: undefined }], ['ruling-v3-reject', { code: 'real-problem' }], ['ruling-v3-reject-warned', { warning: undefined }], ['ruling-v3-reject-warned', { warning: 'trust-me' }]]) {
+    assert.equal(rulingAsk({ repo: REPO, pr: 58, ids: RULING_IDS, line: lineWith(rulingWhyRow('reject', 'not-a-bug')), variant, code: 'not-a-bug', warning: 'scope-contradicted', ...extra }), null, JSON.stringify(extra));
+  }
+});
+
+test('v3 ruling asks: the head-bound rule follows the code-reading dialogs (reject, fix-separately, warned or not) and not minor-later or accept', () => {
+  // failure caught: a v3 reject / fix-separately ask issued without the heads its click-time recheck compares (Claude's reading of the code goes stale unseen), or a head recorded on a dialog that never claimed a reading of the code
+  const home = mkdtempSync(join(tmpdir(), 'owner-go-click-'));
+  const heads = { head: GHEAD, prHead: GHEAD, headClean: true };
+  for (const variant of ['ruling-v3-reject', 'ruling-v3-follow-up-any', 'ruling-v3-reject-warned', 'ruling-v3-follow-up-any-warned']) assert.ok(issueAsk({ ...rulingV3(variant), ...heads, home }).askId, `${variant} takes heads`);
+  for (const variant of ['ruling-v3-accept', 'ruling-v3-follow-up', 'ruling-v3-follow-up-warned']) assert.equal(issueAsk({ ...rulingV3(variant), ...heads, home }).error, 'invalid', `${variant} takes none`);
 });

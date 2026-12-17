@@ -17,10 +17,10 @@ const CFG = ['~', '.claude'].join('/');
 const BAD = ["import fs from 'node:fs';", `// Each run appends one line to ${CFG}/pipeline-state/verify-runs.jsonl (moved by VERIFY_RUN_HISTORY)`, "fs.writeFileSync('out.txt', 'x');", ''].join('\n');
 const GOOD = ["import fs from 'node:fs';", '// Each run appends one line to the run-history file in the config folder (moved by VERIFY_RUN_HISTORY)', "fs.writeFileSync('out.txt', 'x');", ''].join('\n');
 
-async function report(script) {
+async function report(script, { yml = YML, file = 'scripts/verify.mjs' } = {}) {
   const repo = createTmpRepo();
-  repo.write('.claude/pipeline.yml', YML);
-  repo.write('scripts/verify.mjs', script);
+  repo.write('.claude/pipeline.yml', yml);
+  repo.write(file, script);
   repo.commit('init');
   const home = mkdtempSync(join(tmpdir(), 'pf-home-'));
   const fake = createFakeGh([
@@ -59,5 +59,12 @@ test('T1.5: the reworded script gives no verify.quick warning', async () => {
 test('T1.5: a repo whose quick verify the guard cannot read at all (no such script) gives no warning and never fails the report', async () => {
   const r = await report('');
   assert.equal(r.config.ok, true);
+  assert.deepEqual(r.warnings.filter((x) => /verify\.quick/.test(x)), []);
+});
+
+// #1112: preflight models the Bash tool's own typed line, so it passes typedLine like the hook does. Without it, a CRLF script run by its path (what core.autocrlf=true checks out on Windows) gets a false
+// "would be refused: carriage return" warning although the hook allows it. The refusal only exists on win32 (the platform is process.platform here), so this runs there only.
+test('#1112: a CRLF verify script run by its path gives no verify.quick warning on Windows', { skip: process.platform !== 'win32' && 'the CR refusal only exists on Windows' }, async () => {
+  const r = await report('#!/bin/bash\r\necho ok\r\n', { yml: YML.replace('node scripts/verify.mjs --quick', './scripts/verify.sh'), file: 'scripts/verify.sh' });
   assert.deepEqual(r.warnings.filter((x) => /verify\.quick/.test(x)), []);
 });

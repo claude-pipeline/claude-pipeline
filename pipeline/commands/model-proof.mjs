@@ -14,6 +14,7 @@ export const meta = {
     'pipeline model-proof (--tag TAG | --agent-id ID) [--expect-model claude-fable-] [--expect-effort high]',
     '                     [--expect-agent-type TYPE] [--expect-meta-model MODEL] [--projects-dir DIR] [--max-age-ms N]',
     '  -> {ok, transcript, meta, models, efforts, claudeCodeVersions, errors, finalAssistantText, stopReasonMissing, finalVia}; exit 0 proven, 1 mismatch, 2 not found/unreadable',
+    '  a temporary API-error line (<synthetic>, isApiErrorMessage true, error server_error / rate_limit / overloaded or a 429 / 5xx status) in the middle of the run is left out of the proof; one that ends the run, or any other synthetic / wrong-model line, is a mismatch',
     '  any Fable on any line must also be at least this machine\'s floor (read-only here, the floor is never raised): older => exit 1, error stale-model, restartRequired: true,',
     '    floor: {newest, seen}, advice',
     '  a proof that passed only through an owner allowance (an id the parser cannot read) or a hold below MIN_FABLE adds floor: {newest, allowed: [ids], heldBelowMin: <hold>|null} to the output',
@@ -70,7 +71,7 @@ export const run = guarded(async (argv, ctx) => {
   const jsonlText = readOrFail(found.jsonlPath, 'transcript');
   // No meta file at all is a proof failure ("meta missing", exit 1), but one that exists and cannot be read is exit 2.
   const metaText = found.metaPath === null ? undefined : readOrFail(found.metaPath, 'meta');
-  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel, expectAgentType });
+  const proof = proveModel({ jsonlText, metaText, expectModelPrefix, expectEffort, expectMetaModel, expectAgentType, ignoreTransientApiErrors: true });
   // The Fable floor, whatever --expect-model says. Read-only: only `arbiter apply` ever raises it.
   const judged = judgeFloor({ models: proof.models, claudeCodeVersions: proof.claudeCodeVersions, env: ctx?.env ?? process.env });
   const errors = [...proof.errors, ...(judged.applies ? judged.errors : [])];

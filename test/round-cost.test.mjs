@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { cli, scenario, ghEntries, PR } from './helpers/gate-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { addCostEntry, costLines, costReport, costShapeProblem, emptyCost } from '../pipeline/lib/run-cost.mjs';
-import { askSummary, costFrom } from '../pipeline/lib/round-ask.mjs';
+import { askSummary, costFrom, openItems, processReviewSummary } from '../pipeline/lib/round-ask.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { decodeRecord, emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { roundWorld } from './helpers/round-world.mjs';
-import { writeSummaryComment } from '../pipeline/lib/summary-comment.mjs';
+import { createCommentsGh } from './helpers/fakegh-env.mjs';
+import { renderEvent } from '../pipeline/lib/run-events.mjs';
 
 const entry = (o = {}) => ({ phase: 'review', role: 'judge', input: 100, output: 50, cacheRead: 10, cacheWrite: 5, usd: 0.25, ...o });
 const totals = (usd, calls = 1) => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd, calls });
@@ -78,20 +79,58 @@ test('askSummary: names the last round\'s cost when known, keeps the per-round a
   assert.doesNotMatch(avg, /the last round/);
 });
 
+// Failure caught (#1146): the dialog offered "split the PR" when every open accepted fix was already built, a path no command can take (built fixes stay with their code).
+test('process review and askSummary: split is offered only while an open item is not built yet', () => {
+  const item = (id, implemented) => ({ id, round: 1, bucket: 'BLOCKING', category: 'x', severity: 'high', title: 't', file: 'a.mjs', implemented });
+  const wire = { reviewed: 3, max: 1, reasons: ['too many'], acceptsByRound: [2, 1, 1] };
+  const base = { rounds: { reviewed: 3, max: 1, autoExtraUsed: true, ownerGranted: 0, next: 4 }, cost: null, notClean: [], nextRound: 4, wire, fixScope: null, recommend: 'extra-round' };
+  const built = processReviewSummary({ ...base, open: [item('R1-B1', true), item('R2-B1', true)] }).summary;
+  assert.doesNotMatch(built, /split the PR/);
+  assert.match(built, /park the PR \(a split cannot move these fixes: they are already built/);
+  const mixed = processReviewSummary({ ...base, open: [item('R1-B1', true), item('R2-B1', false)] }).summary;
+  assert.match(mixed, /split the PR \(a new PR can take only a part whose accepted fixes are not built yet\)/);
+  assert.doesNotMatch(mixed, /park the PR/);
+
+  const loop = { k: 6, rounds: [], blockingLoop: true, blockingLoopRounds: [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }] };
+  const ask = { rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop };
+  const a = askSummary({ ...ask, open: [item('R1-B1', true)] });
+  assert.equal(a.recommended, 'stop and park or split', 'the machine value is unchanged');
+  assert.match(a.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built/m);
+  assert.match(a.why, /stop and park \(a split cannot move the open fixes/);
+  assert.doesNotMatch(a.why, /or split the PR/);
+  const b = askSummary({ ...ask, open: [item('R1-B1', false)] });
+  assert.match(b.why, /stop and park, or split the PR with a dependency-aware plan/);
+  assert.match(b.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\): the last two/m);
+  assert.doesNotMatch(b.summary, /cannot move/);
+});
+
+// Failure caught (#1462): an owner-ruled (or test-confirmed) ACCEPT that is not built yet is no `implemented` fix, yet `owner-ruling` refuses to move it to FOLLOW-UP, so the dialog offered a split that the split steps then failed on.
+test('process review and askSummary: split is not offered while the only unbuilt open fix is an owner-ruled ACCEPT that cannot be deferred', () => {
+  const mk = (id, final) => ({ id, round: 1, bucket: 'BLOCKING', category: 'bug', file: 'a.mjs', title: 't', implemented: false, final });
+  const ruled = mk('R1-B1', { decision: 'ACCEPT', by: 'owner', needsHuman: false, ownerQuote: 'yes, fix it', reason: 'owner ruled' });
+  const arbiter = mk('R1-B2', { decision: 'ACCEPT', by: 'arbiter', needsHuman: false, reason: 'worth fixing' });
+  const outcome = (ids) => ({ newAccepted: [], unimplemented: ids, openBlocking: [], pending: [], needsHuman: [] });
+  const openOf = (items) => openItems({ rounds: [{ n: 1, items }] }, outcome(items.map((i) => i.id)), { config: {}, files: [] }, []);
+  const wire = { reviewed: 3, max: 1, reasons: ['too many'], acceptsByRound: [2, 1, 1] };
+  const base = { rounds: { reviewed: 3, max: 1, autoExtraUsed: true, ownerGranted: 0, next: 4 }, cost: null, notClean: [], nextRound: 4, wire, fixScope: null, recommend: 'extra-round' };
+  const only = processReviewSummary({ ...base, open: openOf([ruled]) }).summary;
+  assert.doesNotMatch(only, /split the PR/);
+  assert.match(only, /park the PR \(a split cannot move these fixes: they are already built or settled by a ruling that keeps them in this PR\)/);
+  const mixed = processReviewSummary({ ...base, open: openOf([ruled, arbiter]) }).summary;
+  assert.match(mixed, /split the PR/, 'an arbiter ACCEPT that is not built can still be deferred, so a split has something to move');
+  const loop = { k: 6, rounds: [], blockingLoop: true, blockingLoopRounds: [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }] };
+  const ask = askSummary({ rounds: base.rounds, cost: null, notClean: [], follow: { eligible: false, refusals: ['x'] }, discard: { count: 0 }, longReview: loop, open: openOf([ruled]) });
+  assert.match(ask.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built or settled by a ruling that keeps them in this PR\)/m);
+  assert.match(ask.why, /stop and park \(a split cannot move the open fixes: they are already built or settled by a ruling that keeps them in this PR\)\./, 'the why says what the Recommended line says');
+});
+
 // ---- the CLI -------------------------------------------------------------------------------------------------------
 
-const PATCH_77 = { match: '-X PATCH repos/acme/widgets/issues/comments/77', stdoutJson: { id: 77, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' } };
-function existing(record) {
-  let body = '';
-  writeSummaryComment({ viewer: () => 'me', listComments: () => [], upsertComment: (n, m, b) => { body = b; return { id: 77, url: 'u', action: 'created' }; } }, PR, { record, sections: '' });
-  return { id: 77, user: { login: 'me' }, body, html_url: 'https://github.com/acme/widgets/pull/12#issuecomment-77' };
-}
-const withComment = (s, comment) => s.fake.setScript(ghEntries({ prHead: s.head, comments: comment ? [comment] : [], extra: [PATCH_77, { match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }] }));
-const written = (s) => {
-  const w = s.fake.calls().filter((c) => c.argv[0] === 'api' && c.argv.includes('-X') && /issues\/(?:\d+\/comments|comments\/\d+)$/.test(c.argv.at(-3)));
-  return decodeRecord(JSON.parse(w.at(-1).stdin).body).record;
+// The fake gh remembers the PR's comments: `P cost` posts one comment per booking and reads the PR back.
+const costCli = (s, args) => {
+  if (typeof s.fake.comments !== 'function') s.fake = createCommentsGh(ghEntries({ prHead: s.head, extra: [{ match: '^pr view 12 --json title', stdoutJson: { title: 'T' } }] }));
+  return cli(['cost', '--pr', String(PR), ...args], { dir: s.repo.dir, fake: s.fake, env: s.env });
 };
-const costCli = (s, args) => cli(['cost', '--pr', String(PR), ...args], { dir: s.repo.dir, fake: s.fake, env: s.env });
 
 test('P cost --round R: the entry also lands in byRound[R] and adds up; without --round byRound does not appear', () => {
   const s = scenario();
@@ -99,11 +138,9 @@ test('P cost --round R: the entry also lands in byRound[R] and adds up; without 
   assertExit(r, 0);
   assert.equal(r.json.cost.byRound['2'].usd, 1.5);
   assert.equal(r.json.cost.total.usd, 1.5);
-  withComment(s, existing(written(s)));
   const r2 = costCli(s, ['--phase', 'review', '--role', 'implementer', '--usd', '0.5', '--round', '2']);
   assertExit(r2, 0);
   assert.deepEqual([r2.json.cost.byRound['2'].usd, r2.json.cost.byRound['2'].calls], [2, 2]);
-  withComment(s, existing(written(s)));
   const r3 = costCli(s, ['--phase', 'build', '--role', 'implementer', '--usd', '0.25']);
   assertExit(r3, 0);
   assert.deepEqual(Object.keys(r3.json.cost.byRound), ['2']);
@@ -132,4 +169,22 @@ test('round-request: with per-round bookings the summary names the last round\'s
   assert.deepEqual([r.json.cost.lastRound, r.json.cost.lastRoundUsd], [2, 9.5]);
   assert.match(r.json.summary, /Booked agent cost so far: \$23\.40, review \$18\.10 \(the last round \(2\) cost \$9\.50; about \$9\.05 per round\)\./);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+});
+
+// The ask shows what the run cost: the record's own cost section (an older CLI's bookings) plus the booking comments of `P cost`, replayed, through the command entry.
+test('round-request: the booked cost is the record\'s legacy cost plus the cost-booking comments, and an unreadable booking says so instead of a wrong figure', (t) => {
+  const cost = { total: totals(23.4, 40), byPhase: { review: totals(18.1, 40) }, byRole: { arbiter: totals(6.2, 40) }, byRound: { '1': totals(8), '2': totals(9.5) }, retries: 0, guardBlocks: null, sessions: [] };
+  const body = `${MARKERS.summary}\n\n${encodeRecord({ ...emptyRecord({ repo: 'acme/widgets', pr: 7, branch: 'feat/x', baseRef: 'main' }), cost })}`;
+  const booking = { id: 78, user: { login: 'me' }, body: renderEvent('cost-booking', 'b-1', 'Cost booked.', { id: 'b-1', pr: 7, prNode: 'PR_node_7', baseDecision: { kind: 'base', cost }, entry: { phase: 'review', role: 'judge', input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0.5, round: 2 } }) };
+  const w = roundWorld(t, { comments: [{ id: 77, user: { login: 'me' }, body }, booking] });
+  w.atCap();
+  const r = w.cli(['triage', 'round-request', '--pr', '7']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.deepEqual([r.json.cost.bookedUsd, r.json.cost.lastRound, r.json.cost.lastRoundUsd], [23.9, 2, 10]);
+  const broken = roundWorld(t, { comments: [{ id: 77, user: { login: 'me' }, body }, { id: 78, user: { login: 'me' }, body: '<!-- claude-pipeline:event:cost-booking:x -->\n\nx\n\n<!-- claude-pipeline:event-data:AAAA -->' }] });
+  broken.atCap();
+  const r2 = broken.cli(['triage', 'round-request', '--pr', '7']);
+  assertExit(r2, 0, r2.stderr + r2.stdout);
+  assert.equal(r2.json.cost, null);
+  assert.match(r2.json.warnings.join('\n'), /booked cost is unavailable/);
 });

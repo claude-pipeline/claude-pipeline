@@ -3,7 +3,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { analyzeCodexFailure, isCapacityFailure, parseModelNotFound, parseQuotaReset } from './codex.mjs';
+import { analyzeCodexFailure, isCapacityFailure, isRateLimitBurst, parseModelNotFound, parseQuotaReset, withMcpServersDisabled } from './codex.mjs';
 import { findSessionLog, readSessionModel, readTaskCompleteError } from './codex-session.mjs';
 import { codexCommand, runAsync } from './proc.mjs';
 
@@ -16,6 +16,14 @@ const capacityRetryMs = (env) => {
   const raw = env?.PIPELINE_CODEX_CAPACITY_RETRY_MS;
   const n = raw === undefined || String(raw).trim() === '' ? NaN : Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : CODEX_CAPACITY_RETRY_MS;
+};
+// A short 429 burst is retried at most RATE_RETRIES times, waiting this long before the first retry and twice as long before the second; 0 is allowed (tests).
+export const CODEX_RATE_RETRY_MS = 60 * 1000;
+const RATE_RETRIES = 2;
+const rateRetryMs = (env) => {
+  const raw = env?.PIPELINE_CODEX_RATE_RETRY_MS;
+  const n = raw === undefined || String(raw).trim() === '' ? NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : CODEX_RATE_RETRY_MS;
 };
 // A file system may round mtimes down (1-2 s on some); the file was unlinked before the run, so this only has to
 // tell "written during this run" from "left over from long ago".
@@ -41,11 +49,12 @@ async function attempt({ root, env, args, promptBytes, outPath, maxTimeoutMs = I
 // What a quota failure carries: whether it may be treated as a real quota stop, how that is proven, and when Codex says to come back.
 // The turn.failed message alone proves it ('stream'); the session log of that thread, when it can be found, has the last word: Codex's own
 // typed error there must be usage_limit_exceeded, anything else means the message was not a quota stop.
-function quotaFacts({ message, threadId }, { env, now, timeZone }) {
+// `priorDisagreed`: an earlier attempt of the same burst had a session log that did not say usage_limit_exceeded; a last run with no readable log must not erase that (#744).
+function quotaFacts({ message, threadId }, { env, now, timeZone, priorDisagreed = false }) {
   const logFile = threadId ? findSessionLog(threadId, { env, now }) : null;
   const logged = logFile ? readTaskCompleteError(logFile) : null;
-  const proof = logged ? 'session-log' : 'stream';
-  const eligible = logged ? logged.codexErrorInfo === 'usage_limit_exceeded' : true;
+  const proof = logged || priorDisagreed ? 'session-log' : 'stream';
+  const eligible = logged ? logged.codexErrorInfo === 'usage_limit_exceeded' : !priorDisagreed;
   const reset = parseQuotaReset(message, { now, timeZone });
   const fromLog = reset.resetAt === null && logged?.message ? parseQuotaReset(logged.message, { now, timeZone }) : reset;
   return { eligible, proof, resetAt: fromLog.resetAt, resetText: fromLog.resetText, message, threadId };
@@ -95,7 +104,7 @@ async function modelFacts({ message, threadId }, { env, now, args, requestedMode
   try {
     dir = mkdtempSync(path.join(tmpdir(), 'cp-model-check-'));
     const outPath = path.join(dir, 'out.json');
-    const confirmArgs = argAfter(argAfter(args, '-C', dir), '-o', outPath);
+    const confirmArgs = await withoutMcpServers({ root: dir, env, args: argAfter(argAfter(args, '-C', dir), '-o', outPath) }); // the overrides are checked from THIS directory
     const { r } = await attempt({ root: dir, env, args: confirmArgs, promptBytes: CONFIRM_PROMPT, outPath, maxTimeoutMs: CONFIRM_TIMEOUT_MS });
     const verdict = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut });
     if (verdict.reason !== 'model') return facts({ ...base, unproven: 'confirm-failed' });
@@ -112,16 +121,40 @@ async function modelFacts({ message, threadId }, { env, now, args, requestedMode
   }
 }
 
+const MCP_LIST_TIMEOUT_MS = 20 * 1000;
+// cp #684: the review's argv plus `-c mcp_servers.<name>.enabled=false` for every enabled MCP server of the user's Codex config (see withMcpServersDisabled). Any failure here (no such command, a fake that does
+// not know `mcp list`, non-zero exit, timeout, bad JSON) leaves the argv as it was. An override for a server the run's config does not define as a table makes Codex refuse to start, so the extended argv is used only
+// when `mcp list --json` WITH those overrides, from the same `root` the run uses, still exits 0 and parses.
+async function withoutMcpServers({ root, env, args }) {
+  try {
+    const { cmd, prefixArgs } = codexCommand(env);
+    const r = await runAsync(cmd, [...prefixArgs, 'mcp', 'list', '--json'], { cwd: root, env, timeoutMs: MCP_LIST_TIMEOUT_MS });
+    if (r.code !== 0 || r.timedOut) return args;
+    const extended = withMcpServersDisabled(args, JSON.parse(r.stdout));
+    if (extended.length === args.length) return args;
+    const overrides = extended.slice(args.length - 1, -1);
+    const check = await runAsync(cmd, [...prefixArgs, ...overrides, 'mcp', 'list', '--json'], { cwd: root, env, timeoutMs: MCP_LIST_TIMEOUT_MS });
+    if (check.code !== 0 || check.timedOut) return args;
+    JSON.parse(check.stdout);
+    return extended;
+  } catch {
+    return args;
+  }
+}
+
 // Runs `codex <args>` with `promptBytes` on stdin (stdout is Codex's --json event stream). Whatever is at outPath beforehand was not
 // written by this run, so it is removed first. A timeout, or a failure whose LAST turn.failed says the model is at capacity (isCapacityFailure; after
 // PIPELINE_CODEX_CAPACITY_RETRY_MS, default 30 s), is retried ONCE IN TOTAL with the same prompt bytes, the same outPath and the same remove-first guard
 // (`retried: {reason:'timeout'|'capacity'}` on the result; it is the same attempt, not a new Codex run). A second timeout is unavailable with
-// timedOut:true, never quota; a second capacity failure is classified exactly as before (error). A quota stop is never retried.
+// timedOut:true, never quota; a second capacity failure is classified exactly as before (error). A SPENT quota stop is never retried. A short rate-limit burst (isRateLimitBurst: a 429 /
+// "too many requests" last turn.failed, not the usage-limit wording) is retried up to 2 times, after PIPELINE_CODEX_RATE_RETRY_MS (default 60 s) and twice that, unless the run's session log
+// says usage_limit_exceeded (`retried: {reason:'rate-limit'}` unless a timeout/capacity retry already set it); if the burst outlasts them the result is the ordinary quota failure (#744).
 // -> {ok:true, startedAt, retried?} or {ok:false, reason: quota|model|auth|unavailable|error, code, timedOut, detail, retried?, quota?, modelStop?}.
 // `detail` is the turn.failed message when Codex gave one, else the stderr tail. `quota` (reason 'quota' only) is
 // {eligible, proof: 'session-log'|'stream', resetAt, resetText, message, threadId}.
 // `modelStop` (reason 'model' only; a model stop is never retried) is modelFacts' record: the caller passes `requestedModel`, the model its argv asks for. `now`/`timeZone` are for tests.
-export async function execCodex({ root, env, args, promptBytes, outPath, now, timeZone, requestedModel }) {
+export async function execCodex({ root, env, args: givenArgs, promptBytes, outPath, now, timeZone, requestedModel }) {
+  const args = await withoutMcpServers({ root, env, args: givenArgs }); // once per call: a retry reuses it (the model confirmation run starts from givenArgs and checks its own directory)
   let retried;
   let { r, startedAt } = await attempt({ root, env, args, promptBytes, outPath });
   if (r.timedOut) {
@@ -133,6 +166,18 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     await sleep(capacityRetryMs(env));
     ({ r, startedAt } = await attempt({ root, env, args, promptBytes, outPath }));
   }
+  let priorDisagreed = false;
+  for (let i = 0; i < RATE_RETRIES && isRateLimitBurst({ code: r.code, signal: r.signal, stdout: r.stdout, timedOut: r.timedOut }); i += 1) {
+    const { threadId } = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut });
+    const logFile = threadId ? findSessionLog(threadId, { env, now: now ?? Date.now() }) : null;
+    const logged = logFile ? readTaskCompleteError(logFile) : null;
+    if (logged?.codexErrorInfo === 'usage_limit_exceeded') break; // a spent quota, not a burst: waiting would not help
+    if (logged) priorDisagreed = true;
+    retried ??= { reason: 'rate-limit' };
+    rmSync(outPath, { force: true });
+    await sleep(rateRetryMs(env) * 2 ** i);
+    ({ r, startedAt } = await attempt({ root, env, args, promptBytes, outPath }));
+  }
   if (r.code !== 0 || r.timedOut) {
     rmSync(outPath, { force: true });
     // A spawn failure is reported as stderr "spawn <cmd> ENOENT"; classify it as the missing binary it is.
@@ -140,8 +185,8 @@ export async function execCodex({ root, env, args, promptBytes, outPath, now, ti
     const verdict = analyzeCodexFailure({ code: r.code, signal: r.signal, stderr: r.stderr, stdout: r.stdout, timedOut: r.timedOut, spawnError });
     const out = { ok: false, reason: verdict.reason, code: r.code, timedOut: r.timedOut, detail: tail(verdict.message || r.stderr) };
     if (retried) out.retried = retried;
-    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone });
-    if (verdict.reason === 'model') out.modelStop = await modelFacts(verdict, { env, now: now ?? Date.now(), args, requestedModel });
+    if (verdict.reason === 'quota') out.quota = quotaFacts(verdict, { env, now: now ?? Date.now(), timeZone, priorDisagreed: priorDisagreed && isRateLimitBurst({ code: r.code, signal: r.signal, stdout: r.stdout, timedOut: r.timedOut }) });
+    if (verdict.reason === 'model') out.modelStop = await modelFacts(verdict, { env, now: now ?? Date.now(), args: givenArgs, requestedModel });
     return out;
   }
   return retried ? { ok: true, startedAt, retried } : { ok: true, startedAt };

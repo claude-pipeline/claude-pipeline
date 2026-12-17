@@ -4,12 +4,17 @@
 // Real CLI, real git, a fake gh that remembers the PR's comments (test/helpers/round-world.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { UsageError } from '../pipeline/lib/cli.mjs';
 import { MARKERS } from '../pipeline/lib/render.mjs';
 import { emptyRecord, encodeRecord } from '../pipeline/lib/run-record.mjs';
 import { presentedRoundRequest } from '../pipeline/hooks/lib/owner-go.mjs';
+import { readAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
+import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
+import { floorEnv } from './helpers/floor-env.mjs';
 import { aFile, findingsOf, low, roundWorld } from './helpers/round-world.mjs';
 import { REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { addOrigin } from './helpers/origin.mjs';
@@ -199,15 +204,48 @@ test('round-request: all the existing refusals stay (label mode, wrong PR, a rou
   assert.equal(allowed.json.summary, undefined);
 });
 
+test('round-request: a state stored under cap 4 after review.max_rounds was lowered to 3 asks for round 4 (the same cap codex-review admits with); state outcome reports the lowered cap (#923)', (t) => {
+  const w = roundWorld(t, { max: 3 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const clean = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(clean, 0, clean.stderr + clean.stdout);
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  const h3 = w.repo.commit('after the clean round');
+  w.edit((s) => { s.maxRounds = 4; }); // the state was created when review.max_rounds was 4; the config has since been lowered to 3
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.equal(r.json.line, `🔁 Extra review round needed #7: round 4 · head ${h3.slice(0, 12)} · repo ${w.slug}`);
+  const o = w.cli(['state', 'outcome']);
+  assert.equal(o.json.maxRounds, 3, 'the reported cap is the one the decision used');
+  assert.equal(o.json.effectiveMaxRounds, 3);
+});
+
+test('round-request: while a round that ran under the old higher cap still needs the owner\'s approval it prints no extra-round line and points to --past (#923)', (t) => {
+  // failure caught: the owner is asked for round 4 first, then codex-review refuses it until round 3 is approved
+  const w = roundWorld(t, { max: 2 });
+  const h1 = w.reviewAndFix(1, w.base, w.head, [low({ title: 'Issue 1' })]);
+  const h2 = w.reviewAndFix(2, w.head, h1, [low({ title: 'Issue 2' })]);
+  const third = w.codex(3, findingsOf([], []), { from: h1, to: h2 });
+  assertExit(third, 0, third.stderr + third.stdout);
+  w.edit((s) => { s.maxRounds = 3; s.rounds[2].admission = 'normal'; }); // round 3 ran as an ordinary round under cap 3; the config has since been lowered to 2
+  w.repo.write('src/more.js', 'export const more = 1;\n');
+  w.repo.commit('after round 3');
+  const r = ask(w);
+  assertExit(r, 1);
+  assert.match(r.json.reason, /round 3 ran past review\.max_rounds \(2\) under a higher limit.*round-request --pr 7 --past/);
+  assert.equal(r.json.line, undefined);
+});
+
 // ---- the round trip-wire (#374 PR B): a prompt, not a gate ----------------------------------------------------------------------------------------------------------
 
 // maxRounds 1, rounds 1 and 2 accepted one fix each: the count did not fall, and 2 rounds are reviewed (limit 1).
 const WIRE_NOT_FALLING = { review: '  trip_wire_not_falling: 1\n' };
 
-test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, nothing written (state or PR)', (t) => {
+test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, processReview} and NO line, no ask file, nothing posted to the PR; the state gains ONLY the processReviewIssued record for this head/round (#855)', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   w.atCap();
-  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const before = [JSON.parse(w.stateText()), JSON.stringify(w.fake.comments())];
   const r = ask(w);
   assertExit(r, 1, r.stderr + r.stdout);
   assert.deepEqual([r.json.ok, r.json.error], [false, 'trip-wire']);
@@ -217,20 +255,161 @@ test('round-request trip-wire: tripped => exit 1 {error: trip-wire, tripWire, pr
   assert.equal(r.json.line, undefined, 'no round line');
   assert.doesNotMatch(r.stdout, /Extra review round needed/);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
-  assert.match(r.json.processReview.summary, /a prompt, not a gate/);
+  assert.match(r.json.processReview.summary, /a prompt, not a gate: the owner decides, and the usual extra-round words are still needed\./, 'no dialog was issued: the typed words');
+  assert.match(r.json.processReview.summary, /or run one more round \(round-request --after-process-review\)\./);
   assert.match(r.json.processReview.summary, /New accepts per round: 1, 1/);
   assert.match(r.json.processReview.summary, /Rounds: 2 reviewed/);
-  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before);
+  assert.equal(r.json.ask, undefined, 'no ask file is issued');
+  const { processReviewIssued, ...after } = JSON.parse(w.stateText());
+  assert.deepEqual(processReviewIssued, { head: r.json.head, k: r.json.k, n: r.json.n }, 'the refusal records that the process review was shown at this head and round');
+  assert.deepEqual([after, JSON.stringify(w.fake.comments())], before, 'nothing else in the state changed and nothing was posted to the PR');
+});
+
+// Failure caught: the tripped --ask refusal issued the Follow up dialog without the discard list and the open ids that "Follow up" needs (revert the discard commits, then defer-fixes --ids).
+test('round-request trip-wire: --ask on a tripped follow-up case carries the follow-up fields with the issued round-v2-follow-up dialog', async (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  const { h1, h2 } = w.atCap();
+  // in process with a temp account home (as test/cli-triage-claude.test.mjs does): the ask is written there, never into the developer's real store
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-trip-home-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const env = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), ...floorEnv(), AI_AGENT: 'claude-code_2-1-323_agent' };
+  const r = await triageRun(['round-request', '--pr', '7', '--ask'], { cwd: w.repo.dir, env, home, managedPaths: [] });
+  assert.equal(r.exitCode, 1, JSON.stringify(r.output));
+  const out = r.output;
+  assert.equal(out.error, 'trip-wire');
+  assert.ok(out.ask, JSON.stringify(out.askSkipped));
+  assert.equal(readAsk(out.ask.askId, { home }).ok, true, 'the ask landed in the temp home');
+  assert.equal(out.dialogVariant, 'round-v2-follow-up');
+  assert.equal(out.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
+  assert.equal(out.recommend, 'follow-up');
+  assert.deepEqual(out.open.map((i) => i.id), ['R2-S1']);
+  assert.deepEqual([out.discard.anchor, out.discard.count, out.discard.commits], [h1.slice(0, 12), 1, [`${h2.slice(0, 7)} fix 2`]]);
+  assert.match(out.processReview.summary, /by the click on the dialog below/);
+  assert.doesNotMatch(out.processReview.summary, /usual extra-round words are still needed/, 'an issued dialog: the summary no longer contradicts the Yes click');
+});
+
+// ---- #1437: Claude's pick on the dialog (`--ask --recommend yes|park|follow-up --why ...`) -------------------------------------------------------------------------------
+
+// In process with a temp account home (the ask is written there, never into the developer's real store).
+function pickRun(t, w, extra = [], env = {}) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'cp-pick-home-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  const base = { ...process.env, ...w.fake.env, PIPELINE_LOCK_DIR: join(w.scratch, 'locks'), ...floorEnv(), AI_AGENT: 'claude-code_2-1-323_agent', ...env };
+  return { home, run: (args) => triageRun(['round-request', '--pr', '7', ...args], { cwd: w.repo.dir, env: base, home, managedPaths: [] }) };
+}
+const labelsOf = (out) => out.ask.questions[0].options.map((o) => o.label);
+
+test('round-request --ask --recommend: each pick goes FIRST with "(Recommended)", the question shows the pipeline\'s advice next to Claude\'s, and every label records the answer it records without --recommend', async (t) => {
+  // failure caught (#1437): Claude\'s pick differing from the pipeline\'s advice only in the reply text (the dialog hides it) so the owner clicks the pipeline\'s default; or a label the pick re-wrote that no longer maps to its old answer (a park click granting a round, a Yes click recorded as a decline)
+  const w = roundWorld(t);
+  w.atCap();
+  const { home, run } = pickRun(t, w);
+  const plain = await run(['--ask']);
+  assert.equal(plain.exitCode, 0, JSON.stringify(plain.output));
+  assert.equal(plain.output.dialogVariant, 'round-v2-follow-up');
+  assert.deepEqual(labelsOf(plain.output), ['Follow up (Recommended)', 'Yes, one more round', 'No']);
+  assert.equal(plain.output.ask.questions[0].question, `One more review round for #7? (${plain.output.ask.askId})\n\n${plain.output.line}`, 'no --recommend: the question is the title and exactly the line');
+  const expect = {
+    yes: ['round-v2-follow-up-yes', ['Yes, one more round (Recommended)', 'Follow up', 'No'], 'Pipeline advises: follow up; Claude recommends one more round because the fix is one line and closes the whole family.'],
+    park: ['round-v2-follow-up-park', ['No, stop and park (Recommended)', 'Follow up', 'Yes, one more round'], 'Pipeline advises: follow up; Claude recommends stop and park because it needs a split.'],
+    'follow-up': ['round-v2-follow-up', ['Follow up (Recommended)', 'Yes, one more round', 'No'], 'Claude recommends follow up because they are cosmetic.'],
+  };
+  const whys = { yes: 'the fix is one line and closes the whole family.', park: 'it needs a split', 'follow-up': 'they are cosmetic' };
+  for (const pick of ['yes', 'park', 'follow-up']) {
+    const r = await run(['--ask', '--recommend', pick, '--why', whys[pick]]);
+    assert.equal(r.exitCode, 0, `${pick} ${JSON.stringify(r.output)}`);
+    const [variant, labels, row] = expect[pick];
+    assert.equal(r.output.dialogVariant, variant, pick);
+    assert.deepEqual(labelsOf(r.output), labels, pick);
+    assert.equal(labelsOf(r.output).filter((l) => l.endsWith('(Recommended)')).length, 1, `${pick}: one recommended label, the first`);
+    assert.equal(r.output.ask.questions[0].question, `One more review round for #7? (${r.output.ask.askId})\n\n${row}\n${r.output.line}`, `${pick}: the row sits above the binding line, which stays last`);
+    assert.deepEqual([r.output.claudeRecommend, r.output.recommend], [pick, 'follow-up'], 'the pipeline\'s own recommendation field is not overwritten');
+    // the stored ask (what the click hook verifies against): the picked label means what the same button means without --recommend
+    const stored = readAsk(r.output.ask.askId, { home });
+    assert.equal(stored.ok, true, pick);
+    const meaning = (label) => (stored.ask.actions[label] === null ? 'decline' : typeof stored.ask.actions[label] === 'string' ? 'grant' : 'instruction');
+    assert.deepEqual(labels.map(meaning), labels.map((l) => (/^Yes/.test(l) ? 'grant' : /^Follow up/.test(l) ? 'instruction' : 'decline')), `${pick}: every label keeps its answer`);
+    assert.equal(meaning(labels[0]), { yes: 'grant', park: 'decline', 'follow-up': 'instruction' }[pick], `${pick}: the recommended first option does what the pick says`);
+  }
+});
+
+test('round-request --ask --recommend yes over a blocking loop: Yes goes first and the park decline stays (round-v2-park-yes), and both pipeline-advised buttons keep their answers', async (t) => {
+  // failure caught (#1437 R1-B2): Claude's yes over the park dialog replacing "No, stop and park" with a plain "No", so an owner who sides with the pipeline's displayed advice (stop and park) has no button that parks
+  const w = roundWorld(t, NO_WIRE);
+  w.atCap();
+  withRounds(w, [['SUGGESTION'], ['BLOCKING'], ['BLOCKING']]);
+  const { home, run } = pickRun(t, w);
+  const r = await run(['--ask', '--recommend', 'yes', '--why', 'the last fix closes the loop']);
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.dialogVariant, 'round-v2-park-yes');
+  assert.deepEqual(labelsOf(r.output), ['Yes, one more round (Recommended)', 'No, stop and park']);
+  assert.match(r.output.ask.questions[0].question, /Pipeline advises: stop and park \(a blocking loop\); Claude recommends one more round because the last fix closes the loop\.\n/); // this world's open fixes are all implemented: no split is advised (#1146)
+  const stored = readAsk(r.output.ask.askId, { home });
+  assert.equal(stored.ok, true);
+  assert.deepEqual(stored.ask.actions, { 'Yes, one more round (Recommended)': 'extra round', 'No, stop and park': null });
+});
+
+test('round-request --recommend: a usage error (exit 2) changes nothing: without --ask, without --why, an unknown value, a pick the dialog does not offer, with --past, after --after-process-review, with the legacy lever, over-long or blank --why', async (t) => {
+  // failure caught: a half-valid call that still issued a dialog (or recorded the process-review state) without Claude\'s pick, so the owner clicks a button the reply did not recommend
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const { home, run } = pickRun(t, w);
+  const before = [w.stateText(), JSON.stringify(w.fake.comments())];
+  const bad = [
+    [['--recommend', 'yes', '--why', 'x'], /needs --ask/],
+    [['--ask', '--recommend', 'yes'], /go together/],
+    [['--ask', '--why', 'x'], /go together/],
+    [['--ask', '--recommend', 'maybe', '--why', 'x'], /must be yes\|park\|follow-up/],
+    [['--ask', '--past', '--recommend', 'yes', '--why', 'x'], /does not apply to --past/],
+    [['--ask', '--recommend', 'yes', '--why', '   '], /1 to 300/],
+    [['--ask', '--recommend', 'yes', '--why', 'x'.repeat(301)], /1 to 300/],
+    [['--ask', '--after-process-review', '--recommend', 'yes', '--why', 'x'], /already chose/],
+  ];
+  for (const [args, re] of bad) {
+    await assert.rejects(() => run(args), (err) => err instanceof UsageError && re.test(err.message), args.join(' '));
+  }
+  const spawned = w.cli(['triage', 'round-request', '--pr', '7', '--recommend', 'yes', '--why', 'x']);
+  assertExit(spawned, 2, spawned.stderr + spawned.stdout);
+  assert.match(spawned.stderr + spawned.stdout, /--recommend needs --ask/);
+  // the lever narrows the dialog to the plain legacy one: no recommendation can be shown on it (and the trip-wire refusal below still runs first without --recommend)
+  const lever = pickRun(t, w, [], { PIPELINE_ROUND_DIALOG: 'legacy' });
+  await assert.rejects(() => lever.run(['--ask', '--recommend', 'yes', '--why', 'x']), (err) => err instanceof UsageError && /PIPELINE_ROUND_DIALOG=legacy/.test(err.message));
+  assert.deepEqual([w.stateText(), JSON.stringify(w.fake.comments())], before, 'no process-review record, no PR comment');
+  assert.equal(existsSync(join(home, '.claude', 'owner-go')), false, 'no ask file');
 });
 
 test('round-request trip-wire: --after-process-review prints the usual line AND still returns tripWire and processReview', (t) => {
   const w = roundWorld(t, WIRE_NOT_FALLING);
   const { h2 } = w.atCap();
+  assertExit(ask(w), 1, 'the process review (the trip-wire refusal) runs first (#855)');
   const r = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
   assertExit(r, 0, r.stderr + r.stdout);
   assert.equal(r.json.line, `🔁 Extra review round needed #7: round 3 · head ${h2.slice(0, 12)} · repo ${w.slug}`);
   assert.equal(r.json.tripWire.tripped, true);
   assert.match(r.json.processReview.headline, /^Process review before round 3: /);
+});
+
+// Failure caught (#855): a controller that skips the process review passes --after-process-review on the first call and the dialog tells the owner "You chose one more round at the process review" for a choice they never made.
+test('round-request --after-process-review is honoured only after the trip-wire refusal ran at this head: a first call, and a record from an older head, are refused', (t) => {
+  const w = roundWorld(t, WIRE_NOT_FALLING);
+  w.atCap();
+  const first = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review', '--ask']);
+  assertExit(first, 1, first.stderr + first.stdout);
+  assert.equal(first.json.error, 'no-process-review');
+  assert.equal(first.json.line, undefined);
+  assert.equal(first.json.ask, undefined, 'no ask is issued');
+  assert.equal(first.json.dialogVariant, undefined, 'no round-v2-chosen dialog');
+  assertExit(ask(w), 1, 'the process review');
+  w.repo.write('src/after-process-review.js', 'export const afterProcessReview = 1;\n');
+  w.repo.commit('fix after the process review');
+  const stale = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(stale, 1, stale.stderr + stale.stdout);
+  assert.equal(stale.json.error, 'no-process-review', 'the record is for the older head');
+  assertExit(ask(w), 1, 'the process review at the new head');
+  const ok = w.cli(['triage', 'round-request', '--pr', '7', '--after-process-review']);
+  assertExit(ok, 0, ok.stderr + ok.stdout);
 });
 
 test('round-request trip-wire: the hard limit (review.trip_wire_extra_rounds) trips on its own; the smaller of the working-tree and fork-point values applies', (t) => {
@@ -422,6 +601,48 @@ test('round-request nextRound: a main merge with a provable conflict resolution 
   assert.deepEqual([counted.json.nextRound.kind, counted.json.nextRound.sinceReviewed], ['conflict', { merges: 1, ownCommits: 1 }]);
   assert.match(counted.json.nextRound.resolutionIneligible, /^history-nonmerge/);
   assert.match(counted.json.summary, /^Prediction: the next round would be a counted round on the PR's own changes since the last reviewed head and its conflict resolutions \(the default branch's commits left out\)[^\n]*\.$/m);
+});
+
+// Failure caught (#716 R1-F1): a typed main merge with no own commit is an uncounted catch-up round, but the ask still said "a counted round" and sent the owner a click for an extra round it does not need.
+const typedMergeWorld = (t) => {
+  const w = roundWorld(t);
+  const { h2 } = w.atCap();
+  w.edit((s) => { s.rounds[1].toHead = h2; for (const i of s.rounds[1].items) i.final = { decision: 'FOLLOW-UP', by: 'judge', needsHuman: false, reason: 'later' }; });
+  const typed = readFileSync(join(w.repo.dir, 'src/a.js'), 'utf8').replace('compute(x.y)', 'compute(x.y) + typedByHand');
+  w.repo.checkout('main');
+  w.repo.write('src/a.js', aFile(false).replace('v12 = 12', 'v12 = 1200'));
+  w.repo.commit('main moves on');
+  w.repo.checkout('feat/x');
+  try {
+    w.repo.git(['merge', '--no-ff', '-m', 'Merge main into feat/x', 'main']);
+  } catch {
+    w.repo.write('src/a.js', typed);
+    w.repo.git(['add', '-A']);
+    w.repo.git(['commit', '-q', '--no-edit']);
+  }
+  return w;
+};
+
+test('round-request nextRound: a typed main merge with no own commit is a catch-up round: no extra round is asked for, and the reason says it is not counted', (t) => {
+  const w = typedMergeWorld(t);
+  const r = ask(w);
+  assertExit(r, 1, r.stderr + r.stdout);
+  assert.match(r.json.reason, /round 3 is a catch-up round: reviewed in full, not counted, no owner grant: run codex-review --round 3/);
+  assert.equal(r.json.line, undefined, 'no extra-round line to approve');
+});
+
+// Failure caught (#716 R2-B3): the prediction models the default branch as the target, so for a PR on another base branch (where admission reviews the plain slice and COUNTS the round) round-request refused the ask and codex-review refused round-cap: no way to the owner's grant.
+test('round-request nextRound: a catch-up prediction for a PR that targets another base branch keeps the ask line, worded as conditional', (t) => {
+  const w = typedMergeWorld(t);
+  w.fake.setScript([
+    { match: '^pr view 7', stdoutJson: { title: 'Add compute', body: 'Adds compute()', headRefName: 'feat/x', baseRefName: 'parent', headRefOid: w.repo.git(['rev-parse', 'HEAD']).trim() } },
+    { match: '^repo view', stdoutJson: { ...REPO_VIEW, nameWithOwner: w.slug, url: `https://github.com/${w.slug}` } },
+  ]);
+  const r = ask(w);
+  assertExit(r, 0, r.stderr + r.stdout);
+  assert.match(r.json.line, /^🔁 Extra review round needed #7: round 3/);
+  assert.match(r.json.summary, /catch-up: .*unless the reviewer escalates from judge to Fable, or the PR does not target the default branch: then it is a counted round/);
+  assert.match(r.json.summary, /catch-up: .*this copy's decisions are not the published ones or GitHub or git could not be read/, 'R3-F1: the third reason the ask stays is named');
 });
 
 // #423: "changed since the last review" counts the PR's own changes (the default branch's merges left out), not main's commits and files (EW #1901 round 16 reported 11 commits,
@@ -840,10 +1061,10 @@ test('round-request longReview: absent below counted round 6; at round 6 it list
   assert.equal(l.json.longReview.blockingLoop, true);
   assert.deepEqual(l.json.longReview.blockingLoopRounds, [{ round: 4, ids: ['R4-B1'] }, { round: 5, ids: ['R5-B1'] }]);
   assert.match(l.json.summary, /^Blocking loop: yes, each of the last two counted rounds accepted a new BLOCKING item \(round 4: R4-B1; round 5: R5-B1\)\.$/m);
-  assert.match(l.json.summary, /^Recommended: stop and park or split \(a dependency-aware split plan, never a carve-out of files\)/m);
+  assert.match(l.json.summary, /^Recommended: stop and park \(a split cannot move the open fixes: they are already built and stay with the code they fix\): the last two/m); // this world's open fixes are all implemented (#1146)
   assert.ok(['follow-up', 'extra-round'].includes(l.json.recommend), 'the machine value is unchanged');
   assert.equal(l.json.dialogVariant, 'round-v2-park', 'a blocking loop: the dialog recommends stopping and parking, as the summary does');
-  assert.match(l.json.why, /unlikely to settle it: stop and park, or split/, 'the why says what the Recommended line says');
+  assert.match(l.json.why, /unlikely to settle it: stop and park \(a split cannot move the open fixes: they are already built/, 'the why says what the Recommended line says: this world\'s open fixes are all implemented, so no split is offered (#1146)');
   assert.doesNotMatch(l.json.why, /Another round is the safe path/);
   assert.equal(l.json.longReview.recommended, 'stop and park or split');
   assert.match(l.json.line, /^🔁 Extra review round needed #7: round 6 /);
@@ -857,7 +1078,7 @@ test('round-request longReview: the trip-wire\'s process review shows the same l
   assertExit(r, 1, r.stderr + r.stdout);
   assert.match(r.json.processReview.summary, /^Long review \(this would be counted round 6\)/m);
   assert.match(r.json.processReview.summary, /^Blocking loop: yes/m);
-  assert.match(r.json.processReview.summary, /^Recommended: stop and park or split\. Options: /m);
+  assert.match(r.json.processReview.summary, /^Recommended: stop and park\. Options: .*park the PR \(a split cannot move these fixes/m); // every open fix is built: park, no split (#1146)
   assert.equal(r.json.longReview.blockingLoop, true);
   assert.equal(r.json.longReview.recommended, 'stop and park or split', 'the trip-wire refusal carries the word the normal answer carries');
 });

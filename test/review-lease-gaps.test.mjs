@@ -89,19 +89,27 @@ test('crash recovery: a session killed mid-review leaves a lease that is void at
   assert.ok(started?.get(session.pid), 'ps answers for the running process');
   const opts = { dir, home, env: { CLAUDECODE: '1' }, ancestorPid: session.pid, sessionRecord: () => ({ sessionId: 'sess-crash', procStart: started.get(session.pid) }), jobLive: () => false };
   await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, ...opts });
+  // The session's leased command: a real child process with its own process lease (the marker the wiring takes beside the session's lease).
+  const command = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+  t.after(() => { try { command.kill('SIGKILL'); } catch { /* gone */ } });
+  const commandClosed = new Promise((resolve) => command.on('close', resolve));
+  const commandStart = psStarts([command.pid])?.get(command.pid);
+  assert.ok(commandStart, 'ps answers for the command too');
+  await openOrRenewLease({ worktree: wt, repoId: 'acme/app', pr: 7, command: 'verify', ...opts, asProcess: true, processHolder: { sessionId: `proc-${command.pid}-0123abcd`, pid: command.pid, pidStart: commandStart } });
 
-  assert.equal(blocking(scanLeases(opts)).length, 1, 'while the session lives its lease is live');
+  assert.equal(blocking(scanLeases(opts)).length, 2, 'while the session lives its lease is live (and so is its command\'s)');
   const during = scanLiveWork({ env: { PIPELINE_LOCK_DIR: locks }, home, repos: [], leaseOpts: opts });
-  assert.deepEqual(during.map((e) => e.kind), ['lease']);
+  assert.deepEqual(during.map((e) => e.kind), ['lease'], 'the installer waits for the running command (its process lease), not for the idle session');
 
   session.kill('SIGKILL'); // no handler runs: nothing closes the lease
-  await closed;
+  command.kill('SIGKILL');
+  await Promise.all([closed, commandClosed]);
   const scan = scanLeases(opts);
-  assert.deepEqual(blocking(scan), [], 'the lease is void at the next scan');
-  assert.match(scan.dead[0].why, /gone/);
+  assert.deepEqual(blocking(scan), [], 'the leases are void at the next scan');
+  assert.match(scan.dead.find((e) => e.sessionId === 'sess-crash').why, /gone/);
   assert.deepEqual(scanLiveWork({ env: { PIPELINE_LOCK_DIR: locks }, home, repos: [], leaseOpts: opts }), [], 'nothing defers the update any more');
   const swept = await sweepDeadLeases(opts);
-  assert.deepEqual(swept.removed.map((e) => e.sessionId), ['sess-crash']);
+  assert.deepEqual(swept.removed.map((e) => e.sessionId).sort(), [`proc-${command.pid}-0123abcd`, 'sess-crash']);
   assert.equal(existsSync(join(dir, 'sess-crash.json')), false);
 });
 
@@ -155,9 +163,17 @@ test('while a manual install is mid-swap (it holds the install lock, not admissi
   const child = spawn(process.execPath, installArgs(w), { env: childEnv(w, { PIPELINE_INSTALL_SWAP_GATE: w.gate }), stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(() => child.kill());
   let out = '';
+  let err = '';
+  let closed = false;
   child.stdout.on('data', (d) => { out += d; });
-  const exited = new Promise((resolve) => child.on('close', (status) => resolve(status)));
-  await until(() => existsSync(join(w.gate, 'reached')), 'the swap gate');
+  child.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((resolve) => child.on('close', (status) => { closed = status ?? 'signal'; resolve(status); }));
+  // 60 s, like the installer's own wait for `go`: a slow Windows runner took 29 s for the full install in the sibling test (#914). An installer that exits before the gate fails at once, with what it said.
+  await until(() => {
+    if (existsSync(join(w.gate, 'reached'))) return true;
+    if (closed !== false) assert.fail(`the installer exited (status ${closed}) before reaching the swap gate\nstdout: ${out}\nstderr: ${err}`);
+    return false;
+  }, 'the swap gate', 60_000);
   const started = Date.now();
   const first = await open(w, { waitMs: 5_000 });
   const again = await open(w, { waitMs: 5_000 });

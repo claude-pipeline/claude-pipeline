@@ -9,6 +9,7 @@ import { createFakeGh, pipelineYml, REPO_VIEW } from './helpers/fakegh-env.mjs';
 import { assertExit } from './helpers/assert-exit.mjs';
 import { makeBudget } from '../pipeline/lib/ci-usage-read.mjs';
 import { parseRates, parseSince } from '../pipeline/commands/ci-usage.mjs';
+import { costOfJobs } from '../pipeline/lib/ci-usage.mjs';
 import { pages, MAX_PAGES } from '../pipeline/lib/gh-pages.mjs';
 
 const bin = join(dirname(fileURLToPath(import.meta.url)), '..', 'pipeline', 'bin', 'pipeline.mjs');
@@ -21,7 +22,7 @@ const PIPELINE_YML = (flag) => `version: 1\nproject: demo\nenforcement: github\n
 
 // one PR (#7): opened as a draft 09:00, ready 10:00, back to draft 11:00 (by me), ready again 12:00
 const PR7 = { number: 7, created_at: T('09:00'), draft: false };
-const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('converted_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
+const TIMELINE7 = [ev('ready_for_review', T('10:00')), ev('convert_to_draft', T('11:00')), ev('ready_for_review', T('12:00'))];
 const COMMITS7 = [
   { sha: sha('1'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } },
   { sha: sha('3'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work', committer: { date: T('10:25') } } }, // the head pushed while ready (dated inside the period)
@@ -81,7 +82,7 @@ const round4 = (v) => Math.round(v * 1e4) / 1e4;
 test('ci-usage --json: classes, pushes while ready, wasted redrafts, churn and the cost quantities of a private repository', () => {
   const r = usage(world(), ['--json', '--since', '2026-11-05']);
   assertExit(r, 0, r.stderr + r.stdout);
-  assert.equal(r.json.classifierVersion, 1);
+  assert.equal(r.json.classifierVersion, 4);
   assert.equal(r.json.since, '2026-11-05T00:00:00Z');
   const [repo] = r.json.repos;
   assert.deepEqual([repo.slug, repo.private, repo.billing, repo.draftWhileIterating, repo.partial], ['acme/widgets', true, 'estimate-private', true, false]);
@@ -148,6 +149,23 @@ test('ci-usage --rate: a runner label or self-hosted key prices provider jobs (#
   assert.equal(byLabel.totals.estimatedUsd, round4(base.totals.estimatedUsd + 2 * 0.0008), 'the 2-minute job carrying the label is priced by it (ceil 2 min x rate)');
   const other = usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'ubicloud-standard-4=0.5']).json.repos[0];
   assert.equal(other.totals.estimatedUsd, base.totals.estimatedUsd, 'a label no job carries changes nothing');
+});
+
+test('ci-usage --rate (#850): a runner label holding = or / is split at the last = and prices a job carrying that exact label', () => {
+  // failure caught: `--rate runner=2cpu-linux-x64=0.01` exited 2, so a provider runner labelled like that could never be priced (its jobs stayed at 0)
+  const rates = parseRates(['runner=2cpu-linux-x64=0.01', 'Org/Fast-Runner=0.02']);
+  assert.deepEqual(rates.labels, { 'runner=2cpu-linux-x64': 0.01, 'org/fast-runner': 0.02 });
+  const priced = (label) => costOfJobs([job(T('10:00'), 2, [label])], rates).usd;
+  assert.equal(priced('runner=2cpu-linux-x64'), 0.02, 'the 2-minute job carrying the exact label is priced by it');
+  assert.equal(priced('org/fast-runner'), 0.04);
+  assert.equal(priced('runner=2cpu-linux-x64-big'), 0, 'whole-label match only: a longer label is not priced by a prefix');
+  assert.equal(priced('runner'), 0);
+  // the command accepts it end to end (exit 0, not the usage error)
+  assertExit(usage(world(), ['--json', '--since', '2026-11-05', '--rate', 'runner=2cpu-linux-x64=0.01']), 0, 'label with =');
+  // deny: genuinely bad input still exits 2
+  for (const bad of ['runner=2cpu=', 'runner=2cpu=abc', 'a=b=-1', '=0.1', '/x=1', 'a/=', 'bad label=1', 'a=b', '\u212A=0.01']) assertExit(usage(world(), ['--json', '--rate', bad]), 2, bad);
+  // failure caught: lowercasing before the charset test turned the Kelvin sign (U+212A) into ASCII k, so it priced runner label k
+  assert.throws(() => parseRates(['\u212A=0.01']), /--rate/);
 });
 
 test('ci-usage --since: YYYY-MM-DD, Nd and invalid values (exit 2)', () => {
@@ -328,7 +346,7 @@ test('ci-usage: without --json it prints a plain-text table with the warnings; G
   const r = usage(world({ flag: null }), ['--since', '2026-11-05']);
   assertExit(r, 0, r.stderr);
   assert.equal(r.json, null);
-  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v1\)/);
+  assert.match(r.stdout, /CI usage since 2026-11-05T00:00:00Z in acme\/widgets \(private; classifier v4\)/);
   assert.match(r.stdout, /#7 +2 +1 +1 +1 +1 +4 /);
   assert.match(r.stdout, /Pushed while ready 1 · missed redrafts unknown/);
   assert.match(r.stdout, /Warnings:\n- acme\/widgets: \.claude\/pipeline\.yml could not be read/);
@@ -422,4 +440,211 @@ test('PR #823 round 4 B1: a PR created in the same second as the oldest run kept
   assertExit(r, 0, r.stderr + r.stdout);
   const p = r.json.repos[0].prs.find((x) => x.pr === 7);
   assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+});
+
+test('#794: runs of an earlier closed PR on a reused branch name, which GitHub now links to the newer PR, are not charged to it: they stay in the totals as unclassified', () => {
+  // failure caught: PR #5 closed and PR #9 opened on the same branch, #5's runs carry pull_requests [#9]: #9's row showed the cost and pushes of runs older than #9 itself
+  const PR9 = { number: 9, created_at: T('11:00'), draft: true };
+  const earlier = run(2001, { head_sha: sha('5'), pull_requests: [{ number: 9 }], created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) }); // an earlier PR #5's run
+  const own = run(2002, { head_sha: sha('9'), pull_requests: [{ number: 9 }], created_at: T('11:05'), run_started_at: T('11:05'), updated_at: plus(T('11:05'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/2001/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/actions/runs/2002/jobs', stdoutJson: { total_count: 1, jobs: [job(T('11:05'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [{ sha: sha('5'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } }, { sha: sha('9'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } }] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [earlier, own], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 9);
+  assert.equal(p.heavyRuns, 1, 'only the run created after #9 is its own');
+  assert.equal(repo.totals.byClass.unclassified.runs, 1, 'the earlier PR\'s run is left unclassified');
+  assert.equal(repo.runsListed, 2);
+  assert.equal(repo.totals.workflowElapsedMin, 20, 'both runs stay in the repository totals');
+  assert.match(r.json.warnings.join('\n'), /1 pull_request run\(s\) were linked by GitHub to a PR opened after them \(a branch name reused by an earlier PR\): left unclassified, not given to that PR/);
+});
+
+test('#794 (shared head): the earlier PR\'s run on the same SHA is no evidence for the newer PR: its own run on that head is still the opening suite, not a push', () => {
+  // failure caught: with the earlier PR's run kept in the evidence list it became the head's first run, so the newer PR's own run on that head was classed as a push, not its opening
+  const PR9 = { number: 9, created_at: T('11:00'), draft: true };
+  const earlier = run(2101, { head_sha: sha('9'), pull_requests: [{ number: 9 }], created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+  const own = run(2102, { head_sha: sha('9'), pull_requests: [{ number: 9 }], created_at: T('11:01'), run_started_at: T('11:01'), updated_at: plus(T('11:01'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/2101/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/actions/runs/2102/jobs', stdoutJson: { total_count: 1, jobs: [job(T('11:01'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [{ sha: sha('9'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } }] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [earlier, own], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const byClass = Object.fromEntries(Object.entries(r.json.repos[0].totals.byClass).map(([k, v]) => [k, v.runs]));
+  assert.deepEqual(byClass, { opening: 1, unclassified: 1 });
+});
+
+test('#794 (no own run left): a PR whose only heavy run predates it gets no row and changes no PR total; the run stays unclassified in the totals', () => {
+  // failure caught: the rejected run still chose the PR for analysis, so an empty row was added (totals.prs, catchupsPerPr and wasted redrafts changed by a run that is not the PR's)
+  const PR9 = { number: 9, created_at: T('11:00'), draft: false };
+  const earlier = run(2201, { head_sha: sha('5'), pull_requests: [{ number: 9 }], created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/2201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [ev('convert_to_draft', T('11:10')), ev('ready_for_review', T('11:20'))] },
+  ];
+  const r = usage(world({ runs: [earlier], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  assert.deepEqual([repo.prs.length, repo.totals.prs, repo.totals.wastedRedrafts], [0, 0, 0]);
+  assert.equal(repo.partial, false, 'a PR with no own heavy run is not an unread PR');
+  assert.equal(repo.totals.byClass.unclassified.runs, 1);
+  assert.equal(repo.totals.workflowElapsedMin, 10);
+});
+
+test('#793: a head pushed (and the PR readied) before --since, first seen in the window on a non-push run while the PR is ready, is no push while ready and no missed redraft', () => {
+  // failure caught: a reopened/labeled run on an old head was its first run in the window, so the head was reported as pushed while ready and as a missed redraft
+  const oldPr = { match: '^api repos/acme/widgets/pulls/7$', stdoutJson: { ...PR7, created_at: '2026-11-01T07:00:00Z' } };
+  const timeline = { match: '^api repos/acme/widgets/issues/7/timeline', stdoutJson: [ev('ready_for_review', '2026-11-01T08:00:00Z')] };
+  const commits = { match: '^api repos/acme/widgets/pulls/7/commits', stdoutJson: [{ sha: sha('3'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work', committer: { date: '2026-11-01T08:30:00Z' } } }] };
+  const reopened = run(1501, {}); // head sha('3'), in the window, nowhere near a ready event
+  const r = usage(world({ runs: [reopened], extra: [oldPr, timeline, commits] }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+  assert.deepEqual([repo.totals.pushesWhileReady, repo.totals.missedRedrafts, repo.totals.uncheckedHeads], [0, 0, 1]);
+});
+
+test('#794 (unreadable creation time): a PR whose created_at does not parse is not given any run (it cannot be proven they are its own): unclassified, in the totals, with a warning naming the PR', () => {
+  // failure caught: a null created_at made every linked run pass the ownership check, so an earlier PR's cost was charged to the PR with no warning
+  const earlier = run(2301, { head_sha: sha('5'), pull_requests: [{ number: 9 }], created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/2301/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: { number: 9, created_at: null, draft: false } },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [earlier], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  assert.equal(repo.prs.length, 0);
+  assert.equal(repo.partial, true, 'an unreadable PR makes the report partial');
+  assert.match(r.json.warnings.join('\n'), /1 PR\(s\) with heavy runs were not read/);
+  assert.equal(repo.totals.byClass.unclassified.runs, 1);
+  assert.equal(repo.totals.workflowElapsedMin, 10);
+  assert.match(r.json.warnings.join('\n'), /#9: its creation time could not be read: its runs are not given to it \(left unclassified\)/);
+});
+
+test('R5-B3: a run linked to two PRs [9, 5] that predates #9 but not #5 is charged to #5, not left unclassified, whatever the link order', () => {
+  // failure caught: the run was grouped by its first link only, so with [9, 5] it was dropped as predating #9 and never tried against #5 (and with [5, 9] it was charged to #5): the result depended on link order
+  const PR5 = { number: 5, created_at: T('08:00'), draft: false };
+  const PR9 = { number: 9, created_at: T('11:00'), draft: false };
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3001/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/5/commits', stdoutJson: [{ sha: sha('5'), parents: [{ sha: 'p' }], committer: { login: 'me' }, commit: { message: 'work' } }] },
+    { match: '^api repos/acme/widgets/pulls/5$', stdoutJson: PR5 },
+    { match: '^api repos/acme/widgets/issues/5/timeline', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/9$', stdoutJson: PR9 },
+    { match: '^api repos/acme/widgets/issues/9/timeline', stdoutJson: [] },
+  ];
+  const seen = [];
+  for (const links of [[9, 5], [5, 9]]) {
+    const both = run(3001, { head_sha: sha('5'), pull_requests: links.map((number) => ({ number })), created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+    const r = usage(world({ runs: [both], extra }), ['--json', '--since', '2026-11-05']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    const [repo] = r.json.repos;
+    assert.deepEqual(repo.prs.map((x) => [x.pr, x.heavyRuns]), [[5, 1]], `links ${links}: only #5 has the run`);
+    assert.equal(repo.totals.byClass.unclassified, undefined, `links ${links}: the run is not unclassified`);
+    assert.doesNotMatch(r.json.warnings.join('\n'), /opened after them/);
+    seen.push(JSON.stringify(repo.totals));
+  }
+  assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
+});
+
+test('R6-B1: a run linked to [9, 5, 7] that predates #9 but not #5 or #7 is charged to neither (several open PRs on one head), whatever the link order', () => {
+  // failure caught: the run went to whichever of #5 and #7 came first in its links, so swapping them changed the PR charged and the timeline it was classified against
+  const prAt = (number, at) => ({ number, created_at: at, draft: false });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3101/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:30'), 10)] } },
+    ...[[5, T('08:00')], [7, T('08:30')], [9, T('11:00')]].flatMap(([n, at]) => [
+      { match: `^api repos/acme/widgets/pulls/${n}/commits`, stdoutJson: [] },
+      { match: `^api repos/acme/widgets/pulls/${n}$`, stdoutJson: prAt(n, at) },
+      { match: `^api repos/acme/widgets/issues/${n}/timeline`, stdoutJson: [] },
+    ]),
+  ];
+  const seen = [];
+  for (const links of [[9, 5, 7], [9, 7, 5]]) {
+    const shared = run(3101, { head_sha: sha('5'), pull_requests: links.map((number) => ({ number })), created_at: T('09:30'), run_started_at: T('09:30'), updated_at: plus(T('09:30'), 10) });
+    const r = usage(world({ runs: [shared], extra }), ['--json', '--since', '2026-11-05']);
+    assertExit(r, 0, r.stderr + r.stdout);
+    const [repo] = r.json.repos;
+    assert.deepEqual(repo.prs, [], `links ${links}: no PR is charged the run`);
+    assert.equal(repo.totals.byClass.unclassified.runs, 1, `links ${links}: the run is unclassified`);
+    assert.match(r.json.warnings.join('\n'), /1 pull_request run\(s\) are linked by GitHub to several PRs that existed when they started \(several open PRs on one head\): left unclassified, not given to any PR/);
+    assert.doesNotMatch(r.json.warnings.join('\n'), /opened after them/);
+    seen.push(JSON.stringify(repo.totals));
+  }
+  assert.equal(seen[0], seen[1], 'the totals do not depend on the link order');
+});
+
+test('R7-B1: a run shared by #7 and another PR, earlier on the head than the ready-time run, leaves that head out of the count (not a push while ready)', () => {
+  // failure caught: the shared run (charged to neither PR) was no first-run evidence, so the later ready-time run on the head looked like its first run and was reported as a push made without redrafting
+  const shared = run(3201, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('09:45'), run_started_at: T('09:45'), updated_at: plus(T('09:45'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3201/jobs', stdoutJson: { total_count: 1, jobs: [job(T('09:45'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+  assert.equal(repo.totals.pushesWhileReady, 0);
+});
+
+test('#1125: a run shared by #7 and #8 that started after #7\'s own run on the head does not hide the push that own run proves', () => {
+  // failure caught: recording only the SHA of the shared run turned a confirmed push while ready (#7\'s own run on the head at 10:30) into an unchecked head because another workflow joined it at 10:40 linked to both PRs
+  const shared = run(3501, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('10:40'), run_started_at: T('10:40'), updated_at: plus(T('10:40'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3501/jobs', stdoutJson: { total_count: 1, jobs: [job(T('10:40'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [1, [sha('3').slice(0, 12)], 0]);
+});
+
+test('R8-B1: a short draft-time run shared by #7 and #8, with #8 never read (no heavy run), still leaves its head out of the count', () => {
+  // failure caught: a run linked to a PR that was never read (#8 has no heavy run) was skipped before its head was recorded for #7, so a later ready-time run on that head was reported as a push made without redrafting
+  const shared = run(3301, { head_sha: sha('3'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('09:45'), run_started_at: T('09:45'), updated_at: plus(T('09:45'), 0.5) });
+  const r = usage(world({ runs: [...RUNS, shared] }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  const p = repo.prs.find((x) => x.pr === 7);
+  assert.deepEqual([p.pushesWhileReady, p.pushedHeads, p.uncheckedHeads], [0, [], 1]);
+  assert.equal(repo.totals.pushesWhileReady, 0);
+});
+
+test('R1-B1: a head pushed during #7\'s draft interval whose only run is shared by #7 and #8 is evidence of work: the redraft is not wasted', () => {
+  // failure caught: the shared run (charged to neither PR) was dropped from the run evidence of wastedRedrafts, so the 11:00-12:00 draft-to-ready cycle was reported as wasted though a new head ran in it
+  const shared = run(3401, { head_sha: sha('d'), pull_requests: [{ number: 7 }, { number: 8 }], created_at: T('11:30'), run_started_at: T('11:30'), updated_at: plus(T('11:30'), 10) });
+  const extra = [
+    { match: '^api repos/acme/widgets/actions/runs/3401/jobs', stdoutJson: { total_count: 1, jobs: [job(T('11:30'), 10)] } },
+    { match: '^api repos/acme/widgets/pulls/8/commits', stdoutJson: [] },
+    { match: '^api repos/acme/widgets/pulls/8$', stdoutJson: { number: 8, created_at: T('08:00'), draft: false } },
+    { match: '^api repos/acme/widgets/issues/8/timeline', stdoutJson: [] },
+  ];
+  const r = usage(world({ runs: [...RUNS, shared], extra }), ['--json', '--since', '2026-11-05']);
+  assertExit(r, 0, r.stderr + r.stdout);
+  const [repo] = r.json.repos;
+  assert.equal(repo.prs.find((x) => x.pr === 7).wastedRedrafts, 0);
+  assert.equal(repo.totals.wastedRedrafts, 0);
 });

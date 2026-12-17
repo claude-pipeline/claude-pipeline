@@ -124,7 +124,11 @@ test('B1 default operators in an assigned value: every candidate word is judged'
   denyBoth('A=${U:-run.sh}; B=${A:-x.sh}; bash $B'); // (a default built from another computed name)
   allow('G=${U:-ok.sh}; bash $G');
   allow('G=${U:-ok.sh}; bash ${G}');
-  allow('G=${U:-bash}; $G ok.sh');
+  // (refused since the #807 visible-program rule (owner-accepted false refusal 2026-11-24): G is not set by one plain literal, so `$G` is no readable program)
+  const g807 = both('G=${U:-bash}; $G ok.sh', SPEC);
+  assert.equal(g807.git.decision, 'allow', `git: ${g807.git.reason}`);
+  assert.equal(g807.files.decision, 'deny');
+  assert.match(g807.files.reason ?? '', /live database:/);
 });
 test('B2 replace, trim, case and substring operators on a known value', () => {
   denyBoth('F=ok.sh; G=${F/ok/run}; bash $G');

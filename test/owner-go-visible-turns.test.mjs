@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
+  lastReply, recordApproval, recordPastRoundGrant, recordRoundGrant, recordRuling, entrySource, queuedNudge, QUEUED_NUDGE, RULING_NUDGE, PASTED_NUDGE, ROUND_UNRECORDED_NUDGE, approvalGap, ownerGrantGap, ownerPastRoundRecords, pastRoundGrantsFor, ownerRuled, ownerRulingGap, promptProvenance,
 } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, link, linesOf, mergeRequest, pastRoundRequest, roundRequest, rulingRequest, runHook } from './helpers/owner-go.mjs';
 
@@ -114,6 +114,18 @@ test('#191 F1: a future promptSource value (provenance field, source unknown) is
   }
 });
 
+// #947. Failure caught: a summary flag (even `false`) on an entry with unplaced provenance (an unknown promptSource) made it a plain boundary instead of an invisible turn; the walk then went
+// entry -> the owner's prompt (the chain a resumed headless turn gets) -> visible, and the request printed under it bound to the owner's "merge".
+test('#947: a summary flag does not make an entry with unplaced provenance a visible turn: the request chained through it to the owner prompt binds nothing', () => {
+  for (const kind of Object.keys(KINDS)) {
+    for (const flags of [{ isCompactSummary: false }, { isVisibleInTranscriptOnly: false }, { isCompactSummary: true }]) {
+      const o = prompt('ship it');
+      const stray = { ...prompt('poll', { ...FUTURE, ...flags }), parentUuid: o.uuid };
+      assert.equal(run(kind, [o, stray, of(stray, said(KINDS[kind].ask)), prompt(KINDS[kind].answer)]), false, `${kind}: ${JSON.stringify(flags)}`);
+    }
+  }
+});
+
 // ---- A3: cut-off origin -----------------------------------------------------------------------------------------------------------
 
 test('#191 A3: a window that starts inside a turn (its prompt cut off) never yields that turn as a reply, for all three recorders', () => {
@@ -212,6 +224,53 @@ test('#191 B1: the hook prints the queued nudge and records nothing for a queued
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`);
   // a typed ruling-shaped prompt with no ask keeps the ruling nudge
   assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: 'R1-B1: accept' }).stdout, `${RULING_NUDGE}\n`);
+});
+
+// #497: a "merge" typed together with a pasted merge request block binds nothing (the binding is to a bare "merge" right after THIS session's reply that ENDS with the lines). Without the line the owner's "merge" looked like it worked until `P merge` refused it.
+test('#497: a request block plus an approval word in the prompt gets the pasted nudge and no record, whoever showed the block; a bare typed "merge", or a quoted block with no approval word, does not', (t) => {
+  const OTHER = mergeRequest(77, 'f'.repeat(40), ITEMS);
+  const pasted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge` });
+  assert.equal(pasted.status, 0);
+  assert.equal(pasted.record, null, 'nothing is recorded from pasted text');
+  assert.equal(pasted.stdout, `${PASTED_NUDGE}\n`);
+  const typed = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: 'merge' });
+  assert.notEqual(typed.record, null, 'the typed word still records');
+  assert.doesNotMatch(typed.stdout, /typed together with a pasted request block/);
+  const own = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${MERGE_ASK}\nmerge` });
+  // R1-F2: the multi-line prompt records nothing even when this session showed the lines, so the owner is told (the same line, whoever showed the block)
+  assert.equal(own.record, null, 'a block pasted back with "merge" records nothing');
+  assert.equal(own.stdout, `${PASTED_NUDGE}\n`, 'this session\'s own block pasted back with "merge" is said too');
+  // R1-F1: a block quoted as context with a question and no approval word is not an answer: no line
+  const quoted = runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `The other session ended with:\n${OTHER}\nWhat is still blocking it?` });
+  assert.equal(quoted.record, null);
+  assert.equal(quoted.stdout, '', 'no approval word outside the request lines: nothing said');
+  // R2-B2: a pasted transcript (a glyph-prefixed "merge" line, then more text) is no answer; the approval is the prompt's LAST line and typed without a prompt glyph
+  const idle = [prompt('ship it'), said('nothing to ask')];
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge\nWhy did that fail?` }).stdout, '', 'a quoted transcript with a question after it');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\n❯ merge` }).stdout, '', 'a glyph-prefixed merge is a copied transcript line');
+  assert.equal(runHook(t, { entries: idle, prompt: `${OTHER}\nmerge\nWhy did that fail?` }).stdout, '', 'the approval word is not the last line');
+  // R3-B1: the approval typed FIRST with the block pasted below it (nothing but request lines after it) records nothing either, so the line is said; any other line after the block keeps it silent
+  const block = OTHER.split('\n').slice(1).join('\n'); // (the Head and Ready lines only: the helper's first line is prose)
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${block}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge\n${block}\nWhy did that fail?` }).stdout, '', 'a line that is no request line after the block');
+  assert.equal(runHook(t, { entries: idle, prompt: `❯ merge\n${block}` }).stdout, '', 'a glyph-prefixed first line is a copied transcript line');
+  // R4-B1: the closing block `P merge --dry-run --owner-go` prints can also carry Rulings, Areas and Hold lines above its Head and Ready lines; those are part of the block too, but an Areas line alone is no request
+  const [, headLine, readyLine] = OTHER.split('\n');
+  const held = ['Areas substitute', 'Hold ev-1 by octocat at 2026-12-01T10:00:00Z', headLine.replace(' · repo', ' · hold ev-1 · repo'), readyLine].join('\n');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\n${held}` }).stdout, `${PASTED_NUDGE}\n`, 'merge #77, then a block with Areas and Hold lines');
+  assert.equal(runHook(t, { entries: idle, prompt: `merge #77\nAreas substitute` }).stdout, '', 'an Areas line alone is no merge request');
+  // an approval word that is only part of a question is no approval either
+  assert.equal(runHook(t, { entries: [prompt('ship it'), said('nothing to ask')], prompt: `${OTHER}\nmerge?` }).stdout, '');
+  // the pasted block does not take over a block this session did show: both present, only the unseen one counts
+  const both = runHook(t, { entries: [prompt('ship it'), said(MERGE_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.equal(both.stdout, `${PASTED_NUDGE}\n`);
+  assert.equal(both.record, null);
+  // R1-B4: the last reply ended with a ruling request, so the pasted block is also "recorded" as a ruling answer: the pasted line must still be said
+  const afterRuling = runHook(t, { entries: [prompt('ship it'), said(RULING_ASK)], prompt: `${OTHER}\nmerge` });
+  assert.doesNotMatch(afterRuling.stdout, /"merge" is recorded/, 'nothing is approved from pasted text');
+  assert.match(afterRuling.stdout, /the owner's ruling is recorded/);
+  assert.ok(afterRuling.stdout.includes(PASTED_NUDGE), afterRuling.stdout);
 });
 
 test('#191 F3/F6: the nudge text tells the agent what happened and what to do', () => {
@@ -657,6 +716,27 @@ test('R6-F1: the /clear preamble (SessionStart attachment root, isMeta caveat no
   }
 });
 
+// ---- #552: a `/model` (or any slash command) between the ask and the owner's answer ------------------------------------------------------------------------------------------
+// Real shape (as /clear above): an isMeta `<local-command-caveat>` user line and a `<command-name>/model</command-name>` user line, both WITHOUT promptSource / origin / turnOrigin, chained to the
+// ask's assistant entry, then a `local_command` system line. Failure caught: the owner switches the model after the agent printed the request and then types the grant ("extra round"); the two
+// slash-command notes each opened a reply slot of their own, so the answer was paired with an empty slot and nothing was recorded (owner-go #552, session d16ad577).
+test('#552: a /model switch (caveat note, command note, local_command line) between the ask and the owner\'s answer does not hide the ask, in every reader', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const owner = prompt('ship it');
+    const ask = { ...of(owner, said(KINDS[kind].ask)), uuid: `u-ask-${kind}` };
+    const caveat = { type: 'user', uuid: `u-model-caveat-${kind}`, parentUuid: ask.uuid, isSidechain: false, promptId: `pid-model-${kind}`, isMeta: true, message: { role: 'user', content: '<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>' }, entrypoint: 'cli', userType: 'external' };
+    const command = { type: 'user', uuid: `u-model-command-${kind}`, parentUuid: caveat.uuid, isSidechain: false, promptId: `pid-model-${kind}`, message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>' }, entrypoint: 'cli', userType: 'external' };
+    const local = { type: 'system', subtype: 'local_command', uuid: `u-model-local-${kind}`, parentUuid: command.uuid, content: '<local-command-stdout>Set model to opus</local-command-stdout>', entrypoint: 'cli', userType: 'external' };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, prompt(KINDS[kind].answer)]), true, `${kind}: the ask still binds after a /model switch`);
+    // a slash command that PRINTS something the owner reads (assistant text under it) is a newer thing on screen: the older ask stays stale
+    const reply = { ...of(command, said('Here is a different question?')), uuid: `u-model-reply-${kind}` };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, reply, prompt(KINDS[kind].answer)]), false, `${kind}: text printed after the command voids the ask`);
+    // R1-B1: a request printed UNDER the command's turn is the one on screen and binds (a slash note with entries under it is an ordinary turn again, as before #552); failure caught: it was voided and could never bind
+    const newer = { ...of(command, said(KINDS[kind].ask)), uuid: `u-model-newer-${kind}` };
+    assert.equal(run(kind, [owner, ask, caveat, command, local, newer, prompt(KINDS[kind].answer)]), true, `${kind}: a request printed under the slash command binds`);
+  }
+});
+
 // ---- #246: a system turn (task notice, peer, plugin) inherits invisibility from the chain it is written under ----------------------------------
 // visibleSynthetic says what the entry is; whether the owner SAW it depends on the turn it chains to: a notice under a typed owner turn is on screen, a notice a headless (sdk) process wrote
 // under its own prompt is not, and an ancestry that does not resolve (outside the window, a duplicate uuid, a cycle) fails closed. A compaction boundary and a --resume link are transparent.
@@ -898,4 +978,43 @@ test('#898 R3-B1: a turnOrigin-human stdout entry under a parentless plain-bound
       assert.equal(run(kind, [o, of(o, said('working')), input, out, of(out, said(KINDS[kind].ask)), prompt(KINDS[kind].answer)]), false, `${kind}: ${name}`);
     }
   }
+});
+
+// #402 (typo skip removed by the owner, fail closed as on main). Failure caught if an unanswered owner prompt ever stopped being a boundary: the typed text may be a refusal, a withdrawn instruction or a
+// different PR ("do not merge", "merge'no", "unmerge", "merge:no", "merge 1 23?"), and a later bare answer would then bind the request before it: an approval the owner never gave. The cost accepted
+// instead: a real typo ("extra rund") costs one re-ask, and the hook says so (below).
+test('#402: an unanswered owner prompt is always a boundary: the ask before it binds nothing (merge, round, past round, ruling)', () => {
+  for (const kind of Object.keys(KINDS)) {
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    const typo = KINDS[kind].answer.slice(0, -1);
+    for (const words of [typo, 'oops typo', 'do not merge', 'merge none', 'merge no!', 'merge:no', "merge'no", 'unmerge', 'merge 1 23?', 'purge them?', `${KINDS[kind].answer} 59`, KINDS[kind].answer]) {
+      assert.equal(run(kind, withOwner(kind, [...ask, prompt(words)])), false, `${kind}: an unanswered "${words}" is a boundary`);
+    }
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), prompt(KINDS[kind].answer.slice(0, -2))])), false, `${kind}: two unanswered typos`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('what is this?'), said('Sure, here is the answer.')])), false, `${kind}: answered with text without a request line`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('check it'), toolOnly(), toolResult()])), false, `${kind}: answered with tool calls only`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt(typo), SUMMARY, { ...said('Here you go.'), parentUuid: 'no-such-uuid' }])), false, `${kind}: an unresolved reply behind a hidden compaction summary`);
+  }
+  for (const kind of STRICT) { // (the ruling reader never counts a synthetic prompt as a turn at all, so a silent one never voided its ask)
+    const ask = [prompt('ship it'), said(KINDS[kind].ask)];
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('task finished', NOTICE)])), false, `${kind}: an unanswered harness notice`);
+    assert.equal(run(kind, withOwner(kind, [...ask, prompt('queued note', FUTURE)])), false, `${kind}: an unanswered prompt of unknown source`);
+  }
+});
+
+// #402 part 2. Failure caught: a grant-shaped prompt recorded nothing and the hook printed nothing, so the agent and the owner could not tell the words were lost (the typo shape, "extra rund" then
+// "extra round", is exactly such a silent loss: nothing is recorded, and the nudge is the way out).
+test('#402: the hook says nothing was recorded when "extra round" / past-round words find no request line, also after an unanswered typo', (t) => {
+  const none = [prompt('ship it'), said('nothing to ask')];
+  for (const answer of ['extra round', 'approve past round']) {
+    const r = runHook(t, { entries: none, prompt: answer });
+    assert.equal(r.record, null, answer);
+    assert.equal(r.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, `${answer}: one line naming that nothing was recorded`);
+  }
+  assert.equal(runHook(t, { entries: [...none, prompt('hm'), said('x')], prompt: 'extra round' }).stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'an ask the owner already moved past');
+  const typo = runHook(t, { entries: [prompt('ship it'), said(ROUND_ASK), prompt('extra rund')], prompt: 'extra round' });
+  assert.equal(typo.record, null, 'the #402 shape: the unanswered typo is a boundary, nothing is recorded');
+  assert.equal(typo.stdout, `${ROUND_UNRECORDED_NUDGE}\n`, 'the #402 shape: and the hook says so');
+  assert.doesNotMatch(runHook(t, { entries: none, prompt: 'thanks, looks good' }).stdout, /nothing was recorded/, 'ordinary words are not nudged');
+  assert.equal(runHook(t, { entries: none, prompt: 'extra round', entry: QUEUED }).stdout, `${QUEUED_NUDGE}\n`, 'a queued answer keeps the queued nudge');
 });

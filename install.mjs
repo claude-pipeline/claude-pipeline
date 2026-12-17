@@ -6,12 +6,14 @@
 // It is idempotent, refuses to overwrite files it did not install, and refuses to run inside a Claude Code
 // session (an agent must not be able to reinstall or remove its own guards) unless PIPELINE_ADMIN=1. "Inside" means
 // CLAUDECODE=1 in the environment OR a Claude Code ancestor process (the variable can be stripped, the parent cannot).
+// Layout (#1525): the pipeline unit installs into <home>/pipeline-versions/<id>/ and <home>/pipeline is a link to the current one (pipeline/lib/installer.mjs), so a
+// process still running from the previous install keeps its own files. Old version folders are KEPT (removing them automatically: #1565).
 // All decisions live in pipeline/lib/installer.mjs; this file does the disk work, the report and the exit code.
 // PIPELINE_INSTALL_NO_PROBES=1 skips the claude/codex/gh version probes (tests and CI).
 // PIPELINE_INSTALL_RETIRED_SKILLS=a,b (a test seam: honoured only with PIPELINE_TEST_MODE=1, like the other seams) adds skill names to I.RETIRED_SKILLS.
 // --require-no-live-reviews (the unattended `pipeline update --scheduled`, plan 2026-11-10 B1): see "admission" below. Exit codes: 0 ok, 1 failed (also a
-// failed own verification, and an --expect-installed mismatch), 2 refused (usage, wrong home, inside Claude Code), 3 deferred (something is live, the scan
-// overran its deadline, or another update holds admission). Test seams, all honoured only by a checkout WITH PIPELINE_TEST_MODE=1:
+// failed own verification, and an --expect-installed mismatch), 2 refused (usage, wrong home, inside Claude Code), 3 deferred (another update holds admission; or, only
+// while <home>/pipeline is not yet our link into pipeline-versions/ (the one install that moves an old real directory there), something is live or the scan overran its deadline). Test seams, all honoured only by a checkout WITH PIPELINE_TEST_MODE=1:
 //   PIPELINE_INSTALL_ACCOUNT_HOME=DIR   stands in for the account's home in the --require-no-live-reviews home check
 //   PIPELINE_INSTALL_SCAN_DELAY_MS=N    sleep N ms before the live-work scan (proves the deadline)
 //   PIPELINE_INSTALL_SWAP_GATE=DIR      just before the first unit swap, write DIR/reached and wait (up to 60 s) for DIR/go
@@ -21,7 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { run, seamFlag, seamValue } from './pipeline/lib/proc.mjs';
-import { accountHome, canonicalPath, expandHome, isInside, safeTimestamp, samePath } from './pipeline/lib/paths.mjs';
+import { accountHome, canonicalPath, expandHome, insideStrict, isInside, safeTimestamp, samePath } from './pipeline/lib/paths.mjs';
 // `pipeline update` (commands/update.mjs installerAcceptsPrivateTmpSource) detects this import to know the installer accepts its download.
 import { TMP_ROOT_REL } from './pipeline/lib/private-tmp.mjs';
 import * as I from './pipeline/lib/installer.mjs';
@@ -29,6 +31,7 @@ import { hasClaudeCodeAncestor } from './pipeline/lib/claude-ancestry.mjs';
 import { tryAcquire, release } from './pipeline/lib/locks.mjs';
 import { fileProvenance, installedIdentity } from './pipeline/lib/identity.mjs';
 import { ScanDeadline, scanLiveWork } from './pipeline/lib/live-work-scan.mjs';
+import { pipelineLayout, switchLink, versionsRoot } from './pipeline/lib/installer.mjs';
 import { LEASE_DIR_ENV, acquireAdmission, releaseAdmission, sweepDeadLeases } from './pipeline/lib/review-lease.mjs';
 import { stacksUninstall } from './pipeline/lib/stacks/uninstall.mjs';
 import { stacksSeam } from './pipeline/lib/stacks/paths.mjs';
@@ -185,9 +188,75 @@ function swapIn(home, unit, staging, { keepOld, ts, warnings }) {
   return backup;
 }
 
-// Removes empty directories from `start` upwards, never the home itself or its skills/ and agents/ dirs.
-function pruneEmptyDirs(start, home) {
-  const stops = new Set([home, path.join(home, 'skills'), path.join(home, 'agents')]);
+// pipeline-versions/ that exists but is not a real directory (a link into another home, or the owner's own) is never written through: a version planted in someone else's
+// folder is theirs to clean up, and its link would dangle once they do (R2-F1).
+function refuseForeignVersionsRoot(home) {
+  let st;
+  try { st = fs.lstatSync(versionsRoot(home)); } catch { return; }
+  if (!st.isDirectory()) throw new InstallError(`${versionsRoot(home)} is not a real directory (it is a link, or a file): the versioned install would write into whatever it leads to. Nothing was changed; move it away and re-run.`);
+}
+
+// The pipeline unit goes in as a new folder pipeline-versions/<id>/ and <home>/pipeline is switched to it (#1525, pipeline/lib/installer.mjs): a process already running keeps
+// loading its own version's files. A real directory (the old layout) or a link that is not ours is moved aside first, exactly like swapIn does (kept in backups/ under keepOld),
+// and that one swap is the only one with a gap. A link of ours is replaced in one step; the old version folder stays (nothing removes it: #1565).
+function swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha }) {
+  refuseForeignVersionsRoot(home);
+  const target = I.unitTarget(home, unit);
+  const layout = pipelineLayout(home);
+  fs.mkdirSync(versionsRoot(home), { recursive: true });
+  const versionDir = uniquePath(path.join(versionsRoot(home), `${(sourceSha ?? 'local').slice(0, 12)}-${ts}`));
+  I.renameWithRetry(staging, versionDir);
+  let backup = null;
+  let published = false; // the link points at versionDir: while it does, the new folder must not be removed
+  try {
+    if (layout.kind === 'ours' || layout.kind === 'missing') {
+      // The old version folder stays where it is (a process may still run from it), so the owner's edits in it are COPIED to backups/.
+      if (keepOld && layout.kind === 'ours') {
+        fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
+        backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
+        fs.cpSync(layout.dir, backup, { recursive: true });
+      }
+      switchLink(home, versionDir, { rename: I.renameWithRetry });
+      published = true;
+    } else {
+      const old = stagingName(home, unit, 'old', ts);
+      rm(old);
+      I.renameWithRetry(target, old);
+      try {
+        switchLink(home, versionDir, { rename: I.renameWithRetry });
+      } catch (err) {
+        try { I.renameWithRetry(old, target); } catch { /* the original error is the one that matters */ }
+        throw err;
+      }
+      published = true;
+      try {
+        if (keepOld) {
+          fs.mkdirSync(path.join(home, 'backups'), { recursive: true });
+          backup = uniquePath(path.join(home, 'backups', `${path.basename(target)}.${ts}`));
+          I.renameWithRetry(old, backup);
+        } else {
+          try { rm(old); } catch (err) { warnings.push(`could not remove ${old}: ${err.message}`); }
+        }
+      } catch (err) {
+        // The backup failed after the switch: put the old directory back where it was (the link first), so the failed install leaves nothing changed.
+        try {
+          try { fs.unlinkSync(target); } catch { fs.rmdirSync(target); }
+          I.renameWithRetry(old, target);
+          published = false;
+        } catch { /* the original error is the one that matters; the link still leads to the new folder, which stays */ }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (!published) rm(versionDir);
+    throw err;
+  }
+  return backup;
+}
+
+// Removes empty directories from `start` upwards, never the home itself, its skills/ and agents/ dirs or the `keep` paths (the pipeline link: on Windows rmdir removes a junction).
+function pruneEmptyDirs(start, home, keep = []) {
+  const stops = new Set([home, path.join(home, 'skills'), path.join(home, 'agents'), ...keep]);
   let dir = start;
   while (!stops.has(dir) && isInside(dir, home)) {
     try { fs.rmdirSync(dir); } catch { return; }
@@ -195,11 +264,11 @@ function pruneEmptyDirs(start, home) {
   }
 }
 
-function removeInstalledFile(home, rel) {
+function removeInstalledFile(home, rel, keep = []) {
   const file = I.fromRel(home, rel);
   if (!I.lexists(file)) return false;
   fs.rmSync(file, { force: true });
-  pruneEmptyDirs(path.dirname(file), home);
+  pruneEmptyDirs(path.dirname(file), home, keep);
   return true;
 }
 
@@ -300,6 +369,7 @@ function doInstall(ctx) {
   if (conflicts.length > 0 && !opts.force) {
     throw new InstallError(conflicts.map((rel) => `refusing to overwrite ${rel}: it exists in ${home} and was not installed by claude-pipeline (it is not listed in ${I.MANIFEST_REL}). Move it away, or re-run with --force (the old copy is kept in backups/).`).join('\n'));
   }
+  if (plan.units.some((u) => u.kind === 'pipeline' && states.get(u.rel) !== 'same')) refuseForeignVersionsRoot(home); // before the first write
   const backupsExisted = I.lexists(path.join(home, 'backups'));
   const retiredNames = retiredSkillNames(ctx.env);
   const retiredRels = I.retiredSkillUnits(retiredNames).map((u) => `${u.rel}/`);
@@ -329,14 +399,17 @@ function doInstall(ctx) {
       if (states.get(unit.rel) === 'same') {
         unchanged += unit.files.length;
         // The pipeline files stay, but a later unit is about to change: the manifest must say "unfinished" until the end.
-        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, manifestText, I.lexists(manifestFile));
+        if (unit.kind === 'pipeline' && anyUnitChanges) writeFileAtomic(manifestFile, `${JSON.stringify(manifestObj, null, 2)}\n`, I.lexists(manifestFile));
         continue;
       }
       const foreign = conflicts.includes(unit.rel);
       const edited = !foreign && I.userEditedFiles(home, unit, manifest).length > 0;
       const staging = stageUnit(home, unit, ts, manifestText);
       try {
-        const kept = swapIn(home, unit, staging, { keepOld: foreign || edited, ts, warnings });
+        const keepOld = foreign || edited;
+        const kept = unit.kind === 'pipeline'
+          ? swapInPipeline(home, unit, staging, { keepOld, ts, warnings, sourceSha: provenance.sourceSha })
+          : swapIn(home, unit, staging, { keepOld, ts, warnings });
         if (kept && foreign) foreignBackups.push(kept);
         else if (kept) editBackups.push({ rel: unit.rel, backup: kept });
       } catch (err) {
@@ -463,10 +536,46 @@ function doUninstall(ctx) {
   }
 
   const removed = [];
-  for (const rel of Object.keys(manifest?.files ?? {})) if (removeInstalledFile(home, rel)) removed.push(rel);
-  if (manifest) removeInstalledFile(home, I.MANIFEST_REL);
-  for (const left of ['pipeline', ...I.SKILLS.map((s) => `skills/${s}`)]) {
-    if (I.lexists(I.fromRel(home, left))) warnings.push(`left ${left}/ in place: it holds files that claude-pipeline did not install`);
+  const layout = pipelineLayout(home);
+  // A link that is not ours leads somewhere else (a copy of a home keeps a link into the ORIGINAL home): nothing is removed through it, and the manifest read through it is that other
+  // installation's, so it only authorizes removing a skill or agent file that is byte-for-byte what it lists (R2-B2). Our own link is never pruned
+  // as an "empty directory" (on Windows rmdir removes a junction even when its target is not empty).
+  const throughForeignLink = (rel) => layout.kind === 'foreign' && (rel === 'pipeline' || rel.startsWith('pipeline/'));
+  const sameAsListed = (rel, sha) => { try { return I.sha256File(I.fromRel(home, rel)) === sha; } catch { return false; } };
+  // A skills/ or agents/ folder that is itself a link into another home is no better: a file whose parent is not really inside this home is never read or removed (R3-B1).
+  const realHome = layout.kind === 'foreign' ? canonicalPath(home) : null;
+  // The native path components decide (a literal backslash in a POSIX name is part of the name, not a separator: R5-B1); insideStrict adds the inode / case check (R4-B3).
+  const outsideHome = (rel) => {
+    try {
+      const parent = fs.realpathSync.native(path.dirname(I.fromRel(home, rel)));
+      const down = path.relative(realHome, parent);
+      return down === '..' || down.startsWith(`..${path.sep}`) || path.isAbsolute(down) || !insideStrict(parent, realHome);
+    } catch { return true; }
+  };
+  const keep = layout.kind === 'ours' ? [I.fromRel(home, 'pipeline')] : [];
+  for (const [rel, sha] of Object.entries(manifest?.files ?? {})) {
+    if (throughForeignLink(rel) || (layout.kind === 'foreign' && (outsideHome(rel) || !sameAsListed(rel, sha)))) continue;
+    if (removeInstalledFile(home, rel, keep)) removed.push(rel);
+  }
+  if (manifest && !throughForeignLink(I.MANIFEST_REL)) removeInstalledFile(home, I.MANIFEST_REL, keep);
+  // The versioned layout (#1525): our link and the CURRENT version folder go, as the installed pipeline unit does in a real directory. Every other folder in pipeline-versions/
+  // stays (old versions are kept: their removal is #1565), and so does pipeline-versions/ while it holds anything. What the owner added to the current version stays too: then that
+  // folder and the link stay (reported below). pipelineLayout only says 'ours' when pipeline-versions/ is a real directory of this home, so the rmdirs below stay inside it.
+  if (layout.kind === 'ours') {
+    try {
+      const holdsOwnFiles = fs.existsSync(layout.dir) && fs.readdirSync(layout.dir).length > 0;
+      if (!holdsOwnFiles) {
+        try { fs.unlinkSync(I.fromRel(home, 'pipeline')); } catch { try { fs.rmdirSync(I.fromRel(home, 'pipeline')); } catch { /* gone, or reported below */ } }
+        try { fs.rmdirSync(layout.dir); } catch { /* not empty after all: reported below */ }
+        try { fs.rmdirSync(versionsRoot(home)); } catch { /* holds old versions or something that is not ours: reported below */ }
+      }
+    } catch (err) { warnings.push(`could not remove the current pipeline version in ${versionsRoot(home)}: ${err.message}`); }
+  }
+  for (const left of ['pipeline', ...(layout.kind === 'ours' ? ['pipeline-versions'] : []), ...I.SKILLS.map((s) => `skills/${s}`)]) {
+    if (!I.lexists(I.fromRel(home, left))) continue;
+    warnings.push(left === 'pipeline-versions'
+      ? 'left pipeline-versions/ in place: it holds old pipeline versions (kept, see #1565) or files that claude-pipeline did not install'
+      : `left ${left}/ in place: it holds files that claude-pipeline did not install`);
   }
   return {
     ok: true,
@@ -676,18 +785,22 @@ async function main(argv, env) {
         if (err?.code === 'update-in-progress') return deferred('admission-busy', [], { message: err.message });
         throw err;
       }
-      const delay = Number(testSeam('PIPELINE_INSTALL_SCAN_DELAY_MS', env));
-      if (Number.isFinite(delay) && delay > 0) await sleep(delay);
-      let live;
-      try {
-        await sweepDeadLeases({ env });
-        live = scanLiveWork({ env, deadlineAt });
-        if (Date.now() > deadlineAt) throw new ScanDeadline();
-      } catch (err) {
-        if (err instanceof ScanDeadline) return deferred('deadline', [], { message: err.message, deadlineMs: opts.deadlineMs ?? DEFAULT_DEADLINE_MS });
-        throw err;
+      // #1525: when <home>/pipeline is already our link into pipeline-versions/, a running process keeps loading its own version's files, so nothing running
+      // defers the install. Only the install that moves a real directory (or anything else) to that layout still waits for a quiet moment.
+      if (pipelineLayout(home).kind !== 'ours') {
+        const delay = Number(testSeam('PIPELINE_INSTALL_SCAN_DELAY_MS', env));
+        if (Number.isFinite(delay) && delay > 0) await sleep(delay);
+        let live;
+        try {
+          await sweepDeadLeases({ env });
+          live = scanLiveWork({ env, deadlineAt });
+          if (Date.now() > deadlineAt) throw new ScanDeadline();
+        } catch (err) {
+          if (err instanceof ScanDeadline) return deferred('deadline', [], { message: err.message, deadlineMs: opts.deadlineMs ?? DEFAULT_DEADLINE_MS });
+          throw err;
+        }
+        if (live.length > 0) return deferred('live', live);
       }
-      if (live.length > 0) return deferred('live', live);
     }
     const report = opts.check ? doCheck(ctx) : opts.uninstall ? doUninstall(ctx) : doInstall(ctx);
     if (opts.requireNoLiveReviews && report.ok) {

@@ -59,7 +59,7 @@ function lockedReason(entry, nowMs) {
 // Direct children of <root>/<worktreeDir> only. Dot-named children (the quarantine dir, dotfiles) are ignored silently;
 // every other worktree that is not a candidate is reported with the reason it was skipped.
 export function listCandidates(root, { worktreeDir, protect, nowMs = Date.now() }) {
-  const wtDir = path.join(root, worktreeDir);
+  const wtDir = path.resolve(root, worktreeDir);
   const candidates = [];
   const skipped = [];
   for (const entry of listWorktrees(root).slice(1)) {
@@ -129,14 +129,34 @@ export function walkTree(wtPath) {
   return out;
 }
 
+// #1157: is `rel` (a `.env*` file directly at the worktree root) a regular file whose bytes equal the main checkout's regular
+// file of the same name? Both are lstat-ed (a symlink on either side is not equal); any doubt (missing, unreadable, size or
+// byte mismatch, an error, a name with U+FFFD: Git's text output may have decoded a non-UTF-8 name lossily) is false: it keeps blocking. Compare only: the removal that follows deletes the copy (no holding).
+function sameEnvAsMain(wtPath, rel, mainRoot) {
+  if (rel.includes('/') || rel.includes('\uFFFD') || !/^\.env/.test(rel) || !mainRoot || samePath(wtPath, mainRoot)) return false;
+  try {
+    const mine = path.join(wtPath, rel);
+    const main = path.join(mainRoot, rel);
+    const a = lstatSync(mine);
+    const b = lstatSync(main);
+    if (!a.isFile() || !b.isFile() || a.size !== b.size) return false;
+    return readFileSync(mine).equals(readFileSync(main));
+  } catch {
+    return false;
+  }
+}
+
 // Status entries with every directory marker replaced by the files under it (same kind), plus `isSymlink` from the walk.
-export function entriesFor(wtPath) {
+// With `mainRoot` (the main checkout), an ignored root `.env*` file identical to the main checkout's is flagged `sameAsMain`.
+export function entriesFor(wtPath, { mainRoot } = {}) {
   const walk = walkTree(wtPath);
   const byPath = new Map(walk.map((w) => [w.path, w]));
   const entries = [];
   for (const e of statusEntries(wtPath)) {
     if (!e.path.endsWith('/')) {
-      entries.push({ path: e.path, kind: e.kind, isSymlink: byPath.get(e.path)?.isSymlink ?? false });
+      const entry = { path: e.path, kind: e.kind, isSymlink: byPath.get(e.path)?.isSymlink ?? false };
+      if (e.kind === 'ignored' && sameEnvAsMain(wtPath, e.path, mainRoot)) entry.sameAsMain = true;
+      entries.push(entry);
       continue;
     }
     for (const w of walk) {
@@ -481,13 +501,14 @@ export function pathSpellings(p) {
 
 // Paths of Claude transcripts (*.jsonl) modified at or after sinceMs with a line showing a session working in `paths`,
 // under any of their spellings (lineShowsWork, pathSpellings), or that cannot be read. Paths only: a branch name also appears
-// in every PR list.
-export function transcriptMentions(paths, { dirs, sinceMs }) {
+// in every PR list. `skip(file)` leaves a transcript out (the calling session's own, in `worktrees prune --just-merged`).
+export function transcriptMentions(paths, { dirs, sinceMs, skip }) {
   const wanted = [...new Set(paths.filter(Boolean).flatMap(pathSpellings))];
   if (!wanted.length) return [];
   const hits = [];
   for (const dir of dirs) {
     for (const file of transcriptFiles(dir)) {
+      if (skip?.(file)) continue;
       const st = tolerant(() => lstatSync(file), null);
       if (st && st.mtimeMs >= sinceMs && recentTranscriptMentions(file, wanted)) hits.push(file);
     }

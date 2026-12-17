@@ -46,3 +46,46 @@ test('T1.3 case 6: the owner-go recorder rule says to edit the source with the E
   assert.match(r.reason, /owner-go recorder records the owner's chat "merge"/);
   assert.match(r.reason, /edit the source with the Edit tool/);
 });
+
+// #874: wording only. A session whose working folder is itself inside the protected pipeline folder had every Bash line refused with a reason that did not name the cause.
+const INSIDE = ['/home/u', '.claude', 'pipeline', 'lib'].join('/');
+const runIn = (command, cwd) => evaluateBashForFiles(command, { ...BASE, cwd });
+
+test('#874: a refusal from a working folder inside the protected pipeline folder names that folder and the bare-cd fix (the reason alone left the owner guessing)', () => {
+  for (const command of ['npm --version', 'pwd']) {
+    const r = runIn(command, INSIDE);
+    assert.equal(r.decision, 'deny', command);
+    assert.match(r.reason, /is not a read-only command/, r.reason); // the existing reason stays
+    assert.ok(r.reason.includes(`working folder (${INSIDE})`), r.reason);
+    assert.match(r.reason, /inside the protected pipeline folder/);
+    assert.ok(r.reason.includes('only `cd <your worktree>`'), r.reason);
+  }
+});
+
+// #943. Failure caught: the hint tested only the protected folder itself, so a session started in the config folder (or the codex folder) was refused on `pwd` / `npm --version` with no word about the cause.
+const ABOVE = [['/home/u', '.claude'].join('/'), ['/home/u', '.claude', 'skills'].join('/'), ['/home/u', '.codex'].join('/')];
+// A project's transcript folder is none of those (hitTranscriptBelow, not hitAncestor): dropping that branch from withCwdHint would leave the three above green.
+const TRANSCRIPT_PROJECT = ['/home/u', '.claude', 'projects', '-home-u-proj'].join('/');
+test('#943: a refusal from a working folder in or directly above a protected folder gets the working-folder hint and the bare-cd fix', () => {
+  for (const cwd of [...ABOVE, TRANSCRIPT_PROJECT]) {
+    for (const command of ['npm --version', 'pwd']) {
+      const r = runIn(command, cwd);
+      assert.equal(r.decision, 'deny', `${cwd}: ${command}`);
+      assert.match(r.reason, /is not a read-only command/, r.reason);
+      assert.ok(r.reason.includes(`working folder (${cwd})`), r.reason);
+      assert.match(r.reason, /in or directly above the protected pipeline folder/, r.reason);
+      assert.ok(r.reason.includes('only `cd <your worktree>`'), r.reason);
+    }
+  }
+});
+
+test('#874: a refusal from a normal worktree gets no working-folder hint (it would send the owner after a cause that is not there)', () => {
+  const r = runIn(`node scratch.mjs ${TR}`, '/home/u/proj');
+  assert.equal(r.decision, 'deny');
+  assert.match(r.reason, /node refers to a protected pipeline file .* is not a read-only command/);
+  assert.doesNotMatch(r.reason, /working folder/);
+});
+
+test('#874: a call that is only a cd to the worktree stays allowed from the protected folder (the hint would otherwise name a fix that is refused)', () => {
+  assert.equal(runIn('cd /home/u/proj', INSIDE).decision, 'allow');
+});

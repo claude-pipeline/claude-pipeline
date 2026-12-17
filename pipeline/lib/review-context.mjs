@@ -12,6 +12,8 @@ import { LockTimeoutError, withLock } from './locks.mjs';
 import { parseRemote } from './remote-url.mjs';
 import { hashBranch, trustedDefaultBranch } from './risk.mjs';
 import { loadState } from './state.mjs';
+import { RULING_TEXT_KEY, SCOPE_CONTRADICTED_REASON, STAND_IN, needsHumanCause, rulingTextStamp } from './triage.mjs';
+export { STAND_IN };
 
 export const EXCERPT_RADIUS = 20;
 
@@ -167,6 +169,12 @@ export function withStateLock(root, ctx, fn, pr) {
   return n === undefined ? fn() : withReviewLock(root, n, ctx, fn);
 }
 
+// The remedy every state-pr-mismatch message ends with (#470): a worktree reused for a new PR still holds the review files of the merged one.
+// A state value that is not a positive safe integer is never put into the command text (a hand-edited state could hold shell syntax).
+export const setAsideRemedy = (statePr) => (Number.isSafeInteger(statePr) && statePr > 0
+  ? ` If PR #${statePr} is merged or closed and this worktree now holds another PR, run \`pipeline state set-aside --pr ${statePr}\` to move its review files aside.`
+  : ' If the PR this state belongs to is merged or closed and this worktree now holds another PR, run `pipeline state set-aside --pr <that PR number>` to move its review files aside.');
+
 // ---- state access ---------------------------------------------------------------------------
 
 // No state, or state that cannot be read, is an environment problem (exit 2), never "start fresh".
@@ -246,6 +254,59 @@ export function canonicalJson(value) {
   return JSON.stringify(value ?? null);
 }
 
+// ---- the redacted copy of a state (#1424) ----------------------------------------------------------------------------------
+
+// What stands in for reviewer- or model-written free text in a REDACTED copy of the review state: the copy the triage comment embeds when the repository's outbound scan refused the full state.
+// Every string under one of these keys, anywhere inside an item (its judge / arbiter / final (and final.claude.overruled) / secondReview / test / settle records), is free text. Kept: ids, rounds, buckets,
+// categories, decisions, confidences, fingerprints, booleans, numbers, heads, hashes, models, the transcript path, the owner's own words (ownerQuote, grant quotes) and issue links.
+// `evidence` is not in the list: under final / secondReview it is a code (test, quota, model, budget, governor) the rules read, so it stays; it is free text only inside the item's `test` record.
+const FREE_TEXT_KEYS = new Set(['title', 'detail', 'file', 'codexReasoning', 'reason', 'reasoning', 'plan', 'advice', 'cmd']);
+// A final (or the final it overruled) whose REASON is what the rules read, not its text, keeps that meaning before the reason is replaced: a cached test ACCEPT of the legacy form (reason 'test confirmed: ...',
+// isTestAccept in triage.mjs) keeps its test marker as `evidence: 'test'`, the fixed scope-contradicted reason becomes the `scopeContradicted` flag, and a legacy malfunction reason (no `cause` yet, LEGACY_CAUSES in
+// triage.mjs) becomes the `cause` needsHumanCause reads from it.
+function readByRules(final) {
+  if (typeof final.reason !== 'string') return {};
+  const kept = {};
+  if (final.by === 'cache' && final.evidence === undefined && final.reason.startsWith('test confirmed: ')) kept.evidence = 'test';
+  if (final.reason === SCOPE_CONTRADICTED_REASON && final.scopeContradicted !== true) kept.scopeContradicted = true;
+  if (final.cause === undefined && final.claude?.cause === undefined) {
+    const cause = needsHumanCause({ final });
+    if (cause !== 'unknown') kept.cause = cause;
+  }
+  return kept;
+}
+function redactDeep(value, parent = '') {
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, parent));
+  if (value === null || typeof value !== 'object') return value;
+  const kept = parent === 'final' || parent === 'overruled' ? readByRules(value) : {};
+  return { ...Object.fromEntries(Object.entries(value).map(([k, v]) => [k, typeof v === 'string' && v !== '' && (FREE_TEXT_KEYS.has(k) || (k === 'evidence' && parent === 'test')) ? STAND_IN : redactDeep(v, k)])), ...kept };
+}
+export const redactItem = (item) => redactDeep(item);
+// A round without its free text: the items as above, and the arbiter failure's cause and advice (written from the arbiter's own output). Idempotent: a redacted round redacts to itself.
+// `stamp` (default): each ruling item also carries `rulingText`, the digest of the text its Rulings row is built from, computed BEFORE the text is replaced (a restored copy then recomputes the
+// rulings digest of the full state, #1458; an item already redacted keeps its stamp, any other stamp is recomputed or dropped). `stamp: false` is the projection the comparisons use: no stamp at all, so a copy
+// published without stamps and one with them compare as the same decisions.
+export function redactRound(round, { stamp = true } = {}) {
+  const item = (i) => {
+    const { [RULING_TEXT_KEY]: _old, ...rest } = i;
+    const text = stamp ? rulingTextStamp(i) : undefined;
+    return { ...redactItem(rest), ...(text === undefined ? {} : { [RULING_TEXT_KEY]: text }) };
+  };
+  const out = { ...round, ...(Array.isArray(round.items) ? { items: round.items.map(item) } : {}) };
+  const f = round.arbiter?.failure;
+  if (f !== null && typeof f === 'object') out.arbiter = { ...round.arbiter, failure: { ...f, ...(typeof f.cause === 'string' && f.cause !== '' ? { cause: STAND_IN } : {}), ...(typeof f.advice === 'string' && f.advice !== '' ? { advice: STAND_IN } : {}) } };
+  return out;
+}
+
+// How a LOCAL round is compared with PUBLISHED round `p`: a REDACTED published state (`redacted: true`) is sticky, but only the rounds that were redacted lack their text (a restored copy publishes a later round in full),
+// so the stand-in view is applied to the local round only where `p` is itself redacted (redacting it changes nothing); a round published in full is compared with its text.
+// The local round is stamped only when the published one is (a copy published before the stamp existed compares as it was); the published stamp itself is part of what is compared.
+export const viewOfPublishedRound = (published, p) => {
+  if (published?.redacted !== true) return (r) => r;
+  const stamp = (p.items ?? []).some((i) => i?.[RULING_TEXT_KEY] !== undefined);
+  return canonicalJson(redactRound(p, { stamp })) === canonicalJson(p) ? (r) => redactRound(r, { stamp }) : (r) => r;
+};
+
 // The part of a round that records what was DECIDED: one definition, used to tell a local state that merely continues the
 // published one from one that disagrees with it. Items are compared by id, in id order.
 export function decidedItemsKey(round) {
@@ -258,10 +319,12 @@ export function decidedItemsKey(round) {
 
 // True when `local` strictly extends `published`: every published round is present locally with the same n, toHead,
 // contentHashAtToHead and decided items. Extra local rounds (an unpublished, maybe incomplete, trailing one) are fine.
+// A round the PR holds REDACTED is compared with the local one redacted the same way (viewOfPublishedRound): the text differs, never the decisions.
 export function stateExtends(local, published) {
   const mine = new Map((local.rounds ?? []).map((r) => [r.n, r]));
   return (published.rounds ?? []).every((p) => {
-    const r = mine.get(p.n);
+    const r0 = mine.get(p.n);
+    const r = r0 === undefined ? undefined : viewOfPublishedRound(published, p)(r0);
     return r !== undefined && r.toHead === p.toHead && r.contentHashAtToHead === p.contentHashAtToHead && decidedItemsKey(r) === decidedItemsKey(p);
   });
 }
@@ -299,6 +362,21 @@ export function historyDiff(local, published) {
   for (const n of mine.keys()) if (!theirs.has(n)) d.extra.push(n);
   for (const list of Object.values(d)) list.sort((a, b) => a - b);
   return d;
+}
+
+/**
+ * Do the item decisions of `local` match the PUBLISHED ones? The history comparison above ignores them on purpose (a publication is for changing them); a waiver that rests on the local decisions
+ * (review-round.mjs#isCatchUp: no item waits for a ruling or a fix) must not rest on ones the PR's triage comment does not hold. Compared per (round, item id) over both sides: the final decision, who
+ * must still look at it, whether it was implemented and whether an ACCEPT came from the cache (an ACCEPT from the cache is not a new accept: triage.mjs#isNewAccept; provenance of a dismissal does not matter). -> { same, differing: ['R1-B1', ...] } (an item only one side holds differs).
+ */
+export function decisionsDiff(local, published) {
+  const key = (r, i) => `${r.n}:${i.id}`;
+  const view = (i) => canonicalJson({ decision: i.final?.decision ?? null, needsHuman: i.final?.needsHuman === true, implemented: i.implemented === true, cached: i.final?.decision === 'ACCEPT' && i.final.by === 'cache' });
+  const index = (st) => new Map((st?.rounds ?? []).flatMap((r) => (r.items ?? []).map((i) => [key(r, i), { id: i.id, view: view(i) }])));
+  const mine = index(local);
+  const theirs = index(published);
+  const differing = [...new Set([...mine.keys(), ...theirs.keys()])].filter((k) => mine.get(k)?.view !== theirs.get(k)?.view).map((k) => (mine.get(k) ?? theirs.get(k)).id);
+  return { same: differing.length === 0, differing };
 }
 
 /**
@@ -365,7 +443,7 @@ export function newStaleDir(root, now = new Date()) {
 export function quarantineReviewDir(root) {
   const dir = newStaleDir(root);
   for (const name of readdirSync(reviewDir(root))) {
-    if (name.startsWith('stale-')) continue;
+    if (name.startsWith('stale-') || name === 'archive') continue; // both are keep-forever folders (archive: `pipeline state set-aside`)
     renameSync(path.join(reviewDir(root), name), path.join(dir, name));
   }
   return dir;

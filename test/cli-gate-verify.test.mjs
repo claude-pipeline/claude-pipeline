@@ -167,6 +167,15 @@ test('final-gate: missing, stale or unresolved review state fails review', () =>
   assertOnlyFails(scenario({ state: 'pending' }).gate(), 'review', /unresolved/);
 });
 
+// Failure caught: the final gate lets an Opus round stand with no Fable whole-PR round before it (the reviewer check runs at review-complete only).
+test('final-gate: a proven Opus round with no earlier Fable whole-PR round fails review (reviewerProofProblems at the final gate)', () => {
+  const s = scenario();
+  const state = reviewState(s.hash);
+  Object.assign(state.rounds[0], { fableRequired: true, arbiter: { proofOk: true, reviewer: 'opus', scope: 'round' }, modelProof: { models: { 'claude-opus-5-5': 1 } } });
+  saveState(s.repo.dir, state);
+  assertOnlyFails(s.gate(), 'review', /Opus review before any Fable whole-PR review/);
+});
+
 test('final-gate: code that changed after the review fails review (content hash differs)', () => {
   const s = scenario();
   s.repo.write('src/app.js', 'export const a = 3;\n');

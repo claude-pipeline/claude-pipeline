@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { stablePipelineRoot } from '../lib/seams.mjs';
 import { EXIT, UsageError, parseCommandArgs } from '../lib/cli.mjs';
 import {
   AT_RE, DARWIN_TZ_SOURCES, applyLaunchd, applySchedule, detectTimezone, findOnPath, scheduleLabel, scheduleLine, scheduleMarker, schedulePlist,
@@ -42,7 +42,8 @@ const OWNER_RE = /^(\d+):(\d+)$/;
 const DEFAULT_AT = '09:12';
 const SCHEDULE_NAME = 'stacks-sweep';
 const SWEEP_ARGS = Object.freeze(['stacks', 'sweep', '--apply', '--summary-only']);
-const BIN_PATH = fileURLToPath(new URL('../bin/pipeline.mjs', import.meta.url));
+// The schedule this writes outlives one install: it names <home>/pipeline (the link to the current version), never the version folder this process runs from (#1525).
+const BIN_PATH = path.join(stablePipelineRoot(), 'bin', 'pipeline.mjs');
 
 export function parseOwner(text) {
   const m = OWNER_RE.exec(String(text ?? ''));

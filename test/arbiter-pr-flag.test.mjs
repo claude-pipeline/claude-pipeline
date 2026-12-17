@@ -60,7 +60,7 @@ for (const sub of ['needed', 'apply']) {
     const r = w.cli(['arbiter', sub, '--round', '1', '--pr', '8']);
     assert.equal(r.code, 2, r.stdout + r.stderr);
     assert.equal(r.json.error, 'state-pr-mismatch');
-    assert.equal(r.json.message, '.review/state.json belongs to PR #7, not #8');
+    assert.equal(r.json.message, '.review/state.json belongs to PR #7, not #8. If PR #7 is merged or closed and this worktree now holds another PR, run `pipeline state set-aside --pr 7` to move its review files aside.');
     assert.deepEqual(w.snapshot(), before);
   });
 

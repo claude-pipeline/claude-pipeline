@@ -219,7 +219,7 @@ test('installer exit 3 with reason deadline / admission-busy keeps the reason an
     assert.equal(t.status.state, 'deferred-by-review');
     assert.equal(t.status.deferReason, mode);
     assert.match(t.status.message, mode === 'deadline' ? /scan did not finish/ : /update in progress/);
-    assert.doesNotMatch(t.r.output.message, /review is live|waits for a live review/);
+    assert.doesNotMatch(t.r.output.message, /pipeline step or job is running|waits while a pipeline step/);
     assert.equal(t.argv.length, 1, 'no verify step');
     assert.deepEqual(t.leftovers, []);
   }

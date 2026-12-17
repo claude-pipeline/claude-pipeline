@@ -45,6 +45,62 @@ export function realGitWiring() {
     return r.code === 0 && dest ? dest : null;
   };
 
+  // #845: would `git checkout NAME` (no such local branch, not a path) create NAME from a remote-tracking branch? Git's guess: NAME on exactly one remote (or on checkout.defaultRemote), checkout.guess not false.
+  // checkout.guess is read as git reads it (the effective typed boolean: last setting wins, empty is false, missing is on); a remote whose fetch refspec is not the default one maps branches elsewhere (git's guess goes through it), so it answers false.
+  // A lookup that is cut off throws (a GuardLimit); any other failure answers false: the branch stays unknown.
+  const remoteGuess = (dir, name, { gitDir, leftMs, fetched } = {}) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name) || name.includes('..') || /[./]$/.test(name) || name.endsWith('.lock')) return false;
+    const git = (args) => {
+      const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(LOOKUP_TIMEOUT_MS, leftMs) });
+      if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
+      return r;
+    };
+    const guessSetting = git(['config', '--type=bool', '--get', 'checkout.guess']);
+    if (guessSetting.code === 0 ? guessSetting.stdout.trim() !== 'true' : guessSetting.code !== 1) return false; // (exit 1: not set, so on; any other failure: unreadable)
+    const defaultRemoteLookup = git(['config', '--get', 'checkout.defaultRemote']);
+    if (defaultRemoteLookup.code !== 0 && defaultRemoteLookup.code !== 1) return false;
+    const defaultRemote = defaultRemoteLookup.code === 0 ? defaultRemoteLookup.stdout.trim() : '';
+    const list = git(['remote']);
+    if (list.code !== 0) return false;
+    const remotes = list.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 50);
+    const fetchLines = git(['config', '--get-regexp', '^remote\\..*\\.fetch$']);
+    if (fetchLines.code !== 0 && fetchLines.code !== 1) return false;
+    const specs = new Map();
+    for (const l of fetchLines.stdout.split(/\r?\n/)) {
+      const m = /^remote\.(.+)\.fetch\s+(.*)$/.exec(l.trim());
+      if (m) specs.set(m[1], [...(specs.get(m[1]) ?? []), m[2].trim()]);
+    }
+    if (remotes.length === 0 || !remotes.every((r) => (specs.get(r) ?? []).length === 1 && specs.get(r)[0] === `+refs/heads/*:refs/remotes/${r}/*`)) return false;
+    if (fetched === true) {
+      // R1-B11: a `git fetch` just before may bring the remote branch in, so no remote ref is needed yet. git is on NAME after a successful `checkout NAME` unless NAME matched a path (then it restores it and stays), and a failed guess fails
+      // the checkout (the && stops the push): so it is enough that there is no local branch NAME and NAME is no path in the index (a directory prefix counts: ls-files takes a pathspec).
+      const local = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`]);
+      if (local.code !== 0 || local.stdout.trim() !== '') return false;
+      return git(['ls-files', '--error-unmatch', '--', name]).code === 1;
+    }
+    const refs = git(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`, ...remotes.map((r) => `refs/remotes/${r}/${name}`)]);
+    if (refs.code !== 0) return false;
+    const got = new Set(refs.stdout.split(/\r?\n/).map((s) => s.trim()));
+    if (got.has(`refs/heads/${name}`)) return false;
+    const on = remotes.filter((r) => got.has(`refs/remotes/${r}/${name}`));
+    return on.length === 1 || (defaultRemote !== '' && on.includes(defaultRemote));
+  };
+
+  // #845 R1-B6: a branch the line makes or guesses has no local ref yet, so `<branch>@{push}` cannot say where a bare push goes: true only when nothing could send it elsewhere
+  // (no remote.<r>.push or .mirror, no includeIf onbranch:, push.default unset / simple / current: such a push goes to the branch's own name). Any failed read is false.
+  const pushConfigPlain = (dir, { gitDir, leftMs } = {}) => {
+    const git = (args) => {
+      const r = run('git', ['-C', dir, ...(gitDir ? ['--git-dir', gitDir] : []), ...args], { timeoutMs: boundedTimeout(PUSH_LOOKUP_TIMEOUT_MS, leftMs) });
+      if (cutOff(r)) throw new GuardLimit(OUT_OF_TIME);
+      return r;
+    };
+    // (exit 1 = none set; 0 = one is set; anything else = unreadable: all but 1 are false). R2-B3: remote.<r>.mirror pushes every local ref; R2-B4: an includeIf onbranch: file may set remote.<r>.push once the line has switched branch, which the read here (made on the branch being left) cannot see
+    for (const key of ['^remote\\..*\\.push$', '^remote\\..*\\.mirror$', '^includeif\\..*onbranch:']) if (git(['config', '--get-regexp', key]).code !== 1) return false;
+    const pd = git(['config', '--get', 'push.default']);
+    if (pd.code === 1) return true;
+    return pd.code === 0 && ['simple', 'current'].includes(pd.stdout.trim().toLowerCase()); // (R2-B2: not upstream / tracking: a branch made from main, origin/HEAD or @{upstream} can track main, e.g. branch.autoSetupMerge=inherit)
+  };
+
   // throws when the lookup fails, so the policy denies instead of guessing
   const issueLabels = (n, repoArgs = [], cwd, { leftMs } = {}) => {
     const r = gh(['issue', 'view', String(n), ...repoArgs, '--json', 'labels', '-q', '.labels[].name'], { cwd, timeoutMs: boundedTimeout(LOOKUP_TIMEOUT_MS, leftMs) });
@@ -53,7 +109,7 @@ export function realGitWiring() {
     return r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   };
 
-  return { currentBranch, pushDestination, issueLabels };
+  return { currentBranch, pushDestination, remoteGuess, pushConfigPlain, issueLabels };
 }
 
 // #58: what the git policy asks before a direct merge (`gh pr merge`, the repo's merge command, auto-merge through the API).

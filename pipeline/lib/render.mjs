@@ -38,24 +38,27 @@ const TRIAGE_HEADER = '| Round | ID | Bucket | Finding | Decision | By | Conf. |
 
 // An owner ruling shows the owner's own words (the cell is longer than the usual 120 so the quote is not cut off).
 const OWNER_REASON_MAX = 360;
-const ownerReason = (final) => (typeof final?.ownerQuote === 'string' && final.ownerQuote !== ''
-  ? `owner (chat): ${final.ownerQuote}${final.reason ? ` — ${final.reason}` : ''}`
+const ownerReason = (final, omitFindings) => (typeof final?.ownerQuote === 'string' && final.ownerQuote !== ''
+  ? `owner (chat): ${final.ownerQuote}${final.reason && !omitFindings ? ` — ${final.reason}` : ''}`
   : null);
+
+// What stands in for the reviewers' free text (finding titles and files, reasoning) when `omitFindings` is set (#1424): the ids, bucket, decision and confidence stay.
+const OMITTED = '(left out)';
 
 // A Claude-ruled item names who decided: claude alone, or claude+codex when a second review (Codex) is stored in the item.
 const claudeRuled = (item) => item?.final?.by === 'claude';
 const claudeBy = (item) => (item.secondReview !== undefined ? `claude+${secondReviewerOf(item.secondReview)}` : 'claude');
 
 const isPlainOwnerDeferral = (final) => final !== null && typeof final?.ownerDeferral === 'object' && final.ownerDeferral !== null && !Array.isArray(final.ownerDeferral);
-function triageRow(n, item) {
+function triageRow(n, item, omitFindings) {
   const { final, judge, arbiter } = item;
   let decision = 'pending';
   if (final) decision = `${final.decision ?? 'unknown'}${final.needsHuman ? ' (needs human)' : ''}${isPlainOwnerDeferral(final) ? ` (owner deferral of ${line(final.ownerDeferral.accepted, 20)} ACCEPT)` : ''}`;
   else if (judge) decision = `${judge.decision} (pending)`;
   const by = claudeRuled(item) ? claudeBy(item) : final?.by ?? '—';
   const conf = arbiter?.confidence ?? judge?.confidence ?? '—';
-  const reason = ownerReason(final) ?? final?.reason ?? judge?.reason ?? '';
-  const finding = item.title || item.file || '';
+  const reason = ownerReason(final, omitFindings) ?? (omitFindings ? OMITTED : final?.reason ?? judge?.reason ?? '');
+  const finding = omitFindings ? OMITTED : item.title || item.file || '';
   return `| ${cell(n)} | ${cell(item.id)} | ${cell(item.bucket)} | ${cell(finding, 80)} | ${cell(decision)} | ${cell(by)} | ${cell(conf)} | ${cell(reason, final?.ownerQuote ? OWNER_REASON_MAX : 120)} |`;
 }
 
@@ -66,13 +69,14 @@ const grantedRounds = (state) => (state.rounds ?? [])
 const grantLabel = (g) => `round ${line(g.k ?? g.n)}`;
 
 // One list item per Claude-ruled item: id, decision, the Codex verdict (when one exists) and Claude's reason.
-function claudeRulingLines(rounds) {
+function claudeRulingLines(rounds, omitFindings) {
   return rounds.flatMap((r) => (r.items ?? []).filter(claudeRuled).map((item) => {
     const sr = item.secondReview;
     const codex = sr ? `${secondReviewerOf(sr) === 'codex' ? 'Codex' : `Substitute (${secondReviewerOf(sr)})`} ${line(sr.decision)}, ${line(sr.confidence)}` : 'no Codex check';
     // A fix taken out at the round limit (triage defer-fixes) says so: it is a FOLLOW-UP whose fix is NOT in this merge.
-    if (item.roundCapDeferral) return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (deferred past the round limit; its fix was taken out, NOT in this merge) - ${line(item.final.reason, 300)}`;
-    return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (${claudeBy(item)}; ${codex}) - ${line(item.final.reason, 300)}`;
+    const why = omitFindings ? OMITTED : line(item.final.reason, 300);
+    if (item.roundCapDeferral) return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (deferred past the round limit; its fix was taken out, NOT in this merge) - ${why}`;
+    return `- ${line(item.id)}: ${line(item.final.decision ?? 'unknown')} (${claudeBy(item)}; ${codex}) - ${why}`;
   }));
 }
 
@@ -119,13 +123,17 @@ function modelRefusalLines(rounds) {
   return [...models].map((m) => `- Codex refused the configured model${m ? ` ${m}` : ''} (model_not_found), so a substitute gave the second review: fix review.codex_model on the default branch, then bring that fix into this branch`);
 }
 
-export function triageComment(state) {
+const TRIAGE_LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this comment quotes (finding titles, files and reasoning). The embedded review state is redacted the same way (it carries `redacted: true` and the hash of the full state); the ids, decisions and hashes are unchanged, and the text stays in the local review state: `pipeline state show`._';
+
+// `omitFindings`: the comment without the reviewers' and arbiter's free text (finding titles, files, reasoning, arbiter failure causes), for a repository whose outbound scan refused it (#1424).
+// The owner's own words (rulings, grants) and the embedded state marker are unchanged, so the compare-and-swap on the state (lib/review-publish.mjs) sees the same state.
+export function triageComment(state, { omitFindings = false } = {}) {
   const rounds = state.rounds ?? [];
-  const rows = rounds.flatMap((r) => (r.items ?? []).map((item) => triageRow(r.n, item)));
+  const rows = rounds.flatMap((r) => (r.items ?? []).map((item) => triageRow(r.n, item, omitFindings)));
   const out = [MARKERS.triage, '', '### Pipeline review triage', '', TRIAGE_HEADER, '|---|---|---|---|---|---|---|---|', ...rows];
   if (rounds.length === 0) out.push('', '_No review rounds recorded yet._');
   else if (rows.length === 0) out.push('', '_Codex raised no findings._');
-  const claudeLines = claudeRulingLines(rounds);
+  const claudeLines = claudeRulingLines(rounds, omitFindings);
   if (claudeLines.length > 0) out.push('', '#### Claude rulings', '', ...claudeLines);
   const standIns = substituteLines(rounds);
   if (standIns.length > 0) out.push('', '#### Substitute reviews', '', ...standIns);
@@ -141,10 +149,11 @@ export function triageComment(state) {
   // A Fable pass that stopped on the floor or a stale terminal (arbiter.mjs): visible even when the round has no item to carry the cause.
   for (const r of rounds) {
     const f = r?.arbiter?.failure;
-    if (isObject(f) && f.cause && r.arbiter.proofOk !== true) out.push('', `Round ${line(r.n)} arbiter stopped: ${line(f.cause)}${f.advice ? ` — ${line(f.advice)}` : ''}`);
+    if (isObject(f) && f.cause && r.arbiter.proofOk !== true) out.push('', `Round ${line(r.n)} arbiter stopped: ${omitFindings ? OMITTED : `${line(f.cause)}${f.advice ? ` — ${line(f.advice)}` : ''}`}`);
   }
   // The one current-lane line (no state of its own): a medium PR whose second reviewer is the judge is medium for size only.
   if (state.reviewer === 'judge' && state.risk === 'medium') out.push('', 'Second reviewer: Sonnet judge (medium for size only; review.size_only_medium_reviewer)');
+  if (omitFindings) out.push('', TRIAGE_LEFT_OUT);
   out.push('', encodeForComment(state));
   return out.join('\n');
 }
@@ -173,7 +182,7 @@ function findingLabel(item) {
 }
 
 const codexView = (item) =>
-  `${item.source === 'fable' ? 'Fable finding' : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
+  `${item.source === 'fable' ? (item.arbiter?.reviewer === 'opus' ? 'Opus finding' : 'Fable finding') : 'Codex'}: ${line(item.bucket)}${item.category ? ` (${line(item.category)})` : ''} — ${line(item.codexReasoning || item.detail, 200)}`;
 const judgeView = (item) => (item.judge ? `Judge: ${line(item.judge.decision)} (${line(item.judge.reason)})` : 'Judge: not triaged');
 
 function fmtModels(p) {
@@ -185,21 +194,23 @@ function fmtModels(p) {
   return 'unknown';
 }
 
-function outliersSection(entries, modelProofs, state) {
+function outliersSection(entries, modelProofs, state, scale = 1) {
+  // `rows`: the item lines with the round they belong to; `out`: the owner and grant lines (with the model proofs, fitted ahead of them). They are fitted apart (fitList), so a proof never takes a kept-in-full place of a ruling.
+  const rows = [];
   const out = [];
   const arbitrated = entries.filter(({ item }) => item.arbiter);
-  for (const { item } of unique(arbitrated)) {
+  for (const { item, n } of unique(arbitrated)) {
     const a = item.arbiter;
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · Fable: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}`);
+    rows.push({ n, text: `- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${a.reviewer === 'opus' ? 'Opus' : 'Fable'}: ${line(a.ruling)} (${line(a.confidence)}) — ${line(a.reasoning)}` });
   }
-  for (const { item } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
+  for (const { item, n } of unique(entries.filter(({ item: i }) => !i.arbiter && i.judge))) {
     const j = item.judge;
     const decision = item.final?.decision ?? j.decision;
     const strong = item.bucket === 'BLOCKING' && (j.decision === 'REJECT' || j.decision === 'FOLLOW-UP');
     const closeCall = item.final?.by !== 'test' && decision === 'REJECT' && j.confidence !== 'high';
     if (!strong && !closeCall) continue;
     const settled = item.final ? `final: ${line(item.final.decision ?? 'unknown')} by ${line(item.final.by)}` : 'final: pending';
-    out.push(`- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${settled} _(${strong ? 'strong disagreement' : 'close call'})_`);
+    rows.push({ n, text: `- ${findingLabel(item)} · ${codexView(item)} · ${judgeView(item)} · ${settled} _(${strong ? 'strong disagreement' : 'close call'})_` });
   }
   for (const { item } of unique(entries.filter(({ item: i }) => i.final?.ownerQuote))) {
     const deferral = isPlainOwnerDeferral(item.final) ? ` (deferral of the ${line(item.final.ownerDeferral.accepted, 20)}'s ACCEPT, not fixed)` : '';
@@ -208,10 +219,13 @@ function outliersSection(entries, modelProofs, state) {
   for (const g of grantedRounds(state)) {
     out.push(`- Owner (chat) granted ${grantLabel(g)} - "${line(g.quote, 300)}"`);
   }
-  for (const p of modelProofs) {
-    out.push(`- Fable proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
-  }
-  return out.length ? out.join('\n') : '_None_';
+  // The model proofs come FIRST in the fitted list: fitList shortens and drops from the front, so over the side budget the proofs go before any owner ruling or grant.
+  const proofs = modelProofs.map((p) => `- ${Object.keys(p.models && typeof p.models === 'object' ? p.models : {}).some((m) => m.startsWith('claude-opus-')) ? 'Opus' : 'Fable'} proof: ${line(p.transcript)}, models ${fmtModels(p)}, effort ${line(p.effort ?? 'high')}`);
+  // Over budget, the item lines are ordered by round (stable) first, so the entries that stay in full are the newest rounds', not whichever kind was listed last.
+  const byRound = rows.map((r) => r.text);
+  const items = listSize(byRound) <= scaled(LIST_BUDGET, scale) ? byRound : fitList(rows.map((r, i) => [r, i]).sort((a, b) => (Number(a[0].n) || 0) - (Number(b[0].n) || 0) || a[1] - b[1]).map(([r]) => r.text), { budget: scaled(LIST_BUDGET, scale) });
+  const all = [...items, ...fitList([...proofs, ...out], { budget: scaled(SIDE_BUDGET, scale) })];
+  return all.length ? all.join('\n') : '_None_';
 }
 
 // A follow-up becomes a link only when the URL is plainly a github.com one (no spaces, brackets,
@@ -222,17 +236,17 @@ const GITHUB_URL = /^https:\/\/github\.com\/[^\s()<>[\]@]*$/;
 function followupLine(f, fallbackItem) {
   if (typeof f === 'string') return `- ${line(f)}`;
   const rawUrl = f.url ?? null;
-  const url = typeof rawUrl === 'string' && GITHUB_URL.test(rawUrl) ? rawUrl : null;
+  const url = typeof rawUrl === 'string' && rawUrl.length <= 300 && GITHUB_URL.test(rawUrl) ? rawUrl : null; // a longer one is shown as the same bounded non-link as any other URL, so one entry never outgrows the list
   const title = f.title ?? fallbackItem?.title ?? (f.number ? `#${f.number}` : (rawUrl ?? 'follow-up'));
   const label = line(title, 100).replace(/[[\]]/g, '');
   const id = f.id ?? fallbackItem?.id;
   // Not a link: show it in a code span so it can neither autolink nor carry markdown of its own.
-  const shown = rawUrl ? ` — \`${line(rawUrl).replace(/`/g, "'")}\`` : '';
+  const shown = rawUrl ? ` — \`${line(rawUrl, 300).replace(/`/g, "'")}\`` : '';
   const text = url ? `[${label}](${url})` : `${label}${shown}`;
-  return `- ${id ? `**${line(id)}** ` : ''}${text}`;
+  return `- ${id ? `**${line(id, 60)}** ` : ''}${text}`;
 }
 
-function followupsSection(entries, followups) {
+function followupsSection(entries, followups, scale = 1) {
   let lines = followups.map((f) => followupLine(f));
   if (lines.length === 0) {
     // Fall back to the issues recorded on the items themselves.
@@ -241,12 +255,64 @@ function followupsSection(entries, followups) {
     );
   }
   if (lines.length === 0) return '_None_';
-  return [...lines, '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+  return [...fitList(lines, { cut: false, budget: scaled(LIST_BUDGET, scale) }), '', 'Promote one by relabelling `agent-suggestion` → `agent-build`.'].join('\n');
+}
+
+// The summary comment must fit GitHub's 65,536 characters beside the status block and the encoded run record, and the generated lists grow with every review round (#1185).
+// Each list gets a budget: when its entries (oldest first) do not fit, the newest few stay (cut at a generous length), the older ones are cut to one short line, and when even
+// the short lines do not fit the oldest are left out, with a visible note that counts what really changed. `cut: false` (follow-up entries: a cut would break their link or code span)
+// never cuts a line: the oldest are left out whole. Only these human-readable lists are shortened; the record marker is never touched.
+// The budgets are the most each list may take; summarySections shrinks them all by one scale factor to the room left beside the status block and the record (#1202).
+const LIST_BUDGET = 10000;
+const SIDE_BUDGET = 4000; // the owner, grant and model-proof lines of the Outliers section, fitted apart from its item lines
+const KEEP_FULL = 3;
+const KEEP_MAX = 2500;
+const SHORT_ENTRY = 200;
+
+const scaled = (budget, scale) => Math.floor(budget * scale);
+const listSize = (ls) => ls.reduce((n, l) => n + l.length + 1, 0);
+const entriesText = (n) => `${n} ${n === 1 ? 'entry' : 'entries'}`;
+
+function fitList(lines, { budget = LIST_BUDGET, cut = true } = {}) {
+  if (listSize(lines) <= budget) return lines;
+  const original = [...lines];
+  const shown = [...lines];
+  if (cut) {
+    const keepFrom = Math.max(0, shown.length - KEEP_FULL);
+    for (let i = keepFrom; i < shown.length; i += 1) shown[i] = clip(shown[i], KEEP_MAX);
+    for (let i = 0; i < keepFrom && listSize(shown) > budget; i += 1) shown[i] = clip(shown[i], SHORT_ENTRY);
+  }
+  let dropped = 0;
+  while (dropped < shown.length && listSize(shown.slice(dropped)) > budget) dropped += 1;
+  const kept = shown.slice(dropped);
+  const changed = kept.filter((l, i) => l !== original[dropped + i]).length;
+  const what = [dropped > 0 ? `${dropped} older ${dropped === 1 ? 'entry' : 'entries'} left out` : null, changed > 0 ? `${entriesText(changed)} shortened` : null].filter(Boolean);
+  const fitted = [`_(${what.join(' and ')}, to fit GitHub's comment size limit)_`, ...kept];
+  return listSize(fitted) < listSize(original) ? fitted : original; // never longer than the list itself (a note can outweigh a short list)
 }
 
 // The body of the summary comment without its marker (the run record's writer composes marker + status block + this +
 // record marker; see summary-comment.mjs).
-export function summarySections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null }) {
+// `room` (optional): the characters the sections may take; over it the list budgets shrink by the largest common scale whose render fits (#1202). Without it the lists keep their full budgets.
+export function summarySections(state, { room, ...opts }) {
+  const full = renderSections(state, opts, 1);
+  if (room === undefined || full.length <= room) return full;
+  const floor = renderSections(state, opts, 0);
+  if (floor.length > room) return floor; // not even empty lists fit (a huge --built): the writer refuses it as before
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 12; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (renderSections(state, opts, mid).length <= room) lo = mid; else hi = mid;
+  }
+  return renderSections(state, opts, lo);
+}
+
+// What stands in for a generated list left out by `omitFindings` (the outbound scan refused the quoted review-finding text: pipeline/commands/summary.mjs retries once without it).
+const LEFT_OUT = '_Left out: the repository\'s outbound scan refused the review-finding text this list quotes._';
+
+// `omitFindings`: the sections that quote generated review-finding text (Outliers, Suggestions implemented, Follow-up issues, Rejected ideas) are replaced by a note; the author's own text (`built`) and the outcome stay.
+function renderSections(state, { outcome, built, followups = [], modelProofs = [], testsAdded, ciNote = null, omitFindings = false }, scale) {
   const entries = entriesOf(state);
   const implemented = unique(entries.filter(({ item }) => item.final?.decision === 'ACCEPT' && item.implemented)).map(
     ({ item, n }) => `- ${findingLabel(item)} (round ${n})`,
@@ -257,20 +323,35 @@ export function summarySections(state, { outcome, built, followups = [], modelPr
   });
   const section = (heading, body) => `${heading}\n\n${body}`;
   return [
-    section('### Outliers', outliersSection(entries, modelProofs, state)),
+    section('### Outliers', omitFindings ? LEFT_OUT : outliersSection(entries, modelProofs, state, scale)),
     '',
     section('### What was built', (built ? defuse(String(built).trim()) : '_Not provided_') + (typeof testsAdded === 'string' && testsAdded !== '' ? `\n\n${line(testsAdded)}` : '')),
     '',
-    section('### Suggestions implemented', implemented.length ? implemented.join('\n') : '_None_'),
+    section('### Suggestions implemented', omitFindings ? LEFT_OUT : implemented.length ? fitList(implemented, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
-    section('### Follow-up issues', followupsSection(entries, followups)),
+    section('### Follow-up issues', omitFindings ? LEFT_OUT : followupsSection(entries, followups, scale)),
     '',
-    section('### Rejected ideas', rejected.length ? rejected.join('\n') : '_None_'),
+    section('### Rejected ideas', omitFindings ? LEFT_OUT : rejected.length ? fitList(rejected, { budget: scaled(LIST_BUDGET, scale) }).join('\n') : '_None_'),
     '',
     section('### Outcome', `**${line(outcome)}**`),
     ...(ciNote ? ['', line(ciNote)] : []),
   ].join('\n');
 }
+
+// The generated line summarySections writes last in the sections (its `ciNote`) for a push made to a ready PR (ci-usage-pr.mjs finds the heads, this file words the line): `once|N times: <sha12 list>`.
+// ONE formatter writes it (`P summary`), and the readers (the carry in `P summary` and `P comment --kind summary`, which pass it back as `ciNote`; the record-only write fallback in run-progress.mjs) take it back only from the END of the sections,
+// and only when the formatter would write that very line again (so a reader cannot drift from the writer).
+const READY_LEAD = 'Pushed to the ready PR without `pipeline redraft` first ';
+const READY_TAIL = ' (a push to a ready PR starts the full CI suite).';
+export const readyLine = (heads) => `${READY_LEAD}${heads.length === 1 ? 'once' : `${heads.length} times`}: ${heads.join(', ')}${READY_TAIL}`;
+// the sha12 heads an earlier line names
+export const headsOfLine = (line) => line.slice(line.indexOf(': ', READY_LEAD.length) + 2, line.length - READY_TAIL.length).split(', ');
+export const carriedLine = (sections) => {
+  const last = String(sections).trimEnd().split('\n').at(-1);
+  if (!last.startsWith(READY_LEAD) || !last.endsWith(READY_TAIL)) return undefined;
+  const heads = headsOfLine(last);
+  return heads.every((h) => /^[0-9a-f]{12}$/.test(h)) && readyLine(heads) === last ? last : undefined;
+};
 
 export function summaryComment(state, opts) {
   return [MARKERS.summary, '', summarySections(state, opts)].join('\n');
@@ -384,11 +465,12 @@ export function awaitingReviewComment(reason) {
 
 // Every field is sanitised: one line, markers and mentions defused, pipes escaped (the log is read
 // by people and may be pasted into a table).
-// A run with fix-verify Fable passes reads `arbiter F (fix-verify K)` (F = every Fable pass, K of them the narrow fix-verify brief); one without reads
+// A run with fix-verify passes and / or Opus passes reads `arbiter F (fix-verify K, opus M)` (F = every arbiter pass, K of them the narrow fix-verify brief, M of them Opus); one without reads
 // `arbiter F` as it always did, so old and new lines keep one label for the same count.
-export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, substituteCalls = 0, outcome }) {
+export function agentLogLine({ date, pr, title, risk, rounds, arbiterCalls, fixVerifyCalls = 0, opusCalls = 0, substituteCalls = 0, outcome }) {
   const f = (v) => line(v).replace(/\|/g, '&#124;');
-  const passes = Number(fixVerifyCalls) > 0 ? `arbiter ${f(arbiterCalls)} (fix-verify ${f(fixVerifyCalls)})` : `arbiter ${f(arbiterCalls)}`;
+  const kinds = [...(Number(fixVerifyCalls) > 0 ? [`fix-verify ${f(fixVerifyCalls)}`] : []), ...(Number(opusCalls) > 0 ? [`opus ${f(opusCalls)}`] : [])];
+  const passes = kinds.length > 0 ? `arbiter ${f(arbiterCalls)} (${kinds.join(', ')})` : `arbiter ${f(arbiterCalls)}`;
   const standIn = Number(substituteCalls) > 0 ? ` · substitute ${f(substituteCalls)}` : '';
   return `- ${f(date)} · #${f(pr)} · ${f(title)} · risk ${f(risk)} · rounds ${f(rounds)} · ${passes}${standIn} · ${f(outcome)}`;
 }

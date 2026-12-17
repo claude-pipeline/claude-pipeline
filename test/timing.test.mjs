@@ -66,8 +66,11 @@ test('assertLinear factor 4: the slack is measured over 4x the baseline', () => 
 test('bestOf takes the minimum; cpuTime measures a callback in ms', () => {
   const xs = [5, 2, 9];
   assert.equal(bestOf(3, () => xs.shift()), 2);
-  const ms = cpuTime(() => { const end = Date.now() + 30; while (Date.now() < end) { /* burn CPU */ } });
-  assert.ok(ms > 0);
+  // #1250: burn until the CPU clock cpuTime reads has moved 20 ms, not for 30 ms of wall time: a Windows CPU clock ticks every ~15 ms
+  // and a thread descheduled on a loaded runner could burn 30 wall ms yet read 0 CPU ms. The wall bound only stops a broken clock spinning forever.
+  const clock = typeof process.threadCpuUsage === 'function' ? (p) => process.threadCpuUsage(p) : (p) => process.cpuUsage(p); // (the clock cpuTime reads)
+  const ms = cpuTime(() => { const t0 = clock(); const stop = Date.now() + 10_000; while (Date.now() < stop) { const d = clock(t0); if (d.user + d.system >= 20_000) return; } });
+  assert.ok(ms > 0, `20 ms of CPU read ${ms} ms`);
 });
 
 test("cpuTimed returns fn's value; CPU burn counts, a sleep does not (so machine load cannot trip a cap)", () => {

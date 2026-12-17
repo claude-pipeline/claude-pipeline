@@ -23,6 +23,8 @@ const noSleep = async () => {};
 const PARTS = {
   merge: () => mergeAsk({ repo: REPO, pr: 58, closing: mergeRequest(58, HEAD, ITEMS, REPO) }),
   round: () => roundAsk({ repo: REPO, pr: 58, line: roundRequest(58, 4, GHEAD, REPO) }),
+  roundFollowUp: () => roundAsk({ repo: REPO, pr: 58, line: roundRequest(58, 4, GHEAD, REPO), variant: 'round-v2-follow-up' }),
+  roundExtra: () => roundAsk({ repo: REPO, pr: 58, line: roundRequest(58, 4, GHEAD, REPO), variant: 'round-v2-extra-round' }),
   ruling: () => rulingAsk({ repo: REPO, pr: 58, ids: ['R1-B1', 'R2-S3'], line: rulingRequest(58, ['R1-B1', 'R2-S3'], REPO, 'c0ffee000000') }),
 };
 
@@ -76,6 +78,20 @@ test('a refused click: the reason and the typed fallback, one line', async () =>
   // a click answered too soon after the dialog opened is a typed-ahead key
   const soon = await clickHookLine(w.input, { ...w.opts, now: () => 0 });
   assert.match(soon, /^\[claude-pipeline owner-go\] the click could not be verified \(.+\): ask the owner to type the closing words instead$/);
+});
+
+// Failure caught (#629): a refused click on the Follow up dialog told the session to ask only for "extra round", the opposite of what the owner clicked; the owner who typed it got a paid round they chose against.
+test('a refused click on the Follow up dialog names both typed answers ("follow up" with --typed-follow-up, and "extra round"); the extra-round dialog keeps the one-answer text', async () => {
+  const refuse = { check: () => ({ ok: false, reason: 'unlisted handler x' }) };
+  const f = world('roundFollowUp', 'Follow up (Recommended)');
+  const line = await clickHookLine(f.input, { ...f.opts, ...refuse });
+  assert.match(line, /could not be verified \(unlisted handler x\)/);
+  assert.match(line, /"follow up"/);
+  assert.match(line, /--typed-follow-up/);
+  assert.match(line, /"extra round"/);
+  assert.equal(line.includes('\n'), false);
+  const e = world('roundExtra', 'Yes, one more round (Recommended)');
+  assert.equal(await clickHookLine(e.input, { ...e.opts, ...refuse }), '[claude-pipeline owner-go] the click could not be verified (unlisted handler x): ask the owner to type the closing words instead');
 });
 
 test('an AskUserQuestion that is not ours prints nothing: no ask id, an unknown ask id, another tool, another event', async () => {

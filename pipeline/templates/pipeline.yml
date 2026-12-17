@@ -54,6 +54,8 @@ ci:
   # merge_checks: []           # check names your own merge command requires although branch protection does not; `pipeline ci-wait`
   #                            # judges one only when it reports (pending waits, a failure fails); one that never reports (a path-filtered
   #                            # workflow that did not run) is not owed: `notOwed` in the result, never `missing`
+  # advisory_checks: []        # check names your own merge command deliberately ignores although they report: a red one does not fail
+  #                            # `pipeline ci-wait` (it is listed as `advisory`); read from the default branch's config; not also required
   draft_while_iterating: false # true: before a fix push to a READY PR, `pipeline redraft` turns it back to draft so CI waits and
   #                            # runs once, when review is complete and the PR is marked ready. The starter templates
   #                            # (verify.yml, pipeline-guards.yml) already meet this rule, so a repo whose
@@ -152,6 +154,9 @@ review:
   light_lane_max_lines: 50
   # size_only_medium_reviewer: judge   # judge (default) | fable. Who follows Codex on a PR that is medium ONLY for its size (no hard-stop hit of any kind, no
   #                              # sensitive path, base = the default branch): the Sonnet judge, or fable to keep the Fable pass for every medium PR.
+  # later_rounds_reviewer: opus   # opus (default) | fable. Who reviews the ordinary later rounds of a Fable-lane PR (a round after the first whole-PR Fable pass that reviews only its own
+  #                              # slice, touching no sensitive file Fable never saw): the Opus arbiter-opus agents, or fable to keep the Fable arbiter on every round. Stricter of the three configs wins.
+  #                              # The vendored CI runner validates this key: run `pipeline vendor` first, or it rejects the unknown key
   arbiter_always_paths: []      # globs: a PR touching one gets the Fable review pass every round, even at low risk
   docs_exempt_paths: []         # EXACT paths (no globs) of ordinary documents (markdown anywhere, docs/ text, LICENSE/CHANGELOG): lines ADDED to them after the last review round
                                 # need no new round (review-complete and the final gate agree). Never an agent instruction file (CLAUDE / AGENTS / AGENT / GEMINI .md and their .<variant>.md forms), html, mdx or source, nothing in a dot-directory or app/ pages/, nothing

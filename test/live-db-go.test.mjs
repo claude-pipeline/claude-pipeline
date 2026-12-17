@@ -12,7 +12,7 @@ import { OWNER_ENTRY, linesOf, runHook } from './helpers/owner-go.mjs';
 import { run } from '../pipeline/commands/live-db.mjs';
 import { runOwnerCli, seedRegistry } from './helpers/db-refs-owner.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
-import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, migrationVersionOf, liveDbGoOutcome, liveDbRecords, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
+import { buildBlock, canonicalDataSql, checkedTopLevel, summaryProblem, migrationSqlProblem, migrationVersionOf, liveDbGoOutcome, liveDbRecords, migrationLayout, parseGo, sha256Of, recordLiveDbGo } from '../pipeline/hooks/lib/live-db-go.mjs';
 import { lastReply, queuedNudge } from '../pipeline/hooks/lib/owner-go.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
 import { matchCatalogQuery } from '../pipeline/hooks/lib/live-db-catalog.mjs';
@@ -26,7 +26,8 @@ const SQL = 'alter table t add column c int;\n';
 function world(t, { sql = SQL, file = FILE } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-go-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false };
+  // R4-B3: the platform is fixed (a summary layout is refused from Windows), so the file runs the same on every CI job
+  const ownerCtx = { home, env: {}, hasClaudeCodeAncestor: () => false, platform: 'linux' };
   const repo = createTmpRepo();
   repo.git(['remote', 'add', 'origin', 'https://github.com/acme/widgets.git']);
   repo.write(file, sql);
@@ -57,7 +58,11 @@ const GO = `go migration ${NAME}`;
 test('parseGo: only the two shapes, case-insensitive on the two words, nothing else', () => {
   assert.deepEqual(parseGo('go migration abc_1'), { op: 'migration', arg: 'abc_1' });
   assert.deepEqual(parseGo('  GO Data 0123456789ab.'), { op: 'data', arg: '0123456789ab' });
-  for (const bad of ['go migration x?', 'go migration', 'go migration a b', 'please go data abc', 'go migrate x', 'go data ' + 'a'.repeat(121), '', 'go\nmigration x', null, 'go data x; rm']) assert.equal(parseGo(bad), null, String(bad));
+  // #681 (extend): the owner's prompt arrived as `"go migration\n  20270111100800_close_legacy_linker"`: one pair of quotes and a line wrap between the op and the name
+  assert.deepEqual(parseGo('"go migration\n  20270111100800_close_legacy_linker"'), { op: 'migration', arg: '20270111100800_close_legacy_linker' });
+  assert.deepEqual(parseGo('“go data 0123456789ab”'), { op: 'data', arg: '0123456789ab' });
+  assert.deepEqual(parseGo('`go migration abc_1`'), { op: 'migration', arg: 'abc_1' });
+  for (const bad of ['"go migration x', 'go migration x"', '“go migration x"', '""go migration x""', '"go migration x" please', '"go migration x y"', '"go migration\n\nx and y"', 'go migration x?', 'go migration', 'go migration a b', 'please go data abc', 'go migrate x', 'go data ' + 'a'.repeat(121), '', 'go\nmigration x', null, 'go data x; rm']) assert.equal(parseGo(bad), null, String(bad));
 });
 
 test('a presented migration block + the typed go records once, with every field; the hook cwd need not be a repo', async (t) => {
@@ -118,15 +123,98 @@ test('dir must be an absolute real top-level directory: relative, a subfolder, a
   }
 });
 
-test('a 301-line migration: present refuses and a hand-written block records nothing', async (t) => {
+test('#1190 a 301-line migration: present builds a summary block the recorder accepts; an all-lines block for it is not what the pipeline builds', async (t) => {
+  // Failure caught: a long migration with no click or go path at all, or a hand-written block that shows other SQL than the file for a long file being accepted.
   const big = `${Array.from({ length: 301 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
   const w = world(t, { sql: big });
   await setup(w);
-  assert.equal(say(w, t, GO, migBlock(w, { sql: big })).record, undefined);
   const gh = { prView: () => ({ headRefOid: w.head }) };
   const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.equal(lines[3], `SQL not shown (302 lines, ${Buffer.byteLength(big)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${w.head}/${FILE}`);
+  assert.ok(!r.output.block.includes('-- line 5'), 'no SQL line is in the block');
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  const full = [...lines.slice(0, 3), '```sql', ...big.trimEnd().split('\n'), '```', ...lines.slice(4)];
+  assert.equal(say(w, t, GO, full).record, undefined);
+});
+
+test('#1495 a short migration holding a character a model cannot re-type (U+2028, NBSP, zero-width) gets the summary layout; present builds it and the recorder accepts it', async (t) => {
+  // Failure caught: the full layout shows such a line, the model re-types U+2028 as a newline and NBSP as a space, and neither the click nor the typed go can ever verify the block.
+  for (const ch of ['\u2028', '\u00a0', '\u3000', '\u200b', '\ufeff']) {
+    const sql = `select regexp_replace(a, '[${ch}]', ' ') from t;\n`;
+    assert.equal(migrationLayout(sql), 'summary', JSON.stringify(ch));
+  }
+  assert.equal(migrationLayout("select 'tab\there';\n-- plain ascii only\n"), 'full');
+  const odd = 'select regexp_replace(a, \'[\u2028\u00a0]\', \' \') from t;\n';
+  const w = world(t, { sql: odd });
+  await setup(w);
+  const gh = { prView: () => ({ headRefOid: w.head }) };
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'odd'], { ...w.ownerCtx, cwd: w.repo.dir, gh });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.equal(lines[3], `SQL not shown (1 lines, ${Buffer.byteLength(odd)} bytes; holds characters that cannot be re-typed): https://github.com/acme/widgets/blob/${w.head}/${FILE}`);
+  assert.ok(!r.output.block.includes('\u2028'), 'the unusual character is not in the block');
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+});
+
+test('R1-B8: a statement-heavy summary block lists counts per kind (flags kept) and verifies; a full-layout block still lists every statement', async (t) => {
+  // Failure caught: a bulk migration (thousands of statements) whose Statements line is one entry per statement, so the block is too long to show or to click (the 64 KiB ask limit).
+  const bulk = `${Array.from({ length: 4000 }, (_, i) => `insert into t values (${i});`).join('\n')}\nupdate t set a = 1;\ndelete from t;\n`;
+  const w = world(t, { sql: bulk });
+  await setup(w);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'bulk'], { ...w.ownerCtx, cwd: w.repo.dir, gh: { prView: () => ({ headRefOid: w.head }) } });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.output));
+  assert.equal(r.output.layout, 'summary');
+  const lines = r.output.block.split('\n');
+  assert.equal(lines.length, 7);
+  assert.match(lines[2], /^Statements: INSERT x4000, UPDATE, DELETE {3}⚠ /);
+  assert.ok(r.output.block.length < 2000, `the block is short (${r.output.block.length})`);
+  assert.ok(say(w, t, GO, lines).record, 'what present prints is what the recorder accepts');
+  // the full layout is unchanged: one entry per statement
+  const few = world(t, { sql: 'insert into t values (1);\ninsert into t values (2);\n' });
+  await setup(few);
+  assert.ok(migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' }).includes('Statements: INSERT, INSERT'));
+  assert.ok(say(few, t, GO, migBlock(few, { sql: 'insert into t values (1);\ninsert into t values (2);\n' })).record);
+});
+
+test('#1190 summary layout: a short file dressed as a summary, a hash that is not the file at its head, a data block and a 1 MiB+ file all record nothing', async (t) => {
+  // Failure caught: hiding a short file's SQL behind the summary layout; approving one file and applying another (a byte changed after the go); a data fix with no SQL shown; an unbounded file.
+  const big = `${Array.from({ length: 305 }, (_, i) => `-- line ${i}`).join('\n')}\nselect 1;\n`;
+  const w = world(t, { sql: big });
+  await setup(w);
+  assert.ok(say(w, t, GO, migBlock(w, { sql: big })).record);
+  const short = world(t, { sql: SQL });
+  await setup(short);
+  const hidden = migBlock(short).filter((l) => l !== '```sql' && l !== SQL.trimEnd() && l !== '```');
+  hidden.splice(3, 0, `SQL not shown (1 lines, ${Buffer.byteLength(SQL)} bytes; over 300 lines): https://github.com/acme/widgets/blob/${short.head}/${FILE}`);
+  assert.equal(hidden.length, 7);
+  assert.equal(say(short, t, GO, hidden).record, undefined);
+  const b = world(t, { sql: `${big}-- one more byte\n` });
+  await setup(b);
+  assert.equal(say(b, t, GO, migBlock(b, { sql: big })).record, undefined, 'the block binds file A, the file at that head is B');
+  const data = dataBlock(w);
+  const dataSummary = [...data.slice(0, 3), 'SQL not shown (1 lines, 30 bytes; over 300 lines): https://github.com/acme/widgets/blob/x', ...data.slice(6)];
+  assert.equal(say(w, t, `go data ${sha256Of(dataSql).slice(0, 12)}`, dataSummary).record, undefined);
+  const huge = `${'-- padding line of text\n'.repeat(45000)}select 1;\n`;
+  assert.ok(Buffer.byteLength(huge) > 1024 * 1024);
+  assert.match(migrationSqlProblem(huge), /1 MiB/);
+  const h = world(t, { sql: huge });
+  await setup(h);
+  assert.equal(say(h, t, GO, migBlock(h, { sql: huge })).record, undefined);
+  const r = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'huge'], { ...h.ownerCtx, cwd: h.repo.dir, gh: { prView: () => ({ headRefOid: h.head }) } });
   assert.equal(r.exitCode, 1);
-  assert.match(r.output.message, /too long to show in full/);
+  assert.match(r.output.message, /1 MiB/);
+  const noOrigin = world(t, { sql: big });
+  noOrigin.repo.git(['remote', 'remove', 'origin']);
+  await setup(noOrigin);
+  const r2 = await run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'big'], { ...noOrigin.ownerCtx, cwd: noOrigin.repo.dir, gh: { prView: () => ({ headRefOid: noOrigin.head }) } });
+  assert.equal(r2.exitCode, 1);
+  assert.match(r2.output.message, /no origin remote/);
 });
 
 test('not the owner: a subagent, a queued prompt (with its nudge), a synthetic entry, a prompt over the cap', async (t) => {
@@ -196,6 +284,50 @@ test('present: refuses a dirty file, a CRLF file, a 61-line data fix, trailing w
   await assert.rejects(() => run(['present', '--op', 'data', '--project', REF, '--summary', 'a\nb', '--sql-file', sqlFile], ctx()), UsageError);
 });
 
+test('present: refuses a migration with transaction control in the middle (R1-B5 check at presentation), and a file over 300 lines whose name apply cannot record (R2-B8)', async (t) => {
+  // Failure caught: the owner asked for a go on a file whose mid-file COMMIT keeps half the change, or on a long file named with a hyphen that no apply path accepts (a go that can never be spent).
+  const present = async (file, sql, platform = 'linux') => {
+    const w = world(t, { file, sql });
+    await setup(w);
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', file, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, platform, gh: { prView: () => ({ headRefOid: w.head }) } });
+  };
+  const mid = await present(FILE, 'update t set a = 1;\ncommit;\nalter table t add column c int;\n');
+  assert.equal(mid.exitCode, 1);
+  assert.match(mid.output.message, /ends the transaction before the last statement/);
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\n`;
+  const hyphen = await present('supabase/migrations/20261117000000_add-index.sql', long);
+  assert.equal(hyphen.exitCode, 1);
+  assert.equal(hyphen.output.reason, 'migration-name');
+  const fine = await present(FILE, long);
+  assert.equal(fine.exitCode, 0, JSON.stringify(fine.output));
+  assert.equal(fine.output.layout, 'summary');
+  const shortHyphen = await present('supabase/migrations/20261117000000_add-index.sql', SQL);
+  assert.equal(shortHyphen.exitCode, 0, 'a short file keeps the apply_migration fallback');
+  // R3-F1: on Windows apply refuses a long file, so no go is asked for it; a short one still is
+  const win = await present(FILE, long, 'win32');
+  assert.equal(win.exitCode, 1);
+  assert.equal(win.output.reason, 'windows');
+  assert.equal((await present(FILE, SQL, 'win32')).exitCode, 0, 'a short file is applied by apply_migration, not apply');
+});
+
+test('#1199: present refuses a migration with a statement that cannot run in a transaction block, in either layout, so no go is asked that apply would refuse; the same word in a function body is not refused', async (t) => {
+  // Failure caught: the owner asked for (and typing) a go on a CREATE INDEX CONCURRENTLY file that `live-db apply` then refuses, or a long file of the same kind that only apply can run.
+  const present = async (sql) => {
+    const w = world(t, { file: FILE, sql });
+    await setup(w);
+    return run(['present', '--op', 'migration', '--pr', '5', '--file', FILE, '--project', REF, '--summary', 'adds c'], { ...w.ownerCtx, cwd: w.repo.dir, platform: 'linux', gh: { prView: () => ({ headRefOid: w.head }) } });
+  };
+  const idx = await present('create index concurrently i on t (c);\n');
+  assert.equal(idx.exitCode, 1);
+  assert.match(idx.output.message, /CREATE INDEX CONCURRENTLY/);
+  const long = `${Array.from({ length: 310 }, (_, i) => `insert into t values (${i});`).join('\n')}\nvacuum t;\n`;
+  const summary = await present(long);
+  assert.equal(summary.exitCode, 1);
+  assert.match(summary.output.message, /VACUUM/);
+  const fine = await present('create function f() returns void language plpgsql as $$ begin execute \'VACUUM t\'; end $$;\n');
+  assert.equal(fine.exitCode, 0, JSON.stringify(fine.output));
+});
+
 test('SQL the block could not show in full is refused: an indented closing fence, control characters, bidi controls', () => {
   const bad = ['a;\n  ```\n[x]: <> (hidden)\nb;', 'a;\n```\nb;', 'a;\n\t```sql\nb;', 'a;\u001b[2Kb;', 'a;\u0008b;', 'a;\u007fb;', 'a;\u0085b;', 'a;\u009bb;', 'a;\u202eb;', 'a;\u2066b;', 'a;\u2069b;', 'a;\u000cb;'];
   for (const q of bad) {
@@ -206,6 +338,31 @@ test('SQL the block could not show in full is refused: an indented closing fence
     assert.equal(migrationSqlProblem(q), null, q);
     assert.ok(canonicalDataSql(q).sql, q);
   }
+});
+
+test('#1499 data SQL holding an interior character a model cannot re-type is refused with a reason that names that character; plain SQL still passes', () => {
+  // failure caught: present returned a block the model re-typed with a plain space, so the owner was asked for a go that verifyBlock could never match
+  for (const [ch, hex, dec] of [['\u00a0', '00A0', 160], ['\u2028', '2028', 8232], ['\u2029', '2029', 8233], ['\u3000', '3000', 12288], ['\u200b', '200B', 8203], ['\u200d', '200D', 8205], ['\u2060', '2060', 8288], ['\ufeff', 'FEFF', 65279]]) {
+    const r = canonicalDataSql(`select 1;\nupdate t set a = replace(a, '${ch}', ' ') where id = 1;`);
+    assert.equal(r.sql, undefined, `U+${hex}`);
+    assert.match(r.problem, new RegExp(`line 2 .*U\\+${hex}, a character that cannot be re-typed.*chr\\(${dec}\\)`), `U+${hex}: ${r.problem}`);
+  }
+  const ascii = "update t set a = replace(a, chr(160), ' ') where id = 1;";
+  assert.equal(canonicalDataSql(ascii).sql, ascii);
+});
+
+test('#1500 #1516 data SQL or a short migration holding a soft hyphen, direction mark, invisible operator, U+180E or variation selector is refused / summarised like NBSP', () => {
+  // failure caught: a data fix with a pasted soft hyphen gets a go dialog that can never be recorded (the model drops the character while re-typing it)
+  for (const [ch, hex, dec] of [['\u00ad', '00AD', 173], ['\u200e', '200E', 8206], ['\u2061', '2061', 8289], ['\u180e', '180E', 6158], ['\ufe0f', 'FE0F', 65039]]) {
+    const r = canonicalDataSql(`select 1;\nupdate t set a = replace(a, '${ch}', ' ') where id = 1;`);
+    assert.equal(r.sql, undefined, `U+${hex}`);
+    assert.match(r.problem, new RegExp(`line 2 .*U\\+${hex}, a character that cannot be re-typed.*invisible format character.*chr\\(${dec}\\)`), `U+${hex}: ${r.problem}`);
+    assert.equal(migrationLayout(`select regexp_replace(a, '[${ch}]', ' ') from t;\n`), 'summary', `layout U+${hex}`);
+  }
+  // above U+FFFF the advised Postgres escape is \U with eight hex digits, not \u
+  const supp = canonicalDataSql("select 1;\nselect '\u{e0100}';");
+  assert.match(supp.problem, /U\+E0100.*E'\\U000e0100'.*chr\(917760\)/);
+  assert.equal(canonicalDataSql("\ufeffselect 'ünï ✓';").sql, "select 'ünï ✓';", 'one leading BOM is still stripped');
 });
 
 test('a summary that could hide or reorder text on screen is refused: DEL, C1 controls, bidi controls', () => {
@@ -291,6 +448,9 @@ test('a block shown only in a turn a task notice started is no reply: the typed 
   await setup(w);
   const { out, transcript } = goAfter(w, t, goData(dataSql), [notice(), textOf(dataBlock(w).join('\n'))]);
   assert.equal(out?.record, undefined);
+  // Failure caught: the refusal said only "the reply does not end with a block", so Claude re-presented the block in the same kind of turn and was refused again.
+  assert.match(out?.reason ?? '', /only a block in Claude's reply to the owner's own message is read/);
+  assert.match(out.reason, /task notification|background notice|hand-back/i);
   assert.deepEqual(lastReply(transcript, { prompt: goData(dataSql), skipSynthetic: true }), { text: '', promoted: false });
 });
 

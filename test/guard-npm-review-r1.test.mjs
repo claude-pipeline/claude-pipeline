@@ -263,6 +263,24 @@ test('R1-S1b a node_modules/.bin/node in the directory the command runs in shado
   }
 });
 
+// (#1042 R2-B1 / R2-F1) a runner's --logs-dir / --cache-dir / --store-dir is read both as taking a value and as a flag. The reading where it is a flag judged `NAME args` as a bare command: the bin lookup (and the --prefix directory) was lost
+test('#1042 R2-B1 npx --store-dir NAME args: the reading where the option is a flag still looks NAME up in node_modules/.bin (and under --prefix), in both guards', () => {
+  const inCwd = (g) => ({ 'package.json': pkg({}), 'node_modules/.bin/tool': sh(g.bad) });
+  const inSub = (g) => ({ 'sub/package.json': pkg({}), 'sub/node_modules/.bin/tool': sh(g.bad) });
+  for (const cmd of ['npx --store-dir tool preview', 'npx --cache-dir tool preview', 'npx --logs-dir tool preview', 'npm exec --store-dir tool preview', 'npx --logs-dir /tmp/l --store-dir tool preview']) denied(cmd, inCwd);
+  for (const cmd of ['npx --prefix sub --store-dir tool preview', 'npm exec --prefix sub --store-dir tool preview', 'npx --store-dir --prefix sub tool preview']) denied(cmd, inSub);
+  // the directory only known at run time is still refused (a guarded operation in the line), now with the option after it
+  for (const [n, g] of Object.entries(G)) {
+    const v = g.run(`npx --prefix $D --store-dir tool preview; echo ${g.bad}`, { 'sub/package.json': pkg({}), 'sub/node_modules/.bin/tool': sh('echo hi') });
+    assert.equal(v.decision, 'deny', `${n}: --prefix $D --store-dir NAME`);
+    assert.match(v.reason, /run time/, n);
+  }
+  // twins: harmless bins, the value form, a tool that is not installed
+  const fine = () => ({ 'package.json': pkg({}), 'node_modules/.bin/tool': sh('echo hi'), 'sub/package.json': pkg({}), 'sub/node_modules/.bin/tool': sh('echo hi') });
+  for (const cmd of ['npx --store-dir tool preview', 'npx --prefix sub --store-dir tool preview', 'npx --store-dir /tmp/s tool preview', 'npx --prefix sub --store-dir /tmp/s tool']) allowed(cmd, fine);
+  allowed('npx --store-dir /tmp/s tool preview', (g) => ({ 'package.json': pkg({}), 'node_modules/.bin/other': sh(g.bad) }));
+});
+
 // ---- R1-B6 follow-up: a runner directory only known at run time (controller's probe) ---------------------------------------------
 test('R1-B6b npx / npm exec --prefix $D tool: the bin directory is only known at run time, refused when the line mentions a guarded operation (as for bash $D/tool)', () => {
   const tree = () => ({ 'sub/package.json': pkg({}), 'sub/node_modules/.bin/tool': sh('echo hi') });
