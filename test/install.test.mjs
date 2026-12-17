@@ -2438,7 +2438,8 @@ test('#1525 cleanup: the scan is asked only when it can change an answer; a fold
 });
 
 // R1-B5 / R2-B4: failure caught = the retirement marker written THROUGH a link planted at `.retired`, truncating an unrelated file (the folder name is ours, the target is not).
-test('#1525 a link at .retired is replaced, never written through: the target keeps its contents and the folder still gets its clock', () => {
+// R7-B1: any link inside a folder makes it ineligible, so a link at `.retired` is kept with a warning (never marked, never read for its date) instead of being replaced.
+test('#1525 a link at .retired is never written through: the target keeps its contents, the folder is kept with a warning, and a garbled marker still gets its clock', () => {
   if (process.platform === 'win32') return; // file links need a privilege there
   const h = versionsHome({ linked: null, garbled: null }, { mtimeAgo: { linked: 4 * DAY_MS } });
   const victim = join(h.home, 'victim.txt');
@@ -2446,13 +2447,13 @@ test('#1525 a link at .retired is replaced, never written through: the target ke
   symlinkSync(victim, join(h.root, 'linked', '.retired'));
   writeFileSync(join(h.root, 'garbled', '.retired'), 'not a date\n');
   const r = cleanupVersions(h.home, { scan: () => [] });
-  assert.deepEqual(r.warnings, []);
+  assert.equal(r.warnings.length, 1, 'one warning, for the linked folder');
+  assert.ok(r.warnings[0].includes(join(h.root, 'linked')));
   assert.equal(readFileSync(victim, 'utf8'), 'precious\n', 'the file the link led to is untouched');
-  for (const name of ['linked', 'garbled']) {
-    const mark = join(h.root, name, '.retired');
-    assert.equal(lstatSync(mark).isFile(), true, `${name}: a regular marker now`);
-    assert.ok(Number.isFinite(Date.parse(readFileSync(mark, 'utf8').trim())), `${name}: with a date`);
-  }
+  assert.equal(lstatSync(join(h.root, 'linked', '.retired')).isSymbolicLink(), true, 'the link is left as it was');
+  const mark = join(h.root, 'garbled', '.retired');
+  assert.equal(lstatSync(mark).isFile(), true, 'garbled: a regular marker now');
+  assert.ok(Number.isFinite(Date.parse(readFileSync(mark, 'utf8').trim())), 'garbled: with a date');
   const fresh = join(h.root, 'cur');
   rmSync(join(fresh, '.retired'), { force: true });
   symlinkSync(victim, join(fresh, '.retired'));

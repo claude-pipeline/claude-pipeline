@@ -935,17 +935,53 @@ export function markRetired(dir, now = new Date()) {
 // Is the folder exactly what its own INSTALLED.json lists: no file besides the manifest and our marker that it does not list, no listed file changed or missing? A restored backup
 // carries the right `folder` name too, so only its contents tell it from the folder we made; one with the owner's notes in it is never ours to remove (R5-B2).
 function matchesOwnManifest(dir, manifest) {
+  if (manifest.folder !== path.basename(dir)) return false;
   const listed = new Map();
   for (const [rel, sha] of Object.entries(manifest.files ?? {})) {
-    if (!rel.startsWith('pipeline/')) continue;
     if (!safeManifestKey(rel)) return false; // a key like pipeline/../x would make the hash below read a file outside the folder (R6-B2)
+    if (!rel.startsWith('pipeline/')) continue;
     listed.set(rel.slice('pipeline/'.length), sha);
   }
-  let whole = true;
-  // No test/ or node_modules exclusion here: the owner's file in either is still the owner's, so it makes the folder "not intact" (R6-B1). Only the macOS noise file is ignored.
-  const onDisk = walkFiles(dir, { exclude: new Set(['.DS_Store']), topLevel: new Set(), onError: () => { whole = false; } }).filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
-  if (!whole || onDisk.some((r) => !listed.has(r))) return false;
-  try { return [...listed].every(([r, sha]) => sha256File(path.join(dir, ...r.split('/'))) === sha); } catch { return false; }
+  const onDisk = walkWithoutLinks(dir);
+  if (!onDisk) return false;
+  const walked = onDisk.filter((r) => r !== 'INSTALLED.json' && r !== RETIRED_MARK);
+  if (walked.length !== listed.size || walked.some((r) => !listed.has(r))) return false;
+  try { return [...listed].every(([r, sha]) => hashRegularFileInside(dir, r) === sha); } catch { return false; }
+}
+
+// Relative POSIX paths of every file under `dir`, or null when anything in it is not a plain file or directory (R7-B1): a symlink, a junction (to a directory or to nothing) or a special file
+// is the owner's, or a way out of the folder, and the folder is then not ours to remove. Every entry is judged by lstat, never followed. No test/ or node_modules exclusion: the owner's file in
+// either is still the owner's (R6-B1). Only a regular macOS noise file is ignored. A directory that cannot be listed counts as not whole.
+function walkWithoutLinks(dir) {
+  const out = [];
+  const visit = (abs, rel) => {
+    let entries;
+    try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { return false; }
+    for (const e of entries) {
+      const childAbs = path.join(abs, e.name);
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      let st;
+      try { st = fs.lstatSync(childAbs); } catch { return false; }
+      if (st.isDirectory()) { if (!visit(childAbs, childRel)) return false; continue; }
+      if (!st.isFile()) return false;
+      if (e.name !== '.DS_Store') out.push(childRel);
+    }
+    return true;
+  };
+  if (!visit(dir, '')) return null;
+  return out;
+}
+
+// sha256 of the file at `rel` (POSIX, relative to `dir`), reached by lstat on every component: a link anywhere on the way, or a last component that is not a regular file, throws (R7-B2).
+function hashRegularFileInside(dir, rel) {
+  const parts = rel.split('/');
+  let cur = dir;
+  parts.forEach((p, i) => {
+    cur = path.join(cur, p);
+    const st = fs.lstatSync(cur);
+    if (i < parts.length - 1 ? !st.isDirectory() : !st.isFile()) throw new Error(`${cur} is not a plain ${i < parts.length - 1 ? 'directory' : 'file'}`);
+  });
+  return sha256File(cur);
 }
 
 // Every version folder that is NOT the current one: [{ dir, name, retiredAt (ms), marked, intact }]. Only a real directory whose INSTALLED.json records its own folder name counts as
