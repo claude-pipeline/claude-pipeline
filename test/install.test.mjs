@@ -2666,6 +2666,68 @@ for (const rel of ['test/notes.txt', 'node_modules/notes.txt']) {
   });
 }
 
+// An old, intact version folder marked as retired 10 days ago (so only its contents check stands between it and removal), plus the current one.
+function retiredOldFolder() {
+  const home = newHome();
+  assert.equal(install(home, ['--json']).status, 0);
+  const src = copyFixture();
+  writeFileSync(join(src, 'pipeline', 'newer.txt'), 'x\n');
+  assert.equal(install(home, ['--json'], { source: src }).status, 0);
+  const current = realpathSync(join(home, 'pipeline'));
+  const oldName = readdirSync(join(home, 'pipeline-versions')).find((n) => join(home, 'pipeline-versions', n) !== current);
+  const old = join(home, 'pipeline-versions', oldName);
+  writeFileSync(join(old, '.retired'), `${new Date(Date.now() - 10 * DAY_MS).toISOString()}\n`);
+  return { home, old };
+}
+const cleanLater = (home) => cleanupVersions(home, { scan: () => [], now: Date.now() + 10 * DAY_MS });
+
+// R7-B1: failure caught = the contents check skipping a link to a directory (or a dangling link) inside the folder, so the owner's link, and with it a way to their directory, looked like nothing and the folder was deleted.
+for (const [what, make] of [
+  ['a link to a directory', (old) => { const t = scratch('cp-linked'); writeFileSync(join(t, 'mine.txt'), 'mine\n'); symlinkSync(t, join(old, 'owner-dir'), linkKind); }],
+  ['a link to nothing', (old) => { symlinkSync(join(scratch('cp-linked'), 'gone'), join(old, 'owner-dangling'), 'file'); }],
+]) {
+  test(`#1525 a retired folder that holds ${what} anywhere in it is kept with a warning, never removed`, { skip: what === 'a link to nothing' && process.platform === 'win32' }, () => {
+    const { home, old } = retiredOldFolder();
+    mkdirSync(join(old, 'sub'), { recursive: true }); // one level down too: the walk goes through every directory
+    make(join(old, 'sub'));
+    const c = cleanLater(home);
+    assert.deepEqual(c.removed, [], 'not removed');
+    assert.equal(existsSync(old), true);
+    assert.equal(c.warnings.length, 1, 'with a warning');
+    assert.ok(c.warnings[0].includes(old), 'naming the folder');
+    const u = install(home, ['--uninstall', '--json']);
+    assert.equal(u.status, 0, u.stderr + u.stdout);
+    assert.equal(existsSync(old), true, 'and the uninstall leaves it');
+  });
+}
+
+// R7-B2: failure caught = a listed file (or a directory above one) replaced by a link to an identical copy elsewhere: the hash followed the link, matched, and the folder went.
+for (const [what, relink] of [
+  ['a listed file', (old) => {
+    const f = join(old, 'hooks', 'guard-git.mjs');
+    const keep = join(scratch('cp-linked'), 'guard-git.mjs');
+    cpSync(f, keep);
+    rmSync(f);
+    symlinkSync(keep, f, 'file');
+  }],
+  ['a directory above listed files', (old) => {
+    const d = join(old, 'hooks');
+    const keep = join(scratch('cp-linked'), 'hooks');
+    cpSync(d, keep, { recursive: true });
+    rmSync(d, { recursive: true });
+    symlinkSync(keep, d, linkKind);
+  }],
+]) {
+  test(`#1525 a retired folder where ${what} is reached through a link is kept: the comparison never follows a link`, { skip: what === 'a listed file' && process.platform === 'win32' }, () => {
+    const { home, old } = retiredOldFolder();
+    relink(old);
+    const c = cleanLater(home);
+    assert.deepEqual(c.removed, [], 'not removed');
+    assert.equal(existsSync(old), true);
+    assert.equal(c.warnings.length, 1, 'with a warning');
+  });
+}
+
 // R1-B6: failure caught = a failed backup of the old directory AFTER the switch deleting the folder <home>/pipeline now points at (a dangling link: every hook loader denies).
 test('#1525 an install over an edited old pipeline/ whose backup cannot be written leaves the old directory in place, not a dangling link', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
   const home = newHome();
