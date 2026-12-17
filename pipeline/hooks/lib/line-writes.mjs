@@ -458,16 +458,18 @@ const urlBase = (u) => u.replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').p
 function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   const args = cmd.argv.slice(1);
   const unknown = (dest, extra = {}) => ({ idx, dest, items: UNKNOWN, ...extra });
-  if (COPY_STRICT[name] || COPY_VALUE[name] || (name === 'git' && gitSub(args) === 'mv')) {
+  const strictOpts = Object.hasOwn(COPY_STRICT, name) ? COPY_STRICT[name] : undefined; // (own keys only: a command named constructor / __proto__ is no copier)
+  const valueOpts = Object.hasOwn(COPY_VALUE, name) ? COPY_VALUE[name] : undefined;
+  if (strictOpts || valueOpts || (name === 'git' && gitSub(args) === 'mv')) {
     const mv = name === 'git'; // git mv SRC DST: the words after the real subcommand
     let pos;
     let opts;
-    if (COPY_STRICT[name]) {
-      const r = getoptStrict(args, COPY_STRICT[name]);
+    if (strictOpts) {
+      const r = getoptStrict(args, strictOpts);
       if (r.bad) return null; // (an option we cannot place may have shifted the operands)
       ({ pos, opts } = r);
     } else {
-      const [sv, lv] = mv ? ['', []] : COPY_VALUE[name];
+      const [sv, lv] = mv ? ['', []] : valueOpts;
       ({ pos, opts } = getopt(mv ? args.slice(gitSubAt(args) + 1) : args, sv, lv));
     }
     if (mv) { // git -C d mv a b moves inside d (the words are read there); --work-tree / --git-dir / -c / a repeated -C: not placed
@@ -788,7 +790,7 @@ function ghPure(args, envKeys = []) {
     }
     return true;
   }
-  const subs = GH_READ[sub];
+  const subs = Object.hasOwn(GH_READ, sub) ? GH_READ[sub] : undefined; // (own keys only: `gh constructor x` / `gh __proto__ x` are not reads)
   if (!subs) return false;
   if (!subs.length) return true;
   const verb = rest.find((a) => !a.startsWith('-'));
@@ -1229,7 +1231,7 @@ export function writesOf(cmds, io = {}) {
     const here = { readProgram: io.readProgram ? (word) => io.readProgram(word, idx) : null, gitCfg }; // (an awk program file is read where this command runs)
     const mine = argRecords(cmd, name, idx, lineEnv, here);
     if (mine) recs.push(...mine);
-    const inline = INLINE_RUNNERS[name];
+    const inline = Object.hasOwn(INLINE_RUNNERS, name) ? INLINE_RUNNERS[name] : undefined; // (own keys only: a command named constructor / __proto__ is no runner)
     if (inline) {
       const at = cmd.argv.findIndex((a, i) => i > 0 && inline.test(a));
       if (at > 0) {

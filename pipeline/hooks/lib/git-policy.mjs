@@ -1449,7 +1449,7 @@ function earlierWrittenTexts(ctx, abs) {
 }
 
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
-  if (!(TEXT_VERBS[group] ?? []).includes(verb)) return null;
+  if (!(Object.hasOwn(TEXT_VERBS, group) && TEXT_VERBS[group].includes(verb))) return null;
   // (Phase 3b, Fable attacker pass: the pipeline's comments are the agent login's own, so `--edit-last` / `--delete-last` may blank or delete the
   // run record, which P merge then reads as "no record": an ordinary run, no owner "merge" needed for a resumed one. COMMENT_EDIT_DENIED.)
   if (verb === 'comment' && rest.some((w) => /^--(?:edit-last|delete-last)(?:=|$)/.test(w))) return deny(COMMENT_EDIT_DENIED);
