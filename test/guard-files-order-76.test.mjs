@@ -336,6 +336,14 @@ deny('previous=report; for stage in build test; do if true; then case $stage in\
 deny('previous=report; for stage in build test; do time -p if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
 deny('previous=report; for stage in build test; do if { true; } then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
 allow('dest=report; for stage in build test; do rg -l ${pat} if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// Failure caught (#1604): inside `$(…)` the case reader still took a keyword chain only after a separator and `time` without options, so a real `case` after `time -p if` or after a closing word (`fi`, `esac`, `done`) opened no case: the first
+// pattern's `)` closed the `$(` early, a later `done)` label landed at the loop's own level, the loop scan ended there and the name carried across passes (`previous`) was missed (a line that should be refused was allowed).
+deny('previous=report; for stage in build test; do x=$(time -p if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do x=$(if true; then :; fi if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do x=$(case $stage in b) :;; esac if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do x=$(while false; do :; done if case $stage in a) :;;\ndone) :;; esac; then :; fi); cp result "$previous"; previous=$stage; done');
+// ... while a `}` that ends `${pat}` is no closing word inside `$(…)` either: `rg -l ${pat} if case notes` opens no case.
+allow('dest=report; for stage in build test; do x=$(rg -l ${pat} if case notes); echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
 // next comment opened a quote, the loop's `done` was missed and the harmless copy after the loop was refused. A keyword chain after that comment's newline is command position, as after a `;`.
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n if case $stage in item)# don\'t expand this\n echo ok;; esac; then :; fi); done; dest=$stage; cp result "$dest"');
