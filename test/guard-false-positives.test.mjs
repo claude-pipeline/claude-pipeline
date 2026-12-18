@@ -548,8 +548,15 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
   for (const cmd of ['while read f; do ps -p $f; done < list | sort --compress-program=sh -S 1k', 'while read f; do ps -p $f | sort --com sh -S 1k; done < list', 'while read f; do ps -p $f; done < list | sort -S 1k --co=sh']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
+  // (#1522 R1-B1) failure caught = a stage piped after `done` was checked only against the loop's LAST pipeline, so a body that hands the value
+  // to a printer (`cat "$f"`) fed the compressor (or a shell) unseen
+  for (const cmd of ['while read f; do cat "$f"; done < list | sort --compress-program=gzip -S 1k', 'while read f; do cat "$f"; grep -c x y; done < list | sh', 'for x in a b; do while read f; do cat "$f"; done < $x; done | sort --co=sh']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
   // (plain sort options still leave the value as data)
-  assert.equal(gitOf('while read f; do ps -p $f; done < list | sort -u -S 1k').decision, 'allow');
+  for (const cmd of ['while read f; do ps -p $f; done < list | sort -u -S 1k', 'while read f; do cat "$f"; done < list | sort -u | head -5']) {
+    assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
+  }
 });
 
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {

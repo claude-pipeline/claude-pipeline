@@ -3307,8 +3307,13 @@ function unsureVarReachingCommand(cmds, ctx) {
   // pipelines: runs of commands joined by | (command-substitution bodies are commands of their own in this list)
   const groups = [];
   for (const [i, c] of cmds.entries()) {
-    if (i > 0 && c.sep === '|' && groups.length) groups[groups.length - 1].push(c);
-    else groups.push([c]);
+    if (i > 0 && c.sep === '|' && groups.length) {
+      const g = groups[groups.length - 1];
+      // (#1522 R1-B1: a stage piped after `done` reads what the WHOLE loop prints, not only its last pipeline: `while read f; do cat "$f"; done < l | sort --co=sh`)
+      const closed = (cmds[i - 1].loops ?? []).filter((l) => !(c.loops ?? []).includes(l));
+      if (closed.length) for (const d of cmds.slice(0, i)) if (!g.includes(d) && (d.loops ?? []).some((l) => closed.includes(l))) g.push(d);
+      g.push(c);
+    } else groups.push([c]);
   }
   for (const g of groups) {
     const live = g.filter((c) => c.argv.length);
