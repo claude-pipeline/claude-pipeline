@@ -550,13 +550,16 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
   }
   // (#1522 R1-B1) failure caught = a stage piped after `done` was checked only against the loop's LAST pipeline, so a body that hands the value
   // to a printer (`cat "$f"`) fed the compressor (or a shell) unseen
-  for (const cmd of ['while read f; do cat "$f"; done < list | sort --compress-program=gzip -S 1k', 'while read f; do cat "$f"; grep -c x y; done < list | sh', 'for x in a b; do while read f; do cat "$f"; done < $x; done | sort --co=sh']) {
+  // (R3-B1: an xargs stage the parser unwrapped to the launched command; R3-B2: an interpreter that reads its program from stdin)
+  for (const cmd of ['while read f; do cat "$f"; done < list | sort --compress-program=gzip -S 1k', 'while read f; do cat "$f"; grep -c x y; done < list | sh', 'for x in a b; do while read f; do cat "$f"; done < $x; done | sort --co=sh',
+    'while read f; do cat "$f"; done < manifests | xargs rm --', 'while read f; do cat "$f"; done < fragments | python3 -', 'while read f; do cat "$f"; done < fragments | node']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
   // (plain sort options still leave the value as data)
   // (R2-B1 / R2-B2: failure caught = the body was checked against any later stage, so a git command in the body, or a count summed by a literal awk program, refused the line)
   for (const cmd of ['while read f; do ps -p $f; done < list | sort -u -S 1k', 'while read f; do cat "$f"; done < list | sort -u | head -5',
-    'while read f; do git rev-parse --short HEAD; cat "$f"; done < list | sort -u', `while read f; do wc -l < "$f"; done < files | awk '{s+=$1} END {print s}'`]) {
+    'while read f; do git rev-parse --short HEAD; cat "$f"; done < list | sort -u', `while read f; do wc -l < "$f"; done < files | awk '{s+=$1} END {print s}'`,
+    'while read f; do wc -l < "$f"; done < files | python3 sum.py']) {
     assert.equal(gitOf(cmd).decision, 'allow', `${cmd}: ${gitOf(cmd).reason}`);
   }
 });
