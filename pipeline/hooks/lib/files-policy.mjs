@@ -3971,7 +3971,7 @@ function quoteLevels(text, literal) {
     if (kind === '"' || kind === '<<') continue;
     // (#1433: an unquoted `<(…)` / `>(…)` opens no quoting level (its loops and `done`s count as the base counted them), but its closing `)` sets `closed`, so a `#` glued after it is one word, not a comment: `echo <(echo ok)#123`.
     // #1440 R1-F1: inside it a `)` closes it only at paren depth 0 and outside a `case … esac` (a case pattern's `)` is no closer); `ps` holds [paren depth, open cases, stack depth it was opened at])
-    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); i++; continue; }
+    if ((ch === '<' || ch === '>') && text[i + 1] === '(') { ps.push([0, 0, stack.length]); level[i + 1] = level[i]; i++; continue; } // (R3-B1: the `(` keeps its opener's level, as the `$(` branch sets it)
     // (#1487 pre-R4: `$[ … ]` and `${ … }` read `<<` as a shift or subscript, not a here-document: `$[1<<2]`, `${a[1<<2]}`. A `<<` misread as one must never drop a real loop (the unterminated body that follows would mark every later loop as printed text), see `literal`)
     const sb = subs.at(-1);
     if (sb && sb[0] === stack.length) { if (ch === sb[1]) { if (--sb[2] === 0) subs.pop(); } else if (ch === (sb[1] === ']' ? '[' : '{')) sb[2]++; }

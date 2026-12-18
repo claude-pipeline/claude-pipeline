@@ -238,6 +238,8 @@ deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run
 deny('for stage in build test; do echo \'arr=(\'; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do echo "arr=("; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do # arr=(\ncase $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// (R3-B1: the `(` of `<(` had no level of its own, so it was skipped as another quoting level and the outer `arr=(` made the real case an array word)
+deny('for stage in build test; do arr=(<(case $stage in\ndone) echo ok;;\nesac)); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
 allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
 allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
