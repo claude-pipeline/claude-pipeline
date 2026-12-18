@@ -2713,8 +2713,7 @@ function implicitStartupVerdict(st, ctx, cmd, dir) {
   const rec = { kind: 'shell', file: st.file, startup: true };
   const fresh = {
     ...ctx, typedLine: false, ignoreUnmodelled: true, fullText: '', vars, unsureVars: unsure, tainted: new Set(ctx.tainted), aliasUnsure: new Set(ctx.aliasUnsure),
-    // (#1581: a null prototype, so `gh constructor x` / `git toString` in the file is no alias lookup hit)
-    gitAliases: Object.assign(Object.create(null), ctx.gitAliases), ghAliases: Object.assign(Object.create(null), ctx.ghAliases), branches: new Map(ctx.branches),
+    gitAliases: Object.assign(Object.create(null), ctx.gitAliases), ghAliases: Object.assign(Object.create(null), ctx.ghAliases), branches: new Map(ctx.branches), // (no prototype: `gh constructor …` is no alias)
   };
   // the shell starts where the command runs (`cd sub && NVM_DIR=d bash -l`); an unknown directory (null) makes a relative name in the file unknowable
   const key = `${st.file}\u0000${stateFingerprint(fresh, dir, 0)}`;
