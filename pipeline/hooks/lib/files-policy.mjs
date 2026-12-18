@@ -3852,7 +3852,10 @@ const MAX_CARRIED_TOKENS = 20_000;
 const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
 // (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too)
-const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*)case\s`, 'y');
+const PROC_KEYWORDS = String.raw`(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*`;
+const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS})case\s`, 'y');
+// (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does)
+const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}${PROC_KEYWORDS}$`);
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
 // (#1520: a `case` followed by `)` or `|` has no word to test, so it opens no case: in bash and zsh it is a case PATTERN (`case )`, `( case )`, `case | other)`) and as a command a syntax error.
 // `at` is the index just after the word `case`. #1544 R1-B1/B2/F1: likewise an `esac` after a single `|` or an opening `(` closes no case: it is a pattern (`case | esac)`, `( esac )`), and
@@ -3878,7 +3881,7 @@ function quoteLevels(text, literal) {
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
   const caseStep = (i, ch, open) => {
-    const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && /^(?:[ \t]|\\\r?\n)*$/.test(text.slice(commentNl + 1, i));
+    const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && (ch === 'c' ? AFTER_COMMENT_CASE : /^(?:[ \t]|\\\r?\n)*$/).test(text.slice(commentNl + 1, i));
     if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
     return 0;

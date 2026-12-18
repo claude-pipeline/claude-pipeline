@@ -319,7 +319,14 @@ allow('dest=report; for stage in build test; do echo "$dest"; v=$(rg -l if case 
 allow('dest=report; for stage in build test; do echo "$dest"; v=$(grep -l -e then -e do case notes); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(if case $stage in build) :;; esac; then echo ok; fi); echo "$dest"; done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(for y in a; do case $y in a) :;; esac; done); echo "$dest"; done; dest=$stage; cp result "$dest"');
-// Failure caught (#1446): quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
+// Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
+// next comment opened a quote, the loop's `done` was missed and the harmless copy after the loop was refused. A keyword chain after that comment's newline is command position, as after a `;`.
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n if case $stage in item)# don\'t expand this\n echo ok;; esac; then :; fi); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n while case $stage in item)# don\'t expand this\n false;; esac; do :; done); done; dest=$stage; cp result "$dest"');
+// ... while a name really carried across passes after that shape is still seen, and a keyword that is only an argument after the comment still opens no case.
+deny('for stage in build test; do cat <(# note \\\n if case $stage in item)# x\n echo ok;; esac; then :; fi); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do cat <(# note \\\n rg if case $stage); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1446):quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<-\'TEXT\'\n\tit\'s a "quote" and <(\n\tTEXT\ndone; dest=$stage; cp result "$dest"');
