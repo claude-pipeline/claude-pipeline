@@ -2775,7 +2775,8 @@ export function startupFilesOf(cmd, cmds = [], { env = {}, inherited = () => [],
     if (home) rec.home = true;
     out.push(implicit ? { ...rec, implicit: true } : rec);
   };
-  const isHome = (d) => typeof env.HOME === 'string' && env.HOME !== '' && !/[$`~]/.test(d) && d.replace(/\/+$/, '') === env.HOME.replace(/\/+$/, '');
+  // (#1553: a tilde expands only at the start of a word or after `:` / `=`: the `~` inside a Windows 8.3 short name, `C:\Users\RUNNER~1\...`, is part of the real home's own spelling)
+  const isHome = (d) => typeof env.HOME === 'string' && env.HOME !== '' && !/[$`]|^~|[:=]~/.test(d) && d.replace(/\/+$/, '') === env.HOME.replace(/\/+$/, '');
   const values = (n) => startupValues(cmd, cmds, n, env, inherited);
   for (const n of ['BASH_ENV', 'ENV']) for (const v of values(n)) add(v);
   const opts = shell ? startupOptions(argv, cmd.litWords) : { login: false, interactive: false, unknown: false, rc: [] };
