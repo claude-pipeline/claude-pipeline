@@ -2355,6 +2355,7 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `${CLI} agent-log publish --line '- 2026-12-18 · #12 · Let the integer field accept text (integer rules stay) · built'`,
     `${CLI} agent-log publish --line "- 2026-12-18 · #12 · Settings: let Claude close finished issues · built"`,
     `cat ${P} | grep 'let x'`,
+    `tail -n +2 ${P} | grep 'please let me'`, // (`+2` is tail's line number, not a pager startup command: only the pager names run one)
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     // (a `let` right after a quote is no arithmetic word on its own; each row puts a blank before it, as the real line does)

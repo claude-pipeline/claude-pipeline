@@ -2576,7 +2576,7 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
-  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^(?:--(?:pre|pre-glob|pager|preprocessor)(?:=|$)|\+)/.test(w))));
+  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w))));
 function maskQuotedLet(raw, cmds, ctx) {
   if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   let out = '';
