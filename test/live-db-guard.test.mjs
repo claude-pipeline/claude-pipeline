@@ -1964,7 +1964,9 @@ test('#1114: a loop variable as the command head is read as the plain words its 
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
-  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  // forward slashes: `sh` drops the backslashes of an unquoted Windows path (`C:\Users\...` reads as `C:Users...`, a relative file),
+  // so a backslashed target would not be a protected write at all on a Windows runner
+  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x').replaceAll('\\', '/')}\n`);
   const verdict = (command) => {
     const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
     delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
