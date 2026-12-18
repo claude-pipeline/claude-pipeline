@@ -2367,6 +2367,7 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
     `${CLI} agent-log publish --line 'a let x' ${P} && let y=1`, `${CLI} agent-log publish --line 'a let x ${P}`,
     `${CLI} agent-log publish --line 'a let x' _ ${P}`, `${CLI} agent-log publish --line 'a let x' $[1] ${P}`,
     `printf %s 'a let x' ${P}`, `cat ${P} | sh -c 'a let x'`,
+    `less '+!true; let n=1' ${P}`, // (a pager runs a `+` startup command through the shell: it is no read-only lister here)
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
@@ -2375,9 +2376,13 @@ test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CL
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
   for (const cmd of [
     `ruby -W2pe 'gsub(/x*/,"y")' notes.md`, `ruby -W2 -pe 'gsub(/x*/,"y")' notes.md`, `perl -l0pe 's/x*/y/' notes.md`, `perl -0777pe 's/x*/y/' notes.md`, `perl -i -0777pe 's/x*/y/' notes.md`,
+    // (a digit-led word AFTER the script operand is the script's own argument, never inline code)
+    `python3 render.py --offset -2em --caption 'See .claude-plugin/plugin.json for defaults'`, `python3 render.py --pad -1e3 --size -10px --caption 'See .claude-plugin/plugin.json for defaults'`,
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'perl -0777 ~/.claude/pipeline/hooks/guard-files.mjs', 'ruby -W2 ~/.claude/pipeline/hooks/x.rb', 'ruby -W2 -T1 ~/.claude/pipeline/hooks/x.rb', 'perl -l0 ~/.claude/pipeline/hooks/x.pl',
+    // (`-0777p` has no program text: the next word is a script file; `-0x1e` is hex, `-C7e` / `-i2e` take a value)
+    'perl -0777p ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -0x1e ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -C7e ~/.claude/pipeline/hooks/x.pl', 'perl -i2e ~/.claude/pipeline/hooks/x.pl',
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 

@@ -2132,6 +2132,8 @@ function feedInfo(cmds, raw) {
   return (c) => stdinReplaced || c.sep === '|' || inputRedirect(c) || hasProcSub(c)
     || (lineFeeds && (groupOnLine || (c.depth ?? 0) > 0 || (c.grp?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean)));
 }
+// #1612: a digit in a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) that ends in the program-text switch `e` / `E`; a no-value prefix grammar only (as in shell-parse.mjs).
+const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?|T\d*|0[0-7]*|l[0-7]*)*[eE]$/;
 const BENIGN_INTERP_OPTS = /^(?:--no-warnings|--trace-warnings|--enable-source-maps|--harmony|-B|-u|-O|-OO|-v|-w|-T|-t|-s)$/;
 // (R9-F1) Does the interpreter run on a program of its own (a code option, or a file operand that is not `-`)? `python3`, `python3 -`, `node`, `bash -s` read their program from stdin, wherever it comes from.
 // The same computation as runsInlineCode's last line; a version / help flag alone runs nothing.
@@ -2139,7 +2141,8 @@ function lacksOwnProgram(argv) {
   let i = argv.findIndex((w) => INTERPRETERS.test(baseOf(w)));
   if (i < 0) i = 0; // (a name known only at run time: its words follow it)
   const rest = argv.slice(i + 1);
-  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z0-9]*[ecEprR]/.test(a))) return false; // (#1612: digits in the cluster)
+  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a))) return false; // (#1612: digits in the cluster, before the script operand only)
   // (R10-F6: `node -v`, `python3 -VV` print a version. #269 scan S2: only where the flag is a version / help flag: `-v` is verbose mode for python, bash, sh and zsh and ruby runs stdin after it, `bash -h` is hashall)
   if (rest.length === 1) {
     const n = i < 0 || i >= argv.length ? '' : baseOf(argv[i]);
@@ -2147,7 +2150,6 @@ function lacksOwnProgram(argv) {
     if (rest[0] === '-v' && new RegExp(`^(?:node|nodejs|deno|bun|php|perl)${VERSION}$`).test(n)) return false;
     if (/^-(?:VV?|h)$/.test(rest[0]) && new RegExp(`^(?:python|pypy)${VERSION}$`).test(n)) return false;
   }
-  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
   return file < 0 || rest[file] === '-';
 }
 function runsInlineCode(c, ctx) {
@@ -2160,8 +2162,8 @@ function runsInlineCode(c, ctx) {
     if (baseOf(w) === 'deno' && rest[0] === 'eval') return true;
     // (fail closed: any word that is a code option, attached or not (`-e'..'`, `-cprint(1)`, `--eval`), no file operand, or an option we do not know before the first operand
     // (it may take a value, so what follows is not known to be the file: `node -r x.js -e ..`, `perl -I lib -e ..`, `python3 -W ignore -c ..`))
-    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z0-9]*[ecEprR]/.test(a))) return true; // (#1612)
     const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a))) return true; // (#1612: a digit word counts only before the script operand: `render.py --offset -2em` passes -2em to the script)
     return file < 0 || rest[file] === '-' || rest.slice(0, file).some((a) => !BENIGN_INTERP_OPTS.test(a));
   });
 }
@@ -2572,7 +2574,7 @@ const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--prin
 const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
 const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
   (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
-  || (LISTERS.has(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w))));
+  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^(?:--(?:pre|pre-glob|pager|preprocessor)(?:=|$)|\+)/.test(w))));
 function maskQuotedLet(raw, cmds, ctx) {
   if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
   let out = '';
