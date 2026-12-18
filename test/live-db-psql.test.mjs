@@ -804,6 +804,7 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     'gh toString --help', // (R1-B4: a subcommand named like an Object.prototype key is no lookup, and no crash)
     "perl -I lib -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md", // (#1563: a separate `-I` value is consumed, so the scan reaches the program text)
     "ruby -I lib -r json -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "ruby -E UTF-8 -C docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-S1: every listed ruby switch consumes its value)
   ]) mustAllow(line);
   for (const line of [
     "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
@@ -817,5 +818,11 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby -E 'psq?' x.rb", // (ruby's `-E` takes an encoding, not program text)
     "perl -I -e 'psq?'", // (#1563: perl reads `-e` as the `-I` directory, so `'psq?'` is a script file, not program text)
     "ruby -r -e 'psq?'",
+    "ruby -C -e 'psq?'", // (R1-S1)
+    "ruby -E -e 'psq?'",
+    "perl -wI -I run.pl -e 'psq?'", // (R1-B1: a cluster ending in `I` takes the next word as its directory)
+    "perl -wI -e 'psq?'",
+    "ruby -wC -e 'psq?'",
+    "ruby --disable -I run.rb -e 'psq?'", // (R1-F1: a long option may take the next word, so the scan ends there)
   ]) mustRefuse(line);
 });
