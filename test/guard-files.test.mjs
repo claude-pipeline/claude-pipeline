@@ -3697,3 +3697,31 @@ test('#1143 R3-B1: a report that filters for the string literal \'import\' is al
     assert.equal(v.decision, 'allow', `${cmd}: ${v.reason ?? ''}`);
   }
 });
+
+// #1553: a Windows runner's temp folder is the 8.3 short name `C:\Users\RUNNER~1\...`, and that is the home the hook sees (HOME / USERPROFILE). The `~` in it was read as a tilde
+// word, so the real home's startup file (`<home>/.zshenv`) was judged as an attacker-reachable one, the line's directory became unknown, and the loop's `$v --version`
+// was refused inside each protected folder. The file system is faked (long name behind the short one) so this runs on every platform.
+function shortNameHome() {
+  const SHORT = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\cp-loopword';
+  const LONG = 'C:/Users/runneradmin/AppData/Local/Temp/cp-loopword';
+  const key = (p) => String(p).replaceAll('\\', '/').toLowerCase();
+  const toLong = (p) => { const q = String(p).replaceAll('\\', '/'); return key(q).startsWith(key(SHORT)) ? LONG + q.slice(key(SHORT).length) : q; };
+  const files = new Map([[key(LONG), null], [`${key(LONG)}/a.sh`, 'echo hi\n'], [`${key(LONG)}/b.sh`, 'echo hi\n'], [`${key(LONG)}/w.sh`, `echo x > ${LONG}/.claude/hooks/x\n`]]);
+  const has = (p) => files.has(key(toLong(p)));
+  return {
+    home: SHORT, cwd: SHORT, env: { HOME: SHORT, USERPROFILE: SHORT }, platform: 'win32', typedLine: true, shell: 'bash',
+    existsSync: has,
+    realpath: (p) => { if (!has(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return toLong(p).replaceAll('/', '\\'); },
+    readDir: (d) => { const k = key(toLong(d)); return files.get(k) === null ? [...files.keys()].filter((f) => f.startsWith(`${k}/`)).map((f) => f.slice(k.length + 1)) : null; },
+    readText: (f) => { const v = files.get(key(toLong(f))); return typeof v === 'string' ? v : null; },
+  };
+}
+test('#1553: a loop that runs each listed script, then each listed name, is allowed under a Windows 8.3 short-name home; a listed writer of a protected file is still refused', () => {
+  // Failure caught: on a Windows runner (home `C:\Users\RUNNER~1\...`) the harmless loop was refused ("a refers to a protected pipeline file"); and the fix must not open the writer twin.
+  const o = shortNameHome();
+  const ok = evaluateBashForFiles('for v in a b; do sh ./$v.sh; $v --version; done', o);
+  assert.equal(ok.decision, 'allow', ok.reason);
+  const twin = evaluateBashForFiles('for v in a w; do sh ./$v.sh; $v --version; done', o);
+  assert.equal(twin.decision, 'deny');
+  assert.match(twin.reason, /protected pipeline/);
+});
