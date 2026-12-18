@@ -24,7 +24,7 @@ import { toPosix } from './paths.mjs';
 import { isDocPath } from './doc-paths.mjs';
 import { loadState } from './state.mjs';
 import { parseYaml } from './yaml.mjs';
-import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
+import { capLowItems, claudeRulingRows, sameOnBaseRows, substituteDigest, substituteInventory, substituteRefusal, substituteItemLine, isOwnerDeferral, ownerRuledItems, reviewEligibilityProblems, reviewValidFor, rulingsBlock, rulingsDigest, rulingsInventory, rulingsRowDigest, rulingsRowDigests, rulingsStandOnStamps, RULING_TEXT_KEY, rulingTextStamp, textGone, fableBypassNote, fableBypassRounds, staleFableReason, staleFableRounds } from './triage.mjs';
 import { newerFormatText, readPublished, reviewContentHash as stateContentHash, sameAsPublished } from './review-publish.mjs';
 import { canonicalJson, sha256 } from './review-context.mjs';
 import { verifyOwnerGrants } from './owner-grants.mjs';
@@ -1082,9 +1082,15 @@ const shortenedAgainst = (local, published) => {
     return rulingTextStamp(i) !== undefined && !sameAsFull;
   }).map((i) => i.id));
 };
-const rulingsOf = (state) => {
+// cp #1556 R1-B1: the ids of the items the PR itself holds without text. Only for those may the owner have been shown a shortened (stamped) Rulings row; an id the PR holds in full anywhere is not listed.
+const heldWithoutText = (published) => {
+  const ids = new Map();
+  for (const r of published?.rounds ?? []) for (const i of r.items ?? []) ids.set(String(i.id), (ids.get(String(i.id)) ?? true) && textGone(i));
+  return new Set([...ids].filter(([, gone]) => gone).map(([id]) => id));
+};
+const rulingsOf = (state, published = null) => {
   const block = rulingsBlock(state);
-  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), count: rulingsInventory(state).count };
+  return { block, digest: rulingsDigest(state), rowDigest: rulingsRowDigest(state), onStamps: rulingsStandOnStamps(state), blockDigest: rulingsBlockDigest(block), rowDigests: rulingsRowDigests(state, published === null ? null : heldWithoutText(published)), count: rulingsInventory(state).count };
 };
 
 export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep = defaultSleep, env, branch }) {
@@ -1151,7 +1157,7 @@ export async function reviewCompletionCheck({ root, config, pr, gh, hash, sleep 
   const eligibility = reviewEligibilityProblems(local, readReviewGate({ env }), { holdsMerge: (sha) => headHoldsCommit(sha, { cwd: root }) });
   if (eligibility.length > 0) return fail(`${eligibility.join('; ')}`, rulings);
   if (sub.refusal !== null) return fail(`${sub.refusal.error}: ${sub.refusal.reason}`, rulings);
-  return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings, substitute: sub };
+  return { ...check('review-complete', true, `review complete for content ${short(liveHash)}, state equal to the published one${rulings.count > 0 ? `; ${rulings.count} dismissal(s) in the Rulings block` : ''}`), rulings: rulingsOf(local, published.state), substitute: sub }; // (the rows read against the PR copy just judged)
 }
 
 // `exemptHold` (Rev-4 8): the labels check ignores needs-human for the eligible hold the owner's "merge" names; nothing else does.
@@ -1280,6 +1286,9 @@ export async function evaluateOwnerGo({ root, config, pr, gh, env, sleep = defau
     rulings: completion.rulings.block,
     rulingsDigest: completion.rulings.digest,
     rulingsBlockDigest: completion.rulings.blockDigest,
+    // cp #1556: the per-row digests the owner's click may be bound to instead (a shown block from the other kind of checkout, full vs restored redacted copy): approvalsFor `rulingRows`.
+    rulingRowDigests: completion.rulings.rowDigests ?? [], // (absent on the empty NO_RULINGS)
+    rulingsHead: (completion.rulings.rowDigest ?? 'none').slice(0, 12), // the header digits the block shows (R1-B3); the row path binds them
     rulingCount: completion.rulings.count,
   };
 }

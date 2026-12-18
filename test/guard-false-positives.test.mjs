@@ -16,8 +16,9 @@ import assert from 'node:assert/strict';
 import { resolve, dirname, basename } from 'node:path';
 import { evaluateGitCommand } from '../pipeline/hooks/lib/git-policy.mjs';
 import { evaluateBashForFiles } from '../pipeline/hooks/lib/files-policy.mjs';
-import { simpleCommands, startupFilesOf } from '../pipeline/hooks/lib/shell-parse.mjs';
+import { simpleCommands, startupFilesOf, wrapperOutputs, isSqlShellProgram } from '../pipeline/hooks/lib/shell-parse.mjs';
 import { sqlShellEscapes } from '../pipeline/hooks/lib/sql-clients.mjs';
+import { applySed } from '../pipeline/hooks/lib/sed-emulate.mjs';
 
 function fakeFs(root, files, dirs = []) {
   const abs = (p) => resolve(root, p);
@@ -586,21 +587,31 @@ test('#746: zsh script with cd + perl alarm/exec, python3.11 -m venv, make -C, r
   refused('bash s.sh', { 's.sh': `for v in 3.11 3.12; do echo $v > ${prot}/settings.json; done\n` });
 });
 
-// #1562: a word typed on the line must never index a plain lookup table into Object.prototype. `gh constructor x` read a function as the
-// subcommand list of GH_READ (git and files guard: `subs.includes is not a function`), `gh __proto__ list` read one as TEXT_VERBS (git guard),
-// a command named `constructor` / `__proto__` crashed INLINE_RUNNERS, the prose-flag and copy tables; every one ended as "internal error while
-// checking this command" for a line that is just an unknown command. Each is now judged like any unknown word (allowed here: no guarded text).
-test('#1562: words named like Object.prototype keys are judged, not an internal error', () => {
-  for (const w of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
-    for (const cmd of [`gh ${w} x`, `gh ${w} list`, `gh pr ${w}`, `${w} x`, `${w} -x foo`, `ls ${w}`, `sudo ${w} x`, `sed 's/[[:${w}:]]/x/' f.sh`, `${w} | head`]) {
-      const r = both(cmd, SPEC);
-      assert.doesNotMatch(r.git.reason ?? '', /internal error/, `git: ${cmd}`);
-      assert.doesNotMatch(r.files.reason ?? '', /internal error/, `files: ${cmd}`);
+// Failure caught (#1562): a command word that is an Object.prototype member (`gh constructor x`, `gh __proto__ list`, `constructor x`, `x *.md` named constructor) was looked up in a plain-object table, found a
+// function / the prototype and either crashed the guard ("internal error while checking this command") or took a wrapper / client / copier row that no command has. Each line must now be judged exactly like the
+// same line with an ordinary unknown word (`frobnicate`): no internal-error refusal, the same verdict from both guards. (An own key keeps its row: the rest of this file and the gh rows above cover those.)
+test('#1562: an Object.prototype member as a gh group / command name / sed class is judged like an unknown word, never an internal error', () => {
+  const lines = ['gh W x', 'gh W list', 'gh pr W', 'gh issue W', 'W x', 'W x y', 'W -e x', 'W --version', 'W *.md', "sed 's/[[:W:]]/x/' f", 'time W x', 'sh -c "W x"'];
+  for (const line of lines) {
+    const control = both(line.replaceAll('W', 'frobnicate'));
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+      const r = both(line.replaceAll('W', name));
+      for (const k of ['git', 'files']) {
+        assert.doesNotMatch(r[k].reason ?? '', /internal error/, `${k}: ${line.replaceAll('W', name)} -> ${r[k].reason}`);
+        assert.equal(r[k].decision, control[k].decision, `${k}: ${line.replaceAll('W', name)}`);
+      }
     }
   }
-  // the lookups still find real keys: a gh read stays allowed, an unknown / writing gh subcommand is still not a pure read
-  allowBoth('gh pr view 1', SPEC);
-  allowBoth('gh constructor x', SPEC);
-  allowBoth('gh __proto__ list', SPEC);
-  allowBoth('gh toString list', SPEC);
+  // `sed 's/[[:W:]]/x/' f` has no -i, so neither guard computes an edit and the class lookup above is never reached: ask the emulator directly (a prototype member is no POSIX class: not emulated, null).
+  for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) assert.equal(applySed({ args: ['-i.bak', `s/[[:${name}:]]/x/`, 'f'], word: 'f' }, 'a\n'), null, name);
+});
+
+// Failure caught (#1562): wrapperOutputs('constructor') ran Object() as if it were a wrapper and returned its own arguments as written files, and a variable holding `constructor` / `__proto__` was read as a SQL client
+// program (isSqlShellProgram true), which lifts the shell-program check for it.
+test('#1562: wrapperOutputs and the SQL client lookup know only their own rows', () => {
+  for (const name of ['constructor', '__proto__', 'toString']) {
+    assert.deepEqual(wrapperOutputs([name, 'a', 'b']), [], name);
+    assert.equal(isSqlShellProgram(name), false, name);
+  }
+  assert.equal(isSqlShellProgram('psql'), true);
 });

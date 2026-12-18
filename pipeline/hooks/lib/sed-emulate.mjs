@@ -38,7 +38,7 @@ function bracket(src, i) {
       if (src[j + 1] !== ':') return null;
       const end = src.indexOf(':]', j + 2);
       const clsName = end < 0 ? '' : src.slice(j + 2, end);
-      const cls = Object.hasOwn(POSIX_CLASS, clsName) ? POSIX_CLASS[clsName] : undefined;
+      const cls = Object.hasOwn(POSIX_CLASS, clsName) ? POSIX_CLASS[clsName] : undefined; // (own keys only: [[:constructor:]] is no class)
       if (cls === undefined) return null;
       items += cls; j = end + 2; prevPlain = false; usedClass = true;
       continue;

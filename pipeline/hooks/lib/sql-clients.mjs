@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 const FAMILY = { psql: 'psql', pgcli: 'psql', usql: 'psql', mysql: 'mysql', mariadb: 'mysql', mycli: 'mysql', sqlite3: 'sqlite' };
 const PROG = { psql: 'psql', mysql: 'mysql', sqlite: 'sqlite3' };
 export const SQL_CLIENT_NAMES = new Set(Object.keys(FAMILY));
-export const sqlFamilyOf = (name) => (Object.hasOwn(FAMILY, name) ? FAMILY[name] : null);
+export const sqlFamilyOf = (name) => (Object.hasOwn(FAMILY, name) ? FAMILY[name] : null); // (own keys only: a command named constructor / __proto__ is no client)
 
 // A shell line that stands for "something this client runs that cannot be known": a command named by a variable, so it is dynamic and the policies
 // refuse it when the line (or the text it sits in) mentions a guarded operation or a protected file.

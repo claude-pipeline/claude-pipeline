@@ -54,6 +54,7 @@ const PROOF_LOGIC = {
     'pipeline/hooks/lib/owner-go.mjs', // imported by model-floor.mjs
     'pipeline/hooks/lib/repo-moves.mjs', // imported by owner-go.mjs
     'pipeline/hooks/lib/owner-go-click.mjs', // imported by owner-go.mjs
+    'pipeline/lib/ruling-rows.mjs', // imported by owner-go.mjs
     'pipeline/hooks/lib/live-db-go.mjs', // imported by owner-go-click.mjs
     'pipeline/hooks/lib/db-refs.mjs', // imported by live-db-go.mjs
     'pipeline/hooks/lib/sql-classify.mjs', // imported by live-db-go.mjs
