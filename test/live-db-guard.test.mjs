@@ -1451,19 +1451,20 @@ test('after-deploy: a marked CRLF file is refused for its CRLF and still told to
     assert.match(ur.reason, /carriage return/, label);
     assert.doesNotMatch(ur.reason, /only after the production deploy/, label);
     // R1-B1/R1-F1: a character the fold refuses (BOM, curly apostrophe) must not hide the plain ASCII marker, CRLF or LF; the same file without the marker still gets no deploy sentence
+    // (an LF file reaches the look-alike refusal, whose timing sentence #1572 words as "give the go only after the deploy"; a CRLF one says "only after the production deploy")
     for (const [what, hold] of [['BOM + CRLF', (x) => `\uFEFF${x.replace(/\n/g, '\r\n')}`], ['BOM + LF', (x) => `\uFEFF${x}`], ['curly apostrophe + LF', (x) => `${x}-- don\u2019t\n`]]) {
       const hm = hold(MARKED);
       const hs = await scene();
       hs.answer = () => ghBase({ text: hm, head: COMMIT });
       const hr = apply(hs, { query: hm });
       assert.equal(hr.decision, 'deny', `${label} ${what}`);
-      assert.match(hr.reason, /marked apply-after-deploy.*only after the production deploy/, `${label} ${what}`);
+      assert.match(hr.reason, /marked apply-after-deploy.*only after the (production )?deploy/, `${label} ${what}`);
       const hp = hold(SQL);
       const hu = await scene();
       hu.answer = () => ghBase({ text: hp });
       const hur = apply(hu, { query: hp });
       assert.equal(hur.decision, 'deny', `${label} ${what} unmarked`);
-      assert.doesNotMatch(hur.reason, /only after the production deploy/, `${label} ${what} unmarked`);
+      assert.doesNotMatch(hur.reason, /only after the (production )?deploy/, `${label} ${what} unmarked`);
     }
   }
 });
