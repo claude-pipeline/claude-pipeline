@@ -327,7 +327,7 @@ deny('previous=report; for stage in build test; do if case $stage in\ndone) true
 deny('previous=report; for stage in build test; do if true; then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
 // Failure caught (#1559 review R1-B1 / R1-F1): the command-position rule lost shapes the base counted, so a real case's `done)` label closed the loop scan and `previous` was not carried: `time -p` before the keyword, and a keyword right after
 // a closing `}` with no `;` (a `]]` form is refused by the parser either way). A `}` that ends `${pat}` is no closing word: `rg -l ${pat} if case notes` still opens no case.
-deny('previous=report; for stage in build test; do time -p if case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do time -p if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
 deny('previous=report; for stage in build test; do if { true; } then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
 allow('dest=report; for stage in build test; do rg -l ${pat} if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
