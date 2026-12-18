@@ -1063,6 +1063,12 @@ test('whatWasDoneOf: heading look-alikes inside certain top-level fences no long
   // failure caught (cp #1617 review R1-B1): a comment on a fence line inside the block, stripped before scanning, turned `~~~ <!-- x -->` into a closer, so the example was dropped and the second look-alike showed as the summary; any comment in the body makes the fences uncertain
   assert.equal(whatWasDoneOf('~~~\n## In plain English\nFirst example.\n~~~ <!-- literal -->\n## In plain English\nSecond example.\n## Notes\n~~~md\n~~~'), null);
   assert.equal(whatWasDoneOf('<!--\n~~~\n-->\n## In plain English\nFirst.\n~~~\n## In plain English\nSecond.'), null);
+  // failure caught (cp #1617 review R2-B1): ONE look-alike exposed by a changed fence structure (a comment-closer, a lone CR, a multi-line inline comment hiding an opener) became the row although the real body fence held it; the second scan on the unstripped body must agree
+  assert.equal(whatWasDoneOf('~~~\n~~~ <!-- literal -->\n## In plain English\nExample only.\n## Notes\n~~~'), null);
+  assert.equal(whatWasDoneOf('x\r~~~\n## In plain English\nExample\n~~~'), null);
+  assert.equal(whatWasDoneOf('a <!--\n~~~\n-->\n## In plain English\nExample\n~~~'), null);
+  // an ordinary comment elsewhere (or inside the section) still leaves the real row
+  assert.equal(whatWasDoneOf('<!-- template note -->\n## In plain English\nReal. <!-- hint -->\n\n## Tests\nx'), 'Real.');
   // failure caught (R1-B2): fence markers inside HTML blocks paired up as one fence across a real heading; a line outside the fences that starts with `<` makes the fences uncertain
   assert.equal(whatWasDoneOf('<pre>\n~~~\n</pre>\n\n## In plain English\nFirst.\n\n<pre>\n~~~\n</pre>\n\n## In plain English\nSecond.'), null);
   // failure caught (R1-B3): a lone carriage return is a line ending the scanner does not split on, hiding a closing fence; a lone CR makes the fences uncertain
