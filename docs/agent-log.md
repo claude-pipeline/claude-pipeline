@@ -621,3 +621,4 @@ full record.
 - 2026-12-18 · #1595 · Guard: a Windows short-name home no longer refuses a harmless script loop (#1553) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1214 runs (396 high)
 - 2026-12-18 · #1589 · Merge click: a click given on the shortened review notes counts where the full notes are (#1556) · risk high · rounds 3 · arbiter 3 (opus 1) · awaiting-owner-merge · Codex 7d: 1217 runs (397 high)
 - 2026-12-18 · #1602 · Guard + live-db: mirror=false push, an argument 'if case' in a loop, deploy timing on a character refusal (#1537 #1559 #1572 #1534) · risk high · rounds 3 · arbiter 3 (fix-verify 1, opus 2) · awaiting-owner-merge · Codex 7d: 1229 runs (402 high)
+- 2026-12-18 · #1592 · Guard: odd command words no longer crash the check; protected folders protect their link targets (#1562 #1523) · risk high · rounds 5 · arbiter 5 (opus 3) · awaiting-owner-merge · Codex 7d: 1217 runs (397 high)
