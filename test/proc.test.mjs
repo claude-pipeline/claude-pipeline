@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, realpathSync, existsSync, chm
 import { tmpdir } from 'node:os';
 import path, { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import {
   run, runAsync, runShell, runShellAsync, splitCommand, escapeArgument, escapeCommand, quoteForCmd, planSpawn,
   cmdExe, createResolver, toResult, shellResult,
@@ -453,6 +454,66 @@ test('runAsync timeout kills the whole process tree, not just the direct child',
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.ok(pid > 0);
   assert.equal(await waitUntilDead(pid), true, `grandchild ${pid} survived the timeout`);
+});
+
+// cp #1583: a stalled Codex retry ran 40 min .. 2 h 41 min past its 30-minute timeout. A monotonic setTimeout does not count time the machine
+// spent asleep (or starved), so the wall-clock deadline is checked too.
+test('runAsync: a timeout whose timer never fires (paused clock) still ends once the wall-clock deadline has passed', async (t) => {
+  const realNow = Date.now;
+  let skewMs = 0;
+  t.mock.method(Date, 'now', () => realNow() + skewMs);
+  const t0 = realNow();
+  const pending = runAsync(process.execPath, ['-e', 'setTimeout(()=>{},30000)'], { timeoutMs: 60_000 }); // setTimeout alone would wait a full minute
+  await new Promise((r) => setTimeout(r, 300));
+  skewMs = 120_000; // the machine "slept" past the deadline while the timer was paused
+  const r = await pending;
+  assert.equal(r.timedOut, true);
+  assert.notEqual(r.code, 0);
+  assert.ok(realNow() - t0 < KILL_WITHIN_MS, `took ${realNow() - t0} ms`);
+});
+
+// A helper that left the process group (setsid) keeps the output pipes open and survives the group kill: the call must still resolve at timeout + grace, never wait for it.
+test('runAsync: a grandchild in its own session that holds the pipes cannot keep a timed-out call waiting', async () => {
+  const pidFile = join(scratch(), 'detached-grandchild.pid');
+  const t0 = Date.now();
+  let pid = 0;
+  try {
+    const r = await runAsync(process.execPath, [spawnSleeper, pidFile, 'detach'], { timeoutMs: 1500 });
+    assert.equal(r.timedOut, true);
+    assert.notEqual(r.code, 0);
+    assert.ok(Date.now() - t0 < KILL_WITHIN_MS, `took ${Date.now() - t0} ms`);
+  } finally {
+    // An empty or missing file must not become pid 0, which would signal the whole test-runner process group.
+    try { pid = Number(readFileSync(pidFile, 'utf8')); } catch { /* none recorded */ }
+    if (Number.isInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+  }
+  assert.ok(Number.isInteger(pid) && pid > 0, 'the fixture never recorded a grandchild pid');
+});
+
+// The grace path destroys stdin: a large prompt still being written to a pipe nobody reads is its own handle and kept the CALLER process
+// alive (not just the promise pending) for as long as a child that survived the kill held the pipe. The fixture makes the kill a no-op (node itself
+// destroys stdin when a child exits, so a child that really dies hides the bug). Run the caller as its own process and time its exit.
+test('runAsync: after a timeout the caller process exits even with a large unread stdin write pending', { skip: process.platform === 'win32' && 'the detached child group is POSIX-only' }, async () => {
+  const pidFile = join(scratch(), 'stdin-child.pid');
+  const caller = join(fixtures, 'run-async-large-input.mjs');
+  const t0 = Date.now();
+  const child = spawn(process.execPath, [caller, pidFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (c) => { out += c; });
+  const outerKill = setTimeout(() => child.kill('SIGKILL'), 15_000); // the child lives 30 s: a caller that never exits must not hang the suite
+  const [code, signal] = await new Promise((resolve) => child.on('close', (c, s) => resolve([c, s])));
+  clearTimeout(outerKill);
+  const elapsed = Date.now() - t0;
+  try {
+    assert.match(out, /resolved timedOut=true/);
+    assert.equal(signal, null, `the caller had to be killed after ${elapsed} ms`);
+    assert.equal(code, 0);
+    assert.ok(elapsed < 8000, `the caller took ${elapsed} ms to exit (timeout 1 s + grace 2 s)`);
+  } finally {
+    let pid = 0;
+    try { pid = Number(readFileSync(pidFile, 'utf8')); } catch { /* none recorded */ }
+    if (Number.isInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+  }
 });
 
 test('planSpawn: Windows .cmd rejects args cmd.exe cannot carry', () => {

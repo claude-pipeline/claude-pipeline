@@ -47,11 +47,12 @@ const MARKER_SAFE_SYMBOLS = new Set([
   0x2248, 0x2265, 0x2264, 0x222a, 0x2282, 0x22c8, // approx, >=, <=, union, subset, bowtie
 ]);
 const EMOJI_STYLE = 0xfe0f;
-// -> { char: 'U+XXXX', line } for the first refused character, or { folded } : the text with each listed symbol (and a U+FE0F right after it) as '-' and ASCII unchanged
+// -> { folded, char: 'U+XXXX', line }: the text with each listed symbol (and a U+FE0F right after it) as '-', ASCII unchanged and refused characters left out; `char` / `line` (the first refused character) only when there is one
 function foldMarkerSafe(query) {
   let folded = '';
   let line = 1;
   let afterSymbol = false;
+  let first = null;
   for (const c of query) {
     const cp = c.codePointAt(0);
     if (cp < 0x80) {
@@ -64,10 +65,12 @@ function foldMarkerSafe(query) {
     } else if (cp === EMOJI_STYLE && afterSymbol) {
       afterSymbol = false;
     } else {
-      return { char: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+      // (#1572: read on past a refused character, skipping it, so the refusal can still tell whether the file is marked: its first refused character and line are the answer)
+      first ??= { char: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+      afterSymbol = false;
     }
   }
-  return { folded };
+  return { folded, ...first };
 }
 const AFTER_DEPLOY_FOLDED_RE = /pipeline[:-][ \t]*apply[:-]after[:-]deploy/i;
 const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_FOLDED_RE.test(folded);
@@ -497,7 +500,7 @@ function autoCheck({ home, entry, server, name, query, session, now, leftMs, env
   if (charProblem !== null) return notEligible(`${charProblem}${afterDeployHint(query)}`);
   // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
-  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go${afterDeployHint(query)}`);
+  if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go${markedAfterDeploy(query, fold.folded) ? '; the file is also marked apply-after-deploy: give the go only after the deploy' : ''}`); // (#1572: the marker is still the timing of that go)
   // a marked file waits for the production deploy when the owner registered it (`pipeline db-refs after-deploy on`: environment + bot; an entry with cutoff-era keys reads as not registered); otherwise it keeps the owner's click after the deploy
   const marked = markedAfterDeploy(query, fold.folded);
   const registered = typeof entry.deployEnv === 'string' && typeof entry.deployBot === 'string';

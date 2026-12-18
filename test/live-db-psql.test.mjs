@@ -806,7 +806,26 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby -I lib -r json -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
     "ruby -E UTF-8 -C docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-S1: every listed ruby switch consumes its value)
     "ruby -rlogger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B1: an attached value ending in `r` is no cluster end)
+    "ruby -wrlogger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (#1596: the walk reads each letter: `w` holds no value, `r` takes `logger`, so the cluster is no cluster end)
+    "ruby -wr logger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (#1596: `r` is the last letter, so the next word is its value)
+    "perl -wIinc -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -wI inc -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -e'BEGIN { $| = 1 }' -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md", // (#1596 R1-B2: an `-e` with its program attached holds the rest of the word, so a later `-pe` is still read)
+    "ruby -e'$stdout.sync = true' -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "ruby -W:no-deprecated -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-B3: `-W:category` holds the rest of the word)
+    "ruby -U -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-F2: valueless switches the walk must know)
+    "ruby -S -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "perl -S -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -f -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "ruby -X docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
     "ruby --disable=gems -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B2: a `--name=value` option holds its value)
+    // (#1596 R2-B2: a cluster whose LAST letter is `e` after valueless letters takes the next word as its program text, as `-pe` does)
+    "ruby -vpe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "ruby -Upe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "perl -Tpe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -Spe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -TE 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "ruby -vpe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' -I lib notes.md",
   ]) mustAllow(line);
   for (const line of [
     "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
@@ -833,5 +852,10 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby -yC -e 'psq?'",
     "ruby -W0I -e 'psq?'",
     "ruby --disable -I run.rb -e 'psq?'", // (R1-F1: a long option may take the next word, so the scan ends there)
+    "ruby -wZr logger -pe 'psq?'", // (#1596: a letter the walk does not know ends the scan, so the program text stays checked)
+    "ruby -wr -pe 'psq?'", // (#1596: `r` is last, so `-pe` is its value and `'psq?'` is a script name)
+    "perl -Tpe 'system(\"psql -h prod\")'",
+    "ruby -vpe 'x' -e 'system(\"psql -h prod\")'",
+    "ruby -KuI -e 'psq?'", // (R1-B1: `-K` takes one letter, then `I` takes `-e` as its directory, so `'psq?'` is a script name)
   ]) mustRefuse(line);
 });

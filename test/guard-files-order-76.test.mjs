@@ -234,6 +234,12 @@ allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; des
 deny('for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do echo "$(date) done with $stage"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1586 R2-B1): a `(` in quoted text (`echo 'arr=(';`) was read as an array open around the real `case`, so its `done)` label closed the loop and `previous` was not carried.
+deny('for stage in build test; do echo \'arr=(\'; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo "arr=("; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do # arr=(\ncase $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// (R3-B1: the `(` of `<(` had no level of its own, so it was skipped as another quoting level and the outer `arr=(` made the real case an array word)
+deny('for stage in build test; do arr=(<(case $stage in\ndone) echo ok;;\nesac)); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
 allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
 allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);
@@ -319,6 +325,17 @@ allow('dest=report; for stage in build test; do echo "$dest"; v=$(rg -l if case 
 allow('dest=report; for stage in build test; do echo "$dest"; v=$(grep -l -e then -e do case notes); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(if case $stage in build) :;; esac; then echo ok; fi); echo "$dest"; done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do x=$(for y in a; do case $y in a) :;; esac; done); echo "$dest"; done; dest=$stage; cp result "$dest"');
+// Failure caught (#1559): carriedLoopNames counted `case` after a keyword anywhere (`rg -l if case notes`), so the argument words opened a case that never closed, `done |` read as a pattern label, the loop never closed,
+// `dest` counted as carried and the harmless copy after the loop was refused. A keyword counts only in command position, as in PROC_CASE.
+allow('dest=report; for stage in build test; do rg -l if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
+// ... while a real `case` after `do` / `then` still opens a case: its `done)` label is no loop end, so the carried name is still seen.
+deny('previous=report; for stage in build test; do if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do if true; then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
+// Failure caught (#1559 review R1-B1 / R1-F1): the command-position rule lost shapes the base counted, so a real case's `done)` label closed the loop scan and `previous` was not carried: `time -p` before the keyword, and a keyword right after
+// a closing `}` with no `;` (a `]]` form is refused by the parser either way). A `}` that ends `${pat}` is no closing word: `rg -l ${pat} if case notes` still opens no case.
+deny('previous=report; for stage in build test; do time -p if case $stage in\ndone) true;;\nesac; then :; fi; cp result "$previous"; previous=$stage; done');
+deny('previous=report; for stage in build test; do if { true; } then case $stage in\ndone) true;;\nesac; fi; cp result "$previous"; previous=$stage; done');
+allow('dest=report; for stage in build test; do rg -l ${pat} if case notes; echo "$dest"; done | cat; dest=$stage; cp result "$dest"');
 // Failure caught (#1558): after a comment that ends in `\`, only a bare `case` on the next line opened a case, so in `if case` / `then case` the pattern's `)` closed the `<(` early, the apostrophe in the
 // next comment opened a quote, the loop's `done` was missed and the harmless copy after the loop was refused. A keyword chain after that comment's newline is command position, as after a `;`.
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n if case $stage in item)# don\'t expand this\n echo ok;; esac; then :; fi); done; dest=$stage; cp result "$dest"');
@@ -326,6 +343,19 @@ allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n 
 // ... while a name really carried across passes after that shape is still seen, and a keyword that is only an argument after the comment still opens no case.
 deny('for stage in build test; do cat <(# note \\\n if case $stage in item)# x\n echo ok;; esac; then :; fi); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do cat <(# note \\\n rg if case $stage); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1586): the words of an array literal are elements, not commands: `arr=(case one)` / `keywords=( # note \<nl> if case while)` opened a case, so the `$(` stayed open past its `)`, the loop's `done` was missed
+// and the harmless copy after the loop was refused. A `case` in command position (after the array closes) still opens one.
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(keywords=( # note \\\n if case while); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr+=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(cat <(arr=(case one); echo ok)); done; dest=$stage; cp result "$dest"'); // (R1-F1: a `<(` inside a `$(`: its open case would swallow the `)` that closes the `$(`)
+// (R1-B4: the loop's own `done |` was read as a case pattern label while an array word `case` held a case open, so the later `dest=$stage` read as carried; a real case still holds its labels)
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(arr=(case one); echo ok); done | cat; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; arr=(case one); echo ok; done | cat; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do case $stage in build) :;; esac; bash "run-$previous-$stage.sh"; previous=$stage; done | cat', RUN);
+allow('dest=report; for stage in build test; do x=$(arr=(a b); case $stage in build) :;; esac; echo ok); echo "$dest"; done; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do v=$(arr=(case one); echo ok); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1446):quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');

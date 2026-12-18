@@ -2559,6 +2559,22 @@ test('R1-B6 / R1-B11: real repository: agent/x never fetched, a tracked path of 
     }
     g(work, 'config', 'push.default', 'current');
     assert.equal(run(bare).decision, 'allow', 'push.default=current');
+    // #1537: failure caught = an explicit remote.origin.mirror=false counted as a mirror, so a plain push of a branch that exists only as origin/<name> was refused
+    g(work, 'config', 'push.default', 'simple');
+    g(work, 'config', 'remote.origin.mirror', 'false');
+    assert.equal(run(bare).decision, 'allow', 'remote.origin.mirror=false');
+    g(work, 'config', 'remote.origin.mirror', 'no');
+    assert.equal(run(bare).decision, 'allow', 'remote.origin.mirror=no');
+    g(work, 'config', 'remote.origin.mirror', 'true');
+    assert.equal(run(bare).decision, 'deny', 'remote.origin.mirror=true stays refused');
+    g(work, 'config', 'remote.origin.mirror', 'yes');
+    assert.equal(run(bare).decision, 'deny', 'remote.origin.mirror=yes stays refused');
+    g(work, 'config', '--unset-all', 'remote.origin.mirror');
+    g(work, 'config', 'remote.other.mirror', 'false');
+    // (#1537 review R1-S1: `other` has no fetch refspec, so a line-level push is refused before the mirror read: ask pushConfigPlain itself)
+    assert.equal(w.pushConfigPlain(work), true, 'only false values');
+    g(work, 'config', '--add', 'remote.other.mirror', 'true');
+    assert.equal(w.pushConfigPlain(work), false, 'a later true value of any remote refuses');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
