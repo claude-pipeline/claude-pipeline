@@ -12,6 +12,8 @@ import { run as guardLogRun, summarize } from '../pipeline/commands/guard-log.mj
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const HOOKS = join(ROOT, 'pipeline', 'hooks');
+// The runner gives test files PIPELINE_GUARD_LOG=0 (#1615); this file tests the log itself, so it runs with the switch unset (a test of the off switch passes it in `env`).
+delete process.env.PIPELINE_GUARD_LOG;
 const TMP = mkdtempSync(join(tmpdir(), 'guard-deny-log-'));
 test.after(() => rmSync(TMP, { recursive: true, force: true }));
 let n = 0;
@@ -340,7 +342,8 @@ test('guard-files: with deny-log.mjs missing or throwing the deny is still retur
 // ---- the CLI summary -------------------------------------------------------------------------------------------
 
 const NOW = Date.parse('2026-10-14T12:00:00.000Z');
-const entryLine = (ts, reason_code) => JSON.stringify({ ts, session: null, hook: 'git', reason_code, cmd_hash: '0123456789abcdef' });
+const SESSION = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const entryLine = (ts, reason_code, session = SESSION) => JSON.stringify({ ts, session, hook: 'git', reason_code, cmd_hash: '0123456789abcdef' });
 
 test('guard-log: counts per day and code inside the window, skips bad lines, ignores older days', async () => {
   const file = join(TMP, 'fixture.jsonl');
@@ -372,6 +375,16 @@ test('guard-log: counts per day and code inside the window, skips bad lines, ign
   assert.equal(wide.output.perDay, 1.7);
 });
 
+// Catches: test noise (session ids like "s" or "probe", or none) in the real log counting as denies a person met, so the false-refusal rate cannot be read from it (#1615).
+test('guard-log: a line whose session id is not a UUID is not counted (skipped), a UUID one is', () => {
+  const day = '2026-10-14T01:00:00.000Z';
+  const text = [entryLine(day, 'var'), entryLine(day, 'var', 's'), entryLine(day, 'var', 'probe'), entryLine(day, 'var', null), entryLine(day, 'var', '')].join('\n');
+  const out = summarize(text, { now: NOW });
+  assert.equal(out.total, 1);
+  assert.deepEqual(out.days, { '2026-10-14': { total: 1, byCode: { var: 1 } } });
+  assert.equal(out.skipped, 4);
+});
+
 test('guard-log: a missing file is ok with zero totals; --days must be a positive integer', async () => {
   const { exitCode, output } = await guardLogRun(['--file', join(TMP, 'nope.jsonl')]);
   assert.equal(exitCode, 0);
@@ -382,7 +395,7 @@ test('guard-log: a missing file is ok with zero totals; --days must be a positiv
 
 test('guard-log: the real CLI prints one JSON object, with the default file under HOME', () => {
   const home = freshHome();
-  logDeny({ hook: 'git', reason: 'force-pushing is blocked', command: 'c', home });
+  logDeny({ hook: 'git', reason: 'force-pushing is blocked', command: 'c', session: SESSION, home });
   const r = spawnSync(process.execPath, [join(ROOT, 'pipeline', 'bin', 'pipeline.mjs'), 'guard-log'], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
   assert.equal(r.status, 0);
   const out = JSON.parse(r.stdout);
