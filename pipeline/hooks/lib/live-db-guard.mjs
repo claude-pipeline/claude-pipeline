@@ -726,10 +726,24 @@ const isInlineProgram = (words, i) => {
 // program text, and `perl -I -e 'psq?'` reads `-e` as the directory, leaving `'psq?'` checked; R1-B1: a cluster ENDING in one of those letters (`-wI`, `-wC`) also takes the next word,
 // and R1-F1: a long option (`ruby --disable X`) may take the next word too, so both end the scan (the word stays checked) instead of being skipped)
 const SEPARATE_VALUE_SWITCHES = { perl: new Set(['-I']), ruby: new Set(['-I', '-r', '-E', '-C']) };
-// (R2-B1 / R3: fail closed, no list of valueless flags: every cluster ending in one of those letters ends the scan, except a word whose FIRST switch takes the rest of the word as its value,
-// so `-rlogger`, `-Iinc_I` or perl's `-CI` hold their value; R2-B2: a `--name=value` long option holds its value)
-const SEPARATE_VALUE_CLUSTER_END = { perl: /^-[A-Za-z0-9]+I$/, ruby: /^-[A-Za-z0-9]+[IrEC]$/ };
-const REST_IS_VALUE = { perl: /^-[IMmxiFCD]/, ruby: /^-[rIECxiF]/ };
+// (#1596: a word that is no program cluster is walked LETTER BY LETTER: a valueless switch lets the walk go on, the first switch that takes a value holds the rest of the word (`-rlogger`, `-wrlogger`,
+// `-Iinc_I`, perl's `-CI`), or, when it is the last letter, the next word (`-wr logger`, `-wI dir`); the letters that only take an attached value (perl `-M`, ruby `-K`) end the word, and a letter in neither list
+// ends the scan (return false: the word stays checked), so a missed flag fails closed, never open (R2-B1 / R3; R2-B2: a `--name=value` long option holds its value))
+const VALUELESS_SWITCHES = { perl: new Set('wnpastTUWXc'), ruby: new Set('wvnpalscdy') };
+const VALUE_SWITCHES = { perl: new Set('IMmxiFCD'), ruby: new Set('rIECxiFK') }; // (the next word is the value only for the ones in SEPARATE_VALUE_SWITCHES)
+const DIGIT_SWITCHES = { perl: new Set('l0'), ruby: new Set('0WT') }; // (`-l`, `-0`, ruby's `-W` / `-T` take only the digits that follow)
+// the walk of one word `-xyz…`: 'word' (the whole word is read, the next one is a new word), 'next' (the next word is a switch's value) or 'end' (a letter that is unknown)
+const walkCluster = (n, w) => {
+  for (let k = 1; k < w.length; k += 1) {
+    const c = w[k];
+    if (VALUELESS_SWITCHES[n].has(c)) continue;
+    if (DIGIT_SWITCHES[n].has(c)) { while (/[0-9]/.test(w[k + 1] ?? '')) k += 1; continue; }
+    if (!VALUE_SWITCHES[n].has(c)) return 'end';
+    if (k + 1 < w.length) return 'word';
+    return SEPARATE_VALUE_SWITCHES[n].has(`-${c}`) ? 'next' : 'word';
+  }
+  return 'word';
+};
 const isScriptText = (words, i) => {
   const n = commandName(words[0] ?? '');
   if (n !== 'perl' && n !== 'ruby') return false;
@@ -738,8 +752,11 @@ const isScriptText = (words, i) => {
     const w = words[j];
     if (cluster.test(w)) { if (j + 1 === i) return true; j += 1; continue; }
     if (SEPARATE_VALUE_SWITCHES[n].has(w)) { j += 1; continue; }
-    if ((w.startsWith('--') && !w.includes('=')) || (SEPARATE_VALUE_CLUSTER_END[n].test(w) && !REST_IS_VALUE[n].test(w))) return false;
-    if (w === '--' || w === '-' || !w.startsWith('-')) return false;
+    if ((w.startsWith('--') && !w.includes('=')) || w === '-' || !w.startsWith('-')) return false;
+    if (w.startsWith('--')) continue;
+    const walk = walkCluster(n, w);
+    if (walk === 'end') return false;
+    if (walk === 'next') j += 1;
   }
   return false;
 };

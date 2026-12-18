@@ -806,6 +806,10 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby -I lib -r json -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
     "ruby -E UTF-8 -C docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R1-S1: every listed ruby switch consumes its value)
     "ruby -rlogger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B1: an attached value ending in `r` is no cluster end)
+    "ruby -wrlogger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (#1596: the walk reads each letter: `w` holds no value, `r` takes `logger`, so the cluster is no cluster end)
+    "ruby -wr logger -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (#1596: `r` is the last letter, so the next word is its value)
+    "perl -wIinc -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -wI inc -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
     "ruby --disable=gems -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B2: a `--name=value` option holds its value)
   ]) mustAllow(line);
   for (const line of [
@@ -833,5 +837,7 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby -yC -e 'psq?'",
     "ruby -W0I -e 'psq?'",
     "ruby --disable -I run.rb -e 'psq?'", // (R1-F1: a long option may take the next word, so the scan ends there)
+    "ruby -wZr logger -pe 'psq?'", // (#1596: a letter the walk does not know ends the scan, so the program text stays checked)
+    "ruby -wr -pe 'psq?'", // (#1596: `r` is last, so `-pe` is its value and `'psq?'` is a script name)
   ]) mustRefuse(line);
 });
