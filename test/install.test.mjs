@@ -3037,6 +3037,113 @@ test('#1565 a work folder swapped for a link after its check does not cost the o
   for (const rel of listed.keys()) assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, `${rel} is still in the folder the link led to`);
 });
 
+const sha256Of = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+// Round 7 of #1565: an edit landing through an older handle, just before the unlink (the remover's own rmSync of the temporary name is the moment).
+const lateEditOnRm = (after) => {
+  const realRm = nodeFs.rmSync;
+  const state = { fired: false };
+  nodeFs.rmSync = (file, ...rest) => {
+    if (!state.fired && String(file).includes('.removing-')) { state.fired = true; nodeFs.appendFileSync(file, '// late edit\n'); const r = realRm(file, ...rest); after?.(); return r; }
+    return realRm(file, ...rest);
+  };
+  return { state, undo: () => { nodeFs.rmSync = realRm; } };
+};
+
+// R7-B1: failure caught = a directory below the folder swapped for a link to another version's after the checks and before the file is moved aside, the remover deleting that version's identical file.
+test('#1565 a directory below the folder swapped for a link after the checks does not cost the other version its file', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const rel = [...listed.keys()].find((r) => r.startsWith('hooks/'));
+  const elsewhere = join(scratch('cp-swapped-mid'), 'copy');
+  cpSync(old, elsewhere, { recursive: true });
+  const realRename = nodeFs.renameSync;
+  nodeFs.renameSync = (from, to) => {
+    if (from !== old && String(from).endsWith(rel)) {
+      const work = workOf(old);
+      nodeFs.renameSync = realRename;
+      realRename(join(work, 'hooks'), join(work, 'hooks-moved'));
+      symlinkSync(join(elsewhere, 'hooks'), join(work, 'hooks'), linkKind);
+    }
+    return realRename(from, to);
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
+  assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, 'the other version still has its file, under its own name');
+  assert.deepEqual(readdirSync(join(elsewhere, 'hooks')).filter((n) => n.includes('.removing-')), [], 'and nothing is left beside it');
+});
+
+// R7-B2: failure caught = a file saved onto the temporary name after the remover opened it, then unlinked by the remover although it is not the file it checked.
+test('#1565 a file that lands on the temporary name is not deleted, and the file it replaced goes back', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const [first, sha] = [...listed][0];
+  const file = join(old, ...first.split('/'));
+  const realLink = nodeFs.linkSync;
+  let replaced = false;
+  nodeFs.linkSync = (from, to) => {
+    const r = realLink(from, to);
+    if (!replaced && String(to).endsWith('.kept')) { replaced = true; writeFileSync(`${from}.tmp`, '// somebody else\n'); renameSync(`${from}.tmp`, from); }
+    return r;
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.linkSync = realLink; }
+  assert.equal(replaced, true, 'the removal ran');
+  assert.equal(readFileSync(asideOf(file), 'utf8'), '// somebody else\n', 'the file that landed is untouched');
+  assert.equal(sha256Of(file), sha, 'the listed file is back at its name');
+});
+
+// R7-B3: failure caught = the work folder swapped for a link to another version right after the unlink, and the recovery writing the retired file into that version.
+test('#1565 recovery after a swapped work folder never writes through the work name', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const rel = [...listed.keys()].find((r) => r.startsWith('hooks/'));
+  const elsewhere = join(scratch('cp-swapped-after'), 'copy');
+  cpSync(old, elsewhere, { recursive: true });
+  const probe = lateEditOnRm(() => { const work = workOf(old); renameSync(work, `${work}-moved`); symlinkSync(elsewhere, work, linkKind); });
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { probe.undo(); }
+  assert.equal(probe.state.fired, true, 'the removal ran');
+  assert.deepEqual(readdirSync(join(elsewhere, 'hooks')).filter((n) => n.includes('.removing-')), [], 'the other version gets nothing beside its file');
+  assert.equal(readFileSync(join(elsewhere, ...rel.split('/')), 'utf8').includes('late edit'), false);
+  const saved = readdirSync(dirname(old)).find((n) => n.includes('.recovered-'));
+  assert.ok(saved, 'the edit is kept in the versions root');
+  assert.match(readFileSync(join(dirname(old), saved), 'utf8'), /late edit/);
+});
+
+// R7-B4: failure caught = a full disk making both recovery writes fail after the unlink, so the edit that landed just before it existed nowhere.
+test('#1565 an edit that lands just before the unlink comes back even when no new file can be written', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  const realWrite = nodeFs.writeFileSync;
+  // every new file the remover could create fails (the test's own append goes through writeFileSync too, so only the exclusive-create calls fail)
+  nodeFs.writeFileSync = (file, data, opts) => {
+    if (opts?.flag === 'wx') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    return realWrite(file, data, opts);
+  };
+  const probe = lateEditOnRm();
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { probe.undo(); nodeFs.writeFileSync = realWrite; }
+  assert.equal(probe.state.fired, true, 'the removal ran');
+  assert.match(readFileSync(join(old, ...first.split('/')), 'utf8'), /late edit/, 'the edit is back at the file name');
+});
+
+// R7-B5: failure caught = a short read after the unlink leaving the rest of the buffer as zeros, and the zero-padded buffer written back as the "edit".
+test('#1565 a short read of the file does not put a zero-padded copy back', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  const file = join(old, ...first.split('/'));
+  const original = readFileSync(file, 'utf8');
+  const realRead = nodeFs.readSync;
+  let shorted = false;
+  const probe = lateEditOnRm(() => {
+    nodeFs.readSync = (fd, buf, off, len, pos) => {
+      if (!shorted && len > 10) { shorted = true; return realRead(fd, buf, off, 10, pos); }
+      return realRead(fd, buf, off, len, pos);
+    };
+  });
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { probe.undo(); nodeFs.readSync = realRead; }
+  assert.equal(shorted, true, 'a read was cut short');
+  assert.equal(readFileSync(file, 'utf8'), `${original}// late edit\n`);
+});
+
 // R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
 test('#1565 a retirement mark written while the folder became the current one is taken back', () => {
   const h = versionsHome({ 'b-new': null });

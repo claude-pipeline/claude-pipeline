@@ -987,13 +987,15 @@ function walkWithoutLinks(dir, dirsOut = []) {
 }
 
 // sha256 of the file at `rel` (POSIX, relative to `dir`), reached by lstat on every component: a link anywhere on the way, or a last component that is not a regular file, throws (R7-B2).
-function hashRegularFileInside(dir, rel) {
+// A `seen` object receives the dev/ino of the last component's lstat, so the caller can tell later that it is still that file (R7-B1).
+function hashRegularFileInside(dir, rel, seen) {
   const parts = rel.split('/');
   let cur = dir;
   parts.forEach((p, i) => {
     cur = path.join(cur, p);
     const st = fs.lstatSync(cur);
     if (i < parts.length - 1 ? !st.isDirectory() : !st.isFile()) throw new Error(`${cur} is not a plain ${i < parts.length - 1 ? 'directory' : 'file'}`);
+    if (seen && i === parts.length - 1) { seen.dev = st.dev; seen.ino = st.ino; }
   });
   return sha256File(cur);
 }
@@ -1026,10 +1028,13 @@ function inspectVersionFolder(root, name, current) {
 // and neither is one whose manifest does not name it (R4-B3). The folder is first moved to `<folder>.removing-<random>` by one rename and checked there, and all work happens inside that name (R5-B3); any refusal moves it back.
 // A listed file is reached by lstat on every component and hashed, checked for all files before the first one goes so a refusal leaves the folder whole (R3-B1, R3-B2). Each is then renamed to a name nobody can guess
 // (`<file>.removing-<random>`, so no writer is at that name, R6-B1) and an open handle on it is kept through the unlink: what the handle shows afterwards is compared with the inspected sha, and so is the folder's
-// identity. A write that landed before the unlink (an editor's save, a write through an older handle, R4-B2, R5-B4, R6-B3) or a folder swapped under the work name (R6-B2) is then put back from the handle, to the file's
-// own name if that is free, else beside it, and the removal stops with the folder kept. A changed file seen before the unlink goes back only into a free name (R5-B2).
+// identity. Right before the unlink the file gets a second (hard-link) name, which needs no disk space (R7-B4), and the temporary name must still lead to the handle's file (R7-B2) and the handle's file must be the one lstat
+// saw on the way in (R7-B1); else the temporary name is left alone. A write that landed before the unlink (an editor's save, a write through an older handle, R4-B2, R5-B4, R6-B3) or a folder swapped under the work name
+// (R6-B2) is then put back by that second name, to the file's own name if that is free, else beside it; when the folder or the second name can no longer be trusted, a copy goes into the versions root instead, never through
+// the work name (R7-B3). The removal stops with the folder kept. A changed file seen before the unlink goes back only into a free name (R5-B2).
 // A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted. INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
-// Left open: a write landing after the unlink through a handle opened earlier (the file is deleted then, as it would be by any delete), and a rename over the unguessable temporary name.
+// Left open: a write landing after the second name is removed through a handle opened earlier (the file is deleted then, as it would be by any delete); a rename over the temporary name, or a swap of a directory above
+// the file, in the instant between the last identity check and the unlink (Node has no unlink-by-handle); and, only when the folder or second name cannot be trusted, a copy in the versions root that needs free disk space.
 export function removeVersionFolder(dir, listed, identity) {
   if (!(listed instanceof Map) || listed.size === 0 || !identity) throw new Error(`${dir} was not inspected`);
   const name = path.basename(dir);
@@ -1048,33 +1053,64 @@ export function removeVersionFolder(dir, listed, identity) {
   let done = false;
   try {
     sameFolder(work);
-    const unchanged = (rel, sha) => { if (hashRegularFileInside(work, rel) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
+    const unchanged = (rel, sha, seen) => { if (hashRegularFileInside(work, rel, seen) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
     for (const [rel, sha] of listed) unchanged(rel, sha);
     const dirs = new Set();
     for (const [rel, sha] of listed) {
-      unchanged(rel, sha);
+      const seen = {};
+      unchanged(rel, sha, seen);
       const abs = path.join(work, ...rel.split('/'));
       const aside = `${abs}.removing-${randomBytes(8).toString('hex')}`;
+      const keep = `${aside}.kept`;
       if (taken(aside)) throw new Error(`${aside} is in the way`);
       fs.renameSync(abs, aside);
       const fd = fs.openSync(aside, 'r');
       try {
-        const slurp = () => { const size = fs.fstatSync(fd).size; const bytes = Buffer.alloc(size); fs.readSync(fd, bytes, 0, size, 0); return bytes; };
+        // Every byte up to the end of the file: a short read must not leave the zero padding of the buffer in what is restored (R7-B5).
+        const slurp = () => {
+          const size = fs.fstatSync(fd).size;
+          const bytes = Buffer.alloc(size);
+          let got = 0;
+          while (got < size) { const n = fs.readSync(fd, bytes, got, size - got, got); if (n === 0) break; got += n; }
+          return bytes.subarray(0, got);
+        };
+        // Does `at` name the very file the handle holds (R7-B1, R7-B2)?
+        const same = (at) => { try { const s = fs.lstatSync(at); const f = fs.fstatSync(fd); return s.isFile() && s.dev === f.dev && s.ino === f.ino; } catch { return false; } };
         const changed = `${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`;
-        if (digest(slurp()) !== sha || !isInspected(work)) {
+        const opened = fs.fstatSync(fd);
+        const mode = opened.mode & 0o777;
+        const putBack = () => {
           let back = true;
           try { fs.linkSync(aside, abs); } catch { back = false; } // fails when a newer save already sits at the name: that one is kept, this one stays aside
           if (back) fs.rmSync(aside, { force: true });
+          return back;
+        };
+        // The handle's file was not the one checked on the way in (a directory above it swapped after the check, R7-B1), changed, or the folder is not ours any more.
+        if (digest(slurp()) !== sha || opened.dev !== seen.dev || opened.ino !== seen.ino || !isInspected(work)) {
+          const back = putBack();
           throw new Error(`${changed}${back ? '' : ` (kept as ${path.basename(aside)})`}`);
         }
-        const mode = fs.fstatSync(fd).mode & 0o777;
+        // A second name for the same file, made BEFORE the unlink: it needs no disk space, and whatever lands in the file afterwards is still reachable by it (R7-B4).
+        try { fs.linkSync(aside, keep); } catch {
+          const back = putBack();
+          throw new Error(`${dir} could not keep a recovery name for a listed file, so it was not removed: ${rel.slice(0, 100)}${back ? '' : ` (kept as ${path.basename(aside)})`}`);
+        }
+        // Where an edit goes back to. Through `work` (to its own name if free, else the kept name beside it) only while `work` is still the folder and the kept name still leads to the file; otherwise
+        // never through `work` (R7-B3): a copy in the versions root, under a name nobody else holds.
+        const restore = (bytes) => {
+          if (isInspected(work) && same(keep)) {
+            try { fs.linkSync(keep, abs); fs.rmSync(keep, { force: true }); return path.basename(abs); } catch { return path.basename(keep); }
+          }
+          const out = path.join(path.dirname(dir), `${name}.recovered-${randomBytes(8).toString('hex')}-${path.basename(abs)}`);
+          try { fs.writeFileSync(out, bytes, { flag: 'wx', mode }); } catch (err) { throw new Error(`${changed} and could not be saved (${err?.code ?? 'write failed'})`); }
+          return out;
+        };
+        // Something other than our file now sits at the temporary name (a save landing on it, R7-B2, or a directory above swapped, R7-B1): it is not ours to delete.
+        if (!same(aside)) throw new Error(`${changed} (put back as ${restore(slurp())})`);
         fs.rmSync(aside, { force: true });
         const after = slurp();
-        if (digest(after) !== sha || !isInspected(work)) {
-          let where = path.basename(abs);
-          try { fs.writeFileSync(abs, after, { flag: 'wx', mode }); } catch { where = path.basename(aside); fs.writeFileSync(aside, after, { flag: 'wx', mode }); }
-          throw new Error(`${changed} (put back as ${where})`);
-        }
+        if (digest(after) !== sha || !isInspected(work)) throw new Error(`${changed} (put back as ${restore(after)})`);
+        if (same(keep)) fs.rmSync(keep, { force: true });
       } finally { fs.closeSync(fd); }
       for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
     }
