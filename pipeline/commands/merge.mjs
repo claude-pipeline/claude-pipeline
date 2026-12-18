@@ -552,7 +552,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
   // A.4: never merge without the base re-read below, even if scan-range stops requiring a base sha.
   const noBase = ownerGoBaseProblem(live, { queueMode: queue.on === true });
   if (noBase !== null) return refuse('live-check', [noBase], { head });
-  const asked = { repo, pr, head, items: live.ownerItems, areas: live.areas, hold: hold ?? recHold ?? undefined, rulings: live.rulingsBlockDigest, rulingRows: live.rulingRowDigests }; // (absent hold = none: a record that names a hold never approves a PR without one)
+  const asked = { repo, pr, head, items: live.ownerItems, areas: live.areas, hold: hold ?? recHold ?? undefined, rulings: live.rulingsBlockDigest, rulingRows: live.rulingRowDigests, rulingsHead: live.rulingsHead }; // (absent hold = none: a record that names a hold never approves a PR without one)
   const gap = queue.on ? approvalGapSince(asked, pre.since) : approvalGap(asked);
   // #740: a "merge" the owner typed while the agent was still working (Claude Code queued it, #191 B2) never approves, but that is what the refusal says, not a stale record or a generic provenance gap.
   // On the queue route only a word newer than the ended record's end counts (the same window approvalGapSince uses).
@@ -566,7 +566,7 @@ async function ownerGoMergeCarrying({ root, config, pr, gh, ctx, track, carried 
   if (gap !== 'ok' && pre?.since !== undefined) return pre.staleTerminal(); // (the record of this head already ended: only a fresh "merge" re-queues it)
   if (gap !== 'ok') {
     const lines = requestLines({ head, items: live.ownerItems, repo, areas: live.areas, hold, rulings: live.rulings });
-    const reason = missingApproval(gap, `${repo} #${pr} head ${head.slice(0, 12)} items ${live.ownerItems}${live.areas.length > 0 ? ` areas ${live.areas.join(' ')}` : ''}${hold ? ` hold ${hold.id}` : ''}${live.rulingCount > 0 ? ` rulings ${live.rulingsDigest.slice(0, 12)}` : ''}`, `end the reply with ${lines.map((l) => `\`${l}\``).join(' and ')} (from \`P merge --pr ${pr} --dry-run --owner-go\`) and \`${readyLine([pr], { lift: hold !== null })}\`, and wait for the owner to type "merge"`, asked);
+    const reason = missingApproval(gap, `${repo} #${pr} head ${head.slice(0, 12)} items ${live.ownerItems}${live.areas.length > 0 ? ` areas ${live.areas.join(' ')}` : ''}${hold ? ` hold ${hold.id}` : ''}${live.rulingCount > 0 ? ` rulings ${live.rulingsHead}` : ''}`, `end the reply with ${lines.map((l) => `\`${l}\``).join(' and ')} (from \`P merge --pr ${pr} --dry-run --owner-go\`) and \`${readyLine([pr], { lift: hold !== null })}\`, and wait for the owner to type "merge"`, asked);
     const noted = [reason, ...clickNotes({ repo, prs: [pr], kinds: ['merge', 'merge-many'] })].join('; '); // (#472: a click that is waiting, refused or declined is said here, not hidden behind "no approval")
     return refuse('owner-go', [noted], { reason: noted, head });
   }

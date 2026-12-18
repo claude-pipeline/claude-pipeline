@@ -43,9 +43,10 @@ test('hook: a request ending with the block binds exactly the block (its normali
   const q = only(reply(H, ROW1, ROW2));
   assert.equal(q.rulings, rulingsBlockDigest(BLOCK));
   assert.match(q.rulings, /^[0-9a-f]{64}$/);
-  const { rulings, rulingRows, ...rest } = q;
+  const { rulings, rulingRows, rulingsHead, ...rest } = q;
   assert.deepEqual(rest, { pr: 58, head: HEAD.slice(0, 12), items: ITEMS, repo: REPO });
   assert.equal(rulingRows.length, 2, 'cp #1556: one candidate list per shown row');
+  assert.equal(rulingsHead, '0123456789ab', 'R1-B3: the shown header digits are recorded beside the rows');
   // white space is normalized, a changed row is a changed digest
   assert.equal(only(reply(`  ${H}  `, ROW1.replace(' · ', '  ·  '), ROW2)).rulings, q.rulings);
   assert.notEqual(only(reply(H, ROW1.replace('false positive', 'true positive'), ROW2)).rulings, q.rulings);
@@ -121,7 +122,7 @@ const crossWorld = () => {
 };
 const crossQ = { repo: REPO, pr: 58, head: HEAD, items: ITEMS, areas: [], hold: undefined };
 // `held`: the ids of the items the PR itself holds without text (finalgate passes them from the published state); only for those may the owner have been shown a shortened row.
-const liveOf = (state, held) => ({ rulings: rulingsBlockDigest(rulingsBlock(state)), rulingRows: rulingsRowDigests(state, held) });
+const liveOf = (state, held) => ({ rulings: rulingsBlockDigest(rulingsBlock(state)), rulingRows: rulingsRowDigests(state, held), rulingsHead: rulingsRowDigest(state).slice(0, 12) });
 const HELD = new Set(['R1-B1', 'R1-B2']);
 const shownBlock = (state) => rulingsBlock(state).split('\n');
 test('approvalGap: a click on a block shown from a restored redacted copy approves the full state, and the other way round (#1556)', (t) => {
@@ -149,6 +150,25 @@ test('approvalGap: a ruling with an empty reason is approved across checkouts, b
   assert.equal(approvalGap({ ...crossQ, ...liveOf(restored, HELD) }), 'ok', 'full dialog, restored state');
   ownerSays(t, 'merge', reply(...shownBlock(restored)));
   assert.equal(approvalGap({ ...crossQ, ...liveOf(full, HELD) }), 'ok', 'restored dialog, full state');
+});
+// Catches (cp #1556 R1-B3): the row path checked the header only for shape, so right rows under a header with wrong digits (a block whose digest never matched) were approved. The digits are now the row digest's
+// (the same in a full state and its restored copy) and the row path binds them.
+test('approvalGap: right rows under a header with other digits approve nothing, on the same checkout and across checkouts (#1556 R1-B3)', (t) => {
+  const { full, restored } = crossWorld();
+  assert.equal(shownBlock(full)[0], shownBlock(restored)[0], 'the header is the same in both kinds of checkout');
+  for (const [name, dialog] of [['restored', restored], ['full', full]]) {
+    const other = dialog === full ? restored : full;
+    const [header, ...rows] = shownBlock(dialog);
+    const wrong = header.replace(/[0-9a-f]{12}$/, (d) => (d === '0'.repeat(12) ? '1' : '0').repeat(12));
+    ownerSays(t, 'merge', reply(wrong, ...rows));
+    assert.equal(approvalGap({ ...crossQ, ...liveOf(dialog, HELD) }), 'none', `altered header, same checkout (${name})`);
+    assert.equal(approvalGap({ ...crossQ, ...liveOf(other, HELD) }), 'none', `altered header, across checkouts (${name} dialog)`);
+  }
+  // (records accumulate in the log, so the genuine replies come after every refusal above)
+  for (const [name, dialog] of [['restored', restored], ['full', full]]) {
+    ownerSays(t, 'merge', reply(...shownBlock(dialog)));
+    assert.equal(approvalGap({ ...crossQ, ...liveOf(dialog === full ? restored : full, HELD) }), 'ok', `the genuine header still approves across checkouts (${name} dialog)`);
+  }
 });
 test('approvalGap: a click on a block shown from the full state approves the restored copy (#1556)', (t) => {
   const { full, restored } = crossWorld();

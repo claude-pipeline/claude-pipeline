@@ -1510,10 +1510,11 @@ export function substituteRefusal(state, gate = DEFAULT_GATE) {
   return problems.length === 0 ? null : { error: 'substitute-unproven', reason: `a substitute review is not proven: ${problems.join('; ')}` };
 }
 
-// `Rulings <digest first 12>` then the rows, one per line; '' when there are none.
+// `Rulings <rulingsRowDigest first 12>` then the rows, one per line; '' when there are none. The header digits are the ROW digest's (cp #1556 R1-B3), identical for a full state and its restored redacted copy, so the owner-go
+// row path can bind them across checkouts (owner-go approvalsFor `rulingsHead`); the full rulingsDigest is unchanged and still what the review-complete marker records.
 export function rulingsBlock(state) {
   const { rows } = rulingsInventory(state);
-  return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
+  return rows.length === 0 ? '' : [`Rulings ${rulingsRowDigest(state).slice(0, 12)}`, ...rows].join('\n');
 }
 
 // Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation

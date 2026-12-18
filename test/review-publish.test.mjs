@@ -1112,14 +1112,14 @@ test('rulingsInventory: ordered by id, cache copies of a listed ruling skipped, 
   assert.match(row.replaceAll(' \u00b7 ', ' | '), /^[\x20-\x7e]+$/, 'printable ASCII apart from the separators');
 });
 
-test('rulingsDigest / rulingsBlock: none when empty, otherwise the digest of the rows and a header with its first 12 hex', () => {
+test('rulingsDigest / rulingsBlock: none when empty, otherwise the digest of the rows and a header with the first 12 hex of the ROW digest (R1-B3: the same in a restored copy)', () => {
   const empty = mk([it('R1-B1'), it('R1-S1', { bucket: 'SUGGESTION', final: decided({ decision: 'REJECT' }) })]);
   assert.equal(rulingsDigest(empty), 'none');
   assert.equal(rulingsBlock(empty), '');
   const s = mk([ruled('R1-B2'), ruled('R1-B1')]);
   const { rows } = rulingsInventory(s);
   assert.equal(rulingsDigest(s), sha256(rows.join('\n')));
-  assert.equal(rulingsBlock(s), [`Rulings ${rulingsDigest(s).slice(0, 12)}`, ...rows].join('\n'));
+  assert.equal(rulingsBlock(s), [`Rulings ${rulingsRowDigest(s).slice(0, 12)}`, ...rows].join('\n'));
   assert.notEqual(rulingsDigest(change(s, 'R1-B1', { final: decided({ decision: 'FOLLOW-UP', by: 'arbiter' }) })), rulingsDigest(s), 'a changed decision changes the digest');
 });
 

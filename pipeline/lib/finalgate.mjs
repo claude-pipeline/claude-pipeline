@@ -1288,6 +1288,7 @@ export async function evaluateOwnerGo({ root, config, pr, gh, env, sleep = defau
     rulingsBlockDigest: completion.rulings.blockDigest,
     // cp #1556: the per-row digests the owner's click may be bound to instead (a shown block from the other kind of checkout, full vs restored redacted copy): approvalsFor `rulingRows`.
     rulingRowDigests: completion.rulings.rowDigests ?? [], // (absent on the empty NO_RULINGS)
+    rulingsHead: (completion.rulings.rowDigest ?? 'none').slice(0, 12), // the header digits the block shows (R1-B3); the row path binds them
     rulingCount: completion.rulings.count,
   };
 }
