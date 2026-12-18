@@ -332,6 +332,11 @@ allow('dest=report; for stage in build test; do echo "$dest"; v=$(keywords=( # n
 allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr+=(case one); echo ok); done; dest=$stage; cp result "$dest"');
 allow('dest=report; for stage in build test; do echo "$dest"; cat <(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(cat <(arr=(case one); echo ok)); done; dest=$stage; cp result "$dest"'); // (R1-F1: a `<(` inside a `$(`: its open case would swallow the `)` that closes the `$(`)
+// (R1-B4: the loop's own `done |` was read as a case pattern label while an array word `case` held a case open, so the later `dest=$stage` read as carried; a real case still holds its labels)
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(arr=(case one); echo ok); done | cat; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; arr=(case one); echo ok; done | cat; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do case $stage in build) :;; esac; bash "run-$previous-$stage.sh"; previous=$stage; done | cat', RUN);
 allow('dest=report; for stage in build test; do x=$(arr=(a b); case $stage in build) :;; esac; echo ok); echo "$dest"; done; dest=$stage; cp result "$dest"');
 deny('for stage in build test; do v=$(arr=(case one); echo ok); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1446):quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,

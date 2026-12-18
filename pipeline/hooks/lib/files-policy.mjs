@@ -3862,6 +3862,15 @@ const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${P
 // `cmd | esac` / `( esac` are syntax errors in bash and zsh. After `||` it still counts: zsh accepts `cmd || esac`; so does zsh's `;|` arm end (`echo ok;| esac`, R2-B1))
 const CASE_AS_PATTERN = /(?:\s|\\\r?\n)*[|)]/y;
 const caseIsPattern = (s, at) => { CASE_AS_PATTERN.lastIndex = at; return CASE_AS_PATTERN.test(s); };
+// (#1586 R1-B4: the innermost paren open around `at` is an array literal (`name=(`, `name+=(`), whose words are elements: a `case` / `esac` there is no keyword. A bounded look back, quotes unread: a miss only reads the word as before)
+const inArrayLiteral = (s, at) => {
+  let depth = 0;
+  for (let k = at - 1; k >= 0 && k >= at - 4096; k--) {
+    if (s[k] === ')') depth++;
+    else if (s[k] === '(') { if (depth === 0) return /[A-Za-z_]\w*\+?=$/.test(s.slice(Math.max(0, k - 64), k)); depth--; }
+  }
+  return false;
+};
 // (#1487 R3-B1/F1: `literal`, when given, is a Uint8Array the length of the text: 1 at each character whose innermost frame is a here-document body, quoted or not, i.e. printed text; text in a `$(` / backtick there has its own frame and stays 0.
 // #1487 pre-R4: only a body whose delimiter line was found is marked: an unterminated one (a misread shift, `a[1<<2]=x`, `let x=1<<2`) runs to the end of the text and must not drop a real loop after it: more names carried, never fewer)
 function quoteLevels(text, literal) {
@@ -4052,6 +4061,7 @@ function carriedLoopNames(text) {
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
+      if ((t[5] || t[6]) && inArrayLiteral(rest, t.index)) continue;
       if (t[3]) { if (own) depth++; }
       else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
       else if (t[6]) { if (own && cases > 0) cases--; }
