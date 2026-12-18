@@ -3851,9 +3851,12 @@ const MAX_CARRIED_TOKENS = 20_000;
 // (#1440 R3-B1: the newline of a `\<newline>` continuation is no command boundary: `grep \<nl> case a` has `case` for an argument, as quoteLevels joins that text)
 const PROC_BREAK = String.raw`(?<!(?<!\\)\\)(?<!(?<!\\)\\\r)\n`;
 const PROC_BLANKS = String.raw`(?:[ \t]|\\\r?\n)*`;
-// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too)
-const PROC_KEYWORDS = String.raw`(?:(?:do|then|else|if|elif|while|until|time)(?:[ \t]|\\\r?\n)+)*`;
-const PROC_CASE = new RegExp(String.raw`(?<=(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS})case\s`, 'y');
+// (#1492: a keyword before `case` counts only when it is itself in command position, after a separator or another such keyword: in `$(rg -l if case notes)` the `if` is an argument, so `case` is too.
+// #1604: the same shapes as carriedLoopNames reads (#1559): `time` may take `-p` / `--`, and a keyword chain also counts after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`, not preceded by a non-separator, so the `}` of `${pat}` is none) that has no `;` of its own: `if { true; } then case …`)
+const PROC_KEYWORD = String.raw`(?:do|then|else|if|elif|while|until|time(?:(?:[ \t]|\\\r?\n)+(?:-p|--))*)`;
+const PROC_KEYWORDS = String.raw`(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)*`;
+const PROC_AFTER_CLOSING = String.raw`(?<![^\s;&|(){!])(?:\]\]|\}|fi|done|esac)(?:[ \t]|\\\r?\n)+(?:${PROC_KEYWORD}(?:[ \t]|\\\r?\n)+)+`;
+const PROC_CASE = new RegExp(String.raw`(?<=(?:(?:[;&|(){!]|${PROC_BREAK})${PROC_BLANKS}${PROC_KEYWORDS}|${PROC_AFTER_CLOSING}))case\s`, 'y');
 // (#1558: the same command position after the newline that ends a comment, which PROC_BREAK misses when a `\` ends the comment: `# note \<nl> if case …` opens a case as `; if case …` does)
 const AFTER_COMMENT_CASE = new RegExp(String.raw`^${PROC_BLANKS}${PROC_KEYWORDS}$`);
 const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${PROC_BLANKS})esac(?![\w])`, 'y');
@@ -4056,7 +4059,7 @@ function carriedLoopNames(text) {
     // is a pattern label (`done) …;;`), not the loop's end. Both only read on: a real `done)` inside a case arm makes more names carried, never fewer)
     // (#1291: only a `done` in command position, after `;` `&` `|` newline `(` `)` `{`, closes the loop: `done_count=0` or `echo done` did, so a name carried after it was missed.
     // No line-start case: `rest` begins in the loop's word list, so `for s in done b` would close at once. A closing quote or backtick may follow (`bash -c '…; done'`).
-    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own, and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). This is not PROC_CASE's rule (it lacks the closing words and `time -p`: #1604))
+    // A keyword not recognised here only reads on to a later `done`: more names count as carried, never fewer. #1559: a keyword before `case` counts only in command position: after `; & | newline ( ) { !`, or after a closing word (`]]`, a standalone `}`, `fi` / `done` / `esac`) that has no `;` of its own, and `time` may take `-p` / `--`. So `rg -l if case notes` opens no case, nor does `rg -l ${pat} if case notes` (that `}` ends a `${…}`). PROC_CASE (inside `$(…)` / `<(…)`) reads the same shapes since #1604)
     for (const t of rest.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=|\$\{?(\w+)|(?<![\w$.\/-])(for|while|until|select|foreach)\s|(?<=[;&|\n(){][ \t]*)(done)(?=$|[\s;&|)<>'"`])|(?<=(?:[;&|\n(){!][ \t]*(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)*|(?<![^\s;&|(){!])(?:\]\]|\}|fi|done|esac)[ \t]+(?:(?:(?:do|then|else|if|elif|while|until)|time(?:[ \t]+(?:-p|--))*)[ \t]+)+))(case)\s|(?<=(?:[;&\n){]|\|\||;\|)[ \t]*)(esac)(?=$|[\s;&|)<>'"`])/g)) {
       if (++tokens > MAX_CARRIED_TOKENS) return null;
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
