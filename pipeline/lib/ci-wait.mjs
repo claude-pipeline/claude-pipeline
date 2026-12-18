@@ -57,9 +57,9 @@
 // `others: [{name, status, url}]`, the head's NON-required check runs / statuses that are still running or not green (path-triggered
 // suites such as EW's SQL arms / Playwright), so a green required set never hides a pending one (#743); an unfinished workflow run of the
 // head (`readers.headRuns`) counts as a running entry too (a `needs:`-gated job has no check run yet). A running entry keeps the wait open
-// until --timeout (then `passed` with the entry in `others`, do not hand off). `options.waitOthers` (--wait-others) is no longer read: waiting is the default.
+// until --timeout (then `passed` with the entry in `others`: start ci-wait again within the restart cap, see the hand-off guide). `options.waitOthers` (--wait-others) is no longer read: waiting is the default.
 // A CURRENT failed one never reaches `others` (see the next paragraph), so a red entry there is a failure that is not current (it predates
-// the ready event and was never re-run): it does not change the verdict and is named to the owner in the hand-off.
+// the ready event and was never re-run, or a newer run that is still running superseded it): it does not change the verdict and is named to the owner in the hand-off.
 // A check nobody requires can still be required by the repo's own merge script (EW's path-gated `Embed probe`, #1186). So before
 // `passed`, a CURRENT failed non-required check run or status of the head (same bad set as a required one, judged by the same era
 // helpers: the latest non-skipped run per name; a failure that predates ready or was superseded by a run still active is not current;
@@ -874,8 +874,8 @@ export async function waitForCi({ readers, options, clock, onProgress = () => {}
     if (others.length > 0) {
       const list = (xs) => xs.map((o) => `${o.name}=${o.status}`).join(', ');
       const red = others.filter((o) => !RUNNING_OTHER.has(o.status));
-      // Only a running entry is waited for (restarts are capped by the hand-off guide). A CURRENT failure never gets here (it ends the wait `failed`, see unrequiredFailures), so a red entry is one that is not current (it predates the ready event and was never re-run): it never turns green and is named to the owner.
-      const advice = [...(running.length > 0 ? [`still running: ${list(running)}: start ci-wait again (up to the restart cap in the hand-off guide), then name the still-running check to the owner and hand off`] : []), ...(red.length > 0 ? [`red: ${list(red)}: a failure that predates the ready event and was never re-run, not a current one (a current failure would have ended the wait failed): name it to the owner in the hand-off`] : [])].join('; ');
+      // Only a running entry is waited for (restarts are capped by the hand-off guide). A CURRENT failure never gets here (it ends the wait `failed`, see unrequiredFailures), so a red entry is one that is not current (it predates the ready event and was never re-run, or a newer run that is still running superseded it): the code does not tell which, so the message does not claim either; it is named to the owner.
+      const advice = [...(running.length > 0 ? [`still running: ${list(running)}: start ci-wait again (up to the restart cap in the hand-off guide), then name the still-running check to the owner and hand off`] : []), ...(red.length > 0 ? [`red: ${list(red)}: not current (predates ready and never re-run, or superseded by a newer run that is still running): a current failure would have ended the wait failed; name it to the owner in the hand-off`] : [])].join('; ');
       return result(EXIT.OK, 'passed', { ...owedNote, others, message: `passed, but ${others.length} other check(s) on this PR are not green: ${list(others)}: ${advice}` });
     }
     return result(EXIT.OK, 'passed', { ...owedNote, others });

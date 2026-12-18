@@ -1786,10 +1786,10 @@ test('others (#743): a red non-required check is to be reported to the owner in 
   const red = await sim({ classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success', { id: 1 }), draftFail('Playwright suite', { id: 2 })] }).run();
   assert.equal(red.output.verdict, 'passed', JSON.stringify(red.output));
   assert.doesNotMatch(red.output.message, /do not hand off|start ci-wait again/);
-  assert.match(red.output.message, /red: Playwright suite=failure: a failure that predates the ready event and was never re-run, not a current one \(a current failure would have ended the wait failed\): name it to the owner in the hand-off/);
+  assert.match(red.output.message, /red: Playwright suite=failure: not current \(predates ready and never re-run, or superseded by a newer run that is still running\): a current failure would have ended the wait failed; name it to the owner in the hand-off/);
   const mixed = await sim({ classic: present('A'), timeline: readyTimeline, checkRuns: [cr('A', 'success', { id: 1 }), draftFail('Playwright suite', { id: 2 }), cr('SQL arms', null, { id: 3 })] }, { timeoutMs: 30_000 }).run();
   assert.match(mixed.output.message, /still running: SQL arms=in_progress: start ci-wait again/);
-  assert.match(mixed.output.message, /red: Playwright suite=failure: a failure that predates the ready event/);
+  assert.match(mixed.output.message, /red: Playwright suite=failure: not current/);
 });
 
 // Catches (R1-B2): a `needs:`-gated non-required job (EW "SQL arms pass lookup" -> "SQL arms (shard n/3)") has no check run until its predecessor finishes; a poll
@@ -1974,6 +1974,8 @@ test('#1186: a non-required failure that predates ready, or that a newer green r
     headRuns: [{ id: 10, workflow_id: 5, status: 'completed' }, { id: 11, workflow_id: 5, status: 'in_progress' }],
   }).run();
   assert.equal(superseded.output.verdict, 'passed', JSON.stringify(superseded.output));
+  // R5-B2: the red status is listed at timeout without the message asserting it predates ready (a newer run still running superseded it here)
+  assert.match(superseded.output.message, /red: guard=error: not current \(predates ready and never re-run, or superseded by a newer run that is still running\)/);
 });
 
 test('#1186: a pending or skipped non-required check never changes the verdict (a pending one is waited for only until --timeout, #743; a skipped one is never listed)', async () => {
