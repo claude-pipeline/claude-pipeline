@@ -2381,6 +2381,8 @@ test('#1612 a digit inside a ruby / perl switch cluster still reads as the inlin
   ]) assert.equal(bash(cmd), 'allow', cmd);
   for (const cmd of [
     'perl -0777 ~/.claude/pipeline/hooks/guard-files.mjs', 'ruby -W2 ~/.claude/pipeline/hooks/x.rb', 'ruby -W2 -T1 ~/.claude/pipeline/hooks/x.rb', 'perl -l0 ~/.claude/pipeline/hooks/x.pl',
+    // (the digit grammar is ruby / perl only: python's `-W2e` is a warning filter, so the next word is still a script file)
+    'python3 -W2e ~/.claude/pipeline/hooks/x.py',
     // (`-0777p` has no program text: the next word is a script file; `-0x1e` is hex, `-C7e` / `-i2e` take a value)
     'perl -0777p ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -0x1e ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -C7e ~/.claude/pipeline/hooks/x.pl', 'perl -i2e ~/.claude/pipeline/hooks/x.pl',
   ]) assert.equal(bash(cmd), 'deny', cmd);

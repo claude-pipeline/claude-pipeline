@@ -2134,15 +2134,17 @@ function feedInfo(cmds, raw) {
 }
 // #1612: a digit in a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) that ends in the program-text switch `e` / `E`; a no-value prefix grammar only (as in shell-parse.mjs).
 const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?|T\d*|0[0-7]*|l[0-7]*)*[eE]$/;
+const DIGIT_SWITCH_NAME = new RegExp(`^(?:ruby|perl)${VERSION}$`); // (ruby / perl only: python's `-W2e` is a warning filter; a name known only at run time keeps the digit rule, fail closed)
 const BENIGN_INTERP_OPTS = /^(?:--no-warnings|--trace-warnings|--enable-source-maps|--harmony|-B|-u|-O|-OO|-v|-w|-T|-t|-s)$/;
 // (R9-F1) Does the interpreter run on a program of its own (a code option, or a file operand that is not `-`)? `python3`, `python3 -`, `node`, `bash -s` read their program from stdin, wherever it comes from.
 // The same computation as runsInlineCode's last line; a version / help flag alone runs nothing.
 function lacksOwnProgram(argv) {
   let i = argv.findIndex((w) => INTERPRETERS.test(baseOf(w)));
+  const digitOk = i < 0 || DIGIT_SWITCH_NAME.test(baseOf(argv[i]));
   if (i < 0) i = 0; // (a name known only at run time: its words follow it)
   const rest = argv.slice(i + 1);
   const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
-  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a))) return false; // (#1612: digits in the cluster, before the script operand only)
+  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (digitOk && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return false; // (#1612: digits in the cluster, before the script operand only)
   // (R10-F6: `node -v`, `python3 -VV` print a version. #269 scan S2: only where the flag is a version / help flag: `-v` is verbose mode for python, bash, sh and zsh and ruby runs stdin after it, `bash -h` is hashall)
   if (rest.length === 1) {
     const n = i < 0 || i >= argv.length ? '' : baseOf(argv[i]);
@@ -2163,7 +2165,7 @@ function runsInlineCode(c, ctx) {
     // (fail closed: any word that is a code option, attached or not (`-e'..'`, `-cprint(1)`, `--eval`), no file operand, or an option we do not know before the first operand
     // (it may take a value, so what follows is not known to be the file: `node -r x.js -e ..`, `perl -I lib -e ..`, `python3 -W ignore -c ..`))
     const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
-    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a))) return true; // (#1612: a digit word counts only before the script operand: `render.py --offset -2em` passes -2em to the script)
+    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (DIGIT_SWITCH_NAME.test(baseOf(w)) && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return true; // (#1612: a digit word counts only before the script operand: `render.py --offset -2em` passes -2em to the script)
     return file < 0 || rest[file] === '-' || rest.slice(0, file).some((a) => !BENIGN_INTERP_OPTS.test(a));
   });
 }

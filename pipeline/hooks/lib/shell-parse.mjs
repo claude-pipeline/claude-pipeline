@@ -1611,6 +1611,7 @@ export function pathRunRecord(argv) {
 // #1612: a digit inside a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) still ends in the program-text switch. Only a no-value prefix grammar counts: digits follow only W, T, 0 (octal, so `-0x1e` is no match) or l, and any
 // value-taking switch (i x C D F I M m E K r) before a digit makes it no match; `-0777p` (no program text, the next word is a script file) and `-W2` are no match either.
 const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W[0-2]?|T\d*|0[0-7]*|l[0-7]*)*[eE]$/;
+const DIGIT_SWITCH_NAME = /^(?:ruby|perl)$/; // (python's `-W2e` is a warning filter: the digit grammar is ruby / perl only)
 function scriptFileOfArgv(argv) {
   if (!argv.length) return null;
   const name = base(argv[0]);
@@ -1641,7 +1642,7 @@ function scriptFileOfArgv(argv) {
     for (; i < argv.length; i++) {
       const t = argv[i];
       if (t === '--') { i++; break; }
-      if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || DIGIT_INLINE_SWITCH.test(t)) && !t.startsWith('--') && name !== 'node')) return null; // (#1612: a digit in the cluster, `-W2pe`, is no break in it)
+      if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || (DIGIT_SWITCH_NAME.test(name) && DIGIT_INLINE_SWITCH.test(t))) && !t.startsWith('--') && name !== 'node')) return null; // (#1612: a digit in the cluster, `-W2pe`, is no break in it)
       if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
       break;
     }
@@ -1676,7 +1677,7 @@ function interpReadsStdin(argv) {
   for (; i < argv.length; i++) {
     const t = argv[i];
     if (t === '--') { i++; break; }
-    if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || DIGIT_INLINE_SWITCH.test(t)) && !t.startsWith('--') && name !== 'node')) return false; // (#1612)
+    if (INLINE_FLAGS.has(t.split('=')[0]) || ((/^-[A-Za-z]*[ecEmp]$/.test(t) || (DIGIT_SWITCH_NAME.test(name) && DIGIT_INLINE_SWITCH.test(t))) && !t.startsWith('--') && name !== 'node')) return false; // (#1612)
     if (/^(?:-v|-V|-h|--version|--help|--v8-options)$/.test(t)) return false; // prints and exits
     if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
     break;
@@ -1863,7 +1864,7 @@ function inlineCodeIndex(name, argv) {
     const t = argv[i];
     if (t === '--' || t === '-' || t[0] !== '-') return -1;
     const flag = t.split('=')[0];
-    if (['-e', '-E', '-p', '-c', '-r', '--eval', '--print'].includes(flag) || (name !== 'node' && (/^-[A-Za-z]*[ecEpr]$/.test(t) || DIGIT_INLINE_SWITCH.test(t)))) return t.includes('=') && t[1] === '-' ? i : i + 1; // (#1612)
+    if (['-e', '-E', '-p', '-c', '-r', '--eval', '--print'].includes(flag) || (name !== 'node' && (/^-[A-Za-z]*[ecEpr]$/.test(t) || (DIGIT_SWITCH_NAME.test(name) && DIGIT_INLINE_SWITCH.test(t))))) return t.includes('=') && t[1] === '-' ? i : i + 1; // (#1612)
     if (INTERP_VALUE_FLAGS.has(t)) i++;
   }
   return -1;
