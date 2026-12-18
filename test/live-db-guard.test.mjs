@@ -1390,6 +1390,27 @@ test('after-deploy: a marked file whose newest and latest completed Production d
   assert.equal('afterDeploy' in body(gfile(plain, 'name', 1)), false);
 });
 
+test('after-deploy: a marked CRLF file is refused for its CRLF and still told to wait for the production deploy, registered or not; an unmarked CRLF file gets no deploy sentence (#1574)', async (t) => {
+  // Failure caught: the character refusal dropping the timing instruction, so the owner applies a CRLF-marked migration by hand before its code is deployed (or is told to wait on a file that is not marked).
+  const marked = MARKED.replace(/\n/g, '\r\n');
+  const plain = SQL.replace(/\n/g, '\r\n');
+  for (const [label, scene] of [['deploy not registered', () => autoScene(t)], ['deploy registered', () => deployScene(t)]]) {
+    const s = await scene();
+    s.answer = () => ghBase({ text: marked, head: COMMIT });
+    const r = apply(s, { query: marked });
+    assert.equal(r.decision, 'deny', label);
+    assert.match(r.reason, /carriage return/, label);
+    assert.match(r.reason, /marked apply-after-deploy.*only after the production deploy/, label);
+    assert.deepEqual(hist(s), [], label);
+    const u = await scene();
+    u.answer = () => ghBase({ text: plain });
+    const ur = apply(u, { query: plain });
+    assert.equal(ur.decision, 'deny', label);
+    assert.match(ur.reason, /carriage return/, label);
+    assert.doesNotMatch(ur.reason, /deploy/, label);
+  }
+});
+
 test('after-deploy N3: an entry with cutoff-era keys keeps the registry valid and another ref readable, claims nothing, stays unregistered after a label set and a server add, and a fresh after-deploy on registers only that ref', async (t) => {
   // Failure caught: an unreleased #907 registration invalidating the registry, still letting a marked file apply (with no cutoff to compare), or an unrelated owner write turning it into a live registration.
   const other = { ref: 'zyxwvutsrq9876543210', name: 'Other', repo: 'acme/other', kind: 'live', autoMigrations: true, autoSince: '2026-11-01T00:00:00Z' };

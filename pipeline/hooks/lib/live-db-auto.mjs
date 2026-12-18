@@ -477,9 +477,16 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 }
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
-  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work
+  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work.
+  // That refusal always decides (never more eligible); only its reason gains the timing sentence (#1574) when a CRLF/CR-normalised copy still reads as marked apply-after-deploy, with the same marker logic as below.
+  // When that copy holds a character the fold refuses, the hint is left out: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
   const charProblem = sqlCharProblem(query);
-  if (charProblem !== null) return notEligible(charProblem);
+  if (charProblem !== null) {
+    const tolerant = typeof query === 'string' ? query.replace(/\r\n?/g, '\n') : '';
+    const tolerantFold = foldMarkerSafe(tolerant);
+    const hint = !tolerantFold.char && markedAfterDeploy(tolerant, tolerantFold.folded);
+    return notEligible(hint ? `${charProblem}; the file is marked apply-after-deploy: apply it only after the production deploy` : charProblem);
+  }
   // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
   if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go`);
