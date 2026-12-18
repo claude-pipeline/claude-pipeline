@@ -13,7 +13,7 @@ import { ownerRulingRefusal } from '../pipeline/lib/triage.mjs';
 import { toPosix } from '../pipeline/lib/paths.mjs';
 import { presentedRequests, presentedRoundRequest, presentedRuling, readyLine } from '../pipeline/hooks/lib/owner-go.mjs';
 import { asksDir, issueAsk, readAsk, roundAsk } from '../pipeline/hooks/lib/owner-go-click.mjs';
-import { run as mergeRun, dryRunMany, withAsk } from '../pipeline/commands/merge.mjs';
+import { run as mergeRun, dryRunMany, withAsk, whatWasDoneOf } from '../pipeline/commands/merge.mjs';
 import { run as triageRun } from '../pipeline/commands/triage.mjs';
 import { UsageError } from '../pipeline/lib/cli.mjs';
 
@@ -338,6 +338,17 @@ test('merge --ask: the PR body\'s "In plain English" section becomes the FIRST l
     const r = await dry(s, { home, gh: { body: bare } });
     assert.equal(r.output.ask.questions[0].question, `Merge #${PR}? (${r.output.ask.askId})\n\n${r.output.ownerStep.closing}`, JSON.stringify(bare));
   }
+});
+
+test('whatWasDoneOf: an inline code span inside a list item or quote is not a nested fence, so the "What was done" row stays; a real list-item fence still drops it', () => {
+  // failure caught (cp #1567): a "- ```npm test```" line (inline code, one line) read as a nested fence by the fail-safe, so a plain-English section after it lost its row
+  assert.equal(whatWasDoneOf('- ```npm test```\n\n## In plain English\nActual change.'), 'Actual change.');
+  assert.equal(whatWasDoneOf('> ```x```\n\n## In plain English\nActual change.'), 'Actual change.');
+  // the safe direction is kept: a list-item fence (info string without a backtick) may hide or fake a heading, so no row
+  assert.equal(whatWasDoneOf('- ```js\ncode\n```\n\n## In plain English\nX'), null);
+  assert.equal(whatWasDoneOf('- ~~~js\ncode\n~~~\n\n## In plain English\nX'), null);
+  // a tilde run has no same-line rule: "- ~~~x~~~" stays a fence-like line and keeps failing safe
+  assert.equal(whatWasDoneOf('- ~~~x~~~\n\n## In plain English\nX'), null);
 });
 
 test('merge-many: two ready PRs -> one multi-select question; each PR\'s Areas / Head lines are #N-prefixed, ONE 🔀 line; the hook reads both requests', async () => {

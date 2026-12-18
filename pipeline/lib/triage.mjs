@@ -9,6 +9,7 @@ import { RISK_LEVELS, isSubstituteRound, maxRiskOf, secondReviewerOf } from './s
 import { wholePrOwed } from './review-route.mjs';
 import { proofEfforts } from './substitute-proof.mjs';
 import { RULING_WHY } from '../hooks/lib/owner-go-click.mjs';
+import { ROW_SEP, STAND_IN, heldRowEntry, removedTextDigest, rowDigestOf, rowTextOf } from './ruling-rows.mjs';
 
 // The recommendation texts of the ruling dialog (cp #771) are installed code of the click verifier; the command and the tests read them here.
 export { RULING_WHY };
@@ -1274,7 +1275,7 @@ const byIdAsc = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 // fields and `rowTextDigest`, the digest of the text parts: content digest, title cell, why cell), hashed together. A redacted copy carries each ruling item's text digest as a stamp, so a restored copy
 // gives the same rulingsRowDigest as the full state it was made from. `rulingsDigest` itself is unchanged (markers recorded before this still match on the machine that has the full state); the final gate
 // compares the row digest only for a restored redacted copy that carries stamps. Id, decision, bucket, category and who ruled are read from the copy, so a changed ruling still changes it.
-export const STAND_IN = '(left out)'; // what review-context.mjs#redactRound puts where a reviewer's free text was
+export { STAND_IN }; // what review-context.mjs#redactRound puts where a reviewer's free text was (defined in ruling-rows.mjs, which reads it from a shown row)
 export const RULING_TEXT_KEY = 'rulingText';
 const HEX64 = /^[0-9a-f]{64}$/;
 const isRulingItem = (i) => (i.final?.decision === 'REJECT' || i.final?.decision === 'FOLLOW-UP') && i.final.needsHuman !== true && (isCriticalItem(i) || isRoundCapDeferral(i) || isPostMaxFinal(i) || isOwnerDeferral(i) || isSameOnBase(i));
@@ -1282,13 +1283,16 @@ export const textGone = (i) => [i.title, i.file, i.detail, i.codexReasoning, i.a
 // The stamp is read only for an item of a REDACTED state whose free text is actually gone: a full state (or an item that still has its text) always recomputes, so a hand-set stamp cannot spoof a row.
 const stampOf = (item, redacted) => (redacted === true && typeof item[RULING_TEXT_KEY] === 'string' && HEX64.test(item[RULING_TEXT_KEY]) && textGone(item) ? item[RULING_TEXT_KEY] : null);
 // What redaction removes from a row, and only that: the content digest, the title cell and, when the why cell is the final's own reason, that reason. A why the CLI wrote from retained fields (issue number, who
-// accepted, round, limit, fix head) is not in it: the row digest hashes it from the live item, so a copy that changes one of them changes the digest.
-const removedText = (item) => createHash('sha256').update(JSON.stringify([`content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null])).digest('hex');
-const rowTextDigest = (item, redacted) => createHash('sha256').update(JSON.stringify([stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX)])).digest('hex');
+// accepted, round, limit, fix head) is not in it: the row digest hashes it from the live item, so a copy that changes one of them changes the digest. (The hashing itself is lib/ruling-rows.mjs, shared with the
+// reader of a shown row, cp #1556.)
+const contentCellOf = (item) => `content ${rulingContentDigest([item])}`;
+const titleCellOf = (item) => `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`;
+const removedText = (item) => removedTextDigest(contentCellOf(item), titleCellOf(item), whyIsReason(item) ? `why: ${asciiLine(item.final.reason, WHY_MAX)}` : null);
+const rowTextDigest = (item, redacted) => rowTextOf(stampOf(item, redacted) ?? removedText(item), whyIsReason(item) ? null : asciiLine(rowWhy(item), WHY_MAX));
 // What redactRound writes on an item before its text is replaced: the digest of the text redaction removes from a ruling item, undefined for any other (an item that is already redacted keeps the stamp it carries).
 export const rulingTextStamp = (item) => (isRulingItem(item) ? (stampOf(item, true) ?? removedText(item)) : undefined);
 
-// -> { rows: [line], count }. Sorted by id; a by:'cache' copy is skipped when an item with the same fingerprint is already listed (a ruling
+// -> [{ item, id, row, stamped, digest }]. A row of a restored redacted copy shows its stamp (`text <stamp>`) where the full state shows `content <digest>` (cp #1556). Sorted by id; a by:'cache' copy is skipped when an item with the same fingerprint is already listed (a ruling
 // that was carried into later rounds is one dismissal, not several).
 function inventoryEntries(state) {
   const dismissed = allItems(state)
@@ -1307,11 +1311,14 @@ function inventoryEntries(state) {
   const group = (item) => (isRoundCapDeferral(item) || isPostMaxFinal(item) || isOwnerDeferral(item) ? 1 : 0);
   return kept.sort((a, b) => group(a.item) - group(b.item) || byIdAsc(a, b)).map(({ item, id }) => {
     const head = [id, item.final.decision, item.bucket, asciiLine(item.category, 40) || '-', `by ${byLabel(item)}`];
+    // cp #1556: a row that stands on a stamp (a restored redacted copy) shows the stamp in place of the content digest it cannot rebuild (`text <stamp>`), so a reader of the shown row has what the row
+    // digest hashes (rowDigestCandidates); the row of a full state is unchanged.
+    const stamp = stampOf(item, state?.redacted);
     return {
       item, id,
-      row: [...head, `content ${rulingContentDigest([item])}`, `"${asciiLine(String(item.title ?? '').replace(/"/g, "'"), TITLE_MAX)}"`, `why: ${asciiLine(rowWhy(item), WHY_MAX)}`].join(' \u00b7 '),
-      stamped: stampOf(item, state?.redacted) !== null,
-      digest: createHash('sha256').update([...head, rowTextDigest(item, state?.redacted)].join(' \u00b7 ')).digest('hex'),
+      row: [...head, stamp === null ? contentCellOf(item) : `text ${stamp}`, titleCellOf(item), `why: ${asciiLine(rowWhy(item), WHY_MAX)}`].join(ROW_SEP),
+      stamped: stamp !== null,
+      digest: rowDigestOf(head, rowTextDigest(item, state?.redacted)),
     };
   });
 }
@@ -1333,6 +1340,11 @@ export function rulingsDigest(state) {
   const { rows } = rulingsInventory(state);
   return rows.length === 0 ? 'none' : createHash('sha256').update(rows.join('\n')).digest('hex');
 }
+// The per-row digests, in row order (a record's shown rows are compared with them, cp #1556: owner-go approvalsFor via the scan's rulingRowDigests); [] when there are no rulings. A restored redacted copy gives the
+// same list as the full state it was made from.
+// `held` (a Set of item ids; the final gate passes the ids the PR itself holds without text): such a row is listed as heldRowEntry, so a shortened (stamped) shown row stands for it; a row of an item the PR holds in
+// full is the plain digest, and a shortened row never approves it (cp #1556 R1-B1). An own-reason why the PR copy holds EMPTY is listed for the empty form only, any other for `(left out)` only (R2-B1).
+export const rulingsRowDigests = (state, held = null) => inventoryEntries(state).map((e) => (held?.has(e.id) ? heldRowEntry(e.digest, whyIsReason(e.item) && !(typeof e.item.final.reason === 'string' && e.item.final.reason !== '')) : e.digest));
 // sha256 hex of the per-row digests joined by a newline (see the note above rowTextDigest); 'none' when there are no rulings.
 export function rulingsRowDigest(state) {
   const entries = inventoryEntries(state);
@@ -1498,10 +1510,11 @@ export function substituteRefusal(state, gate = DEFAULT_GATE) {
   return problems.length === 0 ? null : { error: 'substitute-unproven', reason: `a substitute review is not proven: ${problems.join('; ')}` };
 }
 
-// `Rulings <digest first 12>` then the rows, one per line; '' when there are none.
+// `Rulings <rulingsRowDigest first 12>` then the rows, one per line; '' when there are none. The header digits are the ROW digest's (cp #1556 R1-B3), identical for a full state and its restored redacted copy, so the owner-go
+// row path can bind them across checkouts (owner-go approvalsFor `rulingsHead`); the full rulingsDigest is unchanged and still what the review-complete marker records.
 export function rulingsBlock(state) {
   const { rows } = rulingsInventory(state);
-  return rows.length === 0 ? '' : [`Rulings ${rulingsDigest(state).slice(0, 12)}`, ...rows].join('\n');
+  return rows.length === 0 ? '' : [`Rulings ${rulingsRowDigest(state).slice(0, 12)}`, ...rows].join('\n');
 }
 
 // Did a round LATER than this item's current implementation mark ask whether the fix is real (round.confirmFixed lists its id)? An item re-marked after an earlier confirmation
