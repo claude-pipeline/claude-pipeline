@@ -2345,6 +2345,17 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
+// cp #1612: failure caught = `ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
+// Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
+test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
+  for (const cmd of [
+    `ruby -W2pe 'gsub(/x*/,"y")' notes.md`, `ruby -W2 -pe 'gsub(/x*/,"y")' notes.md`, `perl -l0pe 's/x*/y/' notes.md`, `perl -0777pe 's/x*/y/' notes.md`, `perl -i -0777pe 's/x*/y/' notes.md`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'perl -0777 ~/.claude/pipeline/hooks/guard-files.mjs', 'ruby -W2 ~/.claude/pipeline/hooks/x.rb', 'ruby -W2 -T1 ~/.claude/pipeline/hooks/x.rb', 'perl -l0 ~/.claude/pipeline/hooks/x.pl',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
   const F = '/home/u/.claude/pipeline-local/outbound-scan.json';

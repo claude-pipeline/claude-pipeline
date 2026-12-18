@@ -1638,7 +1638,7 @@ function scriptFileOfArgv(argv) {
     for (; i < argv.length; i++) {
       const t = argv[i];
       if (t === '--') { i++; break; }
-      if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return null;
+      if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z0-9]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return null; // (#1612: a digit in the cluster, `-W2pe`, is no break in it)
       if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
       break;
     }
@@ -1673,7 +1673,7 @@ function interpReadsStdin(argv) {
   for (; i < argv.length; i++) {
     const t = argv[i];
     if (t === '--') { i++; break; }
-    if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return false;
+    if (INLINE_FLAGS.has(t.split('=')[0]) || (/^-[A-Za-z0-9]*[ecEmp]$/.test(t) && !t.startsWith('--') && name !== 'node')) return false; // (#1612)
     if (/^(?:-v|-V|-h|--version|--help|--v8-options)$/.test(t)) return false; // prints and exits
     if (t.length > 1 && t[0] === '-') { if (INTERP_VALUE_FLAGS.has(t)) i++; continue; }
     break;
@@ -1860,7 +1860,7 @@ function inlineCodeIndex(name, argv) {
     const t = argv[i];
     if (t === '--' || t === '-' || t[0] !== '-') return -1;
     const flag = t.split('=')[0];
-    if (['-e', '-E', '-p', '-c', '-r', '--eval', '--print'].includes(flag) || (name !== 'node' && /^-[A-Za-z]*[ecEpr]$/.test(t))) return t.includes('=') && t[1] === '-' ? i : i + 1;
+    if (['-e', '-E', '-p', '-c', '-r', '--eval', '--print'].includes(flag) || (name !== 'node' && /^-[A-Za-z0-9]*[ecEpr]$/.test(t))) return t.includes('=') && t[1] === '-' ? i : i + 1; // (#1612)
     if (INTERP_VALUE_FLAGS.has(t)) i++;
   }
   return -1;

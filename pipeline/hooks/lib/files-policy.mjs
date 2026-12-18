@@ -2139,7 +2139,7 @@ function lacksOwnProgram(argv) {
   let i = argv.findIndex((w) => INTERPRETERS.test(baseOf(w)));
   if (i < 0) i = 0; // (a name known only at run time: its words follow it)
   const rest = argv.slice(i + 1);
-  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return false;
+  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z0-9]*[ecEprR]/.test(a))) return false; // (#1612: digits in the cluster)
   // (R10-F6: `node -v`, `python3 -VV` print a version. #269 scan S2: only where the flag is a version / help flag: `-v` is verbose mode for python, bash, sh and zsh and ruby runs stdin after it, `bash -h` is hashall)
   if (rest.length === 1) {
     const n = i < 0 || i >= argv.length ? '' : baseOf(argv[i]);
@@ -2160,7 +2160,7 @@ function runsInlineCode(c, ctx) {
     if (baseOf(w) === 'deno' && rest[0] === 'eval') return true;
     // (fail closed: any word that is a code option, attached or not (`-e'..'`, `-cprint(1)`, `--eval`), no file operand, or an option we do not know before the first operand
     // (it may take a value, so what follows is not known to be the file: `node -r x.js -e ..`, `perl -I lib -e ..`, `python3 -W ignore -c ..`))
-    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return true;
+    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z0-9]*[ecEprR]/.test(a))) return true; // (#1612)
     const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
     return file < 0 || rest[file] === '-' || rest.slice(0, file).some((a) => !BENIGN_INTERP_OPTS.test(a));
   });
