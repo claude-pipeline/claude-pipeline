@@ -3325,10 +3325,10 @@ function unsureVarReachingCommand(cmds, ctx) {
       if (hit !== null) return hit;
     }
   }
-  // (R3-B1: an xargs / parallel stage reaches here as the command it launches, marked fan; R3-B2: an interpreter with no script operand, or `-`, runs stdin as its program)
-  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || c.fan === true || c.fanWords !== undefined
-    || (baseName(c.argv[0]) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w)))
-    || (/^(?:python[0-9.]*|node|perl|ruby|php)$/.test(baseName(c.argv[0])) && (c.argv.length === 1 || c.argv.slice(1).includes('-'))));
+  // (R3-B1: an xargs / parallel stage reaches here as the command it launches, marked fan; R3-B2 / R4: a shell or interpreter the parser marks as reading its
+  // program from stdin (stdinShell: `python3 -`, `python3 -u`, a bare `node`; not `python3 sum.py -`, whose `-` is the script's argument))
+  const runsInput = (c) => typeof c.argv[0] === 'string' && (RUNS_TEXT.has(baseName(c.argv[0])) || c.fan === true || c.fanWords !== undefined || c.stdinShell === true
+    || (baseName(c.argv[0]) === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w))));
   for (const { body, g, at } of crossings) {
     if (!g.slice(at).some(runsInput)) continue;
     for (const c of body) {
