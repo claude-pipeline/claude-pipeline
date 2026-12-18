@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { approvalGap, holdBlock, presentedRequests, rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
+import { approvalGap, holdBlock, ownerGoDir, presentedRequests, rulingsBlockDigest } from '../pipeline/hooks/lib/owner-go.mjs';
 import { OWNER_ENTRY, mergeRequest, ownerSays, runHook } from './helpers/owner-go.mjs';
 import { LOCK_DIR, PR, bump, cli, ghEntries, scenario, ymlFor } from './helpers/gate-env.mjs';
 import { createFakeCodex, createFakeGh } from './helpers/fakegh-env.mjs';
@@ -43,9 +43,9 @@ test('hook: a request ending with the block binds exactly the block (its normali
   const q = only(reply(H, ROW1, ROW2));
   assert.equal(q.rulings, rulingsBlockDigest(BLOCK));
   assert.match(q.rulings, /^[0-9a-f]{64}$/);
-  const { rulings, rulingRows, rulingsHead, ...rest } = q;
+  const { rulings, rulingRowCandidates, rulingsHead, ...rest } = q;
   assert.deepEqual(rest, { pr: 58, head: HEAD.slice(0, 12), items: ITEMS, repo: REPO });
-  assert.equal(rulingRows.length, 2, 'cp #1556: one candidate list per shown row');
+  assert.equal(rulingRowCandidates.length, 2, 'cp #1556: one candidate list per shown row');
   assert.equal(rulingsHead, '0123456789ab', 'R1-B3: the shown header digits are recorded beside the rows');
   // white space is normalized, a changed row is a changed digest
   assert.equal(only(reply(`  ${H}  `, ROW1.replace(' · ', '  ·  '), ROW2)).rulings, q.rulings);
@@ -170,6 +170,26 @@ test('approvalGap: a stamped row whose why form is swapped against the PR copy i
       assert.equal(approvalGap({ ...crossQ, ...live }), 'ok', `${name} shown as the PR copy holds it`);
     }
   }
+});
+// Catches (cp #1556 R3-B1): the 5e2cdd32 hook gave a row shown with an empty why the same `stamped:` candidate as a withheld reason, and saved it under `rulingRows`. A saved record is never recomputed,
+// so one minted by that hook would still approve a PR copy that withholds the reason. The field is now `rulingRowCandidates`: a record carrying only the old field fails closed on the row path.
+test('approvalGap: a record minted by the earlier hook format (rulingRows, stamped candidate for an empty why) approves no PR copy on the row path (#1556 R3-B1)', (t) => {
+  const full = rulingState({ hash: 'h'.repeat(40), items: [claudeItem(), arbiterItem({ final: { decision: 'REJECT', by: 'arbiter', needsHuman: false, reason: 'a long reason' } })] });
+  const restored = restoredOf(full);
+  const [header, ...rows] = shownBlock(restored);
+  const lastRow = rows[rows.length - 1];
+  assert.match(lastRow, / why: \(left out\)\s*$/, 'the PR copy withholds the reason');
+  const shownEmpty = [header, ...rows.slice(0, -1), lastRow.replace(/ why: \(left out\)\s*$/, ' why:')];
+  const record = ownerSays(t, 'merge', reply(...shownEmpty));
+  const file = join(ownerGoDir(), `${record.session}.jsonl`);
+  const [q] = record.requests;
+  const current = q.rulingRowCandidates;
+  assert.ok(current[current.length - 1].some((c) => c.startsWith('stamped-empty:')), 'a current-format record tells the empty why from a withheld one');
+  // the 5e2cdd32 shape: the old field name, the empty-why row carrying the plain `stamped:` candidate a withheld reason also has
+  const { rulingRowCandidates, ...rest } = q;
+  const old = { ...rest, rulingRows: current.map((c) => c.map((d) => d.replace(/^stamped-empty:/, 'stamped:'))) };
+  writeFileSync(file, `${JSON.stringify({ ...record, requests: [old] })}\n`);
+  for (const live of [liveOf(restored, HELD), liveOf(full, HELD)]) assert.equal(approvalGap({ ...crossQ, ...live }), 'none', 'an old-format record never matches on the row path');
 });
 // Catches (cp #1556 R1-B3): the row path checked the header only for shape, so right rows under a header with wrong digits (a block whose digest never matched) were approved. The digits are now the row digest's
 // (the same in a full state and its restored copy) and the row path binds them.

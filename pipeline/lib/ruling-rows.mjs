@@ -52,7 +52,7 @@ export function rowDigestCandidates(rowText) {
 // The live entry of a row the PR holds without text: its digest and the same digest tagged STAMPED (a stamped shown row may stand for it), or STAMPED_EMPTY when the row's why is the final's own reason and the PR copy
 // holds that reason empty (`emptyWhy`): only that why form may be shown. Any other live row is the plain digest string.
 export const heldRowEntry = (digest, emptyWhy = false) => [digest, (emptyWhy ? STAMPED_EMPTY : STAMPED) + digest];
-// Does a record's shown rows (`rulingRows`: one array of candidate digests per shown row, in order) cover the LIVE rows (in order; each a digest string, or heldRowEntry's pair)? Same count, and
+// Does a record's shown rows (`rulingRowCandidates`: one array of candidate digests per shown row, in order) cover the LIVE rows (in order; each a digest string, or heldRowEntry's pair)? Same count, and
 // each live row has one of its digests among that row's candidates. False for anything else, and for no live rows: an absent live value fails closed.
 export function rowsCover(shown, live) {
   const ok = (d) => typeof d === 'string' && /^(stamped:|stamped-empty:)?[0-9a-f]{64}$/.test(d);
