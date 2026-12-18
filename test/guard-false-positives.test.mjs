@@ -543,6 +543,13 @@ test('#682: a loop read stays data beside commands that cannot receive or run wh
   for (const cmd of ['while read f; do ps -p $f; done < list | sh', 'while read f; do ps -p $f; done < list | sort | sh', 'while read f; do ps -p $f; done < list | sort | xargs rm', 'ls | while read -p x f; do ps -p $f; done', 'echo x | sh; pgrep a | while read f; do ps -p $f; done']) {
     assert.equal(gitOf(cmd).decision, 'deny', cmd);
   }
+  // #1522: failure caught = `sort` counted as harmless beside the readers although GNU sort hands its temporary data to the program named by
+  // --compress-program (or any unambiguous prefix, `--co…`): a loop's printed value reached `sh` through it and the line was allowed
+  for (const cmd of ['while read f; do ps -p $f; done < list | sort --compress-program=sh -S 1k', 'while read f; do ps -p $f | sort --com sh -S 1k; done < list', 'while read f; do ps -p $f; done < list | sort -S 1k --co=sh']) {
+    assert.equal(gitOf(cmd).decision, 'deny', cmd);
+  }
+  // (plain sort options still leave the value as data)
+  assert.equal(gitOf('while read f; do ps -p $f; done < list | sort -u -S 1k').decision, 'allow');
 });
 
 test('9a/9b: a backslash-escaped $ or backtick inside double quotes is literal text in a gh comment', () => {

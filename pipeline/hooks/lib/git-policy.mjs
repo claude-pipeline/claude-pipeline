@@ -3066,7 +3066,8 @@ function readLandsAsData(cmds, k, at = -1) {
     if (RUNS_TEXT.has(baseName(head))) return false;
     if (!head.includes('/') && head === 'gh' && GH_READ_ONLY.has(`${c.argv[1]} ${c.argv[2]}`) && !c.argv.slice(0, 3).some((w) => wordReads(w, k))) continue;
     if (!head.includes('/') && DATA_READERS.has(head) && !(head === 'printf' && c.argv.some((w) => /^-[A-Za-z]*v/.test(w)))) continue;
-    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))) continue;
+    if (!head.includes('/') && LOOP_NEUTRAL.has(head) && !c.argv.some((w) => wordReads(w, k))
+      && !(head === 'sort' && c.argv.slice(1).some((w) => /^--co/.test(w)))) continue; // (#1522: GNU sort runs --compress-program PROG, or any unambiguous prefix of it, on what it sorts)
     if (!head.includes('/') && emptinessTest(c.argv, k, c.quotedWords)) continue;
     // a stage before the loop (not inside any loop, listed before the read) runs before the value exists, and reads no name of its own
     if (at >= 0 && j < at && (c.loops?.length ?? 0) === 0 && !readLoops.some((l) => (c.loops ?? []).includes(l)) && !c.argv.some((w) => wordReads(w, k))) continue;
