@@ -240,6 +240,7 @@ function spawnAsync(file, args, extra, { cwd, env, input, timeoutMs, onStart } =
         // Safety net: if something still holds the pipes open (a helper that left the process group), give up on them rather than hang;
         // unref the child so one that survived the kill cannot keep the caller's process alive after the result is out.
         grace = setTimeout(() => {
+          child.stdin.destroy(); // an unfinished write of a large prompt is its own handle and would keep the caller alive
           child.stdout.destroy();
           child.stderr.destroy();
           child.unref();

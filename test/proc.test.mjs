@@ -475,14 +475,18 @@ test('runAsync: a timeout whose timer never fires (paused clock) still ends once
 test('runAsync: a grandchild in its own session that holds the pipes cannot keep a timed-out call waiting', async () => {
   const pidFile = join(scratch(), 'detached-grandchild.pid');
   const t0 = Date.now();
+  let pid = 0;
   try {
-    const r = await runAsync(process.execPath, [spawnSleeper, pidFile, 'detach'], { timeoutMs: 500 });
+    const r = await runAsync(process.execPath, [spawnSleeper, pidFile, 'detach'], { timeoutMs: 1500 });
     assert.equal(r.timedOut, true);
     assert.notEqual(r.code, 0);
     assert.ok(Date.now() - t0 < KILL_WITHIN_MS, `took ${Date.now() - t0} ms`);
   } finally {
-    try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* already gone */ }
+    // An empty or missing file must not become pid 0, which would signal the whole test-runner process group.
+    try { pid = Number(readFileSync(pidFile, 'utf8')); } catch { /* none recorded */ }
+    if (Number.isInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
   }
+  assert.ok(Number.isInteger(pid) && pid > 0, 'the fixture never recorded a grandchild pid');
 });
 
 test('planSpawn: Windows .cmd rejects args cmd.exe cannot carry', () => {
