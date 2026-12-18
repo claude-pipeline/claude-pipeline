@@ -370,6 +370,32 @@ test('refusals before the claim: no session id, a numbered file, a dev project, 
   assert.equal(f.supabase.calls.length, 1);
 });
 
+test('#1574 R1-B2: a CRLF (or BOM) migration refused for its characters says to apply it only after the production deploy when it carries the plain marker, and says nothing of the deploy when it does not', async (t) => {
+  // Failure caught: `live-db apply` (the main post-merge route) returning the bare carriage-return refusal for a marked file, so the owner applies it by hand before its code is deployed; or a wrong "wait" on an unmarked file.
+  const marked = '-- pipeline: apply-after-deploy\r\n' + SQL.replace(/\n/g, '\r\n');
+  const plain = SQL.replace(/\n/g, '\r\n');
+  for (const [what, sql, wait] of [['CRLF marked', marked, true], ['BOM + CRLF marked', `\uFEFF${marked}`, true], ['CRLF unmarked', plain, false]]) {
+    const s = scene(t, { sql, typed: false });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 1, what);
+    assert.match(r.output.message, /carriage return|control or bidirectional/, what);
+    if (wait) assert.match(r.output.message, /marked apply-after-deploy.*only after the production deploy/, what);
+    else assert.doesNotMatch(r.output.message, /deploy/, what);
+    assert.equal(s.supabase.calls.length, 0, what);
+  }
+  // R2-F1: the same for the "the owner applies this file" refusals (no-transaction statement) that return before the marker is read
+  const concurrently = `${SQL}\nCREATE INDEX CONCURRENTLY idx_b1_x ON public.b1_x (id);\n`;
+  for (const [what, sql, wait] of [['CONCURRENTLY marked', `-- pipeline: apply-after-deploy\n${concurrently}`, true], ['CONCURRENTLY unmarked', concurrently, false]]) {
+    const s = scene(t, { sql, typed: false });
+    const r = await apply(s);
+    assert.equal(r.exitCode, 1, what);
+    assert.equal(r.output.reason, 'no-transaction', what);
+    if (wait) assert.match(r.output.message, /marked apply-after-deploy.*only after the production deploy/, what);
+    else assert.doesNotMatch(r.output.message, /deploy/, what);
+    assert.equal(s.supabase.calls.length, 0, what);
+  }
+});
+
 test('supabase not found: exit 3, nothing claimed, a later apply with a binary still succeeds; a failed or timed-out run is exit 1 and says the go is used', async (t) => {
   // Failure caught: a missing CLI burning the owner's go; a failed apply reported as success; a retry that would re-run a used go.
   const s = scene(t);

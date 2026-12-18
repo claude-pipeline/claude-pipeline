@@ -21,7 +21,7 @@ import { readDbRefs } from '../hooks/lib/db-refs.mjs';
 import { SESSION_RE } from '../hooks/lib/owner-go.mjs';
 import { authorizeMigration } from '../hooks/lib/live-db-guard.mjs';
 import { liveDbAsk } from '../hooks/lib/owner-go-click.mjs';
-import { readAttemptLog } from '../hooks/lib/live-db-auto.mjs';
+import { afterDeployHint, readAttemptLog } from '../hooks/lib/live-db-auto.mjs';
 import { blobAt, buildBlock, canonicalDataSql, liveDbRecords, liveLabel, migrationBytesProblem, migrationLayout, migrationNoTxProblem, migrationSqlProblem, migrationTxControlProblem, migrationVersionOf, numberedMigrationReason, repoOf, sha256Of, summaryProblem, withGitDeadline } from '../hooks/lib/live-db-go.mjs';
 
 export const meta = {
@@ -163,11 +163,11 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
   const sql = blobAt(dir, commit, file);
   if (sql === null) return refuse(`${file} is not committed at ${commit.slice(0, 12)} in this repository (after a merge: \`git fetch origin <sha>\` first)`);
   const problem = migrationBytesProblem(sql);
-  if (problem) return refuse(problem);
+  if (problem) return refuse(`${problem}${afterDeployHint(sql)}`);
   const txProblem = migrationTxControlProblem(sql);
-  if (txProblem) return refuse(txProblem, { reason: 'transaction-control' });
+  if (txProblem) return refuse(`${txProblem}${afterDeployHint(sql)}`, { reason: 'transaction-control' });
   const noTxProblem = migrationNoTxProblem(sql);
-  if (noTxProblem) return refuse(noTxProblem, { reason: 'no-transaction' });
+  if (noTxProblem) return refuse(`${noTxProblem}${afterDeployHint(sql)}`, { reason: 'no-transaction' });
   const sqlSha256 = sha256Of(sql);
 
   const sb = ctx.supabase ?? defaultSupabase;
@@ -190,7 +190,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
     for (const r of goRecords) if (typeof r.repo === 'string' && COMMIT_RE.test(String(r.head)) && typeof r.file === 'string' && FILE_RE.test(r.file)) want.set(`${r.repo}@${r.head}:${r.file}`, { repo: r.repo, head: r.head, file: r.file });
     if (want.size === 0) {
       const slug = repoOf(dir);
-      if (slug === null) return refuse(`${file} is over 300 lines or holds characters a model cannot re-type, so its block shows a link to it, and this checkout has no origin remote to link to: the owner applies it`, { reason: 'link-unverified' });
+      if (slug === null) return refuse(`${file} is over 300 lines or holds characters a model cannot re-type, so its block shows a link to it, and this checkout has no origin remote to link to: the owner applies it${afterDeployHint(sql)}`, { reason: 'link-unverified' });
       want.set(`${slug}@${commit}:${file}`, { repo: slug, head: commit, file });
     }
     const verified = [];
@@ -209,7 +209,7 @@ async function applyMigration(values, positionals, ctx, { env, home }) {
 
   // R1-B1: how the SQL reaches supabase: on stdin (`-f /dev/stdin`), so no file holds the approved bytes between the approval and the run. Windows has no /dev/stdin and a temp file's bytes cannot be shown to be the ones the CLI read
   // (R2-B7): it is refused here, before the claim, and the owner applies the file.
-  if ((ctx.platform ?? process.platform) === 'win32') return refuse(`${file} cannot be applied from Windows: the supabase CLI can only read the SQL from a file there, and the bytes it reads from a file cannot be proven to be the approved ones; the owner applies it`, { reason: 'windows' });
+  if ((ctx.platform ?? process.platform) === 'win32') return refuse(`${file} cannot be applied from Windows: the supabase CLI can only read the SQL from a file there, and the bytes it reads from a file cannot be proven to be the approved ones; the owner applies it${afterDeployHint(sql)}`, { reason: 'windows' });
   const wrappedText = wrapMigration(sql, stamp.version, stamp.name);
   let tmp = null;
   try {
@@ -340,13 +340,13 @@ export async function run(argv, ctx = {}) {
   try { working = readFileSync(path.join(dir, file), 'utf8'); } catch { return FAIL(`${file} cannot be read in the working tree`); }
   if (working !== committed) return FAIL(`${file} in the working tree differs from HEAD:${file}: commit it (or restore it) so what the owner approves is what is committed`);
   const problem = migrationSqlProblem(committed) ?? migrationTxControlProblem(committed) ?? migrationNoTxProblem(committed);
-  if (problem) return FAIL(problem);
+  if (problem) return FAIL(`${problem}${afterDeployHint(committed)}`);
   const layout = migrationLayout(committed);
   // a file in the summary layout (over 300 lines, or with a character a model cannot re-type) can only be applied by `live-db apply` (apply_migration refuses its go), which needs a recordable name
   if (layout === 'summary' && !recordableName(migrationVersionOf(path.posix.basename(file)))) return FAIL(nameReason(file), { reason: 'migration-name' });
-  if (layout === 'summary' && repo === null) return FAIL(`${file} is over 300 lines or holds characters a model cannot re-type, so its block shows a link to it, and this checkout has no origin remote to link to (the owner could not open it): the owner applies it`);
+  if (layout === 'summary' && repo === null) return FAIL(`${file} is over 300 lines or holds characters a model cannot re-type, so its block shows a link to it, and this checkout has no origin remote to link to (the owner could not open it): the owner applies it${afterDeployHint(committed)}`);
   // R3-F1: and apply refuses it on Windows (the CLI can only read a file there), so a go asked for it could never be spent
-  if (layout === 'summary' && (ctx.platform ?? process.platform) === 'win32') return FAIL(`${file} is over 300 lines or holds characters a model cannot re-type and cannot be applied from Windows (the supabase CLI can only read the SQL from a file there): the owner applies it`, { reason: 'windows' });
+  if (layout === 'summary' && (ctx.platform ?? process.platform) === 'win32') return FAIL(`${file} is over 300 lines or holds characters a model cannot re-type and cannot be applied from Windows (the supabase CLI can only read the SQL from a file there): the owner applies it${afterDeployHint(committed)}`, { reason: 'windows' });
   let prHead;
   try {
     const gh = ctx.gh ?? createGitHub({ cwd: dir, env });

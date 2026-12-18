@@ -18,7 +18,7 @@ import { insideClaudeCode } from '../../lib/owner-only.mjs';
 import { REF_RE, autoEntry, dbRefsFile, readDbRefs, trustedServer } from './db-refs.mjs';
 import { readMachineId, release, tryAcquire } from '../../lib/locks.mjs';
 import { gh } from '../../lib/proc.mjs';
-import { LIVE_DB_KIND, sha256Of, sqlCharProblem } from './live-db-go.mjs';
+import { LIVE_DB_KIND, MIGRATION_MAX_BYTES, sha256Of, sqlCharProblem } from './live-db-go.mjs';
 import { FUTURE_SKEW_MS, readRecords } from './owner-go.mjs';
 
 export const LIVE_DB_CONSUMED_REL = '.claude/pipeline-state/owner-go/live-db-consumed';
@@ -74,6 +74,20 @@ function foldMarkerSafe(query) {
 }
 const AFTER_DEPLOY_FOLDED_RE = /pipeline[:-][ \t]*apply[:-]after[:-]deploy/i;
 const markedAfterDeploy = (query, folded) => AFTER_DEPLOY_RE.test(query) || AFTER_DEPLOY_FOLDED_RE.test(folded);
+// #1574: the timing sentence (starting "; ") for a refusal that returns before the marker is read: '' unless the file reads as marked apply-after-deploy.
+// The plain ASCII marker counts on its own (it is unambiguous whatever else the file holds, a BOM or a character the fold refuses included); the folded look-alike form counts only when the fold is clean, and a file is read
+// with CR / CRLF as line ends. Reads no more files as marked than the main path does, and never makes a file more eligible: a missing hint is acceptable, a wrong "wait" on an unmarked file is not.
+export function afterDeployHint(query) {
+  if (typeof query !== 'string') return '';
+  // neither marker regex matches across a CR or LF, so CRLF / CR files need no line-end copy
+  let marked = AFTER_DEPLOY_RE.test(query);
+  // the fold copies the text a character at a time: a file over the migration size cap (already refused for its size) is never folded
+  if (!marked && query.length <= MIGRATION_MAX_BYTES) {
+    const fold = foldMarkerSafe(query);
+    marked = !fold.char && AFTER_DEPLOY_FOLDED_RE.test(fold.folded);
+  }
+  return marked ? '; the file is marked apply-after-deploy: apply it only after the production deploy' : '';
+}
 const MAX_PR_FILE_PAGES = 30;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
 const OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
@@ -480,9 +494,10 @@ export function autoApply({ home, entry, server, name, query, session, now, left
 }
 
 function autoCheck({ home, entry, server, name, query, session, now, leftMs, env, carrier, io }) {
-  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work
+  // a file the go path refuses for its characters (CRLF, NUL, hiding control, U+FFFD) is reported as that, before the look-alike refusal below, whose "takes the owner's go" would point at a go that cannot work.
+  // That refusal always decides (never more eligible); only its reason gains the timing sentence (#1574, see afterDeployHint).
   const charProblem = sqlCharProblem(query);
-  if (charProblem !== null) return notEligible(charProblem);
+  if (charProblem !== null) return notEligible(`${charProblem}${afterDeployHint(query)}`);
   // #1502: a character outside plain ASCII and the short symbol list is never auto-applied (see MARKER_SAFE_SYMBOLS)
   const fold = typeof query === 'string' ? foldMarkerSafe(query) : { folded: '' };
   if (fold.char) return notEligible(`the file holds ${fold.char} on line ${fold.line}, a character outside plain ASCII and the short symbol list: a look-alike letter could hide an apply-after-deploy marker, so it takes the owner's go${markedAfterDeploy(query, fold.folded) ? '; the file is also marked apply-after-deploy: give the go only after the deploy' : ''}`); // (#1572: the marker is still the timing of that go)

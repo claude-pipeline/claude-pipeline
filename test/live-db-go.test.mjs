@@ -271,6 +271,9 @@ test('present: refuses a dirty file, a CRLF file, a 61-line data fix, trailing w
   w.repo.write(FILE, 'select 1;\r\nselect 2;\r\n');
   const crlfHead = w.repo.commit('crlf');
   assert.match((await mig(REF, crlfHead)).output.message, /carriage return/);
+  w.repo.write(FILE, '-- pipeline: apply-after-deploy\r\nselect 1;\r\n');
+  const markedCrlfHead = w.repo.commit('marked crlf');
+  assert.match((await mig(REF, markedCrlfHead)).output.message, /carriage return.*marked apply-after-deploy.*only after the production deploy/);
   const sqlFile = join(w.home, 'fix.sql');
   const data = (text) => { writeFileSync(sqlFile, text); return run(['present', '--op', 'data', '--project', REF, '--sql-file', sqlFile, '--summary', 'fix'], ctx()); };
   const d = await data(`﻿${dataSql}\n\n`);
