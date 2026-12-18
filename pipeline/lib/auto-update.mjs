@@ -23,8 +23,9 @@
 //   any other failure                 -> a notice once per (reason, main sha)
 //
 // Rollout (PR B): the first install of this code is the owner's manual `pipeline update`. From then on every pipeline command is a fresh
-// process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder, so the job needs no restart.
-// Old version folders in pipeline-versions/ are KEPT: nothing here removes them (their automatic removal is filed as #1565).
+// process running the installed code, and (#1525) one that is still running from the previous install keeps that install's own folder until the cleanup below
+// removes it, so the job needs no restart.
+// Cleanup: every run (deps.cleanupVersions) removes retired pipeline-versions/ folders: after 1 hour when no live work is found, after 3 days whatever is running.
 //
 // STATUS FILE  <accountHome>/.claude/pipeline-state/update-status.json   (accountHome(): the passwd home, never $HOME). Written atomically
 // (a private temp file, then rename) on every run; a write that fails never fails the run. Read by the SessionStart hook, which must stay
@@ -220,7 +221,11 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
     const optional = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== null));
     writeJsonAtomic(statusPath, { version: STATUS_VERSION, state: st, checkedAt, installedSha: i, mainSha: m, ...optional });
   };
-  const done = (exitCode, o, silent = false) => ({ exitCode, compact: true, ...(silent ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o } });
+  // The cleanup's warnings (R1-B10): the installed job runs with --json, where `say` writes nothing, so they ride in the result (and a current run that would be silent is not, so they reach the job's log).
+  let cleanupWarnings = [];
+  const done = (exitCode, o, silent = false) => ({
+    exitCode, compact: true, ...(silent && cleanupWarnings.length === 0 ? { silent: true } : {}), output: { mode: 'scheduled', home, ...o, ...(cleanupWarnings.length ? { cleanupWarnings } : {}) },
+  });
   // A good run (nothing to do, or installed) ends every streak and forgets every notice, so the next failure tells the owner again.
   const clearState = () => { state = {}; persist(); };
   // Tell the owner once per key; a notify that throws is not marked told, so the next run tries again.
@@ -286,6 +291,14 @@ export async function runScheduled({ home, env, ctx = {}, say = () => {}, deps }
     writeStatus({ state: 'current', installedSha: sha, mainSha: sha });
     return done(EXIT.OK, { ok: true, action: 'none' }, true);
   };
+
+  // Old pipeline-versions/ folders (#1525) are cleaned up on every run, whatever else this run decides. Never fails the run.
+  try {
+    const cleaned = await auto.cleanupVersions?.({ home, env, accountHome: auto.accountHome ?? accountHome() });
+    const allWarnings = (Array.isArray(cleaned?.warnings) ? cleaned.warnings : []).map((w) => String(w).slice(0, 400));
+    cleanupWarnings = allWarnings.length > 10 ? [...allWarnings.slice(0, 10), `(+${allWarnings.length - 10} more)`] : allWarnings;
+    for (const warning of cleanupWarnings) say(`scheduled update: ${warning}`);
+  } catch { /* a failed cleanup is retried by the next run */ }
 
   try {
     main = auto.mainSha({ timeoutMs: NETWORK_TIMEOUT_MS, env, home });

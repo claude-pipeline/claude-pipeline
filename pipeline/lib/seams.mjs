@@ -31,8 +31,8 @@ export const SEAM_VARS = [
 // root, for what must outlive one version (a LaunchAgent's program path, the install's manifest).
 export const VERSIONS_DIR = 'pipeline-versions';
 const inVersionFolder = (root) => path.basename(path.dirname(root)) === VERSIONS_DIR;
-// A root inside pipeline-versions/ is an installed copy even when its INSTALLED.json is gone (the owner removed the folder under a running process): that process must not
-// turn into a "checkout" that honours test seams from its environment.
+// A root inside pipeline-versions/ is an installed copy even when its INSTALLED.json is gone: the cleanup of retired folders can remove the folder under a process that is
+// still running (suspended past the 3-day limit), and that process must not turn into a "checkout" that honours test seams from its environment.
 export const isInstalledCopy = (dir = pipelineRoot()) => inVersionFolder(dir) || existsSync(path.join(dir, 'INSTALLED.json'));
 export const claudeHomeOf = (root = pipelineRoot()) => path.dirname(inVersionFolder(root) ? path.dirname(root) : root);
 export const stablePipelineRoot = (root = pipelineRoot()) => (inVersionFolder(root) ? path.join(path.dirname(path.dirname(root)), 'pipeline') : root);
