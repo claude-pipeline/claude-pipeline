@@ -14,7 +14,7 @@ import { readClassicRequired } from '../lib/protection.mjs';
 
 export const meta = {
   summary: 'wait until the required CI of a ready PR is really done (ignores a draft-era skipped run), then report the verdict',
-  usage: 'pipeline ci-wait --pr N [--repo DIR] [--appear-timeout SEC=300] [--timeout SEC=3600] [--interval SEC=15] [--wait-all] [--wait-others]   -> {ok, verdict, head, readyAt, requiredSource, checks:[{name, appId, state, url, predatesReady? (true | null; true: a passing run or status dated before readyAt; null: the Actions run behind the status could not be read, unresolved; absent: not flagged; report only, the verdict is unchanged)}], message?, failures?, statusEvidence?, heldBy?, configChecks?, mergeState? (conflicting), others? (passed, on a PR with ci.e2e_label: [{name, status, url}] non-required checks still running or not green; a current failed or cancelled one ends the wait failed instead), notOwed? (passed, or failed under --wait-all: ci.merge_checks names with no producer at all, not owed), advisory? (passed: [{name, state, url}] current red ci.advisory_checks of the default branch config, reported not failed on)}; checks entries of ci.merge_checks carry source merge_checks; a failures entry of a current failed or cancelled NON-required check (a check only the repository merge command requires; a cancelled one counts unless a newer run of the same check replaced it, state cancelled; a still-active other run of its workflow, or a later attempt of its own run, keeps the wait going; its own run in the same attempt, a sibling job still running, does not) carries source unrequired (a non-required failure that a later attempt of its workflow run superseded keeps the wait going while that attempt is still running, bounded by --timeout); verdict passed (exit 0) | failed | timeout | missing | stale-skipped | conflicting (the PR conflicts with its base: no workflow ran; mergeState {mergeable, state}) | unverified | no-required-checks | head-moved | base-changed | draft (exit 1; a draft at the start: exit 2) | github (exit 3, 5 GitHub reads in a row failed)',
+  usage: 'pipeline ci-wait --pr N [--repo DIR] [--appear-timeout SEC=300] [--timeout SEC=3600] [--interval SEC=15] [--wait-all] [--wait-others (kept for compatibility: waiting for running non-required checks is the default)]   -> {ok, verdict, head, readyAt, requiredSource, checks:[{name, appId, state, url, predatesReady? (true | null; true: a passing run or status dated before readyAt; null: the Actions run behind the status could not be read, unresolved; absent: not flagged; report only, the verdict is unchanged)}], message?, failures?, statusEvidence?, heldBy?, configChecks?, mergeState? (conflicting), others? (passed, every PR: [{name, status, url}] non-required checks still running or not green; a running one is waited for until --timeout, then reported: the message says to start ci-wait again up to the restart cap in the hand-off guide, then name it to the owner; a current failed or cancelled one ends the wait failed instead, so a red entry here is not current (predates ready and never re-run, or superseded by a newer run that is still running): name it to the owner), notOwed? (passed, or failed under --wait-all: ci.merge_checks names with no producer at all, not owed), advisory? (passed: [{name, state, url}] current red ci.advisory_checks of the default branch config, reported not failed on)}; checks entries of ci.merge_checks carry source merge_checks; a failures entry of a current failed or cancelled NON-required check (a check only the repository merge command requires; a cancelled one counts unless a newer run of the same check replaced it, state cancelled; a still-active other run of its workflow, or a later attempt of its own run, keeps the wait going; its own run in the same attempt, a sibling job still running, does not) carries source unrequired (a non-required failure that a later attempt of its workflow run superseded keeps the wait going while that attempt is still running, bounded by --timeout); verdict passed (exit 0) | failed | timeout | missing | stale-skipped | conflicting (the PR conflicts with its base: no workflow ran; mergeState {mergeable, state}) | unverified | no-required-checks | head-moved | base-changed | draft (exit 1; a draft at the start: exit 2) | github (exit 3, 5 GitHub reads in a row failed)',
 };
 
 export const DEFAULT_APPEAR_SECONDS = 300;
@@ -55,14 +55,13 @@ export const run = guarded(async (argv, ctx) => {
 
   // The check names the pipeline itself requires (config + the implicit guard / review contexts): diagnostics only, for a
   // verdict `unverified`. A missing pipeline.yml is allowed (nothing configured); one that exists but does not load is an error: the
-  // config decides what is waited on (ci.merge_checks, ci.e2e_label), so a typo must not silently switch those waits off.
+  // config decides what is waited on (ci.merge_checks), so a typo must not silently switch those waits off.
   const loaded = await loadConfig(root);
   if (!loaded.ok && existsSync(loaded.path)) throw new Fail(EXIT.USAGE, { ok: false, error: 'config', errors: loaded.errors, path: loaded.path });
   const configChecks = loaded.ok ? [...new Set([...requiredChecks(loaded.config.ci), ...loaded.config.ci.merge_checks])] : [];
   // ci.merge_checks: judged like required checks once they report; one with no producer is notOwed (not part of
-  // branch protection). ci.e2e_label: on a PR carrying it, non-required checks that are still running or red are reported as `others`.
+  // branch protection). Non-required checks that are still running or red are reported as `others` on every PR (#743), no label needed.
   const mergeChecks = loaded.ok ? loaded.config.ci.merge_checks : [];
-  const e2eLabel = loaded.ok ? loaded.config.ci.e2e_label : null;
 
   // `ctx.ciWait` is the test seam: a scripted gh and a simulated clock.
   const seam = ctx.ciWait ?? {};
@@ -73,7 +72,6 @@ export const run = guarded(async (argv, ctx) => {
       return { head: v.headRefOid, isDraft: v.isDraft === true, createdAt: v.createdAt, base: v.baseRefName };
     },
     mergeable: async () => gh.prView(pr, ['mergeable', 'mergeStateStatus']), // only read when a required check never appeared: a conflicting PR runs no workflow (#471)
-    labels: async () => (gh.prView(pr, ['labels']).labels ?? []).map((l) => l?.name), // only read at the end of a pass, when ci.e2e_label is configured
     advisoryChecks: async (base) => advisoryChecksAtDefault(gh, base),
     classic: async (base) => readClassicRequired(gh, base),
     rules: async (base) => gh.branchRules(base),
@@ -87,7 +85,7 @@ export const run = guarded(async (argv, ctx) => {
   };
   const result = await waitForCi({
     readers,
-    options: { appearTimeoutMs: appear * 1000, timeoutMs: timeout * 1000, intervalMs: interval * 1000, waitAll: values['wait-all'] === true, waitOthers: values['wait-others'] === true, configChecks, mergeChecks, e2eLabel },
+    options: { appearTimeoutMs: appear * 1000, timeoutMs: timeout * 1000, intervalMs: interval * 1000, waitAll: values['wait-all'] === true, configChecks, mergeChecks },
     clock: seam.clock ?? realClock(),
     onProgress: seam.onProgress ?? ((line) => process.stderr.write(`ci-wait: ${line}\n`)),
   });

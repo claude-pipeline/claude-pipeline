@@ -701,7 +701,8 @@ function trackSwitch(sub, args, d, ctx, g) {
       // The fetch then makes the fetched lookup (the remote ref need not exist yet, R1-B11); without it the ordinary one. Anything else before (a restore, a stash, an index write, a pruning fetch, a `;`) leaves the branch unknown.)
       const at = ctx.gitAt;
       const top = (x) => x && !x.pipe && !x.bg && !x.maybeBg && !x.spawn && (x.up ?? []).length === 0 && (x.depth ?? 0) === 0 && (x.loops ?? []).length === 0;
-      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['--short', '--branch', '--porcelain'].includes(w) || /^-[sb]+$/.test(w));
+      // (#1540: also the untracked-files listing, `-u` / `-u<mode>` (last in a cluster: git reads the rest of the cluster as its mode) and `--untracked-files[=<mode>]`: it lists more files and writes nothing)
+      const readOnlyStatus = (a) => a[0] === 'git' && a[1] === 'status' && a.slice(2).every((w) => ['--short', '--branch', '--porcelain'].includes(w) || /^-(?!$)[sb]*(?:u(?:no|normal|all)?)?$/.test(w) || /^--untracked-files(?:=(?:no|normal|all))?$/.test(w));
       // (R5-B2: the fetch may be followed by read-only `git status` commands only, still && joined: they change neither the index contents nor a ref)
       const fi = at && ctx.fetchMark?.d === d && andJoined(ctx, ctx.fetchMark) ? ctx.fetchMark.i : -1;
       let provable = at?.level === 0 && top(at.cmds[at.i]);
@@ -1449,7 +1450,7 @@ function earlierWrittenTexts(ctx, abs) {
 }
 
 function reviewMarkerVerdict(group, verb, rest, dir, ctx) {
-  if (!(Object.hasOwn(TEXT_VERBS, group) && TEXT_VERBS[group].includes(verb))) return null;
+  if (!(Object.hasOwn(TEXT_VERBS, group) ? TEXT_VERBS[group] : []).includes(verb)) return null; // (hasOwn: `gh __proto__ list`, #1562)
   // (Phase 3b, Fable attacker pass: the pipeline's comments are the agent login's own, so `--edit-last` / `--delete-last` may blank or delete the
   // run record, which P merge then reads as "no record": an ordinary run, no owner "merge" needed for a resumed one. COMMENT_EDIT_DENIED.)
   if (verb === 'comment' && rest.some((w) => /^--(?:edit-last|delete-last)(?:=|$)/.test(w))) return deny(COMMENT_EDIT_DENIED);

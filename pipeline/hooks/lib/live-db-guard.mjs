@@ -722,6 +722,14 @@ const isInlineProgram = (words, i) => {
 // (`perl -0pi -e 's/\*\*X/Y/' notes.md`); a family name written in it is still refused, as the docs/cli.md residual says)
 // (R1-B1: only an `-e` the interpreter still reads as a switch: after `--` or the first operand (`perl -e … -- -e 'psq?'`) every word is an argument, and a switch that takes a separate
 // value is not known here, so it ends the scan too (the word stays checked); R1-F1: `-0` with its octal digits (`-0pe`, `-0777pe`) is part of the cluster; `-E` is perl's only (ruby's takes an encoding))
+// (#1563: the known switches that take their value as the NEXT word -- perl `-I dir`; ruby `-I dir`, `-r lib`, `-E enc`, `-C dir` -- consume it, so `perl -I lib -pe CODE` reads CODE as
+// program text, and `perl -I -e 'psq?'` reads `-e` as the directory, leaving `'psq?'` checked; R1-B1: a cluster ENDING in one of those letters (`-wI`, `-wC`) also takes the next word,
+// and R1-F1: a long option (`ruby --disable X`) may take the next word too, so both end the scan (the word stays checked) instead of being skipped)
+const SEPARATE_VALUE_SWITCHES = { perl: new Set(['-I']), ruby: new Set(['-I', '-r', '-E', '-C']) };
+// (R2-B1 / R3: fail closed, no list of valueless flags: every cluster ending in one of those letters ends the scan, except a word whose FIRST switch takes the rest of the word as its value,
+// so `-rlogger`, `-Iinc_I` or perl's `-CI` hold their value; R2-B2: a `--name=value` long option holds its value)
+const SEPARATE_VALUE_CLUSTER_END = { perl: /^-[A-Za-z0-9]+I$/, ruby: /^-[A-Za-z0-9]+[IrEC]$/ };
+const REST_IS_VALUE = { perl: /^-[IMmxiFCD]/, ruby: /^-[rIECxiF]/ };
 const isScriptText = (words, i) => {
   const n = commandName(words[0] ?? '');
   if (n !== 'perl' && n !== 'ruby') return false;
@@ -729,6 +737,8 @@ const isScriptText = (words, i) => {
   for (let j = 1; j < i; j += 1) {
     const w = words[j];
     if (cluster.test(w)) { if (j + 1 === i) return true; j += 1; continue; }
+    if (SEPARATE_VALUE_SWITCHES[n].has(w)) { j += 1; continue; }
+    if ((w.startsWith('--') && !w.includes('=')) || (SEPARATE_VALUE_CLUSTER_END[n].test(w) && !REST_IS_VALUE[n].test(w))) return false;
     if (w === '--' || w === '-' || !w.startsWith('-')) return false;
   }
   return false;

@@ -2363,3 +2363,10 @@ test('#900: `> \'&1\'` is a file write (the script it creates is judged); `>&2` 
   assert.ok(recs3("echo x > '&1'").map((r) => r.dest).includes('&1'));
   assert.deepEqual(recs3('echo x >&2; echo y 2>&1; echo z >&-').map((r) => r.dest), []);
 });
+
+// #1562: `constructor` found Object.prototype's own value in the copy tables, so `constructor a b` was recorded as a copy of a to b (a modelled writer) instead of an unknown command.
+test('#1562: a command named like an Object.prototype member stays an unknown command, never a modelled copy', () => {
+  const w = writesOf(simpleCommands('constructor a b'));
+  assert.ok(w.unmodelled.has(0));
+  assert.equal(w.recs.some((r) => r.copy === true), false);
+});

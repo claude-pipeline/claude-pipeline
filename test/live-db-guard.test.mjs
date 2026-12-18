@@ -1964,7 +1964,8 @@ test('#1114: a loop variable as the command head is read as the plain words its 
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
-  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  // (forward slashes: in a Windows home's `C:\Users\...` spelling the shell reads each `\` as an escape, so the script would write a harmless `C:Users...` file and is rightly allowed; quoted: a temp folder with a space would otherwise split the redirect target)
+  writeFileSync(join(home, 'w.sh'), `echo x > "${join(home, '.claude', 'hooks', 'x').replaceAll('\\', '/')}"\n`);
   const verdict = (command) => {
     const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
     delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
@@ -1974,9 +1975,6 @@ test('#1114: a loop variable as the command head is read as the plain words its 
     const out = hookOut(r);
     return { decision: out.permissionDecision, reason: out.permissionDecisionReason ?? '' };
   };
-  // (the two script-pick rows are POSIX-only: on a real Windows runner the files policy still reads the bare `a` after `sh ./$v.sh` as a file of an assumed protected
-  // folder and refuses, as it did before #1114 (fail-closed); the in-process win32 rows allow it, so the cause is in real Windows paths: its own follow-up)
-  const scriptPick = new Set(['for v in a b; do sh ./$v.sh; $v --version; done', 'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done']);
   for (const command of [
     'for v in a b; do sh ./$v.sh; $v --version; done', // (the issue's line: a script pick before the head made the files policy read a bare `a` as a file of an assumed protected folder)
     'for v in a b; do $v --version; done',
@@ -1984,7 +1982,6 @@ test('#1114: a loop variable as the command head is read as the plain words its 
     'for v in a b; do ${v} --version; done',
     'for v in a b c; do sh ./$v.sh; $v --version; done; v=z; for v in d e; do echo $v; done', // #746
   ]) {
-    if (process.platform === 'win32' && scriptPick.has(command)) continue;
     const r = verdict(command);
     assert.equal(r.decision, 'allow', `${command} -> ${r.reason}`);
   }

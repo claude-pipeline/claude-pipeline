@@ -2433,7 +2433,9 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
     ['sh -c "git checkout doc" && git push origin HEAD', guess],
     ['sh -c "git fetch origin && git checkout doc" && git push origin HEAD', fetchOnly],
     // R5-B1 / R5-B2: a status flag cluster with any other letter, and anything but a read-only status between the fetch and the checkout
-    ['git status -sbu && git fetch origin && git checkout doc && git push origin HEAD', guess],
+    ['git status -sbux && git fetch origin && git checkout doc && git push origin HEAD', guess],
+    ['git status -ub && git fetch origin && git checkout doc && git push origin HEAD', guess],
+    ['git status --untracked-files=x && git fetch origin && git checkout doc && git push origin HEAD', guess],
     ['git fetch origin && git stash && git checkout doc && git push origin HEAD', fetchOnly],
     ['git status && git fetch origin && git checkout doc && git restore doc && git push origin HEAD', { ...fetchOnly, pathExists: (p) => p.replace(/\\/g, '/').endsWith('/doc') }],
   ]) assert.equal(evaluate(c, o).decision, 'deny', c);
@@ -2442,6 +2444,8 @@ test('#845: a checkout of a made or remote-only branch becomes that branch; main
   // R4-B1 / R4-B2: the allowed prefixes of the clamp
   for (const c of ['git status && git fetch origin && git checkout agent/x && git push origin HEAD', 'git status -s -b && git fetch origin && git checkout agent/x && git push origin HEAD', 'cd /work/repo && git status --porcelain && git fetch origin && git checkout agent/x && git push origin HEAD']) assert.equal(evaluate(c, fetchOnly).decision, 'allow', c);
   for (const c of ['git status -sb && git fetch origin && git checkout agent/x && git push origin HEAD', 'git fetch origin && git status --short && git checkout topic && git push origin HEAD']) assert.equal(evaluate(c, fetchOnly).decision, 'allow', c);
+  // #1540: the untracked-files listing is read-only too (it was refused, so the branch stayed unknown and the push was denied)
+  for (const c of ['git status -sbu && git fetch origin && git checkout topic && git push origin HEAD', 'git status -uno && git fetch origin && git checkout topic && git push origin HEAD', 'git status -s -uall && git fetch origin && git checkout topic && git push origin HEAD', 'git status --untracked-files=normal -sb && git fetch origin && git checkout topic && git push origin HEAD', 'git fetch origin && git status --untracked-files && git checkout topic && git push origin HEAD']) assert.equal(evaluate(c, fetchOnly).decision, 'allow', c);
   assert.equal(evaluate('git checkout agent/x && git push origin HEAD', guess).decision, 'allow', 'no fetch before: the ordinary lookup answers when the remote ref exists');
   assert.equal(evaluate('cd /work/repo && git status && git checkout agent/x && git push origin HEAD', guess).decision, 'allow', 'cd and status before: the ordinary lookup');
   assert.match(evaluate('git checkout agent/x && git push origin HEAD', { branch: 'main', labels: [] }).reason, /git switch/);
@@ -3589,4 +3593,13 @@ test('script -qc"TEXT" (the command glued to its option cluster) is judged like 
 test('PR #1163 R2-B2: a guarded push behind an abbreviated --command, or as the last of several -c, is refused', () => {
   for (const l of [`script --co '${PUSH_G}' /dev/null`, `script --comm='${PUSH_G}' /dev/null`, `script -q --command '${PUSH_G}' /dev/null`, `script -c true -c '${PUSH_G}' /dev/null`, `script -c true --command='${PUSH_G}' /dev/null`]) assert.equal(evaluate(l).decision, 'deny', l);
   for (const l of ["script --co 'git status' /dev/null", "script -c true -c 'git status' /dev/null"]) assert.equal(evaluate(l).decision, 'allow', l);
+});
+
+// #1562: a word the user typed (`constructor`, `__proto__`, `hasOwnProperty`...) was looked up in a plain-object table and found Object.prototype's own value, so a harmless line was
+// refused with "internal error while checking this command (subs.includes is not a function)". Failure caught: a false refusal with a confusing message; each line below reaches a different table.
+test('#1562: a command, gh group or option named like an Object.prototype member is judged, never an internal error', () => {
+  for (const l of ['gh constructor x', 'gh constructor list', 'gh __proto__ list', 'gh hasOwnProperty x', 'constructor x', '__proto__ -c x', 'cp --constructor a b', 'constructor --__proto__ *.md']) {
+    const v = evaluate(l);
+    assert.equal(v.decision, 'allow', `${l}: ${v.reason ?? ''}`);
+  }
 });

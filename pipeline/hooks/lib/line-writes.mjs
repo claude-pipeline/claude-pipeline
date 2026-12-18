@@ -458,16 +458,18 @@ const urlBase = (u) => u.replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').p
 function argRecords(cmd, name, idx, lineEnv = {}, io = {}) {
   const args = cmd.argv.slice(1);
   const unknown = (dest, extra = {}) => ({ idx, dest, items: UNKNOWN, ...extra });
-  if (Object.hasOwn(COPY_STRICT, name) || Object.hasOwn(COPY_VALUE, name) || (name === 'git' && gitSub(args) === 'mv')) {
+  const copyStrict = Object.hasOwn(COPY_STRICT, name) ? COPY_STRICT[name] : undefined; // (hasOwn: a command word like `constructor` must not find an inherited value, #1562)
+  const copyValue = Object.hasOwn(COPY_VALUE, name) ? COPY_VALUE[name] : undefined;
+  if (copyStrict || copyValue || (name === 'git' && gitSub(args) === 'mv')) {
     const mv = name === 'git'; // git mv SRC DST: the words after the real subcommand
     let pos;
     let opts;
-    if (Object.hasOwn(COPY_STRICT, name)) {
-      const r = getoptStrict(args, COPY_STRICT[name]);
+    if (copyStrict) {
+      const r = getoptStrict(args, copyStrict);
       if (r.bad) return null; // (an option we cannot place may have shifted the operands)
       ({ pos, opts } = r);
     } else {
-      const [sv, lv] = mv ? ['', []] : COPY_VALUE[name];
+      const [sv, lv] = mv ? ['', []] : copyValue;
       ({ pos, opts } = getopt(mv ? args.slice(gitSubAt(args) + 1) : args, sv, lv));
     }
     if (mv) { // git -C d mv a b moves inside d (the words are read there); --work-tree / --git-dir / -c / a repeated -C: not placed
@@ -788,8 +790,7 @@ function ghPure(args, envKeys = []) {
     }
     return true;
   }
-  // (own keys only: `gh constructor …` must not read Object.prototype's function as a subcommand list, #1562)
-  const subs = Object.hasOwn(GH_READ, sub) ? GH_READ[sub] : undefined;
+  const subs = Object.hasOwn(GH_READ, sub) ? GH_READ[sub] : undefined; // (hasOwn: `gh constructor x` is a word the user typed, not a table row, #1562)
   if (!subs) return false;
   if (!subs.length) return true;
   const verb = rest.find((a) => !a.startsWith('-'));
