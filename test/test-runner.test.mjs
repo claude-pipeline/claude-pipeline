@@ -836,7 +836,8 @@ test('scripts/test.mjs stops a hung test file past CP_TEST_FILE_LIMIT_MS: non-ze
     pid = Number(/PROBE hang pid=(\d+)/.exec(r.stdout)?.[1]);
     assert.ok(Number.isInteger(pid), r.stdout + r.stderr);
     assert.notEqual(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stderr, /FAIL: runner-env-probe\.test\.mjs passed the per-file limit of 0\.02 min and was stopped/);
+    // Both wordings are correct guard outcomes. On a loaded Windows runner the PowerShell start-time lookup can miss its own timeout, the file's identity is then unconfirmed, and the runner stops the whole run instead of the one file (#1613).
+    assert.match(r.stderr, /FAIL: runner-env-probe\.test\.mjs passed the per-file limit of 0\.02 min(?: and was stopped|; its process could not be identified safely, so the whole run was stopped)/);
     await waitFor('the hung file to be gone', () => !pidAlive(pid));
   } finally {
     // the hung file is gone (waited for above) before the folder is removed: Windows keeps a folder busy while a process runs from it. The probe ends by itself after 30 s, so no raw-pid kill here (the pid may be another program's by now)
