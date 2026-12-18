@@ -1,6 +1,6 @@
 // Summarises the guard deny log (<home>/.claude/pipeline-state/guard-log.jsonl, written by the two guard hooks through
 // hooks/lib/deny-log.mjs): denies per day and per reason code over the last N days, so a false-block rate can be read
-// without scraping transcripts. Read-only; a missing file is an empty summary, unreadable lines are counted in `skipped`, lines without a UUID session id (test noise) in `nonUuid`, neither fatal.
+// without scraping transcripts. Read-only; a missing file is an empty summary, unreadable lines are counted in `skipped`, lines whose session id is missing or not a UUID in `nonUuid` (like `total` and `skipped`, only lines inside the --days window), neither fatal.
 import { readFileSync } from 'node:fs';
 import { EXIT, intOption, parseCommandArgs } from '../lib/cli.mjs';
 import { guardLogFile } from '../hooks/lib/deny-log.mjs';
@@ -10,8 +10,8 @@ export const meta = {
   usage: 'pipeline guard-log [--days N] [--file PATH]   -> {ok, file, days:{YYYY-MM-DD:{total,byCode}}, total, perDay, skipped, nonUuid}; default 7 days',
 };
 
-// A real session id is a UUID. Test runs that predate PIPELINE_GUARD_LOG=0 left lines with ids like "s" or "probe", or none: they are not denies a person met, so they are
-// left out of the counts (and counted in `nonUuid`, apart from the unreadable lines in `skipped`).
+// A real session id is a UUID. Lines with a missing or non-UUID session id (for example "s" or "probe", as test runs that predate PIPELINE_GUARD_LOG=0 left) are
+// left out of the counts and counted in `nonUuid`, apart from the unreadable lines in `skipped`.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const round1 = (n) => Math.round(n * 10) / 10;
@@ -28,8 +28,8 @@ export function summarize(text, { days = 7, now = Date.now() } = {}) {
     try { entry = JSON.parse(line); } catch { skipped += 1; continue; }
     const at = typeof entry?.ts === 'string' ? Date.parse(entry.ts) : NaN;
     if (entry === null || typeof entry !== 'object' || Number.isNaN(at)) { skipped += 1; continue; }
-    if (typeof entry.session !== 'string' || !UUID.test(entry.session)) { nonUuid += 1; continue; }
     if (at < cutoff) continue;
+    if (typeof entry.session !== 'string' || !UUID.test(entry.session)) { nonUuid += 1; continue; }
     const day = new Date(at).toISOString().slice(0, 10);
     const code = typeof entry.reason_code === 'string' && entry.reason_code !== '' ? entry.reason_code : 'other';
     const bucket = (byDay[day] ??= { total: 0, byCode: {} });

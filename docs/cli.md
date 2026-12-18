@@ -416,7 +416,7 @@ pipeline guard-log [--days N] [--file PATH]   -> {ok, file, days:{YYYY-MM-DD:{to
 
 Exit: 0 (a missing log is an empty summary) · 2 usage.
 
-Both guard hooks append one line per deny to `~/.claude/pipeline-state/guard-log.jsonl`: `{ts, session, hook, reason_code, cmd_hash}`. The command and reason text are never stored (`cmd_hash` is the first 16 hex of the command's SHA-256). The file rotates to `guard-log.1.jsonl` past 5 MB; `PIPELINE_GUARD_LOG=0` turns the log off. `perDay` is the total divided by the days that have entries; lines that cannot be read are counted in `skipped`, and lines whose session id is missing or not a UUID (test noise from before `PIPELINE_GUARD_LOG=0`; left out of the totals) in `nonUuid`.
+Both guard hooks append one line per deny to `~/.claude/pipeline-state/guard-log.jsonl`: `{ts, session, hook, reason_code, cmd_hash}`. The command and reason text are never stored (`cmd_hash` is the first 16 hex of the command's SHA-256). The file rotates to `guard-log.1.jsonl` past 5 MB; `PIPELINE_GUARD_LOG=0` turns the log off. `perDay` is the total divided by the days that have entries; lines that cannot be read are counted in `skipped`, and lines whose session id is missing or not a UUID (left out of the totals) in `nonUuid`; `nonUuid` counts only lines inside the `--days` window, like `total`.
 
 ## hardstops
 

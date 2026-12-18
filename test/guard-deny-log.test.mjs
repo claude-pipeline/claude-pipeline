@@ -379,11 +379,11 @@ test('guard-log: counts per day and code inside the window, skips bad lines, ign
 // Catches: test noise (session ids like "s" or "probe", or none) in the real log counting as denies a person met, so the false-refusal rate cannot be read from it (#1615).
 test('guard-log: a line whose session id is not a UUID is left out of the counts and reported in nonUuid (not skipped), a UUID one is counted', () => {
   const day = '2026-10-14T01:00:00.000Z';
-  const text = [entryLine(day, 'var'), entryLine(day, 'var', 's'), entryLine(day, 'var', 'probe'), entryLine(day, 'var', null), entryLine(day, 'var', '')].join('\n');
+  const text = [entryLine(day, 'var'), entryLine(day, 'var', 's'), entryLine(day, 'var', 'probe'), entryLine(day, 'var', null), entryLine(day, 'var', ''), entryLine('2026-01-01T01:00:00.000Z', 'var', 'old')].join('\n');
   const out = summarize(text, { now: NOW });
   assert.equal(out.total, 1);
   assert.deepEqual(out.days, { '2026-10-14': { total: 1, byCode: { var: 1 } } });
-  assert.equal(out.nonUuid, 4);
+  assert.equal(out.nonUuid, 4); // the old non-UUID line is outside the window: not counted
   assert.equal(out.skipped, 0);
 });
 
