@@ -3880,7 +3880,12 @@ function quoteLevels(text, literal) {
   const subs = []; // the open `$[ ]` / `${ }`, where `<<` is a shift or part of a subscript: [stack depth, closer, open openers] (#1487 pre-R4)
   // (#1440 R2-F1: a `case` / `esac` counts only in command position, as `carriedLoopNames` reads them: `grep case a` opens no case.
   // #1440 R4-B1: the newline that ends a comment is a boundary though a `\` ends the comment: PROC_BREAK reads that `\` as a continuation. #1470: the gap may hold `\<newline>` continuations (bash removes them), as PROC_BLANKS reads it. #1447: one reading for the `<(` / `>(` and the `$(` frame: +1 opens a case, -1 closes one)
-  const caseStep = (i, ch, open) => {
+  // (#1586: the parens open around a character, per `$(` / `<(` frame: true for an array literal (`name=(`, `name+=(`), whose words are elements, never commands: a `case` / `esac` there opens or closes nothing)
+  const parens = new WeakMap();
+  const openParen = (frame, i) => { const f = parens.get(frame) ?? []; f.push(/[A-Za-z_]\w*\+?=$/.test(text.slice(Math.max(0, i - 64), i))); parens.set(frame, f); };
+  const closeParen = (frame) => parens.get(frame)?.pop();
+  const caseStep = (i, ch, open, frame) => {
+    if (parens.get(frame)?.at(-1)) return 0;
     const afterComment = commentNl >= 0 && (ch === 'c' || ch === 'e') && (ch === 'c' ? AFTER_COMMENT_CASE : /^(?:[ \t]|\\\r?\n)*$/).test(text.slice(commentNl + 1, i));
     if (ch === 'c') { PROC_CASE.lastIndex = i; return (PROC_CASE.test(text) || (afterComment && /^case\s/.test(text.slice(i, i + 5)))) && !caseIsPattern(text, i + 4) ? 1 : 0; }
     if (ch === 'e' && open) { PROC_ESAC.lastIndex = i; return PROC_ESAC.test(text) || (afterComment && /^esac(?!\w)/.test(text.slice(i, i + 5))) ? -1 : 0; }
@@ -4007,16 +4012,16 @@ function quoteLevels(text, literal) {
     }
     const proc = ps.at(-1);
     if (proc && proc[2] === stack.length) {
-      if (ch === '(') { proc[0]++; continue; }
-      if (ch === ')') { if (proc[0] > 0) proc[0]--; else if (!proc[1]) { ps.pop(); closed = i; } continue; }
-      proc[1] += caseStep(i, ch, proc[1]);
+      if (ch === '(') { proc[0]++; openParen(proc, i); continue; }
+      if (ch === ')') { if (proc[0] > 0) { proc[0]--; closeParen(proc); } else if (!proc[1]) { ps.pop(); closed = i; } continue; }
+      proc[1] += caseStep(i, ch, proc[1], proc);
     }
     if (ch === "'" || ch === '"') stack.push([ch, i, 0]);
     else if (kind === '$(' && !(proc && proc[2] === stack.length)) {
       // (#1447: as in `<(…)`, a `)` closes the `$(` only at paren depth 0 and outside a `case … esac`: a case pattern's `)` closed it and the inner loop lost its level)
-      if (ch === '(') top[2]++;
-      else if (ch === ')') { if (top[2] > 0) top[2]--; else if (!top[3]) { stack.pop(); closed = i; } }
-      else top[3] += caseStep(i, ch, top[3]);
+      if (ch === '(') { top[2]++; openParen(top, i); }
+      else if (ch === ')') { if (top[2] > 0) { top[2]--; closeParen(top); } else if (!top[3]) { stack.pop(); closed = i; } }
+      else top[3] += caseStep(i, ch, top[3], top);
     }
   }
   return level;

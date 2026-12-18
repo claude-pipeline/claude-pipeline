@@ -326,6 +326,14 @@ allow('dest=report; for stage in build test; do echo "$dest"; cat <(# note \\\n 
 // ... while a name really carried across passes after that shape is still seen, and a keyword that is only an argument after the comment still opens no case.
 deny('for stage in build test; do cat <(# note \\\n if case $stage in item)# x\n echo ok;; esac; then :; fi); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do cat <(# note \\\n rg if case $stage); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1586): the words of an array literal are elements, not commands: `arr=(case one)` / `keywords=( # note \<nl> if case while)` opened a case, so the `$(` stayed open past its `)`, the loop's `done` was missed
+// and the harmless copy after the loop was refused. A `case` in command position (after the array closes) still opens one.
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(keywords=( # note \\\n if case while); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; v=$(arr+=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do echo "$dest"; cat <(arr=(case one); echo ok); done; dest=$stage; cp result "$dest"');
+allow('dest=report; for stage in build test; do x=$(arr=(a b); case $stage in build) :;; esac; echo ok); echo "$dest"; done; dest=$stage; cp result "$dest"');
+deny('for stage in build test; do v=$(arr=(case one); echo ok); bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // Failure caught (#1446):quoteLevels had no here-document handling, so a literal `<(` (or an apostrophe, a quote) in a heredoc BODY opened a frame that never closed, the loop's real `done` after the heredoc was read at the wrong level,
 // `dest=$stage` counted as carried and the harmless `cp result "$dest"` was refused (the base before #1440 allowed it).
 allow('dest=report; for stage in build test; do echo "$dest"; cat <<\'TEXT\'\nThe syntax starts with <(\nTEXT\ndone; dest=$stage; cp result "$dest"');
