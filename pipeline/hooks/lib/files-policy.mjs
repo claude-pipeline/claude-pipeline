@@ -2215,14 +2215,19 @@ function feedInfo(cmds, raw) {
   return (c) => stdinReplaced || c.sep === '|' || inputRedirect(c) || hasProcSub(c)
     || (lineFeeds && (groupOnLine || (c.depth ?? 0) > 0 || (c.grp?.length ?? 0) > 0 || Object.values(c.ctl ?? {}).some(Boolean)));
 }
+// #1612: a digit in a ruby / perl switch cluster (`-W2pe`, `-l0pe`, `-0777pe`) that ends in the program-text switch `e` / `E`; a no-value prefix grammar only (as in shell-parse.mjs).
+const DIGIT_INLINE_SWITCH = /^-(?=[^-]*\d)(?:[adnpsSuUvwy]|W(?:[0-2]|(?![0-2]))|T\d*(?!\d)|0[0-7]*(?![0-7])|l[0-7]*(?![0-7]))*[eE]$/; // (#1620: each digit run is taken whole, so a cluster parses one way only: linear, no backtracking blow-up)
+const DIGIT_SWITCH_NAME = new RegExp(`^(?:ruby|perl)${VERSION}$`); // (ruby / perl only: python's `-W2e` is a warning filter; a name known only at run time keeps the digit rule, fail closed)
 const BENIGN_INTERP_OPTS = /^(?:--no-warnings|--trace-warnings|--enable-source-maps|--harmony|-B|-u|-O|-OO|-v|-w|-T|-t|-s)$/;
 // (R9-F1) Does the interpreter run on a program of its own (a code option, or a file operand that is not `-`)? `python3`, `python3 -`, `node`, `bash -s` read their program from stdin, wherever it comes from.
 // The same computation as runsInlineCode's last line; a version / help flag alone runs nothing.
 function lacksOwnProgram(argv) {
   let i = argv.findIndex((w) => INTERPRETERS.test(baseOf(w)));
+  const digitOk = i < 0 || DIGIT_SWITCH_NAME.test(baseOf(argv[i]));
   if (i < 0) i = 0; // (a name known only at run time: its words follow it)
   const rest = argv.slice(i + 1);
-  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return false;
+  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+  if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (digitOk && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return false; // (#1612: digits in the cluster, before the script operand only)
   // (R10-F6: `node -v`, `python3 -VV` print a version. #269 scan S2: only where the flag is a version / help flag: `-v` is verbose mode for python, bash, sh and zsh and ruby runs stdin after it, `bash -h` is hashall)
   if (rest.length === 1) {
     const n = i < 0 || i >= argv.length ? '' : baseOf(argv[i]);
@@ -2230,7 +2235,6 @@ function lacksOwnProgram(argv) {
     if (rest[0] === '-v' && new RegExp(`^(?:node|nodejs|deno|bun|php|perl)${VERSION}$`).test(n)) return false;
     if (/^-(?:VV?|h)$/.test(rest[0]) && new RegExp(`^(?:python|pypy)${VERSION}$`).test(n)) return false;
   }
-  const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
   return file < 0 || rest[file] === '-';
 }
 function runsInlineCode(c, ctx) {
@@ -2243,8 +2247,8 @@ function runsInlineCode(c, ctx) {
     if (baseOf(w) === 'deno' && rest[0] === 'eval') return true;
     // (fail closed: any word that is a code option, attached or not (`-e'..'`, `-cprint(1)`, `--eval`), no file operand, or an option we do not know before the first operand
     // (it may take a value, so what follows is not known to be the file: `node -r x.js -e ..`, `perl -I lib -e ..`, `python3 -W ignore -c ..`))
-    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a))) return true;
     const file = rest.findIndex((a) => !a.startsWith('-') || a === '-');
+    if (rest.some((a) => /^--(?:eval|print|exec)(?:=|$)/.test(a) || /^-[A-Za-z]*[ecEprR]/.test(a)) || (DIGIT_SWITCH_NAME.test(baseOf(w)) && rest.slice(0, file < 0 ? rest.length : file).some((a) => DIGIT_INLINE_SWITCH.test(a)))) return true; // (#1612: a digit word counts only before the script operand: `render.py --offset -2em` passes -2em to the script)
     return file < 0 || rest[file] === '-' || rest.slice(0, file).some((a) => !BENIGN_INTERP_OPTS.test(a));
   });
 }
@@ -2649,7 +2653,29 @@ const ARITH_CONTEXT = /\(\(|\$\[|(?:^|[\s;&|(){`])(?:let|integer)(?=\s)|(?:^|[\s
 // program with no `$` and no backtick in it (so no expansion can run) a `((` is none. Only those two spellings are rewritten: `$((`, `$[`, a lone `_`, `((` / let in shell code, a program word with an
 // unquoted part and every other match of ARITH_CONTEXT are read as written.
 const INLINE_NODE_WORD = /(?<=^|[;&|(\n]\s*)node(?:js)?\s+(?:-e|-p|--eval|--print)\s+(?:'([^']*)'|"((?:[^"\\$`]|\\[^$`])*)")(?=\s|$|[;&|)])/g;
-function arithView(raw) {
+// #1603: the English word `let` / `integer` inside a quoted argument (`agent-log publish --line '… let Claude close …'`) is prose, not the shell builtin. Only that alternative, and only when ALL hold (else the line is read as written): the parse is complete;
+// the raw line has no `$`, backtick, backslash, `<<`, process substitution or unquoted `#` and its quotes pair up (a simple scan, as for the node -e rewrite above); and EVERY command is known not to evaluate its argument text as shell code: the installed pipeline CLI (`node <…>/pipeline.mjs`, no `job`, `--` or
+// `--test-cmd`, which run their words) or a read-only lister, plain (no env prefix, wrapper, pager / preprocessor option, group or substitution). The word is rewritten in place (`lXt`), so the length and every other alternative of ARITH_CONTEXT are unchanged.
+const QUOTED_LET = /(?<![\w])(let|integer)(?=\s)/g;
+const evaluatesNoText = (c, ctx) => (c.depth ?? 0) === 0 && !c.wrapped && !c.spawn && !c.fanWords && !c.viaRunner && Object.keys(c.env ?? {}).length === 0 && (
+  (c.argv[0] === 'node' && baseOf(c.argv[1] ?? '') === 'pipeline.mjs' && isPipelineTool(c.argv[1], ctx) && c.argv[2] !== 'job' && !c.argv.slice(2).some((w) => w === '--' || w === '--test-cmd' || w.startsWith('--test-cmd=')))
+  || (LISTERS.has(bareName(c.argv[0])) && !['less', 'more', 'bat', 'most', 'pg', 'view'].includes(bareName(c.argv[0])) && !c.argv.some((w) => /^--(?:pre|pre-glob|pager|preprocessor)(?:=|$)/.test(w))));
+function maskQuotedLet(raw, cmds, ctx) {
+  if (!/(?:let|integer)\s/.test(raw) || /[$`\\]|<<|[<>]\(/.test(raw) || cmds.truncated || cmds.dynamic || cmds.ctlBroken || !cmds.length || !cmds.every((c) => evaluatesNoText(c, ctx))) return raw;
+  let out = '';
+  for (let i = 0; i < raw.length;) {
+    const q = raw[i];
+    if (q === '#') return raw; // (an unquoted comment: a quote scan cannot tell what it hides)
+    if (q !== "'" && q !== '"') { out += q; i++; continue; }
+    const j = raw.indexOf(q, i + 1);
+    if (j < 0) return raw;
+    out += q + raw.slice(i + 1, j).replace(QUOTED_LET, (w) => (w === 'let' ? 'lXt' : 'inXeger')) + q;
+    i = j + 1;
+  }
+  return out;
+}
+function arithView(line, cmds, ctx) {
+  const raw = maskQuotedLet(line, cmds, ctx);
   return raw.replace(INLINE_NODE_WORD, (all, single, double, at) => {
     const before = raw.slice(0, at);
     if (/['"#$\\`]|<</.test(before)) return all; // (R1-B3 / R1-F1: a quote, a comment, an expansion, an escape or a heredoc anywhere before the word: a quote scan cannot tell where the shell is quoted once a comment, an ANSI-C quote, a nested "${…}" or an escape is in play, so the line is read as written)
@@ -7601,7 +7627,7 @@ function evaluateBashForFilesFrame(command, opts) {
   // R7-F3 (#266): in arithmetic zsh reads a bare name `_` (the last word of the previous command) and evaluates its text again, a subscript with a substitution included. `echo 'path[$(cmd)]'; echo $((_))`
   // plants nothing a rule can refuse, and the reader names no protected file, so it is never judged: on a line that names a protected file an arithmetic context anywhere denies the line. The gate reads the UNMASKED line (post-push review of #288): a path inside a prose value
   // (a quoted echo argument, a commit message) is masked out of protectedInRaw, but the planted text can sit anywhere.
-  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
+  if (protectedAnywhere && (listersOnly(cmds, raw) ? ARITH_CONTEXT_NO_TEST : mayEvaluateOperator(cmds, raw) ? ARITH_CONTEXT : ARITH_CONTEXT_SPACE_ONLY).test(arithView(raw, cmds, ctx))) return deny(`the command line refers to a protected pipeline file and holds an arithmetic context ($(( )), $[ ], (( )), let, a numeric test operator, an integer declaration or a lone _), which can evaluate text planted by an earlier command; split it so the arithmetic is on its own line (${PROTECTED_MSG})`);
 
   const winAncestor = (c) => c.raw.includes('\\') && m.ancestorRaw(rawOfCmd(c));
   // Why: in a rerun that assumes the directory (after a cd only known at run time) every relative word resolves inside the assumed protected directory (`npm`, `test`), so a word counts only when it can name

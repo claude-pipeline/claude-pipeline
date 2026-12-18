@@ -2345,6 +2345,62 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
+// cp #1603: failure caught = the pipeline's own stop step `agent-log publish --line '… Settings: let Claude close …'` refused as "holds an arithmetic context" because the English word `let` inside a QUOTED argument read as the shell's `let`.
+// Only the let / integer alternative, only inside a quoted span, only on a line with no `$` / backtick / backslash / `<<` / unquoted `#` and every command known not to evaluate its text (the installed pipeline CLI, a read-only lister).
+test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CLI is prose; an unquoted let, an evaluating command or any expansion on the line keeps the refusal', () => {
+  const CLI = 'node ~/.claude/pipeline/bin/pipeline.mjs';
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl'; // (a protected path every line below names; the CLI word itself names the pipeline folder)
+  for (const cmd of [
+    `${CLI} agent-log publish --line '- 2026-12-18 · #279 · Settings: let Claude close finished issues (guard still protects pause/rollback) · built'`,
+    `${CLI} agent-log publish --line '- 2026-12-18 · #12 · Let the integer field accept text (integer rules stay) · built'`,
+    `${CLI} agent-log publish --line "- 2026-12-18 · #12 · Settings: let Claude close finished issues · built"`,
+    `cat ${P} | grep 'let x'`,
+    `tail -n +2 ${P} | grep 'please let me'`, // (`+2` is tail's line number, not a pager startup command: only the pager names run one)
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    // (a `let` right after a quote is no arithmetic word on its own; each row puts a blank before it, as the real line does)
+    `eval 'a; let x=1'; cat ${P}`, `bash -c 'a; let x=1' ${P}`, `let x=1; cat ${P}`, `let 'x=1' ${P}`,
+    `xargs 'a; let x=1' < ${P}`, `env sh -c 'a; let x=1' ${P}`, `X=1 ${CLI} agent-log publish --line 'a let x' ${P}`, `echo x | sh -c 'a; let x=1'; cat ${P}`,
+    `${CLI} job start t -- sh -c 'a; let x=1' ${P}`, `${CLI} triage settle --test-cmd 'a; let x=1' ${P}`,
+    `sh -c 'a; let x=1'; ${CLI} agent-log publish --line 'ok'`, // (one evaluating command anywhere on the line keeps it)
+    `${CLI} agent-log publish --line 'a let x=1' $HOME; cat ${P}`, `${CLI} agent-log publish --line 'a let x' \\; cat ${P}`, `${CLI} agent-log publish --line 'a let x' \`id\` ${P}`,
+    `${CLI} agent-log publish --line 'a let x' # ${P}`, `${CLI} agent-log publish --line $'a let x' ${P}`, `${CLI} agent-log publish --line 'a let x' ((1)) ${P}`,
+    `${CLI} agent-log publish --line 'a let x' ${P} && let y=1`, `${CLI} agent-log publish --line 'a let x ${P}`,
+    `${CLI} agent-log publish --line 'a let x' _ ${P}`, `${CLI} agent-log publish --line 'a let x' $[1] ${P}`,
+    `printf %s 'a let x' ${P}`, `cat ${P} | sh -c 'a let x'`,
+    `less '+!true; let n=1' ${P}`, // (a pager runs a `+` startup command through the shell: it is no read-only lister here)
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
+// Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
+test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
+  for (const cmd of [
+    `ruby -W2pe 'gsub(/x*/,"y")' notes.md`, `ruby -W2 -pe 'gsub(/x*/,"y")' notes.md`, `perl -l0pe 's/x*/y/' notes.md`, `perl -0777pe 's/x*/y/' notes.md`, `perl -i -0777pe 's/x*/y/' notes.md`,
+    // (#1620: ruby's -W takes ONE level digit and the next digit starts a -0 switch, so the program text is still inline code)
+    `ruby -W20e 'puts 1' notes.md`, `ruby -W10pe 'gsub(/x*/,"y")' notes.md`, `ruby -W00e 'puts 1' notes.md`,
+    // (a digit-led word AFTER the script operand is the script's own argument, never inline code)
+    `python3 render.py --offset -2em --caption 'See .claude-plugin/plugin.json for defaults'`, `python3 render.py --pad -1e3 --size -10px --caption 'See .claude-plugin/plugin.json for defaults'`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    'perl -0777 ~/.claude/pipeline/hooks/guard-files.mjs', 'ruby -W2 ~/.claude/pipeline/hooks/x.rb', 'ruby -W2 -T1 ~/.claude/pipeline/hooks/x.rb', 'perl -l0 ~/.claude/pipeline/hooks/x.pl',
+    // (the digit grammar is ruby / perl only: python's `-W2e` is a warning filter, so the next word is still a script file)
+    'python3 -W2e ~/.claude/pipeline/hooks/x.py',
+    // (`-0777p` has no program text: the next word is a script file; `-0x1e` is hex, `-C7e` / `-i2e` take a value)
+    'perl -0777p ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -0x1e ~/.claude/pipeline/hooks/guard-files.mjs', 'perl -C7e ~/.claude/pipeline/hooks/x.pl', 'perl -i2e ~/.claude/pipeline/hooks/x.pl',
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1620 (CodeQL on #1618): failure caught = the digit grammar split a run of `0`s every possible way, so `-000…0x` (30 zeros) took ~20 s per match, past the hook timeout, which lets the command through.
+test('#1620 a long run of zeros in a perl switch word is judged as fast as a short one (the digit grammar is linear)', () => {
+  const cmd = (n) => `perl -${'0'.repeat(n)}x ~/.claude/pipeline/hooks/x.pl`;
+  const timed = (n) => { const t0 = performance.now(); assert.equal(bash(cmd(n)), 'deny', cmd(n)); return performance.now() - t0; };
+  timed(2); // (warm-up: the first evaluation in a file loads and compiles the guard)
+  const short = timed(2);
+  const long = timed(30);
+  assert.ok(long - short < 1500, `30 zeros took ${Math.round(long)} ms vs ${Math.round(short)} ms for 2`);
+});
+
 // cp #648: failure caught = an agent that keeps hitting outbound-scan-blocked deletes or repoints the scan config, and every later write goes out unscanned.
 test('#648 the outbound-scan config folder (~/.claude/pipeline-local) is protected from every write, move and delete, in every account config dir; reading it stays open', () => {
   const F = '/home/u/.claude/pipeline-local/outbound-scan.json';

@@ -750,7 +750,7 @@ const walkCluster = (n, w) => {
 const isScriptText = (words, i) => {
   const n = commandName(words[0] ?? '');
   if (n !== 'perl' && n !== 'ruby') return false;
-  const cluster = n === 'perl' ? /^-(?:0[0-7]*|[npaslw])*[eE]$/ : /^-(?:0[0-7]*|[npaslw])*e$/;
+  const cluster = n === 'perl' ? /^-(?:0[0-7]*(?![0-7])|[npaslw])*[eE]$/ : /^-(?:0[0-7]*(?![0-7])|[npaslw])*e$/; // (#1620: an octal run is taken whole: the same words match, but a long run of `0`s no longer splits every possible way)
   for (let j = 1; j < i; j += 1) {
     const w = words[j];
     if (cluster.test(w)) { if (j + 1 === i) return true; j += 1; continue; }
