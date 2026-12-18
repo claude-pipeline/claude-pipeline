@@ -323,6 +323,65 @@ test('review-complete: a local item with text against an unstamped redacted copy
   assert.equal(ok.ok, true, ok.detail);
 });
 
+// #1556: the owner approves from whatever checkout showed the request. A checkout restored from the PR holds the SHORTENED review notes, so its Rulings block reads "(left out)"; the checkout that
+// verifies may hold the full ones. Each test below records the owner's "merge" for a block through the real recorder and runs `P merge --owner-go` on the other checkout's state.
+const approveBlock = (t, s, block) => ownerSays(t, 'merge', ['Here is the request.', block, s.dry().json.ownerStep.line, `🔀 Ready to merge #${PR} — say "merge"`].join('\n'));
+// What a checkout restored from the PR holds for this full state: the state, and the marker review-complete wrote for the FULL one (a restored copy cannot rebuild its digests).
+const restoredWorld = (items) => {
+  const s = world({ items });
+  const full = s.state;
+  const restored = restoredOf(full);
+  s.set(items, { state: restored, marker: { digest: rulingsDigest(full), rowDigest: rulingsRowDigest(full) } });
+  return { s, full, restored };
+};
+
+// Catches: the owner clicked on the shortened view ("(left out)" titles) and `P merge --owner-go` on a checkout that holds the full notes refusing it ("Rulings ... ") although every ruling is the same.
+test('owner-go: a "merge" recorded on the shortened Rulings block is accepted by a checkout that holds the full review notes; the same state in full still matches', (t) => {
+  const s = world({ items: [claudeItem(), arbiterItem()] });
+  const shortBlock = rulingsBlock(restoredOf(s.state));
+  assert.match(shortBlock, /"\(left out\)"/, 'the shortened view shows stand-ins');
+  assert.notEqual(rulingsBlockDigest(shortBlock), rulingsBlockDigest(rulingsBlock(s.state)));
+  approveBlock(t, s, shortBlock);
+  const r = s.go();
+  assertExit(r, 0, `${r.stderr}${r.stdout}`);
+  assert.equal(r.json.merged, true);
+  // (full block on a full checkout: the END TO END test above) and the alternate is only ever the CLI's own: the full block is accepted too
+  const same = world({ items: [claudeItem(), arbiterItem()] });
+  approveBlock(t, same, rulingsBlock(same.state));
+  assertExit(same.go(), 0);
+});
+
+// Catches: the alternate digest loosening the binding: an approval of a block that is neither this state's full block nor its shortened one (a ruling with another decision) merging.
+test('owner-go: a full-notes checkout still refuses a "merge" whose block matches neither its full nor its shortened view', (t) => {
+  const s = world({ items: [claudeItem(), arbiterItem()] });
+  const other = [claudeItem(), arbiterItem({ final: { decision: 'FOLLOW-UP', by: 'arbiter', needsHuman: false, reason: 'the arbiter found it unreachable' }, followupIssue: 5 })];
+  approveBlock(t, s, rulingsBlock(restoredOf(rulingState({ hash: s.hash, items: other }))));
+  const r = s.go();
+  refusedGo(r, s, /ulings/, 'owner-go');
+  assert.doesNotMatch(r.json.reason, /another checkout/, 'the shortened-copy advice belongs to a checkout that holds a copy');
+  assert.deepEqual(s.writes(), []);
+});
+
+// Catches: a checkout that holds a restored shortened copy accepting (or leaving unexplained) an approval given on the FULL view: it cannot rebuild that block, so it refuses, and the owner has to be told to show
+// the request again from THIS checkout. The same refusal without a matching approval otherwise stays today's text.
+test('owner-go: a checkout holding a restored shortened copy refuses a "merge" recorded on the full block and says to show the request again from it', (t) => {
+  const { s, full } = restoredWorld([claudeItem(), arbiterItem()]);
+  assert.match(s.dry().json.ownerStep.rulings, /"\(left out\)"/, 'this checkout shows the shortened block');
+  approveBlock(t, s, rulingsBlock(full));
+  const r = s.go();
+  refusedGo(r, s, /ulings/, 'owner-go');
+  assert.match(r.json.reason, /shortened copy of the review notes/);
+  assert.match(r.json.reason, /another checkout that has the full notes/);
+  assert.match(r.json.reason, /dry-run --owner-go --ask/);
+  // an approval of the block THIS checkout shows still merges, and no approval at all gets today's text without the advice
+  approveBlock(t, s, s.dry().json.ownerStep.rulings);
+  assertExit(s.go(), 0);
+  const bare = restoredWorld([claudeItem(), arbiterItem()]);
+  const none = bare.s.go();
+  refusedGo(none, bare.s, /is recorded for acme/, 'owner-go');
+  assert.doesNotMatch(none.json.reason, /another checkout/);
+});
+
 test('review-complete: no history and no local state (or the state of another PR) passes with no rulings; local state with no history refuses', async () => {
   const none = await checkWorld({ local: 'none' });
   const r = await none.check(gh([]));

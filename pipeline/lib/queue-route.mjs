@@ -71,7 +71,7 @@ export async function recheckOwnerGo({ root, config, pr, gh, env, head, repo, ho
   const again = await evaluateOwnerGo({ root, config, pr, gh, env, queueMode: true });
   if (again.head !== head) return { ok: false, error: 'live-check', reasons: ['the worktree moved while the PR was queued'] };
   if (!again.ok) return { ok: false, error: 'live-check', reasons: again.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`) };
-  const gap = approvalGap({ repo, pr, head, items: again.ownerItems, areas: again.areas, hold: hold ?? undefined, rulings: again.rulingsBlockDigest });
+  const gap = approvalGap({ repo, pr, head, items: again.ownerItems, areas: again.areas, hold: hold ?? undefined, rulings: again.rulingsBlockDigest, rulingsAlt: again.rulingsBlockDigestShort });
   if (gap !== 'ok') return { ok: false, error: 'owner-go', reasons: ['the owner\'s "merge" for this head and scan is no longer on record (it is valid for 24 hours): ask again'] };
   const problems = await preMergeProblems({ gh, pr, head, queueMode: true });
   return problems.length > 0 ? { ok: false, error: 'blocked', reasons: problems } : { ok: true };
