@@ -1964,7 +1964,8 @@ test('#1114: a loop variable as the command head is read as the plain words its 
   const home = mkdtempSync(join(tmpdir(), 'cp-live-db-loopword-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   for (const n of ['a', 'b', 'c', 'd']) writeFileSync(join(home, `${n}.sh`), 'echo hi\n');
-  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x')}\n`);
+  // (forward slashes: in a Windows home's `C:\Users\...` spelling the shell reads each `\` as an escape, so the script would write a harmless `C:Users...` file and is rightly allowed)
+  writeFileSync(join(home, 'w.sh'), `echo x > ${join(home, '.claude', 'hooks', 'x').replaceAll('\\', '/')}\n`);
   const verdict = (command) => {
     const childEnv = { ...process.env, HOME: home, USERPROFILE: home };
     delete childEnv[['PIPELINE', 'ADMIN'].join('_')];
