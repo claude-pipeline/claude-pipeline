@@ -762,13 +762,13 @@ function mergePickFrom(values, many) {
   return { pick: values.recommend, reason };
 }
 
-// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings (a run of three or more backticks with another backtick later on the same line is an inline code span, not a fence, also after a list or quote marker); the row is left out when the heading appears more than once, or only indented, or an indented or list code block comes before it; a look-alike inside a fenced block is ignored only when every fence-like line of the whole body is at column 0 and the last fence is closed, and the body has no comment, no lone carriage return and no line outside the fences starting with `<` (HTML blocks), otherwise any look-alike anywhere, even in examples, counts; the whole check runs on the body with comments dropped AND as written, lone CR counted as a line ending, and the heading must be the single one outside every fence in both, else no row), comments dropped, white space collapsed,
+// The "What was done" row of the merge dialog: the PR body's `## In plain English` section (heading case-insensitive; up to the next heading of the same or a higher level, or the end; fenced code blocks and 4-space-indented code are never headings (a run of three or more backticks with another backtick later on the same line is an inline code span, not a fence, also after a list or quote marker); the row is left out when the heading appears more than once, or only indented, or an indented or list code block comes before it; a look-alike inside a fenced block is ignored only when every fence-like line of the whole body is at column 0 and the last fence is closed, and the body has no comment, no lone carriage return and no line outside the fences starting with `<` (HTML blocks), otherwise any look-alike anywhere, even in examples, counts; the whole check runs on the body with comments dropped (each keeping its line breaks) AND as written, lone CR counted as a line ending, and the heading must be the single one outside every fence in both AND the very same source line, else no row; blunt fail-safes: no row when a comment is never closed, and none when any line before the heading starts with `<` (an HTML block may hold a literal heading), even inside a fence), comments dropped, white space collapsed,
 // common typographic punctuation mapped to ASCII, printable ASCII only, at most MERGE_DONE_MAX characters (cut at a word with "..."). null when the body has no such section or it is empty. Untrusted text: it only ever becomes the one row the click verifier re-checks.
 export const MERGE_DONE_MAX = 600;
 export function whatWasDoneOf(body) {
   const raw = String(body ?? '');
   // the whole fail-safe runs twice, on the body with comments dropped and on the body as written; the row needs both to find the same single heading outside every fence (a comment or a lone CR can change the fence structure, and any disagreement is uncertainty)
-  const scan = (text) => {
+  const scan = (text, dropped) => {
     const lines = text.split(/\r\n|\r|\n/);
     // each line's heading level (0 = not a heading): a fence opens at 3+ backticks or tildes (up to 3 spaces in) and closes at the same character, at least as long
     let fence = null;
@@ -795,10 +795,18 @@ export function whatWasDoneOf(body) {
     // and no fence-like line before it may sit indented or after a quote / list marker: only column-0 fences are certainly top-level, the scanner misreads the rest
     // (a backtick run with another backtick later on its line is inline code, as in the scanner above, so it is no fence; a tilde run has no such rule)
     if (lines.slice(0, looks[0]).some(nestedFence)) return null;
+    // HTML blocks (a <pre>, a <div>, ...) can hold a literal heading and the scanner cannot tell: no row when ANY line before the heading starts with "<" (after spaces, quote or list markers), fenced or not; comments are already gone from the text checked here
+    if (dropped && lines.slice(0, looks[0]).some((l) => /^(?:[ \t]|>|(?:[-*+]|\d{1,9}[.)])[ \t])*</.test(l))) return null;
     return { lines, level, start: looks[0] };
   };
-  const found = scan(raw.replace(/<!--[\s\S]*?-->/g, ' '));
-  if (found === null || scan(raw) === null) return null;
+  // each comment becomes one space plus as many line breaks as it held, so a line number means the same line in both scans
+  const stripped = raw.replace(/<!--[\s\S]*?-->/g, (c) => ` ${'\n'.repeat((c.match(/\r\n|\r|\n/g) ?? []).length)}`);
+  // an unclosed comment hides the rest of the body on GitHub
+  if (stripped.includes('<!--')) return null;
+  const found = scan(stripped, true);
+  const asWritten = scan(raw, false);
+  // both scans must have picked the very same source line
+  if (found === null || asWritten === null || found.start !== asWritten.start) return null;
   const { lines, level, start } = found;
   const end = level.findIndex((n, i) => i > start && n > 0 && n <= level[start]);
   const flat = lines.slice(start + 1, end < 0 ? undefined : end).join(' ').replace(/[\u2013\u2014]/g, '-').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u2026/g, '...').replace(/\u2192/g, '->');
