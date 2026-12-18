@@ -455,6 +455,36 @@ test('runAsync timeout kills the whole process tree, not just the direct child',
   assert.equal(await waitUntilDead(pid), true, `grandchild ${pid} survived the timeout`);
 });
 
+// cp #1583: a stalled Codex retry ran 40 min .. 2 h 41 min past its 30-minute timeout. A monotonic setTimeout does not count time the machine
+// spent asleep (or starved), so the wall-clock deadline is checked too.
+test('runAsync: a timeout whose timer never fires (paused clock) still ends once the wall-clock deadline has passed', async (t) => {
+  const realNow = Date.now;
+  let skewMs = 0;
+  t.mock.method(Date, 'now', () => realNow() + skewMs);
+  const t0 = realNow();
+  const pending = runAsync(process.execPath, ['-e', 'setTimeout(()=>{},30000)'], { timeoutMs: 60_000 }); // setTimeout alone would wait a full minute
+  await new Promise((r) => setTimeout(r, 300));
+  skewMs = 120_000; // the machine "slept" past the deadline while the timer was paused
+  const r = await pending;
+  assert.equal(r.timedOut, true);
+  assert.notEqual(r.code, 0);
+  assert.ok(realNow() - t0 < KILL_WITHIN_MS, `took ${realNow() - t0} ms`);
+});
+
+// A helper that left the process group (setsid) keeps the output pipes open and survives the group kill: the call must still resolve at timeout + grace, never wait for it.
+test('runAsync: a grandchild in its own session that holds the pipes cannot keep a timed-out call waiting', async () => {
+  const pidFile = join(scratch(), 'detached-grandchild.pid');
+  const t0 = Date.now();
+  try {
+    const r = await runAsync(process.execPath, [spawnSleeper, pidFile, 'detach'], { timeoutMs: 500 });
+    assert.equal(r.timedOut, true);
+    assert.notEqual(r.code, 0);
+    assert.ok(Date.now() - t0 < KILL_WITHIN_MS, `took ${Date.now() - t0} ms`);
+  } finally {
+    try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* already gone */ }
+  }
+});
+
 test('planSpawn: Windows .cmd rejects args cmd.exe cannot carry', () => {
   const resolve = () => String.raw`C:\x\tool.cmd`;
   const plan = (args) => planSpawn('tool', args, { platform: 'win32', resolve });
