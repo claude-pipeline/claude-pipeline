@@ -2571,8 +2571,10 @@ test('R1-B6 / R1-B11: real repository: agent/x never fetched, a tracked path of 
     assert.equal(run(bare).decision, 'deny', 'remote.origin.mirror=yes stays refused');
     g(work, 'config', '--unset-all', 'remote.origin.mirror');
     g(work, 'config', 'remote.other.mirror', 'false');
+    // (#1537 review R1-S1: `other` has no fetch refspec, so a line-level push is refused before the mirror read: ask pushConfigPlain itself)
+    assert.equal(w.pushConfigPlain(work), true, 'only false values');
     g(work, 'config', '--add', 'remote.other.mirror', 'true');
-    assert.equal(run(bare).decision, 'deny', 'a later true value of any remote refuses');
+    assert.equal(w.pushConfigPlain(work), false, 'a later true value of any remote refuses');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

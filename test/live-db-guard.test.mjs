@@ -861,6 +861,14 @@ test('auto: a marked file that also holds an unlisted character keeps the after-
   assert.match(r.reason, /U\+00E9 on line 2/);
   assert.match(r.reason, timing);
   assert.deepEqual(hist(marked), []);
+  // ... also when the marker is written with a listed symbol (an en dash), which the normal path reads as the marker too (#1572 review R1-B2); the first refused character and its line are still reported.
+  const dash = await autoScene(t);
+  const dq = `-- pipeline: apply–after-deploy\nSELECT 'café';\n${SQL}`;
+  dash.answer = () => ghBase({ text: dq });
+  const d = apply(dash, { query: dq });
+  assert.equal(d.decision, 'deny');
+  assert.match(d.reason, /U\+00E9 on line 2/);
+  assert.match(d.reason, timing);
   // ... and without the marker the refusal says nothing about the deploy.
   const plain = await autoScene(t);
   const pq = `SELECT 'caf\u00e9';\n${SQL}`;
