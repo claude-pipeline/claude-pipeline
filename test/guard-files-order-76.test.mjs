@@ -234,6 +234,10 @@ allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done'; des
 deny('for stage in build test; do echo "phase complete; done with checks"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do echo "$(date) done with $stage"; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 deny('for stage in build test; do case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+// Failure caught (#1586 R2-B1): a `(` in quoted text (`echo 'arr=(';`) was read as an array open around the real `case`, so its `done)` label closed the loop and `previous` was not carried.
+deny('for stage in build test; do echo \'arr=(\'; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do echo "arr=("; case $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
+deny('for stage in build test; do # arr=(\ncase $mode in\ndone) echo x;;\nesac; bash "run-$previous-$stage.sh"; previous=$stage; done', RUN);
 // ... while the real `done` after a case still closes the loop, and a loop that ends inside `bash -c '…'` still closes at its own quoting level.
 allow('for stage in build test; do case $stage in build) echo b;; esac; bash "run-$stage.sh"; done; previous=$stage', { 'run-build.sh': 'echo hi', 'run-test.sh': 'echo hi' });
 allow(`export dest=report; bash -c 'for item in a b; do echo "$dest"; done | sort'; dest=$dest.log; cp result "$dest"`);

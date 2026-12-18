@@ -3863,9 +3863,10 @@ const PROC_ESAC = new RegExp(String.raw`(?<=(?:[;&){]|\|\||;\||${PROC_BREAK})${P
 const CASE_AS_PATTERN = /(?:\s|\\\r?\n)*[|)]/y;
 const caseIsPattern = (s, at) => { CASE_AS_PATTERN.lastIndex = at; return CASE_AS_PATTERN.test(s); };
 // (#1586 R1-B4: the innermost paren open around `at` is an array literal (`name=(`, `name+=(`), whose words are elements: a `case` / `esac` there is no keyword. A bounded look back, quotes unread: a miss only reads the word as before)
-const inArrayLiteral = (s, at) => {
+const inArrayLiteral = (s, at, level, base) => {
   let depth = 0;
   for (let k = at - 1; k >= 0 && k >= at - 4096; k--) {
+    if (level[base + k] !== level[base + at]) continue; // (R2-B1: only parens at the keyword's own quoting level count: the `(` of `echo 'arr=('` or of a comment is no array open; `level` is quoteLevels', `base` the offset of `s` in the text)
     if (s[k] === ')') depth++;
     else if (s[k] === '(') { if (depth === 0) return /[A-Za-z_]\w*\+?=$/.test(s.slice(Math.max(0, k - 64), k)); depth--; }
   }
@@ -4061,7 +4062,7 @@ function carriedLoopNames(text) {
       // (#1386 R2-B1/B3: loop and case keywords count only at the loop's own quoting level, as its `done` does: a balanced loop in `$(…)` leaves the depth as it was, and a `case` / `esac` only in
       // command position, so the word in `echo "test case passed"` opens no case)
       const own = !(t[3] || t[4] || t[5] || t[6]) || level[off + t.index] === level[m.index];
-      if ((t[5] || t[6]) && inArrayLiteral(rest, t.index)) continue;
+      if ((t[5] || t[6]) && inArrayLiteral(rest, t.index, level, off)) continue;
       if (t[3]) { if (own) depth++; }
       else if (t[5]) { if (own && !caseIsPattern(rest, t.index + t[0].length - 1)) cases++; }
       else if (t[6]) { if (own && cases > 0) cases--; }

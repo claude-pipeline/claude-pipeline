@@ -819,6 +819,13 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "perl -f -pe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
     "ruby -X docs -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
     "ruby --disable=gems -pe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md", // (R2-B2: a `--name=value` option holds its value)
+    // (#1596 R2-B2: a cluster whose LAST letter is `e` after valueless letters takes the next word as its program text, as `-pe` does)
+    "ruby -vpe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "ruby -Upe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' notes.md",
+    "perl -Tpe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -Spe 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "perl -TE 's/\\*\\*HAND-OFF x\\*\\*/**y**/' notes.md",
+    "ruby -vpe 'gsub(/\\*\\*HAND-OFF x\\*\\*/,\"**y**\")' -I lib notes.md",
   ]) mustAllow(line);
   for (const line of [
     "perl -e 'system(\"psql -h prod\")'", // a visible family name in program text is still refused (docs/cli.md residual)
@@ -847,6 +854,8 @@ test('#1547: a gh lookup\'s search text and the program text of perl / ruby are 
     "ruby --disable -I run.rb -e 'psq?'", // (R1-F1: a long option may take the next word, so the scan ends there)
     "ruby -wZr logger -pe 'psq?'", // (#1596: a letter the walk does not know ends the scan, so the program text stays checked)
     "ruby -wr -pe 'psq?'", // (#1596: `r` is last, so `-pe` is its value and `'psq?'` is a script name)
+    "perl -Tpe 'system(\"psql -h prod\")'",
+    "ruby -vpe 'x' -e 'system(\"psql -h prod\")'",
     "ruby -KuI -e 'psq?'", // (R1-B1: `-K` takes one letter, then `I` takes `-e` as its directory, so `'psq?'` is a script name)
   ]) mustRefuse(line);
 });

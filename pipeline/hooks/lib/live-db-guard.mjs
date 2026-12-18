@@ -732,13 +732,13 @@ const SEPARATE_VALUE_SWITCHES = { perl: new Set(['-I']), ruby: new Set(['-I', '-
 const VALUELESS_SWITCHES = { perl: new Set('wnpastTUWXcSf'), ruby: new Set('wvnpalscdySU') };
 const VALUE_SWITCHES = { perl: new Set('IMmxiFCD'), ruby: new Set('rIECXxiF') }; // (the next word is the value only for the ones in SEPARATE_VALUE_SWITCHES)
 const DIGIT_SWITCHES = { perl: new Set('l0'), ruby: new Set('0WT') }; // (`-l`, `-0`, ruby's `-W` / `-T` take only the digits that follow)
-// the walk of one word `-xyz…`: 'word' (the whole word is read, the next one is a new word), 'next' (the next word is a switch's value) or 'end' (a letter that is unknown)
+// the walk of one word `-xyz…`: 'word' (the whole word is read, the next one is a new word), 'next' (the next word is a switch's value), 'program' (the last letter is `e`: the next word is the program text, R2-B2) or 'end' (a letter that is unknown)
 const walkCluster = (n, w) => {
   for (let k = 1; k < w.length; k += 1) {
     const c = w[k];
     if (VALUELESS_SWITCHES[n].has(c)) continue;
     if (n === 'ruby' && c === 'K') { k += 1; continue; }
-    if (c === 'e' || (n === 'perl' && c === 'E')) return k + 1 < w.length ? 'word' : 'end';
+    if (c === 'e' || (n === 'perl' && c === 'E')) return k + 1 < w.length ? 'word' : 'program';
     if (c === 'W' && w[k + 1] === ':') return 'word';
     if (DIGIT_SWITCHES[n].has(c)) { while (/[0-9]/.test(w[k + 1] ?? '')) k += 1; continue; }
     if (!VALUE_SWITCHES[n].has(c)) return 'end';
@@ -759,6 +759,7 @@ const isScriptText = (words, i) => {
     if (w.startsWith('--')) continue;
     const walk = walkCluster(n, w);
     if (walk === 'end') return false;
+    if (walk === 'program') { if (j + 1 === i) return true; j += 1; continue; }
     if (walk === 'next') j += 1;
   }
   return false;
