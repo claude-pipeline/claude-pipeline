@@ -1023,38 +1023,60 @@ function inspectVersionFolder(root, name, current) {
 
 // Removes a version folder WITHOUT recursion (R2-B1, R2-B3): only the files of `listed` (the file -> sha map its inspection checked, never a fresh read of the manifest, R3-B3), then INSTALLED.json and the
 // marker; then the directories, deepest first, by rmdir. `identity` is the folder's dev/ino from that inspection: a folder replaced since (by a link, or by another directory with the same files) is not removed (R4-B1),
-// and neither is one whose manifest does not name it (R4-B3). A listed file is reached by lstat on every component and hashed again right before it goes, checked for all files before the first one goes so a refusal
-// leaves the folder whole (R3-B1, R3-B2); each is then renamed to a temporary name in its directory and hashed there, so an editor's save landing after the check is put back, not deleted (R4-B2).
-// A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted.
-// INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
+// and neither is one whose manifest does not name it (R4-B3). The folder is first moved to `<folder>.removing` by one rename and checked there, and all work happens inside that name, so a swap after the check
+// cannot send a deletion elsewhere (R5-B3); any refusal moves it back. A listed file is reached by lstat on every component and hashed, checked for all files before the first one goes so a refusal leaves the folder
+// whole (R3-B1, R3-B2); each is then renamed to `<file>.removing` (never over something that is there, R5-B1) and hashed there, its size and mtime read before and after (an in-place write through a handle opened
+// earlier shows, R5-B4). A file that changed goes back only if its name is still free (R5-B2); otherwise it stays under its temporary name, which keeps the folder.
+// A file that is not listed makes an rmdir fail, so the folder stays and the error is the caller's warning: nothing unlisted is deleted. INSTALLED.json and the marker go last, so a folder that stays is still recognised as ours.
+// Left open (no Node call can close them): a save landing between the last stat and the unlink of the file, and a swap of the folder between the move and its check.
 export function removeVersionFolder(dir, listed, identity) {
   if (!(listed instanceof Map) || listed.size === 0 || !identity) throw new Error(`${dir} was not inspected`);
-  const sameFolder = () => {
-    const st = fs.lstatSync(dir);
+  const name = path.basename(dir);
+  const taken = (p) => { try { fs.lstatSync(p); return true; } catch (err) { return err?.code !== 'ENOENT'; } };
+  const sameFolder = (at) => {
+    const st = fs.lstatSync(at);
     if (!st.isDirectory() || st.dev !== identity.dev || st.ino !== identity.ino) throw new Error(`${dir} is not the folder that was inspected`);
-    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
-    if (manifest.folder !== path.basename(dir)) throw new Error(`${dir} is not a version folder of ours`);
+    const manifest = JSON.parse(fs.readFileSync(path.join(at, 'INSTALLED.json'), 'utf8').replace(/^\uFEFF/, ''));
+    if (manifest.folder !== name) throw new Error(`${dir} is not a version folder of ours`);
   };
-  const unchanged = (rel, sha) => { if (hashRegularFileInside(dir, rel) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
-  sameFolder();
-  for (const [rel, sha] of listed) unchanged(rel, sha);
-  const dirs = new Set();
-  for (const [rel, sha] of listed) {
-    sameFolder();
-    unchanged(rel, sha);
-    const abs = path.join(dir, ...rel.split('/'));
-    const aside = `${abs}.removing-${process.pid}`;
-    fs.renameSync(abs, aside);
-    if (sha256File(aside) !== sha) { fs.renameSync(aside, abs); throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); }
-    fs.rmSync(aside, { force: true });
-    for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
+  sameFolder(dir);
+  const work = `${dir}.removing`;
+  if (taken(work)) throw new Error(`${work} is in the way`);
+  fs.renameSync(dir, work);
+  let done = false;
+  try {
+    sameFolder(work);
+    const unchanged = (rel, sha) => { if (hashRegularFileInside(work, rel) !== sha) throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}`); };
+    for (const [rel, sha] of listed) unchanged(rel, sha);
+    const dirs = new Set();
+    for (const [rel, sha] of listed) {
+      unchanged(rel, sha);
+      const abs = path.join(work, ...rel.split('/'));
+      const aside = `${abs}.removing`;
+      if (taken(aside)) throw new Error(`${aside} is in the way`);
+      fs.renameSync(abs, aside);
+      const first = fs.lstatSync(aside);
+      const hash = sha256File(aside);
+      const last = fs.lstatSync(aside);
+      if (hash !== sha || first.size !== last.size || first.mtimeMs !== last.mtimeMs || first.ino !== last.ino) {
+        let back = true;
+        try { fs.linkSync(aside, abs); } catch { back = false; } // fails when a newer save already sits at the name: that one is kept, this one stays aside
+        if (back) fs.rmSync(aside, { force: true });
+        throw new Error(`${dir} holds a listed file that changed since it was checked: ${rel.slice(0, 100)}${back ? '' : ` (kept as ${path.basename(aside)})`}`);
+      }
+      fs.rmSync(aside, { force: true });
+      for (let d = path.posix.dirname(rel); d !== '.'; d = path.posix.dirname(d)) dirs.add(d);
+    }
+    for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byCodeUnit(b, a))) fs.rmdirSync(path.join(work, ...d.split('/')));
+    const left = fs.readdirSync(work).filter((n) => n !== 'INSTALLED.json' && n !== RETIRED_MARK);
+    if (left.length > 0) throw new Error(`${dir} holds a file or folder that its manifest does not list: ${left[0].slice(0, 100)}`);
+    fs.rmSync(path.join(work, RETIRED_MARK), { force: true });
+    fs.rmSync(path.join(work, 'INSTALLED.json'), { force: true });
+    fs.rmdirSync(work);
+    done = true;
+  } finally {
+    if (!done && !taken(dir)) { try { fs.renameSync(work, dir); } catch { /* stays under its temporary name; the error below says what happened */ } }
   }
-  for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byCodeUnit(b, a))) fs.rmdirSync(path.join(dir, ...d.split('/')));
-  const left = fs.readdirSync(dir).filter((n) => n !== 'INSTALLED.json' && n !== RETIRED_MARK);
-  if (left.length > 0) throw new Error(`${dir} holds a file or folder that its manifest does not list: ${left[0].slice(0, 100)}`);
-  fs.rmSync(path.join(dir, RETIRED_MARK), { force: true });
-  fs.rmSync(path.join(dir, 'INSTALLED.json'), { force: true });
-  fs.rmdirSync(dir);
 }
 
 // The root of pipeline-versions/ and the current folder, or null unless <home>/pipeline is our link AND pipeline-versions/ is a real directory of this home: with another

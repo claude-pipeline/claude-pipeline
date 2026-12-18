@@ -2844,7 +2844,7 @@ test('#1565 a file saved in a retired folder after its last check is not deleted
   const { home, old } = retiredOldFolder();
   const realRm = nodeFs.rmSync;
   let saved = false;
-  nodeFs.rmSync = (...args) => { if (!saved) { saved = true; writeFileSync(join(old, 'notes.txt'), 'mine\n'); } return realRm(...args); };
+  nodeFs.rmSync = (...args) => { if (!saved) { saved = true; writeFileSync(join(`${old}.removing`, 'notes.txt'), 'mine\n'); } return realRm(...args); };
   let c;
   try { c = cleanLater(home); } finally { nodeFs.rmSync = realRm; }
   assert.equal(saved, true, 'the removal ran');
@@ -2947,11 +2947,73 @@ test('#1565 a listed file saved right before its unlink is put back, not deleted
   const first = [...listed.keys()][0];
   const realRename = nodeFs.renameSync;
   let saved = false;
-  nodeFs.renameSync = (from, to) => { if (!saved) { saved = true; writeFileSync(from, '// saved just now\n'); } return realRename(from, to); };
+  nodeFs.renameSync = (from, to) => { if (!saved && from !== old) { saved = true; writeFileSync(from, '// saved just now\n'); } return realRename(from, to); };
   try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
   assert.equal(saved, true, 'the removal ran');
   assert.equal(readFileSync(join(old, ...first.split('/')), 'utf8'), '// saved just now\n');
   assert.deepEqual(readdirSync(join(old, ...first.split('/').slice(0, -1))).filter((n) => n.includes('.removing-')), [], 'no temporary name is left');
+});
+
+// R5-B1: failure caught = the temporary name of a file being taken by something already there, and the rename replacing that file.
+test('#1565 a file already sitting at the temporary name is never replaced', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  writeFileSync(join(old, ...first.split('/')) + '.removing', 'mine\n');
+  assert.throws(() => removeVersionFolder(old, listed, identity), /in the way/);
+  assert.equal(readFileSync(join(old, ...first.split('/')) + '.removing', 'utf8'), 'mine\n');
+  assert.equal(existsSync(join(old, ...first.split('/'))), true, 'and the listed file is where it was');
+});
+
+// R5-B2: failure caught = the rollback of a changed file replacing a newer save at its name with the older revision.
+test('#1565 a file that changed is not put back over a newer save at its name', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  const realRename = nodeFs.renameSync;
+  nodeFs.renameSync = (from, to) => {
+    if (from === old) return realRename(from, to);
+    writeFileSync(from, '// revision A\n');
+    const r = realRename(from, to);
+    writeFileSync(from, '// revision B\n'); // the newer save, at the listed name, while A is being hashed
+    nodeFs.renameSync = realRename;
+    return r;
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.renameSync = realRename; }
+  assert.equal(readFileSync(join(old, ...first.split('/')), 'utf8'), '// revision B\n', 'the newer save stays');
+  assert.equal(readFileSync(join(old, ...first.split('/')) + '.removing', 'utf8'), '// revision A\n', 'the older one is kept beside it');
+});
+
+// R5-B3: failure caught = the folder swapped for a link between the identity check and the move, the removal then running through the link.
+test('#1565 a folder swapped for a link right before it is moved aside is not removed through the link', { skip: process.platform === 'win32' }, () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const elsewhere = join(scratch('cp-swapped-late'), 'copy');
+  cpSync(old, elsewhere, { recursive: true });
+  const realRename = nodeFs.renameSync;
+  nodeFs.renameSync = (from, to) => {
+    if (from === old) { rmSync(old, { recursive: true }); symlinkSync(elsewhere, old, linkKind); nodeFs.renameSync = realRename; }
+    return realRename(from, to);
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /not the folder that was inspected/); } finally { nodeFs.renameSync = realRename; }
+  for (const rel of listed.keys()) assert.equal(existsSync(join(elsewhere, ...rel.split('/'))), true, `${rel} is still in the folder the link led to`);
+});
+
+// R5-B4: failure caught = a write through a handle opened before the file was moved aside landing after the hash was taken, and the edited file being deleted.
+test('#1565 a listed file written to in place while it is hashed is put back, not deleted', () => {
+  const { home, old } = retiredOldFolder();
+  const [listed, identity] = inspected(home, old);
+  const first = [...listed.keys()][0];
+  const realRead = nodeFs.readFileSync;
+  let wrote = false;
+  nodeFs.readFileSync = (file, ...rest) => {
+    const r = realRead(file, ...rest);
+    if (!wrote && String(file).endsWith(`${first.split('/').at(-1)}.removing`)) { wrote = true; nodeFs.appendFileSync(file, '// late edit\n'); }
+    return r;
+  };
+  try { assert.throws(() => removeVersionFolder(old, listed, identity), /changed/); } finally { nodeFs.readFileSync = realRead; }
+  assert.equal(wrote, true, 'the removal ran');
+  assert.match(readFileSync(join(old, ...first.split('/')), 'utf8'), /late edit/);
 });
 
 // R2-B2: failure caught = an install publishing a folder while the cleanup wrote its retirement mark, leaving a stray `.retired` in the current version.
