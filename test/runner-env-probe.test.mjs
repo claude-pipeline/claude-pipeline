@@ -13,6 +13,10 @@ test('prints the PIPELINE_CLICK_SETTLE the runner gave this file', () => {
   console.log(`PROBE PIPELINE_CLICK_SETTLE=${process.env.PIPELINE_CLICK_SETTLE ?? '(unset)'}`);
 });
 
+test('prints the PIPELINE_GUARD_LOG the runner gave this file (#1615)', () => {
+  console.log(`PROBE PIPELINE_GUARD_LOG=${process.env.PIPELINE_GUARD_LOG ?? '(unset)'}`);
+});
+
 test('CP_PROBE_NEST=1: runs a nested scripts/test.mjs with the inherited environment', async () => {
   if (process.env.CP_PROBE_NEST !== '1') return;
   await sleep(2000);

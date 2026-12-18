@@ -414,6 +414,18 @@ test('the test runner gives every test file PIPELINE_CLICK_SETTLE=off, whatever 
   }
 });
 
+// Catches: tests that run a guard hook entry point writing their denies into the owner's real guard log (#1615), which made `pipeline guard-log` counts mostly test noise.
+// A value the caller chose is kept: the few tests of the log itself rely on that.
+test('the test runner gives every test file PIPELINE_GUARD_LOG=0 when the caller set none, and keeps one the caller set (#1615)', () => {
+  for (const [before, want] of [[undefined, '0'], ['1', '1']]) {
+    const env = nestedEnv();
+    if (before === undefined) delete env.PIPELINE_GUARD_LOG; else env.PIPELINE_GUARD_LOG = before;
+    const r = spawnSync(process.execPath, [runner, 'runner-env-probe.test.mjs'], { encoding: 'utf8', env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`PROBE PIPELINE_GUARD_LOG=${want}\\b`), `caller had ${JSON.stringify(before)}`);
+  }
+});
+
 test('test/helpers/owner-go.mjs sets PIPELINE_CLICK_SETTLE=off when it is imported', () => {
   const helper = join(root, 'test', 'helpers', 'owner-go.mjs');
   const child = join(root, 'test', 'helpers', 'print-settle-env.mjs');
