@@ -25,6 +25,7 @@ import { EXIT, UsageError, intOption, parseCommandArgs, requireOption } from '..
 import { FINDINGS_SCHEMA_PATH, buildCodexArgs, validateFindings } from '../lib/codex.mjs';
 import { CODEX_TIMEOUT_MS, execCodex, readCodexAnswer } from '../lib/codex-exec.mjs';
 import { GhError } from '../lib/proc.mjs';
+import { retryCapMs } from '../lib/gh-retry.mjs';
 import { Fail, guarded, requireConfig, resolveRepo } from '../lib/cmd-common.mjs';
 import { DEFAULTS } from '../lib/config.mjs';
 import { headSha, revParse } from '../lib/git.mjs';
@@ -78,7 +79,7 @@ export const meta = {
     '    base-only rounds and resolution-only rounds (below) never count toward the cap',
     '  exit 2 {error:stale-history | unpublished-history | history-unreadable} for a COUNTED round, before Codex runs (read again under the final lock): the PR\'s triage comment is the',
     '    published history. stale-history: this copy lacks a published round or owner grant (run `pipeline state show --pr N`); unpublished-history: this copy holds rounds the PR',
-    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes) before the round is recorded; the final check under the locks is covered too: a limit there releases the locks, waits outside them within the same cap and runs the check again (the catch-up check too; up to 3 tries, then exit 3 {reason:github}, with rateLimited:true only when the third try itself was limited)',
+    '    lacks, an earlier publish failed (run `pipeline comment --pr N --kind triage`); history-unreadable: the comment holds no readable state (newerFormat: a newer pipeline wrote it, run `pipeline update`). No triage comment: no check. A GitHub rate limit on the read after Codex answered is waited out for up to 10 minutes when GitHub gives the reset time (without one, the 60 s fallback waits stop after about 7 minutes in one read, 10 minutes in total over all the reads) before the round is recorded; the final check under the locks is covered too: a limit there releases the locks, waits outside them within the same cap and runs the check again (the catch-up check too; up to 3 tries, then exit 3 {reason:github}, with rateLimited:true only when the third try itself was limited)',
     '  reviewer: fable (medium/high risk, except medium for size only, or a sensitive path: risk.high_risk_paths, review.arbiter_always_paths) records the round as fableRequired',
     '    (the Fable pass must run: arbiter needed/apply) and gives Codex an attacker\'s brief for the sensitive files; judge otherwise. Once fable, always fable.',
     '    The judge also reviews a medium PR that is medium ONLY for its size (no hard-stop hit of any kind, no sensitive path, base branch = the default branch) unless',
@@ -335,9 +336,10 @@ export const run = guarded(async (argv, ctx) => {
   // the read is made again through the SAME retrying client (one cumulative cap: the wait, outside every lock) and recordRound runs again with the same validated findings, re-checking everything fresh
   // (round order, the route.json compare-and-swap, cap, base, published history, head). The gate only re-copies the attempt's files and afterSave runs only after a save, so a repeat is safe. At most
   // RECORD_ATTEMPTS runs; when the cap is spent or another error comes, it surfaces as exit 3 (a GitHub error) or as it was thrown.
-  // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes (gh-retry's 8-attempt limit). codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
+  // The cap is 10 minutes, not the 100 s default (sized for a foreground agent call): a Retry-After hint or a known primary reset is ONE wait, refused only when longer than the cap, so 10 minutes covers a reset 7-10 minutes away. Without a reset time the 60 s fallback waits stop after about 7 minutes in one read (gh-retry's 8-attempt limit per read), 10 minutes in total over all the reads. codex-review always runs in the background after a multi-minute run, and a paid answer is worth a longer wait.
   const waitGh = !baseOnly && !resolutionOnly ? createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: POST_ANSWER_RETRY_MS } }) : null;
-  const readHistory = () => waitGh.retrying(() => readPublished(waitGh, pr));
+  // Each try reads through a FRESH client without a retrier of its own (as the locked check does: its viewer and repository lookups are separate GitHub calls and may be the limited ones), so the wait is the same one cumulative budget of waitGh.
+  const readHistory = () => waitGh.retrying(() => readPublished(createGitHub({ cwd: root, env: ctx.env, retry: { maxMs: 0 } }), pr));
   if (waitGh !== null) {
     try {
       readHistory();
@@ -369,7 +371,7 @@ export const run = guarded(async (argv, ctx) => {
       recorded = await record();
       break;
     } catch (err) {
-      if (waitGh === null || !(err instanceof Fail) || err.output?.rateLimited !== true || tries >= RECORD_ATTEMPTS) throw err;
+      if (waitGh === null || !(err instanceof Fail) || err.output?.rateLimited !== true || tries >= RECORD_ATTEMPTS || retryCapMs(ctx.env, POST_ANSWER_RETRY_MS) <= 0) throw err; // (PIPELINE_GH_RETRY_MS=0: retrying is off, one failing try)
       try {
         readHistory(); // the wait, outside every lock; the retrier gives up at the cap
       } catch (waitErr) {

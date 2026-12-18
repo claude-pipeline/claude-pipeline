@@ -422,6 +422,28 @@ test('codex-review: a locked history read that stays rate limited past the cap i
   assert.ok(noState(w), 'nothing is recorded');
 });
 
+test('codex-review: a rate limit on the locked read\'s repository lookup alone is waited out by the re-read, not three back-to-back tries (#1564)', (t) => {
+  // `repo view` calls: admission, the pre-read after Codex answered (both answer), the locked read inside recordRound (limited), then the re-read outside the locks (limited too: it must really look the repository up, not use a cached one), then answers.
+  const limit = { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' };
+  const repo = { match: '^repo view', sequence: [{ stdoutJson: REPO_VIEW }, { stdoutJson: REPO_VIEW }, limit, limit, { stdoutJson: REPO_VIEW }] };
+  const w = world(t, { gh: [repo, ...GH] });
+  const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '200' } });
+  assertExit(r, 0, r.stdout + r.stderr);
+  assert.equal(w.state().rounds.length, 1, 'the round is recorded');
+  assert.match(r.stderr, /rate limit; retrying in/);
+});
+
+test('codex-review: PIPELINE_GH_RETRY_MS=0 makes a limited locked history read one failing try, no re-read and no second record (#1564)', (t) => {
+  const limit = { code: 1, stderr: 'gh: HTTP 403: API rate limit exceeded for user (secondary rate limit)' };
+  const comments = { match: '^api repos/\\S+/issues/\\d+/comments --paginate', sequence: [{ stdoutJson: [] }, { stdoutJson: [] }, limit, { stdoutJson: [] }] };
+  const w = world(t, { gh: [...GH, comments] });
+  const r = w.codex(1, findingsOf(), { env: { PIPELINE_GH: SEQ_GH, PIPELINE_GH_RETRY_MS: '0' } });
+  assertExit(r, 3, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).reason, 'github');
+  assert.equal(w.fake.calls().filter((c) => /issues\/7\/comments --paginate/.test(c.argv.join(' '))).length, 3, 'admission, pre-read and the one locked read only');
+  assert.ok(noState(w), 'nothing is recorded');
+});
+
 test('codex-review: a fresh worktree (no local state) cannot start round 1 over a published history', (t) => {
   const donor = worldIgnoringReview(t);
   assertExit(donor.codex(1, findingsOf()), 0);
