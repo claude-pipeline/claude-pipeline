@@ -2345,7 +2345,32 @@ test('#1506 a word ending in -lt on a line with no evaluating command is no nume
   ]) assert.equal(bash(cmd), 'deny', cmd);
 });
 
-// cp #1612: failure caught = `ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
+// cp #1603: failure caught = the pipeline's own stop step `agent-log publish --line '… Settings: let Claude close …'` refused as "holds an arithmetic context" because the English word `let` inside a QUOTED argument read as the shell's `let`.
+// Only the let / integer alternative, only inside a quoted span, only on a line with no `$` / backtick / backslash / `<<` / unquoted `#` and every command known not to evaluate its text (the installed pipeline CLI, a read-only lister).
+test('#1603 a `let` / `integer` word inside a quoted argument of the pipeline CLI is prose; an unquoted let, an evaluating command or any expansion on the line keeps the refusal', () => {
+  const CLI = 'node ~/.claude/pipeline/bin/pipeline.mjs';
+  const P = '~/.codex/sessions/2026/11/20/a.jsonl'; // (a protected path every line below names; the CLI word itself names the pipeline folder)
+  for (const cmd of [
+    `${CLI} agent-log publish --line '- 2026-12-18 · #279 · Settings: let Claude close finished issues (guard still protects pause/rollback) · built'`,
+    `${CLI} agent-log publish --line '- 2026-12-18 · #12 · Let the integer field accept text (integer rules stay) · built'`,
+    `${CLI} agent-log publish --line "- 2026-12-18 · #12 · Settings: let Claude close finished issues · built"`,
+    `cat ${P} | grep 'let x'`,
+  ]) assert.equal(bash(cmd), 'allow', cmd);
+  for (const cmd of [
+    // (a `let` right after a quote is no arithmetic word on its own; each row puts a blank before it, as the real line does)
+    `eval 'a; let x=1'; cat ${P}`, `bash -c 'a; let x=1' ${P}`, `let x=1; cat ${P}`, `let 'x=1' ${P}`,
+    `xargs 'a; let x=1' < ${P}`, `env sh -c 'a; let x=1' ${P}`, `X=1 ${CLI} agent-log publish --line 'a let x' ${P}`, `echo x | sh -c 'a; let x=1'; cat ${P}`,
+    `${CLI} job start t -- sh -c 'a; let x=1' ${P}`, `${CLI} triage settle --test-cmd 'a; let x=1' ${P}`,
+    `sh -c 'a; let x=1'; ${CLI} agent-log publish --line 'ok'`, // (one evaluating command anywhere on the line keeps it)
+    `${CLI} agent-log publish --line 'a let x=1' $HOME; cat ${P}`, `${CLI} agent-log publish --line 'a let x' \\; cat ${P}`, `${CLI} agent-log publish --line 'a let x' \`id\` ${P}`,
+    `${CLI} agent-log publish --line 'a let x' # ${P}`, `${CLI} agent-log publish --line $'a let x' ${P}`, `${CLI} agent-log publish --line 'a let x' ((1)) ${P}`,
+    `${CLI} agent-log publish --line 'a let x' ${P} && let y=1`, `${CLI} agent-log publish --line 'a let x ${P}`,
+    `${CLI} agent-log publish --line 'a let x' _ ${P}`, `${CLI} agent-log publish --line 'a let x' $[1] ${P}`,
+    `printf %s 'a let x' ${P}`, `cat ${P} | sh -c 'a let x'`,
+  ]) assert.equal(bash(cmd), 'deny', cmd);
+});
+
+// cp #1612: failure caught =`ruby -W2pe 'gsub(/x*/,"y")' notes.md` refused ("name the script file") while `ruby -W2 -pe …` was allowed: a digit in a ruby / perl switch cluster hid the inline-code switch, so its program text was read as a script name.
 // Deny side: a digit-led word that is no inline switch (`-W2`, `-0777`) still hands the next word to the interpreter as a script file, which is judged (a protected one is refused).
 test('#1612 a digit inside a ruby / perl switch cluster still reads as the inline-code switch; a digit-led word that is no inline switch still runs a script file', () => {
   for (const cmd of [
